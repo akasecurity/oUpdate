@@ -1,5 +1,5 @@
 // Run by install-closure-scanner-gaps.test.ts in a fresh bun process (one per shape), so the timings are not those of a process that already
-// holds the heap of a whole test run. Prints the best-of-3 milliseconds of the key read and of provablyStatic as JSON.
+// holds the heap of a whole test run. Prints the best-of-3 (the two sizes of a sized shape: best of 5 in turns) milliseconds of the key read and of provablyStatic as JSON.
 import * as IC from "../src/install-closure.ts";
 
 export const SHAPES: [string, (n: number) => string][] = [
@@ -37,6 +37,22 @@ const once = (src: string) => {
   return { key: time(() => key(src)), stat: time(() => stat(src)) };
 };
 const both = (src: string) => ({ key: fastest(() => key(src)), stat: fastest(() => stat(src)) });
+/** Both sizes timed in turns (small, large, small, large, ...) and the best of each kept, so a stretch of load on the machine falls on both and not on one of them. */
+const bothInTurns = (small: string, large: string) => {
+  const best = { small: { key: Infinity, stat: Infinity }, large: { key: Infinity, stat: Infinity } };
+  const time = (f: () => unknown) => {
+    const t = performance.now();
+    f();
+    return performance.now() - t;
+  };
+  for (let i = 0; i < 5; i++) {
+    for (const [which, src] of [["small", small], ["large", large]] as const) {
+      best[which].key = Math.min(best[which].key, time(() => key(src)));
+      best[which].stat = Math.min(best[which].stat, time(() => stat(src)));
+    }
+  }
+  return best;
+};
 
 if (import.meta.main) {
   const build = SHAPES.find(([name]) => name === process.argv[2])?.[1];
@@ -49,6 +65,6 @@ if (import.meta.main) {
     // shapes also get 5 MB (one run each).
     const big = process.argv[2]!.startsWith("a run of $") && !process.argv[2]!.includes("holes");
     const large = build(524_288);
-    console.log(JSON.stringify({ small: both(build(262_144)), large: both(large), ...(big ? { mb5: once(build(5_242_880)) } : {}) }));
+    console.log(JSON.stringify({ ...bothInTurns(build(262_144), large), ...(big ? { mb5: once(build(5_242_880)) } : {}) }));
   }
 }

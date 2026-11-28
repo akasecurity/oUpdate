@@ -8,7 +8,7 @@ import { MAS_NOT_CHECKED } from "./summary-text.ts";
 import { isoZone, writeLastRun } from "./last-run.ts";
 import { npmSection, type NpmRun } from "./npm.ts";
 import { ownerDir, queueOwners } from "./owner-waiter.ts";
-import { savePending } from "./release-checks.ts";
+import { findCheck, savePending } from "./release-checks.ts";
 import { handoff } from "./waiter.ts";
 import { assembleBrew } from "./run-brew.ts";
 import { PhaseTimeout, last, uniq, type ApplyResult, type RunCtx } from "./run-ctx.ts";
@@ -49,7 +49,8 @@ export async function staleKegStep(rt: RunCtx): Promise<void> {
         rcJobs.set(f, [...(rcJobs.get(f) ?? []), q]);
         // On the record as found: a run that resumes it restarts the job though its scan no longer finds it.
         const p = rcPending.get(f);
-        if (p && !dryRun) {
+        // Not for a check no longer configured: its record is dropped under the sweep lock, and a save of this run's snapshot before that lock could cover a newer record of a run of the old config.
+        if (p && !dryRun && findCheck(cfg.releaseChecks, f)) {
           p.owners = mergeOwners(p.owners ?? [], [q]);
           await savePending(rcEnv, p);
         }
