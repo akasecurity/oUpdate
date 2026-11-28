@@ -5,7 +5,7 @@ import { groupAlive, type Exec } from "./exec.ts";
 import { basename, dirname, join } from "node:path";
 import { kegHolders, lsofMaps, type Holder, type KegEnv } from "./kegs.ts";
 import { matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, type OwnerWaiterEnv, type QueuedOwner } from "./owner-waiter.ts";
-import { adoptInstalled, asUser, brewView, installedAbove, kegDirFor, failOptLink, failUnauthorized, invalidateRecord, resume, findCheck, holdFailed, pendingPath, readHold, runHook, savePending, type PendingCheck } from "./release-checks.ts";
+import { adoptInstalled, asUser, brewView, installedAbove, kegDirFor, failOptLink, failUnauthorized, invalidateRecord, resume, findCheck, holdFailed, loadPending, pendingPath, readHold, runHook, savePending, type PendingCheck } from "./release-checks.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { recordPath, recordText } from "./tailscale-sweep.ts";
 import { type RunCtx, last, liveRestartPid, named, ownerArgvKey, ownerArgvs } from "./run-ctx.ts";
@@ -41,33 +41,65 @@ export async function releaseChecksSection(rt: RunCtx) {
       // The sweep record of an unauthorized version is removed first: followers read it until it is gone, and the marker goes with the pending record. While it cannot be removed the record is kept (asked again next run).
       // Under the sweep lock: a run that took it at the start has it; any other (the config no longer lists tailscale, so none was taken) takes it for this removal, and a run of the old config that holds it
       // keeps the record to a later run, so the read of the record and its removal are never interleaved with that run's own decision.
-      let removed = false;
-      if (p.invalidate && !stoppingNow()) {
+      // One decision under the lock, for a record with a marker and one without: it either removes the sweep record (when there is one) and the pending file, or keeps the pending file; a record kept for a reason
+      // that is a fault (not for a stop or another run's lock on a record with nothing to remove) is flagged.
+      const marked = !!p.invalidate;
+      /** The record as this run read it: what the file must still be, whole, under the lock. */
+      const read = JSON.stringify(p);
+      let outcome: "removed" | "kept" | "flagged" = "kept";
+      let why = "";
+      if (stoppingNow()) why = "oupdate is stopping";
+      else {
         const own = sweepLock.held === true;
         let lockTaken = own;
+        why = "the sweep lock is held by another run";
         if (!own) {
           try {
             lockTaken = await ownerLock.take(sweepLock.path);
-          } catch {
+          } catch (e) {
             lockTaken = false;
+            // A take that throws is a fault for every record (contention is not): flagged.
+            outcome = "flagged";
+            why = `the sweep lock could not be taken (${e instanceof Error ? e.message : String(e)})`;
           }
         }
         if (lockTaken) {
           try {
-            removed = await invalidateRecord(rcEnv, p, () => savePending(rcEnv, p));
+            // Stopping can begin while the lock was being taken, and a run of the old config may have replaced, damaged or removed the record since this run read it: the file is read again here.
+            if (stoppingNow()) why = "oupdate is stopping";
+            else {
+              const broken: string[] = [];
+              const listing: string[] = [];
+              const now = (await loadPending(rcEnv, listing, broken, [f])).find((q) => q.formula === p.formula);
+              if (broken.includes(f)) why = "its record cannot be read now";
+              else if (!now) why = "its record is gone";
+              else if (JSON.stringify(now) !== read) why = "its record changed since this run read it";
+              else if (marked && !(await invalidateRecord(rcEnv, p, () => savePending(rcEnv, p)))) why = "its sweep record cannot be removed";
+              else {
+                await fs.remove(pendingPath(cfg.stateDir, f));
+                outcome = "removed";
+              }
+              if (outcome !== "removed" && why !== "oupdate is stopping") outcome = "flagged";
+            }
           } finally {
             if (!own) await ownerLock.release(sweepLock.path).catch(() => undefined);
           }
-        } else log.push(`  release check ${f}: WARNING — the sweep lock is held by another run — its sweep record is not removed, asked again next run`);
+        }
       }
-      if (p.invalidate && !removed) {
+      // A record with no sweep record to remove waits quietly for another run's lock or a stop; every other reason is a fault, and a marked record is never kept quietly.
+      if (outcome === "kept" && marked) outcome = "flagged";
+      if (outcome === "flagged") {
+        log.push(`  release check ${f}: WARNING — ${why} — its sweep record is not removed, asked again next run`);
         b.failed.push(`release-check:${f}`);
         b.flagged = true;
-        b.rcNotes.push(`${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v)).join(", ")} still to be removed (followers read it until it is gone)`);
+        b.rcNotes.push(marked ? `${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v)).join(", ")} still to be removed (${why}; followers read it until it is gone)` : `${f} pending record not removed (${why})`);
+        continue;
+      }
+      if (outcome === "kept") {
+        log.push(`  release check ${f}: ${why} — its record is not removed, asked again next run`);
         continue;
       }
       log.push(`  release check ${f}: no longer configured — its record is removed`);
-      await fs.remove(pendingPath(cfg.stateDir, f));
       continue;
     }
     let keep = false;

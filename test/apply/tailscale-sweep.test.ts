@@ -349,7 +349,7 @@ describe("the verify and its record", () => {
 });
 
 describe("the apply run holds tailscale until it is this host's turn", () => {
-  async function run(o: { stopping?: boolean; reviewed?: string; host: string; read?: string[]; reader?: string; candidate?: string; candidates?: string[]; dry?: boolean; casks?: string; formulas?: string; lock?: boolean | "throws"; builtin?: boolean; files?: Record<string, string>; installedList?: string; installed?: string; moveAfterCellar?: string; upgradeRc?: number; risky?: string[]; deps?: Record<string, string>; daemon?: "none" | "stopped" | "old"; startUpgraded?: boolean; noOpt?: boolean; optAfter?: "gone" | "unread"; optAfterUpgrade?: boolean; unreadOpt?: boolean; linkedDir?: boolean; currentAfterCellar?: string; failRead?: string[]; failRemove?: string[]; stoppedLabel?: string; statusRc?: number; failWrite?: string[]; lsof?: string[]; ps?: Record<string, { comm?: string; command?: string; ppid?: string }> }) {
+  async function run(o: { stopping?: boolean; reviewed?: string; host: string; read?: string[]; reader?: string; candidate?: string; candidates?: string[]; dry?: boolean; casks?: string; formulas?: string; lock?: boolean | "throws"; stopAfterTake?: boolean; onTake?: (files: Map<string, string>) => void; onRelease?: (files: Map<string, string>) => void; noCheck?: boolean; owners?: boolean; builtin?: boolean; files?: Record<string, string>; installedList?: string; installed?: string; moveAfterCellar?: string; upgradeRc?: number; risky?: string[]; deps?: Record<string, string>; daemon?: "none" | "stopped" | "old"; startUpgraded?: boolean; noOpt?: boolean; optAfter?: "gone" | "unread"; optAfterUpgrade?: boolean; unreadOpt?: boolean; linkedDir?: boolean; currentAfterCellar?: string; failRead?: string[]; failRemove?: string[]; stoppedLabel?: string; statusRc?: number; failWrite?: string[]; lsof?: string[]; ps?: Record<string, { comm?: string; command?: string; ppid?: string }> }) {
     const h = fakeHost({ formulas: o.formulas ?? "tailscale", verbose: `tailscale (1.78.0) < ${o.reviewed ?? "1.80.2"}\ngood-a (1.0) < 1.1`, formulaTaps: { tailscale: "homebrew/core", "good-a": "homebrew/core" }, dirs: ["/brew/Cellar", "/brew/Cellar/tailscale/1.78.0", ...(o.linkedDir ? ["/brew/var/homebrew/linked"] : [])], ...(o.daemon === "none" ? { ...(o.files ? { files: o.files } : {}) } : { files: { "/Library/LaunchDaemons/sh.brew.tailscale.plist": "", ...o.files } }), ...(o.upgradeRc ? { upgradeRc: { tailscale: o.upgradeRc } } : {}), ...(o.lsof ? { lsof: o.lsof, ps: o.ps } : {}), ...(o.failWrite ? { failWrite: o.failWrite } : {}), ...(o.failRemove ? { failRemove: o.failRemove } : {}), ...(o.failRead ? { failRead: o.failRead } : {}), ...(o.deps ? { deps: o.deps } : {}), ...(o.installedList ? { answers: { "brew list --formula --full-name": { rc: 0, out: o.installedList } } } : {}), ...(o.casks ? { casks: o.casks, caskTaps: { [o.casks]: "homebrew/cask" } } : {}) });
     const listDir = h.fs.listDir;
     h.fs.listDir = async (d) => (d.startsWith("/state.test/release-checks") || d === "/state.test/tailscale-sweep" ? [...h.files.keys()].filter((k) => k.startsWith(`${d}/`)).map((k) => k.slice(d.length + 1)) : listDir(d));
@@ -367,6 +367,8 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       const line = argv.join(" ");
       // The daemon of the host (real runs ask before anything is installed): running and on the version in use, unless a test says otherwise.
       if (!upgraded && /^launchctl print system\/(sh\.brew|homebrew\.mxcl|com\.tailscale)/.test(line) && o.daemon !== "none") return o.daemon === "stopped" || (o.stoppedLabel && line.endsWith(o.stoppedLabel)) ? { rc: 113, out: "", err: "not found" } : { rc: 0, out: "\tstate = running\n\tpid = 99\n", err: "" };
+      if (o.owners && line === "launchctl print gui/501") return { rc: 0, out: "gui/501 = {\n\tservices = {\n\t\t      77      - \torg.example.tailscale\n\t}\n}\n", err: "" };
+      if (o.owners && line === "launchctl print gui/501/org.example.tailscale") return { rc: 0, out: "\tstate = running\n\tpid = 77\n\tpath = /home.test/Library/LaunchAgents/org.example.tailscale.plist\n", err: "" };
       if (line === "tailscale status --json" && o.statusRc) return { rc: o.statusRc, out: "", err: "boom" };
       if (line === "tailscale status --json") return { rc: 0, out: JSON.stringify({ BackendState: "Running", Version: o.daemon === "old" ? "1.70.0-tabc" : "1.78.0-tabc", Self: { Online: true } }), err: "" };
       if (line === "brew upgrade tailscale") { upgraded = true; filesAtUpgrade = [...h.files.keys()]; }
@@ -393,8 +395,8 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       return h.exec(argv, opt);
     };
     const res = await applyHost(
-      testConfig({ host: o.host, logFile: "/log.test/h.log", riskyKeepPrevious: o.risky ?? ["tailscale"], tailscaleCanaryOrder: DEFAULT_CANARY_ORDER, ...(o.read ? { tailscaleSweepRead: o.read } : {}), releaseChecks: o.risky?.length === 0 ? [] : [{ formula: "tailscale", command: ["/opt/x/verify"], retries: 1, timeoutSec: 60, ...(o.builtin ?? true ? { builtin: true } : {}) }] }),
-      exec, h.fs, { dryRun: o.dry ?? true, ...(o.stopping ? { isStopping: () => true } : {}), ownerLock: { take: async (p) => { locks.push(`take ${p}`); if (o.lock === "throws") throw new Error("EROFS: read-only file system"); return o.lock ?? true; }, release: async (p) => void locks.push(`release ${p}`) }, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB },
+      testConfig({ host: o.host, logFile: "/log.test/h.log", riskyKeepPrevious: o.risky ?? ["tailscale"], tailscaleCanaryOrder: DEFAULT_CANARY_ORDER, ...(o.read ? { tailscaleSweepRead: o.read } : {}), ...(o.owners ? { staleOwners: [{ match: "org.example.tailscale", probe: ["/opt/svc.test/idle"] }] } : {}), releaseChecks: o.risky?.length === 0 || o.noCheck ? [] : [{ formula: "tailscale", command: ["/opt/x/verify"], retries: 1, timeoutSec: 60, ...(o.builtin ?? true ? { builtin: true } : {}) }] }),
+      exec, h.fs, { dryRun: o.dry ?? true, ...(o.stopping ? { isStopping: () => true } : o.stopAfterTake ? { isStopping: () => locks.some((l) => l.startsWith("take ")) } : {}), ownerLock: { take: async (p) => { locks.push(`take ${p}`); o.onTake?.(h.files); if (o.lock === "throws") throw new Error("EROFS: read-only file system"); return o.lock ?? true; }, release: async (p) => { o.onRelease?.(h.files); locks.push(`release ${p}`); } }, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB },
     );
     return { ...res, files: h.files, filesAtUpgrade: () => filesAtUpgrade, optsOf: (prefix: string) => h.callOpts.filter((c) => c.line.startsWith(prefix)).map((c) => c.opts), calls, locks, envOf: (prefix: string) => h.callOpts.filter((c) => c.line.startsWith(prefix)).map((c) => c.opts?.env), text: [...res.log, ...res.summary].join("\n"), brew: h.calls };
   }
@@ -521,6 +523,10 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       const r = await run({ ...base, stopping: true, files: { [PENDING_TS]: JSON.stringify(marked), [rec]: text } });
       expect(r.files.has(rec)).toBe(true);
       expect(JSON.parse(r.files.get(PENDING_TS)!).invalidate).toEqual(["1.81.0"]);
+      // Kept with a marker, so flagged (the sweep record is still published): the promotion of a kept marked record sits below the lock block.
+      expect(r.rc).toBe(1);
+      expect(r.text).toContain("release-check:tailscale");
+      expect(r.text).toContain("oupdate is stopping");
     });
     test("a removal that fails keeps the record, and the next run removes both", async () => {
       // Fails at src/apply/run-release.ts (the `invalidateRecord` term): a failed removal still dropped the pending record, so the next run had nothing to retry.
@@ -539,6 +545,110 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       const free = await run({ ...base, files: { [PENDING_TS]: JSON.stringify(marked), [rec]: text } });
       expect(free.files.has(rec)).toBe(false);
       expect(free.locks).toEqual(["take /state.test/tailscale-sweep/lock", "release /state.test/tailscale-sweep/lock"]);
+    });
+    test("a run that holds the sweep lock itself (tailscale still risky, its check removed) takes it once, releases it once, and removes the record", async () => {
+      // Fails at src/apply/run-release.ts (`if (!own)` around the release, and the `own` term of the take): with it flipped the run took and released the lock a second time inside the one it held.
+      const r = await run({ ...base, risky: ["tailscale"], noCheck: true, files: { [PENDING_TS]: JSON.stringify(marked), [rec]: text } });
+      expect(r.locks).toEqual(["take /state.test/tailscale-sweep/lock", "release /state.test/tailscale-sweep/lock"]);
+      expect(r.files.has(rec)).toBe(false);
+      expect(r.files.has(PENDING_TS)).toBe(false);
+    });
+    test("a lock that cannot be taken keeps the record and its marker, flagged, and the log says why", async () => {
+      // Fails at src/apply/run-release.ts (the catch of the take): a thrown take counted as taken removed the record without the lock.
+      const r = await run({ ...base, lock: "throws", files: { [PENDING_TS]: JSON.stringify(marked), [rec]: text } });
+      expect(r.files.has(rec)).toBe(true);
+      expect(JSON.parse(r.files.get(PENDING_TS)!).invalidate).toEqual(["1.81.0"]);
+      expect(r.text).toContain("the sweep lock could not be taken (EROFS: read-only file system) — its sweep record is not removed");
+      expect(r.text).toContain("release-check:tailscale");
+      // No release after a take that threw: the lock was never held.
+      expect(r.locks).toEqual(["take /state.test/tailscale-sweep/lock"]);
+    });
+    test("a lock held by another run says so, and a stop that began while the lock was being taken removes nothing", async () => {
+      // Fails at src/apply/run-release.ts (the `stoppingNow()` check inside the held lock): a run that began stopping during the take still removed the record.
+      const held = await run({ ...base, lock: false, files: { [PENDING_TS]: JSON.stringify(marked), [rec]: text } });
+      expect(held.text).toContain("the sweep lock is held by another run — its sweep record is not removed");
+      const r = await run({ ...base, stopAfterTake: true, files: { [PENDING_TS]: JSON.stringify(marked), [rec]: text } });
+      expect(r.files.has(rec)).toBe(true);
+      expect(JSON.parse(r.files.get(PENDING_TS)!).invalidate).toEqual(["1.81.0"]);
+      expect(r.locks).toEqual(["take /state.test/tailscale-sweep/lock", "release /state.test/tailscale-sweep/lock"]);
+    });
+    test("a pending record replaced while the lock was being taken is not removed: it is left to the next run, and the one removed is the one read under the lock", async () => {
+      // Fails at src/apply/run-release.ts (the read under the lock): the record loaded before the take was removed, taking the newer marker of the run that held the lock with it.
+      // Each field alone: the version it is for, and the versions whose sweep records it still has to remove.
+      for (const newer of [{ ...marked, to: "1.82.0" }, { ...marked, invalidate: ["1.81.0", "1.82.0"] }]) {
+        const r = await run({ ...base, onTake: (files) => files.set(PENDING_TS, JSON.stringify(newer)), files: { [PENDING_TS]: JSON.stringify(marked), [rec]: text } });
+        expect(r.files.has(rec)).toBe(true);
+        expect(JSON.parse(r.files.get(PENDING_TS)!)).toEqual(newer);
+        expect(r.text).toContain("its record changed since this run read it");
+        // Flagged exactly as a lock held by another run is: the sweep record is still published.
+        expect(r.text).toContain("release-check:tailscale");
+        expect(r.rc).toBe(1);
+      }
+    });
+    test("a pending record that is damaged, gone or replaced by a marked one while the lock was being taken is kept and flagged, and nothing is removed", async () => {
+      // Fails at src/apply/run-release.ts (the read under the lock: `broken.includes(f)`, `!now` and the whole-record compare): a damaged or missing file counted as nothing to compare and the pending file was removed.
+      const unmarked = { ...marked, invalidate: undefined };
+      const swaps: [string, (files: Map<string, string>) => void, Record<string, string>, string][] = [
+        ["damaged", (files) => files.set(PENDING_TS, "{garbage"), { [PENDING_TS]: JSON.stringify(marked), [rec]: text }, "its record cannot be read now"],
+        ["gone", (files) => void files.delete(PENDING_TS), { [PENDING_TS]: JSON.stringify(marked), [rec]: text }, "its record is gone"],
+        ["marked by another run, read with no marker", (files) => files.set(PENDING_TS, JSON.stringify(marked)), { [PENDING_TS]: JSON.stringify(unmarked), [rec]: text }, "its record changed since this run read it"],
+        ["the same marker with another field changed", (files) => files.set(PENDING_TS, JSON.stringify({ ...marked, why: "other" })), { [PENDING_TS]: JSON.stringify(marked), [rec]: text }, "its record changed since this run read it"],
+      ];
+      for (const [name, onTake, files, reason] of swaps) {
+        const r = await run({ ...base, onTake, files });
+        expect(r.text, name).toContain(`WARNING — ${reason} — its sweep record is not removed`);
+        expect(r.text, name).toContain("release-check:tailscale");
+        expect(r.rc, name).toBe(1);
+        expect(r.files.has(rec), name).toBe(true);
+        expect(r.locks, name).toEqual(["take /state.test/tailscale-sweep/lock", "release /state.test/tailscale-sweep/lock"]);
+      }
+    });
+    test("a take that throws is flagged for a record with no marker too, and a stopping run keeps it quietly", async () => {
+      // Fails at src/apply/run-release.ts (the `outcome = "flagged"` of the catch of the take): a thrown take on an unmarked record was kept as quietly as another run's lock.
+      const unmarked = { ...marked, invalidate: undefined };
+      const r = await run({ ...base, lock: "throws", files: { [PENDING_TS]: JSON.stringify(unmarked), [rec]: text } });
+      expect(r.files.has(PENDING_TS)).toBe(true);
+      expect(r.rc).toBe(1);
+      expect(r.text).toContain("release-check:tailscale");
+      expect(r.locks).toEqual(["take /state.test/tailscale-sweep/lock"]);
+      const stopping = await run({ ...base, stopping: true, files: { [PENDING_TS]: JSON.stringify(unmarked), [rec]: text } });
+      expect(stopping.files.has(PENDING_TS)).toBe(true);
+      expect(stopping.rc).toBe(0);
+    });
+    test("a pending record whose check is no longer configured is never saved by the recovery of an upgrade before the lock is taken", async () => {
+      // Fails at src/apply/run.ts (the `findCheck` guard of recoverTo): the recovery saved this run's snapshot of the record, with the installed version, before the sweep lock, over what a run of the old config may have written.
+      const noVersion = { ...marked, to: undefined, invalidate: undefined, upgradeStarted: true, upgraded: false, verdict: undefined };
+      const r = await run({ ...base, files: { [PENDING_TS]: JSON.stringify(noVersion), [rec]: text } });
+      expect(r.text).not.toContain("checked this run");
+      expect(r.files.has(PENDING_TS)).toBe(false);
+    });
+    test("a record with a version and a holder on a retired keg is not saved by the stale-keg step before the lock: what the file says at the take is what this run read", async () => {
+      // Fails at src/apply/run-steps.ts (the `findCheck` term of the queueOwners save): the owners were merged into the record and saved before the sweep lock, over what a run of the old config may have written since.
+      const lsof = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\ntailscaled 77 root txt REG 1,4 1 2 /brew/Cellar/tailscale/1.77.0/bin/tailscaled\n";
+      const ps = { "77": { comm: "tailscaled", command: "/brew/Cellar/tailscale/1.77.0/bin/tailscaled", ppid: "1" } };
+      const original = JSON.stringify({ ...marked, invalidate: undefined });
+      let atTake: string | undefined;
+      const r = await run({ ...base, owners: true, lsof: [lsof], ps, onTake: (files) => { atTake = files.get(PENDING_TS); }, files: { [PENDING_TS]: original, [rec]: text } });
+      expect(atTake).toBe(original);
+      expect(r.locks).toEqual(["take /state.test/tailscale-sweep/lock", "release /state.test/tailscale-sweep/lock"]);
+    });
+    test("a record with no sweep record to remove also takes the lock before it is removed, and waits quietly when another run holds it", async () => {
+      // Fails at src/apply/run-release.ts (the take for a record with no marker): a snapshot read without a marker was removed with no lock, though a run of the old config could have saved one.
+      const unmarked = { ...marked, invalidate: undefined };
+      const held = await run({ ...base, lock: false, files: { [PENDING_TS]: JSON.stringify(unmarked), [rec]: text } });
+      expect(held.files.has(PENDING_TS)).toBe(true);
+      expect(held.rc).toBe(0);
+      expect(held.text).not.toContain("release-check:tailscale");
+      const free = await run({ ...base, files: { [PENDING_TS]: JSON.stringify(unmarked), [rec]: text } });
+      expect(free.files.has(PENDING_TS)).toBe(false);
+      expect(free.locks).toEqual(["take /state.test/tailscale-sweep/lock", "release /state.test/tailscale-sweep/lock"]);
+    });
+    test("the pending file is removed before the lock is released", async () => {
+      // Fails at src/apply/run-release.ts (the removal inside the lock): the pending file was removed after the release, a window for a run of the old config to write its own.
+      let seenAtRelease: boolean | undefined;
+      const r = await run({ ...base, onRelease: (files) => { seenAtRelease = files.has(PENDING_TS); }, files: { [PENDING_TS]: JSON.stringify(marked), [rec]: text } });
+      expect(seenAtRelease).toBe(false);
+      expect(r.files.has(PENDING_TS)).toBe(false);
     });
   });
   test("the sweep lock is taken before anything else reads this host's tailscale state, and its real error is reported", async () => {

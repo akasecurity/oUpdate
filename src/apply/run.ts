@@ -380,6 +380,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
    * previous keg and the owner still on it is restarted before the check.
    */
   const recoverTo = async (p: PendingCheck, said: string) => {
+    // A check no longer configured is dropped by the release phase under the sweep lock: a save of this run's snapshot here, before that lock, could cover a newer record of a run of the old config.
+    if (!findCheck(cfg.releaseChecks, p.formula)) return;
     try {
       // An upgrade that changed nothing is never taken for one by a later version change.
       if (!p.to && !p.ended && p.from && !p.unchanged) {
