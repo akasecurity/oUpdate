@@ -460,9 +460,24 @@ describe("run-s --npm-path <file> runs that file as npm", () => {
       const h = holds(mk("1.0.0"), mk("1.0.1"));
       return { ms: performance.now() - t0, held: h.length > 0 };
     };
-    test("an unresolved value, 20,000 commands over 2,000 files", () => expect(many("$X", 20000, 2000).ms).toBeLessThan(2000));
-    test("a value outside the package, 20,000 commands over 2,000 files", () => expect(many("../x", 20000, 2000).ms).toBeLessThan(2000));
-    test("a file of the package, 20,000 commands over 8,000 files", () => expect(many("lib/f1.js", 20000, 8000).ms).toBeLessThan(4000));
+    // No millisecond cap a runner must meet: four times the commands over four times the files may take at most 8 times as long (linear gives 4; a widen redone per command is commands x files and gives 16),
+    // the two sizes timed in turns and the best of three kept, so a stretch of load falls on both. A floor of 100 ms for the smaller one; a 30 s ceiling is only a sanity cap.
+    const grows = (value: string, nfiles: number) => {
+      let small = Infinity;
+      let large = Infinity;
+      let held = false;
+      for (let i = 0; i < 3; i++) {
+        small = Math.min(small, many(value, 5000, nfiles / 4).ms);
+        const r = many(value, 20000, nfiles);
+        large = Math.min(large, r.ms);
+        held ||= r.held;
+      }
+      return { small, large, held, ok: large <= Math.max(8 * small, 100) && large < 30_000 };
+    };
+    // Fails at src/install-closure.ts noteNpmPaths (the `if (ctx.npmWidened) return;` line of widen): without it every command redid the walk over the files and the large run took 16 times the small.
+    test("an unresolved value, 20,000 commands over 2,000 files costs at most 8 times 5,000", () => { const g = grows("$X", 2000); expect({ ok: g.ok, held: g.held }).toEqual({ ok: true, held: false }); }, 120_000);
+    test("a value outside the package, 20,000 commands over 2,000 files costs at most 8 times 5,000", () => { const g = grows("../x", 2000); expect({ ok: g.ok, held: g.held }).toEqual({ ok: true, held: false }); }, 120_000);
+    test("a file of the package, 20,000 commands over 8,000 files costs at most 8 times 5,000 over 2,000", () => { const g = grows("lib/f1.js", 8000); expect({ ok: g.ok, held: g.held }).toEqual({ ok: true, held: false }); }, 120_000);
   });
 });
 
