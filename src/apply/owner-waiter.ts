@@ -149,15 +149,22 @@ export interface OwnerQueueEnv {
  * Adds the jobs to the queue and starts the waiter (a live one holds the lock and the new one
  * exits, so a second start is safe). Returns the note; never throws.
  */
-export async function queueOwners(env: OwnerQueueEnv, dir: string, items: QueuedOwner[], waiterArgv: string[] | undefined, stderrFile: string): Promise<string> {
-  if (!items.length) return "";
+/** Writes the queue files of the jobs; the error text when one cannot be written, else undefined. */
+export async function writeQueue(env: Pick<OwnerQueueEnv, "writeFile">, dir: string, items: QueuedOwner[]): Promise<string | undefined> {
   const f = ownerFiles(dir);
-  const labels = items.map((i) => i.label).join(" ");
   try {
     for (const i of items) await env.writeFile(join(f.queue, queueName(i.target)), `${JSON.stringify(i)}\n`);
   } catch (e) {
-    return `owner restart waiter FAILED: could not queue ${labels} (${e instanceof Error ? e.message : String(e)})`;
+    return e instanceof Error ? e.message : String(e);
   }
+  return undefined;
+}
+
+export async function queueOwners(env: OwnerQueueEnv, dir: string, items: QueuedOwner[], waiterArgv: string[] | undefined, stderrFile: string): Promise<string> {
+  if (!items.length) return "";
+  const labels = items.map((i) => i.label).join(" ");
+  const failed = await writeQueue(env, dir, items);
+  if (failed !== undefined) return `owner restart waiter FAILED: could not queue ${labels} (${failed})`;
   if (!waiterArgv?.length) return `owner restart waiter FAILED: no waiter command here, ${labels} queued but not started`;
   try {
     const pid = await env.spawnDetached(waiterArgv, stderrFile);
@@ -486,10 +493,10 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     const q = derive(queued);
     if (!q) return { kind: "skipped", line: `not tried: ${shown(queued.label)} (no longer in staleOwners)` };
     // ignoreFailed: a release check restarts its owner even when an earlier restart of it failed.
-    if (!hooks.ignoreFailed && failedLabels(await env.readFile(f.failed)).has(q.label)) return { kind: "skipped" };
+    if (!hooks.ignoreFailed && failedLabels(await env.readFile(f.failed)).has(q.label)) return { kind: "skipped", line: `not tried: ${shown(q.label)} (an earlier restart of it failed)` };
     const first = await print(q.target);
     if (!first?.pid) return { kind: "not-running", line: `held: ${shown(q.label)} not running` };
-    if (!q.required && first.pid !== q.pid && (await onDeletedKeg(first.pid, q.keg)) === false) return { kind: "already", line: `already on the new keg: ${shown(q.label)}` };
+    if (!q.required && first.pid !== q.pid && (await onDeletedKeg(first.pid, q.keg, false, q.expect)) === false) return { kind: "already", line: `already on the new keg: ${shown(q.label)}` };
     let pid = first.pid;
     let plist = first.path;
     for (let tries = 0; ; tries++) {
@@ -499,7 +506,7 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
       if (!again?.pid) return { kind: "not-running", line: `held: ${shown(q.label)} not running` };
       plist = again.path ?? plist;
       if (again.pid === pid) break;
-      if (!q.required && (await onDeletedKeg(again.pid, q.keg)) === false) return { kind: "already", line: `already on the new keg: ${shown(q.label)}` };
+      if (!q.required && (await onDeletedKeg(again.pid, q.keg, false, q.expect)) === false) return { kind: "already", line: `already on the new keg: ${shown(q.label)}` };
       if (tries >= REPLACED_MAX) return { kind: "busy", line: `held: ${shown(q.label)} keeps being replaced (pid ${again.pid})` };
       pid = again.pid;
     }

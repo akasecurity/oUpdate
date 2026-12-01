@@ -343,11 +343,17 @@ export async function readHold(env: Pick<ReleaseEnv, "readFile" | "stateDir">, f
 
 export const savePending = (env: Pick<ReleaseEnv, "writeFile" | "stateDir">, p: PendingCheck) => env.writeFile(pendingPath(env.stateDir, p.formula), `${JSON.stringify(p)}\n`);
 
+const rawText = new WeakMap<PendingCheck, string>();
+/** The file text a record was loaded from (what the file said, before the load normalized it); a record built in memory is its own serialization. */
+export const pendingText = (p: PendingCheck): string => rawText.get(p) ?? JSON.stringify(p);
+/** The same without the verdict: a record whose owners still have to leave its previous keg whatever its saved verdict says (a persisted failure goes on to its rollback, but its owners are restarted all the same). */
+export const ownerPendingOf = (p: PendingCheck): boolean => !!(p.to && p.from && !p.ended && !p.unchanged && !p.ownerRestarted);
+
 /**
  * Every pending record on disk (an unreadable one is skipped and named; its formula goes into
  * `broken`). A directory that cannot be listed may hide any record: every `gated` formula is broken.
  */
-export async function loadPending(env: Pick<ReleaseEnv, "readFile" | "listDir" | "stateDir">, log: string[], broken: string[] = [], gated: readonly string[] = []): Promise<PendingCheck[]> {
+export async function loadPending(env: Pick<ReleaseEnv, "readFile" | "listDir" | "stateDir">, log: string[], broken: string[] = [], gated: readonly string[] = [], only?: string): Promise<PendingCheck[]> {
   const out: PendingCheck[] = [];
   const dir = pendingDir(env.stateDir);
   let names: string[];
@@ -358,7 +364,7 @@ export async function loadPending(env: Pick<ReleaseEnv, "readFile" | "listDir" |
     log.push(`  WARNING: release check records ${dir} cannot be listed (${e instanceof Error ? e.message : String(e)}) — every gated formula is held`);
     return out;
   }
-  for (const n of names.filter((x) => x.endsWith(".json")).sort()) {
+  for (const n of names.filter((x) => x.endsWith(".json") && (only === undefined || x === `${encodeURIComponent(only)}.json`)).sort()) {
     try {
       const t = await env.readFile(join(dir, n));
       const p = JSON.parse(t ?? "") as PendingCheck;
@@ -370,6 +376,7 @@ export async function loadPending(env: Pick<ReleaseEnv, "readFile" | "listDir" |
         if (keep.length) p.invalidate = [...new Set(keep)];
         else delete p.invalidate;
       }
+      rawText.set(p, t ?? "");
       out.push(p);
     } catch {
       try {
