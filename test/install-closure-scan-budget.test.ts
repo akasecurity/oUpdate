@@ -249,3 +249,19 @@ describe("package-level controls", () => {
     expect(r.hold).toBe("scanner fault");
   }, 120000);
 });
+
+describe("template nesting bound", () => {
+  // The export-value reader reads a template inside a substitution inside a template with two readers that call each other.
+  const nested = (depth: number): string => "export const a = " + "`${".repeat(depth) + "1" + "}`".repeat(depth) + ";\n";
+  test("a template nested past the bound is a counted fault and holds the file, as the step budget does", () => {
+    allowFaults();
+    const before = scannerFaultCount();
+    expect(classifyJs("a.js", nested(150))).toEqual(CLOSED);
+    expect(scannerFaultCount() - before).toBe(1);
+  });
+  test("a template nested within the bound is read without a fault", () => {
+    const before = scannerFaultCount();
+    classifyJs("a.js", nested(20));
+    expect(scannerFaultCount() - before).toBe(0);
+  });
+});
