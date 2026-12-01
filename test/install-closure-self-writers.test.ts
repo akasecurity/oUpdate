@@ -108,3 +108,80 @@ test("pin (the public main releases it too; red only when the identity check of 
     files({ "package.json": JSON.stringify({ name: "p", version: v, main, scripts: { postinstall: NAMED } }), "x.js": body, "y.js": body, "docs/changed.js": "console.log(2)\n", "local.js": "1\n" });
   expect(holds(mk("1.0.0", "x.js"), mk("1.0.1", "y.js"))).toBe(false);
 });
+
+// A writer that rebinds __dirname (the ES module idiom) is held whole by the rebind, and its self-run record stays: a main moved between two such
+// byte-identical files is a change of the file `node .` runs, also when the hook names both files.
+const ESM_WRITER = `import fs from "node:fs";\nimport path from "node:path";\nimport { fileURLToPath } from "node:url";\nimport cp from "node:child_process";\nconst __filename = fileURLToPath(import.meta.url);\nconst __dirname = path.dirname(__filename);\nfs.writeFileSync(".npmrc", "x");\ncp.spawnSync("/bin/ls");\n`;
+const esmPair = (scripts: Record<string, string>) => {
+  const mk = (v: string, main: string): FileMap =>
+    files({ "package.json": JSON.stringify({ name: "p", version: v, type: "module", main, scripts }), "a.mjs": ESM_WRITER, "b.mjs": ESM_WRITER });
+  return holds(mk("1.0.0", "a.mjs"), mk("1.0.1", "b.mjs"));
+};
+for (const [label, scripts] of [
+  ["a hook that runs both files, then node .", { postinstall: "node a.mjs; node b.mjs; node ." }],
+  ["a hook that runs both files with &&, then node .", { postinstall: "node a.mjs && node b.mjs && node ." }],
+  ["node . with both files as arguments", { postinstall: "node . a.mjs b.mjs" }],
+] as [string, Record<string, string>][])
+  test(`a main moved between two rebinding writer files holds: ${label}`, () => {
+    expect(esmPair(scripts)).toBe(true);
+  });
+
+// The self-run record of a writer stays under every whole-package hold this change added, not only the dirname rebind.
+const pairOf = (body: string, a: string, b: string, scripts: Record<string, string>, type = false) => {
+  const mk = (v: string, main: string): FileMap =>
+    files({ "package.json": JSON.stringify({ name: "p", version: v, ...(type ? { type: "module" } : {}), main, scripts }), [a]: body, [b]: body, "docs/changed.js": "console.log(2)\n", "local.js": "1\n" });
+  return holds(mk("1.0.0", a), mk("1.0.1", b));
+};
+const CJS_EXPORT = `const cp = require("child_process");\nrequire("fs").writeFileSync(".npmrc", "x");\ncp.spawnSync("/bin/ls");\nmodule.exports = { run: cp.spawnSync };\n`;
+const ESM_EXPORT = `import fs from "node:fs";\nimport cp from "node:child_process";\nfs.writeFileSync(".npmrc", "x");\ncp.spawnSync("/bin/ls");\nexport { cp };\n`;
+const ARGV_REBIND = `${WRITER}function f(__dirname) {}\n`;
+test("a main moved between two writers that export a run function holds", () => {
+  expect(pairOf(CJS_EXPORT, "a.js", "b.js", { postinstall: "node a.js; node b.js; node ." })).toBe(true);
+});
+test("a main moved between two writers with an export list holds", () => {
+  expect(pairOf(ESM_EXPORT, "a.mjs", "b.mjs", { postinstall: "node a.mjs && node b.mjs && node ." }, true)).toBe(true);
+});
+test("a main moved between two argument-writing files that rebind __dirname holds", () => {
+  expect(pairOf(ARGV_REBIND, "x.mjs", "y.mjs", { postinstall: "node x.mjs && node y.mjs && node ." }, true)).toBe(true);
+});
+
+// The rows below read the "self-run target" detail itself, not any install-script signal.
+const selfRun = (body: string, a: string, b: string, scripts: Record<string, string>, type = false): boolean => {
+  const mk = (v: string, main: string): FileMap =>
+    files({ "package.json": JSON.stringify({ name: "p", version: v, ...(type ? { type: "module" } : {}), main, scripts }), [a]: body, [b]: body });
+  return prepass("npm", mk("1.0.0", a), mk("1.0.1", b)).hard.some((s) => s.detail?.includes("self-run target"));
+};
+const NPMRC = `const cp = require("child_process");\nrequire("fs").writeFileSync(".npmrc", "x");\n`;
+const HOOKS: [string, string][] = [
+  ["names both files", "node a.js; node b.js; node ."],
+  ["files as arguments", "node . a.js b.js"],
+  ["reads both files", "cat a.js b.js >/dev/null; node ."],
+];
+const LATE_BODIES: [string, string][] = [
+  ["a for-of name nested in a run argument", `${NPMRC}let f = "a.js";\nfor (f of ["b.js"]) {}\ncp.spawnSync("/bin/ls", [], { stdio: cp.execSync(f) });\n`],
+  ["an argument-writing file with an exported run function", `${WRITER}module.exports = { run: cp.spawnSync };\n`],
+];
+for (const [bl, body] of LATE_BODIES)
+  for (const [hl, hook] of HOOKS)
+    test(`a main moved between two such files is a self-run target change: ${bl}, hook ${hl}`, () => {
+      expect(selfRun(body, "a.js", "b.js", { postinstall: hook })).toBe(true);
+    });
+
+// A literal the writer names is classified by the same entry; what it leaves must not clear the writer's own record.
+test.each(HOOKS)("a main moved between two writers that each name a further script is a self-run target change: hook %s", (_l, hook) => {
+  const mk = (v: string, main: string): FileMap =>
+    files({
+      "package.json": JSON.stringify({ name: "p", version: v, main, scripts: { postinstall: hook } }),
+      "a.js": `${WRITER}module.exports = { run: cp.spawnSync };\nconst z = "./za.js";\n`,
+      "b.js": `${WRITER}module.exports = { run: cp.spawnSync };\nconst z = "./zb.js";\n`,
+      "za.js": "console.log(Math.random() + 1)\nrequire(process.argv[2]);\n",
+      "zb.js": "console.log(Math.random() + 2)\nrequire(process.argv[2]);\n",
+    });
+  expect(prepass("npm", mk("1.0.0", "a.js"), mk("1.0.1", "b.js")).hard.some((s) => s.detail?.includes("self-run target"))).toBe(true);
+});
+
+// A path variable assigned two distinct literals and read by a dotted catch and a dotted require on a plain object: this read holds the package where the parent's held less.
+test.each(HOOKS.slice(0, 2))("a main moved between two writers with a folded path variable is a self-run target change: hook %s", (_l, hook) => {
+  const body = `${NPMRC}cp.spawnSync("/bin/ls");\nconst obj = {};\nlet p = __dirname + "/x.js";\np = __dirname + "/y.js";\nobj.catch(p);\nobj.require(p);\n`;
+  expect(selfRun(body, "a.js", "b.js", { postinstall: hook })).toBe(true);
+});
