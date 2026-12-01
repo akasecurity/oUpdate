@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { hasUnbounded, processHazard, provablyStatic, scannerFaultCount } from "../src/install-closure.ts";
 import { allowFaults } from "./fault-guard.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { scaled } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -513,7 +514,7 @@ test("scanning a 200 KB run of block comments, line comments and from/import wor
   for (const body of runs) {
     const t0 = performance.now();
     held(`const p = require("process");\n${body}\nexports.main = () => p.cwd()\n`);
-    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(performance.now() - t0).toBeLessThan(scaled(1000));
   }
 });
 

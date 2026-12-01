@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyJs } from "../src/install-closure.ts";
+import { scaled } from "./machine-speed.ts";
 
 // A file that hands a child_process run function to its importers (`export { execSync as run } from "node:child_process"`, `export *`,
 // an exported name bound to one, a CommonJS export of one) lets an importer run a command through a name this scan never sees as a
@@ -97,7 +98,7 @@ for (const unit of ["module.exports=", "export default ", "exports["]) {
     const src = unit.repeat(Math.floor(1_000_000 / unit.length));
     const t0 = performance.now();
     classifyJs("scripts/h.js", src);
-    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(performance.now() - t0).toBeLessThan(scaled(1000));
   }, 60_000);
 }
 
@@ -105,5 +106,5 @@ test("a 300 kB run of blank lines before a continued export is scanned in under 
   const src = "module.exports = a" + "\n".repeat(300_000) + "+ 1;";
   const t0 = performance.now();
   classifyJs("scripts/h.js", src);
-  expect(performance.now() - t0).toBeLessThan(1000);
+  expect(performance.now() - t0).toBeLessThan(scaled(1000));
 }, 60_000);

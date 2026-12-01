@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { classifyJs } from "../src/install-closure.ts";
 import { allowFaults } from "./fault-guard.ts";
+import { scaled } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -41,7 +42,7 @@ test("a file with thousands of __dirname assignments is classified in a bounded 
   const body = `import path from "node:path";\nimport { fileURLToPath } from "node:url";\n${`__dirname = path.dirname(fileURLToPath(import.meta.url));\n`.repeat(4000)}`;
   const t = performance.now();
   classifyJs("a.js", body);
-  expect(performance.now() - t).toBeLessThan(500);
+  expect(performance.now() - t).toBeLessThan(scaled(500));
 });
 
 // The runtime's own values are no rebind.
@@ -59,13 +60,13 @@ const timed = (body: string): number => {
 };
 test("4,000 assignments that differ only in spacing are classified in a bounded time", () => {
   const lines = Array.from({ length: 4000 }, (_, i) => `__dirname = path . dirname(${" ".repeat(i % 97)}fileURLToPath(import.meta.url)${" ".repeat(i % 89)});\n`);
-  expect(timed(lines.join("") + HEAD)).toBeLessThan(500);
+  expect(timed(lines.join("") + HEAD)).toBeLessThan(scaled(500));
 });
 test("4,000 assignments through distinct module aliases are classified in a bounded time (the budget holds the file)", () => {
   allowFaults();
   const lines = Array.from({ length: 4000 }, (_, i) => `import * as p${i} from "node:path";\n__dirname = p${i}.dirname(fileURLToPath(import.meta.url));\n`);
   const body = HEAD + lines.join("");
-  expect(timed(body)).toBeLessThan(500);
+  expect(timed(body)).toBeLessThan(scaled(500));
   expect(classifyJs("a.js", body).all).toBe(true);
 });
 

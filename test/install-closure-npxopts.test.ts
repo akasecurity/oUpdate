@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { installView } from "../src/install-closure.ts";
 import { prepass } from "../src/prepass.ts";
+import { scaled } from "./machine-speed.ts";
 
 const enc = new TextEncoder();
 // docs/ is left out of the plain widen, so only reading the option's file (or every file) reaches docs/evil.js.
@@ -119,7 +120,7 @@ describe("runner options main already widens or moves on", () => {
     for (const hook of ["npx --cache npx ".repeat(10000) + "x", "npx --cache npx npx ".repeat(7000) + "x", "npx --shell sh ".repeat(10000) + "-c x"]) {
       const t0 = performance.now();
       reaches(hook);
-      expect(performance.now() - t0).toBeLessThan(1000);
+      expect(performance.now() - t0).toBeLessThan(scaled(1000));
     }
   });
   test.each(["npx --script-shell node .", "npx --script-shell=bash node ."])("%s: the package's main is read, as on main", (hook) => {

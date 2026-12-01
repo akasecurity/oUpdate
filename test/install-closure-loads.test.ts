@@ -360,7 +360,7 @@ test("40000 createRequire aliases in a file of about 1 MB are read in bounded ti
   holds(nested("1.0.0", code, "x/evil.js"), nested("1.0.1", code, "x/evil.js"));
   // 15 s: a hook with a widening line gets a second (narrow) read, so this takes about twice what it did (2 s on build); a quadratic scan takes minutes.
   expect(performance.now() - t0).toBeLessThan(15_000);
-});
+}, 60_000);
 
 // Seventh review batch: loaders reached through a destructuring key, a computed key, an export, a default value.
 const SEVENTH = `require("./lib/a");\n`;

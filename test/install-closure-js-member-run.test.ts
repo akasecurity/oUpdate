@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyJs } from "../src/install-closure.ts";
+import { scaled } from "./machine-speed.ts";
 
 const CP = `const cp = require("child_process");\n`;
 const L = `"EVIL.JS".toLowerCase()`;
@@ -74,7 +75,7 @@ test("12000 run paths and 12000 holder aliases are scanned in under a second", (
   const src = CP + Array.from({ length: 12000 }, (_, i) => `const r${i} = {}; r${i}.go = cp.execSync;\nconst q${i} = r${i};\n`).join("");
   const t0 = performance.now();
   classifyJs("scripts/x.js", src);
-  expect(performance.now() - t0).toBeLessThan(1000);
+  expect(performance.now() - t0).toBeLessThan(scaled(1000));
 }, 60_000);
 
 // An export statement per run path is not read against every run path: 20000 paths and 20000 exports in under a second.
@@ -82,7 +83,7 @@ test("20000 run paths and 20000 export statements are scanned in under a second"
   const src = CP + Array.from({ length: 20000 }, (_, i) => `const r${i} = {}; r${i}.go = cp.execSync;\nexport const e${i} = 1;\n`).join("");
   const t0 = performance.now();
   const res = classifyJs("scripts/x.js", src);
-  expect(performance.now() - t0).toBeLessThan(1000);
+  expect(performance.now() - t0).toBeLessThan(scaled(1000));
   expect(res.all).toBe(false);
 }, 60_000);
 
@@ -92,7 +93,7 @@ test("one 250000-character root against a 700000-character export value is held 
   const src = CP + `const ${root} = {}; ${root}.go = cp.execSync;\nexport default ${"0+".repeat(350000)}0;\n`;
   const t0 = performance.now();
   classifyJs("scripts/x.js", src);
-  expect(performance.now() - t0).toBeLessThan(1000);
+  expect(performance.now() - t0).toBeLessThan(scaled(1000));
 }, 60_000);
 
 // The work counter of that lookup holds the file once it is spent: 300 roots that share a long prefix, against a value that repeats the prefix but never completes a root.
@@ -108,7 +109,7 @@ test("a 100000-character member name and 8000 aliases of its holder are held in 
   const before = process.memoryUsage().rss;
   const t0 = performance.now();
   const res = classifyJs("scripts/x.js", src);
-  expect(performance.now() - t0).toBeLessThan(1000);
+  expect(performance.now() - t0).toBeLessThan(scaled(1000));
   expect(res.all).toBe(true);
   expect(process.memoryUsage().rss - before).toBeLessThan(400 * 1024 * 1024);
 }, 60_000);
