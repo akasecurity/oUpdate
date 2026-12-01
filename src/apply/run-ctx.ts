@@ -224,10 +224,16 @@ export interface RunState {
   rcScanned: boolean;
   /** Kegs with a stale process the scan could not resolve to an owner: a check on one waits as if unscanned. */
   rcUnresolved: ReadonlySet<string>;
+  /** The kegs whose stale process the scan only reported (the package's sweep lock was another run's or unknown). */
+  rcReported: ReadonlySet<string>;
+  /** Records (by key, with the reason) found changed at the early take of the sweep lock: for the rest of the run they are report-only, never retired by the scan and never touched by the release phase. */
+  rcLatched: Map<string, string>;
   /** The racks the stale-keg scan retired, with the keg each expected: a record not among them as it is now was not scanned for. */
   rcScannedRacks: ReadonlyMap<string, string>;
   /** Set when the stale-keg check queued other owners while a release check was unfinished: their waiter starts after the release checks. */
   waiterDeferred: string;
+  /** The owner restart waiter was started this run: a queue file left over from an earlier run is its to take, so none is started again for it. */
+  waiterStarted: boolean;
   /** The owner restart waiter's last outcome, and the labels it failed (not queued again). */
   owners: OwnerReport;
 }
@@ -268,6 +274,10 @@ export interface RunCtx {
   /** Gated formulae upgraded this run with no check (every owner unloaded on purpose, ownerUnloaded: upgrade), with those owners; never restarted. */
   rcUnchecked: Map<string, { owners: string[]; name: string; ran?: boolean }>;
   rcJobs: Map<string, QueuedOwner[]>;
+  /** Records whose installed version this run tried to read and could not (in memory only). */
+  rcReadFailed: Set<string>;
+  /** The owner jobs of a retired holder of a check no longer configured: queued only once its record is removed under the sweep lock. */
+  rcRemovedJobs: Map<string, QueuedOwner[]>;
   mergeOwners: (a: readonly QueuedOwner[], add: readonly QueuedOwner[]) => QueuedOwner[];
   rcStopOff: Map<string, () => void>;
   stoppingNow: () => boolean;

@@ -4,8 +4,8 @@
 import { groupAlive, type Exec } from "./exec.ts";
 import { basename, dirname, join } from "node:path";
 import { kegHolders, lsofMaps, type Holder, type KegEnv } from "./kegs.ts";
-import { matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, type OwnerWaiterEnv, type QueuedOwner } from "./owner-waiter.ts";
-import { adoptInstalled, asUser, brewView, installedAbove, kegDirFor, failOptLink, failUnauthorized, invalidateRecord, resume, findCheck, holdFailed, loadPending, pendingPath, readHold, runHook, savePending, type PendingCheck } from "./release-checks.ts";
+import { matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, writeQueue, type OwnerWaiterEnv, type QueuedOwner } from "./owner-waiter.ts";
+import { ownerPendingOf, adoptInstalled, asUser, brewView, installedAbove, kegDirFor, failOptLink, failUnauthorized, invalidateRecord, pendingText, resume, findCheck, holdFailed, loadPending, pendingPath, readHold, runHook, savePending, type PendingCheck } from "./release-checks.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { recordPath, recordText } from "./tailscale-sweep.ts";
 import { type RunCtx, last, liveRestartPid, named, ownerArgvKey, ownerArgvs } from "./run-ctx.ts";
@@ -45,11 +45,31 @@ export async function releaseChecksSection(rt: RunCtx) {
       // that is a fault (not for a stop or another run's lock on a record with nothing to remove) is flagged.
       const marked = !!p.invalidate;
       /** The record as this run read it: what the file must still be, whole, under the lock. */
-      const read = JSON.stringify(p);
+      const read = pendingText(p);
       let outcome: "removed" | "kept" | "flagged" = "kept";
       let why = "";
+      // The same view of the stale-keg scan the live check's keep/drop decision needs (below): a record is dropped only when the scan looked at its keg, found every owner, and covered its package.
+      // Only where the live check would have waited on it: an owner restart still ahead (no restart done, whatever the saved verdict: the early take and the scan are for it) of a record with a keg to leave. An ended record, an unchanged one, one with no from or with no installed version read has no keg to protect and is dropped as before.
+      const restartAhead = ownerPendingOf(p);
+      const unseen = (() => {
+        // An upgrade whose installed version could not be read, or a saved failure whose owner restart never ran: the live tailscale check keeps and flags both, and no scan can find a holder of a keg that is not retired.
+        if (!p.ended && !p.unchanged && !p.to && (p.upgraded || rt.rcReadFailed.has(f) || (p.verdict === "fail" && !p.ownerRestarted))) return "its installed version could not be read, or its failed verdict was never followed by the owner restart";
+        if (!cfg.staleOwners?.length || !restartAhead) return "";
+        if (!rt.st.rcScanned) return "the stale-keg scan did not run";
+        if (rt.st.rcScannedRacks.get(p.rack) !== expectedKeg(p)) return "the stale-keg scan did not look at its previous keg";
+        if ([...rt.st.rcUnresolved].some((k) => retiredFor(p, k))) return "a process on its previous keg has no owner the stale-keg scan could find";
+        if ([...rt.st.rcReported].some((k) => retiredFor(p, k))) return "the stale-keg scan only reported its holders (the sweep lock may be another run's)";
+        return "";
+      })();
       if (stoppingNow()) why = "oupdate is stopping";
-      else {
+      else if (rt.st.rcLatched.has(f)) {
+        // Found changed at the early take: never touched this run, whatever the file says now (the original bytes may be visible again).
+        why = rt.st.rcLatched.get(f)!;
+        outcome = "flagged";
+      } else if (unseen) {
+        why = unseen;
+        outcome = "flagged";
+      } else {
         const own = sweepLock.held === true;
         let lockTaken = own;
         why = "the sweep lock is held by another run";
@@ -70,14 +90,27 @@ export async function releaseChecksSection(rt: RunCtx) {
             else {
               const broken: string[] = [];
               const listing: string[] = [];
-              const now = (await loadPending(rcEnv, listing, broken, [f])).find((q) => q.formula === p.formula);
+              const now = (await loadPending(rcEnv, listing, broken, [f], p.formula)).find((q) => q.formula === p.formula);
               if (broken.includes(f)) why = "its record cannot be read now";
               else if (!now) why = "its record is gone";
-              else if (JSON.stringify(now) !== read) why = "its record changed since this run read it";
+              else if (pendingText(now) !== read) why = "its record changed since this run read it";
               else if (marked && !(await invalidateRecord(rcEnv, p, () => savePending(rcEnv, p)))) why = "its sweep record cannot be removed";
               else {
-                await fs.remove(pendingPath(cfg.stateDir, f));
-                outcome = "removed";
+                // The owner jobs of its retired holders are queued first: a record dropped while they could not be queued would leave no scan to find the previous keg again.
+                // This run's scan, the owners the record names (an earlier run's scan: a supervisor that maps no keg) and the service jobs the config names, as the live check's restart needs them.
+                const held = rt.rcRemovedJobs.get(p.rack ? basename(p.rack) : f) ?? [];
+                // Nothing is queued unless an owner restart is still ahead of the record (restartAhead, and not already restored): an ended, unchanged, restart-done or no-`to` record is
+                // dropped as main drops it, whatever the scan found. The keg of the record's holders is the live path's (`to` once rolled back, else `from`), and the version they
+                // must run is the one the restart goes to (expectedKeg: `from` once rolled back, else `to`).
+                const jobs = !restartAhead || p.restoredOwnerRestarted ? [] : cfg.staleOwners?.length && p.from && p.rack ? await requiredJobs(rt, f, join(p.rack, p.rolledBack && p.to ? p.to : p.from), expectedKeg(p), held) : held;
+                const queueFailed = jobs.length ? await writeQueue(fs, ownerDir(cfg.stateDir), jobs) : undefined;
+                // The queue is written before the pending file goes: a run that ends between the two, or a removal that fails, leaves the record (the next run writes the same entries again), and a waiter that takes an entry at once restarts the owner onto the installed keg, as this run would have done after the removal.
+                if (queueFailed !== undefined) why = `its owner restart could not be queued (${queueFailed})`;
+                else {
+                  await fs.remove(pendingPath(cfg.stateDir, f));
+                  outcome = "removed";
+                  if (jobs.length) rt.st.waiterDeferred = [...new Set([...rt.st.waiterDeferred.split(" ").filter(Boolean), ...jobs.map((q) => q.label)])].join(" ");
+                }
               }
               if (outcome !== "removed" && why !== "oupdate is stopping") outcome = "flagged";
             }
@@ -491,6 +524,28 @@ export async function releaseChecksSection(rt: RunCtx) {
 async function startDeferredWaiter(rt: RunCtx) {
   const { opts, dryRun, log, restartOpts, cfg, fs } = rt;
   const heldPid = [...(restartOpts.helperRunning?.values() ?? [])].find((pid) => groupAlive(pid));
+  let takenHere = false;
+  try {
+  // A queue file left by a run that ended after its record was removed and before its waiter started: the waiter starts for it too.
+  if (!rt.st.waiterDeferred && !rt.st.waiterStarted && !dryRun && heldPid === undefined) {
+    // Entries only (`.json`): a stray file in the directory is no job. A waiter started from entries left by an earlier run is started only under the sweep lock this run
+    // holds or takes here (another run may be working them, and the waiter checks owners and pids, not that lock). A waiter started for this run's own queued owners drains
+    // the whole queue, as on main: that start is not gated here.
+    const left = (await fs.listDir(ownerFiles(ownerDir(cfg.stateDir)).queue).catch(() => [] as string[])).filter((n) => n.endsWith(".json"));
+    // A run that took no sweep lock at all (the config lists no tailscale check, or no removed record is pending) takes it for this check alone and lets it go after the start.
+    let entries = left;
+    if (left.length && rt.sweepLock.held === undefined) {
+      try {
+        takenHere = await rt.ownerLock.take(rt.sweepLock.path);
+      } catch {
+        takenHere = false;
+      }
+      // The listing above was taken before the lock: what is left is read again under it.
+      if (takenHere) entries = (await fs.listDir(ownerFiles(ownerDir(cfg.stateDir)).queue).catch(() => [] as string[])).filter((n) => n.endsWith(".json"));
+    }
+    if (entries.length && (rt.sweepLock.held === true || takenHere)) rt.st.waiterDeferred = `${entries.length} queued job${entries.length === 1 ? "" : "s"}`;
+    else if (left.length && !takenHere) log.push(`  owner restart queue left by an earlier run: ${left.length} job${left.length === 1 ? "" : "s"} stay queued, this run does not hold the sweep lock`);
+  }
   if (rt.st.waiterDeferred && !dryRun && heldPid !== undefined) log.push(`  owner restart waiter not started: a restart helper (pid ${heldPid}) is still running as root, ${rt.st.waiterDeferred} stay queued for a later run`);
   else if (rt.st.waiterDeferred && !dryRun) {
     const labels = rt.st.waiterDeferred;
@@ -499,11 +554,15 @@ async function startDeferredWaiter(rt: RunCtx) {
     else {
       try {
         const pid = await fs.spawnDetached(opts.ownerWaiterArgv, join(cfg.stateDir, "restart.log"));
+        rt.st.waiterStarted = true;
         log.push(`  owner restart waiter started (pid ${pid}) for ${labels}, after the release checks`);
       } catch (e) {
         log.push(`  owner restart waiter FAILED to start (${e instanceof Error ? e.message : String(e)}), ${labels} queued`);
       }
     }
+  }
+  } finally {
+    if (takenHere) await rt.ownerLock.release(rt.sweepLock.path).catch(() => undefined);
   }
 }
 
@@ -725,11 +784,11 @@ async function kegPids(rt: RunCtx, rack: string, expect: string): Promise<Holder
  * service that is not running then is a restart failure, never a pass). Only no staleOwners match
  * means no owner restart is needed. `expect`: the keg they must run after it (see QueuedOwner).
  */
-async function requiredJobs(rt: RunCtx, f: string, keg: string, expect?: string): Promise<QueuedOwner[]> {
+async function requiredJobs(rt: RunCtx, f: string, keg: string, expect?: string, extra: QueuedOwner[] = []): Promise<QueuedOwner[]> {
   const { rcPending, rcJobs, mergeOwners, cfg, fs } = rt;
   // This run's scan and every owner the record names (an earlier run's scan): all required, as a
   // shell or supervisor maps no keg while its child runs the old one.
-  const found = mergeOwners(rcJobs.get(f) ?? [], rcPending.get(f)?.owners ?? []);
+  const found = mergeOwners(mergeOwners(rcJobs.get(f) ?? [], rcPending.get(f)?.owners ?? []), extra);
   const jobs: QueuedOwner[] = found.map((q) => {
     const { expect: _, ...base } = q.keg === keg ? q : { ...q, pid: "?", keg };
     return { ...base, required: true, ...(expect ? { expect } : {}) };

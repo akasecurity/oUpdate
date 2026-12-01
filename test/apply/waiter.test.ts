@@ -567,6 +567,26 @@ describe("owner waiter", () => {
     expect(b.calls.some((c) => c.includes("kickstart"))).toBe(false);
     expect(b.outcome()).toEqual(["already on the new keg: org.example.svc"]);
   });
+  test("an entry that expects a keg is not 'already' for a live pid on a third retained keg of the formula: it is restarted", async () => {
+    // A scan-only holder of a removed check is queued with pid "?" on the record's keg and the keg the restart must reach; the live pid maps a retained keg that is neither.
+    const THIRD = `${CELLAR}/bun/1.05`;
+    const EXPECT = `${CELLAR}/bun/1.1`;
+    const mk = (extra: Partial<QueuedOwner>) => {
+      const w = owEnv({ printSeq: { "gui/501/org.example.svc": ["20", "20"] }, kegOf: { "20": THIRD, "30": EXPECT } });
+      const dirs = new Set([THIRD, EXPECT]);
+      w.env.isDir = async (p) => dirs.has(p);
+      w.queue(item({ pid: "?", ...extra }));
+      return w;
+    };
+    const w = mk({ expect: EXPECT });
+    expect(await runOwnerWaiter(w.env, opts)).toBe(0);
+    expect(w.calls.some((c) => c.includes("kickstart -k"))).toBe(true);
+    expect(w.outcome().some((l) => l.startsWith("already"))).toBe(false);
+    // Without an expected keg a pid on a keg still on disk is on "the new keg", as main reads it.
+    const n = mk({});
+    expect(await runOwnerWaiter(n.env, opts)).toBe(0);
+    expect(n.outcome()).toEqual(["already on the new keg: org.example.svc"]);
+  });
   test("review 2: health reads only the restarted pid's maps (lsof -a), never another process's deleted keg", async () => {
     const w = owEnv({ others: { "40": KEG } });
     w.queue(item());

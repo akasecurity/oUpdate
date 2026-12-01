@@ -187,6 +187,13 @@ export interface KegOptions {
    * (the run that holds the lock restarts and rolls back; a restart from here would race it).
    */
   lockedPkgs?: ReadonlySet<string>;
+  /**
+   * Racks of records found changed at the early take of the sweep lock (latched for the run): a process that maps any keg of one of them is reported and never restarted, handed off or
+   * queued, whichever other stale package's keg it also maps (the row of that other package would otherwise act on the process).
+   */
+  protectedRacks?: ReadonlySet<string>;
+  /** Receives lsof's completeness for the caller (its `clean` is set by the scan). */
+  scanOut?: { clean?: boolean };
 }
 
 /**
@@ -239,6 +246,8 @@ export interface StaleKegResult {
   log: string[];
   scanned?: false;
   unresolved: Set<string>;
+  /** The kegs whose stale process was only reported because the package's release check belongs to another run (lockedPkgs): nothing was queued or restarted for it. */
+  reported?: Set<string>;
 }
 
 export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKegResult> {
@@ -247,20 +256,21 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   const cellar = c.rc === 0 ? c.out.trim() : "";
   /** Kegs whose stale process was not resolved to an owner (see StaleKegResult). */
   const unresolvedKegs = new Set<string>();
+  const reportedKegs = new Set<string>();
   /** A keg of a release check's rack other than the one its owners must run: stale though on disk. */
   const isRetired = (keg: string) => {
     const expect = o.releaseRacks?.get(dirname(keg));
     return expect !== undefined && keg !== expect;
   };
-  if (!cellar || !(await env.isDir(cellar))) return { note: "", log, scanned: false, unresolved: unresolvedKegs };
+  if (!cellar || !(await env.isDir(cellar))) return { note: "", log, scanned: false, unresolved: unresolvedKegs, reported: reportedKegs };
   // A release check's keg among them: an lsof answer that is not lsof's is no scan.
-  const strict = !!o.releaseRacks?.size;
-  const scan: { clean?: boolean } = {};
+  const strict = !!o.releaseRacks?.size || !!o.protectedRacks?.size;
+  const scan: { clean?: boolean; dirty?: string } = o.scanOut ?? {};
   const maps = await lsofMaps(env, o.lsof, log, strict, scan);
   if (maps === undefined) {
     const note = `STALE-KEG CHECK FAILED: lsof unusable (${o.lsof})`;
     log.push(`  ${note}`);
-    return { note, log, scanned: false, unresolved: unresolvedKegs };
+    return { note, log, scanned: false, unresolved: unresolvedKegs, reported: reportedKegs };
   }
   const held = kegHolders(maps, cellar);
   // A row from an earlier run clears only when this run saw everything: lsof answered completely and every keg a process
@@ -273,7 +283,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   };
   if (!held.length) {
     await clearLane();
-    return { note: "", log, unresolved: unresolvedKegs };
+    return { note: "", log, unresolved: unresolvedKegs, reported: reportedKegs };
   }
 
   const stale: string[] = [];
@@ -566,6 +576,13 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   const handle = async (h: Holder) => {
     const retired = isRetired(h.keg);
     if (!retired && (await env.isDir(h.keg))) return; // keg still on disk: not stale
+    if (protectedPids.has(h.pid) || unreadProtected) {
+      log.push(`  STALE KEG: ${h.pkg} — pid ${h.pid} still running from ${basename(h.keg)}`, unreadProtected && !protectedPids.has(h.pid) ? `    lsof's answer was incomplete (${scan.dirty ?? "unclean"}) and a record changed this run — pid ${h.pid} is reported, never restarted here` : `    pid ${h.pid} also maps a keg of a record that changed this run — reported, never restarted here`);
+      add(stale, h.pkg);
+      mark(h.pkg, "reported", h.pid);
+      reportedKegs.add(h.keg);
+      return;
+    }
     const comm = basename(await ps("comm", h.pid));
     const cmd = await ps("command", h.pid);
     const staleLine = `  STALE KEG: ${h.pkg} — pid ${h.pid} (${cmd || "?"}) still running from ${basename(h.keg)}, ${retired ? "a keg a release check retires (its owners must leave it)" : "which no longer exists"}`;
@@ -580,6 +597,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
       log.push(staleLine, `    ${h.pkg}: its release check belongs to another run of this host (the sweep lock) — pid ${h.pid} is reported, never restarted here`);
       add(stale, h.pkg);
       mark(h.pkg, "reported", h.pid);
+      reportedKegs.add(h.keg);
       return;
     }
     if (await isSelf(h.pid)) {
@@ -727,6 +745,10 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     log.push(`    label ${label} (from the plist name)`);
     await restart(h.pkg, label, system, true, h.pid, h.keg);
   };
+  // Every process that maps a keg of a latched rack, found before any row is handled.
+  // An incomplete lsof answer may miss the row that ties a pid to a latched rack: with one latched, no holder is acted on.
+  const unreadProtected = !!o.protectedRacks?.size && !scan.clean;
+  const protectedPids = new Set(o.protectedRacks?.size ? held.filter((h) => o.protectedRacks!.has(dirname(h.keg))).map((h) => h.pid) : []);
   for (const h of held) {
     const before = misses;
     await handle(h);
@@ -750,10 +772,10 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
 
   if (!stale.length) {
     await clearLane();
-    return { note: "", log, unresolved: unresolvedKegs };
+    return { note: "", log, unresolved: unresolvedKegs, reported: reportedKegs };
   }
   const handoffNote = handoffNotes.map((n) => n.text).join("; ");
-  if (o.dryRun) return { note: handoffNote, log, unresolved: unresolvedKegs };
+  if (o.dryRun) return { note: handoffNote, log, unresolved: unresolvedKegs, reported: reportedKegs };
 
   // Verify rather than assume: a kickstart of the wrong label is a silent no-op.
   const again = await lsofMaps(env, o.lsof, log, strict);
@@ -761,7 +783,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     const failed = `STALE-KEG CHECK FAILED: lsof unusable on re-scan (${o.lsof})`;
     log.push(`  ${failed}`);
     // The handoff already happened: it stays in the note.
-    return { note: handoffNote ? `${failed}; ${handoffNote}` : failed, log, unresolved: unresolvedKegs };
+    return { note: handoffNote ? `${failed}; ${handoffNote}` : failed, log, unresolved: unresolvedKegs, reported: reportedKegs };
   }
   const still: string[] = [];
   for (const h of kegHolders(again, cellar)) {
@@ -793,7 +815,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   const kept = handoffNotes.filter((n) => n.pkg === undefined || !resolved.includes(n.pkg)).map((n) => n.text).join("; ");
   if (kept) note = `${note ? `${note}; ` : ""}${kept}`;
   if (stuck.length) note = `${note} [${stuck.join(" ")} ]`;
-  return { note, log, unresolved: unresolvedKegs };
+  return { note, log, unresolved: unresolvedKegs, reported: reportedKegs };
 }
 
 /** The formulae a `brew linkage --test` output names as having missing libraries or broken dependencies. */

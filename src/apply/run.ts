@@ -331,7 +331,9 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const rcThisRun = new Set<string>();
   const rcUnchecked = new Map<string, { owners: string[]; name: string; ran?: boolean }>();
   const rcJobs = new Map<string, QueuedOwner[]>();
-  const st: RunState = { rcScanned: false, rcUnresolved: new Set(), rcScannedRacks: new Map(), waiterDeferred: "", owners: { note: "", busy: new Set(), failed: new Set() } };
+  const rcRemovedJobs = new Map<string, QueuedOwner[]>();
+  const rcReadFailed = new Set<string>();
+  const st: RunState = { rcScanned: false, rcUnresolved: new Set(), rcReported: new Set(), rcLatched: new Map(), rcScannedRacks: new Map(), waiterDeferred: "", waiterStarted: false, owners: { note: "", busy: new Set(), failed: new Set() } };
   /** Owner jobs by target, the later ones added. */
   const mergeOwners = (a: readonly QueuedOwner[], add: readonly QueuedOwner[]) => [...a, ...add.filter((q) => !a.some((o) => o.target === q.target))];
   /** Removes a formula's registered stop task (its owed after). */
@@ -381,11 +383,20 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
    */
   const recoverTo = async (p: PendingCheck, said: string) => {
     // A check no longer configured is dropped by the release phase under the sweep lock: a save of this run's snapshot here, before that lock, could cover a newer record of a run of the old config.
-    if (!findCheck(cfg.releaseChecks, p.formula)) return;
+    // Its installed version is still read, in memory only, so the stale-keg scan sees the previous keg and an owner still on it is restarted before the record is dropped.
+    const removed = !findCheck(cfg.releaseChecks, p.formula);
     try {
       // An upgrade that changed nothing is never taken for one by a later version change.
       if (!p.to && !p.ended && p.from && !p.unchanged) {
         const v = await brewView(rcEnv.exec, cfg.brew, p.full, kegDirFor(rcEnv));
+        if (removed) {
+          // The opt link alone, as the live built-in check reads it: brew's `current` falls back to linked_keg or the one installed keg when the link cannot be read, and a version
+          // inferred from that would retire a keg still wanted and drop the record. An unread (or bad) link keeps the record, flagged.
+          if (v?.optState === "ok" && v.opt) {
+            if (v.opt !== p.from) p.to = v.opt;
+          } else rcReadFailed.add(p.formula);
+          return;
+        }
         // The tailscale check reads the version from the opt link alone: brew's fallback links never name it (adoptInstalled).
         if (findCheck(cfg.releaseChecks, p.full)?.builtin) await adoptInstalled(rcEnv, p, v, () => savePending(rcEnv, p));
         else if (v?.current && v.current !== p.from) p.to = v.current;
@@ -396,6 +407,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
         }
       }
     } catch (e) {
+      rcReadFailed.add(p.formula);
       log.push(`  WARNING: release check ${p.formula}: its record could not be updated (${e instanceof Error ? e.message : String(e)})`);
     }
   };
@@ -409,7 +421,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   // version. Every other keg of its rack is one they must leave (the previous one, any older retained
   // one, the removed candidate).
   const expectedKeg = (p: PendingCheck) => join(p.rack, p.rolledBack ? p.from : p.to!);
-  const releaseRacks = () => new Map([...rcPending.values()].filter((p) => p.to && p.from && p.rack && !p.ended).map((p) => [p.rack, expectedKeg(p)] as const));
+  const releaseRacks = () => new Map([...rcPending].filter(([key, p]) => p.to && p.from && p.rack && !p.ended && !st.rcLatched.has(key)).map(([, p]) => [p.rack, expectedKeg(p)] as const));
   /** A keg of the record's rack other than the one its owners must run. */
   const retiredFor = (p: PendingCheck, keg: string) => dirname(keg) === p.rack && keg !== expectedKeg(p);
   /** Gated formulae outdated (held ones too) or not installed this run: an upgrade that depends on one waits. */
@@ -424,7 +436,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const record = makeRunRecord({ fs, stateDir: cfg.stateDir, host, now, stamp, dryRun, log });
   const rt: RunCtx = {
     opts, cfg, fs, exec, dryRun, now, host, r, tb, log, stamp, b, brewHeld, brewHeldBase, record, x, notify, step, tbEnv, tbOpts, brewFailed, quarantined, installEnv,
-    rcEnv, rcPending, rcBroken, rcThisRun, rcUnchecked, rcJobs, mergeOwners, rcStopOff, stoppingNow, afterOwed, oweAfter, expectedKeg, retiredFor, gatedOutdated, sweepGated, sweepLock,
+    rcEnv, rcPending, rcBroken, rcThisRun, rcUnchecked, rcJobs, rcRemovedJobs, rcReadFailed, mergeOwners, rcStopOff, stoppingNow, afterOwed, oweAfter, expectedKeg, retiredFor, gatedOutdated, sweepGated, sweepLock,
     ownerLock, clock, restartOpts, waiterEnv, kegEnv, ownerHanded, helperRunning, track, recoverTo, releaseRacks, npmFailed, st,
   };
 

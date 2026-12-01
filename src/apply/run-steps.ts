@@ -8,19 +8,63 @@ import { MAS_NOT_CHECKED } from "./summary-text.ts";
 import { isoZone, writeLastRun } from "./last-run.ts";
 import { npmSection, type NpmRun } from "./npm.ts";
 import { ownerDir, queueOwners } from "./owner-waiter.ts";
-import { findCheck, savePending } from "./release-checks.ts";
+import { findCheck, loadPending, ownerPendingOf, pendingText, savePending } from "./release-checks.ts";
 import { handoff } from "./waiter.ts";
 import { assembleBrew } from "./run-brew.ts";
 import { PhaseTimeout, last, uniq, type ApplyResult, type RunCtx } from "./run-ctx.ts";
 
+/** An owner restart still ahead of a record: the one predicate of the early take, the removed-record lock term and the held owners. */
+const aheadOf = (p: Parameters<typeof ownerPendingOf>[0]) => ownerPendingOf(p) && !p.restoredOwnerRestarted;
+
 export async function staleKegStep(rt: RunCtx): Promise<void> {
-  const { opts, dryRun, host, log, b, notify, cfg, fs, rcEnv, rcPending, rcJobs, mergeOwners, kegEnv, recoverTo, releaseRacks, ownerHanded, helperRunning, waiterEnv, track, st } = rt;
+  const { opts, dryRun, host, log, b, notify, cfg, fs, rcEnv, rcPending, rcJobs, rcRemovedJobs, mergeOwners, kegEnv, recoverTo, releaseRacks, ownerHanded, helperRunning, waiterEnv, track, st } = rt;
   if (b.noBrew) return;
   // This run's upgrades whose installed version was not read right after them.
   if (!dryRun) for (const p of rcPending.values()) await recoverTo(p, "the upgrade installed");
+  // A config that no longer lists tailscale takes no sweep lock at the start: a tailscale record of a check it dropped with an owner restart ahead is decided under the lock all the same, so the lock is taken here, before the scan
+  // (not for an ended, unchanged or no-from record, or one whose owners were restarted, and not when brew did not run: this step returns first). Released with the one taken at the start, in applyHost's finally.
+  // Taken: the scan restarts its owners and the record is dropped under the lock; not taken: the scan only reports and the record is kept, flagged.
+  if (!dryRun && rt.sweepLock.held === undefined && [...rcPending.values()].some((p) => !findCheck(cfg.releaseChecks, p.formula) && p.rack && basename(p.rack) === "tailscale" && aheadOf(p))) {
+    let took = false;
+    try {
+      rt.sweepLock.held = await rt.ownerLock.take(rt.sweepLock.path);
+      took = rt.sweepLock.held;
+      if (!rt.sweepLock.held) rt.sweepLock.why = "another run of this host holds the sweep lock";
+      else {
+        // The records were read before this take: a run of the old config that finished a rollback and released the lock in between left the record changed, and a scan
+        // on the version this run recovered would treat a restored keg as retired. Each is read again (the same `only` load as the release phase); any change, or a
+        // record that cannot be read now, makes this run report only (the lock is let go, the scan restarts and hands off nothing, and the release phase compares
+        // against the record this run read, so it keeps the changed one, flagged).
+        let changed = false;
+        for (const [f, p] of [...rcPending]) {
+          if (findCheck(cfg.releaseChecks, p.formula) || !p.rack || basename(p.rack) !== "tailscale" || !aheadOf(p)) continue;
+          const broken: string[] = [];
+          const now = (await loadPending(rcEnv, [], broken, [f], p.formula)).find((q) => q.formula === p.formula);
+          // The record this run read stays the one the release phase compares against under the lock, so a changed one is kept there and flagged.
+          if (broken.includes(f) || !now || pendingText(now) !== pendingText(p)) {
+            changed = true;
+            // for the whole run, even if the original bytes are visible again; the reason is the one the release phase gives
+            rt.st.rcLatched.set(f, broken.includes(f) ? "its record cannot be read now" : !now ? "its record is gone" : "its record changed since this run read it");
+          }
+        }
+        if (changed) {
+          await rt.ownerLock.release(rt.sweepLock.path).catch(() => undefined);
+          rt.sweepLock.held = false;
+          rt.sweepLock.why = "a record changed between this run's read and the take of the sweep lock";
+        }
+      }
+    } catch (e) {
+      // A throw after the take returned true (the reread): the lock is let go before `held` is cleared.
+      if (took) await rt.ownerLock.release(rt.sweepLock.path).catch(() => undefined);
+      rt.sweepLock.held = false;
+      rt.sweepLock.why = `the sweep lock could not be taken (${e instanceof Error ? e.message : String(e)})`;
+    }
+  }
   const racks = releaseRacks();
   const retired = (keg: string) => racks.has(dirname(keg)) && racks.get(dirname(keg)) !== keg;
+  const scanOut: { clean?: boolean } = {};
   const s = await staleKegCheck(kegEnv, {
+    scanOut,
     brew: cfg.brew, lsof: cfg.lsof, dryRun, host, logFile: cfg.logFile, notify,
     deferred: cfg.deferred.map((d) => d.name),
     // Handed to the service that matched, never to another one.
@@ -43,7 +87,17 @@ export async function staleKegStep(rt: RunCtx): Promise<void> {
     ownerBusy: st.owners.busy,
     // A release check's owner restarts inline (its check runs after it), never through the waiter.
     queueOwners: async (items) => {
-      const mine = items.filter((q) => retired(q.keg));
+      // A check no longer configured is never checked: its holders go as main sends them (a retired keg inline, where nothing checks it; any other to the waiter), except those held below.
+      const gone = (q: { keg: string }) => { const f = basename(dirname(q.keg)); return rcPending.has(f) && !findCheck(cfg.releaseChecks, f); };
+      // Held, not queued: an owner of a removed check whose record still has an owner restart ahead. A removed check's record with nothing ahead (ended, unchanged, restart done) is
+      // dropped with no queue, so its holders go the way main sends them: inline when retired of a configured check, else to the waiter.
+      const removed = (q: { keg: string }) => { if (!gone(q)) return false; const p = rcPending.get(basename(dirname(q.keg)))!; return aheadOf(p); };
+      const mine = items.filter((q) => retired(q.keg) && !removed(q));
+      // Every owner of a removed check is held, not queued, whatever the scan made of its keg (a rack not retired, a keg already gone): they are queued by the release phase only once the record is removed under the sweep lock (a run that did not keep the lock must not restart what an old-config run still owns).
+      for (const q of items.filter(removed)) {
+        const f = basename(dirname(q.keg));
+        rcRemovedJobs.set(f, mergeOwners(rcRemovedJobs.get(f) ?? [], [q]));
+      }
       for (const q of mine) {
         const f = basename(dirname(q.keg));
         rcJobs.set(f, [...(rcJobs.get(f) ?? []), q]);
@@ -57,12 +111,14 @@ export async function staleKegStep(rt: RunCtx): Promise<void> {
       }
       // A target a release check restarts inline is never also the waiter's, whatever other kegs it maps.
       const inline = new Set(mine.map((q) => q.target));
-      const rest = items.filter((q) => !retired(q.keg) && !inline.has(q.target));
+      const heldTargets = new Set(items.filter(removed).map((q) => q.target));
+      const rest = items.filter((q) => !retired(q.keg) && !removed(q) && !inline.has(q.target) && !heldTargets.has(q.target));
       // A waiter started now would hold its lock through the release checks' inline restarts.
       // Nor beside a restart process still running as root (a helper past its bound): its start waits for the end of the release checks section, which checks again.
       const rootRunning = [...(helperRunning?.values() ?? [])].some((pid) => groupAlive(pid));
       const later = rest.length && ([...rcPending.values()].some((p) => !p.ended) || rootRunning);
       let n = await queueOwners(fs, ownerDir(cfg.stateDir), rest, later ? undefined : opts.ownerWaiterArgv, join(cfg.stateDir, "restart.log"));
+      if (n.startsWith("owner restart waiter started")) st.waiterStarted = true;
       if (later && !n.includes("could not queue")) {
         st.waiterDeferred = rest.map((q) => q.label).join(" ");
         n = `owner restart waiter deferred to the end of the release checks for ${st.waiterDeferred} (started there unless a restart process is still running as root)`;
@@ -73,14 +129,18 @@ export async function staleKegStep(rt: RunCtx): Promise<void> {
     // Only what brew upgraded unchecked this run, whatever came after (a planned one held or failed is an ordinary package).
     leavePkgs: new Set([...rt.rcUnchecked].filter(([, u]) => u.ran).map(([f]) => f)),
     // A run without the sweep lock leaves the risky packages to the run that has it (their owners are its to restart or roll back).
-    lockedPkgs: new Set(rt.sweepLock.held === false ? cfg.riskyKeepPrevious.map(last) : []),
+    // The sweep lock guards tailscale's records: a record of it whose check the config dropped is another run's to decide when this run does not hold the lock (a run with no lock listed for it never has it).
+    protectedRacks: new Set([...rt.st.rcLatched.keys()].map((f) => rcPending.get(f)?.rack).filter((r): r is string => !!r)),
+    lockedPkgs: new Set([...(rt.sweepLock.held === false ? cfg.riskyKeepPrevious.map(last) : []), ...(rt.sweepLock.held !== true ? [...rcPending.values()].filter((p) => !findCheck(cfg.releaseChecks, p.formula) && p.rack && basename(p.rack) === "tailscale" && aheadOf(p)).map((p) => basename(p.rack)) : [])]),
     trackStuck: (still) => track("stale-keg", still) ?? [],
     log,
   });
   b.staleNote = s.note;
-  st.rcScanned = s.scanned !== false;
+  // A scan that was not complete while a rack is latched is no scan: the release phase decides nothing from it (a second record or a configured check would queue owners it could not see).
+  st.rcScanned = s.scanned !== false && !(rt.st.rcLatched.size && scanOut.clean === false);
   if (st.rcScanned) st.rcScannedRacks = racks;
   st.rcUnresolved = s.unresolved;
+  st.rcReported = s.reported ?? new Set();
 }
 
 /** The npm phase; its status text, "" when the step stopped before it could say. */
