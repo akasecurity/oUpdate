@@ -38,7 +38,8 @@ jobs:
           sudo ln -sfn "$(command -v bun)" /usr/local/bin/bun
           echo /usr/local/bin >> "$GITHUB_PATH"
       # One third of the test files per job: the single job was 24 to 25 minutes of a 30 minute limit.
-      - run: bun test --shard=${{ matrix.shard }}/3
+      # The same per-test timeout as `bun run test`: the 5 s default fails slow-runner rows that pass in under 2 s locally.
+      - run: bun test --timeout 30000 --shard=${{ matrix.shard }}/3
 
   # The one status the pull request waits on, under the name it always had.
   check:
