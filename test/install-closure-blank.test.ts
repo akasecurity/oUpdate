@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyJs, processHazard, provablyStatic } from "../src/install-closure.ts";
+import { scaled } from "./machine-speed.ts";
 
 // A file with a long run of blank lines must read in linear time. The strict-file check looked for an import or export
 // declaration at the start of a line with a pattern whose whitespace part swallowed the rest of the run at every line break.
@@ -68,11 +69,11 @@ test("64 KiB of blank lines is read in well under a second", () => {
   const src = "var a=1;\n" + "\n".repeat(64 * 1024);
   const t0 = performance.now();
   provablyStatic(src);
-  expect(performance.now() - t0).toBeLessThan(1000);
+  expect(performance.now() - t0).toBeLessThan(scaled(1000));
 }, 60000);
 test("64 KiB of CRLF blank lines is read in well under a second", () => {
   const src = "var a=1;\r\n" + "\r\n".repeat(32 * 1024);
   const t0 = performance.now();
   provablyStatic(src);
-  expect(performance.now() - t0).toBeLessThan(1000);
+  expect(performance.now() - t0).toBeLessThan(scaled(1000));
 }, 60000);

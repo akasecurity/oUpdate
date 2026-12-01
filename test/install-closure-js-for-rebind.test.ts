@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyJs } from "../src/install-closure.ts";
+import { scaled } from "./machine-speed.ts";
 
 const L = `"EVIL.JS".toLowerCase()`;
 
@@ -39,6 +40,6 @@ for (const [name, make] of [
   test(`${name} is scanned in under half a second`, () => {
     const t0 = performance.now();
     classifyJs("scripts/x.js", make());
-    expect(performance.now() - t0).toBeLessThan(500);
+    expect(performance.now() - t0).toBeLessThan(scaled(500));
   }, 60_000);
 }

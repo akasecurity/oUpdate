@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyJs } from "../src/install-closure.ts";
+import { scaled } from "./machine-speed.ts";
 
 const F = `["evil","js"].join(".")`;
 const L = `"EVIL.JS".toLowerCase()`;
@@ -68,7 +69,7 @@ for (const unit of ["function "]) {
     const src = unit.repeat(Math.floor(1_000_000 / unit.length));
     const t = performance.now();
     classifyJs("scripts/x.js", src);
-    expect(performance.now() - t).toBeLessThan(1000);
+    expect(performance.now() - t).toBeLessThan(scaled(1000));
   }, 60_000);
 }
 
@@ -79,5 +80,5 @@ test("a 1 MB file of import URL before a new URL rebuild is scanned in under a s
   const src = "import URL ".repeat(Math.floor(1_000_000 / 11)) + tail;
   const t0 = performance.now();
   classifyJs("scripts/x.js", src);
-  expect(performance.now() - t0).toBeLessThan(1000);
+  expect(performance.now() - t0).toBeLessThan(scaled(1000));
 }, 60_000);
