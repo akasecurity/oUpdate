@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyJs, processHazard, provablyStatic } from "../src/install-closure.ts";
+import { scaled } from "./machine-speed.ts";
 
 // The kind of a { after a ) depends on the ( that closes it. That ( is found once per file, not by a walk back from every
 // brace, so nested groups before braces read in linear time and the verdicts stay what the walk back gave.
@@ -95,7 +96,7 @@ const fastest = (src: string, run: (s: string) => unknown, pad: number): number 
   Math.min(time(src + " ".repeat(pad), run), time(src + " ".repeat(pad + 1), run));
 for (const [name, make] of SHAPES) {
   test(`128 KiB of ${name} reads in under 1 s`, () => {
-    expect(time(make(128 * 1024), (s) => classifyJs("pkg/lib/x.js", s))).toBeLessThan(1000);
+    expect(time(make(128 * 1024), (s) => classifyJs("pkg/lib/x.js", s))).toBeLessThan(scaled(1000));
   });
   test(`8 MB of ${name} reads in under 20 s`, () => {
     expect(fastest(make(8 * 1024 * 1024), (s) => classifyJs("pkg/lib/x.js", s), 0)).toBeLessThan(20000);

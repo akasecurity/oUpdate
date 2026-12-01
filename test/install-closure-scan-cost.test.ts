@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import * as closure from "../src/install-closure.ts";
+import { scaled } from "./machine-speed.ts";
 
 const { classifyJs } = closure;
 // The index work is counted where the scan has the counter; a scan without it reads as no index work, so those rows are guards there.
@@ -98,7 +99,7 @@ describe("JS scan cost stays linear", () => {
   }, 240000);
   test("a Function body that is not one plain string is read in linear time (a run of escaped quotes, 1 MB)", () => {
     // The scan of a 1 MB body of escaped quotes ends in well under a second (2.3 s when each quote started its own regex run).
-    expect(time("new Function('p', `${a}'" + fill("\\'", 1 << 20) + "`);").took).toBeLessThan(1000);
+    expect(time("new Function('p', `${a}'" + fill("\\'", 1 << 20) + "`);").took).toBeLessThan(scaled(1000));
     expect(growth((bytes) => "new Function('p', a + '" + fill("\\'", bytes) + "');", 256 * 1024)).toBeLessThan(LIMIT);
     expect(growth((bytes) => "new Function('p', a + `" + fill("\\\\\\`", bytes) + "`);", 256 * 1024)).toBeLessThan(LIMIT);
     expect(growth((bytes) => "x = { " + fill("'a', \"b\", ", bytes) + "e: Object.values(require.cache)[0] }; y(1);", 24 * 1024)).toBeLessThan(LIMIT);
