@@ -5672,7 +5672,11 @@ function widenJsScan(ctx: Ctx, key: string, text: string): void {
   writeSpawn = false;
   const tier = classifyJs(key, text);
   // A whole-package tier that only the index read added leaves the write-and-spawn record as it was: main's files still come out.
-  const ws = writeSpawn && (!tier.all || indexOnlyAll);
+  // The replay of an unresolved line reads with noWiden: widenEvery adds nothing there, so the writer's own record is all it leaves, and it stays whatever holds the package.
+  // Both are taken before any recursive read: a literal this file names is classified by the same entry, which resets the flags of the last read.
+  const ws = writeSpawn && (!tier.all || indexOnlyAll || heldAll || inLoose);
+  // A file held whole by a hold of this change keeps both records whatever the early exits of that hold left unread: the self-run comparison must not depend on what a later hold overwrote.
+  const looseAll = tier.all && (inLoose || heldAll);
   if (tier.all) widenEvery(ctx);
   else {
     if (tier.pkg) widenPackage(ctx, tier.tests, tier.flows);
@@ -5684,8 +5688,11 @@ function widenJsScan(ctx: Ctx, key: string, text: string): void {
   addNative(ctx);
   addScannedLiterals(ctx);
   if (tier.late && !tier.all) widenEveryLate(ctx);
+  // The replay adds no file to the reach for a whole-package tier, so the late record (docs included) is made here, as the written-argument tier makes it.
+  // (A file that is no writer has it too: the written-argument tier is read only when nothing held the package first.)
+  if (looseAll) widenEveryLate(ctx);
   // widenEvery and noteWriteSpawn touch separate state (noteWriteSpawn reads no ctx.files), so their order does not matter.
-  if (ws || (tier.late && !tier.all)) (ctx.wsWriters ??= new Set<string>()).add(key);
+  if (ws || looseAll || (tier.late && !tier.all)) (ctx.wsWriters ??= new Set<string>()).add(key);
   if (ws) noteWriteSpawn(ctx);
 }
 
@@ -6628,12 +6635,149 @@ function budgeted<T>(len: number, run: () => T, closed: () => T): T {
 }
 export function classifyJs(fromKey: string, source: string): JsTier {
   indexOnlyAll = false;
-  return budgeted(source.length, () => classifyJsScan(fromKey, source), () => ({ all: true, pkg: true, tests: true, flows: true, same: false, dirs: [], lits: [] }));
+  heldAll = false;
+  return budgeted(source.length, () => classifyJsScan(fromKey, source), () => {
+    heldAll = true;
+    return { all: true, pkg: true, tests: true, flows: true, same: false, dirs: [], lits: [] };
+  });
 }
 // The answer of the write-and-spawn test for the file classifyJs read last (it is read right after the call, in widenJsScan).
 let writeSpawn = false;
 // The last classifyJs held the whole package only because of the index read.
 let indexOnlyAll = false;
+// The last classifyJs held the whole package by a hold this change added (a rebound __dirname, a `with` block, a part no rule names, the late widening of an unheld file, a scan budget trip): the file's write-and-spawn record stays, as for a file the whole-package tier did not hold. A hold main had (an unbounded read, a folded runner, a load, the late record, the index read) leaves it as it was.
+let heldAll = false;
+// The rebuild forms of the module mode: fileURLToPath(import.meta.url), dirname of it, new URL(".", import.meta.url) (and its .pathname).
+// Groups: 1 receiver of dirname, 2 dirname, 3 receiver of fileURLToPath, 4 fileURLToPath.
+const DIR_REBUILD = /^(?:(?:([\w$]+)\s*\.\s*)?(dirname)\s*\(\s*)?(?:(?:([\w$]+)\s*\.\s*)?(fileURLToPath)\s*\(\s*import\s*\.\s*meta\s*\.\s*url\s*\)|new\s+URL\s*\(\s*(["'])(?:\.\/?)?\5\s*,\s*import\s*\.\s*meta\s*\.\s*url\s*\)(?:\s*\.\s*pathname)?)\s*\)?$/;
+// Whether `rhs` is one of those forms with its names taken from node:path and node:url (a local object named like them is not).
+// What one text's reads share across the assignments: the code the shadow tests read, and each verdict by its name and module.
+type DirCache = { rest?: string; verdict: Map<string, boolean> };
+function dirRebuild(rhs: string, text: string, cache: DirCache = { verdict: new Map() }, plain = true): boolean {
+  if (plain && /^import\s*\.\s*meta\s*\.\s*(?:dirname|filename)$/.test(rhs)) return true; // the runtime's own values (a compound write of one is no rebuild)
+  const m = DIR_REBUILD.exec(rhs);
+  if (!m) return false;
+  const key = rhs.replace(/\s+/g, ""); // spacing makes no other form
+  const seen = cache.verdict.get(key);
+  if (seen !== undefined) return seen;
+  // A new form reads the text again: it is charged the text, so a file of many distinct forms (spacing, aliases) trips the budget and is held.
+  jsStep(text.length);
+  const verdict = dirRebuildRead(rhs, m, text, cache);
+  cache.verdict.set(key, verdict);
+  return verdict;
+}
+function dirRebuildRead(rhs: string, m: RegExpExecArray, text: string, cache: DirCache): boolean {
+  const spec = (mod: string) => `["'](?:node:)?${mod}(?:\\/posix)?["']`;
+  const BOTH = `(?:${spec("path")}|${spec("url")})`;
+  // The code the shadow tests read: the import statements and the require destructures and later declarators of node:path and node:url (which bind
+  // the names being checked) cut out. A destructure or declarator of any other module stays in, and counts as a second meaning.
+  const rest = (cache.rest ??= text
+    .replace(/\bimport\b[^;"']{0,300}?\bfrom\s*["'][^"']*["']/g, " ")
+    .replace(new RegExp(`\\b(?:const|let|var)\\s*\\{[^{}]{0,300}\\}\\s*=\\s*require\\(\\s*${BOTH}\\s*\\)`, "g"), " ")
+    .replace(new RegExp(`,\\s*[\\w$]+\\s*=\\s*require\\(\\s*${BOTH}\\s*\\)`, "g"), " "));
+  // A name given a second meaning in the file: a function or class of it, a declaration of it (beyond the binding of the module itself, cut out
+  // by `own`), a parameter, a destructure, a write to one of its members (`path.dirname = ...`).
+  const once = (key: string, read: () => boolean): boolean => {
+    const kept = cache.verdict.get(key);
+    if (kept !== undefined) return kept;
+    const r = read();
+    cache.verdict.set(key, r);
+    return r;
+  };
+  const shadowed = (name: string, mod?: string): boolean => once(`s ${name} ${mod ?? ""}`, () => shadowedRead(name, mod));
+  const shadowedRead = (name: string, mod?: string): boolean => {
+    const code = mod
+      ? rest.replace(new RegExp(`\\b(?:const|let|var)\\s+${name}\\s*=\\s*require\\(\\s*${spec(mod)}\\s*\\)`, "g"), " ")
+      : rest;
+    return (
+      new RegExp(`\\b(?:function|class)\\s+${name}\\b`).test(code) ||
+      new RegExp(`\\b(?:const|let|var)\\s+${name}\\b`).test(code) ||
+      new RegExp(`[(,]\\s*${name}\\s*(?:[,)=]|=>)|(?<![\\w$.])${name}\\s*=>|\\b(?:const|let|var)\\s*[\\[{][^;=]{0,200}\\b${name}\\b|(?<![\\w$.])catch\\s*\\([^)]{0,200}\\b${name}\\b`).test(code) ||
+      new RegExp(`(?<![\\w$.])${name}\\s*(?:\\.\\s*[\\w$]+|\\[[^\\]]{0,80}\\])\\s*(?:[-+*/%&|^]|\\*\\*|<<|>>>?|&&|\\|\\||\\?\\?)?=(?!=)`).test(code)
+    );
+  };
+  // The module bound to a name by its own spelling: `const n = require("mod")` (also a later declarator), `import n from "mod"`, `import * as n from
+  // "mod"`, `import d, * as n from "mod"`.
+  const bound = (name: string, mod: string): boolean => once(`b ${name} ${mod}`, () => boundRead(name, mod));
+  const boundRead = (name: string, mod: string): boolean =>
+    !shadowed(name, mod) &&
+    new RegExp(
+      `\\b(?:const|let|var)\\s+(?:[^;]{0,300}?,\\s*)?${name}\\s*=\\s*require\\(\\s*${spec(mod)}\\s*\\)|\\bimport\\s+(?:[\\w$]+\\s*,\\s*)?(?:\\*\\s*as\\s+)?${name}\\s*(?:,\\s*\\{[^{}]*\\}\\s*)?from\\s*${spec(mod)}`,
+    ).test(text);
+  // The name itself imported from the module by that spelling (not `x as name`, not `name as y`): the element of the braces is the name alone.
+  const member = (name: string, mod: string): boolean => once(`m ${name} ${mod}`, () => memberRead(name, mod));
+  const memberRead = (name: string, mod: string): boolean => {
+    if (shadowed(name)) return false;
+    const re = new RegExp(
+      `\\bimport\\s*\\{([^{}]*)\\}\\s*from\\s*${spec(mod)}|\\bimport\\s+[\\w$]+\\s*,\\s*\\{([^{}]*)\\}\\s*from\\s*${spec(mod)}|\\b(?:const|let|var)\\s*\\{([^{}]*)\\}\\s*=\\s*require\\(\\s*${spec(mod)}\\s*\\)`,
+      "g",
+    );
+    for (const x of text.matchAll(re)) if ((x[1] ?? x[2] ?? x[3] ?? "").split(",").some((part) => part.trim() === name)) return true;
+    return false;
+  };
+  if (m[2] && !(m[1] ? bound(m[1], "path") : member("dirname", "path"))) return false;
+  if (m[4] && !(m[3] ? bound(m[3], "url") : member("fileURLToPath", "url"))) return false;
+  if (/\bnew\s+URL\b/.test(rhs) && once("u", () => shadowed("URL") || /\bimport\s+(?:[\w$]+\s*,\s*)?(?:\*\s*as\s+URL\b|URL\b|\{[^{}]{0,300}\bURL\b[^{}]{0,300}\})/.test(text))) return false;
+  return true;
+}
+// __dirname or __filename bound by the file itself: an assignment or declaration (but for the exact rebuild forms), a parameter, a destructure, a
+// for head, an import, a function or class of that name. Each is a value the runtime did not give.
+// A `function` keyword whose parameter list holds __dirname or __filename. Each keyword is read over a bounded span (no read to the end of the text
+// from every one of them); a keyword whose span is not found within the bound, or whose parameter list is not closed within it, holds the file when
+// the name appears anywhere after it (fails closed).
+function functionParamBinds(text: string): boolean {
+  // Function heads are read on the code with strings, templates and regular expressions blanked by the scan itself (a regex over the kept text
+  // read an apostrophe inside a template or a regular expression as a string start): the word in a string is no head. A text it cannot read stays as it is.
+  const lastName = Math.max(text.lastIndexOf("__dirname"), text.lastIndexOf("__filename"));
+  if (lastName < 0) return false;
+  if (!/\bfunction\b/.test(text)) return false;
+  text = codeOnly(text, [], false) ?? text; // read only when a name and a function keyword are both there (it is a scan of its own)
+  const lastBlank = Math.max(text.lastIndexOf("__dirname"), text.lastIndexOf("__filename")); // positions of the blanked code
+  if (lastBlank < 0) return false;
+  const toOpen = /[^(]{0,200}\(/y;
+  for (const m of text.matchAll(/\bfunction\b/g)) {
+    const at = (m.index ?? 0) + 8;
+    if (at > lastBlank) break;
+    toOpen.lastIndex = at;
+    const o = toOpen.exec(text);
+    if (!o) return true;
+    const open = at + o[0].length - 1;
+    const stack: string[] = [];
+    let k = open;
+    const cap = Math.min(text.length, open + 500);
+    for (; k < cap; k++) {
+      const c = text[k]!;
+      if (c === '"' || c === "'" || c === "`" || (c === "/" && readerSlashRegex(text, k))) k = literalEnd(text, k);
+      else if (c === "(" || c === "[" || c === "{") stack.push(c === "(" ? ")" : c === "[" ? "]" : "}");
+      else if (c === ")" || c === "]" || c === "}") {
+        if (stack.pop() !== c) return true; // a mismatched closer is a misread: hold when the name follows
+        if (stack.length === 0) break;
+      }
+    }
+    if (k >= cap && cap < text.length) return true;
+    if (/(?<![\w$.])__(?:dirname|filename)(?![\w$])/.test(text.slice(open, k))) return true;
+  }
+  return false;
+}
+function rebindsDirname(text: string): boolean {
+  const cache: DirCache = { verdict: new Map() };
+  for (const m of text.matchAll(/(?:\b(?:const|let|var)\s+|(?<![\w$.]))__(?:dirname|filename)\s*([-+*/%&|^]|\*\*|<<|>>>?|&&|\|\||\?\?)?=(?!=)([^;\n]*)/g)) {
+    if (!dirRebuild(m[2]!.trim().replace(/[,;]+$/, ""), text, cache, m[1] === undefined)) return true;
+  }
+  if (functionParamBinds(text)) return true;
+  const N = "__(?:dirname|filename)";
+  return [
+    new RegExp(`\\b(?:function|class)\\s+${N}\\b`),
+    new RegExp(`(?<![\\w$.])catch\\s*\\([^)]{0,200}\\b${N}\\b`), // a catch parameter, in a pattern too
+    new RegExp(`(?<![\\w$.])(?!(?:if|while|for|switch|with|catch|function)\\b)[A-Za-z_$][\\w$]*\\s*\\([^()]*\\b${N}\\b[^()]*\\)\\s*\\{`), // a parameter of a method
+    new RegExp(`\\([^()]*\\b${N}\\b[^()]*\\)\\s*=>`), // a parameter of an arrow
+    new RegExp(`(?<![\\w$.])${N}\\s*=>`),
+    new RegExp(`[\\[{][^{}\\[\\]=;]*\\b${N}\\b[^{}\\[\\]=;]*[\\]}]\\s*=(?!=)`), // a destructure
+    new RegExp(`\\b(?:const|let|var)\\s*[\\[{][^;=]*\\b${N}\\b`),
+    new RegExp(`\\bfor\\b\\s*(?:await\\s*)?\\([^;)]*?\\b${N}\\b[^;)]*?\\s(?:of|in)(?![\\w$])`), // a for head
+    new RegExp(`\\bimport\\b[^'";()]{0,300}?\\b${N}\\b[^'";()]{0,300}?\\bfrom\\b`),
+  ].some((re) => re.test(text));
+}
 function classifyJsScan(fromKey: string, source: string): JsTier {
   writeSpawn = false;
   const tier: JsTier = { all: false, pkg: false, tests: false, flows: false, same: false, dirs: [], lits: [] };
@@ -6642,11 +6786,29 @@ function classifyJsScan(fromKey: string, source: string): JsTier {
   const late = { all: false, wr: false };
   cls = { text, raw: source, ...pathNames(text), bind: new Map(), memo: new Map(), visiting: new Set(), steps: 0, defSteps: 0, fold: new Map(), foldSteps: 0 };
   try {
+    const unbounded = tier.all;
     classifyLoads(tier, fromKey, text);
+    // A path read this change resolves differently (the catch exclusion, the folded assignments) can hold the package where main's read held less: the file keeps its record.
+    if (tier.all && !unbounded) heldAll = true;
     // A command that runs a file named through a folded or decoded name can name any file, docs included.
     if (!tier.all && runnerFolds(text)) tier.all = true;
+    // __dirname or __filename bound by the file itself (anything but the import.meta.url rebuild) is no runtime value.
+    if (!tier.all && rebindsDirname(text)) {
+      tier.all = true;
+      heldAll = true;
+    }
+    // Inside `with (o)` any name, a runtime value and a run function included, can be o's property: the file is held whole. The comment-free text is read (strings kept): a
+    // comment between the keyword and the parenthesis hides nothing, and a comment that says "with (" holds nothing; the word in a string holds a file (an overcount).
+    if (!tier.all && /(?<![\w$.])with\s*\(/.test(text)) {
+      tier.all = true;
+      heldAll = true;
+    }
     // A load path or exec command with a part that is neither a literal nor a known runtime value can name any file.
-    if (!tier.all && constPartsWiden(text, late)) tier.all = true;
+    // The call runs also when the file is already held whole by a hold above: it sets the late record a written argument leaves, which the self-run comparison reads.
+    if (constPartsWiden(text, late) && !tier.all) {
+      tier.all = true;
+      heldAll = true;
+    }
   } finally {
     cls = undefined;
   }
@@ -6656,8 +6818,11 @@ function classifyJsScan(fromKey: string, source: string): JsTier {
     tier.tests = true;
     tier.flows = true;
   }
-  if (late.all) tier.all = true;
-  else if (late.wr) tier.late = true;
+  if (late.all) {
+    // The late widening is a hold of this change when nothing held the file whole before it (the nested reads of a run call's arguments are its own).
+    if (!tier.all) heldAll = true;
+    tier.all = true;
+  } else if (late.wr) tier.late = true;
   if (!tier.all && indexKeyUse(source)) {
     tier.all = true;
     indexOnlyAll = true;
@@ -7142,6 +7307,112 @@ function keepsOldStep(s: string, open: number, close: number): boolean {
   }
   return stack.length > 0;
 }
+// The text of the value that starts at `from`: up to a ; or newline, or a comma or closing bracket at depth 0, with ( [ { tracked and strings stepped over.
+// Whether a slash at s[i] opens a regular expression, for the value readers: after an operator or an opening bracket, or after one of the
+// keywords below; after `++` or `--`, a name, a number or a closing bracket it divides. A misread is caught by the readers' own bracket check.
+const REGEX_KEYWORDS = new Set(["return", "typeof", "case", "yield", "void", "delete", "in", "of", "instanceof", "do", "else", "new", "throw", "await", "default"]);
+function readerSlashRegex(s: string, i: number): boolean {
+  let b = i - 1;
+  while (b >= 0 && s[b]! <= " ") b--;
+  if (b < 0) return true;
+  const c = s[b]!;
+  if ((c === "+" || c === "-") && s[b - 1] === c) return false;
+  if (/[(,=:[!&|?{};+*%<>~^-]/.test(c)) return true;
+  if (!/[\w$]/.test(c)) return false;
+  let a = b;
+  while (a > 0 && /[\w$]/.test(s[a - 1]!)) a--;
+  return REGEX_KEYWORDS.has(s.slice(a, b + 1)) && s[a - 1] !== ".";
+}
+// The text with every string, template and regular-expression literal replaced by blanks (newlines kept), so positions are the text's own.
+function blankLiterals(text: string): string {
+  const out = text.split("");
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === "/") {
+      // A slash is blanked as a regular expression only when it surely is one: not after a closing brace or parenthesis (the ambiguous openers: a
+      // division there is the likelier read, and an unblanked regular expression holding `export {` overcounts, never undercounts), and only
+      // when a closing slash ends it on the same line. Anything else is a division: the line stays as it is.
+      let b = i - 1;
+      while (b >= 0 && text[b]! <= " ") b--;
+      if (b >= 0 && (text[b] === "}" || text[b] === ")")) continue;
+      if (!readerSlashRegex(text, i)) continue;
+      const e = literalEnd(text, i);
+      if (text[e] !== "/") continue;
+      for (let k = i; k <= e; k++) out[k] = " ";
+      i = e;
+    } else if (c === '"' || c === "'" || c === "`") {
+      const e = Math.min(literalEnd(text, i), text.length - 1);
+      for (let k = i; k <= e; k++) if (text[k] !== "\n") out[k] = " ";
+      i = e;
+    }
+  }
+  return out.join("");
+}
+// The end of the literal that starts at s[i]: a quoted string, a regular expression, or a template whose ${ } substitutions are read as code
+// (litEnd alone ends a template at its next backtick, wherever that is).
+function literalEnd(s: string, i: number): number {
+  if (s[i] !== "`") return litEnd(s, i);
+  for (let j = i + 1; j < s.length; j++) {
+    const c = s[j];
+    if (c === "\\") j++;
+    else if (c === "`") return j;
+    else if (c === "$" && s[j + 1] === "{") j = substitutionEnd(s, j + 1);
+  }
+  return s.length;
+}
+function substitutionEnd(s: string, open: number): number {
+  let d = 0;
+  for (let k = open; k < s.length; k++) {
+    const c = s[k];
+    if (c === '"' || c === "'" || c === "`" || (c === "/" && readerSlashRegex(s, k))) k = literalEnd(s, k);
+    else if (c === "{") d++;
+    else if (c === "}" && --d === 0) return k;
+  }
+  return s.length;
+}
+// undefined when the read reaches its cap: a cut value is not a whole one, and the caller holds the file.
+function memberValueText(text: string, from: number, reads: { left: number }, statement = false): string | undefined {
+  const stack: string[] = [];
+  let nextInk = -1;
+  // Every character looked at is debited from the scan's read budget as it is looked at (a literal's span and the blanks the newline lookahead crosses too), and the read stops
+  // before the next one when it is spent: values nest inside values, and a chain of them would read the same text over and over. A spent budget holds the file.
+  const cap = text.length;
+  let i = from;
+  let last = "";
+  for (; i < cap; i++) {
+    if (--reads.left < 0) return undefined;
+    const ch = text[i]!;
+    if (ch > " ") last = ch;
+    if (ch === '"' || ch === "'" || ch === "`" || (ch === "/" && readerSlashRegex(text, i))) {
+      const e = literalEnd(text, i);
+      reads.left -= e - i;
+      if (reads.left < 0) return undefined;
+      i = e;
+    } else if (ch === "(" || ch === "[" || ch === "{") stack.push(ch === "(" ? ")" : ch === "[" ? "]" : "}");
+    else if (ch === ")" || ch === "]" || ch === "}") {
+      if (stack.length === 0) break;
+      // A closer that does not match the opener on top can only be a misread (a slash read as a division or a regular expression): hold.
+      if (stack.pop() !== ch) return undefined;
+    } else if (stack.length === 0 && ch === ";") break;
+    else if (stack.length === 0 && !statement && ch === ",") break;
+    else if (stack.length === 0 && ch === "\n") {
+      // An export statement goes on over a newline that follows an operator or a comma, or that precedes one: every declarator is read.
+      if (!statement) break;
+      if (/[+\-*/?:&|.,=(]/.test(last)) continue;
+      // The next character that is not blank, found once for a run of blank lines (a rescan from each newline is quadratic).
+      if (i >= nextInk) {
+        const start = i + 1;
+        nextInk = start;
+        while (nextInk < text.length && text[nextInk]! <= " ") nextInk++;
+        reads.left -= nextInk - start;
+        if (reads.left < 0) return undefined;
+      }
+      if (!/[=+\-*/%<>^&|?:.,(\[]/.test(text[nextInk] ?? ";")) break;
+    }
+  }
+  if (stack.length > 0) return undefined; // a bracket left open at the end of the text
+  return text.slice(from, i);
+}
 // `late.all` is set by a widening that main does not reach: the caller applies it once every later scan has run, so a scan that stops there (the
 // budget) stops as it does on main, and the file is held as a fault instead of released.
 function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boolean {
@@ -7161,7 +7432,10 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
   let xs3 = 0; // the work of the index scan, the alias walk and that read: never charged to `xs2`, which is the second read of the string defaults
   let widenStr = false; // the second read's own: what only it finds, read at the exit alone, so main's flag and counter stay as they were
   let poison = false;
-  const ids = (s: string): string[] => s.match(/[A-Za-z_$][\w$]*(?![\w$])(?!\s*:)/g) ?? []; // an object key is no binding
+  // A name that is not an object key (no binding). It starts at the start of an identifier: a start inside a long one retried every suffix of it (quadratic).
+  const ids = (s: string): string[] => s.match(/(?<![\w$])[A-Za-z_$][\w$]*(?![\w$])(?!\s*:)/g) ?? [];
+  // Every name of a value, a key before a colon included: in `x ? r : 0` the name before the colon is a branch, not a key.
+  const idsAny = (s: string): string[] => s.match(/(?<![\w$])[A-Za-z_$][\w$]*(?![\w$])/g) ?? [];
   const back = (close: number, cap: number): number => {
     let d = 0;
     for (let k = close; k >= 0 && close - k < cap; k--) {
@@ -7237,6 +7511,9 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
   names(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*=>/g, other, params);
   names(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?:\+\+|--|(?:\*\*|<<|>>>?|[-*/%&|^])=)/g, other);
   names(/(?:\+\+|--)\s*([A-Za-z_$][\w$]*)/g, other);
+  // A for-of or for-in head that assigns a name it does not declare.
+  // The blanks between the parentheses are each read by one `\s*` (two adjacent ones split a long run every way when the next token is not a name).
+  names(/\bfor\s*(?:await\s*)?\(\s*(?:\(\s*)*([A-Za-z_$][\w$]*)(?:\s*\))*\s+(?:of|in)(?![\w$])/g, other);
   // A name whose value is changed in place: an array pushed to, spliced or filled, written by index, or handed to a call that writes to it
   // (`args.push(x)`, `args[0] = x`, `Array.prototype.push.call(args, x)`, `Object.assign(o, x)`). Its literal value no longer tells what it holds.
   const MUT = "push|unshift|splice|fill|copyWithin";
@@ -7366,6 +7643,173 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
   names(new RegExp(`\\b(?:${RUN_FN})\\s*(?::|\\bas\\b)\\s*([A-Za-z_$][\\w$]*)`, "g"), runs);
   const RUN_END = new RegExp(`(?:^|[.\\s(\\["'\`])(?:${RUN_FN})["'\`\\]\\s]*\\)?$`);
   for (let r = 0; r < 3 && new RegExp(`\\b(?:${RUN_FN})\\b`).test(text); r++) for (const [k, list] of inits) if (list.some((x) => RUN_END.test(x) || runs.has(x))) runs.add(k);
+  // A run function stored on a member (`r.run = cp.execSync`, `r.go = run`) and called through it: the dotted path is a run name.
+  const runPaths = new Set<string>();
+  const valueReads = { left: 8 * text.length + 100000 }; // the characters the member and export value reads may cover together
+  // A value is a run function when any alternative of it at depth 0 is one: a name or member that ends in a run function, through parentheses,
+  // `||`, `??`, `&&`, a conditional or a comma list (any element, fail closed).
+  const runValue = (v: string, g: number): boolean => {
+    v = v.trim();
+    if (g > 6 || v === "") return false;
+    const parts: string[] = [];
+    let d = 0;
+    let from = 0;
+    for (let i = 0; i < v.length; i++) {
+      const c = v[i]!;
+      if (c === '"' || c === "'" || c === "`" || (c === "/" && readerSlashRegex(v, i))) i = literalEnd(v, i);
+      else if (c === "(" || c === "[" || c === "{") d++;
+      else if (c === ")" || c === "]" || c === "}") {
+        if (--d < 0) return true; // a depth below zero is a misread: fail closed
+      } else if (d === 0) {
+        const two = v.slice(i, i + 2);
+        if (two === "||" || two === "??" || two === "&&") (parts.push(v.slice(from, i)), (from = i + 2), i++);
+        else if (c === "," || c === ":" || (c === "?" && v[i + 1] !== ".")) (parts.push(v.slice(from, i)), (from = i + 1));
+      }
+    }
+    if (d !== 0) return true;
+    parts.push(v.slice(from));
+    if (parts.length > 1) return parts.some((x) => runValue(x, g + 1));
+    if (v.startsWith("(") && closeAt(v, 0) === v.length - 1) return runValue(v.slice(1, -1), g + 1);
+    return RUN_END.test(v) || runs.has(v);
+  };
+  // The chain starts at its first name: not inside a word, and not after a dot (blanks between the dot and the name allowed). A start inside a long run of `a . b .`
+  // is rejected by the lookbehind, so the run is read once; the lookahead for a name's first character comes first, so the lookbehind (which reads back over blanks) runs
+  // only where a name starts, not at every blank of a long run.
+  for (const m of text.matchAll(/(?=[A-Za-z_$])(?<![\w$])(?<!\.\s*)([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)+)\s*(?:\?\?|\|\||&&)?=(?![=>])/g)) {
+    // The value is a balanced expression: it ends at a ; newline, or a comma or closing bracket at depth 0. A parenthesized comma list
+    // `(0, cp.execSync)` is its last element.
+    const value = memberValueText(text, (m.index ?? 0) + m[0].length, valueReads);
+    if (value === undefined) return true;
+    // A value that names a run function or a name bound to one but is not itself one (an immediately invoked function that returns it, a call that picks it) is
+    // unresolved: the member is a run path all the same (fails closed).
+    if (runValue(value, 0) || ids(value).some((n) => RUN_NAME.test(n) || runs.has(n))) runPaths.add(m[1]!.replace(/\s+/g, ""));
+  }
+  // A holder alias (`const q = r; q.run(...)`): the path under the alias is a run path too. The paths are indexed by their root and carried along the alias edges (a name's
+  // aliases are the names it is given as a whole value) with a work counter, so many paths and many aliases are not crossed pair by pair; past the counter the file is held.
+  {
+    // An edge is bare when the alias is given the holder whole (`const q = r`); any other value or a pattern (`const { a: q } = r`, `const q = r.a`) may be a member of it,
+    // so its edge also carries every dot-tail of a suffix.
+    const aliasesOf = new Map<string, { k: string; bare: boolean }[]>();
+    const edge = (n: string, k: string, bare: boolean): void => void (aliasesOf.get(n) ?? aliasesOf.set(n, []).get(n)!).push({ k, bare });
+    if (runPaths.size > 0)
+      for (const [k, list] of inits)
+        for (const x of list) {
+          let t = x.trim();
+          while (t.startsWith("(") && t.endsWith(")")) t = t.slice(1, -1).trim();
+          const bare = /^[A-Za-z_$][\w$]*$/.test(t);
+          for (const n of new Set(idsAny(x))) if (n !== k) edge(n, k, bare && n === t); // a name that mentions another is over-counted as its alias
+        }
+    // `const [q] = [r]`, `const { a: q } = r`: each name bound by the pattern is over-counted as an alias of each name of the value (one line, bounded).
+    if (runPaths.size > 0)
+      for (const m of text.matchAll(/\b(?:const|let|var)\s*[\[{]([^\]}=;]{1,300})[\]}]\s*=(?![=>])([^;\n]{1,300})/g))
+        for (const k of new Set(idsAny(m[1]!))) for (const n of new Set(idsAny(m[2]!))) if (n !== k) edge(n, k, false);
+    let work = 100000 + 4 * text.length;
+    // Each (root, suffix) pair is queued once, when its path is first added, and only that pair is carried to the aliases of its root. A path is charged by its length before it is built.
+    const todo: [string, string][] = [...runPaths].map((rp) => { const root = rp.split(".")[0]!; return [root, rp.slice(root.length)]; });
+    while (todo.length > 0) {
+      const [root, suffix] = todo.pop()!;
+      for (const { k: alias, bare } of aliasesOf.get(root) ?? []) {
+        for (let from = 0; from >= 0; from = bare ? -1 : suffix.indexOf(".", from + 1)) {
+          work -= 1 + alias.length + suffix.length - from;
+          if (work < 0) return true;
+          const tail = from === 0 ? suffix : suffix.slice(from);
+          const path = alias + tail;
+          if (runPaths.has(path)) continue;
+          runPaths.add(path);
+          todo.push([alias, tail]);
+        }
+      }
+    }
+  }
+  // An export whose value is a run function, a holder of one, or the child_process module itself: an importer runs commands through a name this
+  // file's scan of the importer never sees. The names are the ones computed above (`runs`, `runPaths`) and the names bound to the module.
+  {
+    const CPMOD = /^require\(\s*["'](?:node:)?child_process["']\s*\)$/;
+    const heldNames = new Set<string>([...runs, ...RUN_FN.split("|")]);
+    for (const rp of runPaths) heldNames.add(rp.split(".")[0]!); // a holder with a run function on a member, exported whole
+    for (const [k, list] of inits) if (list.some((x) => CPMOD.test(x.trim()))) heldNames.add(k);
+    for (const m of text.matchAll(/\bimport\s+(?:\*\s+as\s+)?([A-Za-z_$][\w$]*)\s+from\s*["'](?:node:)?child_process["']/g)) heldNames.add(m[1]!);
+    // Import and export lists are read on the text with string, template and regular-expression literals blanked (the same length, so positions
+    // line up with `text`): the word `export {` in a string opens nothing. A closing brace is the first one after the opener; none at all, or an
+    // opener inside the previous list, is a misread and holds the file. The list itself and its `from "..."` are read from `text`, whatever the
+    // distance or the blanks between.
+    const code = /\b(?:export|import)\b/.test(text) && text.includes("{") ? blankLiterals(text) : text;
+    const FROM_SPEC = /\s*from\s*(["'])([^"']*)\1/y;
+    const lists = (re: RegExp): { m: RegExpMatchArray; list: string; from: string | undefined }[] | undefined => {
+      const found: { m: RegExpMatchArray; list: string; from: string | undefined }[] = [];
+      let close = -1;
+      for (const m of code.matchAll(re)) {
+        const end = (m.index ?? 0) + m[0].length;
+        let list = "";
+        let after = end;
+        if (m[0].endsWith("{")) {
+          if (end <= close) return undefined;
+          close = code.indexOf("}", end);
+          if (close < 0) return undefined;
+          list = text.slice(end, close);
+          after = close + 1;
+        }
+        FROM_SPEC.lastIndex = after;
+        found.push({ m, list, from: FROM_SPEC.exec(text)?.[2] });
+      }
+      return found;
+    };
+    const asNames = (list: string): void => {
+      for (const part of list.split(",")) {
+        const mm = /^\s*[\w$]+(?:\s+as\s+([\w$]+))?\s*$/.exec(part);
+        if (mm?.[1]) heldNames.add(mm[1]);
+      }
+    };
+    const CP_SPEC = /^(?:node:)?child_process$/;
+    const defaultNamed = lists(/\bimport\s+([A-Za-z_$][\w$]*)\s*,\s*(?:\*\s*as\s+([A-Za-z_$][\w$]*)|\{)/g);
+    const named = lists(/\bimport\s*\{/g);
+    const exported = lists(/\bexport\s*\{/g);
+    if (!defaultNamed || !named || !exported) return true;
+    for (const { m, list, from } of defaultNamed) {
+      if (from === undefined || !CP_SPEC.test(from)) continue;
+      heldNames.add(m[1]!);
+      if (m[2]) heldNames.add(m[2]);
+      asNames(list);
+    }
+    for (const { list, from } of named) if (from !== undefined && CP_SPEC.test(from)) asNames(list);
+    // Run paths by root, and the lengths of the roots: a value names a run path when one occurs in it as text (blanks stripped), found by looking up each position's slice of
+    // those lengths, not by a pass over every run path. Past the work counter the value is held.
+    const KEY = 16;
+    const byRootText = new Map<string, string[]>();
+    for (const rp of runPaths) { const root = rp.split(".")[0]!; const key = root.slice(0, KEY); (byRootText.get(key) ?? byRootText.set(key, []).get(key)!).push(rp); }
+    const keyLens = [...new Set([...byRootText.keys()].map((r) => r.length))];
+    let nwork = 200000 + 20 * text.length;
+    const names = (e: string): boolean => {
+      if (/child_process/.test(e) || idsAny(e).some((n) => heldNames.has(n))) return true;
+      if (runPaths.size === 0) return false;
+      const flat = e.replace(/\s+/g, ""); // once per value
+      for (let i = 0; i < flat.length; i++) {
+        nwork -= 1 + keyLens.length;
+        if (nwork < 0) return true;
+        for (const len of keyLens) {
+          const lst = byRootText.get(flat.slice(i, i + len));
+          if (!lst) continue;
+          // charged by what the comparison may read
+          for (const rp of lst) if ((nwork -= 1 + rp.length) < 0 || flat.startsWith(rp, i)) return true;
+        }
+      }
+      return false;
+    };
+    for (const { list, from } of exported) {
+      if (from !== undefined && CP_SPEC.test(from)) return true;
+      if (from !== undefined) continue; // a re-export from another module binds no name of this file
+      for (const part of list.split(",")) if (heldNames.has(part.trim().split(/\s+as\s+/)[0]!.trim())) return true;
+    }
+    for (const m of text.matchAll(/\bexport\s*\*\s*(?:as\s+[\w$]+\s*)?from\s*["'](?:node:)?child_process["']/g)) if (m) return true;
+    let readTo = 0; // the end of the last statement read: a match inside it was read with it
+    for (const m of text.matchAll(/(?:\bexport\s+default\s+|\bexport\s+(?:const|let|var)\s+|(?<![\w$.])(?:module\s*\.\s*)?exports\s*(?:\.\s*[\w$]+|\[[^\]]{0,80}\])?\s*=(?!=)\s*)/g)) {
+      const at = (m.index ?? 0) + m[0].length;
+      if (at < readTo) continue;
+      const v = memberValueText(text, at, valueReads, true);
+      if (v === undefined || names(v)) return true;
+      readTo = at + v.length;
+    }
+  }
   const loaders = new Set(loaderNames(text).filter((n) => /^[\w$]+$/.test(n)));
   // Whether src is made only of literals and the runtime values: a name counts when every value it is given does.
   let seen = new Map<string, boolean>();
@@ -7499,9 +7943,9 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
     const last = segs[segs.length - 1]!;
     const viaCall = segs.length > 1 && /^(?:call|apply|bind)$/.test(last);
     const name = viaCall ? segs[segs.length - 2]! : last;
-    const load = !dotted && (LOAD_CALLS.has(norm) || memberLoad(segs) || (loaders.has(segs[0]!) && (segs.length === 1 || (segs.length === 2 && last === "resolve"))));
+    const load = !dotted && (LOAD_CALLS.has(norm) || (viaCall && last !== "bind" && LOAD_CALLS.has(segs.slice(0, -1).join("."))) || memberLoad(segs) || (loaders.has(segs[0]!) && (segs.length === 1 || (segs.length === 2 && last === "resolve"))));
     const reflect = !dotted && norm === "Reflect.apply";
-    const run = RUN_NAME.test(name) || (!dotted && runs.has(name) && segs.length === (viaCall ? 2 : 1)) || reflect;
+    const run = RUN_NAME.test(name) || (!dotted && runs.has(name) && segs.length === (viaCall ? 2 : 1)) || (!dotted && runPaths.has((viaCall ? segs.slice(0, -1) : segs).join("."))) || reflect;
     if (!load && !run) {
       if (!cp || dotted || segs.length > 1 || loaders.has(norm) || pfns.has(norm) || c.mods.has(norm)) return false;
       let bad = notFn.get(norm);
@@ -7516,6 +7960,7 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
     // A load of one bare name that has no value here (require(x)) is left to the existing handling. A name some parameter list binds is not: `params` has
     // no scope, so `var n = <dynamic>; function g(n, q = 1) {} require(n)` read the load outside g as g's parameter and released it. A name with a
     // value here is read as a value (a parameter of the same name is also in `other`, so ok() does not take it as a constant).
+    if (load && viaCall) a = last === "apply" ? elems(a[1]).map((x) => x.trim()) : a.slice(1);
     if (load) return !(/^[A-Za-z_$][\w$]*$/.test(a[0] ?? "") && !inits.has(a[0]!)) && !ok(a[0] ?? "", 0);
     let fn = name;
     if (reflect) {
@@ -9332,7 +9777,7 @@ function nameEffectScan(fromKey: string, name: string, depth: number): JsEffect 
   const c = cls!;
   const n = name.replace(/\$/g, "\\$");
   // A name taken out of a structure or a loop (`const { p } = o`, `for (const p of list)`, `catch (p)`) is data the scan cannot follow.
-  if (new RegExp(`\\b(?:const|let|var)\\s*[{\\[][^;=]*?(?<![\\w$.])${n}(?![\\w$])[^;=]*?[}\\]]\\s*=|\\bfor\\s*\\(\\s*(?:const|let|var)\\s+${n}\\s+(?:of|in)\\b|\\bcatch\\s*\\(\\s*${n}\\s*\\)`).test(c.text)) return WIDE;
+  if (new RegExp(`\\b(?:const|let|var)\\s*[{\\[][^;=]*?(?<![\\w$.])${n}(?![\\w$])[^;=]*?[}\\]]\\s*=|\\bfor\\s*\\(\\s*(?:const|let|var)\\s+${n}\\s+(?:of|in)\\b|(?<![\\w$.])catch\\s*\\(\\s*${n}\\s*\\)`).test(c.text)) return WIDE;
   const effects = bindingsOf(name).map((init) => effectOf(fromKey, init, "", depth + 1));
   // A parameter that is also assigned still gets the arguments of its function's calls.
   const param = paramEffect(fromKey, name, depth);
