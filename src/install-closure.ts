@@ -7350,15 +7350,27 @@ function blankLiterals(text: string): string {
 }
 // The end of the literal that starts at s[i]: a quoted string, a regular expression, or a template whose ${ } substitutions are read as code
 // (litEnd alone ends a template at its next backtick, wherever that is).
+// A template inside a substitution inside a template nests the two readers into each other; past this many levels the scan stops as it does when its step
+// budget is spent (a counted fault, the file held), instead of running the stack out.
+const MAX_TEMPLATE_DEPTH = 100;
+let templateDepth = 0;
 function literalEnd(s: string, i: number): number {
   if (s[i] !== "`") return litEnd(s, i);
-  for (let j = i + 1; j < s.length; j++) {
-    const c = s[j];
-    if (c === "\\") j++;
-    else if (c === "`") return j;
-    else if (c === "$" && s[j + 1] === "{") j = substitutionEnd(s, j + 1);
+  if (++templateDepth > MAX_TEMPLATE_DEPTH) {
+    templateDepth = 0;
+    throw new ScanBudgetError("template nesting");
   }
-  return s.length;
+  try {
+    for (let j = i + 1; j < s.length; j++) {
+      const c = s[j];
+      if (c === "\\") j++;
+      else if (c === "`") return j;
+      else if (c === "$" && s[j + 1] === "{") j = substitutionEnd(s, j + 1);
+    }
+    return s.length;
+  } finally {
+    if (templateDepth > 0) templateDepth--;
+  }
 }
 function substitutionEnd(s: string, open: number): number {
   let d = 0;
