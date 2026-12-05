@@ -11299,6 +11299,8 @@ const COMMAND_STARTERS = new Set([...SHELL_STARTERS, "export", "cross-env"]);
 // command string (eval 'node ./x', cross-env-shell A=1 'node ./x').
 const DECLARE_WORDS = new Set(["export", "declare", "typeset", "local", "readonly"]);
 const STRING_RUNNERS = new Set(["eval", "cross-env-shell"]);
+// Commands that start no other process: a NODE_OPTIONS assignment in front of one reaches no node.
+const NON_SPAWNING = new Set(["echo", "printf", "true", "false", "pwd"]);
 // Where a segment's command is (words[at..end)): past assignments, the starters above, expansions (${prefix}) and the wrappers that run
 // the command after them (env, nohup, time, nice, timeout ... named by path too, /usr/bin/env, with their options). A NODE_OPTIONS
 // assignment on the way is pushed to `options`; env -C dir is `dir` (a Dir); env -S 'cmd' is `split`: the string and the words after
@@ -14169,6 +14171,7 @@ function runBody(ctx: Ctx, body: string, carry?: HotLookup): void {
     read.add(key);
   }
   noteClasses(ctx, body);
+  noteFunctions(body);
   if (ctx.depth >= DEPTH) {
     ctx.widenInert = true;
     widenAll(ctx);
@@ -14401,6 +14404,9 @@ const NODE_VALUE_NAMES = new Set(["--allow-fs-read", "--allow-fs-write", "--benc
 const NODE_BOOL_RE =
   /^--(?:no-[a-z0-9-]+|harmony[a-z-]*|expose-[a-z-]+|abort-on-[a-z-]+|disable-(?!warning|proto)[a-z-]+|trace-(?!event-|require-module)[a-z-]+|allow-natives-syntax|use-strict|max-lazy|veri[f]y-base-objects|track-heap-objects|zero-fill-buffers|perf-[a-z-]+)$/;
 
+// Node options whose value is a test or benchmark name pattern, never a path.
+const NODE_PATTERN_NAMES = new Set(["--test-name-pattern", "--test-skip-pattern", "--bench-name-pattern"]);
+
 function dispatchNode(ctx: Ctx, argv: string[], i: number): void {
   // The first operand that names a file of the package is the script, and the words after it are its own arguments: a `.`
   // before that (after an option and its value, `--title t .`) is the directory node runs.
@@ -14408,10 +14414,16 @@ function dispatchNode(ctx: Ctx, argv: string[], i: number): void {
   let scriptSeen = false;
   let optValue = false; // the next word is possibly an option's value: not the script
   let knownValue = false; // ... and a documented value: not the root either
+  let patternValue = false; // the next word is a name pattern: no file, no directory, not the script
   while (i < argv.length) {
     ctx.rootRuns = false;
     if (ctx.hold) return;
     const a = argv[i]!;
+    if (patternValue) {
+      patternValue = false;
+      i++;
+      continue;
+    }
     if (a === "--") {
       // What follows is the script and its arguments.
       for (let q = i + 1; q < argv.length; q++) {
@@ -14470,7 +14482,8 @@ function dispatchNode(ctx: Ctx, argv: string[], i: number): void {
       // A node option this does not know (--no-warnings, --max-old-space-size=4096, --title foo, -C dev) may take
       // the next word as its value or load a file: widen, and keep reading the words that follow as files.
       widenAll(ctx);
-      if (inline) noteHookArgCwd(ctx, inline);
+      if (NODE_PATTERN_NAMES.has(name) && !scriptSeen) patternValue = inline === undefined;
+      else if (inline) noteHookArgCwd(ctx, inline);
       else if (!NODE_BOOL_NAMES.has(name) && !NODE_BOOL_RE.test(name)) {
         optValue = true;
         knownValue = NODE_VALUE_NAMES.has(name);
@@ -14536,7 +14549,10 @@ function dispatchSh(ctx: Ctx, argv: string[], i: number): void {
       runBody(ctx, body);
       ctx.depth--;
       // The words after the string are $0, $1, ...: they may name files the string runs (`sh -c 'node "$1"' _ x.js`).
-      for (let q = n + 1; q < argv.length; q++) noteHookArgCwd(ctx, argv[q]!);
+      // $0 is the name the shell is given, not an argument: it is read only when the string can expand it (`$0`, `${0}`, a slice or an
+      // indirect expansion) or evaluates text.
+      const readsZero = READS_ZERO.test(body);
+      for (let q = n + 1; q < argv.length; q++) if (q > n + 1 || readsZero) noteHookArgCwd(ctx, argv[q]!);
       return;
     }
     if (/^[-+][A-Za-z]*s[A-Za-z]*$/.test(t) && t.startsWith("-")) sFlag = true;
@@ -15074,7 +15090,47 @@ function runnerMoves(bin: string, rest: string[], dirs: string[], skip: boolean)
   }
   return n < rest.length && moves(rest.slice(n), dirs);
 }
+// A -c string can read $0 when it expands it (`$0`, `${0}`, a slice or an indirect expansion), evaluates text, or runs a substitution whose
+// output is not known here.
+// It reads it too through the process id or the process file (`/proc/$$/cmdline`, `$BASHPID`, `/proc/self/cmdline`) and an array element.
+const READS_ZERO = /\$\{?0|\$\{[^}]*[!@*:[]|\beval\b|\$\(|`|ARGV0|ARGZERO|BASHPID|\/proc\//;
+// A command with the NODE_OPTIONS assignments in front of it taken away when they reach no node: the command starts no process (echo,
+// printf), or it is `env -i` (or `-`, `--ignore-environment`), which empties the environment the assignments were put in.
+// Names the scanned text defines as functions (`echo() { ...; }`, `function echo { ...; }`); reset by installView.
+let fnNames = new Set<string>();
+const FN_DEF = /(?:^|[;&|(){}\n]|\b(?:then|do|else)\b)\s*(?:function\s+([\w.:+-]+)|([\w.:+-]+)\s*\(\s*\))/g;
+// An alias can give echo a body too (dash expands aliases when not interactive, bash after `shopt -s expand_aliases`): once the text
+// mentions one, no name is taken as a builtin.
+let aliasSeen = false;
+function noteFunctions(body: string): void {
+  if (/\balias\b|expand_aliases/.test(body)) aliasSeen = true;
+  for (const m of body.matchAll(FN_DEF)) fnNames.add((m[1] ?? m[2])!);
+}
+function deadNodeOptions(argv: string[]): boolean {
+  let f = 0;
+  while (f < argv.length && ASSIGN.test(argv[f]!)) f++;
+  if (f === 0 || f >= argv.length || !argv.slice(0, f).some((a) => NODE_OPTS.test(a))) return false;
+  const cmd = argv[f]!;
+  if (NON_SPAWNING.has(cmd)) return !aliasSeen && !fnNames.has(cmd); // a name the text defines as a function or alias is not the builtin
+  if (cmd === "env") {
+    // Only `-`, --ignore-environment and a -i cluster empty the environment. Any other option may take a value (`env -u -i`,
+    // `env --argv0 -i`), so the command is not taken as dead.
+    for (let q = f + 1; q < argv.length && argv[q]!.startsWith("-") && argv[q] !== "--"; q++) {
+      const o = argv[q]!;
+      if (o === "-" || o === "--ignore-environment" || /^-[0v]*i[0v]*$/.test(o)) return true;
+      if (!/^-[0v]+$/.test(o)) return false;
+    }
+  }
+  return false;
+}
+function withoutDeadNodeOptions(argv: string[]): string[] {
+  if (!deadNodeOptions(argv)) return argv;
+  let f = 0;
+  while (f < argv.length && ASSIGN.test(argv[f]!)) f++;
+  return [...argv.slice(0, f).filter((a) => !NODE_OPTS.test(a)), ...argv.slice(f)];
+}
 function movesCore(argv: string[], dirs: string[]): boolean {
+  argv = withoutDeadNodeOptions(argv);
   // CDPATH, PATH, HOME and the startup-file variables change what any later command resolves to, here or in a later
   // command: read every file.
   if (argv.some((a) => UNSAFE_ENV.test(a))) {
@@ -15217,11 +15273,14 @@ function movesCore(argv: string[], dirs: string[]): boolean {
         }
         const mv = rest[n] !== undefined && movesRun(rest[n]!, dirs);
         // The words after the string are $0, $1, ...: they may name files the string runs.
+        // $0 is read only when the string can expand it (`$0`, `${0}`, a slice or an indirect expansion) or evaluates text.
+        const readsZero = READS_ZERO.test(rest[n] ?? "");
         let params = false;
-        for (const t of rest.slice(n + 1)) if (!t.startsWith("-")) {
+        rest.slice(n + 1).forEach((t, q) => {
+          if (t.startsWith("-") || (q === 0 && !readsZero)) return;
           fedDir(dirs, t);
           params = true;
-        }
+        });
         return sourced || rest[n] === undefined || mv || params;
       }
       if (/^[-+][A-Za-z]+$/.test(o)) j += (o.match(/[oO]/g) ?? []).length;
@@ -16270,7 +16329,12 @@ function dispatchText(ctx: Ctx, cmd: string): void {
     // Every leading assignment is checked, not only the first.
     let j = 0;
     let ignoring: boolean | undefined;
+    const deadNode = deadNodeOptions(argv);
     while (j < argv.length && ASSIGN.test(argv[j]!)) {
+      if (deadNode && NODE_OPTS.test(argv[j]!)) {
+        j++;
+        continue;
+      }
       if (IGNORE_ENV_ON.test(argv[j]!)) ignoring = true;
       else if (IGNORE_ENV_OFF.test(argv[j]!)) ignoring = false;
       // CDPATH changes where a later cd lands: read every file.
@@ -17535,6 +17599,8 @@ function notePrebuild(ctx: Ctx, root: Record<string, unknown>): void {
 
 export function installView(files: FileMap, o: { narrow?: boolean } = {}): InstallView {
   widened = false;
+  fnNames = new Set();
+  aliasSeen = false;
   const full = installViewBackslash(files);
   // `narrow: false`: a caller that reads only the wide files (the package review) skips the second read.
   if (!widened || o.narrow === false) return full;
