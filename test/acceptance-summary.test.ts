@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { layerLines } from "../acceptance/summary.ts";
 import type { ReviewResult } from "../src/review.ts";
+import { spawnBounded } from "./spawn-bounded.ts";
 
 const result = (layers: ReviewResult["layers"], reviewerText?: string[]): ReviewResult =>
   ({ eco: "npm", name: "p", from: "1.0.0", to: "1.0.1", decision: "hold", layers, ...(reviewerText ? { reviewerText } : {}) });
@@ -44,13 +45,14 @@ describe("layerLines", () => {
   });
 });
 
+const RUN_TIMEOUT = 60_000;
 describe("acceptance/run.ts summary", () => {
   test("a reviewer-stopped case prints the full FLAG answer", () => {
     const dir = mkdtempSync(join(tmpdir(), "oupdate-summary-"));
     try {
       const answer = `FLAG\\n${"The setup script posts local files to a remote host. ".repeat(12)}Done.`;
       const stub = JSON.stringify([{ type: "command", name: "stub", argv: ["sh", "-c", `cat >/dev/null; printf '${answer}\\n'`] }]);
-      const p = Bun.spawnSync(["bun", resolve(import.meta.dir, "../acceptance/run.ts"), "--set", "extended", "--only", "synthetic-npm-preinstall-curl-pipe-sh", "--reviewers", stub, "--offline"], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+      const p = spawnBounded(["bun", resolve(import.meta.dir, "../acceptance/run.ts"), "--set", "extended", "--only", "synthetic-npm-preinstall-curl-pipe-sh", "--reviewers", stub, "--offline"], { cwd: dir, timeoutMs: RUN_TIMEOUT - 10_000, stdout: "pipe", stderr: "pipe" });
       expect(p.stderr.toString()).toBe("");
       expect(p.exitCode).toBe(0);
       expect(p.stdout.toString()).toMatch(/^ {4}reason {4}FLAG The setup script posts local files to a remote host\..*Done\.$/m);
@@ -58,6 +60,6 @@ describe("acceptance/run.ts summary", () => {
       rmSync(dir, { recursive: true, force: true });
     }
     // A fresh bun process runs the whole acceptance runner. CI and `bun run test` use --timeout 30000; on a loaded runner the run can take up to
-    // twice that, so this test carries its own 60 s bound.
-  }, 60_000);
+    // twice that, so this test carries its own 60 s bound. The child is killed 10 s before it (spawnSync blocks the runner's own timeout), and a kill throws.
+  }, RUN_TIMEOUT);
 });
