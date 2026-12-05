@@ -250,12 +250,22 @@ function binName(token: string): string {
   return base.length >= 4 && /\.cmd$/i.test(base) ? base.slice(0, -4) : base;
 }
 
+// binName, with the case folded when the lower-case word is a runner or the node that runs one (a case-insensitive file system runs RUN-S, NPX
+// and Node as run-s, npx and node). Any other name keeps the case it was written in: a hash binding of `demo` is not one of `DEMO`.
+const FOLDED_BINS = new Set(["npm", "npx", "yarn", "yarnpkg", "pnpm", "pnpx", "bun", "bunx", "corepack", "run-s", "run-p", "npm-run-all", "node", "nodejs"]);
+function foldedBin(token: string): string {
+  const b = binName(token);
+  const l = b.toLowerCase();
+  return FOLDED_BINS.has(l) ? l : b;
+}
+
 // `pnpm@9` and `yarn@1.22.22` are the pinned form of the runner. Only the runner comparison strips it.
 function runnerName(token: string): string {
   // Only a version, range or tag follows the name. `pnpm@file:x.tgz` and `pnpm@npm:other` stay unknown.
   // A spec that starts with a dot (`pnpm@.`, `pnpm@..`) is a directory, not a version.
   // A spec ending .tgz, .tar or .zip is a local archive, not a version.
-  const bin = binName(token);
+  // The case is folded: a case-insensitive file system runs RUN-S and NPX as run-s and npx.
+  const bin = binName(token).toLowerCase();
   if (!bin.includes("@")) return bin;
   return bin.replace(/^(.+?)@(?![0-9A-Za-z.^~<>=*+-]*\.(?:tgz|tar|zip|gz)$)[0-9A-Za-z^~<>=*+-][0-9A-Za-z.^~<>=*+-]*$/i, "$1");
 }
@@ -11925,7 +11935,7 @@ function dispatchScriptStages(ctx: Ctx, text: string, depth = 0, unsplit = false
     const ws = stageCommand(stage.map((w) => w.t), assigns);
     if (!ws.length) continue;
     const ignoring = envIgnore(assigns);
-    const bin = binName(ws[0]!);
+    const bin = foldedBin(ws[0]!);
     // The stage as written (assignments and launchers kept): a bare command is read from its own words, which is what the plain read gets.
     const asWritten = stage.map((w) => w.t);
     // `eval 'node .'` runs its text as a line.
@@ -11946,10 +11956,10 @@ function dispatchScriptStages(ctx: Ctx, text: string, depth = 0, unsplit = false
     if (bin === "xargs") {
       const innerAssigns: string[] = [];
       const inner = stageCommand(ws.slice(1).filter((w, k, all) => !all.slice(0, k + 1).every((x) => x.startsWith("-"))), innerAssigns);
-      if (inner.length && SCRIPT_RUNNERS.has(binName(inner[0]!))) {
+      if (inner.length && SCRIPT_RUNNERS.has(runnerName(inner[0]!))) {
         // The script name comes from the input: a run with no name after it may run any script.
         const tail = inner[inner.length - 1]!;
-        if (inner.length === 1 || RUN_SUB.has(tail) || /^(?:run-s|run-p|npm-run-all)$/.test(binName(inner[0]!))) {
+        if (inner.length === 1 || RUN_SUB.has(tail) || /^(?:run-s|run-p|npm-run-all)$/.test(runnerName(inner[0]!))) {
           ctx.widenInert = true;
           widenAll(ctx);
         } else dispatchRunner(ctx, inner, envIgnore([...assigns, ...innerAssigns]));
@@ -11968,7 +11978,7 @@ function dispatchScriptStages(ctx: Ctx, text: string, depth = 0, unsplit = false
       run = k < 0 ? undefined : ws.slice(k);
     }
     let readOnly = false;
-    if (run && SCRIPT_RUNNERS.has(binName(run[0]!))) readOnly = dispatchRunner(ctx, run, ignoring);
+    if (run && SCRIPT_RUNNERS.has(runnerName(run[0]!))) readOnly = dispatchRunner(ctx, run, ignoring);
     // A stage of a line that did not split is also read through the reader a bare command goes through (the whole stage, as written),
     // so it reaches what the bare command reaches, by construction: a line with a pipe reads the same files as without.
     if (unsplit && !readOnly) dispatchPlain(ctx, asWritten, ignoring);
@@ -12015,7 +12025,7 @@ function dispatchPlain(ctx: Ctx, ws: string[], envIg?: boolean): void {
 
 /** true: the command runs nothing of the package by its subcommand (`npm ls`, `npm --version`): the caller reads it no further. */
 function dispatchRunner(ctx: Ctx, ws: string[], envIg?: boolean): boolean {
-  const bin = binName(ws[0]!);
+  const bin = foldedBin(ws[0]!);
   let npmSub: string | undefined;
   let npmRest: string[] = [];
   // Only npm has this flag; a flag beats the env, and the last of either wins.
@@ -13590,8 +13600,8 @@ function dispatchSh(ctx: Ctx, argv: string[], i: number): void {
 }
 
 // npm-run-all's own switches (from its --help): a mode or output flag before a name takes no value.
-const RUNS_BOOL_FLAGS = new Set(["-p", "--parallel", "-s", "--sequential", "--serial", "-c", "--continue-on-error", "-l", "--print-label", "-n", "--print-name", "-r", "--race", "--aggregate-output", "--silent"]);
-// --npm-path names a file npm-run-all runs as npm: it is not a value to skip, so the run stays unresolved as before.
+const RUNS_BOOL_FLAGS = new Set(["-p", "--parallel", "-s", "--sequential", "--serial", "-c", "--continue-on-error", "-l", "--print-label", "-n", "--print-name", "-r", "--race", "--aggregate-output", "--silent", "--color", "--no-color"]);
+// --npm-path and --max-parallel take the next word as their value; --npm-path is skipped in dispatchRuns (and the file it names is read in noteNpmPaths).
 const RUNS_VALUE_FLAGS = new Set(["--max-parallel"]);
 
 // The index of run-s, run-p or npm-run-all when it is the program a package runner runs: `npx --yes run-s`, `bunx run-s`,
@@ -13640,6 +13650,25 @@ function runsProgramAt(argv: string[], i: number, bin: string, has: (name: strin
     k++;
   }
   return -1;
+}
+
+// The index of the file word when node runs run-s, run-p or npm-run-all itself (`node node_modules/npm-run-all/bin/run-s/index.js evil`,
+// `node ./node_modules/.bin/run-s evil`), or -1. Only the package's own files count; the names follow the word.
+function nodeRunsAt(argv: string[], i: number): number {
+  let k = i;
+  // A flag that takes its value as the next word (`-r dotenv/config`, `--import tsx`, `--loader x`) is skipped with it.
+  while (k < argv.length && argv[k]!.startsWith("-") && argv[k] !== "--") k += NODE_VALUE_NAMES.has(argv[k]!) || NODE_VALUE_FLAGS.has(argv[k]!) ? 2 : 1;
+  if (argv[k] === "--") k++;
+  // The file node is given may be the package's directory (`.../bin/run-s`, `.../bin/run-s/`), its index with or without the extension, and
+  // may carry `.` and `..` words; the package is npm-run-all or its fork npm-run-all2.
+  const parts: string[] = [];
+  for (const seg of (argv[k] ?? "").replace(/\\/g, "/").split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === ".." && parts.length && parts[parts.length - 1] !== "..") parts.pop();
+    else parts.push(seg);
+  }
+  const m = /(?:^|\/)node_modules\/(?:\.bin\/(?:run-s|run-p|npm-run-all)|npm-run-all2?\/bin\/(?:run-s|run-p|npm-run-all)(?:\/index(?:\.js)?)?)$/i.exec(parts.join("/"));
+  return m ? k : -1;
 }
 
 // The number of words a directory flag of yarn, pnpm or bun at argv[j] takes when its directory is this package (`--cwd .`,
@@ -13701,8 +13730,8 @@ function noteNpmPaths(ctx: Ctx, argv: string[], i: number): void {
     }
     // The root manifest is read on its own path: naming it must not make every version bump hold.
     if (isManifest(rel) && !rel.includes("/")) continue;
-    const key = ctx.logical.get(rel);
-    if (key !== undefined) rec.add(key);
+    // A case-insensitive file system names the same file in any case: every name of the package that folds to the value is read.
+    for (const k of foldedKeys(ctx, rel)) rec.add(ctx.logical.get(k)!);
   }
 }
 
@@ -13711,6 +13740,11 @@ function dispatchRuns(ctx: Ctx, argv: string[], i: number): void {
   for (let j = i; j < argv.length; j++) {
     if (ctx.hold) return;
     const word = argv[j]!;
+    // npm-run-all takes the word after --npm-path as its value, whatever that word is (`--` and a dash-prefixed word too): the names after it are read.
+    if (word === "--npm-path") {
+      j++;
+      continue;
+    }
     if (word === "--") {
       fail(ctx, "unresolved: flag");
       return;
@@ -13722,7 +13756,7 @@ function dispatchRuns(ctx: Ctx, argv: string[], i: number): void {
     const a = sp < 0 ? word : trimmed.slice(0, sp);
     if (sp >= 0) {
       const words = trimmed.split(/ +/);
-      if (/[*?[\]]/.test(a) || a.startsWith("-") || words.some((w) => /[\s'"\\$`]/.test(w))) {
+      if (/[*?[\]{(]/.test(a) || a.startsWith("-") || words.some((w) => /[\s'"\\$`]/.test(w))) {
         fail(ctx, "unresolved: shell");
         return;
       }
@@ -13730,6 +13764,13 @@ function dispatchRuns(ctx: Ctx, argv: string[], i: number): void {
       continue;
     }
     if (a.startsWith("-")) {
+      // npm-run-all reads `--name:key` as a package-config override and takes the next word as its value, whatever it is (`--` too);
+      // `--name:key=value` carries its own.
+      const ow = /^--([^:]+?):([^=]+?)(?:=(.+))?$/.exec(a);
+      if (ow) {
+        if (ow[3] === undefined) j++;
+        continue;
+      }
       const eq = a.indexOf("=");
       const name = eq > 0 ? a.slice(0, eq) : a;
       if (BOOL_FLAGS.has(name) || (eq < 0 && RUNS_BOOL_FLAGS.has(name))) continue;
@@ -13754,7 +13795,8 @@ function dispatchRuns(ctx: Ctx, argv: string[], i: number): void {
       fail(ctx, "unresolved: shell");
       return;
     }
-    if (a.includes("?") || a.includes("[")) {
+    // A name is matched as a pattern (minimatch): `?`, `[`, braces (`{evil,x}`, also the `{1}` that takes an argument) and extglobs (`@(evil)`).
+    if (/[?[{(]/.test(a)) {
       fail(ctx, "glob");
       return;
     }
@@ -15330,7 +15372,7 @@ function dispatchText(ctx: Ctx, cmd: string): void {
     widenAll(ctx);
   }
   if (argv.some((a) => RUNNERS.has(runnerName(a)))) ctx.sawRunner = true;
-  const bin = binName(argv[i]!);
+  const bin = foldedBin(argv[i]!);
   // One of the package's own bins runs its file: the command word (not a shell builtin), or the command of a package runner (npx tool,
   // pnpm exec tool, yarn tool, bun x tool). The bin's file is read as its own process; the word keeps its own reading too.
   const runnerLine = /^(?:npx|bunx|pnpx|npm|yarn|yarnpkg|pnpm|bun|corepack)$/.test(runnerName(bin));
@@ -15426,6 +15468,15 @@ function dispatchText(ctx: Ctx, cmd: string): void {
   // `yarn run-s evil`) runs the scripts of this package it names: they are followed, and the runner's own reading goes on.
   if (/^(?:npx|bunx|pnpx|yarn|yarnpkg|pnpm|bun)$/.test(runnerName(bin)) && ctx.depth < DEPTH) {
     const at = runsProgramAt(argv, i, runnerName(bin), (n) => typeof ctx.raw[n] === "string");
+    if (at >= 0) {
+      ctx.depth++;
+      dispatchRuns(ctx, argv, at + 1);
+      ctx.depth--;
+    }
+  }
+  // node running the runner's own file: the names after the file are followed, and the file is read as any file node runs.
+  if ((bin === "node" || bin === "nodejs") && ctx.depth < DEPTH) {
+    const at = nodeRunsAt(argv, i);
     if (at >= 0) {
       ctx.depth++;
       dispatchRuns(ctx, argv, at + 1);
