@@ -3,6 +3,7 @@ import * as IC from "../src/install-closure.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { allowFaults } from "./fault-guard.ts";
 import { bestInTurns, SHAPES } from "./index-read-timing-probe.ts";
+import { spawnBounded } from "./spawn-bounded.ts";
 
 // OUP-282: the key scans of the loader check. dangerousStringUse reads a source and says whether a string in it (or a bracket that
 // spells one) names a property that reaches Function or a loader; provablyStatic is the file-level answer.
@@ -426,13 +427,16 @@ test("random text of brackets, quotes and escapes never throws", () => {
 // ('a[0];' repeated) timed in the same process (measured at most 1.4). The 10 s ceiling is only a sanity cap.
 const CEILING = 10_000;
 // A sized shape is timed by the probe in 5 to 15 back-to-back turns of key and stat at both sizes (the turns after the fifth only while the ratio
-// of the two bests is above 2.6, and not past a 20 s budget, see bestInTurns in the probe). On the CI runner (x64, about 3.5 times the time of a dev
+// of the two bests is above 2.6, and not past one 20 s budget for the key and the stat read together, see bothInTurns in the probe). On the CI runner (x64, about 3.5 times the time of a dev
 // arm64 machine: processHazard of 524,288 characters of $word takes 1,958 ms there against about 470) the two template runs, with the 5 MB point
 // (one run, linear: about 10 times 524,288, so about 40 s), take about 60 s. So every probe test has an explicit timeout above that (the runner's
 // own --timeout 30000 is below it), and the 5 MB point has a ceiling of its own.
 const PROBE_TIMEOUT = 120_000;
 const BIG_TIMEOUT = 300_000;
 const MB5_CEILING = 90_000;
+// The larger of a sized shape may take at most this many times the smaller (a linear read gives about 2, a quadratic one 4); the doubling measure below is held to the same bound.
+const RATIO_BOUND = 3;
+const timeoutFor = (name: string) => (name.startsWith("a run of $") && !name.includes("holes") ? BIG_TIMEOUT : PROBE_TIMEOUT);
 type Pair = { key: number; stat: number };
 // The measure itself: a function that does quadratic work in its size is told apart from a linear one at the same bound the shapes use.
 const spin = (n: number) => {
@@ -445,11 +449,12 @@ test("the doubling measure reads a quadratic function as about 4 and a linear on
     const r = bestInTurns(() => work(4_000), () => work(8_000));
     return r.large / r.small;
   };
-  expect(ratio((n) => spin(n * 2_000))).toBeLessThanOrEqual(3);
-  expect(ratio((n) => { for (let i = 0; i < n; i++) spin(n * 2); })).toBeGreaterThan(3);
+  expect(ratio((n) => spin(n * 2_000))).toBeLessThanOrEqual(RATIO_BOUND);
+  expect(ratio((n) => { for (let i = 0; i < n; i++) spin(n * 2); })).toBeGreaterThan(RATIO_BOUND);
 });
 const probe = (name: string): Record<string, Pair> => {
-  const r = Bun.spawnSync([process.execPath, "test/index-read-timing-probe.ts", name], { cwd: new URL("..", import.meta.url).pathname });
+  // Killed 10 s before the test's own timeout (spawnSync blocks it), and a kill throws: a hung probe is a red test.
+  const r = spawnBounded([process.execPath, "test/index-read-timing-probe.ts", name], { cwd: new URL("..", import.meta.url).pathname, timeoutMs: timeoutFor(name) - 10_000, stdout: "pipe", stderr: "pipe" });
   if (r.exitCode !== 0) throw new Error(`probe ${name}: ${r.stderr.toString()}`);
   return JSON.parse(r.stdout.toString());
 };
@@ -462,10 +467,10 @@ for (const [name] of SHAPES) {
       }
     }, PROBE_TIMEOUT);
   } else {
-    test(`${name} at 524,288 takes at most 3 times 262,144`, () => {
+    test(`${name} at 524,288 takes at most ${RATIO_BOUND} times 262,144`, () => {
       const { small, large, mb5 } = probe(name);
       for (const what of ["key", "stat"] as const) {
-        expect(`${what} ${large![what] <= Math.max(3 * small![what], 60) && large![what] < CEILING}`).toBe(`${what} true`);
+        expect(`${what} ${large![what] <= Math.max(RATIO_BOUND * small![what], 60) && large![what] < CEILING}`).toBe(`${what} true`);
       }
       // 5 MB (one run) takes at most 14 times 524,288 (linear is about 10), under its own ceiling
       if (mb5) {
@@ -474,6 +479,6 @@ for (const [name] of SHAPES) {
           expect(`${what} ${mb5[what] <= 14 * large![what] && mb5[what] < MB5_CEILING}`).toBe(`${what} true`);
         }
       }
-    }, name.startsWith("a run of $") && !name.includes("holes") ? BIG_TIMEOUT : PROBE_TIMEOUT);
+    }, timeoutFor(name));
   }
 }

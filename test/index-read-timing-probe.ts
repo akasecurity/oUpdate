@@ -48,20 +48,24 @@ const time = (f: () => unknown) => {
  * two bests is above `calm`: a quiet machine stops at `min`, a loaded one gets more chances for each side to see one undisturbed run. The best of each
  * side never drops below its true cost, so a read that really is quadratic keeps a ratio near 4 however many turns are taken.
  */
-export const bestInTurns = (small: () => unknown, large: () => unknown, o = { min: 5, max: 15, budgetMs: 20_000, calm: 2.6 }) => {
-  const best = { small: Infinity, large: Infinity };
+export const bestInTurns = (small: () => unknown, large: () => unknown, o = { min: 5, max: 15, budgetMs: SHAPE_BUDGET_MS, calm: 2.6 }) => {
+  const best = { small: Infinity, large: Infinity, turns: 0 };
   const t0 = performance.now();
   for (let i = 1; i <= o.max; i++) {
+    best.turns = i;
     best.small = Math.min(best.small, time(small));
     best.large = Math.min(best.large, time(large));
     if (i >= o.min && (best.large / best.small <= o.calm || performance.now() - t0 > o.budgetMs)) break;
   }
   return best;
 };
-const bothInTurns = (small: string, large: string) => {
-  const k = bestInTurns(() => key(small), () => key(large));
-  const s = bestInTurns(() => stat(small), () => stat(large));
-  return { small: { key: k.small, stat: s.small }, large: { key: k.large, stat: s.large } };
+/** The most time a sized shape may spend taking extra turns, the key read and the stat read together (the first turns up to `min` are always taken). */
+export const SHAPE_BUDGET_MS = 20_000;
+export const bothInTurns = (small: string, large: string, budgetMs = SHAPE_BUDGET_MS) => {
+  const t0 = performance.now();
+  const k = bestInTurns(() => key(small), () => key(large), { min: 5, max: 15, budgetMs, calm: 2.6 });
+  const s = bestInTurns(() => stat(small), () => stat(large), { min: 5, max: 15, budgetMs: Math.max(0, budgetMs - (performance.now() - t0)), calm: 2.6 });
+  return { small: { key: k.small, stat: s.small }, large: { key: k.large, stat: s.large }, turns: { key: k.turns, stat: s.turns } };
 };
 
 if (import.meta.main) {
