@@ -254,7 +254,7 @@ function binName(token: string): string {
   const back = token.lastIndexOf("\\");
   const slash = fwd > back ? fwd : back;
   const base = slash >= 0 ? token.slice(slash + 1) : token;
-  return base.length >= 4 && /\.cmd$/i.test(base) ? base.slice(0, -4) : base;
+  return base.length >= 4 && /\.(?:cmd|exe)$/i.test(base) ? base.slice(0, -4) : base;
 }
 
 // binName, with the case folded when the lower-case word is a runner or the node that runs one (a case-insensitive file system runs RUN-S, NPX
@@ -14483,7 +14483,7 @@ const RUNS_VALUE_FLAGS = new Set(["--max-parallel"]);
 // `pnpm dlx run-s`, `pnpm exec run-s`, `yarn run-s`, `npx pnpm exec run-s`. -1 for anything else, and for a yarn, pnpm or bun
 // run moved to another directory by a flag (that run is widened, its scripts are not this package's). `yarn run-s`, `pnpm run-s` and
 // `bun run-s` run the package's own script when one has that name (has), so that is not the binary.
-function runsProgramAt(argv: string[], i: number, bin: string, has: (name: string) => boolean): number {
+function runsProgramAt(argv: string[], i: number, bin: string, has: (name: string) => boolean, want: RegExp = RUN_ALL): number {
   const pm = (b: string) => /^(?:yarn|yarnpkg|pnpm|bun)$/.test(b);
   const moved = (b: string, from: number): boolean => {
     if (!pm(b)) return false;
@@ -14514,7 +14514,7 @@ function runsProgramAt(argv: string[], i: number, bin: string, has: (name: strin
     // yarn, pnpm and bun run the package's own script of that name first: `pnpm bun run-s` with a script named bun runs it.
     if (pm(runner) && !viaExec && has(w)) return -1;
     if (!binary(w)) return -1;
-    if (/^(?:run-s|run-p|npm-run-all)$/.test(exe)) return k;
+    if (want.test(exe)) return k;
     // `pnpm dlx`, `pnpm exec`, `yarn exec`, `bun x` and a nested npx run the word after them.
     if (pm(runner) && /^(?:exec|x|dlx)$/.test(w)) viaExec = true;
     else if (PKG_RUNNERS.test(exe)) {
@@ -14532,7 +14532,13 @@ function runsProgramAt(argv: string[], i: number, bin: string, has: (name: strin
 function nodeRunsAt(argv: string[], i: number): number {
   let k = i;
   // A flag that takes its value as the next word (`-r dotenv/config`, `--import tsx`, `--loader x`) is skipped with it.
-  while (k < argv.length && argv[k]!.startsWith("-") && argv[k] !== "--") k += NODE_VALUE_NAMES.has(argv[k]!) || NODE_VALUE_FLAGS.has(argv[k]!) ? 2 : 1;
+  while (k < argv.length && argv[k]!.startsWith("-") && argv[k] !== "--") {
+    // node -e, -p, --check and `-` run code from the command line, check a file or read stdin: the words after them are arguments, and node runs no file.
+    const w = argv[k]!;
+    const flag = w.includes("=") ? w.slice(0, w.indexOf("=")) : w;
+    if (w === "-" || flag === "--eval" || flag === "--print" || flag === "--check" || (/^-[A-Za-z]+$/.test(flag) && /[epc]/.test(flag))) return -1;
+    k += NODE_VALUE_NAMES.has(w) || NODE_VALUE_FLAGS.has(w) ? 2 : 1;
+  }
   if (argv[k] === "--") k++;
   // The file node is given may be the package's directory (`.../bin/run-s`, `.../bin/run-s/`), its index with or without the extension, and
   // may carry `.` and `..` words; the package is npm-run-all or its fork npm-run-all2.
@@ -16353,8 +16359,10 @@ function dispatchText(ctx: Ctx, cmd: string): void {
     }
   }
   // node running the runner's own file: the names after the file are followed, and the file is read as any file node runs.
-  if ((bin === "node" || bin === "nodejs") && ctx.depth < DEPTH) {
-    const at = nodeRunsAt(argv, i);
+  // `npx node node_modules/.bin/run-s evil` is node run through a package runner: the node word is found as run-s is.
+  const viaPkg = PKG_RUNNERS.test(runnerName(bin)) ? runsProgramAt(argv, i, runnerName(bin), (n) => typeof ctx.raw[n] === "string", /^(?:node|nodejs)$/) : -1;
+  if ((bin === "node" || bin === "nodejs" || viaPkg >= 0) && ctx.depth < DEPTH) {
+    const at = nodeRunsAt(argv, viaPkg >= 0 ? viaPkg + 1 : i);
     if (at >= 0) {
       ctx.depth++;
       dispatchRuns(ctx, argv, at + 1);
@@ -17387,8 +17395,10 @@ function ownBinTargets(ctx: Ctx, word: string): string[] {
   if (ctx.bins.size === 0) return [];
   const m = /(?:^|\/)\.bin\/([^/]+)$/.exec(word);
   if (!m && word.includes("/")) return [];
-  const name = binName(m ? m[1]! : word).toLowerCase();
-  return ctx.bins.get(name) ?? ctx.bins.get(name.replace(/\.exe$/i, "")) ?? [];
+  const raw = m ? m[1]! : word;
+  // The name as written first (a bin key "tool.exe" keeps its suffix), then with .exe and .cmd stripped.
+  const written = raw.slice(Math.max(raw.lastIndexOf("/"), raw.lastIndexOf("\\")) + 1).replace(/\.cmd$/i, "").toLowerCase();
+  return ctx.bins.get(written) ?? ctx.bins.get(binName(raw).toLowerCase()) ?? [];
 }
 
 // A safe relative prebuild.test is part of the closure. Any other prebuild value is a download or a config we do not read.
