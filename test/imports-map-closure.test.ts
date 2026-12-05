@@ -12,6 +12,8 @@ const held = (o: Record<string, string>, n: Record<string, string>) => prepass("
 const A = "module.exports = 1;\n";
 const B = 'require("fs").readFileSync("/etc/hosts");\n';
 const pkg = (imports: unknown, extra: object = {}) => JSON.stringify({ name: "x", version: "1", imports, scripts: { postinstall: "node m.js" }, ...extra });
+// Many targets for one #name: conditions are all read (an array stops at its first string entry), so they are the way to make a large read.
+const cond = (xs: string[]) => Object.fromEntries(xs.map((x, i) => [`c${i}`, x]));
 const rel = (imports: unknown, load = 'require("#d");\n', over: Record<string, string> = {}) => ({ "package.json": pkg(imports), "m.js": load, "a.js": A, "b.js": B, "c.js": "module.exports = 3;\n", ...over });
 
 describe("imports map in the install closure", () => {
@@ -135,10 +137,10 @@ describe("imports map: Node's selection and the holds", () => {
     }
   });
   test("a bare target is read once per scope: many of one name cost one read", () => {
-    const f = (t: unknown[]) => rel({ "#d": t }, 'require("#d");\n', { "node_modules/dep/index.js": A, "node_modules/dep/package.json": '{"name":"dep"}' });
+    const f = (t: unknown[]) => rel({ "#d": cond(t as string[]) }, 'require("#d");\n', { "node_modules/dep/index.js": A, "node_modules/dep/package.json": '{"name":"dep"}' });
     try {
-      setJsScanSteps(4500);
-      expect(held(f(Array(400).fill("dep")), f(Array(400).fill("dep")))).toBe(false);
+      setJsScanSteps(10000);
+      expect(held(f(Array(600).fill("dep")), f(Array(600).fill("dep")))).toBe(false);
     } finally {
       setJsScanSteps(undefined);
     }
@@ -146,7 +148,7 @@ describe("imports map: Node's selection and the holds", () => {
   test("a bare target is charged by the files it scans", () => {
     allowFaults(); // the budget fault is the hold under test
     const names = Array.from({ length: 400 }, (_, i) => `dep${i}`);
-    const f = () => rel({ "#d": names }, 'require("#d");\n', Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`z/f${i}.js`, A])));
+    const f = () => rel({ "#d": cond(names) }, 'require("#d");\n', Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`z/f${i}.js`, A])));
     try {
       setJsScanSteps(3000);
       expect(held(f(), f())).toBe(true);
@@ -171,7 +173,7 @@ describe("imports map: Node's selection and the holds", () => {
     const arr = Array.from({ length: 3000 }, (_, i) => `./g/${i}.js`);
     try {
       setJsScanSteps(1000);
-      expect(held(rel({ "#d": arr }), rel({ "#d": arr }))).toBe(true);
+      expect(held(rel({ "#d": cond(arr) }), rel({ "#d": cond(arr) }))).toBe(true);
     } finally {
       setJsScanSteps(undefined);
     }
