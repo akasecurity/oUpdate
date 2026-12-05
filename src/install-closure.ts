@@ -1074,6 +1074,8 @@ const IMPORTS_PATH_MAX = 4096;
 function followImports(ctx: Ctx, key: string, spec: string): void {
   let dir = key.includes("/") ? key.slice(0, key.lastIndexOf("/")) : "";
   for (;;) {
+    // Node's package scope lookup stops at a node_modules directory: a file with no manifest of its own up to there has no imports map.
+    if (dir === "node_modules" || dir.endsWith("/node_modules")) return;
     const manifest = ctx.logical.get(dir ? `${dir}/package.json` : "package.json");
     if (manifest !== undefined) {
       const bytes = ctx.bytes.get(manifest);
@@ -1086,96 +1088,172 @@ function followImports(ctx: Ctx, key: string, spec: string): void {
       }
       const imports = pj.imports;
       if (!imports || typeof imports !== "object" || Array.isArray(imports)) return;
-      let seen = importsSeen.get(ctx);
-      if (!seen) importsSeen.set(ctx, (seen = new Set()));
-      const once = `${dir}\0${spec}`;
-      if (seen.has(once)) return;
-      seen.add(once);
-      let target: unknown;
-      let fill = "";
-      let pattern = false;
-      let matched = spec;
-      const table = imports as Record<string, unknown>;
-      if (Object.hasOwn(table, spec) && !spec.includes("*")) target = table[spec];
-      else {
-        // Node's order: the key with the longer text before the star wins, then the longer key. Each key is charged as it is read.
-        let bestHead = -1;
-        let bestLen = -1;
-        for (const k in table) {
-          jsStep();
-          const star = k.indexOf("*");
-          if (star < 0 || k.indexOf("*", star + 1) >= 0) continue;
-          const head = k.slice(0, star);
-          const tail = k.slice(star + 1);
-          if (spec.length < k.length || !spec.startsWith(head) || !spec.endsWith(tail)) continue;
-          if (head.length < bestHead || (head.length === bestHead && k.length <= bestLen)) continue;
-          bestHead = head.length;
-          bestLen = k.length;
-          fill = spec.slice(head.length, spec.length - tail.length);
-          target = table[k];
-          matched = k;
-          pattern = true;
-        }
-      }
-      // What the spec resolves to, kept for the comparison: a swap of two conditions or two aliases reaches the same files on both sides.
-      // The target text is recorded once per manifest and key, charged by its length; each spec that reaches it refers to it by key.
-      if (target !== undefined) {
-        const reach = (ctx.importsReach ??= new Set());
-        const tkey = `${dir}\0target\0${matched}`;
-        if (!seen.has(tkey)) {
-          seen.add(tkey);
-          const text = JSON.stringify(target) ?? "";
-          jsStep(text.length);
-          reach.add(`${manifest}\0key\0${matched}\0${text}`);
-        }
-        reach.add(`${manifest}\0${spec}\0${matched}\0${pattern ? fill : ""}`);
-      }
-      const leaves: string[] = [];
-      const walk = (v: unknown, depth: number) => {
-        jsStep();
-        if (ctx.hold) return;
-        if (typeof v === "string") {
-          leaves.push(v);
-          return;
-        }
-        if (!v || typeof v !== "object") return;
-        if (depth >= IMPORTS_DEPTH) {
-          fail(ctx, "unresolved: imports");
-          return;
-        }
-        for (const x of Array.isArray(v) ? v : Object.values(v)) walk(x, depth + 1);
-      };
-      walk(target, 0);
-      for (const leaf of leaves) {
-        if (ctx.hold) return;
-        if (pattern) jsStep(leaf.length);
-        if (pattern && leaf.length + (leaf.split("*").length - 1) * fill.length > IMPORTS_PATH_MAX) {
-          fail(ctx, "unresolved: imports");
-          return;
-        }
-        const to = pattern ? leaf.replaceAll("*", () => fill) : leaf;
-        if (to.startsWith("#") || IMPORTS_URL_CHARS.test(to)) {
-          fail(ctx, "unresolved: imports");
-          return;
-        }
-        if (to.startsWith("./")) {
-          const logical = joinDir(dir, to);
-          if (logical) addLogical(ctx, logical);
-          else fail(ctx, "unresolved: path");
-        } else {
-          // A bare target is a package lookup over the files: read once per scope, and charged by the files it scans.
-          const bare = `${dir}\0bare\0${to}`;
-          if (seen.has(bare)) continue;
-          seen.add(bare);
-          jsStep(ctx.logical.size);
-          followOne(ctx, dir ? `${dir}/package.json` : "package.json", to);
-        }
-      }
+      followEntry(ctx, dir, manifest, pj, imports as Record<string, unknown>, spec, "imports");
       return;
     }
     if (!dir) return;
     const slash = dir.lastIndexOf("/");
     dir = slash < 0 ? "" : dir.slice(0, slash);
+  }
+}
+// A string Node takes as a target: `./` and no `.`, `..` or node_modules segment after it; in an imports map a bare name too (not ../ or /), in exports
+// nothing else. Node skips an array entry that is no valid target and tries the next. A name with URL characters stays valid here: it holds on its own.
+function validTarget(s: string, kind: "imports" | "exports"): boolean {
+  if (IMPORTS_URL_CHARS.test(s)) return true;
+  if (!s.startsWith("./")) return kind === "imports" && !s.startsWith("../") && !s.startsWith("/");
+  return !/(?:^|[\\/])(?:\.\.?|node_modules)(?:[\\/]|$)/i.test(s.slice(2));
+}
+// The part of a target Node can reach: no `types` condition (only TypeScript picks it), and an array ends at its first valid string entry (the entries
+// after it are never tried; an object entry before it may match no condition, so it is read).
+function reachableTarget(ctx: Ctx, v: unknown, depth: number, kind: "imports" | "exports"): unknown {
+  jsStep();
+  if (ctx.hold) return undefined;
+  if (typeof v === "string") return validTarget(v, kind) ? v : undefined;
+  if (!v || typeof v !== "object") return undefined;
+  if (depth >= IMPORTS_DEPTH) {
+    fail(ctx, "unresolved: imports");
+    return undefined;
+  }
+  if (Array.isArray(v)) {
+    const out: unknown[] = [];
+    for (const x of v) {
+      const r = reachableTarget(ctx, x, depth + 1, kind);
+      out.push(r);
+      if (ctx.hold || typeof r === "string") break;
+    }
+    return out;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, x] of Object.entries(v)) {
+    if (k !== "types") out[k] = reachableTarget(ctx, x, depth + 1, kind);
+  }
+  return out;
+}
+// A file a target names is that exact file: Node tries no extension and no directory index. A manifest is read as data (a version bump
+// alone is no change), so what it holds goes to the reach record that both sides are compared on.
+function addExact(ctx: Ctx, logical: string): void {
+  if (ctx.hold) return;
+  if (badPath(logical)) {
+    fail(ctx, "unresolved: path");
+    return;
+  }
+  const k = ctx.logical.get(logical);
+  if (!k) {
+    ctx.missing.add(logical);
+    return;
+  }
+  if (isManifest(k)) {
+    const pj = parseJson(ctx.bytes.get(k));
+    if (!pj) return;
+    const text = JSON.stringify({ ...pj, version: undefined });
+    jsStep(text.length);
+    (ctx.importsReach ??= new Set()).add(`${k}\0data\0${text}`);
+    return;
+  }
+  ctx.files.add(k);
+  if (ctx.fromGyp) ctx.gypFiles.add(k);
+  scanAdded(ctx, k);
+}
+// The entries of an exports field as a subpath table: a string, an array or a condition object stands for ".".
+function exportsTable(exp: unknown): Record<string, unknown> | undefined {
+  if (!exp || typeof exp !== "object" || Array.isArray(exp)) return { ".": exp };
+  const keys = Object.keys(exp);
+  if (keys.every((k) => k.startsWith("."))) return exp as Record<string, unknown>;
+  return keys.some((k) => k.startsWith(".")) ? undefined : { ".": exp };
+}
+// One entry of an imports map (or, for a bare target that names the package itself, of its exports): pick the key Node picks for the spec, record
+// what it resolved to, and follow every file the reachable part of the target names.
+function followEntry(ctx: Ctx, dir: string, manifest: string, pj: Record<string, unknown>, table: Record<string, unknown>, spec: string, kind: "imports" | "exports"): void {
+  let seen = importsSeen.get(ctx);
+  if (!seen) importsSeen.set(ctx, (seen = new Set()));
+  const once = `${dir}\0${spec}`;
+  if (seen.has(once)) return;
+  seen.add(once);
+  let target: unknown;
+  let fill = "";
+  let pattern = false;
+  let matched = spec;
+  if (Object.hasOwn(table, spec) && !spec.includes("*")) target = table[spec];
+  else {
+    // Node's order: the key with the longer text before the star wins, then the longer key. Each key is charged as it is read.
+    let bestHead = -1;
+    let bestLen = -1;
+    for (const k in table) {
+      jsStep();
+      const star = k.indexOf("*");
+      if (star < 0 || k.indexOf("*", star + 1) >= 0) continue;
+      const head = k.slice(0, star);
+      const tail = k.slice(star + 1);
+      if (spec.length < k.length || !spec.startsWith(head) || !spec.endsWith(tail)) continue;
+      if (head.length < bestHead || (head.length === bestHead && k.length <= bestLen)) continue;
+      bestHead = head.length;
+      bestLen = k.length;
+      fill = spec.slice(head.length, spec.length - tail.length);
+      target = table[k];
+      matched = k;
+      pattern = true;
+    }
+  }
+  target = reachableTarget(ctx, target, 0, kind);
+  if (ctx.hold) return;
+  // What the spec resolves to, kept for the comparison: a swap of two conditions or two aliases reaches the same files on both sides.
+  // The target text is recorded once per manifest and key, charged by its length; each spec that reaches it refers to it by key.
+  if (target !== undefined) {
+    const reach = (ctx.importsReach ??= new Set());
+    const tkey = `${dir}\0target\0${matched}`;
+    if (!seen.has(tkey)) {
+      seen.add(tkey);
+      const text = JSON.stringify(target) ?? "";
+      jsStep(text.length);
+      reach.add(`${manifest}\0key\0${matched}\0${text}`);
+    }
+    reach.add(`${manifest}\0${spec}\0${matched}\0${pattern ? fill : ""}`);
+  }
+  const leaves: string[] = [];
+  const collect = (v: unknown) => {
+    if (typeof v === "string") leaves.push(v);
+    else if (v && typeof v === "object") for (const x of Array.isArray(v) ? v : Object.values(v)) collect(x);
+  };
+  collect(target);
+  for (const leaf of leaves) {
+    if (ctx.hold) return;
+    if (pattern) jsStep(leaf.length);
+    if (pattern && leaf.length + (leaf.split("*").length - 1) * fill.length > IMPORTS_PATH_MAX) {
+      fail(ctx, "unresolved: imports");
+      return;
+    }
+    const to = pattern ? leaf.replaceAll("*", () => fill) : leaf;
+    if (to.startsWith("#") || IMPORTS_URL_CHARS.test(to)) {
+      fail(ctx, "unresolved: imports");
+      return;
+    }
+    if (to.startsWith("./")) {
+      const logical = joinDir(dir, to);
+      if (logical) addExact(ctx, logical);
+      else fail(ctx, "unresolved: path");
+    } else if (kind === "imports") {
+      const name = bundledName(to);
+      if (name !== undefined && name === pj.name && pj.exports != null) {
+        // A bare target that names the package itself goes back in through its exports (a self-reference), not through node_modules.
+        const sub = `.${to.slice(name.length)}`;
+        const self = `${dir}\0self\0${sub}`;
+        if (seen.has(self)) continue;
+        seen.add(self);
+        const tbl = exportsTable(pj.exports);
+        if (!tbl) {
+          fail(ctx, "unresolved: imports");
+          return;
+        }
+        followEntry(ctx, dir, manifest, pj, tbl, sub, "exports");
+        continue;
+      }
+      // A bare target is a package lookup over the files: read once per scope, and charged by the files it scans.
+      const bare = `${dir}\0bare\0${to}`;
+      if (seen.has(bare)) continue;
+      seen.add(bare);
+      jsStep(ctx.logical.size);
+      followOne(ctx, dir ? `${dir}/package.json` : "package.json", to);
+    }
   }
 }
 function followOne(ctx: Ctx, key: string, spec: string): void {
