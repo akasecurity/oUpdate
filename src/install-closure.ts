@@ -628,6 +628,20 @@ function substRead(ctx: Ctx, body: string, loose: boolean, inner?: string[]): st
         continue;
       }
     }
+    // A process substitution runs its text as a line too (`cat <(npx $K .)`): a replay reads that text on its own, and the line keeps it as written.
+    if (loose && inner && !inDq && (c === "<" || c === ">") && body[i + 1] === "(" && body[i - 1] !== c) {
+      const e = endParen(body, i + 2);
+      // One that does not close ends the scan for the rest of the text, as an unclosed `$(` does: each further `<(` would scan to the end again.
+      if (e < 0) {
+        out += body.slice(i);
+        i = body.length;
+        continue;
+      }
+      inner.push(body.slice(i + 2, e - 1));
+      out += body.slice(i, e);
+      i = e;
+      continue;
+    }
     if (c === "`" || (c === "$" && body[i + 1] === "(")) {
       if (!loose) {
         fail(ctx, "unresolved: shell");
@@ -12678,6 +12692,8 @@ function dispatchScriptStages(ctx: Ctx, text: string, depth = 0, unsplit = false
     if (bin === "xargs") {
       const innerAssigns: string[] = [];
       const inner = stageCommand(ws.slice(1).filter((w, k, all) => !all.slice(0, k + 1).every((x) => x.startsWith("-"))), innerAssigns);
+      // In a replay the input names the program a package runner with none of its own runs (`echo $K | xargs npx`).
+      if (inLoose && /^(?:npx|bunx|pnpx)$/.test(runnerName(binName(inner[0] ?? ""))) && replayRunnerUnresolved([...inner, UNRESOLVED], 0, (n) => typeof ctx.raw[n] === "string")) ctx.replayRunner = true;
       if (inner.length && SCRIPT_RUNNERS.has(runnerName(inner[0]!))) {
         // The script name comes from the input: a run with no name after it may run any script.
         const tail = inner[inner.length - 1]!;
@@ -15725,7 +15741,8 @@ function movesRunCore(body: string, dirs: string[] = []): boolean {
     dirs.push(UNSURE);
   }
   // A process substitution (`sh <(cat test/x.sh)`) feeds a command from a file: the files it names are read.
-  for (const m of body.matchAll(/<\(([^)]*)\)/g)) {
+  // Only the text up to the last `)` can hold a close: a run of `<(` with none after it is not rescanned to the end each time.
+  for (const m of body.slice(0, body.lastIndexOf(")") + 1).matchAll(/<\(([^)]*)\)/g)) {
     hit = true;
     // The command word counts when it is itself a path (`<(./test/gen.sh)`).
     words(m[1]!).forEach((t, q) => {
