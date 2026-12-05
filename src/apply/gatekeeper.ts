@@ -129,7 +129,9 @@ export async function gkPending(env: GkEnv, ver: string): Promise<string[] | und
     if (state === "unreadable") return undefined;
     if (state !== "pending") continue;
     const kind = await env.exec(["file", "-b", file]);
-    if (kind.rc === 0 && kind.out.includes("Mach-O")) out.push(file);
+    // A file whose kind cannot be read is not known to be harmless: the listing is unread, never a list that leaves it out.
+    if (kind.rc !== 0) return undefined;
+    if (kind.out.includes("Mach-O")) out.push(file);
   }
   return out;
 }
@@ -295,18 +297,18 @@ export async function gkCheck(env: GkEnv, cask: string, o: GkOptions): Promise<{
   const exes: string[] = [];
   let libs = 0;
   const pending = await gkPending(env, ver);
-  if (pending === undefined) {
+  // A file whose kind cannot be read now is as unread as a flag that cannot: never skipped into a clean answer.
+  const kinds = pending === undefined ? [] : await Promise.all(pending.map((f) => env.exec(["file", "-b", f])));
+  if (pending === undefined || kinds.some((k) => k.rc !== 0)) {
     const note = `${cask}: quarantine flags unreadable`;
     log.push(`  ${cask}: GATEKEEPER — the quarantine flags of ${ver} could not be read; unapproved files may remain`);
     await send(o, log, `⚠️ <b>${o.host} ${cask}: Gatekeeper state unreadable</b>\nThe quarantine flags could not be read, so unapproved files may remain.\nLog: ${o.logFile ?? "-"}`);
     return { note, log };
   }
-  for (const f of pending) {
-    const kind = await env.exec(["file", "-b", f]);
-    if (kind.rc !== 0) continue;
-    if (/Mach-O.*(shared library|bundle)/.test(kind.out)) libs++;
+  pending.forEach((f, i) => {
+    if (/Mach-O.*(shared library|bundle)/.test(kinds[i]!.out)) libs++;
     else exes.push(f.slice(ver.length + 1));
-  }
+  });
   if (!exes.length && !libs) return { note: "", log };
   const note = `${cask}: ${exes.length} unapproved${libs ? ` + ${libs} dylib` : ""}`;
   log.push(`  ${cask}: GATEKEEPER — ${exes.length} executable(s) + ${libs} dylib(s) still quarantined, unapproved:`, ...exes.map((e) => `    ${e}`));
