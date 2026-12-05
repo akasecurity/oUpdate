@@ -29,6 +29,7 @@ export interface InstallView {
   // The entry the root names in the replay of an unresolved line, as `<cwd>\0<line>\0<file>`: compared as a set, so a main that moves between two
   // byte-unchanged files shows even when the files it and the other stages reach are the same on both sides.
   looseReach?: string[];
+  importsReach?: string[];
   arMissing?: string[];
   // The files an npm-run-all --npm-path value names: a changed one holds, and they are in no reach comparison.
   npmFiles?: string[];
@@ -147,6 +148,8 @@ interface Ctx {
   // The scripts the stage pass read (runStageJobs), by name; they are compared with the scripts of every other read.
   stageScripts?: Record<string, string>;
   looseReach?: Set<string>;
+  // The imports-map entry each reached #name resolved to (followImports), compared across both sides.
+  importsReach?: Set<string>;
   hold?: string;
   noEnvIgnore?: boolean; // inside a wrapper other than env: a leading assignment is a command word, not the environment
   ignoreHooks?: boolean; // --ignore-scripts or npm_config_ignore_scripts: no pre/post script runs, and no lifecycle script of pack/version/it
@@ -989,7 +992,129 @@ function followLoadsScan(ctx: Ctx, key: string, text: string): void {
   }
   for (const spec of nul) if (!ctx.hold) followOne(ctx, key, spec);
 }
+// The package.json imports map of the package a file belongs to (the nearest manifest up the tree) redirects a `#name`. Every string leaf of
+// the entry is followed, whatever its condition: the runtime that picks one is not known here, and a retarget in any of them moves what runs.
+const importsParsed = new WeakMap<Uint8Array, Record<string, unknown> | undefined>();
+// The specs already followed in one scan, per manifest scope: a file that requires the same name again reads nothing more.
+const importsSeen = new WeakMap<Ctx, Set<string>>();
+const IMPORTS_DEPTH = 16;
+// Node reads an imports target as a URL: these characters change what it names, so a target that has one is a hold, not a guess.
+// A fragment (a # after the first character) and a control character change what it names the same way. A leading # is its own check.
+// A URL parser strips a leading and a trailing space, so a target with one names another file than the text says; a line separator (U+2028/2029) is one the `.` of a fragment check does not cross.
+const IMPORTS_URL_CHARS = /[%\\?\u0000-\u001f\u007f\u2028\u2029]|^\s|\s$|.#/;
+const IMPORTS_PATH_MAX = 4096;
+function followImports(ctx: Ctx, key: string, spec: string): void {
+  let dir = key.includes("/") ? key.slice(0, key.lastIndexOf("/")) : "";
+  for (;;) {
+    const manifest = ctx.logical.get(dir ? `${dir}/package.json` : "package.json");
+    if (manifest !== undefined) {
+      const bytes = ctx.bytes.get(manifest);
+      if (!bytes) return;
+      if (!importsParsed.has(bytes)) importsParsed.set(bytes, parseJson(bytes));
+      const pj = importsParsed.get(bytes);
+      if (!pj) {
+        fail(ctx, "unresolved: imports");
+        return;
+      }
+      const imports = pj.imports;
+      if (!imports || typeof imports !== "object" || Array.isArray(imports)) return;
+      let seen = importsSeen.get(ctx);
+      if (!seen) importsSeen.set(ctx, (seen = new Set()));
+      const once = `${dir}\0${spec}`;
+      if (seen.has(once)) return;
+      seen.add(once);
+      let target: unknown;
+      let fill = "";
+      let pattern = false;
+      let matched = spec;
+      const table = imports as Record<string, unknown>;
+      if (Object.hasOwn(table, spec) && !spec.includes("*")) target = table[spec];
+      else {
+        // Node's order: the key with the longer text before the star wins, then the longer key. Each key is charged as it is read.
+        let bestHead = -1;
+        let bestLen = -1;
+        for (const k in table) {
+          jsStep();
+          const star = k.indexOf("*");
+          if (star < 0 || k.indexOf("*", star + 1) >= 0) continue;
+          const head = k.slice(0, star);
+          const tail = k.slice(star + 1);
+          if (spec.length < k.length || !spec.startsWith(head) || !spec.endsWith(tail)) continue;
+          if (head.length < bestHead || (head.length === bestHead && k.length <= bestLen)) continue;
+          bestHead = head.length;
+          bestLen = k.length;
+          fill = spec.slice(head.length, spec.length - tail.length);
+          target = table[k];
+          matched = k;
+          pattern = true;
+        }
+      }
+      // What the spec resolves to, kept for the comparison: a swap of two conditions or two aliases reaches the same files on both sides.
+      // The target text is recorded once per manifest and key, charged by its length; each spec that reaches it refers to it by key.
+      if (target !== undefined) {
+        const reach = (ctx.importsReach ??= new Set());
+        const tkey = `${dir}\0target\0${matched}`;
+        if (!seen.has(tkey)) {
+          seen.add(tkey);
+          const text = JSON.stringify(target) ?? "";
+          jsStep(text.length);
+          reach.add(`${manifest}\0key\0${matched}\0${text}`);
+        }
+        reach.add(`${manifest}\0${spec}\0${matched}\0${pattern ? fill : ""}`);
+      }
+      const leaves: string[] = [];
+      const walk = (v: unknown, depth: number) => {
+        jsStep();
+        if (ctx.hold) return;
+        if (typeof v === "string") {
+          leaves.push(v);
+          return;
+        }
+        if (!v || typeof v !== "object") return;
+        if (depth >= IMPORTS_DEPTH) {
+          fail(ctx, "unresolved: imports");
+          return;
+        }
+        for (const x of Array.isArray(v) ? v : Object.values(v)) walk(x, depth + 1);
+      };
+      walk(target, 0);
+      for (const leaf of leaves) {
+        if (ctx.hold) return;
+        if (pattern) jsStep(leaf.length);
+        if (pattern && leaf.length + (leaf.split("*").length - 1) * fill.length > IMPORTS_PATH_MAX) {
+          fail(ctx, "unresolved: imports");
+          return;
+        }
+        const to = pattern ? leaf.replaceAll("*", () => fill) : leaf;
+        if (to.startsWith("#") || IMPORTS_URL_CHARS.test(to)) {
+          fail(ctx, "unresolved: imports");
+          return;
+        }
+        if (to.startsWith("./")) {
+          const logical = joinDir(dir, to);
+          if (logical) addLogical(ctx, logical);
+          else fail(ctx, "unresolved: path");
+        } else {
+          // A bare target is a package lookup over the files: read once per scope, and charged by the files it scans.
+          const bare = `${dir}\0bare\0${to}`;
+          if (seen.has(bare)) continue;
+          seen.add(bare);
+          jsStep(ctx.logical.size);
+          followOne(ctx, dir ? `${dir}/package.json` : "package.json", to);
+        }
+      }
+      return;
+    }
+    if (!dir) return;
+    const slash = dir.lastIndexOf("/");
+    dir = slash < 0 ? "" : dir.slice(0, slash);
+  }
+}
 function followOne(ctx: Ctx, key: string, spec: string): void {
+  if (spec.startsWith("#")) {
+    followImports(ctx, key, spec);
+    return;
+  }
   if (spec.startsWith(".")) {
     const logical = relFrom(key, spec);
     if (logical) addLogical(ctx, logical);
@@ -11705,6 +11830,8 @@ function evalCode(ctx: Ctx, code: string): void {
     return " ";
   });
   for (const spec of specs) addRef(ctx, spec);
+  // Inline code with a quoted string that starts with # (or spells its first character as an escape) may name an imports map entry: any such string holds.
+  if (/['"`](?:#|\\x23|\\u0023|\\u\{0*23\}|\\0*43)/i.test(code)) fail(ctx, "unresolved: imports");
   for (const dir of dynamicRequireDirs(code)) addUnder(ctx, dir);
   // A spec that holds an unresolved expansion (`require('./lib/$(cat n)')`) is matched above as a plain path: it names nothing.
   if (code.includes(UNRESOLVED) || /[+`$]/.test(code) || code.includes("process.env") || !specs.length || !/^[\s;]*$/.test(rest)) {
@@ -12369,6 +12496,8 @@ function runLooseJobs(ctx: Ctx): void {
 
 // The files a write-and-spawn file of the stage pass put in play go to the parent's record (the stage context is dropped).
 function carryWriteSpawn(ctx: Ctx, sc: Ctx): void {
+  // What a #name resolved to in the stage context is compared across both sides like the rest of its reach.
+  for (const k of sc.importsReach ?? []) (ctx.importsReach ??= new Set<string>()).add(k);
   // The self-run targets and the writer files of the stage context: selfWs is read on the parent, whichever context ran the self-run.
   for (const k of sc.selfRan ?? []) (ctx.selfRan ??= new Set<string>()).add(k);
   for (const k of sc.wsWriters ?? []) (ctx.wsWriters ??= new Set<string>()).add(k);
@@ -13630,9 +13759,10 @@ function dispatchNode(ctx: Ctx, argv: string[], i: number): void {
         i++;
         continue;
       }
-      if (name === "-r" || name === "--require" || name === "--import") {
+      if (name === "-r" || name === "--require" || name === "--import" || name === "--loader" || name === "--experimental-loader") {
         const spec = take();
         if (!spec) return;
+        if (spec.startsWith("#")) fail(ctx, "unresolved: imports"); // a preload named by an imports map entry
         ctx.rootRuns = allow; // a preload names a module, so a directory runs its main
         noteHookArgCwd(ctx, spec);
         i++;
@@ -16251,6 +16381,7 @@ function finish(ctx: Ctx, manifest: string, gyp: string | undefined, hook: boole
     arAll: [...(ctx.arRec?.files ?? [])].sort(),
     stageAll: [...(ctx.stageFiles ?? [])].sort(),
     looseReach: [...(ctx.looseReach ?? [])].sort(),
+    importsReach: [...(ctx.importsReach ?? [])].sort(),
     stageOnly: [...(ctx.stageFiles ?? [])].filter((k) => !ctx.files.has(k)).sort(),
     npmFiles: [...(ctx.npmFiles ?? [])].sort(),
     wsFiles: [...(ctx.wsFiles ?? [])].sort(),
@@ -16745,6 +16876,7 @@ function installViewBackslash(files: FileMap): InstallView {
     arAll: merge(v.arAll ?? [], w.arAll ?? []),
     stageAll: merge(v.stageAll ?? [], w.stageAll ?? []),
     looseReach: merge(v.looseReach ?? [], w.looseReach ?? []),
+    importsReach: merge(v.importsReach ?? [], w.importsReach ?? []),
     stageOnly: onlyFiles(v.stageOnly, w.stageOnly),
     npmFiles: merge(v.npmFiles ?? [], w.npmFiles ?? []),
     wsFiles: merge(v.wsFiles ?? [], w.wsFiles ?? []),
