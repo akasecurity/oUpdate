@@ -9,7 +9,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { homedir, hostname } from "node:os";
+import { homedir, hostname, userInfo } from "node:os";
 import type { Item } from "./collect.ts";
 import { type DigestInput, renderDigest } from "./digest.ts";
 import { hostReport, localDate, type HostReport } from "./report.ts";
@@ -24,6 +24,7 @@ import { applyPolicy, DEFAULT_POLICY_NAME, parsePolicy, POLICY_NOTE_PREFIX } fro
 import { cruftCount, cruftLines } from "./cruft.ts";
 import { cleanOldBackups } from "./backups.ts";
 import { readiness } from "./readiness.ts";
+import { brewPrefix, grantFiles, renderGrant } from "../apply/firewall.ts";
 import { ownerDir, realHttpStatus, realReleaseLock, realTakeLock, runOwnerWaiter } from "../apply/owner-waiter.ts";
 import { realFs } from "../apply/fs.ts";
 import { parseLaunchdArgs, type LaunchdArgs } from "./launchd.ts";
@@ -158,6 +159,37 @@ export async function cruftMain(c: Extract<HostCommand, { mode: "cruft" }>, deps
   });
   const c2 = await cruftCount({ fs: deps.fs, configDir: dirname(resolve(c.config)), pinRoots: cfg.pinRoots, ownerlessConfigValues, ...(cfg.adoptedScriptsDir ? { adoptedScriptsDir: cfg.adoptedScriptsDir } : {}) });
   for (const l of cruftLines(c2)) (deps.out ?? ((x: string) => console.log(x)))(l);
+  return 0;
+}
+
+/** `oupdate firewall-grant [--config FILE] [--user NAME]` arguments. */
+export function parseFirewallGrantArgs(argv: string[]): { config: string; user: string } {
+  let config: string | undefined;
+  let user: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    const v = argv[i + 1];
+    if (a !== "--config" && a !== "--user") throw new Error(`unknown flag ${a}`);
+    if (v === undefined || v.startsWith("--")) throw new Error(`${a} needs a value`);
+    i++;
+    if (a === "--config") config = v;
+    else user = v;
+  }
+  return { config: config ?? defaultConfigPath(), user: user ?? userInfo().username };
+}
+
+/**
+ * `oupdate firewall-grant`: prints the files the firewall-allow step's root helper needs, from the
+ * config's firewallAllow and the live brew prefix. Reads and prints only; writes nothing, needs no root.
+ */
+export async function firewallGrantMain(argv: string[], deps: { exec: Exec; helperPath?: string; platform?: string; out?: (text: string) => void }): Promise<number> {
+  const c = parseFirewallGrantArgs(argv);
+  if ((deps.platform ?? process.platform) !== "darwin") throw new Error("firewall-grant is for macOS: the application firewall is a macOS feature");
+  const cfg = loadConfig(c);
+  if (!cfg.firewallAllow.length) throw new Error(`${c.config} has no apply.firewallAllow entries: nothing to grant`);
+  const helper = readFileSync(deps.helperPath ?? join(import.meta.dir, "..", "..", "scripts", "fw-allow"), "utf8");
+  const files = grantFiles(cfg.firewallAllow, { user: c.user, prefix: await brewPrefix(deps.exec, cfg.brew), helper });
+  (deps.out ?? ((t: string) => process.stdout.write(t)))(renderGrant(files));
   return 0;
 }
 
