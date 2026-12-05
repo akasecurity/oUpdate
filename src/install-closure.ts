@@ -10761,12 +10761,16 @@ function quotedTokens(text: string): string[] {
 
 // A command string the code executes (the first argument of exec / execSync / execFile / spawn, or the argument after "-c" in the
 // args array of a shell; see operandTokens) that runs node names the files it runs. Its words are read as a shell does (quotes group and
-// are removed); each command of it (split at `;` `&` `&&` `||` `|` `(` `)`) is read when node is at command position: its first word,
-// after env assignments (X=1), `env`, `npx` or `exec`, or a path ending in /node. A shell at that position with -c (`sh -c '...'`)
-// is read again on its argument. Then the value of -r / --require (spaced or with `=`) and the script are files node resolves from
-// the working directory, as is an --import / --loader value that has an extension (those resolve no other). A known value flag's
-// value is skipped; -e / -p / --eval / --print end the read (their argument is code), as does `-` (stdin); after `--` the next word
-// is the script. After a flag this reader does not know (it may take a value), every later word is a candidate script: wider, never
+// are removed); each command of it (split at `;` `&` `&&` `||` `|` `(` `)`, a backtick and an unquoted newline) is read when node is at
+// command position: its first word, after env assignments (X=1), group and if/while keywords, a ${hole}, and the wrappers env (-C dir
+// and -S are applied), cross-env, nohup, time, nice, timeout, command, exec and npx, also named by path; or a path ending in /node.
+// A shell at that position with -c (`sh -c '...'`, -lc, -euo pipefail -c) is read again on its argument, as is a $(...) or backtick
+// substitution inside double quotes. NODE_OPTIONS=... in front of a command (or after export or env) is read as node flags. Then the
+// value of -r / --require (spaced or with `=`) and the script are files node resolves from the working directory, as is an --import /
+// --loader value that has an extension (those resolve no other) and a --test-reporter value. A known value flag's value is skipped;
+// -e / -p / --eval / --print end the read (their argument is code), as does `-` (stdin); after `--` the next word is the script (all of
+// them under --test, whose glob, directory or default test surface names the files they match). After a flag this reader does not
+// know (it may take a value) and after an expansion alone, every later word is a candidate script: wider, never
 // a guess. A relative path (`./evil`, `lib/x`, `./build.config`) is named from the working directory only; a bare name (`build`) as
 // the args-array form names it: build.js (a unique name anywhere) and what node resolves from the working directory.
 const NODE_VALUE_FLAGS = new Set(["-C", "--conditions", "--env-file", "--env-file-if-exists", "--title", "--experimental-default-type", "--input-type",
@@ -10784,7 +10788,7 @@ const SHELL_PROGRAMS = new Set(["sh", "bash", "zsh", "dash"]);
 // word. One pass over the text.
 // `esc`: a backslash outside quotes makes the next character literal and is removed (`l\ib/x.js` is lib/x.js, `a;b` is one word), and
 // in double quotes one before a quote, a backslash, a dollar or a backtick is; a backslash before a newline vanishes with it.
-function commandWords(raw: string, esc = false): { text: string; op: boolean }[] {
+function commandWords(raw: string, esc = false, subs?: string[]): { text: string; op: boolean }[] {
   const words: { text: string; op: boolean }[] = [];
   let w = "";
   let has = false;
@@ -10813,6 +10817,7 @@ function commandWords(raw: string, esc = false): { text: string; op: boolean }[]
           j += 2;
         } else part += raw[j++]!;
       }
+      if (subs) collectSubstitutions(raw.slice(i + 1, j), subs);
       w += part;
       has = true;
       i = j + 1;
@@ -10822,10 +10827,33 @@ function commandWords(raw: string, esc = false): { text: string; op: boolean }[]
       w += raw.slice(i + 1, end);
       has = true;
       i = end + 1;
+    } else if ((c === ">" || c === "<" || (c === "&" && raw[i + 1] === ">")) && raw[i + 1] !== "(") {
+      // A redirection (2>/dev/null, >&2, &>f, <in) and its target are no words of the command: `2>/dev/null node x` and `node 2>&1 x` run node on x.
+      if (/^\d*$/.test(w)) {
+        w = "";
+        has = false;
+      } else flush();
+      if (c === "&") i++;
+      while (i < n && (raw[i] === ">" || raw[i] === "<")) i++;
+      if (raw[i] === "&") {
+        i++;
+        while (i < n && /[\d-]/.test(raw[i]!)) i++;
+      } else {
+        while (i < n && (raw[i] === " " || raw[i] === "\t")) i++;
+        const q = raw[i];
+        if (q === "'" || q === '"') {
+          const e = raw.indexOf(q, i + 1);
+          i = e < 0 ? n : e + 1;
+        } else while (i < n && !/[\s;|&()<>`]/.test(raw[i]!)) i++;
+      }
+    } else if (c === "\n") {
+      flush(); // an unquoted newline ends a command like `;`
+      words.push({ text: ";", op: true });
+      i++;
     } else if (/\s/.test(c)) {
       flush();
       i++;
-    } else if (c === ";" || c === "|" || c === "&" || c === "(" || c === ")") {
+    } else if (c === ";" || c === "|" || c === "&" || c === "(" || c === ")" || c === "`") {
       flush();
       const two = (c === "|" || c === "&") && raw[i + 1] === c;
       words.push({ text: two ? c + c : c, op: true });
@@ -10839,76 +10867,368 @@ function commandWords(raw: string, esc = false): { text: string; op: boolean }[]
   flush();
   return words;
 }
-// A string with a backslash is read twice: as the shell reads it, and as it was read before the backslash was removed.
-function commandTokens(raw: string, out: string[], depth = 0): void {
-  commandTokensAt(raw, out, depth, true);
-  if (raw.includes("\\")) commandTokensAt(raw, out, depth, false);
+// The command substitutions in the text of a double-quoted string, which a shell runs: $(...) (balanced) and `...`.
+function collectSubstitutions(text: string, subs: string[]): void {
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === "\\") i++;
+    else if (c === "$" && text[i + 1] === "(") {
+      let depth = 1;
+      let j = i + 2;
+      while (j < text.length && depth > 0) {
+        const d = text[j]!;
+        // A quoted ) ('...', \) does not close the substitution.
+        if (d === "'") {
+          const e = text.indexOf("'", j + 1);
+          j = e < 0 ? text.length : e;
+        } else if (d === "\\") j++;
+        else if (d === "(") depth++;
+        else if (d === ")") depth--;
+        j++;
+      }
+      subs.push(text.slice(i + 2, depth === 0 ? j - 1 : j));
+      i = j - 1;
+    } else if (c === "`") {
+      const e = text.indexOf("`", i + 1);
+      if (e < 0) return;
+      subs.push(text.slice(i + 1, e));
+      i = e;
+    }
+  }
 }
-function commandTokensAt(raw: string, out: string[], depth: number, esc: boolean): void {
+// What a template hole stands for: node when it holds process.execPath, argv0 or argv[0] (alone or wrapped, JSON.stringify(process.execPath)).
+const EXEC_PATH = /process\s*\.\s*(?:execPath|argv0)\b|process\s*\.\s*argv\s*\[\s*0\s*\]/;
+// A template literal's text with each ${...} hole replaced by a word: node for process.execPath (or argv0, argv[0]), $H (an expansion
+// no file name matches) for any other, then decoded as a string is. Undefined for an unbalanced hole.
+function templateHoles(lit: string): string | undefined {
+  let out = "";
+  let i = 0;
+  while (i < lit.length) {
+    if (lit[i] === "\\") {
+      out += lit.slice(i, i + 2);
+      i += 2;
+    } else if (lit[i] === "$" && lit[i + 1] === "{") {
+      const j = holeEnd(lit, i + 2, 0);
+      if (j < 0) return undefined;
+      out += EXEC_PATH.test(lit.slice(i + 2, j - 1)) ? "node" : "$H";
+      i = j;
+    } else out += lit[i++];
+  }
+  return decodeJsString(out);
+}
+// The index just past the closing brace of a template hole whose text starts at `i`, or -1 when it never closes. A brace inside a string of
+// the hole (${"}"}) does not count, and a template inside the hole (${c ? `a` : `b`}) is skipped whole, holes and all.
+function holeEnd(t: string, i: number, depth: number): number {
+  let open = 1;
+  while (i < t.length && open > 0) {
+    const c = t[i]!;
+    if (c === "'" || c === '"') {
+      i++;
+      while (i < t.length && t[i] !== c) i += t[i] === "\\" ? 2 : 1;
+      i++;
+    } else if (c === "/" && (t[i + 1] === "/" || t[i + 1] === "*")) {
+      // A comment: a quote or a brace in it counts for nothing.
+      if (t[i + 1] === "/") {
+        const nl = t.indexOf("\n", i);
+        i = nl < 0 ? t.length : nl + 1;
+      } else {
+        const end = t.indexOf("*/", i + 2);
+        i = end < 0 ? t.length : end + 2;
+      }
+    } else if (c === "`") {
+      if (depth > 16) return -1;
+      i = templateEnd(t, i + 1, depth + 1) + 1;
+    } else {
+      if (c === "{") open++;
+      else if (c === "}") open--;
+      i++;
+    }
+  }
+  return open > 0 ? -1 : i;
+}
+// The index of the backtick that closes the template whose text starts at `i` (t.length when it never closes), skipping the holes.
+function templateEnd(t: string, i: number, depth = 0): number {
+  while (i < t.length) {
+    const c = t[i]!;
+    if (c === "\\") i += 2;
+    else if (c === "`") return i;
+    else if (c === "$" && t[i + 1] === "{") {
+      const e = holeEnd(t, i + 2, depth);
+      if (e < 0) return t.length;
+      i = e;
+    } else i++;
+  }
+  return t.length;
+}
+// A string with a backslash is read twice: as the shell reads it, and as it was read before the backslash was removed.
+// `wide`: the call names a working directory of its own ({ cwd: dir }), so a relative script is read by its file name alone.
+function commandTokens(raw: string, out: string[], depth = 0, wide = false): void {
+  commandTokensAt(raw, out, depth, true, wide ? false : "");
+  if (raw.includes("\\")) commandTokensAt(raw, out, depth, false, wide ? false : "");
+}
+// A working directory this reader tracks: a path under the package root (""), null for a directory outside it (nothing there is ours) and
+// false for one it cannot place ($PWD/tools, a cd to a variable): a relative script is then read by its file name alone, wider and never a hold.
+type Dir = string | null | false;
+const joinDirs = (a: Dir, b: Dir): Dir => (a === null || b === null ? null : a === false || b === false ? false : a === "" ? b : b === "" ? a : `${a}/${b}`);
+// The directory a cd, pushd or env -C names, relative to where it runs: undefined for none (cd alone goes home).
+function dirOf(d: string | undefined, absolute: Dir): Dir {
+  if (d === undefined || d === "-" || d.startsWith("~") || d.includes("$") || d.includes("`") || /(^|\/)\.\.(\/|$)/.test(d)) return false;
+  if (d.startsWith("/")) return absolute;
+  const rel = d.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+  return rel === "." ? "" : rel;
+}
+function commandTokensAt(raw: string, out: string[], depth: number, esc: boolean, dir0: Dir | Dir[] = ""): void {
   jsStep(raw.length);
-  const read = commandWords(raw, esc);
+  const subs: string[] = [];
+  const read = commandWords(raw, esc, subs);
   const words = read.map((x) => x.text);
+  // The directories the command may run in: the one it starts in (dir0), then each cd the shell made before it (read both with and without
+  // it, a cd in a subshell ends with it) and env -C dir. A relative name is looked up under each.
+  let cdDir: Dir = "";
+  const starts: Dir[] = Array.isArray(dir0) ? dir0 : [dir0];
+  let bases: Dir[] = starts;
+  const placeBases = (envDir: Dir | undefined): void => {
+    const e = envDir === undefined ? "" : envDir;
+    bases = [];
+    for (const d0 of starts) {
+      bases.push(joinDirs(joinDirs(d0, cdDir), e));
+      if (cdDir !== "") bases.push(joinDirs(d0, e));
+    }
+  };
   const cwd = (w: string): void => {
-    let t = w;
-    while (t.startsWith("./")) t = t.slice(2);
-    if (t.length >= 3 && !t.startsWith("/") && !/(^|\/)\.\.?(\/|$)/.test(t) && /^[A-Za-z0-9_@+][A-Za-z0-9_@+./-]*$/.test(t)) out.push(CWD_MARK + t);
+    let t0 = w;
+    while (t0.startsWith("./")) t0 = t0.slice(2);
+    for (const base of bases) {
+      if (base === null) continue;
+      if (base === false) {
+        // The directory is unknown: the file name alone, as a name and as a stem (a name in any directory).
+        const tail = t0.slice(t0.lastIndexOf("/") + 1);
+        if (/^[A-Za-z0-9_@+][A-Za-z0-9_@+.-]*$/.test(tail)) out.push(tail, tail.replace(/\.(?:js|node)$/, ""));
+        continue;
+      }
+      const t = base !== "" ? `${base}/${t0}` : t0;
+      if (t.length >= 1 && !t.startsWith("/") && !/(^|\/)\.\.?(\/|$)/.test(t) && /^[A-Za-z0-9_@+][A-Za-z0-9_@+./-]*$/.test(t)) out.push(CWD_MARK + t);
+    }
   };
   // A module path (-r): relative from the working directory. A bare name is a package specifier: named from the working directory
   // only, never as a stem anywhere (docs/dotenv.js).
   const required = (w: string | undefined): void => {
     if (w !== undefined && w !== "") cwd(w);
   };
+  // An ES module specifier (--import, --loader, a test reporter) may end in ?query or #hash, which name no file.
+  const specifier = (w: string | undefined): string | undefined => w?.replace(/[?#].*$/, "");
   // An ES module path (--import, --loader): resolved as written, so only one with an extension names a file.
   const imported = (w: string | undefined): void => {
     if (w !== undefined && (w.startsWith(".") || w.includes("/")) && /\.[A-Za-z0-9]+$/.test(w.slice(w.lastIndexOf("/") + 1))) cwd(w);
   };
   // As the args-array form reads a script (operandTokens): a bare name is name.js and the name from the working directory.
   const script = (w: string): void => {
-    if (w.startsWith("/")) out.push(w);
+    if (w.startsWith("$")) {
+      // ${__dirname}/evil.js: the directory is unknown, so the file name alone is read, as a name and as a stem (a name in any directory).
+      const tail = w.slice(w.lastIndexOf("/") + 1);
+      if (w.includes("/") && /^[A-Za-z0-9_@+][A-Za-z0-9_@+.-]*$/.test(tail)) out.push(tail, tail.replace(/\.(?:js|node)$/, ""));
+    } else if (w.startsWith("/")) out.push(w);
     else if (w.startsWith(".") || w.includes("/") || w.includes(".")) cwd(w);
     else if (w !== "") {
       out.push(`${w}.js`);
       cwd(w);
     }
   };
+  // node --test names its files as a glob or a directory (or none: the default test surface); the files they match are read.
+  const testFiles = (w: string): void => {
+    let rel = w;
+    while (rel.startsWith("./")) rel = rel.slice(2);
+    if (rel.startsWith("/") || /(^|\/)\.\.(\/|$)/.test(rel) || rel.includes("$")) return;
+    for (const base of bases) {
+      if (typeof base !== "string") continue;
+      const pat = base !== "" ? `${base}/${rel}` : rel;
+      if (/[*?[{]/.test(pat)) out.push(GLOB_MARK + pat);
+      else if (pat.endsWith("/")) out.push(`${GLOB_MARK}${pat}**`);
+      // A name that is no script file is a directory (suites.v1): its files; a script file is named by the script reader.
+      else if (!SCRIPT_FILE.test(pat)) out.push(`${GLOB_MARK}${pat}/**`);
+    }
+  };
+  // The flags of one node command (words[from..end)): the module each loads, and, when `run`, the scripts it runs. NODE_OPTIONS reads the same
+  // flags and no script.
+  const nodeArgs = (list: string[], from: number, end: number, run: boolean): void => {
+    let wide = false;
+    let tests = false; // node --test runs every file after its flags
+    let named = false; // ... or, with none named, the files of the default test surface
+    for (let j = from; j < end; j++) {
+      const w = list[j]!;
+      const eq = w.indexOf("=");
+      const flag = w.startsWith("-") && eq > 0 ? w.slice(0, eq) : w;
+      const value = w.startsWith("-") && eq > 0 ? w.slice(eq + 1) : undefined;
+      // -e / -p, alone or in a cluster of short flags (two linear tests: one pattern for it backtracks on a long word).
+      if ((/^-[A-Za-z]+$/.test(flag) && /[ep]/.test(flag)) || flag === "--eval" || flag === "--print" || w === "-") break;
+      if (w === "--") {
+        if (run) for (let m = j + 1; m < (tests ? end : Math.min(end, j + 2)); m++) {
+          script(list[m]!);
+          if (tests) testFiles(list[m]!);
+          named = true;
+        }
+        break;
+      }
+      // An expansion alone (${flags}, $ARGS) may be nothing, a flag with its value, or the script: the words after it are still read.
+      if (EXPANSION_WORD.test(w)) {
+        wide = true;
+        continue;
+      }
+      if (/^(?:-r|--require)$/.test(flag)) required(value ?? list[++j]);
+      else if (/^(?:--import|--loader|--experimental-loader)$/.test(flag)) imported(specifier(value ?? list[++j]));
+      else if (flag === "--test-reporter") required(specifier(value ?? list[++j])); // a reporter is a module the runner loads
+      else if (flag === "--run") {
+        // node --run <script> runs a script of package.json: it is marked, and read when the mark is.
+        const name = value ?? list[++j];
+        if (run && name !== undefined) out.push(SCRIPT_RUN_MARK + name);
+        wide = true; // the words after the name stay candidates, as for any flag this reader does not list
+      }
+      else if (NODE_VALUE_FLAGS.has(flag)) {
+        if (value === undefined) j++;
+      } else if (w.startsWith("-")) {
+        if (flag === "--test") tests = true;
+        else if (!NODE_FLAGS.has(flag)) wide = true;
+      } else if (run) {
+        script(w);
+        named = true;
+        if (tests) testFiles(w);
+        if (!wide && !tests) break;
+      }
+    }
+    if (run && tests && !named) out.push(GLOB_MARK);
+  };
   let at = 0;
   while (at < words.length) {
     let end = at;
     while (end < words.length && !read[end]!.op) end++;
-    let k = at;
-    while (k < end && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[k]!) || /^(?:env|npx|exec)$/.test(words[k]!))) k++;
+    const prefix = commandIndex(words, at, end);
+    const k = prefix.k;
+    placeBases(prefix.dir);
+    // NODE_OPTIONS=... in front of a command, after export or env, loads its modules in every node the shell then runs.
+    for (const o of prefix.options) {
+      const parts = commandWords(o).filter((x) => !x.op).map((x) => x.text);
+      nodeArgs(parts, 0, parts.length, false);
+    }
+    // env -S 'node ./x': the string is split into the command and its arguments.
+    if (prefix.split !== undefined && depth < 4) commandTokensAt(prefix.split, out, depth + 1, esc, bases);
     // The command this segment runs may be one of the package's own bins: the word at command position, or a package runner's command.
     for (const t of commandWordsOf(words.slice(at, end))) out.push(t);
-    if (k < end && SHELL_PROGRAMS.has(programName(words[k]!)) && words[k + 1] === "-c" && k + 2 < end && depth < 4) commandTokensAt(words[k + 2]!, out, depth + 1, esc);
-    else if (k < end && NODE_PROGRAMS.has(programName(words[k]!))) {
-      let wide = false;
-      for (let j = k + 1; j < end; j++) {
-        const w = words[j]!;
-        const eq = w.indexOf("=");
-        const flag = w.startsWith("-") && eq > 0 ? w.slice(0, eq) : w;
-        const value = w.startsWith("-") && eq > 0 ? w.slice(eq + 1) : undefined;
-        // -e / -p, alone or in a cluster of short flags (two linear tests: one pattern for it backtracks on a long word).
-        if ((/^-[A-Za-z]+$/.test(flag) && /[ep]/.test(flag)) || flag === "--eval" || flag === "--print" || w === "-") break;
-        if (w === "--") {
-          if (j + 1 < end) script(words[j + 1]!);
-          break;
-        }
-        if (/^(?:-r|--require)$/.test(flag)) required(value ?? words[++j]);
-        else if (/^(?:--import|--loader|--experimental-loader)$/.test(flag)) imported(value ?? words[++j]);
-        else if (NODE_VALUE_FLAGS.has(flag)) {
-          if (value === undefined) j++;
-        } else if (w.startsWith("-")) {
-          if (!NODE_FLAGS.has(flag)) wide = true;
-        } else {
-          script(w);
-          if (!wide) break;
-        }
-      }
+    if (k < end && SHELL_PROGRAMS.has(programName(words[k]!))) {
+      const c = shellCommandIndex(words, k, end);
+      if (c !== undefined && depth < 4) commandTokensAt(words[c]!, out, depth + 1, esc, bases);
+    } else if (k < end && NODE_PROGRAMS.has(programName(words[k]!))) nodeArgs(words, k + 1, end, true);
+    else if (k < end && (words[k] === "cd" || words[k] === "pushd" || words[k] === "popd")) {
+      // The directory the commands after this one run in.
+      const arg = words.slice(k + 1, end).find((x) => !x.startsWith("-") || x === "-");
+      cdDir = words[k] === "popd" ? false : joinDirs(cdDir, dirOf(arg, false));
+    } else if (prefix.exp !== undefined && k < end) {
+      // ${node} ./x, "$npm_node_execpath" x: an expansion may be node, so the words after it are read as node's, after its own flags.
+      nodeArgs(words, prefix.exp + 1, end, true);
     }
     at = end + 1;
   }
+  // A command substitution inside double quotes ("$(node ./x)", "`node ./x`") is a command of its own.
+  if (depth < 4) for (const sub of subs) commandTokensAt(sub, out, depth + 1, esc, dir0);
 }
-
+// A word that is only an expansion: a template hole ($H) or a variable ($X, ${X}).
+const EXPANSION_WORD = /^\$(?:H|[A-Za-z_]\w*|\{[^}]*\})$/;
+// Words that start a command without being one: a group, a negation, the keywords of if / while / until, export, a runner and cross-env.
+const SHELL_STARTERS = new Set(["{", "!", "if", "then", "else", "elif", "do", "while", "until"]);
+const COMMAND_STARTERS = new Set([...SHELL_STARTERS, "export", "cross-env"]);
+// Builtins that take options before their assignments (declare -x NODE_OPTIONS=...), and the words that run the rest of the line as a
+// command string (eval 'node ./x', cross-env-shell A=1 'node ./x').
+const DECLARE_WORDS = new Set(["export", "declare", "typeset", "local", "readonly"]);
+const STRING_RUNNERS = new Set(["eval", "cross-env-shell"]);
+// Where a segment's command is (words[at..end)): past assignments, the starters above, expansions (${prefix}) and the wrappers that run
+// the command after them (env, nohup, time, nice, timeout ... named by path too, /usr/bin/env, with their options). A NODE_OPTIONS
+// assignment on the way is pushed to `options`; env -C dir is `dir` (a Dir); env -S 'cmd' is `split`: the string and the words after
+// it, as is the rest of an eval or cross-env-shell line. `exp` is the first expansion word skipped. `k` is `end` when nothing runs (a
+// lookup such as command -v).
+function commandIndex(words: string[], at: number, end: number): { k: number; options: string[]; dir?: Dir; split?: string; exp?: number } {
+  const options: string[] = [];
+  let dir: Dir | undefined;
+  let exp: number | undefined;
+  let k = at;
+  const done = (n: number, split?: string) => ({ k: n, options, dir, split, exp });
+  while (k < end) {
+    const w = words[k]!;
+    const wrapper = binName(w);
+    if (/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(w)) {
+      if (/^NODE_OPTIONS\+?=/.test(w)) options.push(w.slice(w.indexOf("=") + 1));
+      k++;
+    } else if (DECLARE_WORDS.has(w)) {
+      k++;
+      while (k < end && words[k]!.startsWith("-")) k++;
+    } else if (STRING_RUNNERS.has(w)) {
+      k++;
+      while (k < end && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[k]!)) k++;
+      return done(end, words.slice(k, end).join(" "));
+    } else if (wrapper === "npx") {
+      // npx -y node ./x: its options (a value for -p, --package, ...) come before the command.
+      k++;
+      while (k < end && words[k]!.startsWith("-")) {
+        const o = words[k++]!;
+        if (o === "--") break;
+        if (RUNNER_VALUE_OPTS.has(o)) k++;
+      }
+    } else if (COMMAND_STARTERS.has(w)) k++;
+    else if (EXPANSION_WORD.test(w)) {
+      exp ??= k;
+      k++;
+    } else if (Object.hasOwn(WRAPPER_VALUE_OPTS, wrapper)) {
+      k++;
+      while (k < end && words[k]!.startsWith("-")) {
+        const o = words[k++]!;
+        if (o === "--") break;
+        if (wrapperLookup(wrapper, o)) return done(end);
+        if (wrapper === "env" && /^-[A-Za-z]/.test(o) && !o.startsWith("--")) {
+          // A short cluster (-i, -iS, -Cdata): up to the first letter that takes a value, which is the rest of the word or the next word.
+          for (let c = 1; c < o.length; c++) {
+            const ch = o[c]!;
+            if (!"uCPSaLU".includes(ch)) continue;
+            const v = o.slice(c + 1) || words[k++] || "";
+            if (ch === "S") return done(end, [v, ...words.slice(k, end)].join(" "));
+            if (ch === "C") dir = dirOf(v, null);
+            break;
+          }
+          continue;
+        }
+        if (wrapper === "env") {
+          if (o === "--split-string" || o.startsWith("--split-string=")) {
+            const v = o === "--split-string" ? words[k++] ?? "" : o.slice("--split-string=".length);
+            return done(end, [v, ...words.slice(k, end)].join(" "));
+          }
+          if (o === "--chdir" || o.startsWith("--chdir=")) {
+            dir = dirOf(o.startsWith("--chdir=") ? o.slice(8) : words[k++], null);
+            continue;
+          }
+        }
+        if (WRAPPER_VALUE_OPTS[wrapper]!.has(o)) k++;
+      }
+      k += WRAPPER_OPERANDS[wrapper] ?? 0;
+    } else return done(k);
+  }
+  return done(end);
+}
+// A shell's `-c` in one word: alone or clustered with other short options (-c, -lc, -xc, -ec).
+const SHELL_C_FLAG = /^-[A-Za-z]*c[A-Za-z]*$/;
+// The shell options that take the next word as their value: -o / -O alone or last in a cluster (-eo, -euo), --rcfile and --init-file.
+const SHELL_VALUE_FLAG = /^(?:[-+][A-Za-z]*[oO]|--(?:rcfile|init-file))$/;
+// The index of the command string a shell (words[k]) is given with -c: options come before it (-e -c, -lc, -o pipefail -c, -euo pipefail -c,
+// --rcfile f -c) and after it (-c -e "cmd"); the first word that is not an option is the string. A short cluster ending in o or O
+// (-eo, -euo) takes the next word, as do --rcfile and --init-file. Undefined when the shell has no -c (it runs a file or stdin).
+function shellCommandIndex(words: string[], k: number, end: number): number | undefined {
+  let c = false;
+  for (let j = k + 1; j < end; j++) {
+    const w = words[j]!;
+    // After -c, `--` ends the options: the next word is the string.
+    if (w === "--") return c && j + 1 < end ? j + 1 : undefined;
+    if (!/^[-+][A-Za-z-]/.test(w)) return c ? j : undefined;
+    if (SHELL_C_FLAG.test(w)) c = true;
+    if (SHELL_VALUE_FLAG.test(w)) j++; // -o pipefail, -O extglob, --rcfile f: the next word is its value
+  }
+  return undefined;
+}
 // Basename -> files, and extension-less stem -> files, built once per file map so a scan of many quoted tokens stays linear.
 const NAME_INDEX = new WeakMap<Map<string, string>, { names: Map<string, string[]>; stems: Map<string, string[]> }>();
 function nameIndex(logicalMap: Map<string, string>): { names: Map<string, string[]>; stems: Map<string, string[]> } {
@@ -10952,6 +11272,10 @@ const SCRIPT_MARK = "\u0002";
 const RUN_MARK = "\u0004";
 // A package spec a runner installs for its command (-p <spec>): only this package itself counts.
 const PKG_MARK = "\u0006";
+// A glob (or a directory as dir/**) of files node --test runs, relative to the working directory; empty: the default test surface.
+const GLOB_MARK = "\u0007";
+// node --run <script>: a script of package.json, run when the mark is read.
+const SCRIPT_RUN_MARK = "\u0008";
 // The shell runs its own builtin for these words, never a bin of that name.
 const SHELL_BUILTINS = new Set(["echo", "printf", "cd", "pushd", "popd", "test", "[", "[[", "true", "false", "export", "set", "unset", "read", "readonly", "local", "declare",
   "typeset", "eval", "exec", "source", ".", ":", "exit", "return", "shift", "alias", "unalias", "wait", "trap", "umask", "ulimit", "kill", "pwd", "type", "hash", "command",
@@ -11155,9 +11479,9 @@ function runnerCommandRead(argv: string[], i: number, hasScript: (name: string) 
 // of those that take one; timeout's duration), unless it is a shell builtin, or a package runner's command.
 function commandWordsOf(ws: string[]): string[] {
   let k = 0;
-  while (k < ws.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(ws[k]!)) k++;
-  while (k < ws.length && Object.hasOwn(WRAPPER_VALUE_OPTS, ws[k]!)) {
-    const wrapper = ws[k++]!;
+  while (k < ws.length && (/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(ws[k]!) || SHELL_STARTERS.has(ws[k]!) || ws[k] === "cross-env")) k++;
+  while (k < ws.length && Object.hasOwn(WRAPPER_VALUE_OPTS, binName(ws[k]!))) {
+    const wrapper = binName(ws[k++]!);
     const takes = WRAPPER_VALUE_OPTS[wrapper]!;
     while (k < ws.length && (ws[k]!.startsWith("-") || (wrapper === "env" && /^[A-Za-z_][A-Za-z0-9_]*=/.test(ws[k]!)))) {
       const o = ws[k++]!;
@@ -11165,7 +11489,7 @@ function commandWordsOf(ws: string[]): string[] {
       if (wrapperLookup(wrapper, o)) return [];
       if (takes.has(o)) k++;
     }
-    if (wrapper === "timeout") k++;
+    k += WRAPPER_OPERANDS[wrapper] ?? 0;
   }
   const w = ws[k];
   if (w === undefined) return [];
@@ -11253,7 +11577,15 @@ const WRAPPER_VALUE_OPTS: Record<string, Set<string>> = {
   stdbuf: new Set(["-i", "-o", "-e"]),
   setsid: new Set(),
   ionice: new Set(["-c", "--class", "-n", "--classdata", "-p", "--pid"]),
+  doas: new Set(["-u", "-C", "-a"]),
+  caffeinate: new Set(["-t", "-w"]),
+  busybox: new Set(),
+  chrt: new Set(),
+  arch: new Set(),
+  builtin: new Set(),
 };
+// Words the wrapper takes after its options that are not the command (timeout's duration, chrt's priority).
+const WRAPPER_OPERANDS: Record<string, number> = { timeout: 1, chrt: 1 };
 // A runner's command, marked: SCRIPT_MARK where the package manager runs a script of that name first (yarn tool, pnpm tool, bun run
 // tool), so the package's scripts decide it when the mark is read; BIN_MARK elsewhere (npx tool).
 function runnerMarks(ws: string[], k: number): string[] {
@@ -11296,7 +11628,7 @@ const SHELL_STRING_CALLS = new Set(["exec", "execSync", "execFile", "execFileSyn
 // real call syntax, never from text inside another string.
 function operandTokens(text: string, commands?: string[], escCommands?: string[]): string[] {
   const out: string[] = [];
-  type Frame = { open: string; callee: string; pending: string[]; extra: string[]; lit: number; litMark: number; quiet: boolean; node: boolean; plain: boolean; args: number; prev?: string; shell?: 1 | 2 };
+  type Frame = { open: string; callee: string; pending: string[]; extra: string[]; lit: number; litMark: number; quiet: boolean; node: boolean; plain: boolean; args: number; prev?: string; shell?: 1 | 2; skip?: boolean };
   // A word joins a frame's pending list, or its extra list: the words only a node command's args array adds (flag stems, working-directory
   // names, script stems beyond the first word). The extra list is kept apart so pending stays the plain word list and its first word
   // is still the command word. The frame remembers whether any word names node, and whether any is not a subscript key,
@@ -11325,34 +11657,46 @@ function operandTokens(text: string, commands?: string[], escCommands?: string[]
     if (c === "'" || c === '"' || c === "`") {
       let j = i + 1;
       let plain = c !== "`";
-      while (j < n && text[j] !== c) {
-        if (text[j] === "\\") {
-          plain = false;
+      if (c === "`") j = templateEnd(text, j);
+      else
+        while (j < n && text[j] !== c) {
+          if (text[j] === "\\") {
+            plain = false;
+            j++;
+          } else if (text[j] === "\n") break;
           j++;
-        } else if (text[j] === "\n" && c !== "`") break;
-        j++;
-      }
+        }
       const top = stack[stack.length - 1];
       // A string with an escape is read by its value (`"node l\\ib/x.js"` runs node on lib/x.js), as long as it holds no ${ hole.
       let cmdRaw: string | undefined;
       if (commands && top && j < n && text[j] === c && j - i - 1 <= 512) {
         const lit = text.slice(i + 1, j);
-        cmdRaw = plain ? lit : c === "`" && lit.includes("${") ? undefined : decodeJsString(lit);
+        // A template's holes are read as words they stand for: node for process.execPath, an unknown word for any other.
+        cmdRaw = plain ? lit : c === "`" && lit.includes("${") ? templateHoles(lit) : decodeJsString(lit);
+        // process.execPath + " ./x": the program of a command string is node.
+        if (cmdRaw !== undefined && top.open === "(" && SHELL_STRING_CALLS.has(top.callee) && top.args === 0 && top.prev === undefined
+          && top.pending.length === 0 && new RegExp(`(?:${EXEC_PATH.source})\\s*\\)*\\s*\\+\\s*$`).test(text.slice(Math.max(0, i - 64), i))) cmdRaw = `node ${cmdRaw}`;
       }
       if (commands && cmdRaw !== undefined && top) {
         const raw = cmdRaw;
         // A decoded string's commands are the backslash reading's: kept apart, read on records of their own.
         const sink = plain ? commands : (escCommands ?? commands);
         const caller = stack[stack.length - 2];
-        if (top.open === "(" && SHELL_STRING_CALLS.has(top.callee) && top.args === 0 && top.prev === undefined && top.pending.length === 0) commandTokens(raw, sink);
-        else if (top.open === "[" && top.shell !== 2 && caller?.open === "(" && COMMAND_CALLS.has(caller.callee) && caller.pending[0] !== undefined
+        if (top.open === "(" && SHELL_STRING_CALLS.has(top.callee) && top.args === 0 && top.prev === undefined && top.pending.length === 0) {
+          // exec("node ./x", { cwd: dir }): the script is looked up in a directory this reader cannot place.
+          commandTokens(raw, sink, 0, /^\s*,\s*\{[^}]{0,200}\bcwd\b/.test(text.slice(j + 1, j + 260)));
+        } else if (top.open === "[" && top.shell !== 2 && caller?.open === "(" && COMMAND_CALLS.has(caller.callee) && caller.pending[0] !== undefined
           && SHELL_PROGRAMS.has(programName(caller.pending[0]))) {
           // After -c the shell takes options (-e, -c again, --) up to its first word that is not one: that is the command. The strings
           // after the command are its positional parameters ($0, $1, ...), never commands.
-          if (top.shell === 1 && !raw.startsWith("-")) {
+          if (top.skip) top.skip = false; // the value of -o / --rcfile: no command
+          else if (top.shell === 1 && !raw.startsWith("-")) {
             commandTokens(raw, sink);
             if (plain) top.shell = 2;
-          } else if (plain && raw === "-c") top.shell = 1;
+          } else if (plain) {
+            if (SHELL_VALUE_FLAG.test(raw)) top.skip = true;
+            else if (SHELL_C_FLAG.test(raw)) top.shell = 1;
+          }
         }
         // Only a plain string moves the frame (as before): a decoded string is read too, but leaves the next string to be read as well.
         if (plain) top.prev = raw;
@@ -11496,6 +11840,122 @@ function settled(ctx: Ctx, key: string | undefined): boolean {
   return scanDone(ctx, key) || key.endsWith(".node");
 }
 
+// The script files a glob matches (node --test 'test/**/*.js', test/** for a directory), or with no pattern the files node --test finds on
+// its own: any file in a test directory, and test.js, test-*.js and *.test.js / *-test.js / *_test.js anywhere, outside node_modules.
+// The glob is matched by walking its tokens over the path once each (no regular expression, so no backtracking), and the number of
+// distinct patterns read per file set is capped: past it every script file counts, which is wider and never a hold.
+const SCRIPT_FILE = /\.(?:[cm]?[jt]s)$/;
+const GLOB_MEMO = new WeakMap<Map<string, string>, Map<string, string[]>>();
+const GLOB_PATTERN_CAP = 64;
+const GLOB_BRACE_CAP = 64;
+type GlobToken = { k: "lit"; c: string } | { k: "one" } | { k: "star" } | { k: "any" } | { k: "dirs" } | { k: "set"; neg: boolean; ranges: [string, string][] };
+// {a,b} alternatives, nested ones too; more than GLOB_BRACE_CAP results turn the rest of the groups into `*`.
+function expandBraces(pat: string, budget = { n: GLOB_BRACE_CAP }): string[] {
+  const open = pat.indexOf("{");
+  if (open < 0) return [pat];
+  let depth = 0;
+  let close = -1;
+  const cuts: number[] = [];
+  for (let i = open; i < pat.length; i++) {
+    if (pat[i] === "{") depth++;
+    else if (pat[i] === "}" && --depth === 0) {
+      close = i;
+      break;
+    } else if (pat[i] === "," && depth === 1) cuts.push(i);
+  }
+  if (close < 0) return [pat];
+  const pre = pat.slice(0, open);
+  const post = pat.slice(close + 1);
+  const bounds = [open, ...cuts, close];
+  const alts = bounds.slice(0, -1).map((from, i) => pat.slice(from + 1, bounds[i + 1]!));
+  if (budget.n < alts.length) return expandBraces(`${pre}*${post}`, budget);
+  budget.n -= alts.length - 1;
+  const out: string[] = [];
+  for (const alt of alts) for (const r of expandBraces(pre + alt + post, budget)) out.push(r);
+  return out;
+}
+function globTokens(pat: string): GlobToken[] {
+  const toks: GlobToken[] = [];
+  for (let i = 0; i < pat.length; i++) {
+    const c = pat[i]!;
+    if (c === "*" && pat[i + 1] === "*") {
+      while (pat[i + 1] === "*") i++;
+      if (pat[i + 1] === "/") {
+        toks.push({ k: "dirs" });
+        i++;
+      } else toks.push({ k: "any" });
+    } else if (c === "*") toks.push({ k: "star" });
+    else if (c === "?") toks.push({ k: "one" });
+    else if (c === "[" && pat.indexOf("]", i + 2) > 0) {
+      const e = pat.indexOf("]", i + 2);
+      let body = pat.slice(i + 1, e);
+      const neg = body[0] === "!" || body[0] === "^";
+      if (neg) body = body.slice(1);
+      const ranges: [string, string][] = [];
+      for (let m = 0; m < body.length; m++) {
+        if (body[m + 1] === "-" && m + 2 < body.length) {
+          ranges.push([body[m]!, body[m + 2]!]);
+          m += 2;
+        } else ranges.push([body[m]!, body[m]!]);
+      }
+      toks.push({ k: "set", neg, ranges });
+      i = e;
+    } else toks.push({ k: "lit", c });
+  }
+  return toks;
+}
+function globMatch(toks: GlobToken[], s: string): boolean {
+  const m = s.length;
+  jsStep(toks.length * (m + 1));
+  let reach = new Uint8Array(m + 1);
+  reach[0] = 1;
+  for (const t of toks) {
+    const next = new Uint8Array(m + 1);
+    if (t.k === "star" || t.k === "any") {
+      for (let j = 0; j <= m; j++) next[j] = reach[j] || (j > 0 && next[j - 1] && (t.k === "any" || s[j - 1] !== "/")) ? 1 : 0;
+    } else if (t.k === "dirs") {
+      let before = 0; // a position before j was reached
+      for (let j = 0; j <= m; j++) {
+        next[j] = reach[j] || (before && j > 0 && s[j - 1] === "/") ? 1 : 0;
+        if (reach[j]) before = 1;
+      }
+    } else {
+      for (let j = 0; j < m; j++) {
+        if (!reach[j]) continue;
+        const ch = s[j]!;
+        if (t.k === "lit" ? ch === t.c : ch !== "/" && (t.k === "one" || t.ranges.some(([lo, hi]) => ch >= lo && ch <= hi) !== t.neg)) next[j + 1] = 1;
+      }
+    }
+    reach = next;
+  }
+  return reach[m] === 1;
+}
+function globMatches(logical: Map<string, string>, pat: string): string[] {
+  let memo = GLOB_MEMO.get(logical);
+  if (!memo) GLOB_MEMO.set(logical, (memo = new Map()));
+  const seen = memo.get(pat);
+  if (seen) return seen;
+  let test: (f: string) => boolean;
+  if (pat === "") test = (f) => /(^|\/)test\//.test(f) || /(^|\/)(?:test|test-[^/]+|[^/]+[.\-_]test)\.[cm]?[jt]s$/.test(f);
+  else if (pat.length > 512) test = () => false;
+  else if (memo.size >= GLOB_PATTERN_CAP) test = () => true;
+  else {
+    const alts = expandBraces(pat).map((a) => {
+      const toks = globTokens(a);
+      let lead = "";
+      for (const t of toks) {
+        if (t.k !== "lit") break;
+        lead += t.c;
+      }
+      return { toks, lead };
+    });
+    test = (f) => alts.some((a) => f.startsWith(a.lead) && globMatch(a.toks, f));
+  }
+  const hits: string[] = [];
+  for (const f of logical.keys()) if (f.length <= 1024 && SCRIPT_FILE.test(f) && !/(^|\/)node_modules\//.test(f) && test(f)) hits.push(f);
+  memo.set(pat, hits);
+  return hits;
+}
 function addLiteralToken(ctx: Ctx, token: string, operand = false): void {
   if (token.startsWith(RUN_MARK) || token.startsWith(PKG_MARK)) {
     readSelfTargets(ctx, selfTargets(ctx, token.slice(1)));
@@ -11507,10 +11967,18 @@ function addLiteralToken(ctx: Ctx, token: string, operand = false): void {
     for (const target of ownBinTargets(ctx, w)) readOwnBin(ctx, target);
     return;
   }
+  if (token.startsWith(SCRIPT_RUN_MARK)) {
+    if (!ctx.hold) runScript(ctx, token.slice(1), true);
+    return;
+  }
+  if (token.startsWith(GLOB_MARK)) {
+    if (!ctx.hold) for (const logical of globMatches(ctx.logical, token.slice(1))) addLogical(ctx, logical);
+    return;
+  }
   if (token.startsWith(CWD_MARK)) {
     const w = token.slice(1);
     // A bare word, or a path from the working directory (a relative path in a command string), never one leaving it.
-    if (w.length >= 3 && /^[A-Za-z0-9_@+][A-Za-z0-9_@+./-]*$/.test(w) && !/(^|\/)\.\.?(\/|$)/.test(w) && !ctx.hold) {
+    if (w.length >= 1 && /^[A-Za-z0-9_@+][A-Za-z0-9_@+./-]*$/.test(w) && !/(^|\/)\.\.?(\/|$)/.test(w) && !ctx.hold) {
       if (findFile(ctx, w) !== undefined) addLogical(ctx, w);
     }
     return;
