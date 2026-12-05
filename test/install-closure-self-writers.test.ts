@@ -39,8 +39,12 @@ for (const [label, scripts] of [
   test(`pin: a main moved between two writer files holds (held before this change too): ${label}`, () => {
     expect(pair(scripts)).toBe(true);
   });
-test("pin: the same hooks over two plain files release, as the parent releases them", () => {
-  expect(pair({ postinstall: "echo $X | cat && node ." }, PLAIN)).toBe(false);
+// A main moved between two byte-unchanged plain files beside an unresolved pipe line is held since the replay compares what each stage reached
+// (oup391-loose-pipe-retarget.test.ts); a pipe line with nothing unresolved, as the parent reads it, still releases.
+test("the unresolved pipe line over two plain files holds a main that moved", () => {
+  expect(pair({ postinstall: "echo $X | cat && node ." }, PLAIN)).toBe(true);
+});
+test("pin: hooks over two plain files release, as the parent releases them", () => {
   expect(pair({ preinstall: "node .", postinstall: NAMED }, PLAIN)).toBe(false);
 });
 

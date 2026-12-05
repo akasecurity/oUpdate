@@ -1060,6 +1060,11 @@ function installClosureSignals(oldFiles: FileMap, newFiles: FileMap): Signal[] {
     const nS = new Set(newV.stageAll ?? []);
     for (const k of oS) if (!nS.has(k)) pushStage(k);
     for (const k of nS) if (!oS.has(k)) pushStage(k);
+    // The entry the root names in an unresolved line's replay: a main moved between two files that reach the same files shows here.
+    const oL = new Set(oldV.looseReach ?? []);
+    const nL = new Set(newV.looseReach ?? []);
+    for (const e of oL) if (!nL.has(e)) push(`file ${e.slice(e.lastIndexOf("\0") + 1)}`);
+    for (const e of nL) if (!oL.has(e)) push(`file ${e.slice(e.lastIndexOf("\0") + 1)}`);
   }
   // A widening that takes every file puts every file on both sides in the sets above, so a main or bin moved between two files
   // both releases hold shows nowhere there. The same comparison on the reads without those widenings still shows it (a side that
