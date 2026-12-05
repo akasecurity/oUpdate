@@ -12,7 +12,7 @@ export type Ecosystem = "npm" | "pypi";
 // These mean the install surface could not be computed. Any other install hold
 // is a form we compared and found unchanged, which is not a hold.
 export function surfaceCap(reason: string): boolean {
-  return /^(glob|pattern length|key count|unresolved: manifest|unresolved: path|unresolved: script depth|replay runner|stage count|case-fold|scanner fault)/.test(reason);
+  return /^(glob|pattern length|key count|unresolved: manifest|unresolved: imports|unresolved: path|unresolved: script depth|replay runner|stage count|case-fold|scanner fault)/.test(reason);
 }
 
 // Symlink entries from readArtifact. Their bytes are the link target (what pip writes for a wheel's
@@ -1065,6 +1065,14 @@ function installClosureSignals(oldFiles: FileMap, newFiles: FileMap): Signal[] {
     const nL = new Set(newV.looseReach ?? []);
     for (const e of oL) if (!nL.has(e)) push(`file ${e.slice(e.lastIndexOf("\0") + 1)}`);
     for (const e of nL) if (!oL.has(e)) push(`file ${e.slice(e.lastIndexOf("\0") + 1)}`);
+  }
+  // An imports-map entry a reached #name resolved to: a different one on the two sides holds, though the same files may be reached (a swap of two conditions).
+  {
+    const oI = new Set(oldV.importsReach ?? []);
+    const nI = new Set(newV.importsReach ?? []);
+    const at = (e: string) => e.slice(0, e.indexOf("\0"));
+    for (const e of oI) if (!nI.has(e)) push(`file ${at(e)}`);
+    for (const e of nI) if (!oI.has(e)) push(`file ${at(e)}`);
   }
   // A widening that takes every file puts every file on both sides in the sets above, so a main or bin moved between two files
   // both releases hold shows nowhere there. The same comparison on the reads without those widenings still shows it (a side that
