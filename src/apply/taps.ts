@@ -55,7 +55,9 @@ export function outdatedVersions(pkg: string, verbose: string, kind?: "<" | "!="
     const n = f[0] ?? "";
     if (n !== pkg && !n.endsWith(`/${pkg}`)) continue;
     if (kind && !f.slice(1, -1).includes(kind)) continue;
-    const old = line.match(/\(([^)]*)\)/)?.[1] ?? "";
+    // first "(" that has a ")" after it, up to the next ")": one pass, no rescan per "("
+    const open = line.indexOf("(");
+    const old = open >= 0 && open < line.lastIndexOf(")") ? line.slice(open + 1, line.indexOf(")", open + 1)) : "";
     let nv = "";
     for (let i = 1; i < f.length - 1; i++) if (f[i] === "<" || f[i] === "!=") { nv = f[i + 1]!; break; }
     if (!nv) nv = f.at(-1) ?? "";
