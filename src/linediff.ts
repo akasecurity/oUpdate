@@ -245,8 +245,19 @@ export function lineStates(lines: string[], mode: LexMode, seed: LexSeed): { sta
   const fOpen = (l: string, at: number) => {
     let j = at;
     while (j > 0 && j > at - 2 && /[A-Za-z]/.test(l[j - 1]!)) j--;
-    fStr = /f/i.test(l.slice(j, at)) && (j === 0 || !isId(l[j - 1]!));
+    fStr = /[ft]/i.test(l.slice(j, at)) && (j === 0 || !isId(l[j - 1]!)); // f and t (a PEP 750 template string) read their braces the same way
     fDepth = 0;
+  };
+  // The width of one character inside an f-string body. Outside a hole a doubled brace is a literal brace and changes nothing; inside a hole
+  // (and in its format spec) every brace counts, so `}}{x:{` (-0 +1 +1) is two holes open, not a balanced run.
+  const fStep = (l: string, k: number): number => {
+    const ch = l[k]!;
+    // A string or a comment inside a hole (3.12) hides its own braces from this count: read the line as unknown.
+    if (fStr && fDepth > 0 && (ch === "'" || ch === '"' || ch === "#")) tainted = true;
+    if (!fStr || (ch !== "{" && ch !== "}")) return 1;
+    if (fDepth === 0 && l[k + 1] === ch) return 2;
+    fDepth += ch === "{" ? 1 : -1;
+    return 1;
   };
   const fClose = () => { if (fStr && fDepth !== 0) tainted = true; fStr = false; };
   for (let li = 0; li < lines.length; li++) {
@@ -255,6 +266,7 @@ export function lineStates(lines: string[], mode: LexMode, seed: LexSeed): { sta
     out.push(now === last ? last : (last = now));
     kindsOut.push(contextLabel(top()));
     let ran = false; // some part of this line runs as code in this version
+    let sol = true; // only whitespace, comments or a line terminator of any kind (CR and U+2028 too) since the last line start: a `-->` here is a comment
     gap = true;
     let i = 0;
     if (li === 0 && !py) {
@@ -271,6 +283,7 @@ export function lineStates(lines: string[], mode: LexMode, seed: LexSeed): { sta
       const t = top();
       const c = line[i]!;
       if (t === "/*") {
+        if (TERMINATOR.test(c)) sol = true; // a block comment that holds a line terminator is one to the HTML-close rule
         if (c === "*" && line[i + 1] === "/") {
           pop();
           i += 2;
@@ -281,21 +294,21 @@ export function lineStates(lines: string[], mode: LexMode, seed: LexSeed): { sta
       } else if (t === "`") {
         if (c === "\\") i += 2;
         else if (c === "`") { pop(); i++; reset(); }
-        else if (c === "$" && line[i + 1] === "{") { ran = true; push("${"); i += 2; prev2 = prev; prev = "{"; word = ""; wordDot = false; parenRegex = false; }
+        else if (c === "$" && line[i + 1] === "{") { ran = true; sol = false; push("${"); i += 2; prev2 = prev; prev = "{"; word = ""; wordDot = false; parenRegex = false; }
         else i++;
       } else if (t === '"""' || t === "'''") {
         if (c === "\\") i += fStr && (line[i + 1] === "{" || line[i + 1] === "}") ? 1 : 2;
         else if (line.startsWith(t, i)) { pop(); fClose(); i += 3; reset(); }
-        else { if (fStr) fDepth += c === "{" ? 1 : c === "}" ? -1 : 0; i++; }
+        else i += fStep(line, i);
       } else if (t === '"' || t === "'") {
         if (c === "\\") i += fStr && (line[i + 1] === "{" || line[i + 1] === "}") ? 1 : 2;
         else if (c === t) { pop(); fClose(); i++; reset(); }
-        else { if (fStr) fDepth += c === "{" ? 1 : c === "}" ? -1 : 0; i++; }
+        else i += fStep(line, i);
       } else {
         // code: the top is empty, a hole or a brace inside one
         const inHole = t === "${" || t === "{";
-        const fresh = !ran; // no code before this character on the line
-        if (!ran && !/\s/.test(c) && !(c === "/" && (line[i + 1] === "*" || (line[i + 1] === "/" && !py))) && !(c === "#" && py)) ran = true;
+        const fresh = sol; // no code before this character since a line start or a line terminator
+        if (!/\s/.test(c) && !(c === "/" && (line[i + 1] === "*" || (line[i + 1] === "/" && !py))) && !(c === "#" && py)) { ran = true; sol = false; }
         if (c === "/" && line[i + 1] === "*") { cmt = [prev, prev2, word, wordDot, parenRegex]; push("/*"); i += 2; }
         else if ((c === "/" && line[i + 1] === "/" && !py) || (c === "#" && py) || (!py && (line.startsWith("<!--", i) || (fresh && line.startsWith("-->", i))))) {
           // a line comment ends at a line terminator: LF, CR, U+2028, U+2029. `<!--` and a `-->` that starts a line are comments in a script (CommonJS) and operators in a module: read as a comment, and taint
@@ -304,7 +317,8 @@ export function lineStates(lines: string[], mode: LexMode, seed: LexSeed): { sta
           if (!m) break;
           i += m.index + 1;
           gap = true;
-        } else if (TERMINATOR.test(c)) { i++; gap = true; }
+          sol = true;
+        } else if (TERMINATOR.test(c)) { i++; gap = true; sol = true; }
         else if (c === "`") { push("`"); i++; }
         else if (py && (line.startsWith('"""', i) || line.startsWith("'''", i))) { fOpen(line, i); push(line.slice(i, i + 3)); i += 3; }
         else if (c === '"' || c === "'") { if (py) fOpen(line, i); push(c); i++; }
