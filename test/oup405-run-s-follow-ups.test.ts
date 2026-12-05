@@ -62,7 +62,6 @@ describe("a package bin named with .exe still runs its file", () => {
 // Left for a later change: each is a hold where nothing runs, or a read wider than the files it needs, and none loses a change.
 describe("follow-ups", () => {
   test.todo("run-s --npm-path=x names a config value, not a file: the file is read and a change to it holds (ten rows of run-s-shapes and the npm-path tests pin the read)");
-  test.todo("run-s -q and run-s --quiet: npm-run-all rejects them and runs nothing; the names after them are still followed (an unknown flag is held)");
   test.todo("a runner name or a file named in another case holds on Linux, where the file system is case-sensitive; the read cannot tell the platform");
   test.todo("npm --prefix=./sub run build reads every file of the package; only ./sub/package.json is needed");
 });
