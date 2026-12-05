@@ -188,8 +188,8 @@ describe("a node command in a shell string names the files it runs", () => {
       setJsScanSteps(undefined);
       return lo;
     };
-    // The same call with a string the reader skips (it has an escape): the difference is what reading the command costs.
-    const skipped = fewest(`cp.execSync("\\\\${"a".repeat(511)}");\n`);
+    // The same string in a call that is no shell command (nothing reads it as one): the difference is what reading the command costs.
+    const skipped = fewest(`cp.log("${"a".repeat(512)}");\n`);
     const ops = fewest(`cp.execSync("${";".repeat(512)}");\n`);
     const letters = fewest(`cp.execSync("${"a".repeat(512)}");\n`);
     expect(letters - skipped).toBeGreaterThanOrEqual(256);
