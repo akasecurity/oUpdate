@@ -87,10 +87,10 @@ export function verDir(env: GkEnv, cask: string): string | undefined {
   return best?.p;
 }
 
-/** approved | none | pending, for one file's quarantine flags (0x40 is the user-approved bit). */
-export async function gkState(env: GkEnv, file: string): Promise<"approved" | "none" | "pending"> {
+/** approved | none | pending, for one file's quarantine flags (0x40 is the user-approved bit); unreadable when xattr failed for any reason but the flag being absent. */
+export async function gkState(env: GkEnv, file: string): Promise<"approved" | "none" | "pending" | "unreadable"> {
   const r = await env.exec(["xattr", "-p", Q, file]);
-  if (r.rc !== 0) return "none";
+  if (r.rc !== 0) return r.rc === 1 && /No such xattr/.test(r.err) ? "none" : "unreadable";
   const flags = r.out.trim().split(";")[0] ?? "";
   return /^[0-9a-fA-F]{1,4}$/.test(flags) && (Number.parseInt(flags, 16) & 0x40) !== 0 ? "approved" : "pending";
 }
@@ -118,12 +118,16 @@ export function gkLinked(env: GkEnv, ver: string): string[] {
   return out.sort();
 }
 
-/** Quarantined, unapproved Mach-O files in the version dir, outside any .app bundle. */
-export async function gkPending(env: GkEnv, ver: string): Promise<string[]> {
+/** Quarantined, unapproved Mach-O files in the version dir, outside any .app bundle; undefined when the listing or a file's flags could not be read (never an empty list). */
+export async function gkPending(env: GkEnv, ver: string): Promise<string[] | undefined> {
   const f = await env.exec(["find", ver, "-name", "*.app", "-prune", "-o", "-type", "f", "-xattrname", Q, "-print0"]);
+  // BSD find exits 1 when a subdirectory is unreadable, though it printed the other matches: a tree not fully read is not verified, so any non-zero exit is unreadable.
+  if (f.rc !== 0) return undefined;
   const out: string[] = [];
   for (const file of f.out.split("\0").filter(Boolean)) {
-    if ((await gkState(env, file)) !== "pending") continue;
+    const state = await gkState(env, file);
+    if (state === "unreadable") return undefined;
+    if (state !== "pending") continue;
     const kind = await env.exec(["file", "-b", file]);
     if (kind.rc === 0 && kind.out.includes("Mach-O")) out.push(file);
   }
@@ -142,7 +146,9 @@ export async function gkSnapshot(env: GkEnv, cask: string): Promise<GkPrior> {
   let prior: GkPrior["prior"] = "ok";
   const teams = new Set<string>();
   for (const f of gkLinked(env, ver)) {
-    if ((await gkState(env, f)) === "pending") prior = "pending";
+    const state = await gkState(env, f);
+    if (state === "unreadable") return { prior: "unknown", team: "" };
+    if (state === "pending") prior = "pending";
     teams.add((await env.team(f)) || "none");
   }
   const [only] = [...teams];
@@ -186,6 +192,10 @@ export async function gkRelease(env: GkEnv, cask: string, o: GkOptions, mode: { 
   const ver = verDir(env, cask);
   if (!ver) return log;
   const pending = await gkPending(env, ver);
+  if (pending === undefined) {
+    log.push(`  ${cask}: quarantine kept — the quarantine flags of ${ver} could not be read`);
+    return log;
+  }
   if (!pending.length) return log;
   const pins = join(env.stateDir, "gatekeeper-teams.tsv");
   const revlog = join(env.stateDir, "gatekeeper-release.tsv");
@@ -284,7 +294,14 @@ export async function gkCheck(env: GkEnv, cask: string, o: GkOptions): Promise<{
   if (!ver) return { note: "", log };
   const exes: string[] = [];
   let libs = 0;
-  for (const f of await gkPending(env, ver)) {
+  const pending = await gkPending(env, ver);
+  if (pending === undefined) {
+    const note = `${cask}: quarantine flags unreadable`;
+    log.push(`  ${cask}: GATEKEEPER — the quarantine flags of ${ver} could not be read; unapproved files may remain`);
+    await send(o, log, `⚠️ <b>${o.host} ${cask}: Gatekeeper state unreadable</b>\nThe quarantine flags could not be read, so unapproved files may remain.\nLog: ${o.logFile ?? "-"}`);
+    return { note, log };
+  }
+  for (const f of pending) {
     const kind = await env.exec(["file", "-b", f]);
     if (kind.rc !== 0) continue;
     if (/Mach-O.*(shared library|bundle)/.test(kind.out)) libs++;

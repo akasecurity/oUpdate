@@ -107,6 +107,19 @@ describe("tap approval in the brew phase (port 03)", () => {
     expect(r.brew).toContain("upgraded: good-a wm");
   });
 
+  test("brew info exiting non-zero for the formulae: none is Type A, even when it printed a tap", async () => {
+    const r = await run({ ...BREW, answers: { "brew info --json=v2 good-a wm": { rc: 1, out: JSON.stringify({ formulae: [{ name: "good-a", tap: "homebrew/core" }] }) } } });
+    expect(r.text).toContain("WARNING: brew info exited 1 — treating all pending formulae as unverified");
+    expect(r.text).toContain("good-a(tap-unresolved)");
+    expect(r.calls).not.toContain("brew upgrade good-a");
+  });
+
+  test("brew info exiting non-zero for the casks: a cask is unresolved, even when its tap was printed", async () => {
+    const r = await run({ ...BREW, answers: { "brew info --json=v2 --cask tfapp": { rc: 1, out: JSON.stringify({ casks: [{ token: "tfapp", tap: "example/tf" }] }) } } });
+    expect(r.text).toContain("tfapp(tap-unresolved)");
+    expect(r.text).not.toContain("tfapp(example/tf)");
+  });
+
   test("approved for another host only → still awaiting approval", async () => {
     const r = await run({ ...BREW, files: { [APPROVED]: `example/wm${T}hostn${T}2026-09-28${T}fixture\n` } }, { cfg: { approvedTapsFile: APPROVED } });
     expect(r.tb.seen).toContain("TBREVIEW wm example/wm suppress=1");
@@ -369,6 +382,19 @@ describe("a cask with a running process is deferred (oupdate#4)", () => {
     expect(r.brew).not.toContain("casks held (running)");
     // One notice for both (notify is not configured here: logged as its first line).
     expect(r.text.split("\n").filter((l) => l.includes("[notify] ⚠️ hosta casks not upgraded: running processes unreadable"))).toHaveLength(1);
+  });
+  test("brew info for a cask exiting non-zero: that cask is not upgraded (sudo need unknown), FAILED with its name, the rest carry on", async () => {
+    const r = await run({ ...base, lsof: [LSOF_NONE, LSOF_NONE], answers: { "brew info --json=v2 --cask app": { rc: 1, out: "" } } });
+    expect(r.calls).not.toContain("brew upgrade --cask --greedy app");
+    expect(r.calls).toContain("brew upgrade --cask --greedy other");
+    expect(r.text).toContain("app: not upgraded — brew info exited 1, so whether it needs sudo is unknown; retried next run");
+    expect(r.brew).toContain("FAILED: cask-info:app");
+  });
+  test("brew info for a cask exiting 0 with output that is not JSON: that cask is not upgraded, FAILED with its name", async () => {
+    const r = await run({ ...base, lsof: [LSOF_NONE, LSOF_NONE], answers: { "brew info --json=v2 --cask app": { rc: 0, out: "not json at all\n" } } });
+    expect(r.calls).not.toContain("brew upgrade --cask --greedy app");
+    expect(r.text).toContain("app: not upgraded — brew info printed no readable data, so whether it needs sudo is unknown; retried next run");
+    expect(r.brew).toContain("FAILED: cask-info:app");
   });
   test("brew --caskroom exiting non-zero (even printing a path): no cask is upgraded, FAILED with the reason", async () => {
     const r = await run({ ...base, lsof: [LSOF_NONE], answers: { "brew --caskroom": { rc: 1, out: "/wrong/Caskroom\n" } } });
