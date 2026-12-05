@@ -33,7 +33,7 @@ ${extra}
 end
 `;
 
-/** A fixture git call that outlives this is killed and reported; the runner's 5 s test default never sees a silent hang. */
+/** A fixture git call that outlives this is killed and reported, so a hang is a named failure and not a blank answer. */
 export const GIT_TIMEOUT_MS = 15_000;
 
 /**
@@ -41,11 +41,14 @@ export const GIT_TIMEOUT_MS = 15_000;
  * pipe open), no prompts. A call that outlives `timeoutMs` is killed and says so (rc 124), never an empty answer.
  */
 export function runGit(timeoutMs: number, dir: string, ...args: string[]) {
+  // Drops only these inherited names (not git's whole local-env list): the repo, work tree, index and config injectors.
+  const inherited = { ...process.env };
+  for (const k of Object.keys(inherited)) if (/^GIT_(DIR|INDEX_FILE|WORK_TREE|CONFIG_PARAMETERS|CONFIG_COUNT|CONFIG_KEY_\d+|CONFIG_VALUE_\d+)$/.test(k)) delete inherited[k];
   const p = Bun.spawnSync(["git", "-C", dir, "-c", "gc.auto=0", "-c", "maintenance.auto=false", ...args], {
     stdin: "ignore",
     timeout: timeoutMs,
     env: {
-      ...process.env,
+      ...inherited,
       GIT_CONFIG_GLOBAL: "/dev/null",
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_TERMINAL_PROMPT: "0",

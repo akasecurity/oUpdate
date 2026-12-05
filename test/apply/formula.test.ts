@@ -6,7 +6,7 @@ import { mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 
 import { join } from "node:path";
 import { FORMULA_TAIL, SURFACE_TAIL, formulaReview, VERDICT_CONTRACT, type FormulaEnv } from "../../src/apply/formula.ts";
 import { scripted } from "./helpers.ts";
-import { APPROVE, cleanupFixtures, fixture, git, OFFICIAL, OTHER, PREBUILT, rb, SOURCE, TAP, type Fx } from "./tap-fixture.ts";
+import { APPROVE, cleanupFixtures, fixture, git, GIT_TIMEOUT_MS, mustGit, OFFICIAL, OTHER, PREBUILT, rb, SOURCE, TAP, type Fx } from "./tap-fixture.ts";
 
 afterAll(cleanupFixtures);
 
@@ -392,7 +392,7 @@ describe("formulaReview", () => {
       ...fx.env,
       brewInfo: async (name) => {
         writeFileSync(join(fx.tap, "Formula/helper.rb"), "class Helper < Formula\nend\n# moved\n");
-        git(fx.tap, "commit", "-qam", "moved");
+        mustGit(GIT_TIMEOUT_MS, fx.tap, "commit", "-qam", "moved");
         return fx.env.brewInfo(name);
       },
     };
@@ -401,7 +401,7 @@ describe("formulaReview", () => {
       newUrl: PREBUILT("1.1"), officialTaps: OFFICIAL, host: "fixture", notify: () => {},
     });
     expect(res.pin?.head).toBe(fx.head);
-    expect(git(fx.tap, "rev-parse", "HEAD").out.trim()).not.toBe(fx.head);
+    expect(mustGit(GIT_TIMEOUT_MS, fx.tap, "rev-parse", "HEAD").out.trim()).not.toBe(fx.head);
   });
   for (const [label, text] of [
     ["null", "null"],
