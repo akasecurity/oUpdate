@@ -1,0 +1,47 @@
+#!/bin/bash
+# fw-allow <name> [--check|--remove-stale]: allow one app, named in the root-owned config, through the macOS application firewall.
+# The config (/private/etc/fw-allow.conf, lines name|path|root|signature) is read as data. argv carries a name, never a path.
+# Refuses (exit 2) unless: config and its directory are root-owned and not group/other-writable; the name matches exactly one
+# well-formed line; the real path sits under the entry's root, is an executable file; the signature fits (adhoc | devid:<TeamID>).
+# --check (no root needed): exit 0 allowed, 3 not allowed, 4 firewall off.  --remove-stale: drop entries for the same binary name
+# under root with another path (an old keg).
+set -eu
+FW=/usr/libexec/ApplicationFirewall/socketfilterfw
+CONF=/private/etc/fw-allow.conf
+die() { echo "fw-allow: $*" >&2; exit 2; }
+safe() { case "$1" in ""|*[!A-Za-z0-9._/-]*|*..*) return 1 ;; esac; }
+rootonly() { set -- $(/usr/bin/stat -f '%Su %Sp' "$1"); [ "$1" = root ] && case "$2" in ?????-??-?) ;; *) false ;; esac; }
+[ $# -ge 1 ] && [ $# -le 2 ] || die "usage: fw-allow <name> [--check|--remove-stale]"
+NAME=$1; MODE=${2:-apply}
+safe "$NAME" && case "$NAME" in */*) false ;; esac || die "bad name"
+case "$MODE" in apply|--check|--remove-stale) ;; *) die "unknown option: $MODE" ;; esac
+[ -f "$CONF" ] && [ ! -L "$CONF" ] && rootonly "$CONF" && rootonly "$(/usr/bin/dirname "$CONF")" || die "config missing or not root-only"
+LINE=$(/usr/bin/awk -F'|' -v n="$NAME" '$1==n{c++; f=NF; l=$0} END{if(c==1&&f==4)print l}' "$CONF")
+[ -n "$LINE" ] || die "no single well-formed entry: $NAME"
+IFS='|' read -r _ P R S <<<"$LINE"
+safe "$P" && safe "$R" && case "$P" in /*) ;; *) false ;; esac && case "$R" in /*/*) ;; *) false ;; esac || die "bad path or root in entry"
+BIN=$(/usr/bin/readlink -f "$P") && RR=$(/usr/bin/readlink -f "$R") || die "cannot resolve path or root"
+safe "$BIN" && safe "$RR" || die "bad resolved path"
+case "$BIN" in "$RR"/*) ;; *) die "refusing $BIN: not under $RR" ;; esac
+[ -f "$BIN" ] && [ -x "$BIN" ] || die "not an executable file: $BIN"
+case "$S" in
+  adhoc) /usr/bin/codesign -dvv "$BIN" 2>&1 | /usr/bin/grep -q '^Signature=adhoc' || die "signature is not ad-hoc: $BIN" ;;
+  devid:[A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9][A-Z0-9])
+    /usr/bin/codesign --verify -R="anchor apple generic and certificate leaf[subject.OU] = \"${S#devid:}\"" "$BIN" 2>/dev/null || die "not Developer ID team ${S#devid:}: $BIN" ;;
+  *) die "bad signature policy in entry" ;;
+esac
+listed() { "$FW" --listapps | /usr/bin/sed -n 's/^[0-9]* : \(.*[^ ]\) *$/\1/p'; }
+case "$MODE" in
+  --check)
+    "$FW" --getglobalstate | /usr/bin/grep -q 'State = 0' && { echo "firewall off"; exit 4; }
+    listed | /usr/bin/grep -qxF "$BIN" && { echo "allowed: $BIN"; exit 0; }
+    echo "not allowed: $BIN"; exit 3 ;;
+  --remove-stale)
+    listed | while IFS= read -r p; do
+      case "$p" in "$RR"/*) ;; *) continue ;; esac
+      safe "$p" && [ "${p##*/}" = "${BIN##*/}" ] && [ "$p" != "$BIN" ] || continue
+      "$FW" --remove "$p"; echo "removed: $p"
+    done ;;
+  apply)
+    "$FW" --add "$BIN"; "$FW" --unblockapp "$BIN"; listed | /usr/bin/grep -xF "$BIN" ;;
+esac

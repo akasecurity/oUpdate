@@ -197,6 +197,8 @@ export function newBrewState(dryRun: boolean) {
     /** `brew outdated --verbose`, as reviewed: the versions Type A approved. */
     verbose: "",
     restarted: [] as string[],
+    /** The firewall-allow step's summary parts (changes and problems only). */
+    firewall: [] as string[],
     fetchHead: !dryRun,
     unknownNote: "",
     headNote: "",

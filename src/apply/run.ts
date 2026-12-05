@@ -50,6 +50,7 @@ import { heldFromPinned } from "./pins.ts";
 import { preflight } from "./preflight.ts";
 import { makeRunRecord } from "./run-record.ts";
 import { restartUpgraded } from "./restarts.ts";
+import { firewallAllow } from "./firewall.ts";
 import { pendingFromOutdated, trackStuck } from "./stuck.ts";
 import { awaitingTapApproval, typeBUpgrades, type TypeBEnv, type TypeBOptions } from "./typeb.ts";
 import { handoff, waiterReport, type DeferredService, type WaiterEnv } from "./waiter.ts";
@@ -522,6 +523,11 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     const l = await linkageCheck(kegEnv, { brew: cfg.brew, host, logFile: cfg.logFile, notify, log });
     // Reinstall what the check names (never a pinned or held formula), then test those names again; the note says what is left.
     b.linkageNote = await linkageRepair(rt, l.bad, l.note);
+  });
+  await step("brew", "firewall allow", async () => {
+    if (b.noBrew || !cfg.firewallAllow.length || process.platform !== "darwin") return;
+    log.push("", "--- firewall allow ---");
+    b.firewall = await firewallAllow({ exec: x, exists: fs.exists, platform: process.platform }, cfg.firewallAllow, { dryRun, log });
   });
   await step("brew", "stuck tracking", async () => {
     if (dryRun || b.noBrew) return;

@@ -71,6 +71,7 @@ export function assembleBrew(rt: RunCtx): string {
   if (b.headNote) core = `${b.headNote}; ${core}`;
   if (quarantined) core = `${quarantined.name} QUARANTINED — unreviewed install, not restarting (${quarantined.quarantineFile}); ${core}`;
   const parts: string[] = [];
+  parts.push(...b.firewall);
   if (b.casksUp.length) parts.push(`casks upgraded: ${b.casksUp.join(" ")}`);
   if (b.casksSudo.length) parts.push(`casks need sudo: ${b.casksSudo.join(" ")}`);
   if (b.casksRunning.length) parts.push(`casks held (running): ${b.casksRunning.join(" ")}`);
