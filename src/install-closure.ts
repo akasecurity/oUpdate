@@ -26,6 +26,9 @@ export interface InstallView {
   stageAll?: string[];
   // The files the stage pass reached that the main reading did not: compared as the self-run and backslash readings are (selfReached).
   stageOnly?: string[];
+  // The entry the root names in the replay of an unresolved line, as `<cwd>\0<line>\0<file>`: compared as a set, so a main that moves between two
+  // byte-unchanged files shows even when the files it and the other stages reach are the same on both sides.
+  looseReach?: string[];
   arMissing?: string[];
   // The files an npm-run-all --npm-path value names: a changed one holds, and they are in no reach comparison.
   npmFiles?: string[];
@@ -141,6 +144,7 @@ interface Ctx {
   stageFiles?: Set<string>;
   // The scripts the stage pass read (runStageJobs), by name; they are compared with the scripts of every other read.
   stageScripts?: Record<string, string>;
+  looseReach?: Set<string>;
   hold?: string;
   noEnvIgnore?: boolean; // inside a wrapper other than env: a leading assignment is a command word, not the environment
   ignoreHooks?: boolean; // --ignore-scripts or npm_config_ignore_scripts: no pre/post script runs, and no lifecycle script of pack/version/it
@@ -264,7 +268,7 @@ let tookBackslash = false;
 // happened in this read (widened), and a read that leaves all of them out (noWiden).
 let widened = false;
 let noWiden = false;
-// The replay of an unresolved line (runLooseJobs) reads with `noWiden` and still makes the records of a writer file it runs (widenEveryLate, noteWriteSpawn): they touch no reach set.
+// The replay of an unresolved line (runLooseJobs) reads with `noWiden` and still makes the records of a writer file it runs (widenEveryLate, noteWriteSpawn): they touch no reach set. The entry the root names goes to `looseReach`.
 let inLoose = false;
 function words(cmd: string): string[] {
   // No quote, backslash or tilde: the words are the runs between blanks.
@@ -12155,7 +12159,7 @@ function runStageJobs(ctx: Ctx): void {
 }
 
 // The commands of a line with an unresolved expansion, read on a context of their own after the stage pass. A stop there is dropped (the parent read
-// nothing of the line, so it must not read less), and no file goes into any reach set: every file reached is held on a byte change in `wsFiles`.
+// nothing of the line, so it must not read less), and no file goes into any reach set: every file reached is held on a byte change in `wsFiles`, and the entry the root names is kept in `looseReach`, which is compared across both sides.
 function runLooseJobs(ctx: Ctx): void {
   const jobs = ctx.looseJobs;
   const make = ctx.freshStage;
@@ -12184,6 +12188,10 @@ function runLooseJobs(ctx: Ctx): void {
       }
       const rec = (ctx.wsFiles ??= new Set<string>());
       for (const k of [...sc.files, ...(sc.selfFiles ?? []), ...(sc.escFiles ?? [])]) rec.add(k);
+      // A line of a pipe or a redirect did not split, so the parent read none of its commands: the entry it runs is compared as a set of its own,
+      // so a main that moves between two byte-unchanged files shows, whatever else the two entries reach (selfRan keeps the target apart from the files it reaches).
+      const reach = (ctx.looseReach ??= new Set<string>());
+      for (const k of sc.selfRan ?? []) reach.add(`${job.cwd}\0${job.text}\0${k}`);
     }
   } finally {
     noWiden = savedNoWiden;
@@ -13188,7 +13196,7 @@ function runBody(ctx: Ctx, body: string, carry?: HotLookup): void {
     // An expansion that cannot be resolved may name another directory: widen when the body moves the run.
     if (sub === null && noteBody(ctx, body)) widenAll(ctx);
     // The commands of the line that hold no expansion are still read, as an unsplit line is (a pipe, a redirect): `echo $X | cat && node .`.
-    // They take no file into the reach (a retarget the other reads compare would be hidden): runLooseJobs records them apart.
+    // They take no file into the reach (a retarget the other reads compare would be hidden): runLooseJobs records them apart, by bytes (`wsFiles`) and by the entry it runs (`looseReach`).
     if (sub === null && !ctx.hold && ctx.freshStage) {
       const loose = subst(ctx, body, true);
       if (loose !== null) {
@@ -16025,6 +16033,7 @@ function finish(ctx: Ctx, manifest: string, gyp: string | undefined, hook: boole
     arOnly: [...(ctx.arRec?.files ?? [])].filter((k) => !ctx.files.has(k)).sort(),
     arAll: [...(ctx.arRec?.files ?? [])].sort(),
     stageAll: [...(ctx.stageFiles ?? [])].sort(),
+    looseReach: [...(ctx.looseReach ?? [])].sort(),
     stageOnly: [...(ctx.stageFiles ?? [])].filter((k) => !ctx.files.has(k)).sort(),
     npmFiles: [...(ctx.npmFiles ?? [])].sort(),
     wsFiles: [...(ctx.wsFiles ?? [])].sort(),
@@ -16518,6 +16527,7 @@ function installViewBackslash(files: FileMap): InstallView {
     arOnly: onlyFiles(v.arOnly, w.arOnly),
     arAll: merge(v.arAll ?? [], w.arAll ?? []),
     stageAll: merge(v.stageAll ?? [], w.stageAll ?? []),
+    looseReach: merge(v.looseReach ?? [], w.looseReach ?? []),
     stageOnly: onlyFiles(v.stageOnly, w.stageOnly),
     npmFiles: merge(v.npmFiles ?? [], w.npmFiles ?? []),
     wsFiles: merge(v.wsFiles ?? [], w.wsFiles ?? []),
