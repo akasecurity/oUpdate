@@ -33,9 +33,39 @@ ${extra}
 end
 `;
 
-export function git(dir: string, ...args: string[]) {
-  const p = Bun.spawnSync(["git", "-C", dir, ...args], { env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.test", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.test" } });
-  return { rc: p.exitCode ?? 1, out: p.stdout.toString() };
+/** A fixture git call that outlives this is killed and reported; the runner's 5 s test default never sees a silent hang. */
+export const GIT_TIMEOUT_MS = 15_000;
+
+/**
+ * One git call, hermetic: no user or system config, no auto gc or maintenance (a detached one can hold the output
+ * pipe open), no prompts. A call that outlives `timeoutMs` is killed and says so (rc 124), never an empty answer.
+ */
+export function runGit(timeoutMs: number, dir: string, ...args: string[]) {
+  const p = Bun.spawnSync(["git", "-C", dir, "-c", "gc.auto=0", "-c", "maintenance.auto=false", ...args], {
+    stdin: "ignore",
+    timeout: timeoutMs,
+    env: {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_AUTHOR_NAME: "t",
+      GIT_AUTHOR_EMAIL: "t@example.test",
+      GIT_COMMITTER_NAME: "t",
+      GIT_COMMITTER_EMAIL: "t@example.test",
+    },
+  });
+  const timedOut = p.exitedDueToTimeout === true;
+  return { rc: timedOut ? 124 : (p.exitCode ?? 1), out: p.stdout.toString(), err: timedOut ? `timed out after ${timeoutMs} ms` : p.stderr.toString() };
+}
+
+export const git = (dir: string, ...args: string[]) => runGit(GIT_TIMEOUT_MS, dir, ...args);
+
+/** A fixture-building git step: it either worked or throws naming the command, so a failed step is never a blank head. */
+export function mustGit(timeoutMs: number, dir: string, ...args: string[]) {
+  const r = runGit(timeoutMs, dir, ...args);
+  if (r.rc !== 0) throw new Error(`fixture git ${args.join(" ")} failed (rc ${r.rc}): ${r.err.trim()}`);
+  return r;
 }
 
 export const OTHER: Record<string, BrewFormulaInfo> = {
@@ -77,18 +107,18 @@ export function fixture(f: Fx = {}) {
   const dir = join(root, `case-${++n}`);
   const tap = join(dir, "tap");
   mkdirSync(join(tap, "Formula"), { recursive: true });
-  git(tap, "init", "-q");
+  mustGit(GIT_TIMEOUT_MS, tap, "init", "-q");
   writeFileSync(join(tap, "Formula/tool.rb"), rb(f.oldUrl ?? PREBUILT("1.0"), "1.0", f.oldExtra));
   writeFileSync(join(tap, "Formula/helper.rb"), "class Helper < Formula\nend\n");
   f.before?.(tap);
-  git(tap, "add", "-A");
-  git(tap, "commit", "-qm", "old");
-  const oldRev = git(tap, "rev-parse", "HEAD").out.trim();
+  mustGit(GIT_TIMEOUT_MS, tap, "add", "-A");
+  mustGit(GIT_TIMEOUT_MS, tap, "commit", "-qm", "old");
+  const oldRev = mustGit(GIT_TIMEOUT_MS, tap, "rev-parse", "HEAD").out.trim();
   writeFileSync(join(tap, "Formula/tool.rb"), rb(f.newUrl ?? PREBUILT("1.1"), "1.1", f.newExtra));
   f.after?.(tap);
-  git(tap, "add", "-A");
-  git(tap, "commit", "-qm", "new");
-  const head = git(tap, "rev-parse", "HEAD").out.trim();
+  mustGit(GIT_TIMEOUT_MS, tap, "add", "-A");
+  mustGit(GIT_TIMEOUT_MS, tap, "commit", "-qm", "new");
+  const head = mustGit(GIT_TIMEOUT_MS, tap, "rev-parse", "HEAD").out.trim();
   const cellar = join(dir, "Cellar/tool");
   mkdirSync(join(cellar, "1.0"), { recursive: true });
   const rev = f.receipt === "none" ? undefined : f.receipt === "unknown" ? "deadbeef".repeat(5) : f.receipt === "head" ? head : oldRev;
