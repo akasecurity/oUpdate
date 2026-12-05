@@ -139,6 +139,8 @@ interface Ctx {
   freshStage?: () => Ctx;
   // The files the stage pass reached (finish).
   stageFiles?: Set<string>;
+  // The scripts the stage pass read (runStageJobs), by name; they are compared with the scripts of every other read.
+  stageScripts?: Record<string, string>;
   hold?: string;
   noEnvIgnore?: boolean; // inside a wrapper other than env: a leading assignment is a command word, not the environment
   ignoreHooks?: boolean; // --ignore-scripts or npm_config_ignore_scripts: no pre/post script runs, and no lifecycle script of pack/version/it
@@ -11991,6 +11993,7 @@ function dispatchPlain(ctx: Ctx, ws: string[], envIg?: boolean): void {
     return "'" + w + "'";
   };
   const quoted = ws.map(quote);
+  const savedIgnore = ctx.ignoreHooks; // an assignment on this stage is for this stage: the next one starts from the line's own setting
   if (envIg !== undefined) ctx.ignoreHooks = envIg;
   const savedStage = ctx.stageRead;
   ctx.stageRead = true;
@@ -12000,6 +12003,7 @@ function dispatchPlain(ctx: Ctx, ws: string[], envIg?: boolean): void {
   } finally {
     ctx.depth--;
     ctx.stageRead = savedStage;
+    ctx.ignoreHooks = savedIgnore;
   }
 }
 
@@ -12117,6 +12121,9 @@ function runStageJobs(ctx: Ctx): void {
     sc.ignoreHooks = job.ignoreHooks;
     sc.noEnvIgnore = job.noEnvIgnore;
     dispatchScriptStages(sc, job.text, 0, true);
+    // A stage that reaches a gyp build (`prebuild-install | cat`) reaches it as the bare command does: the parent reads the gyp files.
+    if (sc.reachGyp) ctx.reachGyp = true;
+    if (sc.sawNodeGyp) ctx.sawNodeGyp = true;
     if (sc.hold) {
       ctx.hold = sc.hold;
       carryWriteSpawn(ctx, sc);
@@ -12124,7 +12131,9 @@ function runStageJobs(ctx: Ctx): void {
     }
   }
   carryWriteSpawn(ctx, sc);
-  ctx.stageFiles = new Set([...sc.files, ...(sc.selfFiles ?? []), ...(sc.escFiles ?? [])]);
+  // The pass can run twice (the gyp read on the parent queues stage jobs after the first), so a second run adds to what the first kept.
+  ctx.stageScripts = { ...ctx.stageScripts, ...sc.scripts };
+  ctx.stageFiles = new Set([...(ctx.stageFiles ?? []), ...sc.files, ...(sc.selfFiles ?? []), ...(sc.escFiles ?? [])]);
 }
 
 // The commands of a line with an unresolved expansion, read on a context of their own after the stage pass. A stop there is dropped (the parent read
@@ -16010,7 +16019,7 @@ function finish(ctx: Ctx, manifest: string, gyp: string | undefined, hook: boole
     scripts: ctx.scripts,
     selfScripts: Object.fromEntries(Object.entries(ctx.selfScripts ?? {}).filter(([k]) => !Object.hasOwn(ctx.scripts, k))),
     escScripts: Object.fromEntries(Object.entries(ctx.escScripts ?? {}).filter(([k]) => !Object.hasOwn(ctx.scripts, k))),
-    arScripts: Object.fromEntries(Object.entries(ctx.arRec?.scripts ?? {}).filter(([k]) => !Object.hasOwn(ctx.scripts, k))),
+    arScripts: Object.fromEntries(Object.entries({ ...ctx.stageScripts, ...ctx.arRec?.scripts }).filter(([k]) => !Object.hasOwn(ctx.scripts, k))),
     gyp,
     hook,
     binStamp,
@@ -16614,6 +16623,7 @@ function installViewCore(files: FileMap): InstallView {
   // An explicit node-gyp or node-gyp-build reads every gyp byte even when a
   // prebuild was loaded or gypfile is false. `node safe.js` does not.
   const implicit = anyBinding && !truthy("install") && !truthy("preinstall") && root.gypfile !== false;
+  runStageJobs(ctx); // a gyp build a stage reaches counts before the gyp files are read below; finish() runs it again for the jobs the gyp read queues
   const reached = ctx.sawNodeGyp || ctx.reachGyp;
   const pickGyp = (): string | undefined => {
     let g = indexed.gyp;
