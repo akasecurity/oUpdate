@@ -69,6 +69,8 @@ If the reviewer line says `error` or the call times out, fix the endpoint before
 3. Run the live `bun src/cli.ts host --apply` only after the user says yes.
 4. Scheduling is optional and needs root. `bun src/cli.ts host --launchd-plist --label <label> --user <user> --at <HH:MM> --config <config> --bun <path> > <label>.plist` prints the plist. Use a stable bun path such as `/opt/homebrew/bin/bun`, never one inside a Homebrew `Cellar`. The plist runs oUpdate from this checkout's path. Show the user the install commands from the README's [Schedule it](README.md#schedule-it), and get their approval before running anything as root. If they already have an update job, ask before disabling it.
 
+5. A Mac that runs a Homebrew formula accepting incoming connections (ad-hoc signed, so each upgrade changes its keg path) can keep it allowed through the application firewall with `apply.firewallAllow`. Run `bun src/cli.ts firewall-grant`, show the user the files it prints, and have them run the printed install script as root; see the README's [Firewall allow](README.md#firewall-allow-macos).
+
 **One-off review, PR gate or hardening check.** Run the command from the README section of the same name with the reviewer spec above.
 
 ### Rules

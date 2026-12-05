@@ -369,6 +369,23 @@ A HEAD install and a source-built Type B package (except for an `upstreamTaps` t
 
 The Gatekeeper one-offs exit 1 when nothing was released or restored. They log to `gatekeeper-<log file name>`, never the dated log.
 
+### Firewall allow (macOS)
+
+The macOS application firewall blocks an app that accepts incoming connections unless the app is allowed, and an entry is keyed by the binary's path. A Homebrew formula that is ad-hoc signed gets a new keg path on every upgrade, so each upgrade needs the new path allowed again. `apply.firewallAllow` lists the apps to keep allowed; it is `[]` (the step is off) by default and has no effect off macOS.
+
+```json
+"firewallAllow": [
+  { "name": "myapp", "formula": "myapp", "bin": "bin/myapp", "signature": "adhoc" },
+  { "name": "other", "path": "/Applications/Other.app/Contents/MacOS/other", "signature": "devid:ABCDE12345" }
+]
+```
+
+- `name` is letters, digits, `.`, `_` and `-`, and unique. Give either `formula` and `bin` (the Homebrew keg binary, `bin/<tool>`) or an absolute `path` at least two directories deep. Letters, digits, `.`, `_`, `-` and `/` only, no `..`. `signature` is `adhoc` or `devid:<10-character team id>`. An invalid entry stops the run with the entry named.
+- After the brew phase (upgrades and restarts), each run checks every entry with `/usr/local/sbin/fw-allow <name> --check`, which needs no root. Not allowed: it runs `sudo -n /usr/local/sbin/fw-allow <name>`, then `sudo -n /usr/local/sbin/fw-allow <name> --remove-stale` (drops the entries of older keg paths). Already allowed, or the firewall off: nothing runs, and the log says so. The helper refusing the entry is reported as `refused: <message>` and never retried; a failed `sudo` is reported as `FAILED to allow <name>`. A host with no helper installed skips the step with one line that names `oupdate firewall-grant`. `--dry-run` runs the check and prints the `sudo` lines it would run.
+- `oupdate firewall-grant [--config FILE] [--user NAME]` prints the files the helper needs, from the config and the live `brew --prefix`, each with its sha256. It only reads and prints: no root, nothing written. The files are the helper's config `/private/etc/fw-allow.conf` (one `name|path|root|signature` line per entry), the helper itself (`scripts/fw-allow`, for `/usr/local/sbin/fw-allow`), a sudoers file with the two exact commands per entry (no wildcard; `--user` is the account oUpdate runs as, default the current user) and a short install script. The script first stops unless the three files and `/usr/local/sbin` are already root-owned and not group- or world-writable (so nothing can change a file after its hash matches; stage them as root), then checks one hash over the three files, runs `visudo -c` on the sudoers file, sets the modes, runs the helper for each entry, and only then moves the sudoers file to `/etc/sudoers.d/fw-allow`, so a refused entry stops the script before the new grant goes live (a grant from an earlier install stays). Read the files, then run the script as root. `--user` must be one account name that starts with a lowercase letter or `_`, never `ALL` (an all-capitals name could read as a sudoers alias). A script is held to 18 lines and 700 bytes: one entry fits with a name up to 50 characters, two entries fit only when their names total at most 33 characters, three never do. A timeout in the run's command rule ends the firewall step with no further `sudo` call.
+- What root does: the helper takes a name, never a path. It reads the path from the root-owned config, refuses unless the config and its directory are root-owned and not writable by others, the real path sits under the entry's root, is an executable file and has the signature the entry names, and then runs `socketfilterfw --add` and `--unblockapp` for that one path. Its tests (`scripts/fw-allow-test.sh`) run against a stub firewall.
+- Undo: as root, remove `/etc/sudoers.d/fw-allow`, `/usr/local/sbin/fw-allow` and `/private/etc/fw-allow.conf`. Entries already added stay in the firewall until removed with `/usr/libexec/ApplicationFirewall/socketfilterfw --remove <path>` as root.
+
 ## OS targets
 
 <details>

@@ -21,7 +21,7 @@ import type { Forge } from "./adapters/forge/types.ts";
 import { BOT_LOGINS, PRIVATE_REGISTRY_DEFAULT, PRIVATE_REGISTRY_POLICIES, runGate, type PrivateRegistryPolicy } from "./gate.ts";
 import { lockKind } from "./lockfile/index.ts";
 import type { LockedFile } from "./lockfile/types.ts";
-import { parseHostCommand, hostMain, applyMain, ownerWaiterMain, readinessMain, cruftMain } from "./host/cli.ts";
+import { parseHostCommand, hostMain, applyMain, ownerWaiterMain, readinessMain, cruftMain, firewallGrantMain } from "./host/cli.ts";
 import { launchdPlist } from "./host/launchd.ts";
 import { killLive, realExec } from "./apply/exec.ts";
 import { realFs } from "./apply/fs.ts";
@@ -604,6 +604,7 @@ if (import.meta.main) {
     if (cmd === "waive") process.exit(waiveMain(parseWaiveArgs(rest), { out: (l) => console.log(l), now: new Date() }));
     if (cmd === "image") process.exit(await imageMain(rest));
     if (cmd === "targets") process.exit(await targetsCli(rest));
+    if (cmd === "firewall-grant") process.exit(await firewallGrantMain(rest, { exec: realExec }));
     if (cmd === "host") {
       const hc = parseHostCommand(rest);
       if (hc.mode === "launchd") {
@@ -624,7 +625,7 @@ if (import.meta.main) {
       console.log(text);
       process.exit(0);
     }
-    if (cmd !== "review") throw new Error("usage: oupdate review <npm|pypi> <name> <from> <to> [--old-artifact F --new-artifact F] [--published ISO] [--now ISO] [--only layers] [--reviewer JSON] [--scanner JSON] [--advisory-fix] [--cooldown-days N] [--state-dir DIR] [--verdict-dir DIR] [--json FILE]\n       oupdate verdicts --verdict-dir DIR [--forget <key>|<eco>:<name>@<from>><to>]\n       oupdate waive add|list|remove --state-dir DIR ...\n       oupdate image <old-ref> <new-ref> [--platform linux/amd64] [--reviewer JSON] [--second-reviewer JSON] [--now ISO] [--json FILE]\n       oupdate targets --apply [--dry-run] --config FILE [--target ID]...\n       oupdate targets parity --record FILE --script-log FILE --date YYYY-MM-DD --ledger FILE [--target ID]");
+    if (cmd !== "review") throw new Error("usage: oupdate review <npm|pypi> <name> <from> <to> [--old-artifact F --new-artifact F] [--published ISO] [--now ISO] [--only layers] [--reviewer JSON] [--scanner JSON] [--advisory-fix] [--cooldown-days N] [--state-dir DIR] [--verdict-dir DIR] [--json FILE]\n       oupdate verdicts --verdict-dir DIR [--forget <key>|<eco>:<name>@<from>><to>]\n       oupdate waive add|list|remove --state-dir DIR ...\n       oupdate image <old-ref> <new-ref> [--platform linux/amd64] [--reviewer JSON] [--second-reviewer JSON] [--now ISO] [--json FILE]\n       oupdate targets --apply [--dry-run] --config FILE [--target ID]...\n       oupdate targets parity --record FILE --script-log FILE --date YYYY-MM-DD --ledger FILE [--target ID]\n       oupdate firewall-grant [--config FILE] [--user NAME]");
     const args = parseReviewArgs(rest);
     const r = await runReview(args);
     if (args.json) writeFileSync(args.json, JSON.stringify(r, null, 2) + "\n");

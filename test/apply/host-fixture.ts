@@ -233,6 +233,7 @@ export function testConfig(over: Partial<ApplyConfig> = {}): ApplyConfig {
     npmRegistry: DEFAULTS.npmRegistry,
     riskyKeepPrevious: [],
     tailscaleCanaryOrder: DEFAULT_CANARY_ORDER,
+    firewallAllow: [],
     ...over,
   };
 }
