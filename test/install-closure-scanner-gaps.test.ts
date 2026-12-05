@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import * as IC from "../src/install-closure.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { allowFaults } from "./fault-guard.ts";
-import { SHAPES } from "./index-read-timing-probe.ts";
+import { bestInTurns, SHAPES } from "./index-read-timing-probe.ts";
 
 // OUP-282: the key scans of the loader check. dangerousStringUse reads a source and says whether a string in it (or a bracket that
 // spells one) names a property that reaches Function or a loader; provablyStatic is the file-level answer.
@@ -425,14 +425,29 @@ test("random text of brackets, quotes and escapes never throws", () => {
 // not timed. A fixed 60,000-bracket shape may take at most 8 times a plain text of the same length
 // ('a[0];' repeated) timed in the same process (measured at most 1.4). The 10 s ceiling is only a sanity cap.
 const CEILING = 10_000;
-// CI runs bun test with its default 5 s per-test timeout, and a probe runs 3 timings of key and stat at four sizes. On the CI runner (x64, about
-// 3.5 times the time of a dev arm64 machine: processHazard of 524,288 characters of $word takes 1,958 ms there against about 470) one shape
-// takes about 12 s and the two template runs, with the 5 MB point (one run, linear: about 10 times 524,288, so about 40 s), about 60 s. So every
-// probe test has an explicit timeout above that, and the 5 MB point has a ceiling of its own.
+// A sized shape is timed by the probe in 5 to 15 back-to-back turns of key and stat at both sizes (the turns after the fifth only while the ratio
+// of the two bests is above 2.6, and not past a 20 s budget, see bestInTurns in the probe). On the CI runner (x64, about 3.5 times the time of a dev
+// arm64 machine: processHazard of 524,288 characters of $word takes 1,958 ms there against about 470) the two template runs, with the 5 MB point
+// (one run, linear: about 10 times 524,288, so about 40 s), take about 60 s. So every probe test has an explicit timeout above that (the runner's
+// own --timeout 30000 is below it), and the 5 MB point has a ceiling of its own.
 const PROBE_TIMEOUT = 120_000;
 const BIG_TIMEOUT = 300_000;
 const MB5_CEILING = 90_000;
 type Pair = { key: number; stat: number };
+// The measure itself: a function that does quadratic work in its size is told apart from a linear one at the same bound the shapes use.
+const spin = (n: number) => {
+  let x = 0;
+  for (let i = 0; i < n; i++) x += i;
+  return x;
+};
+test("the doubling measure reads a quadratic function as about 4 and a linear one as about 2, above 3 only for the quadratic", () => {
+  const ratio = (work: (n: number) => unknown) => {
+    const r = bestInTurns(() => work(4_000), () => work(8_000));
+    return r.large / r.small;
+  };
+  expect(ratio((n) => spin(n * 2_000))).toBeLessThanOrEqual(3);
+  expect(ratio((n) => { for (let i = 0; i < n; i++) spin(n * 2); })).toBeGreaterThan(3);
+});
 const probe = (name: string): Record<string, Pair> => {
   const r = Bun.spawnSync([process.execPath, "test/index-read-timing-probe.ts", name], { cwd: new URL("..", import.meta.url).pathname });
   if (r.exitCode !== 0) throw new Error(`probe ${name}: ${r.stderr.toString()}`);

@@ -1,5 +1,5 @@
 // Run by install-closure-scanner-gaps.test.ts in a fresh bun process (one per shape), so the timings are not those of a process that already
-// holds the heap of a whole test run. Prints the best-of-3 (the two sizes of a sized shape: best of 5 in turns) milliseconds of the key read and of provablyStatic as JSON.
+// holds the heap of a whole test run. Prints the best-of-3 (the two sizes of a sized shape: best of 5 to 15 in turns, more only while the ratio looks high) milliseconds of the key read and of provablyStatic as JSON.
 import * as IC from "../src/install-closure.ts";
 
 export const SHAPES: [string, (n: number) => string][] = [
@@ -37,21 +37,31 @@ const once = (src: string) => {
   return { key: time(() => key(src)), stat: time(() => stat(src)) };
 };
 const both = (src: string) => ({ key: fastest(() => key(src)), stat: fastest(() => stat(src)) });
-/** Both sizes timed in turns (small, large, small, large, ...) and the best of each kept, so a stretch of load on the machine falls on both and not on one of them. */
-const bothInTurns = (small: string, large: string) => {
-  const best = { small: { key: Infinity, stat: Infinity }, large: { key: Infinity, stat: Infinity } };
-  const time = (f: () => unknown) => {
-    const t = performance.now();
-    f();
-    return performance.now() - t;
-  };
-  for (let i = 0; i < 5; i++) {
-    for (const [which, src] of [["small", small], ["large", large]] as const) {
-      best[which].key = Math.min(best[which].key, time(() => key(src)));
-      best[which].stat = Math.min(best[which].stat, time(() => stat(src)));
-    }
+const time = (f: () => unknown) => {
+  const t = performance.now();
+  f();
+  return performance.now() - t;
+};
+/**
+ * Both sizes timed back to back in turns (small, large, small, large, ...) and the best of each kept, so a stretch of load on the machine falls on
+ * both and not on one of them. At least `min` turns; past that, more turns (up to `max`, within `budgetMs`) are taken only while the ratio of the
+ * two bests is above `calm`: a quiet machine stops at `min`, a loaded one gets more chances for each side to see one undisturbed run. The best of each
+ * side never drops below its true cost, so a read that really is quadratic keeps a ratio near 4 however many turns are taken.
+ */
+export const bestInTurns = (small: () => unknown, large: () => unknown, o = { min: 5, max: 15, budgetMs: 20_000, calm: 2.6 }) => {
+  const best = { small: Infinity, large: Infinity };
+  const t0 = performance.now();
+  for (let i = 1; i <= o.max; i++) {
+    best.small = Math.min(best.small, time(small));
+    best.large = Math.min(best.large, time(large));
+    if (i >= o.min && (best.large / best.small <= o.calm || performance.now() - t0 > o.budgetMs)) break;
   }
   return best;
+};
+const bothInTurns = (small: string, large: string) => {
+  const k = bestInTurns(() => key(small), () => key(large));
+  const s = bestInTurns(() => stat(small), () => stat(large));
+  return { small: { key: k.small, stat: s.small }, large: { key: k.large, stat: s.large } };
 };
 
 if (import.meta.main) {
