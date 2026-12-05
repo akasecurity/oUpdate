@@ -194,6 +194,8 @@ interface Ctx {
   selfBinsRead: Set<string>;
   // A self-run read is open: a named bin read made inside it is a self-run read too.
   inSelf?: boolean;
+  // The files reached through names of unknown directory (NAME_MARK), charged against NAME_FILES_CAP.
+  nameFiles?: Set<string>;
   // The binsRead record under which a self-run pass last found every target already read (O(1) repeat triggers).
   selfClear?: Set<string>;
   // What the self-run reads have read so far (read-once records, and the files they reached that no other read reached).
@@ -11388,6 +11390,8 @@ function shellCommandIndex(words: string[], k: number, end: number): number | un
   return undefined;
 }
 // Basename -> files, and extension-less stem -> files, built once per file map so a scan of many quoted tokens stays linear.
+// The distinct files a read may take in through names of unknown directory before it holds (the files scanned have their own cap).
+const NAME_FILES_CAP = 4096;
 const NAME_INDEX = new WeakMap<Map<string, string>, { names: Map<string, string[]>; stems: Map<string, string[]> }>();
 function nameIndex(logicalMap: Map<string, string>): { names: Map<string, string[]>; stems: Map<string, string[]> } {
   let idx = NAME_INDEX.get(logicalMap);
@@ -12165,7 +12169,19 @@ function addLiteralToken(ctx: Ctx, token: string, operand = false): void {
     if (!ctx.hold) {
       const w = token.slice(1);
       const idx = nameIndex(ctx.logical);
-      for (const logical of [...(idx.names.get(w) ?? []), ...(idx.stems.get(w) ?? [])]) addLogical(ctx, logical);
+      for (const logical of [...(idx.names.get(w) ?? []), ...(idx.stems.get(w) ?? [])]) {
+        // Each distinct file the name reaches is charged once: the literals of every scanned file are read again at each widen, and a name
+        // and its stem can reach the same file, so a count of the times a name is read would hold a package that reaches few files.
+        const reached = (ctx.nameFiles ??= new Set());
+        if (!reached.has(logical)) {
+          if (reached.size >= NAME_FILES_CAP) {
+            fail(ctx, "unresolved: script depth");
+            return;
+          }
+          reached.add(logical);
+        }
+        addLogical(ctx, logical);
+      }
     }
     return;
   }
