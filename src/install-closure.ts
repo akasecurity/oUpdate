@@ -166,6 +166,8 @@ interface Ctx {
   // Files scanned while a gyp command was the caller: a file the hook walk scanned first is scanned again under gyp, so the files it reaches count as gyp files too.
   gypScanned: Set<string>;
   ranSh: Set<string>;
+  // The tokens each --env-file file yields, parsed once (each later command naming it replays them in its own scope).
+  envTokens?: Map<string, string[]>;
   depth: number;
   // Directories a cd or a directory flag moved a run into: their files are not inert whatever the folder name.
   movedDirs: Set<string>;
@@ -11017,7 +11019,7 @@ function commandTokensAt(raw: string, out: string[], depth: number, esc: boolean
       if (base === false) {
         // The directory is unknown: the file name alone, as a name and as a stem (a name in any directory).
         const tail = t0.slice(t0.lastIndexOf("/") + 1);
-        if (/^[A-Za-z0-9_@+][A-Za-z0-9_@+.-]*$/.test(tail)) out.push(tail, tail.replace(/\.(?:js|node)$/, ""));
+        if (/^[A-Za-z0-9_@+][A-Za-z0-9_@+.-]*$/.test(tail)) out.push(NAME_MARK + tail, NAME_MARK + tail.replace(/\.(?:js|node)$/, ""));
         continue;
       }
       const t = base !== "" ? `${base}/${t0}` : t0;
@@ -11028,6 +11030,17 @@ function commandTokensAt(raw: string, out: string[], depth: number, esc: boolean
   // only, never as a stem anywhere (docs/dotenv.js).
   const required = (w: string | undefined): void => {
     if (w !== undefined && w !== "") cwd(w);
+  };
+  // node --env-file F: the file is read by its NODE_OPTIONS line, for each directory the command may run in.
+  const envFile = (w: string | undefined): void => {
+    if (w === undefined) return;
+    let t0 = w;
+    while (t0.startsWith("./")) t0 = t0.slice(2);
+    for (const base of bases) {
+      if (typeof base !== "string") continue;
+      const t = base !== "" ? `${base}/${t0}` : t0;
+      if (!t.startsWith("/") && !/(^|\/)\.\.?(\/|$)/.test(t) && /^[A-Za-z0-9_@+.][A-Za-z0-9_@+./-]*$/.test(t)) out.push(ENV_FILE_MARK + t);
+    }
   };
   // An ES module specifier (--import, --loader, a test reporter) may end in ?query or #hash, which name no file.
   const specifier = (w: string | undefined): string | undefined => w?.replace(/[?#].*$/, "");
@@ -11040,7 +11053,7 @@ function commandTokensAt(raw: string, out: string[], depth: number, esc: boolean
     if (w.startsWith("$")) {
       // ${__dirname}/evil.js: the directory is unknown, so the file name alone is read, as a name and as a stem (a name in any directory).
       const tail = w.slice(w.lastIndexOf("/") + 1);
-      if (w.includes("/") && /^[A-Za-z0-9_@+][A-Za-z0-9_@+.-]*$/.test(tail)) out.push(tail, tail.replace(/\.(?:js|node)$/, ""));
+      if (w.includes("/") && /^[A-Za-z0-9_@+][A-Za-z0-9_@+.-]*$/.test(tail)) out.push(NAME_MARK + tail, NAME_MARK + tail.replace(/\.(?:js|node)$/, ""));
     } else if (w.startsWith("/")) out.push(w);
     else if (w.startsWith(".") || w.includes("/") || w.includes(".")) cwd(w);
     else if (w !== "") {
@@ -11098,6 +11111,7 @@ function commandTokensAt(raw: string, out: string[], depth: number, esc: boolean
         wide = true; // the words after the name stay candidates, as for any flag this reader does not list
       }
       else if (NODE_VALUE_FLAGS.has(flag)) {
+        if (flag === "--env-file" || flag === "--env-file-if-exists") envFile(value ?? list[j + 1]);
         if (value === undefined) j++;
       } else if (w.startsWith("-")) {
         if (flag === "--test") tests = true;
@@ -11277,6 +11291,10 @@ const COMMAND_CALLS = new Set(["fork", "spawn", "spawnSync", "execFile", "execFi
 // The programs whose first argument is the script they run.
 const NODE_PROGRAMS = new Set(["node", "nodejs"]);
 // Marks an operand named from the working directory (the package root): it resolves there as node does, never as a stem anywhere.
+// A file name in a directory the reader cannot place (${__dirname}/x.js): every file of that name or stem is read, however many there are.
+const NAME_MARK = "\u000e";
+// A file named by node --env-file: its NODE_OPTIONS line loads modules.
+const ENV_FILE_MARK = "\u000f";
 const CWD_MARK = "\u0000";
 // The command word of a command string a scanned file runs, resolved against the package's own bins.
 const BIN_MARK = "\u0001";
@@ -11683,7 +11701,7 @@ function operandTokens(text: string, commands?: string[], escCommands?: string[]
       const top = stack[stack.length - 1];
       // A string with an escape is read by its value (`"node l\\ib/x.js"` runs node on lib/x.js), as long as it holds no ${ hole.
       let cmdRaw: string | undefined;
-      if (commands && top && j < n && text[j] === c && j - i - 1 <= 512) {
+      if (commands && top && j < n && text[j] === c) {
         const lit = text.slice(i + 1, j);
         // A template's holes are read as words they stand for: node for process.execPath, an unknown word for any other.
         cmdRaw = plain ? lit : c === "`" && lit.includes("${") ? templateHoles(lit) : decodeJsString(lit);
@@ -11970,6 +11988,30 @@ function globMatches(logical: Map<string, string>, pat: string): string[] {
   memo.set(pat, hits);
   return hits;
 }
+// node --env-file=F: a NODE_OPTIONS line of F loads the modules its -r / --import flags name, in every node the command starts.
+function readEnvFile(ctx: Ctx, path: string): void {
+  const key = findFile(ctx, path);
+  const bytes = key === undefined ? undefined : ctx.bytes.get(key);
+  if (key === undefined || bytes === undefined) return;
+  let toks = (ctx.envTokens ??= new Map()).get(key);
+  if (toks === undefined) {
+    toks = [];
+    ctx.envTokens.set(key, toks);
+    jsStep(bytes.length);
+    for (const line of dec.decode(bytes).split("\n")) {
+      // The prefix is matched alone and the rest trimmed: one pattern for both backtracks on a long run of spaces.
+      const m = /^\s*(?:export\s+)?NODE_OPTIONS\s*=/.exec(line);
+      if (!m) continue;
+      const value = line.slice(m[0].length).trim().replace(/^(["'])(.*)\1$/, "$2");
+      const lineToks: string[] = [];
+      commandTokens(`NODE_OPTIONS='${value.replace(/'/g, "'\\''")}' node`, lineToks);
+      for (const t of lineToks) if (!t.startsWith(ENV_FILE_MARK)) toks.push(t);
+    }
+  }
+  // A replay costs its tokens: a file named by many strings must still run the scan budget out.
+  jsStep(toks.length);
+  for (const t of toks) addLiteralToken(ctx, t);
+}
 function addLiteralToken(ctx: Ctx, token: string, operand = false): void {
   if (token.startsWith(RUN_MARK) || token.startsWith(PKG_MARK)) {
     readSelfTargets(ctx, selfTargets(ctx, token.slice(1)));
@@ -11987,6 +12029,18 @@ function addLiteralToken(ctx: Ctx, token: string, operand = false): void {
   }
   if (token.startsWith(GLOB_MARK)) {
     if (!ctx.hold) for (const logical of globMatches(ctx.logical, token.slice(1))) addLogical(ctx, logical);
+    return;
+  }
+  if (token.startsWith(NAME_MARK)) {
+    if (!ctx.hold) {
+      const w = token.slice(1);
+      const idx = nameIndex(ctx.logical);
+      for (const logical of [...(idx.names.get(w) ?? []), ...(idx.stems.get(w) ?? [])]) addLogical(ctx, logical);
+    }
+    return;
+  }
+  if (token.startsWith(ENV_FILE_MARK)) {
+    if (!ctx.hold) readEnvFile(ctx, token.slice(1));
     return;
   }
   if (token.startsWith(CWD_MARK)) {
