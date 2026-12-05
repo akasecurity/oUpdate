@@ -167,7 +167,7 @@ describe("staleKegCheck: detection", () => {
     expect(v.note).toBe("");
     expect(v.unresolved.size).toBe(0);
   });
-  for (const [what, ans] of [["times out", { rc: 124, out: "", err: "", timedOut: true }], ["cannot be spawned", { rc: 127, out: "", err: "" }]] as const) {
+  for (const [what, ans] of [["times out", { rc: 124, out: "", err: "", timedOut: true }], ["cannot be spawned", { rc: 127, out: "", err: "" }], ["exits 1 with text on stderr", { rc: 1, out: "", err: "ps: Operation not permitted\n" }], ["exits 1 with text on stdout", { rc: 1, out: "python\n", err: "" }]] as const) {
     test(`a non-retired holder whose second ps read ${what} is unresolved, never taken as ended`, async () => {
       const f = fakeEnv({ lsof: [lsofLine("10", `${CELLAR}/fakepkg/1.0_old/bin/python`)] });
       const exec = f.env.exec;
