@@ -70,10 +70,23 @@ export function parseNpmOutdated(text: string): Map<string, Outdated> | undefine
   return out;
 }
 
+/** What may follow the pipe of a fetch or a decode: an optional sudo, then a shell word that ends there. */
+const SHELL_AFTER_PIPE = /^\s*(sudo\s+)?(ba|z|da)?sh([^A-Za-z0-9_.-]|$)/i;
+
+/**
+ * True when a piped stage holding `source` feeds a shell. The text is cut at each `|` and each cut is tested once, so the scan is linear:
+ * a pattern that walked from every `curl` to the next pipe took time quadratic in a long value that holds no pipe.
+ */
+function pipesInto(parts: string[], source: RegExp): boolean {
+  for (let i = 0; i + 1 < parts.length; i++) if (source.test(parts[i]!) && SHELL_AFTER_PIPE.test(parts[i + 1]!)) return true;
+  return false;
+}
+
 /** The literal indicators that force a FLAG whatever the reviewer says; "" when none. */
 export function npmHardHit(details: string): string {
-  if (/(curl|wget)[^|]*\|\s*(sudo\s+)?(ba|z|da)?sh([^A-Za-z0-9_.-]|$)/im.test(details)) return "pipes a network fetch straight into a shell";
-  if (/base64\s+(-d|--decode)[^|]*\|\s*(sudo\s+)?(ba|z|da)?sh([^A-Za-z0-9_.-]|$)/im.test(details)) return "decodes and executes an encoded payload";
+  const parts = details.split("|");
+  if (pipesInto(parts, /curl|wget/i)) return "pipes a network fetch straight into a shell";
+  if (pipesInto(parts, /base64\s+(-d|--decode)/i)) return "decodes and executes an encoded payload";
   if (/tarball registry: (no|false)/i.test(details)) return "tarball is not from the registry";
   if (/(\.ssh\/|\/etc\/(passwd|sudoers|shadow))/m.test(details)) return "install script touches ~/.ssh or /etc";
   return "";
