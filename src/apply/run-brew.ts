@@ -332,7 +332,8 @@ export async function brewSection(rt: RunCtx) {
   if (formulas.length) {
     const info = await x([cfg.brew, "info", "--json=v2", ...formulas]);
     const tapOf = new Map<string, string>();
-    try {
+    if (info.rc !== 0) log.push(`  WARNING: brew info exited ${info.rc} — treating all pending formulae as unverified`);
+    else try {
       for (const e of (JSON.parse(info.out) as { formulae?: { name?: unknown; full_name?: unknown; tap?: unknown }[] }).formulae ?? []) {
         const tap = typeof e?.tap === "string" && e.tap ? e.tap : "unknown";
         for (const n of [e?.name, e?.full_name]) if (typeof n === "string" && n) tapOf.set(n, tap);
@@ -356,7 +357,7 @@ export async function brewSection(rt: RunCtx) {
   if (casks.length) {
     const info = await x([cfg.brew, "info", "--json=v2", "--cask", ...casks]);
     const tapOf = new Map<string, string>();
-    try {
+    if (info.rc === 0) try {
       for (const e of (JSON.parse(info.out) as { casks?: { token?: unknown; tap?: unknown }[] }).casks ?? []) {
         if (typeof e?.token === "string" && e.token) tapOf.set(e.token, typeof e.tap === "string" && e.tap ? e.tap : "unknown");
       }
@@ -895,12 +896,19 @@ export async function casksSection(rt: RunCtx) {
       const info = await x([cfg.brew, "info", "--json=v2", "--cask", cask]);
       let needsSudo = false;
       let apps: string[] = [];
-      try {
+      let infoWhy = info.rc !== 0 ? `brew info exited ${info.rc}` : "";
+      if (!infoWhy) try {
         const arts = (JSON.parse(info.out) as { casks?: { artifacts?: unknown[] }[] }).casks?.[0]?.artifacts ?? [];
         apps = arts.flatMap((a) => (a && typeof a === "object" && Array.isArray((a as { app?: unknown }).app) ? (a as { app: unknown[] }).app : [])).filter((n): n is string => typeof n === "string").map((n) => `/Applications/${n}`);
         needsSudo = arts.some((a) => !!a && typeof a === "object" && ("pkg" in a || "kext" in a));
       } catch {
-        needsSudo = false;
+        infoWhy = "brew info printed no readable data";
+      }
+      if (infoWhy) {
+        log.push(`  ${cask}: not upgraded — ${infoWhy}, so whether it needs sudo is unknown; retried next run`);
+        b.failed.push(`cask-info:${cask}`);
+        b.flagged = true;
+        continue;
       }
       if (needsSudo) {
         log.push(`  skip ${cask} — needs sudo (pkg/kext); flagged for manual upgrade`);

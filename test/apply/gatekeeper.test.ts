@@ -5,7 +5,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { realExec } from "../../src/apply/exec.ts";
-import { gkCheck, gkRelease, gkRevert, gkSnapshot, realGates, type GkEnv, type GkOptions } from "../../src/apply/gatekeeper.ts";
+import { gkCheck, gkPending, gkRelease, gkRevert, gkSnapshot, gkState, realGates, type GkEnv, type GkOptions } from "../../src/apply/gatekeeper.ts";
 
 const mac = process.platform === "darwin";
 const root = mkdtempSync(join(tmpdir(), "oupdate-gk-"));
@@ -301,5 +301,62 @@ describe("realGates: tool output parsed by line, never fooled by the file name (
     expect(await fake({ rc: 1, err: `Executable=/c/x\nTeamIdentifier=${TEAM}\n` }).team("/c/x")).toBe("");
     expect(await fake({ rc: 0, err: `Executable=/c/x\nIdentifier=x\nTeamIdentifier=${TEAM}\n` }).team("/c/x")).toBe(TEAM);
     expect(await fake({ rc: 0, err: "Executable=/c/x\nIdentifier=x\nTeamIdentifier=not set\n" }).team("/c/x")).toBe("not set");
+  });
+});
+
+describe("unreadable quarantine state is never none or empty", () => {
+  const exec = (answers: Record<string, { rc: number; out?: string; err?: string }>): GkEnv["exec"] => async (argv) => {
+    const a = answers[argv[0]!];
+    return { rc: a?.rc ?? 0, out: a?.out ?? "", err: a?.err ?? "" };
+  };
+  const env = (e: GkEnv["exec"]): GkEnv => ({ exec: e, caskroom: "/cr", prefix: "/pre", stateDir: "/st", team: async () => "T", notarized: async () => true });
+  test("gkState: xattr failing for a reason other than an absent flag is unreadable; an absent flag is none", async () => {
+    expect(await gkState(env(exec({ xattr: { rc: 1, err: "xattr: No such xattr: com.apple.quarantine" } })), "/f")).toBe("none");
+    expect(await gkState(env(exec({ xattr: { rc: 1, err: "xattr: [Errno 13] Permission denied: '/f'" } })), "/f")).toBe("unreadable");
+    expect(await gkState(env(exec({ xattr: { rc: 0, out: "0181;6abd1b71;x;y\n" } })), "/f")).toBe("pending");
+  });
+  test("gkPending: a find that failed, or a file whose flags could not be read, is undefined, never an empty list", async () => {
+    expect(await gkPending(env(exec({ find: { rc: 1, out: "/v/a\0" } })), "/v")).toBeUndefined();
+    expect(await gkPending(env(exec({ find: { rc: 0, out: "/v/a\0" }, xattr: { rc: 1, err: "Permission denied" } })), "/v")).toBeUndefined();
+    expect(await gkPending(env(exec({ find: { rc: 0, out: "/v/a\0" }, xattr: { rc: 1, err: "No such xattr: com.apple.quarantine" } })), "/v")).toEqual([]);
+  });
+});
+
+describe("unreadable quarantine flags reach the release, the check and the snapshot", () => {
+  const dir = mkdtempSync(join(root, "unreadable-"));
+  // A caskroom with one version dir and a prefix/bin link into it; exec answers only what the case scripts.
+  const setup = (answers: Record<string, { rc: number; out?: string; err?: string }>) => {
+    const ver = join(dir, "Caskroom", "tool", "1.2");
+    mkdirSync(join(ver, "bin"), { recursive: true });
+    mkdirSync(join(dir, "prefix", "bin"), { recursive: true });
+    writeFileSync(join(ver, "bin", "tool"), "x");
+    if (!existsSync(join(dir, "prefix", "bin", "tool"))) symlinkSync(join(ver, "bin", "tool"), join(dir, "prefix", "bin", "tool"));
+    const env: GkEnv = {
+      exec: async (argv) => ({ rc: answers[argv[0]!]?.rc ?? 0, out: answers[argv[0]!]?.out ?? "", err: answers[argv[0]!]?.err ?? "" }),
+      caskroom: join(dir, "Caskroom"), prefix: join(dir, "prefix"), stateDir: join(dir, "state"), team: async () => "TEAMAAAAAA", notarized: async () => true,
+    };
+    const notices: string[] = [];
+    const o: GkOptions = { dryRun: false, host: "fixture", notify: (t) => void notices.push(t) };
+    return { env, ver, notices, o };
+  };
+  test("gkRelease keeps the quarantine and says why when the listing cannot be read", async () => {
+    const f = setup({ find: { rc: 1 } });
+    const log = await gkRelease(f.env, "tool", f.o, "approve");
+    expect(log).toEqual([`  tool: quarantine kept — the quarantine flags of ${f.ver} could not be read`]);
+  });
+  test("gkCheck reports unreadable flags with a note and one notice, never a clean result", async () => {
+    const f = setup({ find: { rc: 1 } });
+    const v = await gkCheck(f.env, "tool", f.o);
+    expect(v.note).toBe("tool: quarantine flags unreadable");
+    expect(f.notices).toHaveLength(1);
+    expect(f.notices[0]).toContain("Gatekeeper state unreadable");
+  });
+  test("gkSnapshot answers unknown, never ok, when a linked file's flags cannot be read", async () => {
+    const f = setup({ xattr: { rc: 1, err: "xattr: [Errno 13] Permission denied" } });
+    expect(await gkSnapshot(f.env, "tool")).toEqual({ prior: "unknown", team: "" });
+  });
+  test("gkSnapshot with an absent flag stays ok with its team", async () => {
+    const f = setup({ xattr: { rc: 1, err: "xattr: No such xattr: com.apple.quarantine" } });
+    expect(await gkSnapshot(f.env, "tool")).toEqual({ prior: "ok", team: "TEAMAAAAAA" });
   });
 });
