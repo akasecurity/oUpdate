@@ -584,10 +584,11 @@ function skipHeredocs<H extends { delim: string; strip: boolean; quoted?: boolea
 // (null), or, when `loose`, is replaced by UNRESOLVED so that the commands around it can still be read.
 // A text with more `${` spans than this that scan to the end of the text without closing is read no further: every file is read.
 const UNCLOSED_SPANS = 8;
-function subst(ctx: Ctx, body: string, loose = false): string | null {
-  return withScanBudget(() => substRead(ctx, body, loose));
+// `inner` collects the text of each substitution a loose read replaced: it runs, and the read of the line does not see it.
+function subst(ctx: Ctx, body: string, loose = false, inner?: string[]): string | null {
+  return withScanBudget(() => substRead(ctx, body, loose, inner));
 }
-function substRead(ctx: Ctx, body: string, loose: boolean): string | null {
+function substRead(ctx: Ctx, body: string, loose: boolean, inner?: string[]): string | null {
   // A backslash in the tilde prefix (~\+/x, \~+/x) makes it a literal name: ./~+/x. Said here so the later scans see no backslash.
   body = body.replace(/(^|[\s;&|(])\\~/g, "$1./~").replace(/(^|[\s;&|(])(~[^\s/\\'"$`]*)\\([^\s\\])/g, "$1./$2$3");
   let out = "";
@@ -618,6 +619,7 @@ function substRead(ctx: Ctx, body: string, loose: boolean): string | null {
         return null;
       }
       const e = c === "`" ? endTick(body, i) : endParen(body, i + 2);
+      if (e >= 0 && inner) inner.push(body.slice(i + (c === "`" ? 1 : 2), e - 1));
       out += UNRESOLVED;
       i = e < 0 ? body.length : e;
       continue;
@@ -13198,12 +13200,19 @@ function runBody(ctx: Ctx, body: string, carry?: HotLookup): void {
     // The commands of the line that hold no expansion are still read, as an unsplit line is (a pipe, a redirect): `echo $X | cat && node .`.
     // They take no file into the reach (a retarget the other reads compare would be hidden): runLooseJobs records them apart, by bytes (`wsFiles`) and by the entry it runs (`looseReach`).
     if (sub === null && !ctx.hold && ctx.freshStage) {
-      const loose = subst(ctx, body, true);
-      if (loose !== null) {
+      // A substitution runs its text as a line of its own (`x=$(cat $K | node .)`): each text is replayed, nested ones too.
+      const texts = [body];
+      for (let n = 0; n < texts.length && n < 64; n++) {
+        const inner: string[] = [];
+        const loose = subst(ctx, texts[n]!, true, inner);
+        texts.push(...inner);
+        if (loose === null) continue;
         const key = `${ctx.cwd}\0${ctx.ignoreHooks ? "i" : "n"}${ctx.noEnvIgnore ? "w" : "e"}\0${loose}`;
         const jobs = (ctx.looseJobs ??= new Map());
         if (!jobs.has(key)) jobs.set(key, { text: loose, cwd: ctx.cwd, ignoreHooks: ctx.ignoreHooks, noEnvIgnore: ctx.noEnvIgnore });
       }
+      // Texts past the cap are not replayed: hold, not a silent drop.
+      if (texts.length > 64) fail(ctx, `stage count: ${texts.length} substitution texts > 64`);
     }
     return;
   }
