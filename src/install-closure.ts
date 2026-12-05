@@ -1015,6 +1015,10 @@ function resolveBundledRoot(ctx: Ctx, fromKey: string, spec: string): string | u
 function addBundled(ctx: Ctx, root: string): void {
   // Resolve the package entry so a dangerous file there still widens the package.
   addLogical(ctx, root);
+  // Taking in the whole package is a widening: the read without widenings leaves it out (as addUnder does), so a main that moves between
+  // two files of the package shows there. The replay of an unresolved line keeps the whole package in its record.
+  widened = true;
+  if (noWiden && !inLoose) return;
   const prefix = `${root}/`;
   for (const [logical, key] of ctx.logical) {
     if (logical !== root && !logical.startsWith(prefix)) continue;
