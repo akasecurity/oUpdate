@@ -97,4 +97,30 @@ describe("outdatedVersions", () => {
     expect(outdatedVersions("tool", "tool (1.0, 1.1) != 1.2")).toBe("1.0, 1.1→1.2");
     expect(outdatedVersions("tool", "tool (1.0) != 1.2 [pinned at 1.0]")).toBe("1.0→1.2");
   });
+  test("the installed-version group keeps the old reading for odd parentheses", () => {
+    for (const [line, want] of [
+      ["tool (a(b) < 2", "a(b→2"],
+      ["tool ((1) < 2", "(1→2"],
+      ["tool ) (1) < 2", "1→2"],
+      ["tool (1 < 2 (3)", "1 < 2 (3→2"],
+      ["tool (1 < 2", "→2"],
+      ["tool () < 2", "→2"],
+    ] as const) expect(outdatedVersions("tool", line)).toBe(want);
+  });
+  test("a long run of open parentheses scales linearly, not quadratically", () => {
+    const best = (n: number): number => {
+      const line = `tool ${"(".repeat(n)} < 2`;
+      let min = Infinity;
+      for (let k = 0; k < 3; k++) {
+        const t0 = performance.now();
+        outdatedVersions("tool", line);
+        min = Math.min(min, performance.now() - t0);
+      }
+      return min;
+    };
+    const small = Math.max(best(40000), 1);
+    const large = best(160000);
+    // 4x the input: linear is about 4x; the quadratic scan is about 16x
+    expect(large / small).toBeLessThan(9);
+  });
 });
