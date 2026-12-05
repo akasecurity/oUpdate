@@ -12109,6 +12109,7 @@ function noteUnreadable(ctx: Ctx, text: string, unsplit = false): void {
 // on a context built again from the package's inputs alone (its bytes, bins, scripts, config): its records, marks, widening and hold are its
 // own, so it cannot change what the reading read, marked or widened, and nothing the reading did can hide from it what a stage reaches.
 // It adds the files it reached (compared apart, as stageAll) and a hold it met.
+const STAGE_JOBS_MAX = 256;
 function runStageJobs(ctx: Ctx): void {
   const jobs = ctx.stageJobs;
   const make = ctx.freshStage;
@@ -12116,11 +12117,28 @@ function runStageJobs(ctx: Ctx): void {
   if (!jobs || !make || ctx.hold) return;
   const sc = make();
   sc.stagePass = true;
-  for (const job of jobs.values()) {
+  // A piped line a stage runs is a stage of a stage: the stage context queues it too, and it is run here until none is left (256 at most).
+  sc.freshStage = make;
+  const todo = [...jobs.values()];
+  if (todo.length > STAGE_JOBS_MAX) {
+    fail(ctx, `stage count > ${STAGE_JOBS_MAX}`);
+    return;
+  }
+  for (let i = 0; i < todo.length; i++) {
+    const job = todo[i]!;
     sc.cwd = job.cwd;
     sc.ignoreHooks = job.ignoreHooks;
     sc.noEnvIgnore = job.noEnvIgnore;
     dispatchScriptStages(sc, job.text, 0, true);
+    for (const next of sc.stageJobs?.values() ?? []) {
+      // A line the pass cannot read is not a quiet one: past the cap the surface is not computed, so it is held like the other caps.
+      if (todo.length >= STAGE_JOBS_MAX) {
+        fail(ctx, `stage count > ${STAGE_JOBS_MAX}`);
+        return;
+      }
+      todo.push(next);
+    }
+    sc.stageJobs = undefined;
     // A stage that reaches a gyp build (`prebuild-install | cat`) reaches it as the bare command does: the parent reads the gyp files.
     if (sc.reachGyp) ctx.reachGyp = true;
     if (sc.sawNodeGyp) ctx.sawNodeGyp = true;
@@ -12132,7 +12150,7 @@ function runStageJobs(ctx: Ctx): void {
   }
   carryWriteSpawn(ctx, sc);
   // The pass can run twice (the gyp read on the parent queues stage jobs after the first), so a second run adds to what the first kept.
-  ctx.stageScripts = { ...ctx.stageScripts, ...sc.scripts };
+  ctx.stageScripts = { ...ctx.stageScripts, ...sc.selfScripts, ...sc.scripts };
   ctx.stageFiles = new Set([...(ctx.stageFiles ?? []), ...sc.files, ...(sc.selfFiles ?? []), ...(sc.escFiles ?? [])]);
 }
 
