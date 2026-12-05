@@ -322,6 +322,8 @@ describe("owner waiter", () => {
     /** Every call with the output bound it asked for. */
     asked?: { line: string; maxBytes?: number; tail?: boolean }[];
     restartTarget?: string;
+    /** The launchd state shown for a restarted target that has a pid (default running). */
+    stateAfter?: string;
     http?: number;
     lockHeld?: boolean;
     /** Successive takeLock answers (overrides lockHeld). */
@@ -367,7 +369,7 @@ describe("owner waiter", () => {
         let pid = kicked.has(target) ? after : before;
         const q = seq[target];
         if (!kicked.has(target) && q?.length) pid = q.length > 1 ? q.shift() : q[0];
-        return { rc: 0, out: printOut(pid, pid ? "running" : "not running"), err: "" };
+        return { rc: 0, out: printOut(pid, pid ? (kicked.has(target) && s.stateAfter) || "running" : "not running"), err: "" };
       }
       if (line.includes("launchctl bootout")) {
         kicked.add(argv.at(-1)!);
@@ -860,16 +862,16 @@ describe("owner waiter", () => {
     // written as escapes (JSON.stringify keeps them raw). A flipped test in failedLine (empty, a control character, DEL, C1, U+2028/9, a lone surrogate,
     // an edge space or tab, a leading quote) writes the raw text and reads back wrong or not at all.
     const lines: [string, string][] = [
-      ["org.example.plain", "org.example.plain"], ['"quoted', '"\\"quoted"'], ["org.\u001b[2Jx", '"org.\\u001b[2Jx"'], ["org.\u0000x", '"org.\\u0000x"'], ["org.\u007fx", '"org.\u007fx"'],
+      ["org.example.plain", "org.example.plain"], ['"quoted', '"\\"quoted"'], ["org.\u001b[2Jx", '"org.\\u001b[2Jx"'], ["org.\u0000x", '"org.\\u0000x"'], ["org.\u007fx", '"org.\\u007fx"'],
       ["org.\u2028x", '"org.\\u2028x"'], ["org.\u2029x", '"org.\\u2029x"'], ["org.\u009dx", '"org.\\u009dx"'], ["org.\u0080x", '"org.\\u0080x"'], ["org.\ud800x", '"org.\\ud800x"'],
       ["org.\u{1F600}x", "org.\u{1F600}x"], [" lead", '" lead"'], ["trail ", '"trail "'], ["\ttab", '"\\ttab"'], ["org.a\r", '"org.a\\r"'],
     ];
     for (const [label, line] of lines) {
       test(`a failed label ${JSON.stringify(label)} is written as ${JSON.stringify(line)} and read back (OUP-288 review)`, async () => {
-        // The target is not made from the label: a queue file name is encodeURIComponent(target), which throws on a lone surrogate (as on main).
-        const TT = "gui/501/org.example.svc";
+        // The target is made from the label (a queue entry whose target is not is unreadable); the file is written by name, as encodeURIComponent throws on a lone surrogate.
+        const TT = `gui/501/${label}`;
         const w = owEnv({ pids: { [TT]: ["20", "20"] } });
-        w.queue(item({ label, target: TT }));
+        w.files.set(`${Q}/queue/q.json`, JSON.stringify(item({ label, target: TT })));
         expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0 })).toBe(1);
         const file = w.files.get(`${Q}/failed`)!;
         expect(file).toBe(`${line}\n`);
@@ -892,7 +894,7 @@ describe("owner waiter", () => {
     for (const label of ["org.\u2028x", "org.\u2029x", "org.\ud800x", "org.\u009dx"]) {
       test(`a busy label ${JSON.stringify(label)} is escaped in its outcome line and read back whole (OUP-288 review)`, async () => {
         const w = owEnv({ probeRc: [1] });
-        w.queue(item({ label, target: "gui/501/org.example.svc", probe: ["/opt/svc.test/idle"] }));
+        w.files.set(`${Q}/queue/q.json`, JSON.stringify(item({ label, target: `gui/501/${label}`, probe: ["/opt/svc.test/idle"] })));
         expect(await runOwnerWaiter(w.env, { ...opts, busyBoundMs: 30_000, idleMs: 10_000 })).toBe(0);
         const [line] = w.outcome();
         expect(line).not.toMatch(/[\u0080-\u009f\u2028\u2029]/);
@@ -902,10 +904,10 @@ describe("owner waiter", () => {
     }
     test("a damaged in-progress record whose label is not a string is reported and removed, never crashing the waiter (OUP-288 review)", async () => {
       const w = owEnv({ files: { [`${Q}/inprogress.json`]: JSON.stringify({ phase: "restarting", item: { label: 1, target: "system/x" } }) } });
-      expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0 })).toBe(1);
+      expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0 })).toBe(0);
       expect(w.files.has(`${Q}/inprogress.json`)).toBe(false);
-      expect(w.outcome()[0]).toStartWith("FAILED: 1 restart interrupted");
-      expect(w.files.get(`${Q}/failed`)).toBe("1\n");
+      expect(w.outcome()).toEqual(["FAILED: unreadable in-progress record of a stopped owner restart waiter"]);
+      expect(w.files.has(`${Q}/failed`)).toBe(false);
     });
     test("with appendFile: a label a line cannot hold is appended as its JSON string (OUP-288 review)", async () => {
       const label = "org.example.a\n b ";
@@ -947,7 +949,8 @@ describe("owner waiter", () => {
     });
     test("a label with a newline, ESC or \";\" is escaped in its outcome line", async () => {
       const w = owEnv({ pids: { [T]: ["20", "31"] }, restartTarget: T });
-      w.queue(host({ label: "org.example.host\n\u001b[2Jx;y" }));
+      const label = "org.example.host\n\u001b[2Jx;y";
+      w.queue(host({ label, target: `system/${label}` }));
       await runOwnerWaiter(w.env, { ...opts, idleMs: 0, staleOwners: [] });
       expect(w.outcome()).toEqual(["not tried: org.example.host\\n\\u001b[2Jx\\u003by (no longer in staleOwners)"]);
     });
@@ -1084,6 +1087,166 @@ describe("owner waiter", () => {
     expect(w.calls).not.toContain("launchctl kickstart -k gui/501/org.example.z");
     expect([...w.files.keys()].filter((k) => k.includes("/queue/"))).toEqual([]);
     expect(w.released()).toBe(true);
+  });
+  test("a damaged queue entry (a field of the wrong type, a target that is not the label's) is an unreadable entry, never a throw or a restart", async () => {
+    const bad = [
+      { ...item(), label: { toString: 0 }, target: "gui/501/x" },
+      item({ keg: 1 as unknown as string }),
+      item({ restart: null as unknown as undefined }),
+      item({ target: "gui/501/org.example.other" }),
+      item({ target: "gui/501/org.example.svc/x" }),
+      item({ probe: [1] as unknown as string[] }),
+      item({ healthWithinSec: "9" as unknown as number }),
+    ];
+    for (const q of bad) {
+      const w = owEnv();
+      w.files.set(`${Q}/queue/a.json`, JSON.stringify(q));
+      expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0 })).toBe(0);
+      expect(w.outcome()).toEqual(["FAILED: unreadable queue entry a.json"]);
+      expect(w.calls).toEqual([]);
+      expect(w.files.has(`${Q}/queue/a.json`)).toBe(false);
+    }
+  });
+  test("a damaged in-progress record with no usable label is an unreadable record: removed, no throw, nothing restarted", async () => {
+    for (const rec of [
+      { phase: "restarting", item: { ...item(), label: "" } },
+      { phase: "bogus", item: item() },
+      { phase: "waiting", item: item(), path: 5 },
+    ]) {
+      const w = owEnv({ files: { [`${Q}/inprogress.json`]: JSON.stringify(rec) } });
+      expect(await runOwnerWaiter(w.env, opts)).toBe(0);
+      expect(w.outcome()).toEqual(["FAILED: unreadable in-progress record of a stopped owner restart waiter"]);
+      expect(w.files.has(`${Q}/inprogress.json`)).toBe(false);
+      expect(w.calls).toEqual([]);
+    }
+  });
+  test("a restarting record with a good label but a damaged field stops the queue and marks the label failed, never run again", async () => {
+    for (const rec of [
+      { phase: "restarting", item: { ...item(), keg: 1 } },
+      { phase: "restarting", item: item({ restart: null as unknown as undefined }) },
+    ]) {
+      const w = owEnv({ files: { [`${Q}/inprogress.json`]: JSON.stringify(rec) } });
+      w.queue(item());
+      expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0 })).toBe(1);
+      expect(w.files.get(`${Q}/failed`)).toBe("org.example.svc\n");
+      expect(w.outcome()[0]).toStartWith("FAILED: org.example.svc restart interrupted");
+      expect(w.outcome()[0]).not.toContain("rollback");
+      expect(w.files.has(`${Q}/inprogress.json`)).toBe(false);
+      expect([...w.files.keys()].filter((k) => k.includes("/queue/")).length).toBe(1);
+      expect(w.calls).toEqual([]);
+    }
+  });
+  test("a failed file whose last line has no newline keeps its labels apart (append and rewrite)", async () => {
+    for (const viaAppend of [true, false]) {
+      const w = owEnv({ pids: { "gui/501/org.example.svc": ["20", "20"] }, files: { [`${Q}/failed`]: "org.a" } });
+      if (viaAppend) w.env.appendFile = async (p, text) => void w.files.set(p, (w.files.get(p) ?? "") + text);
+      w.queue(item());
+      expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0 })).toBe(1);
+      expect(w.files.get(`${Q}/failed`)).toBe("org.a\norg.example.svc\n");
+    }
+  });
+  test("a recorded argv with C1 controls is escaped in the interrupted-restart note, and the log shows the label escaped", async () => {
+    const argv = ["/opt/restart.test/restart", "a\u009d0;b\u007f"];
+    const w = owEnv({ files: { [`${Q}/inprogress.json`]: JSON.stringify({ phase: "restarting", item: item({ restart: argv }) }) } });
+    expect(await runOwnerWaiter(w.env, opts)).toBe(1);
+    expect(w.outcome()).toEqual([`FAILED: org.example.svc restart interrupted (the waiter stopped mid-restart) — rollback: ["/opt/restart.test/restart","a\\u009d0\\u003bb\\u007f"]`]);
+    const e = owEnv();
+    e.queue(item({ label: "org.\u001b[2Jx", target: "gui/501/org.\u001b[2Jx" }));
+    await runOwnerWaiter(e.env, { ...opts, idleMs: 0 });
+    expect(e.logs.some((l) => l.includes("\u001b"))).toBe(false);
+    expect(e.logs).toContain("org.\\u001b[2Jx: waiting for idle (pid 20)");
+  });
+  test("the report escapes raw control characters of legacy outcome lines and keeps a busy line with an empty label from naming '(busy'", async () => {
+    const files = new Map([
+      outcomeFile(1, "held: busy org.\u009b31mx (busy past 120 min)"),
+      outcomeFile(2, "restarted a b\u001b[2J\u007f"),
+      outcomeFile(3, "held: busy  (busy past 120 min)"),
+    ]);
+    const r = await ownerWaiterReport(reportEnv(files), Q, false);
+    expect(r.note).toBe("owner restart waiter: held: busy org.\\u009b31mx (busy past 120 min), restarted a\\u2028b\\u001b[2J\\u007f, held: busy  (busy past 120 min)");
+    expect(r.busy.has("(busy")).toBe(false);
+    expect(r.busy.has("org.\u009b31mx")).toBe(true);
+  });
+  test("a long outcome set and a long failed file are read to a cap: the report keeps 200 lines, the waiter holds every restart", async () => {
+    const files = new Map<string, string>();
+    for (let i = 1; i <= 300; i++) files.set(...outcomeFile(i, `restarted s${i}`));
+    const r = await ownerWaiterReport(reportEnv(files), Q, false);
+    expect(r.note.match(/restarted s\d+/g)!.length).toBe(200);
+    expect(r.note).toEndWith("(more not shown)");
+    const many = Array.from({ length: 20_001 }, (_, i) => `org.l${i}`).join("\n");
+    const rf = await ownerWaiterReport(reportEnv(new Map([[`${Q}/failed`, many]])), Q, true);
+    expect(rf.note).toContain("failed file is over 20000 lines");
+    expect(rf.failed.size).toBe(20_000);
+    const w = owEnv({ files: { [`${Q}/failed`]: many } });
+    w.queue(item());
+    expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0 })).toBe(0);
+    expect(w.outcome()).toEqual(["not tried: org.example.svc (an earlier restart of it failed)"]);
+    expect(w.calls).toEqual([]);
+  });
+  test("a report past its line cap keeps the files it did not read, and the unread rest of a cut file", async () => {
+    const files = new Map<string, string>();
+    files.set(...outcomeFile(1, Array.from({ length: 150 }, (_, i) => `restarted a${i}`).join("\n")));
+    files.set(...outcomeFile(2, Array.from({ length: 100 }, (_, i) => `restarted b${i}`).join("\n")));
+    files.set(...outcomeFile(3, "FAILED: org.x restart interrupted — rollback: [\"/r\"]"));
+    const env = { ...reportEnv(files), writeFile: async (p: string, t: string) => void files.set(p, t) };
+    const r = await ownerWaiterReport(env, Q, false);
+    expect(r.note.match(/restarted [ab]\d+/g)!.length).toBe(200);
+    expect(r.note).toEndWith("(more not shown)");
+    expect(files.has(outcomeFile(1, "")[0])).toBe(false);
+    expect(files.get(outcomeFile(2, "")[0])!.split("\n").filter(Boolean)).toEqual(Array.from({ length: 50 }, (_, i) => `restarted b${50 + i}`));
+    expect(files.get(outcomeFile(3, "")[0])).toContain("FAILED: org.x");
+    const r2 = await ownerWaiterReport(env, Q, false);
+    expect(r2.note).toContain("restarted b99, FAILED: org.x restart interrupted");
+    expect(files.size).toBe(0);
+    // a dry run removes and writes nothing
+    const d = new Map([outcomeFile(1, Array.from({ length: 250 }, (_, i) => `restarted c${i}`).join("\n"))]);
+    await ownerWaiterReport({ ...reportEnv(d), writeFile: async (p: string, t: string) => void d.set(p, t) }, Q, true);
+    expect(d.get(outcomeFile(1, "")[0])!.split("\n").length).toBe(251);
+  });
+  test("a file over the parse cap is parsed to the cap and its rest kept; the failed-file cap ignores a trailing newline", async () => {
+    const line = `restarted ${"x".repeat(990)}`;
+    const files = new Map([outcomeFile(1, Array.from({ length: 100 }, () => line).join("\n"))]);
+    const env = { ...reportEnv(files), writeFile: async (p: string, t: string) => void files.set(p, t) };
+    const r = await ownerWaiterReport(env, Q, false);
+    const shownN = r.note.match(/restarted x+/g)!.length;
+    expect(shownN).toBeGreaterThan(60);
+    expect(shownN).toBeLessThan(70);
+    expect(files.get(outcomeFile(1, "")[0])!.split("\n").filter(Boolean).length).toBe(100 - shownN);
+    const exact = Array.from({ length: 20_000 }, (_, i) => `org.l${i}`).join("\n");
+    const a = await ownerWaiterReport(reportEnv(new Map([[`${Q}/failed`, `${exact}\n`]])), Q, true);
+    expect(a.note).not.toContain("over 20000 lines");
+    expect(a.failed.size).toBe(20_000);
+    const b = await ownerWaiterReport(reportEnv(new Map([[`${Q}/failed`, `${exact}\norg.more\n`]])), Q, true);
+    expect(b.note).toContain("over 20000 lines");
+  });
+  test("an unreadable queue entry's file name is escaped in the outcome line", async () => {
+    const w = owEnv();
+    w.files.set(`${Q}/queue/a\u001b[2J.json`, "{}");
+    await runOwnerWaiter(w.env, { ...opts, idleMs: 0 });
+    expect(w.outcome()).toEqual(["FAILED: unreadable queue entry a\\u001b[2J.json"]);
+  });
+  test("the launchd state, the health URL and the expected keg are escaped in the health failure", async () => {
+    const a = owEnv({ stateAfter: "run\u001b[2J" });
+    a.queue(item());
+    expect(await runOwnerWaiter(a.env, { ...opts, idleMs: 0 })).toBe(1);
+    expect(a.outcome()[0]).toStartWith("FAILED: org.example.svc not healthy after restart (state run\\u001b[2J, pid 30)");
+    const b = owEnv({ http: 503 });
+    b.queue(item({ health: "http://127.0.0.1:8080/h\u001b[2J" }));
+    expect(await runOwnerWaiter(b.env, { ...opts, idleMs: 0 })).toBe(1);
+    expect(b.outcome()[0]).toStartWith("FAILED: org.example.svc not healthy after restart (health http://127.0.0.1:8080/h\\u001b[2J answered 503)");
+    const EXPECT = `${CELLAR}/bun/1.1\u001b[2J`;
+    const THIRD = `${CELLAR}/bun/1.05`;
+    const c = owEnv({ kegOf: { "30": THIRD } });
+    c.env.isDir = async () => true;
+    c.queue(item({ expect: EXPECT }));
+    expect(await runOwnerWaiter(c.env, { ...opts, idleMs: 0 })).toBe(1);
+    expect(c.outcome()[0]).toContain("a keg other than ");
+    expect(c.outcome()[0]).toContain("\\u001b[2J");
+    expect(c.outcome()[0]).not.toContain("\u001b");
+  });
+  test("a label that reads as the failed-file cap marker is not the cap marker", async () => {
+    const r = await ownerWaiterReport(reportEnv(new Map([[`${Q}/failed`, "\u0000failed-over\n"]])), Q, true);
+    expect(r.note).not.toContain("over 20000 lines");
   });
   test("a health URL that does not answer 200, or a new pid still on a deleted keg, is FAILED", async () => {
     const a = owEnv({ http: 503 });

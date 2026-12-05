@@ -68,6 +68,26 @@ const restartReadable = (r: unknown) =>
   r === undefined || r === "kickstart" || isRestartArgv(r) ||
   (typeof r === "object" && r !== null && !Array.isArray(r) && Object.keys(r).length === 1 && typeof (r as { bootstrap?: unknown }).bootstrap === "string" && (r as { bootstrap: string }).bootstrap.startsWith("/"));
 
+const nonEmpty = (v: unknown): v is string => typeof v === "string" && v !== "";
+const optPositive = (v: unknown) => v === undefined || (typeof v === "number" && Number.isFinite(v) && v > 0);
+const optBool = (v: unknown) => v === undefined || typeof v === "boolean";
+const optString = (v: unknown) => v === undefined || typeof v === "string";
+
+/**
+ * A queued job as the waiter may use it: every field the steps touch has its type (a damaged file holding {toString:0} as a label or 1 as a keg
+ * would throw mid-job and leave its record), and the target is the label's own (domain/label, domain system or gui/<uid>): the policy is picked by
+ * the label and the job is queried and restarted by the target, so the two never name different jobs.
+ */
+export const queuedReadable = (q: unknown): q is QueuedOwner => {
+  if (typeof q !== "object" || q === null || Array.isArray(q)) return false;
+  const o = q as Record<string, unknown>;
+  if (!nonEmpty(o.label) || !nonEmpty(o.target) || !nonEmpty(o.pid) || !nonEmpty(o.keg)) return false;
+  const domain = o.target.match(/^(system|gui\/\d+)\//)?.[1];
+  if (domain === undefined || o.target !== `${domain}/${o.label}`) return false;
+  if (o.probe !== undefined && !(Array.isArray(o.probe) && o.probe.length > 0 && o.probe.every(nonEmpty))) return false;
+  return optString(o.health) && optString(o.expect) && restartReadable(o.restart) && optPositive(o.restartTimeoutSec) && optPositive(o.healthWithinSec) && optBool(o.named) && optBool(o.required);
+};
+
 export interface QueuedOwner {
   label: string;
   /** system/<label> or gui/<uid>/<label>. */
@@ -118,7 +138,16 @@ const queueName = (target: string) => `${encodeURIComponent(target)}.json`;
  */
 const failedLabels = (text: string | undefined) => {
   const out = new Set<string>();
-  for (const l of (text ?? "").split("\n").map((x) => x.trim()).filter(Boolean)) {
+  const all = (text ?? "").split("\n", FAILED_LINES_MAX + 1);
+  // Past the cap the file is not read whole: every label counts as failed (a restart held, never one repeated), see failedHas.
+  // A newline-ended file of exactly the cap splits into one empty part more: not a line.
+  if (all.length > FAILED_LINES_MAX && all.length === FAILED_LINES_MAX + 1 && !all[FAILED_LINES_MAX]!.trim()) all.pop();
+  if (all.length > FAILED_LINES_MAX) {
+    out.add(FAILED_OVER);
+    all.length = FAILED_LINES_MAX;
+  }
+  for (const l of all.map((x) => x.trim()).filter(Boolean)) {
+    if (l === FAILED_OVER) continue; // only the cap itself may add the marker
     out.add(l);
     try {
       const v: unknown = JSON.parse(l);
@@ -129,8 +158,19 @@ const failedLabels = (text: string | undefined) => {
   }
   return out;
 };
-/** JSON text with the characters JSON.stringify leaves raw escaped too: C1 controls (OSC, CSI reach a terminal) and U+2028/9 (a line break to a reader). */
-const escapeRaw = (t: string) => t.replace(/[\u0080-\u009f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+/** The most lines of the failed file read; past it every label is held as failed. */
+export const FAILED_LINES_MAX = 20_000;
+/** The most outcome files one report reads (the rest wait for the next), lines kept per report, and characters of one file parsed per report (the rest of a file is kept for the next). */
+export const OUTCOME_FILES_MAX = 500;
+export const OUTCOME_LINES_MAX = 200;
+export const OUTCOME_BYTES_MAX = 64 * 1024;
+/** In the set failedLabels returns when the file is over its cap (a control character: never a real label's line). */
+const FAILED_OVER = "\u0000failed-over";
+const failedHas = (set: ReadonlySet<string>, label: string) => set.has(label) || set.has(FAILED_OVER);
+/** A line of an outcome file as a report shows it: control characters, DEL, C1 and U+2028/9 escaped (legacy lines were raw). */
+const safeLine = (l: string) => l.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+/** JSON text with the characters JSON.stringify leaves raw escaped too: DEL, C1 controls (OSC, CSI reach a terminal) and U+2028/9 (a line break to a reader). */
+const escapeRaw = (t: string) => t.replace(/[\u007f-\u009f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 /**
  * A label as one line of the failed file: as it is, unless a line would not read back to it (empty, a control character, DEL, C1, U+2028/9, a lone
  * surrogate that UTF-8 would turn into U+FFFD, an edge space the reader trims, a leading quote): then a JSON string.
@@ -187,7 +227,7 @@ export interface OwnerReport {
  * so one written meanwhile is kept for the next report) and the failed labels (every run).
  */
 export async function ownerWaiterReport(
-  env: { readFile(path: string): Promise<string | undefined>; remove(path: string): Promise<void>; listDir(path: string): Promise<string[]> },
+  env: { readFile(path: string): Promise<string | undefined>; remove(path: string): Promise<void>; listDir(path: string): Promise<string[]>; writeFile?(path: string, text: string): Promise<void> },
   dir: string,
   dryRun: boolean,
 ): Promise<OwnerReport> {
@@ -196,14 +236,37 @@ export async function ownerWaiterReport(
   const busy = new Set<string>();
   const notes: string[] = [];
   const lines: string[] = [];
-  for (const name of (await env.listDir(f.outcomes)).filter((n) => n.endsWith(".txt")).sort()) {
+  let cut = false;
+  for (const name of (await env.listDir(f.outcomes)).filter((n) => n.endsWith(".txt")).sort().slice(0, OUTCOME_FILES_MAX)) {
     const path = join(f.outcomes, name);
+    const room = OUTCOME_LINES_MAX - lines.length;
+    // No room left: the file is not read, and is kept (its lines may be a FAILED with its rollback command).
+    if (room <= 0) {
+      cut = true;
+      continue;
+    }
     const text = await env.readFile(path);
     if (text === undefined) continue;
-    lines.push(...text.split("\n").map((l) => l.trim()).filter(Boolean));
+    // Whole lines up to the room and the parse cap; the unread rest of the file is kept for the next report.
+    let pos = 0;
+    while (pos < text.length && lines.length < OUTCOME_LINES_MAX) {
+      const nl = text.indexOf("\n", pos);
+      let end = nl < 0 ? text.length : nl;
+      let next = end + 1;
+      if (end > OUTCOME_BYTES_MAX) {
+        if (pos > 0) break;
+        end = next = OUTCOME_BYTES_MAX;
+      }
+      const l = text.slice(pos, end).trim();
+      if (l) lines.push(l);
+      pos = next;
+    }
+    const rest = text.slice(pos);
+    if (rest.trim()) cut = true;
     if (!dryRun) {
       try {
-        await env.remove(path);
+        if (!rest.trim()) await env.remove(path);
+        else if (env.writeFile) await env.writeFile(path, rest);
       } catch {
         // left for the next run
       }
@@ -211,15 +274,20 @@ export async function ownerWaiterReport(
   }
   // A busy label as the line shows it: whole (it may hold a space), and its first word as before; each as written and as shown (older lines were raw).
   for (const l of lines) {
-    for (const m of [l.match(/^held: busy (.+) \(busy past \d+ min\)$/), l.match(/^held: busy (\S+)/)]) {
+    const whole = l.match(/^held: busy (.*) \(busy past \d+ min\)$/);
+    // An empty label has no first word: "(busy" is not one.
+    for (const m of whole && whole[1] === "" ? [] : [whole, l.match(/^held: busy (\S+)/)]) {
       if (m) {
         busy.add(m[1]!);
         busy.add(unshown(m[1]!));
       }
     }
   }
+  if (lines.length > OUTCOME_LINES_MAX) cut = true;
   // Joined with commas: a part of the brew line starting "FAILED:" would read as failed packages.
-  if (lines.length) notes.push(`owner restart waiter: ${lines.join(", ")}`);
+  if (lines.length) notes.push(`owner restart waiter: ${lines.slice(0, OUTCOME_LINES_MAX).map(safeLine).join(", ")}${cut ? ", (more not shown)" : ""}`);
+  if (failed.has(FAILED_OVER)) notes.push(`owner restart failed file is over ${FAILED_LINES_MAX} lines: every restart is held, retry: rm ${f.failed}`);
+  failed.delete(FAILED_OVER);
   if (failed.size) notes.push(`owner restart FAILED earlier for ${[...failed].map(shown).join(" ")} — not retried, retry: rm ${f.failed}`);
   return { note: notes.join("; "), busy, failed };
 }
@@ -304,7 +372,7 @@ const rollback = (q: QueuedOwner, plist: string | undefined) => {
   const sudo = q.target.startsWith("system/") ? "sudo " : "";
   // No ";" anywhere in an outcome: the summary parser splits the brew line there.
   // An argv restart: the same argv as JSON, every argument boundary kept (display only; a ";" escaped, as above).
-  if (Array.isArray(q.restart)) return `rollback: ${JSON.stringify(q.restart).replace(/;/g, "\\u003b")}`;
+  if (Array.isArray(q.restart)) return `rollback: ${escapeRaw(JSON.stringify(q.restart)).replace(/;/g, "\\u003b")}`;
   if (typeof q.restart === "object") return `bootstrap again: ${sudo}launchctl bootstrap ${shown(domainOf(q))} ${shown(q.restart.bootstrap)}`;
   return `rollback: ${sudo}launchctl bootout ${shown(q.target)} && ${sudo}launchctl bootstrap ${shown(domainOf(q))} ${shown(plist ?? `<${q.label}.plist>`)}`;
 };
@@ -394,9 +462,11 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
   const markFailed = async (name: string) => {
     const label = String(name); // a damaged record may hold any JSON value
     const had = (await env.readFile(f.failed)) ?? "";
-    if (failedLabels(had).has(label)) return;
-    if (env.appendFile) await env.appendFile(f.failed, `${failedLine(label)}\n`);
-    else await env.writeFile(f.failed, `${had}${failedLine(label)}\n`);
+    if (failedHas(failedLabels(had), label)) return;
+    // A file whose last line has no newline (edited by hand) would fuse this label to it.
+    const line = `${had !== "" && !had.endsWith("\n") ? "\n" : ""}${failedLine(label)}\n`;
+    if (env.appendFile) await env.appendFile(f.failed, line);
+    else await env.writeFile(f.failed, `${had}${line}`);
   };
   const print = async (target: string) => {
     const r = await env.exec(["launchctl", "print", target]);
@@ -467,14 +537,14 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     for (;;) {
       const p = await print(q.target);
       if (!p) why = "not loaded";
-      else if (p.state !== "running" || !p.pid || p.pid === oldPid) why = `state ${p.state ?? "unknown"}, pid ${p.pid ?? "none"}`;
+      else if (p.state !== "running" || !p.pid || p.pid === oldPid) why = `state ${p.state === undefined ? "unknown" : shown(p.state)}, pid ${p.pid ?? "none"}`;
       else {
         const url = q.health ? await env.httpStatus(q.health) : 200;
-        if (url !== 200) why = `health ${q.health} answered ${url || "nothing"}`;
+        if (url !== 200) why = `health ${shown(q.health ?? "")} answered ${url || "nothing"}`;
         else {
           const stale = await onDeletedKeg(p.pid, q.keg, q.required, q.expect);
           if (stale === false) return undefined;
-          why = stale ? `pid ${p.pid} still maps ${q.expect ? `a keg other than ${q.expect}` : "a deleted keg"}` : `lsof failed on pid ${p.pid}`;
+          why = stale ? `pid ${p.pid} still maps ${q.expect ? `a keg other than ${shown(q.expect)}` : "a deleted keg"}` : `lsof failed on pid ${p.pid}`;
         }
       }
       if (env.now() - start >= (q.healthWithinSec ? q.healthWithinSec * 1000 : healthMs)) return why;
@@ -493,14 +563,14 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     const q = derive(queued);
     if (!q) return { kind: "skipped", line: `not tried: ${shown(queued.label)} (no longer in staleOwners)` };
     // ignoreFailed: a release check restarts its owner even when an earlier restart of it failed.
-    if (!hooks.ignoreFailed && failedLabels(await env.readFile(f.failed)).has(q.label)) return { kind: "skipped", line: `not tried: ${shown(q.label)} (an earlier restart of it failed)` };
+    if (!hooks.ignoreFailed && failedHas(failedLabels(await env.readFile(f.failed)), q.label)) return { kind: "skipped", line: `not tried: ${shown(q.label)} (an earlier restart of it failed)` };
     const first = await print(q.target);
     if (!first?.pid) return { kind: "not-running", line: `held: ${shown(q.label)} not running` };
     if (!q.required && first.pid !== q.pid && (await onDeletedKeg(first.pid, q.keg, false, q.expect)) === false) return { kind: "already", line: `already on the new keg: ${shown(q.label)}` };
     let pid = first.pid;
     let plist = first.path;
     for (let tries = 0; ; tries++) {
-      env.log(`${q.label}: waiting for idle (pid ${pid})`);
+      env.log(`${shown(q.label)}: waiting for idle (pid ${pid})`);
       if (!(await waitIdle(q, pid))) return { kind: "busy", line: `held: busy ${shown(q.label)} (busy past ${Math.round(bound / 60_000)} min)` };
       const again = await print(q.target);
       if (!again?.pid) return { kind: "not-running", line: `held: ${shown(q.label)} not running` };
@@ -541,7 +611,8 @@ async function workQueue(env: OwnerWaiterEnv, o: OwnerWaiterOptions): Promise<nu
       await env.remove(join(f.queue, n));
       let label = n;
       try {
-        label = (JSON.parse(t ?? "") as QueuedOwner).label || n;
+        const l = (JSON.parse(t ?? "") as { label?: unknown }).label;
+        if (nonEmpty(l)) label = l;
       } catch {
         // named by its file
       }
@@ -554,13 +625,29 @@ async function workQueue(env: OwnerWaiterEnv, o: OwnerWaiterOptions): Promise<nu
   if (left !== undefined) {
     let p: InProgress | undefined;
     try {
-      p = JSON.parse(left) as InProgress;
-      if (!p.item?.label || !p.item.target) p = undefined;
+      const parsed = JSON.parse(left) as Partial<InProgress> | null;
+      p = parsed && (parsed.phase === "waiting" || parsed.phase === "restarting") && queuedReadable(parsed.item) && optString(parsed.path) ? (parsed as InProgress) : undefined;
     } catch {
       p = undefined;
     }
-    if (!p) await outcome("FAILED: unreadable in-progress record of a stopped owner restart waiter");
-    else if (p.phase === "restarting") {
+    if (!p) {
+      // A restart record with a label but a damaged field: the restart may have half happened, so it stops the queue as a readable one does (no rollback line: its argv is not trusted).
+      const rec = (() => {
+        try {
+          return JSON.parse(left) as { phase?: unknown; item?: { label?: unknown } } | null;
+        } catch {
+          return null;
+        }
+      })();
+      const label = rec?.item?.label;
+      if (rec?.phase === "restarting" && nonEmpty(label)) {
+        await ops.markFailed(label);
+        await outcome(`FAILED: ${shown(label)} restart interrupted (the waiter stopped mid-restart), its in-progress record is unreadable — check it by hand`);
+        await env.remove(f.inprogress);
+        return 1;
+      }
+      await outcome("FAILED: unreadable in-progress record of a stopped owner restart waiter");
+    } else if (p.phase === "restarting") {
       // The restart may have half happened: never retried, the operator decides. As any failure, it
       // stops the queue for this run; the rest stay queued for a later run.
       await ops.markFailed(p.item.label);
@@ -581,11 +668,12 @@ async function workQueue(env: OwnerWaiterEnv, o: OwnerWaiterOptions): Promise<nu
     const text = await env.readFile(file);
     let q: QueuedOwner;
     try {
-      q = JSON.parse(text ?? "") as QueuedOwner;
-      if (!q.label || !q.target || !q.pid || !q.keg || !restartReadable(q.restart)) throw new Error("incomplete");
+      const parsed: unknown = JSON.parse(text ?? "");
+      if (!queuedReadable(parsed)) throw new Error("incomplete");
+      q = parsed;
     } catch {
       await env.remove(file);
-      await outcome(`FAILED: unreadable queue entry ${names[0]}`);
+      await outcome(`FAILED: unreadable queue entry ${shown(names[0]!)}`);
       continue;
     }
     // A queue entry never says it is a release check's (named, required): those are set only inline, from the config.
