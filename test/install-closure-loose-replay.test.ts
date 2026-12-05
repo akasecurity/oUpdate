@@ -314,3 +314,25 @@ describe("a line cut at the depth limit that runs a program holds", () => {
     test(`${JSON.stringify(inner)} past the depth limit holds`, () => expect(moved({ postinstall: `echo $X | cat && ${nest(inner, 6)}` })).toBe(true));
   test("control: only echo past the depth limit releases", () => expect(moved({ postinstall: `echo $X | cat && ${nest("echo $X; true", 6)}` })).toBe(false));
 });
+
+describe("a replayed line that runs a package runner an unresolved word names", () => {
+  test("a runner in a process substitution holds", () => expect(runnerHeld("echo $X | cat && cat <(npx $K .)")).toBe(true));
+  test("control: a process substitution with a named program releases", () => expect(runnerHeld("echo $X | cat && cat <(npx prettier $K)")).toBe(false));
+  test("an unresolved word fed to xargs names the program npx runs", () => expect(runnerHeld("echo $K | xargs npx")).toBe(true));
+  test("control: xargs npx with a named program releases", () => expect(runnerHeld("echo $K | xargs npx prettier")).toBe(false));
+  test("control: a runner in a command substitution holds", () => expect(runnerHeld("echo $X | cat && echo $(npx $K .)")).toBe(true));
+});
+
+describe("a replayed line with many unclosed process substitutions is read in linear time", () => {
+  // `node $K ` is a replayed line; each `<(` with no `)` after it must not scan to the end of the line again.
+  const took = (n: number): number => {
+    const t0 = performance.now();
+    details({ postinstall: "node $K " + "<(".repeat(n) });
+    return performance.now() - t0;
+  };
+  test("4n opens take under 8 times as long as n", () => {
+    took(2000);
+    const small = Math.max(took(10000), 1);
+    expect(took(40000) / small).toBeLessThan(8);
+  }, 120000);
+});
