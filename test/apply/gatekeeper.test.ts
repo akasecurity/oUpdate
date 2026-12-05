@@ -320,6 +320,12 @@ describe("unreadable quarantine state is never none or empty", () => {
     expect(await gkPending(env(exec({ find: { rc: 0, out: "/v/a\0" }, xattr: { rc: 1, err: "Permission denied" } })), "/v")).toBeUndefined();
     expect(await gkPending(env(exec({ find: { rc: 0, out: "/v/a\0" }, xattr: { rc: 1, err: "No such xattr: com.apple.quarantine" } })), "/v")).toEqual([]);
   });
+  test("gkPending: a quarantined file whose `file -b` failed is undefined, never left out of the list", async () => {
+    const q = { find: { rc: 0, out: "/v/a\0" }, xattr: { rc: 0, out: "0181;6abd1b71;x;y\n" } };
+    expect(await gkPending(env(exec({ ...q, file: { rc: 1, out: "Mach-O 64-bit executable arm64\n" } })), "/v")).toBeUndefined();
+    expect(await gkPending(env(exec({ ...q, file: { rc: 0, out: "Mach-O 64-bit executable arm64\n" } })), "/v")).toEqual(["/v/a"]);
+    expect(await gkPending(env(exec({ ...q, file: { rc: 0, out: "ASCII text\n" } })), "/v")).toEqual([]);
+  });
 });
 
 describe("unreadable quarantine flags reach the release, the check and the snapshot", () => {
@@ -346,6 +352,21 @@ describe("unreadable quarantine flags reach the release, the check and the snaps
   });
   test("gkCheck reports unreadable flags with a note and one notice, never a clean result", async () => {
     const f = setup({ find: { rc: 1 } });
+    const v = await gkCheck(f.env, "tool", f.o);
+    expect(v.note).toBe("tool: quarantine flags unreadable");
+    expect(f.notices).toHaveLength(1);
+    expect(f.notices[0]).toContain("Gatekeeper state unreadable");
+  });
+  test("gkCheck: a pending file whose kind cannot be read on the second look is unreadable, never a clean result", async () => {
+    const f = setup({});
+    const file = join(f.ver, "bin", "tool");
+    let kinds = 0;
+    f.env.exec = async (argv) => {
+      if (argv[0] === "find") return { rc: 0, out: `${file}\0`, err: "" };
+      if (argv[0] === "xattr") return { rc: 0, out: "0181;6abd1b71;x;y\n", err: "" };
+      if (argv[0] === "file") return ++kinds === 1 ? { rc: 0, out: "Mach-O 64-bit executable arm64\n", err: "" } : { rc: 1, out: "", err: "file: cannot open" };
+      return { rc: 0, out: "", err: "" };
+    };
     const v = await gkCheck(f.env, "tool", f.o);
     expect(v.note).toBe("tool: quarantine flags unreadable");
     expect(f.notices).toHaveLength(1);
