@@ -57,5 +57,7 @@ describe("acceptance/run.ts summary", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+    // A fresh bun process runs the whole acceptance runner. CI and `bun run test` use --timeout 30000; on a loaded runner the run can take up to
+    // twice that, so this test carries its own 60 s bound.
+  }, 60_000);
 });
