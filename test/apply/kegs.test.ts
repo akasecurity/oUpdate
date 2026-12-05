@@ -148,6 +148,52 @@ describe("staleKegCheck: detection", () => {
     expect(v.log.join("\n")).toContain("STALE KEG: fakepkg — pid 10 (python x) still running from 1.0_old, which no longer exists");
     expect(v.note).toBe(""); // a user process resolves itself
   });
+  test("a holder whose parent ps could not read is unresolved, never left alone as an interactive process", async () => {
+    // ps answers rc 1 for the ppid field: the old read took the empty text as "a parent that is not launchd" and kept the holder out of the count.
+    const { env } = fakeEnv({ lsof: [lsofLine("10", `${CELLAR}/fakepkg/1.0_old/bin/python`)], ps: { "10": { comm: "python", command: "python x" } } });
+    const { o, notices } = opts();
+    const v = await staleKegCheck(env, o);
+    expect(v.log).toContain("    parent of pid 10 could not be read — not resolved");
+    expect(v.note).toMatch(/^STALE KEG: fakepkg/);
+    expect(notices.join("\n")).toContain("Needs an operator: fakepkg(parent unreadable)");
+  });
+  test("a non-retired holder that ended before ps read its parent is not unresolved (the scan raced its exit)", async () => {
+    // No ps entry at all: every ps field answers rc 1, as for a pid that is gone.
+    const { env } = fakeEnv({ lsof: [lsofLine("10", `${CELLAR}/fakepkg/1.0_old/bin/python`)] });
+    const { o, notices } = opts();
+    const v = await staleKegCheck(env, o);
+    expect(v.log).toContain("    pid 10 ended before its parent was read");
+    expect(notices.join("\n")).not.toContain("parent unreadable");
+    expect(v.note).toBe("");
+    expect(v.unresolved.size).toBe(0);
+  });
+  for (const [what, ans] of [["times out", { rc: 124, out: "", err: "", timedOut: true }], ["cannot be spawned", { rc: 127, out: "", err: "" }]] as const) {
+    test(`a non-retired holder whose second ps read ${what} is unresolved, never taken as ended`, async () => {
+      const f = fakeEnv({ lsof: [lsofLine("10", `${CELLAR}/fakepkg/1.0_old/bin/python`)] });
+      const exec = f.env.exec;
+      f.env.exec = async (argv) => (argv[0] === "ps" && argv[2] === "comm=" && argv[4] === "10" && f.calls.filter((c) => c === "ps -o comm= -p 10").length >= 1 ? { ...ans } : exec(argv));
+      const { o, notices } = opts();
+      const v = await staleKegCheck(f.env, o);
+      expect(v.log).not.toContain("    pid 10 ended before its parent was read");
+      expect(notices.join("\n")).toContain("fakepkg(parent unreadable)");
+    });
+  }
+  test("a holder on a release check's retired keg whose parent is unread stays unresolved, even when ps knows nothing of the pid", async () => {
+    const OLD = `${CELLAR}/fakepkg/1.0_old`;
+    const { env } = fakeEnv({ lsof: [`COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n${lsofLine("10", `${OLD}/bin/python`)}\n`], dirs: [OLD] });
+    const { o, notices } = opts({ releaseRacks: new Map([[`${CELLAR}/fakepkg`, `${CELLAR}/fakepkg/1.1`]]) });
+    await staleKegCheck(env, o);
+    expect(notices.join("\n")).toContain("Needs an operator: fakepkg(parent unreadable)");
+  });
+  test("ps exiting non-zero is no answer even when it printed a number: the parent is unresolved, not launchd", async () => {
+    const f = fakeEnv({ lsof: [lsofLine("10", `${CELLAR}/fakepkg/1.0_old/bin/python`)], ps: { "10": { comm: "python", command: "python x", ppid: "99" } } });
+    const exec = f.env.exec;
+    f.env.exec = async (argv) => (argv[0] === "ps" && argv[2] === "ppid=" ? { rc: 1, out: "1\n", err: "" } : exec(argv));
+    const { o, notices } = opts();
+    const v = await staleKegCheck(f.env, o);
+    expect(v.log).toContain("    parent of pid 10 could not be read — not resolved");
+    expect(notices.join("\n")).toContain("fakepkg(parent unreadable)");
+  });
   test("a keg still on disk is not stale", async () => {
     const { env } = fakeEnv({ lsof: [lsofLine("10", `${CELLAR}/fakepkg/1.1/bin/python`)], dirs: [`${CELLAR}/fakepkg/1.1`] });
     const v = await staleKegCheck(env, opts().o);
@@ -1275,6 +1321,16 @@ describe("relinkUpgraded", () => {
   test("keg-only formulae are skipped, not link-failed", async () => {
     const { env } = fakeEnv({ dirs: [LINKED], out: { "brew info --json=v2 openssl@3": kegOnly(["openssl@3"]) } });
     expect((await relinkUpgraded(env, ["openssl@3"], { brew: "brew" })).note).toBe("");
+  });
+  test("brew info failing (even printing a keg-only list) links nothing and says so", async () => {
+    const { env, calls } = fakeEnv({ dirs: [LINKED], rc: { "brew info --json=v2 openssl@3": 1 }, out: { "brew info --json=v2 openssl@3": kegOnly(["openssl@3"]) } });
+    const v = await relinkUpgraded(env, ["openssl@3"], { brew: "brew" });
+    expect(v.note).toBe("UNLINKED KEG: brew info could not be read, so openssl@3 were not checked for a link");
+    expect(calls.some((c) => c.startsWith("brew link"))).toBe(false);
+  });
+  test("brew info printing text that is not JSON links nothing and says so", async () => {
+    const { env } = fakeEnv({ dirs: [LINKED], out: { "brew info --json=v2 model-svc": "Error: nope" } });
+    expect((await relinkUpgraded(env, ["model-svc"], { brew: "brew" })).note).toMatch(/^UNLINKED KEG: brew info could not be read/);
   });
   test("a failed relink is reported with a word a status reader counts as trouble", async () => {
     const { env } = fakeEnv({ dirs: [LINKED], rc: { "brew link model-svc": 1, "brew unlink model-svc": 1 }, out: { "brew info --json=v2 model-svc": kegOnly([]) } });

@@ -320,7 +320,11 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     if (list === unresolved) misses++;
     if (!list.includes(v)) list.push(v);
   };
-  const ps = async (field: string, pid: string) => (await env.exec(["ps", "-o", `${field}=`, "-p", pid])).out.split("\n")[0]?.trim() ?? "";
+  /** One ps field of a pid; "" when ps failed (a pid that ended, or no answer): an unread field is never taken as a value. */
+  const ps = async (field: string, pid: string) => {
+    const r = await env.exec(["ps", "-o", `${field}=`, "-p", pid]);
+    return r.rc === 0 ? (r.out.split("\n")[0]?.trim() ?? "") : "";
+  };
   /** pid, then its parents up to (not including) launchd; read-only, bounded, stops on a loop. */
   const ancestry = async (pid: string) => {
     const chain: string[] = [];
@@ -624,9 +628,17 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     }
     const ppid = (await ps("ppid", h.pid)).trim();
     log.push(staleLine);
-    // On a release check's keg an unread parent is no answer (the process may be its owner's child):
-    // unresolved, never left alone.
-    if (retired && !isPid(ppid)) {
+    // An unread parent is no answer (the process may be its owner's child): unresolved, never left alone.
+    // A holder on a keg that is not a release check's may simply have exited since the scan. It counts as gone only when ps
+    // itself says so (exit 1, nothing printed on either stream); a timeout, a spawn failure or any other answer is no answer: unresolved below.
+    if (!isPid(ppid) && !retired) {
+      const c = await env.exec(["ps", "-o", "comm=", "-p", h.pid]);
+      if (c.rc === 1 && !c.timedOut && c.out.trim() === "" && c.err.trim() === "") {
+        log.push(`    pid ${h.pid} ended before its parent was read`);
+        return;
+      }
+    }
+    if (!isPid(ppid)) {
       log.push(`    parent of pid ${h.pid} could not be read — not resolved`);
       add(stale, h.pkg);
       add(unresolved, `${h.pkg}(parent unreadable)`);
@@ -884,11 +896,18 @@ export async function relinkUpgraded(env: KegEnv, pkgs: string[], o: Pick<KegOpt
   if (!(await env.isDir(linkdir))) return { note: "", log };
   let kegOnly = new Set<string>();
   const info = await env.exec([o.brew, "info", "--json=v2", ...pkgs]);
-  try {
+  let infoRead = info.rc === 0;
+  if (infoRead) try {
     const d = JSON.parse(info.out) as { formulae?: { name?: string; keg_only?: boolean }[] };
     kegOnly = new Set((d.formulae ?? []).filter((f) => f?.keg_only).map((f) => f.name ?? ""));
   } catch {
-    kegOnly = new Set();
+    infoRead = false;
+  }
+  if (!infoRead) {
+    // Which formulae are keg-only is unknown: none is linked on a guess (a keg-only one must stay unlinked).
+    const note = `UNLINKED KEG: brew info could not be read, so ${pkgs.join(" ")} were not checked for a link`;
+    log.push(`  ${note}`);
+    return { note, log };
   }
   const relinked: string[] = [];
   const failed: string[] = [];
