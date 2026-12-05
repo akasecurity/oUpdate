@@ -62,3 +62,23 @@ describe("a substitution the reader took too far is not held", () => {
     expect(moved("echo hi")).toBe(false);
   });
 });
+
+// In double quotes a single quote inside ${K:-...} is an ordinary character: the substitution beside or inside it still runs when K is unset.
+describe("a single-quoted span in a double-quoted default does not hide its substitution", () => {
+  test.each([
+    ["a paired single quote around a substitution", "x=\"${K:-'$(node .)'}\""],
+    ["an unpaired single quote before a substitution", "x=\"${K:-'$(node .)}\""],
+    ["backticks inside paired single quotes", "x=\"${K:-'`node .`'}\""],
+    ["a substitution after a paired single quote", "x=\"${K:-'a' $(node .)}\""],
+    ["an alternative value", "x=\"${K:+'$(node .)'}\""],
+    ["a nested double-quoted string around a single-quoted substitution", "x=\"${K:-\"'$(node .)'\"}\""],
+    ["a nested double-quoted string in an alternative value", "x=\"${K:+\"'$(node .)'\"}\""],
+  ])("%s", (_what, hook) => {
+    expect(moved(hook)).toBe(true);
+  });
+  // Pins, green before the change: unquoted, a single-quoted span is literal.
+  test("pin: without the double quotes the single-quoted substitution is text", () => {
+    expect(moved("x=${K:-'$(node .)'}")).toBe(false);
+    expect(moved("x=${K:-'`node .`'}")).toBe(false);
+  });
+});

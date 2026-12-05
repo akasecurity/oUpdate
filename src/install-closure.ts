@@ -606,12 +606,12 @@ function subst(ctx: Ctx, body: string, loose = false, inner?: string[]): string 
   return withScanBudget(() => substRead(ctx, body, loose, inner));
 }
 // `heredoc`: the text is a heredoc body, which has no comments (a `#` there is text, and its substitutions run).
-function substRead(ctx: Ctx, body: string, loose: boolean, inner?: string[], heredoc = false): string | null {
+function substRead(ctx: Ctx, body: string, loose: boolean, inner?: string[], heredoc = false, startDq = false): string | null {
   // A backslash in the tilde prefix (~\+/x, \~+/x) makes it a literal name: ./~+/x. Said here so the later scans see no backslash.
   body = body.replace(/(^|[\s;&|(])\\~/g, "$1./~").replace(/(^|[\s;&|(])(~[^\s/\\'"$`]*)\\([^\s\\])/g, "$1./$2$3");
   let out = "";
   let unclosed = 0; // spans that did not close: each one scans to the end of the text, so only a few are read on
-  let inDq = false;
+  let inDq = startDq; // the text is the word of a ${...} that sits in double quotes: a single quote there is an ordinary character
   let escAt = -1; // the index of the last escaped character
   const pend: { delim: string; strip: boolean; quoted: boolean }[] = []; // heredocs whose text starts at the next line
   for (let i = 0; i < body.length; ) {
@@ -624,7 +624,7 @@ function substRead(ctx: Ctx, body: string, loose: boolean, inner?: string[], her
         continue;
       }
       if (c === '"') inDq = !inDq;
-      else if (!inDq && c === "'") { // nothing expands inside single quotes (a backslash escapes in $'..')
+      else if (!inDq && !startDq && c === "'") { // nothing expands inside single quotes (a backslash escapes in $'..')
         const e = body[i - 1] === "$" && escAt !== i - 1 ? endAnsi(body, i) : body.indexOf("'", i + 1);
         const end = e < 0 ? body.length : Math.min(e + 1, body.length);
         out += body.slice(i, end);
@@ -722,9 +722,9 @@ function substRead(ctx: Ctx, body: string, loose: boolean, inner?: string[], her
           out += UNRESOLVED;
           // A span that does not close (or that dash and bash would close in different places) swallows no more than its opening:
           // the commands after it are still read.
-          const eb = endBrace(body, i + 2);
+          const eb = endBrace(body, i + 2, inDq);
           // A substitution in the word of ${K:-$(node .)} runs when K is unset.
-          if (inner && eb > 0) bounded(() => (substRead(ctx, body.slice(i + 2, eb - 1), true, inner), 0));
+          if (inner && eb > 0) bounded(() => (substRead(ctx, body.slice(i + 2, eb - 1), true, inner, false, inDq), 0));
           if ((eb < 0 || braceRanToEnd) && ++unclosed > UNCLOSED_SPANS) {
             // Too many scans to the end of the text: the rest is not read, so every file is.
             ctx.widenInert = true;
