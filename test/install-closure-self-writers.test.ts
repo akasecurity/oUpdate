@@ -40,7 +40,8 @@ for (const [label, scripts] of [
     expect(pair(scripts)).toBe(true);
   });
 // A main moved between two byte-unchanged plain files beside an unresolved pipe line is held since the replay compares what each stage reached
-// (oup391-loose-pipe-retarget.test.ts); a pipe line with nothing unresolved, as the parent reads it, still releases.
+// (oup391-loose-pipe-retarget.test.ts). The pin below is the other side: hooks with nothing unresolved and no pipe (`node .`, then a hook that
+// names both files), which the parent reads whole and still releases.
 test("the unresolved pipe line over two plain files holds a main that moved", () => {
   expect(pair({ postinstall: "echo $X | cat && node ." }, PLAIN)).toBe(true);
 });
