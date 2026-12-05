@@ -605,13 +605,15 @@ const UNCLOSED_SPANS = 8;
 function subst(ctx: Ctx, body: string, loose = false, inner?: string[]): string | null {
   return withScanBudget(() => substRead(ctx, body, loose, inner));
 }
-function substRead(ctx: Ctx, body: string, loose: boolean, inner?: string[]): string | null {
+// `heredoc`: the text is a heredoc body, which has no comments (a `#` there is text, and its substitutions run).
+function substRead(ctx: Ctx, body: string, loose: boolean, inner?: string[], heredoc = false): string | null {
   // A backslash in the tilde prefix (~\+/x, \~+/x) makes it a literal name: ./~+/x. Said here so the later scans see no backslash.
   body = body.replace(/(^|[\s;&|(])\\~/g, "$1./~").replace(/(^|[\s;&|(])(~[^\s/\\'"$`]*)\\([^\s\\])/g, "$1./$2$3");
   let out = "";
   let unclosed = 0; // spans that did not close: each one scans to the end of the text, so only a few are read on
   let inDq = false;
   let escAt = -1; // the index of the last escaped character
+  const pend: { delim: string; strip: boolean; quoted: boolean }[] = []; // heredocs whose text starts at the next line
   for (let i = 0; i < body.length; ) {
     const c = body[i]!;
     if (loose) {
@@ -627,6 +629,53 @@ function substRead(ctx: Ctx, body: string, loose: boolean, inner?: string[]): st
         const end = e < 0 ? body.length : Math.min(e + 1, body.length);
         out += body.slice(i, end);
         i = end;
+        continue;
+      }
+      if (!heredoc && !inDq && c === "#" && escAt !== i - 1 && (i === 0 || /[\s;&|(]/.test(body[i - 1]!))) {
+        // A comment runs nothing: its substitutions are text.
+        const nl = body.indexOf("\n", i);
+        const end = nl < 0 ? body.length : nl;
+        out += body.slice(i, end);
+        i = end;
+        continue;
+      }
+      if (!inDq && c === "<" && body[i + 1] === "<") {
+        if (body[i + 2] === "<") { // a here-string
+          out += "<<<";
+          i += 3;
+          continue;
+        }
+        const h = heredocWord(body, i + 2);
+        if (h.delim && !/^\d+$|^=/.test(h.delim)) pend.push(h); // `1 << 2` is a shift
+        out += body.slice(i, h.end);
+        i = h.end;
+        continue;
+      }
+      if (c === "\n" && pend.length) {
+        // A quoted heredoc's text is no command and expands nothing; an unquoted one's substitutions run.
+        out += c;
+        i++;
+        for (const h of pend) {
+          const end = skipHeredocs(body, i, [h]);
+          const text = body.slice(i, end);
+          if (h.quoted) out += text;
+          else {
+            // Each unterminated heredoc nests the read of the rest of the text: bounded in depth and charged, as the ${...} read is.
+            jsStep(text.length + 1);
+            let read: string | null = null;
+            const d = bounded(() => ((read = substRead(ctx, text, true, inner, true)), 0));
+            if (d < 0) {
+              // Too deep to read: every file is read.
+              ctx.widenInert = true;
+              widenAll(ctx);
+              i = body.length;
+              break;
+            }
+            out += read ?? text;
+          }
+          i = end;
+        }
+        pend.length = 0;
         continue;
       }
     }
@@ -650,7 +699,8 @@ function substRead(ctx: Ctx, body: string, loose: boolean, inner?: string[]): st
         return null;
       }
       const e = c === "`" ? endTick(body, i) : endParen(body, i + 2);
-      if (e >= 0 && inner) inner.push(body.slice(i + (c === "`" ? 1 : 2), e - 1));
+      // Inside backticks a backslash before ` $ or \ is removed: \`node .\` is a substitution of the one it sits in.
+      if (e >= 0 && inner) inner.push(c === "`" ? body.slice(i + 1, e - 1).replace(/\\([`$\\])/g, "$1") : body.slice(i + 2, e - 1));
       out += UNRESOLVED;
       i = e < 0 ? body.length : e;
       continue;
@@ -673,6 +723,8 @@ function substRead(ctx: Ctx, body: string, loose: boolean, inner?: string[]): st
           // A span that does not close (or that dash and bash would close in different places) swallows no more than its opening:
           // the commands after it are still read.
           const eb = endBrace(body, i + 2);
+          // A substitution in the word of ${K:-$(node .)} runs when K is unset.
+          if (inner && eb > 0) bounded(() => (substRead(ctx, body.slice(i + 2, eb - 1), true, inner), 0));
           if ((eb < 0 || braceRanToEnd) && ++unclosed > UNCLOSED_SPANS) {
             // Too many scans to the end of the text: the rest is not read, so every file is.
             ctx.widenInert = true;
