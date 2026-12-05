@@ -140,6 +140,8 @@ interface Ctx {
   looseJobs?: Map<string, { text: string; cwd: string; ignoreHooks?: boolean; noEnvIgnore?: boolean }>;
   wsWriters?: Set<string>; // the files that write and spawn (or write an argument array), the ones a self-run target is compared on
   freshStage?: () => Ctx;
+  // A replayed line met a package runner whose program, or package, is an unresolved word (set by dispatchText while a replay is read).
+  replayRunner?: boolean;
   // The files the stage pass reached (finish).
   stageFiles?: Set<string>;
   // The scripts the stage pass read (runStageJobs), by name; they are compared with the scripts of every other read.
@@ -10853,6 +10855,83 @@ const PM_OWN: Record<string, Set<string>> = {
     "c", "upgrade", "publish", "patch", "patch-commit", "info", "why", "help", "completions", "feedback"]),
 };
 
+// A package spec or program word whose name is unresolved (`$K`, `@s/$K`, `$K@latest`). A path (`./bin/$X`) is not a package name, and `prettier@$V`
+// names prettier with only its version open: only plain version text after the `@` releases (`foo@npm:$K` and `git+ssh://git@host/$K` name a package).
+function unnamedWord(w: string): boolean {
+  if (!w.includes(UNRESOLVED)) return false;
+  if (/^(?:\.{1,2}\/|\/|~\/)/.test(w)) return false;
+  const at = w.lastIndexOf("@");
+  if (at <= 0 || w.slice(0, at).includes(UNRESOLVED)) return true;
+  return ![...w.slice(at + 1)].every((ch) => ch === UNRESOLVED || /[\w.+~^<>=*|,\s-]/.test(ch));
+}
+const RUN_ALL = /^(?:run-s|run-p|npm-run-all)$/;
+// A package runner line whose program, package or script name is unresolved, read as dispatchText reads it (main's reading of the options,
+// where --tag and --scope take their value). An unresolved argument of a program that is named, a help or version flag before the program, and a -c body
+// (dispatched on its own) are not.
+function replayRunnerUnresolved(argv: string[], i: number, hasScript: (name: string) => boolean): boolean {
+  const runner = runnerName(binName(argv[i] ?? ""));
+  const pkgs: string[] = [];
+  const info: RunnerInfo = {};
+  const words = /^(?:npx|bunx|pnpx|npm|yarn|yarnpkg|pnpm|bun|corepack)$/.test(runner) ? runnerCommandRead(argv, i, hasScript, false, pkgs, info) : [];
+  // A help or version flag before the program runs nothing; one after it is the program's own argument.
+  if (info.help) return false;
+  // run-s and npm-run-all name scripts: an unresolved part in any word after them names one that cannot be read.
+  if ([argv[i] ?? "", ...words].some((w) => RUN_ALL.test(binName(w)))) {
+    // An option and its value (--npm-path <file>) name no script.
+    if (argv.slice(i + 1).some((w, q, all) => w.includes(UNRESOLVED) && !w.startsWith("-") && all[q - 1] !== "--npm-path")) return true;
+  }
+  // npm exec reads --package after the command word too (`npm exec prettier --package=$K`, also through corepack or npx); npx hands it to the tool.
+  // The scan starts at the npm the reading stopped at.
+  const late = [...pkgs];
+  if (info.npmAt !== undefined) {
+    const dd = argv.indexOf("--", info.npmAt);
+    const opts = argv.slice(info.npmAt + 1, dd < 0 ? argv.length : dd);
+    opts.forEach((w, k) => {
+      if (w.startsWith("--package=")) late.push(w.slice(10));
+      else if (w === "--package" && opts[k + 1] !== undefined) late.push(opts[k + 1]!);
+    });
+  }
+  if (late.some(unnamedWord) || words.some(unnamedWord)) return true;
+  // The subcommand of the package manager that ran last (also one reached through npx, corepack) names what runs: `npm run $K`, `pnpm create $K`,
+  // `yarn workspace foo exec $K`.
+  const sub = info.sub;
+  if (sub === undefined) return false;
+  const m = sub.runner;
+  const word = argv[sub.k];
+  if (word === undefined) return false;
+  if (RUN_SUB.has(word) || word === "create" || (m === "npm" && /^(?:init|innit)$/.test(word))) {
+    let q = sub.k + 1;
+    while (q < argv.length && argv[q]!.startsWith("-") && argv[q] !== "--") {
+      if (/^(?:--version|-v|--help|-h|--usage|-\?)$/.test(argv[q]!)) return false;
+      q += runnerValueOpt(m, argv[q]!) ? 2 : 1;
+    }
+    if (argv[q] === "--") q++;
+    return unnamedWord(argv[q] ?? "");
+  }
+  // The runner's own forms that run another command of the manager: workspace <name> <command>, pnpm recursive / m / multi <command>,
+  // yarn workspaces foreach <options> exec|run <script>.
+  const head = argv[sub.rAt]!;
+  let rest: string[] | undefined;
+  if (word === "workspace" && argv[sub.k + 1] !== undefined) rest = [head, ...argv.slice(sub.k + 2)];
+  else if (m === "pnpm" && /^(?:recursive|m|multi)$/.test(word)) rest = [head, ...argv.slice(sub.k + 1)];
+  else if (word === "workspaces" && argv[sub.k + 1] === "foreach") {
+    const j = argv.findIndex((w, q) => q > sub.k + 1 && (w === "exec" || w === "run"));
+    if (j > 0) rest = [head, ...argv.slice(j)];
+  }
+  return rest !== undefined && replayRunnerUnresolved(rest, 0, hasScript);
+}
+// What a reading of a runner line met besides its command: a help or version flag before the program, and the package manager subcommand it stopped at.
+type RunnerInfo = { help?: boolean; sub?: { runner: string; rAt: number; k: number }; npmAt?: number };
+// A runner option that takes the next word as its value. In a replay pnpm's -w is its workspace-root switch (no value), and its --reporter and
+// --filter-prod take one; a reading outside a replay is as it was.
+function runnerValueOpt(runner: string, w: string): boolean {
+  if (inLoose && runner === "pnpm") {
+    if (w === "-w") return false;
+    if (w === "--reporter" || w === "--filter-prod") return true;
+  }
+  return RUNNER_VALUE_OPTS.has(w);
+}
+
 // The command a package runner line runs, from the runner word at argv[i]: after npx, bunx, pnpx, npm exec / x, pnpm exec / dlx, yarn
 // exec / dlx and bun x, the first word that is not an option (a known option's value is skipped; a `--` before it is allowed); after
 // yarn, yarn run, pnpm, bun and bun run with no subcommand of their own, that word unless a script of that name runs first. A nested
@@ -10866,8 +10945,9 @@ function runnerCommand(argv: string[], i: number, hasScript: (name: string) => b
   return [...found, ...old.filter((w) => !found.includes(w))];
 }
 // legacy: main's reading, where --tag and --scope take no value.
-function runnerCommandRead(argv: string[], i: number, hasScript: (name: string) => boolean, legacy: boolean, pkgs?: string[]): string[] {
+function runnerCommandRead(argv: string[], i: number, hasScript: (name: string) => boolean, legacy: boolean, pkgs?: string[], info?: RunnerInfo): string[] {
   let runner = runnerName(binName(argv[i] ?? ""));
+  let rAt = i;
   let k = i + 1;
   let exec = runner === "npx" || runner === "bunx" || runner === "pnpx";
   // A runner named after npx or npm exec resolves through node_modules/.bin too (npx npm, npx yarn tool): a bin of that name runs.
@@ -10875,7 +10955,10 @@ function runnerCommandRead(argv: string[], i: number, hasScript: (name: string) 
   for (let d = 0; d < 6 && k < argv.length; d++) {
     while (k < argv.length && argv[k]!.startsWith("-") && argv[k] !== "--") {
       const w = argv[k]!;
-      if (/^(?:--version|-v|--help|-h|--usage|-\?)$/.test(w)) return nested;
+      if (/^(?:--version|-v|--help|-h|--usage|-\?)$/.test(w)) {
+        if (info) info.help = true;
+        return nested;
+      }
       // For --tag and --scope npm (nopt) takes the next word as the value unless it starts with a dash (`--tag --registry r tool` is --tag
       // alone, then --registry r); the legacy reading takes no value for them.
       const noValue = NPX_NO_DASH_VALUE.has(w) && (legacy || argv[k + 1]?.startsWith("-"));
@@ -10883,7 +10966,7 @@ function runnerCommandRead(argv: string[], i: number, hasScript: (name: string) 
       if ((w === "-p" || w === "--package") && argv[k + 1] !== undefined) pkgs?.push(argv[k + 1]!);
       else if (w.startsWith("--package=")) pkgs?.push(w.slice(10));
       else if (/^-p[^-]/.test(w)) pkgs?.push(w.slice(2));
-      k += RUNNER_VALUE_OPTS.has(w) && !noValue ? 2 : 1;
+      k += runnerValueOpt(runner, w) && !noValue ? 2 : 1;
     }
     if (argv[k] === "--") {
       if (!exec) return nested;
@@ -10895,11 +10978,16 @@ function runnerCommandRead(argv: string[], i: number, hasScript: (name: string) 
     if (!exec) {
       if (runner === "corepack") {
         runner = name;
+        rAt = k;
         k++;
         continue;
       }
       if (runner === "npm") {
-        if (w !== "exec" && w !== "x") return nested;
+        if (info) info.npmAt = rAt;
+        if (w !== "exec" && w !== "x") {
+          if (info) info.sub = { runner, rAt, k };
+          return nested;
+        }
         exec = true;
         k++;
         continue;
@@ -10910,6 +10998,7 @@ function runnerCommandRead(argv: string[], i: number, hasScript: (name: string) 
           k++;
           continue;
         }
+        if (info) info.sub = { runner: runner === "yarnpkg" ? "yarn" : runner, rAt, k };
         // yarn run and bun run run a bin when no script has the name; pnpm run runs scripts only.
         if (w === "run" && runner !== "pnpm") {
           k++;
@@ -10923,7 +11012,10 @@ function runnerCommandRead(argv: string[], i: number, hasScript: (name: string) 
     }
     if (/^(?:npx|bunx|pnpx|npm|yarn|yarnpkg|pnpm|bun|corepack)$/.test(name)) {
       if (name !== "corepack") nested.push(w);
+      // A manager named before npm (npx npm exec) hands npm its own reading; one named after npm exec (npm exec npx tool) leaves npm the outer runner that reads --package.
+      if (info && runner !== "npm") delete info.npmAt;
       runner = name;
+      rAt = k;
       exec = runner === "npx" || runner === "bunx" || runner === "pnpx";
       k++;
       continue;
@@ -11884,6 +11976,32 @@ function envIgnore(words: string[]): boolean | undefined {
   return r;
 }
 const SHELL_NAME = /^(?:sh|bash|dash|zsh|ksh)$/;
+// The package runners a stage can run a program through (`npx`, `bunx`, `pnpm dlx`, `yarn exec`, `bun x`); the runner list of dispatchScriptStages and runsProgramAt.
+const PKG_RUNNERS = /^(?:npx|bunx|pnpx|yarn|yarnpkg|pnpm|bun)$/;
+// Whether a line cut off by the nesting depth runs anything but a builtin that runs nothing (echo, printf, true), or a program whose name is unresolved,
+// in any command of it (a shell's -c body, eval's and xargs's command included): an unresolved word that is only an argument of a named program is not one.
+const CUT_SAFE = new Set(["echo", "printf", "true", "false", ":", "test", "[", "[[", "export", "set", "unset", "cd", "pwd", "exit", "return", "shift", "read", "local", "declare", "readonly"]);
+function cutRisk(text: string, d = 0): boolean {
+  if (d > 64) return true;
+  for (const stage of shellStages(text).stages) {
+    const ws = stageCommand(stage.map((w) => w.t));
+    if (!ws.length) continue;
+    const bin = binName(ws[0]!);
+    // Only a shell builtin that runs nothing (echo, printf, true) is safe past the cut: any other program may run a file or a package.
+    if (ws[0]!.includes(UNRESOLVED)) return true;
+    // A command string is judged by what it runs (below); a shell with no -c body runs a file.
+    let inner: string | undefined;
+    if (SHELL_NAME.test(bin)) {
+      const c = ws.findIndex((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w));
+      inner = c >= 0 ? ws[c + 1] : undefined;
+      if (inner === undefined) return true;
+    } else if (bin === "eval" || bin === "cross-env-shell") inner = ws.slice(1).join(" ");
+    else if (bin === "xargs") inner = ws.slice(1).filter((w) => !w.startsWith("-")).join(" ");
+    else if (!CUT_SAFE.has(bin)) return true;
+    if (inner !== undefined && cutRisk(inner, d + 1)) return true;
+  }
+  return false;
+}
 
 // The command a stage runs, past assignments, keywords and launcher prefixes (`env -i A=1`, `nice -n 5`, `nohup`, `corepack`).
 function stageCommand(words: string[], assigns?: string[]): string[] {
@@ -11908,6 +12026,11 @@ function stageCommand(words: string[], assigns?: string[]): string[] {
       const takes = PREFIX_VALUE_FLAG[bin];
       while (h < words.length && (words[h]!.startsWith("-") || ASSIGN.test(words[h]!))) {
         const x = words[h]!;
+        // In a replay, env's `--split-string=<line>` is the command line itself: its words are the command that follows.
+        if (inLoose && bin === "env" && x.startsWith("--split-string=")) {
+          words = [...words.slice(0, h), ...x.slice(15).split(/\s+/).filter(Boolean), ...words.slice(h + 1)];
+          break;
+        }
         if (bin === "env" && ASSIGN.test(x)) assigns?.push(x); // only env takes assignments: after another launcher one is a command word, read as a runner's env or not, never as the setting
         else if (bin === "env" && envClears([x, words[h + 1] ?? ""])) assigns?.push("npm_config_ignore_scripts="); // the variable is cleared
         h += takes && takes.test(x) ? 2 : 1;
@@ -11923,6 +12046,8 @@ function stageCommand(words: string[], assigns?: string[]): string[] {
 // and a stage that starts with a script runner and holds no expansion the scan could not resolve is dispatched on its own:
 // `npm run evil | cat`, `(npm run evil)`, `f() { npm run evil; }; f`, `FOO=1 npm run evil | cat`, `sh -c 'npm run evil' | cat`.
 function dispatchScriptStages(ctx: Ctx, text: string, depth = 0, unsplit = false): void {
+  // A replayed line nested deeper than the reading goes holds when past the cut it runs a package runner or a program with an unresolved name: what it runs there is not read.
+  if (inLoose && depth > 4 && text.includes(UNRESOLVED) && cutRisk(text)) ctx.replayRunner = true;
   if (ctx.hold || ctx.depth >= DEPTH || depth > 4) return;
   // A line continuation (backslash, newline) joins the words around it, as the shell does: the stage reader would keep the newline in a word.
   const { stages } = shellStages(unsplit ? text.replace(/\\\r?\n/g, "") : text);
@@ -11938,9 +12063,11 @@ function dispatchScriptStages(ctx: Ctx, text: string, depth = 0, unsplit = false
     const bin = foldedBin(ws[0]!);
     // The stage as written (assignments and launchers kept): a bare command is read from its own words, which is what the plain read gets.
     const asWritten = stage.map((w) => w.t);
-    // `eval 'node .'` runs its text as a line.
-    if (unsplit && bin === "eval") {
-      if (ws.length > 1) dispatchScriptStages(ctx, ws.slice(1).join(" "), depth + 1, unsplit);
+    // `eval 'node .'` and `cross-env-shell "node ."` run their text as a line.
+    if (unsplit && (bin === "eval" || (inLoose && bin === "cross-env-shell"))) {
+      let from = 1;
+      while (bin !== "eval" && from < ws.length && (ws[from]!.startsWith("-") || ASSIGN.test(ws[from]!))) from++;
+      if (ws.length > from) dispatchScriptStages(ctx, ws.slice(from).join(" "), depth + 1, unsplit);
       // and keeps the widening the bare `eval` has
       dispatchPlain(ctx, asWritten, ignoring);
       continue;
@@ -11969,7 +12096,7 @@ function dispatchScriptStages(ctx: Ctx, text: string, depth = 0, unsplit = false
     }
     // `bunx run-s evil`, `npx --yes run-s evil`, `pnpm dlx run-s evil`: the scripts are followed, and the stage is still read
     // below as before (a dlx or exec runner keeps its widen).
-    const runsAt = /^(?:npx|bunx|pnpx|yarn|yarnpkg|pnpm|bun)$/.test(runnerName(bin)) ? runsProgramAt(ws, 1, runnerName(bin), (n) => typeof ctx.raw[n] === "string") : -1;
+    const runsAt = PKG_RUNNERS.test(runnerName(bin)) ? runsProgramAt(ws, 1, runnerName(bin), (n) => typeof ctx.raw[n] === "string") : -1;
     if (runsAt >= 0) dispatchRunner(ctx, ws.slice(runsAt), ignoring);
     // `npx run-s evil`, `npm exec -- run-s evil`
     let run: string[] | undefined = ws;
@@ -12155,6 +12282,9 @@ function runStageJobs(ctx: Ctx): void {
       todo.push(next);
     }
     sc.stageJobs = undefined;
+    // A line with an unresolved part that a stage met is replayed like one the parent met: its replay is queued on the parent.
+    for (const [key, next] of sc.looseJobs ?? []) (ctx.looseJobs ??= new Map()).set(key, next);
+    sc.looseJobs = undefined;
     // A stage that reaches a gyp build (`prebuild-install | cat`) reaches it as the bare command does: the parent reads the gyp files.
     if (sc.reachGyp) ctx.reachGyp = true;
     if (sc.sawNodeGyp) ctx.sawNodeGyp = true;
@@ -12184,17 +12314,42 @@ function runLooseJobs(ctx: Ctx): void {
   noWiden = true;
   inLoose = true;
   try {
-    for (const job of jobs.values()) {
+    // The lines a replayed line meets are replayed as well, until none is left: a line with an unresolved part, and a line that did not split (a pipe)
+    // that the replay reads as a stage. Each line is replayed once, and at most STAGE_JOBS_MAX lines are, the first queue included.
+    type Job = { text: string; cwd: string; ignoreHooks?: boolean; noEnvIgnore?: boolean };
+    const todo: Job[] = [];
+    const seen = new Set<string>();
+    const queue = (key: string, next: Job): boolean => {
+      if (seen.has(key)) return true;
+      if (todo.length >= STAGE_JOBS_MAX) {
+        fail(ctx, `stage count > ${STAGE_JOBS_MAX}`);
+        return false;
+      }
+      seen.add(key);
+      todo.push(next);
+      return true;
+    };
+    for (const [key, job] of jobs) if (!queue(key, job)) return;
+    for (let i = 0; i < todo.length; i++) {
+      const job = todo[i]!;
       // A context of its own per line: a stop in one line ends that line only, and each context carries what it holds to the parent once.
       const sc = make();
       sc.stagePass = true;
+      sc.freshStage = make;
       sc.cwd = job.cwd;
       sc.ignoreHooks = job.ignoreHooks;
       sc.noEnvIgnore = job.noEnvIgnore;
       dispatchScriptStages(sc, job.text, 0, true);
+      for (const [key, next] of [...(sc.looseJobs ?? []), ...(sc.stageJobs ?? [])]) if (!queue(key, next)) return;
       carryWriteSpawn(ctx, sc);
-      // A stop of the line is dropped, but a scanner fault is a fault of this package's read, not of the line: the package is held, as the stage pass holds it.
-      if (sc.hold?.startsWith("scanner fault")) {
+      // A package runner that the replay read with an unresolved program or package may run any package: the entry it runs cannot be read.
+      if (sc.replayRunner) {
+        fail(ctx, "replay runner");
+        return;
+      }
+      // Only a cap stops a read (fail keeps no other stop), and a cap means the line was not read to its end (a scanner fault, a script chain cut at its
+      // depth, a path or a glob that names no file): the package is held, as the top-level read holds it.
+      if (sc.hold) {
         ctx.hold = sc.hold;
         return;
       }
@@ -13642,7 +13797,7 @@ function runsProgramAt(argv: string[], i: number, bin: string, has: (name: strin
     if (/^(?:run-s|run-p|npm-run-all)$/.test(exe)) return k;
     // `pnpm dlx`, `pnpm exec`, `yarn exec`, `bun x` and a nested npx run the word after them.
     if (pm(runner) && /^(?:exec|x|dlx)$/.test(w)) viaExec = true;
-    else if (/^(?:npx|bunx|pnpx|yarn|yarnpkg|pnpm|bun)$/.test(exe)) {
+    else if (PKG_RUNNERS.test(exe)) {
       runner = exe;
       viaExec = false;
       if (moved(exe, k + 1)) return -1; // `npx yarn --cwd sub run-s` runs another package's scripts
@@ -15387,6 +15542,8 @@ function dispatchText(ctx: Ctx, cmd: string): void {
     // Its reads run from the package root, so they leave no read marks: the same file run later from another folder is read again.
     if ([...runWords, ...runPkgs].some((w) => selfTargets(ctx, w).length > 0)) readSelfTargets(ctx, ctx.self.targets);
   }
+  // A replayed line: a package runner whose program or package is an unresolved word runs a package this read cannot name.
+  if (inLoose && (runnerLine || RUN_ALL.test(bin)) && !ctx.noBinLookup && replayRunnerUnresolved(argv, i, (n) => typeof ctx.raw[n] === "string")) ctx.replayRunner = true;
   if (ctx.hold) return;
   // An unresolved command word may be any runner: every file is read, docs and tests included.
   if (bin.includes(UNRESOLVED) && !argv[i]!.includes("/")) {
@@ -15466,7 +15623,7 @@ function dispatchText(ctx: Ctx, cmd: string): void {
   }
   // A package runner whose program is run-s, run-p or npm-run-all (`npx --yes run-s evil`, `pnpm dlx run-s evil`,
   // `yarn run-s evil`) runs the scripts of this package it names: they are followed, and the runner's own reading goes on.
-  if (/^(?:npx|bunx|pnpx|yarn|yarnpkg|pnpm|bun)$/.test(runnerName(bin)) && ctx.depth < DEPTH) {
+  if (PKG_RUNNERS.test(runnerName(bin)) && ctx.depth < DEPTH) {
     const at = runsProgramAt(argv, i, runnerName(bin), (n) => typeof ctx.raw[n] === "string");
     if (at >= 0) {
       ctx.depth++;
