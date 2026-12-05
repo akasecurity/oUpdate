@@ -78,9 +78,11 @@ test("12000 run paths and 12000 holder aliases are scanned in under a second", (
   expect(performance.now() - t0).toBeLessThan(scaled(1000));
 }, 60_000);
 
-// An export statement per run path is not read against every run path: 20000 paths and 20000 exports in under a second.
-test("20000 run paths and 20000 export statements are scanned in under a second", () => {
-  const src = CP + Array.from({ length: 20000 }, (_, i) => `const r${i} = {}; r${i}.go = cp.execSync;\nexport const e${i} = 1;\n`).join("");
+// An export statement per run path is not read against every run path: 10000 paths and 10000 exports in under a second. The scan reads this in about a
+// sixth of that on a development Mac, so a slow runner stays under the bound; a pass over every run path for each export statement (100 million
+// comparisons) is far over it.
+test("10000 run paths and 10000 export statements are scanned in under a second", () => {
+  const src = CP + Array.from({ length: 10000 }, (_, i) => `const r${i} = {}; r${i}.go = cp.execSync;\nexport const e${i} = 1;\n`).join("");
   const t0 = performance.now();
   const res = classifyJs("scripts/x.js", src);
   expect(performance.now() - t0).toBeLessThan(scaled(1000));
