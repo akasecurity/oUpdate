@@ -258,3 +258,83 @@ describe("the scan cap skip belongs to the key followLoaders adds, not to what t
   };
   test("held: a script behind an addon-named directory that reaches a library at 63 files", () => expect(held(63, "and", BIND, "docs/note.txt", files)).toBe(true));
 });
+
+// A package whose node-pre-gyp config names binary.module_path: the addons in that directory are loaded by the loader and held, wherever the directory is.
+describe("binary.module_path names the directory of the addons the loader reads", () => {
+  const withBinary = (m: FileMap, binary: unknown): FileMap => {
+    const pj = JSON.parse(new TextDecoder().decode(m.get("package.json")!));
+    pj.binary = binary;
+    return new Map([...m, ["package.json", enc(JSON.stringify(pj))]]);
+  };
+  const mp = (path: string, changed: string, loader = BIND, extra: Record<string, string> = {}) =>
+    holds(withBinary(release("1.0.0", 3, "requires", loader, changed, { [changed]: "bin", ...extra }), { module_path: path }), withBinary(release("1.0.1", 3, "requires", loader, changed, { [changed]: "bin", ...extra }), { module_path: path }));
+  // Fails on: followLoaders, which reads only the directories of LOADER_DIRS until it also tests the prefix modulePathLevels takes from binary.module_path.
+  const rows: [string, string][] = [
+    ["./native/bin", "native/bin/a.node"],
+    ["native/bin/", "native/bin/a.node"],
+    ["./out/{node_abi}-{platform}-{arch}/", "out/node-v115-linux-x64/a.node"],
+    ["./out/{node_abi}/{platform}/{arch}", "out/115/linux/x64/a.node"],
+    ["{platform}/lib", "linux/lib/a.node"],
+    ["./{configuration}", "anything/a.node"],
+    ["./a/../b", "b/a.node"],
+    [".\\win\\bin", "win/bin/a.node"],
+    ["./Native/Bin", "native/bin/a.node"],
+    ["./native/bin", "Native/BIN/a.node"],
+    ["./native", "native/deep/er/a.node"],
+    ["./native", "native/libfoo.so.1"],
+    ["./native", "native/foo.dll"],
+    ["./../outside", "x/a.node"],
+    // The template may stand for no directory or for two: the literals before it are the prefix and everything below counts.
+    ["dist/{toolset}/bin", "dist/bin/x.node"],
+    ["./out/{toolset}/mod/{node_abi}", "out/mod/x.node"],
+    ["./{name}/lib", "@s/p/lib/x.node"],
+    ["./native/{name}/bin", "native/@s/p/bin/x.node"],
+    ["./native/{x}/../b", "native/q/r/x.node"],
+    [`./${Array.from({ length: 64 }, (_, i) => `l${i}`).join("/")}/${"../".repeat(64)}native`, "native/a.node"],
+  ];
+  for (const [path, file] of rows) test(`held: module_path ${path}, a changed ${file}`, () => expect(mp(path, file)).toBe(true));
+  test("held: a subdirectory loader and a module_path from the package root", () => expect(mp("./native/bin", "native/bin/a.node", BIND, {})).toBe(true));
+  for (const [path, file] of [
+    ["./native/bin", "native/other/a.node"],
+    ["./native/bin", "other/native/bin/a.node"],
+    ["./native/bin", "native/a.node"],
+    ["./out/{node_abi}-{platform}", "elsewhere/115-linux/a.node"],
+    ["./native/bin", "native/bin/note.txt"],
+    ["./native/bin", "native/bin/helper.js"],
+  ] as const)
+    test(`not held: module_path ${path}, a changed ${file}`, () => expect(mp(path, file)).toBe(false));
+  test("not held: module_path and no loader in any script", () => expect(mp("./native/bin", "native/bin/a.node", `module.exports = 1;\n`)).toBe(false));
+  for (const bad of [undefined, null, 5, [], { module_path: 5 }, { module_path: ["a"] }])
+    test(`not held: a binary field of ${JSON.stringify(bad)} adds no directory`, () => {
+      const f = "native/bin/a.node";
+      const a = withBinary(release("1.0.0", 3, "requires", BIND, f, { [f]: "bin" }), bad);
+      const b = withBinary(release("1.0.1", 3, "requires", BIND, f, { [f]: "bin" }), bad);
+      expect(holds(a, b)).toBe(false);
+    });
+  // Fails on: modulePathLevels, whose cap on the prefix must keep a shorter prefix: a longer path must match more, not fewer.
+  test("held: a module_path of 100 levels, the addon at the 100th", () => {
+    const dir = Array.from({ length: 100 }, (_, i) => `d${i}`).join("/");
+    expect(mp(`./${dir}`, `${dir}/a.node`)).toBe(true);
+  });
+  // Fails on: inModulePath, whose per-file test must stay one pass over the levels; bound is far above the 12 ms measured on startup.
+  test("a module_path of 200000 levels and 3000 addons finishes fast", () => {
+    allowFaults();
+    const path = `./${"a/".repeat(200_000)}`;
+    const many = Object.fromEntries(Array.from({ length: 3000 }, (_, i) => [`p${i}/q/r.node`, "bin"]));
+    const a = withBinary(release("1.0.0", 3, "requires", BIND, "docs/note.txt", many), { module_path: path });
+    const b = withBinary(release("1.0.1", 3, "requires", BIND, "docs/note.txt", many), { module_path: path });
+    const t = performance.now();
+    holds(a, b);
+    expect(performance.now() - t).toBeLessThan(2000);
+  });
+  test("a module_path of 20000 templates and a 3000-level file path finishes fast", () => {
+    allowFaults();
+    const path = `./${"{x}/".repeat(20_000)}`;
+    const f = `${"d/".repeat(3000)}a.node`;
+    const a = withBinary(release("1.0.0", 3, "requires", BIND, "docs/note.txt", { [f]: "bin" }), { module_path: path });
+    const b = withBinary(release("1.0.1", 3, "requires", BIND, "docs/note.txt", { [f]: "bin" }), { module_path: path });
+    const t = performance.now();
+    holds(a, b);
+    expect(performance.now() - t).toBeLessThan(2000);
+  });
+});
