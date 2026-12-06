@@ -551,6 +551,24 @@ describe("staleKegCheck: the label from launchd, by pid", () => {
     expect(v.log).toContain("    cannot restart unattended — run: sudo launchctl kickstart -k system/org.example.agent-daemon");
     expect(notices[0]).toContain("bun(system/org.example.agent-daemon)");
   });
+  test("a pid that maps a dependency keg sorting before the helper's keg: the helper's pid still holds the target, no kickstart", async () => {
+    // Fails on: the lookup of helperRunning over the pid's other packages in restartOnce (kegs.ts), which holds the dependency keg by the launchd target; read by the first keg's package alone, the dependency keg kickstarts the label under the helper.
+    const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      const { env, calls } = fakeEnv(base({
+        lsof: [`${lsofLine("20", `${CELLAR}/aaa-lib/1.0_old/lib/a.dylib`)}\n${stale()}`],
+        out: { [PRINT]: print(["20", "org.example.agent-daemon"]) },
+      }));
+      const { o, notices } = opts({ helperRunning: new Map([["bun", child.pid]]) });
+      const v = await staleKegCheck(env, o);
+      expect(calls.some((c) => c.includes("kickstart"))).toBe(false);
+      expect(v.log.some((l) => l.includes(`its restart helper (pid ${child.pid}) is still running from the restart step`))).toBe(true);
+      expect(notices.join("\n")).toContain(`restart helper pid ${child.pid} still running`);
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  });
   test("a pid in system services wins over the same pid in the gui domain", async () => {
     const { env, calls } = fakeEnv(base({ out: { [GUI]: gui(["20", "org.example.agent-daemon"]), [PRINT]: print(["20", "org.example.agent-daemon"]) } }));
     await staleKegCheck(env, opts().o);

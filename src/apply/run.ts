@@ -44,7 +44,7 @@ import { gkCheck, gkRelease, gkRevert, realGates, type GkOptions } from "./gatek
 import { linkageCheck, relinkUpgraded, type KegEnv } from "./kegs.ts";
 import { linkageRepair } from "./reinstall.ts";
 import { type NpmRun } from "./npm.ts";
-import { ownerDir, ownerWaiterReport, realHttpStatus, realReleaseLock, realTakeLock, type QueuedOwner } from "./owner-waiter.ts";
+import { ownerDir, ownerWaiterReport, psStartTime, realHttpStatus, realReleaseLock, realTakeLock, type QueuedOwner } from "./owner-waiter.ts";
 import { adoptInstalled, brewView, kegDirFor, findCheck, shortName, loadPending, runHook, savePending, type PendingCheck, type ReleaseEnv } from "./release-checks.ts";
 import { heldFromPinned } from "./pins.ts";
 import { preflight } from "./preflight.ts";
@@ -58,7 +58,7 @@ import { brewSection, casksSection, appBundlesSection, cleanup, gkEnv } from "./
 import { releaseChecksSection } from "./run-release.ts";
 import { sweepLockPath } from "./tailscale-sweep.ts";
 import { claudeCodeStep, finishRun, npmStep, postUpgradeChecks, staleKegStep } from "./run-steps.ts";
-import { PhaseTimeout, last, liveRestartPid, makeNotify, ownerArgvs, newBrewState, type ApplyOptions, type ApplyResult, type RunCtx, type RunState } from "./run-ctx.ts";
+import { PhaseTimeout, last, liveRestartPid, makeNotify, ownerArgvs, newBrewState, seedHelpers, type ApplyOptions, type ApplyResult, type RunCtx, type RunState } from "./run-ctx.ts";
 export { runsUnderBrewBun, holdRunningBun, named, makeNotify } from "./run-ctx.ts";
 export type { GkOps, ApplyOptions, ApplyResult } from "./run-ctx.ts";
 
@@ -329,6 +329,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   // A run without the sweep lock does not touch the tailscale check at all (no recovery, no write of its record, nothing from the stale-keg step): it is left out of
   // this run's pending set, and the cleanup protection below is all it does.
   if (sweepLock.held === false) for (const k of [...rcPending.keys()]) if (findCheck(cfg.releaseChecks, k)?.builtin) rcPending.delete(k);
+  // A restart helper an earlier run left running as root (its record names the pid and start time): held for this run too.
+  seedHelpers(rcPending.values(), helperRunning, psStartTime);
   const rcThisRun = new Set<string>();
   const rcUnchecked = new Map<string, { owners: string[]; name: string; ran?: boolean }>();
   const rcJobs = new Map<string, QueuedOwner[]>();

@@ -1,6 +1,7 @@
 // liveRestartPid: which root restart process still running holds a release check's owner restarts, its after and the stop path's after.
 import { describe, expect, test } from "bun:test";
-import { liveRestartPid, ownerArgvKey, ownerArgvs } from "../../src/apply/run-ctx.ts";
+import { liveRestartPid, noteHelper, ownerArgvKey, ownerArgvs, seedHelpers } from "../../src/apply/run-ctx.ts";
+import type { PendingCheck } from "../../src/apply/release-checks.ts";
 
 const ARGV = ["/usr/bin/sudo", "-n", "/usr/local/sbin/restart-helper", "svc"];
 
@@ -55,5 +56,101 @@ describe("ownerArgvs", () => {
     const owners = [{ match: "com.example.svc-*", restart: ARGV }, { match: "org.kick", restart: "kickstart" as const }, { match: "org.boot", restart: { bootstrap: "/p.plist" } }];
     expect(ownerArgvs(owners, ["com.example.svc-a", "com.example.svc-b", "org.kick", "org.boot", "org.none"])).toEqual([ARGV]);
     expect(ownerArgvs(undefined, ["x"])).toEqual([]);
+  });
+});
+
+const rec = (over: Partial<PendingCheck> = {}): PendingCheck => ({ formula: "example/tap/gadget", full: "example/tap/gadget", rack: "/c/gadget", from: "1", beforeRan: true, at: "t", ...over });
+const START = "Sat Dec  5 22:00:00 2026";
+
+describe("seedHelpers", () => {
+  test("a recorded helper that is still running with the recorded start time holds the formula for this run", async () => {
+    // Fails on: the `running.set` of seedHelpers (run-ctx.ts): the next run would restart beside the helper.
+    const c = await child();
+    try {
+      const running = new Map<string, number>();
+      seedHelpers([rec({ helperPid: c.pid, helperStarted: START })], running, () => START);
+      expect(running.get("gadget")).toBe(c.pid);
+      expect(liveRestartPid(running, "example/tap/gadget")).toBe(c.pid);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("a live pid with another start time is a reused pid, not the helper", async () => {
+    // Fails on: the start time comparison in seedHelpers (`=== p.helperStarted`): a reused pid would hold the formula.
+    const c = await child();
+    try {
+      const running = new Map<string, number>();
+      seedHelpers([rec({ helperPid: c.pid, helperStarted: START })], running, () => "Sun Dec  6 01:00:00 2026");
+      expect(running.size).toBe(0);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("a live group whose leader's start time cannot be read still holds; a record with no start time holds nothing", async () => {
+    // Fails on: the `now === undefined` hold in seedHelpers (a leader that exited leaves its group running) and the helperStarted guard.
+    const c = await child();
+    try {
+      const running = new Map<string, number>();
+      seedHelpers([rec({ helperPid: c.pid })], running, () => undefined);
+      expect(running.size).toBe(0);
+      seedHelpers([rec({ helperPid: c.pid, helperStarted: START })], running, () => undefined);
+      expect(running.get("gadget")).toBe(c.pid);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("a helper that has exited holds nothing", async () => {
+    // Fails on: the groupAlive check in seedHelpers.
+    const c = await child();
+    c.kill("SIGKILL");
+    await c.exited;
+    const running = new Map<string, number>();
+    seedHelpers([rec({ helperPid: c.pid, helperStarted: START })], running, () => START);
+    expect(running.size).toBe(0);
+  });
+});
+
+describe("noteHelper", () => {
+  test("a running helper is put on the record with its start time; unchanged, the record is not rewritten", async () => {
+    // Fails on: the field assignments in noteHelper and the `return false` for an unchanged record.
+    const c = await child();
+    try {
+      const p = rec();
+      const running = new Map([["gadget", c.pid]]);
+      expect(noteHelper(p, running, () => START)).toBe(true);
+      expect(p.helperPid).toBe(c.pid);
+      expect(p.helperStarted).toBe(START);
+      expect(noteHelper(p, running, () => START)).toBe(false);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("a live helper with no readable start time leaves the record as it is", async () => {
+    // Fails on: the `started === undefined && p.helperPid === pid` return in noteHelper (the record would lose a helper whose group still runs).
+    const c = await child();
+    try {
+      const p = rec({ helperPid: c.pid, helperStarted: START });
+      expect(noteHelper(p, new Map([["gadget", c.pid]]), () => undefined)).toBe(false);
+      expect(p.helperPid).toBe(c.pid);
+      expect(p.helperStarted).toBe(START);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("a helper that has ended is taken off the record; a record that names none is left alone", async () => {
+    // Fails on: the `delete` branch of noteHelper (a finished helper's pid would stay on the record).
+    const c = await child();
+    c.kill("SIGKILL");
+    await c.exited;
+    const p = rec({ helperPid: c.pid, helperStarted: START });
+    expect(noteHelper(p, new Map([["gadget", c.pid]]), () => START)).toBe(true);
+    expect(p.helperPid).toBeUndefined();
+    expect(p.helperStarted).toBeUndefined();
+    expect(noteHelper(p, new Map(), () => START)).toBe(false);
   });
 });
