@@ -103,6 +103,8 @@ export interface PendingCheck {
   helperStarted?: string;
   /** Runs in which after was withheld because a restart process was still running as root (at AFTER_WITHHELD_RUNS it runs anyway; the count grows each run the helper recorded above is still running, or a fresh one hangs). */
   afterWithheld?: number;
+  /** Runs in which the owner restart waiter was withheld for other owners because the helper recorded above was still running (at WAITER_WITHHELD_RUNS the waiter starts anyway; reset with the helper). */
+  waiterWithheld?: number;
   /** The new keg was removed and `from` is in use again (the release is held). */
   rolledBack?: boolean;
   /** The owner was restarted onto the restored version (as ownerRestarted: the gate scans regardless). */
