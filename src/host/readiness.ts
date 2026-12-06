@@ -29,7 +29,10 @@ const clean = (s: string) => s.replace(ANSI, "").replace(/\t/g, " ").replace(HID
 /** A name as shown: cleaned and cut; a name that had text removed (or is empty after cleaning) says so, so two rows that look alike are told apart. */
 const shown = (n: string) => {
   const f = field(n, 100);
-  return `${blank(n) ? "<empty name>" : f}${f === n ? "" : " (text removed)"}`;
+  // A blank name that is not empty names its code points (first 8), so two blank names that differ show differently.
+  const cps = [...n];
+  const blankName = blank(n) ? `<empty name>${cps.length ? ` [${cps.slice(0, 8).map((c) => `U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`).join(" ")}${cps.length > 8 ? " …" : ""}]` : ""}` : undefined;
+  return `${blankName ?? f}${f === n ? "" : " (text removed)"}`;
 };
 /** One field of a row cut on its own, so a long name cannot push the pin and plan columns off the line. */
 const field = (s: string, n: number) => cap(clean(s), n).replace(/\|/g, "¦").replace(/→/g, "›");
@@ -49,8 +52,8 @@ export const npmQuiet = (npm: string | null, exec: Exec): Exec => (argv, o) => e
 // ("ESC 7", "ESC c"), and the C1 OSC. Linear: every body class excludes the character that starts the same part (ESC,
 // U+009B, U+009D) and the terminator, so a part cannot run past the next start of its own kind.
 const ANSI_TERM = /\u001b(?:\][^\u0007\u001b\u009c]*(?:\u0007|\u001b\\|\u009c)|\[[0-?]*[ -/]*[@-~]|[ -/]+[0-~]|[0-Z\\^-~])|\u009b[0-?]*[ -/]*[@-~]|\u009d[^\u0007\u009c\u009d\u001b]*(?:\u0007|\u009c)/g;
-/** The printable character that shows as a blank (braille blank; the hangul fillers are invisible characters clean() already removes): a name or version of only these shows nothing. */
-const BLANKS = /\u2800/g;
+/** The printable characters that show as a blank (braille blank, musical null notehead U+1D159; the hangul fillers are invisible characters clean() already removes): a name or version of only these shows nothing. */
+const BLANKS = /[\u2800\u{1D159}]/gu;
 /** True when a text shows as nothing once cleaned (empty, spaces, invisible or blank-looking characters only). */
 const blank = (s: string) => clean(s).replace(BLANKS, "").trim() === "";
 /** A line as the error check reads it, in this order: escapes removed; every visible whitespace character (tab, no-break space, U+3000, ...) and the braille blank U+2800 as a
@@ -74,7 +77,7 @@ const BREW_BLOCK = /^Warning:/;
 const BREW_CONT = /^Please report this issue/;
 const BENIGN_NPM = [/^npm +(?:warn|notice|info|verbose|silly|verb|sill|timing)\b/i, /^npm +http +fetch +GET +[23]\d\d\b/, ...NODE_LINES];
 /** A word that makes a line a failure whatever form it has: a benign line (or a continuation) holding one is not benign. Read after NFKC. */
-const FAILURE_WORD = /error|fail|fatal|denied|refused|EACCES|ENOTFOUND|ETIMEDOUT|ECONN/i;
+const FAILURE_WORD = /error|fail|fatal|denied|refused|unable|could ?not|cannot|not found|timed out|EACCES|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|ECONN/i;
 /** True when stderr holds a line that is not blank and not a known benign form: the tool may have failed in a way no pattern names. */
 const unknownErr = (err: string, benign: RegExp[], block?: RegExp, cont?: RegExp) => {
   let inBlock = false;
@@ -224,7 +227,7 @@ export async function readiness(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, o: { 
     out.push(rows.length === 0 && all.length > 0 ? `${label}: no row could be read from ${all.length} line(s)` : `${label} outdated (${rows.length}):`);
     const names = rows.map((l) => words(l)[0]!);
     const pins = pinFilter(kind, names, { brewPinned: pinnedQ.rc === 0 ? words(pinnedQ.out) : [], files });
-    const pinWhy = new Map(pins.pinned.map((p) => [p.replace(/\(.*$/, ""), p.replace(/^[^(]*\(|\)$/g, "")]));
+    const pinWhy = new Map(pins.pinned.map((p) => [p.replace(/\(.*$/s, ""), p.replace(/^[^(]*\(|\)$/g, "")]));
     for (const l of rows) {
       const n = words(l)[0]!;
       // Each row shows its own versions (a name printed twice is listed twice), so core `alpha` and `other/tap/alpha` never share them.
@@ -235,6 +238,8 @@ export async function readiness(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, o: { 
       out.push(`  ${shown(n)} ${v} | pin: ${why === undefined ? "none" : why === "brew pin" ? "brew pin" : `pins.json (${field(why, 60)})`} | plan: ${plan(kind === "brew" ? "formula" : "cask", n)}`);
     }
     for (const w of pins.warnings) out.push(note(`  ${w}`));
+    // A row next to an error line is accepted (rc stays 0), but the list may be incomplete: say so.
+    if (rows.length > 0 && (unknownErr(q.err, BENIGN_BREW, BREW_BLOCK, BREW_CONT) || hasError(q.out))) out.push(`  note: ${cfg.brew} also printed an error or text that is not a warning; the ${label} list above may be incomplete`);
   }
   if (pinnedQ.rc !== 0) out.push(note(`  WARNING: brew list --pinned failed (rc ${pinnedQ.rc}) — brew pins not shown, repo pins still shown`));
   // The pinned list is read like the outdated list: stderr that is not a known warning, or an error line on stdout, means brew may not have said every pin
@@ -255,13 +260,16 @@ export async function readiness(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, o: { 
     if (failed) out.push(note(`npm globals: not checked — npm outdated -g failed (rc ${n.rc}) or printed no outdated list`));
     else {
       out.push(`npm globals outdated (${parsed!.size}):`);
+      if (parsed!.size > 0 && unknownErr(n.err, BENIGN_NPM)) out.push("  note: npm also printed an error or text that is not a warning; the npm globals list below may be incomplete");
       for (const [name, v] of Object.entries(j)) out.push(`  ${shown(name)} ${field(String(v.current ?? "?"), 40)} → ${field(String(v.latest ?? "?"), 40)} | pin: none (npm has no pin file) | plan: batch review (see the dry run below)`);
     }
   } else out.push("npm globals: not configured");
 
   // Mac App Store: read-only, `mas outdated`.
   const mas = await x(["mas", "outdated"]);
-  if (mas.rc === 127) out.push("mas: not checked — mas not installed");
+  // 127 is "not installed" only when nothing was printed or the start itself failed (Bun's or the OS's not-found text, or the shell's "mas: command not found"):
+  // a shim or wrapper that exists and exits 127 for another reason ("env: node: No such file or directory") is a failed read.
+  if (mas.rc === 127 && (!mas.err.trim() || /Executable not found in \$PATH|ENOENT|(?:^|\s)mas: (?:command )?not found/.test(mas.err))) out.push("mas: not checked — mas not installed");
   else if (mas.rc !== 0) out.push(note(`mas: not checked — mas outdated failed (rc ${mas.rc})`));
   else if (!mas.out.trim() && mas.err.trim()) out.push(note("mas: not checked — mas outdated printed only on stderr"));
   else if (!mas.out.trim()) out.push("mas: nothing outdated");
