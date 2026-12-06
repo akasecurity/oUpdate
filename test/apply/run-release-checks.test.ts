@@ -886,6 +886,34 @@ describe("release checks: owners (custom launchd labels)", () => {
       await child.exited;
     }
   }, 60_000);
+  test("a queue left by an earlier run, with a seed-only helper running: the hold is counted each run, and at WAITER_WITHHELD_RUNS the waiter starts", async () => {
+    // Fails on: the `heldPid === undefined` term of startDeferredWaiter's queue-directory check (run-release.ts): a held run never read the left queue, so the hold was never counted and never ended.
+    const WAITER = ["/brew/bin/bun", "/app.test/src/cli.ts", "host", "--stale-owners-waiter", "--config", "/conf.test/config.json"];
+    const LEFT = "/state.test/owner-restarts/queue/gui%2F501%2Forg.example.left.json";
+    const child = Bun.spawn(["/bin/sleep", "120"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      const d = daemon();
+      const started = psStartTime(child.pid);
+      expect(started).toBeDefined();
+      let files: Record<string, string> = { "/state.test/helper-seeds.json": JSON.stringify({ other: { pid: child.pid, started } }), [LEFT]: JSON.stringify({ label: "org.example.left", target: "gui/501/org.example.left", pid: "66" }) };
+      const ran: boolean[] = [];
+      for (let run = 1; run <= 6; run++) {
+        const r = await rcRun({ cfg: { ...OWNED, staleOwners: [{ match: "org.example.left", probe: ["/opt/svc.test/idle"] }] }, cfgArgv: WAITER, onFs: (fs) => {
+          d.onFs(fs);
+          // The shared fake lists only the release-check records; the queue directory is listed from the files this run starts with.
+          const listDir = fs.listDir;
+          fs.listDir = async (dir) => (dir === "/state.test/owner-restarts/queue" ? Object.keys(files).filter((k) => k.startsWith(`${dir}/`)).map((k) => k.slice(dir.length + 1)) : listDir(dir));
+        }, candidate: "1.2.0", files, answer: d.answer });
+        ran.push(r.spawned.some((s) => s.join(" ") === WAITER.join(" ")));
+        files = Object.fromEntries([...r.files.entries()].map(([k, v]) => [k, typeof v === "string" ? v : new TextDecoder().decode(v as Uint8Array)]));
+      }
+      expect(ran.slice(0, 3)).toEqual([false, false, false]);
+      expect(ran.slice(3).some(Boolean)).toBe(true);
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  }, 60_000);
   test("a root helper recorded across runs holds an unrelated owner's waiter for AFTER_WITHHELD_RUNS runs, then the waiter starts", async () => {
     // Fails on: the waiter gate in startDeferredWaiter (run-release.ts), which defers on any live recorded helper with no count: the waiter would never start while the helper lives.
     const HELPER = "/usr/local/sbin/helper.test";

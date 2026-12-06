@@ -537,14 +537,15 @@ async function startDeferredWaiter(rt: RunCtx) {
   let takenHere = false;
   try {
   // A queue file left by a run that ended after its record was removed and before its waiter started: the waiter starts for it too.
-  if (!rt.st.waiterDeferred && !rt.st.waiterStarted && !dryRun && heldPid === undefined) {
+  if (!rt.st.waiterDeferred && !rt.st.waiterStarted && !dryRun) {
     // Entries only (`.json`): a stray file in the directory is no job. A waiter started from entries left by an earlier run is started only under the sweep lock this run
     // holds or takes here (another run may be working them, and the waiter checks owners and pids, not that lock). A waiter started for this run's own queued owners drains
     // the whole queue, as on main: that start is not gated here.
     const left = (await fs.listDir(ownerFiles(ownerDir(cfg.stateDir)).queue).catch(() => [] as string[])).filter((n) => n.endsWith(".json"));
     // A run that took no sweep lock at all (the config lists no tailscale check, or no removed record is pending) takes it for this check alone and lets it go after the start.
     let entries = left;
-    if (left.length && rt.sweepLock.held === undefined) {
+    // A restart process still running as root holds the waiter: nothing starts, so no lock is taken; the queue is only counted below, as the run's own queued owners are.
+    if (left.length && heldPid === undefined && rt.sweepLock.held === undefined) {
       try {
         takenHere = await rt.ownerLock.take(rt.sweepLock.path);
       } catch {
@@ -553,8 +554,8 @@ async function startDeferredWaiter(rt: RunCtx) {
       // The listing above was taken before the lock: what is left is read again under it.
       if (takenHere) entries = (await fs.listDir(ownerFiles(ownerDir(cfg.stateDir)).queue).catch(() => [] as string[])).filter((n) => n.endsWith(".json"));
     }
-    if (entries.length && (rt.sweepLock.held === true || takenHere)) rt.st.waiterDeferred = `${entries.length} queued job${entries.length === 1 ? "" : "s"}`;
-    else if (left.length && !takenHere) log.push(`  owner restart queue left by an earlier run: ${left.length} job${left.length === 1 ? "" : "s"} stay queued, this run does not hold the sweep lock`);
+    if (entries.length && (heldPid !== undefined || rt.sweepLock.held === true || takenHere)) rt.st.waiterDeferred = `${entries.length} queued job${entries.length === 1 ? "" : "s"}`;
+    else if (left.length && heldPid === undefined && !takenHere) log.push(`  owner restart queue left by an earlier run: ${left.length} job${left.length === 1 ? "" : "s"} stay queued, this run does not hold the sweep lock`);
   }
   if (rt.st.waiterDeferred && !dryRun && heldPid !== undefined) {
     // Counted on each helper's record, as after is: a helper stuck for ever holds the waiter WAITER_WITHHELD_RUNS runs, not every run.
