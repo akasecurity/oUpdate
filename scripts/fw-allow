@@ -3,7 +3,7 @@
 # The config (/private/etc/fw-allow.conf, lines name|path|root|signature) is read as data. argv carries a name, never a path.
 # Refuses (exit 2) unless: config and its directory are root-owned and not group/other-writable; the name matches exactly one
 # well-formed line; the real path sits under the entry's root, is an executable file; the signature fits (adhoc | devid:<TeamID>).
-# --check (no root needed): exit 0 allowed, 3 not allowed, 4 firewall off.  --remove-stale: drop entries for the same binary name
+# --check (no root needed): exit 0 allowed (listed and not blocked), 3 not allowed, 4 firewall off; 2 if the listing fails.  --remove-stale: drop entries for the same binary name
 # under root with another path (an old keg).
 set -eu
 FW=/usr/libexec/ApplicationFirewall/socketfilterfw
@@ -31,13 +31,16 @@ case "$S" in
   *) die "bad signature policy in entry" ;;
 esac
 listed() { "$FW" --listapps | /usr/bin/sed -n 's/^[0-9]* : \(.*[^ ]\) *$/\1/p'; }
+allowedlist() { /usr/bin/awk '/^[0-9]+ : /{p=$0; sub(/^[0-9]+ : */,"",p); sub(/ +$/,"",p); next} /\(Allow/{if(p!="")print p; p=""} /\(Block/{p=""}'; }
 case "$MODE" in
   --check)
     "$FW" --getglobalstate | /usr/bin/grep -q 'State = 0' && { echo "firewall off"; exit 4; }
-    listed | /usr/bin/grep -qxF "$BIN" && { echo "allowed: $BIN"; exit 0; }
+    A=$("$FW" --listapps) || die "cannot list firewall apps"
+    printf '%s\n' "$A" | allowedlist | /usr/bin/grep -qxF "$BIN" && { echo "allowed: $BIN"; exit 0; }
     echo "not allowed: $BIN"; exit 3 ;;
   --remove-stale)
-    listed | while IFS= read -r p; do
+    A=$("$FW" --listapps) || die "cannot list firewall apps"
+    printf '%s\n' "$A" | /usr/bin/sed -n 's/^[0-9]* : \(.*[^ ]\) *$/\1/p' | while IFS= read -r p; do
       case "$p" in "$RR"/*) ;; *) continue ;; esac
       safe "$p" && [ "${p##*/}" = "${BIN##*/}" ] && [ "$p" != "$BIN" ] || continue
       "$FW" --remove "$p"; echo "removed: $p"

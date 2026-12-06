@@ -12,7 +12,7 @@ cat > "$D/fw" <<EOS
 echo "\$@" >> $D/calls
 case "\$1" in
   --getglobalstate) cat $D/state ;;
-  --listapps) cat $D/apps ;;
+  --listapps) cat $D/apps; if [ -e $D/fail ]; then exit 1; fi ;;
 esac
 EOS
 chmod 755 "$D/fw"; chmod 700 "$D"
@@ -44,6 +44,14 @@ conf "ts|bin/tailscaled|/opt/homebrew/Cellar/tailscale|adhoc"; t 2 "$D/h" ts --c
 conf "$GOOD"; chmod 664 "$D/conf"; t 2 "$D/h" ts --check
 conf "$GOOD"; rm -f "$D/conf2"; ln -s "$D/conf" "$D/conf2"; sed -i '' "s|^CONF=.*|CONF=$D/conf2|" "$D/h"; t 2 "$D/h" ts --check; sed -i '' "s|^CONF=.*|CONF=$D/conf|" "$D/h"
 chmod 770 "$D"; t 2 "$D/h" ts --check; chmod 700 "$D"
+# a listed but blocked binary is not allowed
+printf '1 : %s \n             (Block incoming connections)\n' "$B" > "$D/apps"; t 3 "$D/h" ts --check
+printf '1 : %s \n             (Allow incoming connections)\n' "$B" > "$D/apps"; t 0 "$D/h" ts --check
+# a failed listing fails the command and removes nothing
+touch "$D/fail"; : > "$D/calls"; t 2 "$D/h" ts --check
+printf '1 : %s \n2 : %s \n' "$B" "$OLD" > "$D/apps"
+: > "$D/calls"; t 2 "$D/h" ts --remove-stale; grep -q -- --remove "$D/calls" && { echo "FAIL remove-stale removed after a failed listing: $(cat $D/calls)"; fail=$((fail+1)); }
+rm -f "$D/fail"
 # apply and remove-stale call order
 printf '1 : %s \n2 : %s \n3 : /opt/homebrew/Cellar/other/9/bin/tailscaled \n4 : /usr/sbin/sshd \n5 : /opt/homebrew/Cellar/tailscale/1.102.5/bin/other \n' "$B" "$OLD" > "$D/apps"
 : > "$D/calls"; t 0 "$D/h" ts; grep -qx -- "--add $B" "$D/calls" && grep -qx -- "--unblockapp $B" "$D/calls" || { echo "FAIL apply calls: $(cat $D/calls)"; fail=$((fail+1)); }
