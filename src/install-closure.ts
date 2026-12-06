@@ -16600,12 +16600,25 @@ function dispatchText(ctx: Ctx, cmd: string): void {
     dispatchSh(ctx, argv, i);
     return;
   }
-  // `corepack npm exec run-s evil` runs the command after exec as `npm exec run-s evil` does: it is dispatched too. The run goes on to the
-  // unknown-runner reading below, as it did, so nothing it held before is released.
-  if (bin === "corepack" && runnerName(argv[i] ?? "") === "npm" && ctx.depth < DEPTH) {
-    const ex = argv.findIndex((a, j) => j > i && (a === "exec" || a === "x") && flagsOnly(argv.slice(i + 1, j)));
-    const dd = argv.indexOf("--");
-    if (ex >= 0 && (dd < 0 || dd > ex)) npmExec(ctx, argv, i + 1, ex);
+  // `corepack npm exec run-s evil` runs the command after exec as `npm exec run-s evil` does, also past flags (`corepack --opt npm --cache /tmp
+  // exec run-s evil`), a bare `--` before exec, and for pnpm and yarn: the line without corepack and its own flags is dispatched, so it gets the
+  // reading the plain runner gets. The run goes on to the unknown-runner reading below, as it did, so nothing it held before is released.
+  if (bin === "corepack" && ctx.depth < DEPTH) {
+    let c = i;
+    while (c < argv.length && argv[c]!.startsWith("-") && argv[c] !== "--") c++;
+    const pm = runnerName(argv[c] ?? "");
+    if (/^(?:npm|pnpm|yarn)$/.test(pm) && argv.slice(c + 1).some((a) => a === "exec" || a === "x")) {
+      const rest = argv.slice(c + 1);
+      // `npm -- exec ...` runs exec: a `--` that follows only flags is dropped.
+      const dd = rest.indexOf("--");
+      if (dd >= 0 && /^(?:exec|x)$/.test(rest[dd + 1] ?? "") && rest.slice(0, dd).every((a) => a.startsWith("-"))) rest.splice(dd, 1);
+      // `npm exec cd sub` runs the cd in a child: the directory the reader is in stays.
+      const cwd = ctx.cwd;
+      ctx.depth++;
+      dispatch(ctx, [pm, ...rest].map((a) => reQuote(ctx, a)).join(" "));
+      ctx.depth--;
+      ctx.cwd = cwd;
+    }
   }
   if (bin === "npm") {
     // Every argument before a bare `--` is checked, so a flag value cannot hide a later workspace flag.
