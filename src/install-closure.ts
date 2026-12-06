@@ -239,6 +239,8 @@ interface Ctx {
   // Script names the open backslash scope added to the shared record (taken back when it closes).
   scriptLog?: Set<string>;
   logical: Map<string, string>;
+  // The literal directory levels binary.module_path starts with, before its first {template} (see modulePathLevels), or undefined when the manifest names none.
+  modulePath?: string[];
   raw: Record<string, unknown>;
   config: Record<string, unknown>;
   bytes: FileMap;
@@ -5461,6 +5463,37 @@ const LOADER_SPEC = new RegExp(String.raw`(["'\x60])(?:${LOADER_NAMES})\1`);
 // Sticky: the spec must start right at lastIndex, after the call's open paren (or after createRequire(...)'s close paren and its own open paren).
 const SPEC_AT = new RegExp(String.raw`\s*${LOADER_SPEC.source}`, "y");
 const CALL_SPEC_AT = new RegExp(String.raw`\s*\(\s*${LOADER_SPEC.source}`, "y");
+// node-pre-gyp reads binary.module_path, any directory under the package root, with {node_abi}, {platform}, {arch}, {toolset}, {name} and the like in it. A template is
+// not one directory (an empty {toolset} is no directory, a scoped {name} is two), so the levels stop at the first level that holds a `{`: the literal levels before it
+// (any case) are the prefix, and every addon or native library below the prefix is held, which is wider and only adds. Every segment is resolved first (`.` skipped, `..`
+// pops the level before it; one pass, O(1) per segment); then the prefix is cut at the first template and at MODULE_LEVELS levels, a shorter prefix that matches more.
+// A `..` that leaves the package root, or that follows a template (it may pop one or several directories), gives up on the prefix before it: an empty prefix holds
+// every addon in the package, or the literal levels before the template. No pattern is built from the package's text: a level is compared to a directory name, so the cost is linear.
+const MODULE_LEVELS = 64;
+function modulePathLevels(binary: unknown): string[] | undefined {
+  if (!binary || typeof binary !== "object" || Array.isArray(binary)) return undefined;
+  const mp = (binary as Record<string, unknown>).module_path;
+  if (typeof mp !== "string") return undefined;
+  const out: (string | null)[] = [];
+  for (const seg of mp.replace(/\\/g, "/").split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (out.length === 0) return [];
+      if (out[out.length - 1] === null) break;
+      out.pop();
+      continue;
+    }
+    out.push(seg.includes("{") ? null : seg.toLowerCase());
+  }
+  const t = out.indexOf(null);
+  return (t < 0 ? out : out.slice(0, t)).slice(0, MODULE_LEVELS) as string[];
+}
+function inModulePath(levels: string[], logical: string): boolean {
+  const parts = logical.split("/");
+  if (parts.length - 1 < levels.length || !LOADER_LIB.test(parts[parts.length - 1]!)) return false;
+  for (let i = 0; i < levels.length; i++) if (parts[i]!.toLowerCase() !== levels[i]) return false;
+  return true;
+}
 function loadsLoader(text: string): boolean {
   if (!LOADER_SPEC.test(text)) return false;
   if (LOADER_MODULE.test(text)) return true;
@@ -5494,7 +5527,7 @@ function loadsLoader(text: string): boolean {
 function followLoaders(ctx: Ctx, text: string): void {
   if (ctx.hold || !loadsLoader(text)) return;
   for (const logical of ctx.logical.keys()) {
-    if (loaderFile(logical)) addLogical(ctx, logical, true);
+    if (loaderFile(logical) || (ctx.modulePath && inModulePath(ctx.modulePath, logical))) addLogical(ctx, logical, true);
   }
 }
 
@@ -17838,6 +17871,7 @@ function installViewCore(files: FileMap): InstallView {
   const done = (gyp?: string) => finish(ctx, manifest, gyp, hook, stamp);
   const scripts = root.scripts;
   ctx.raw = scripts && typeof scripts === "object" && !Array.isArray(scripts) ? (scripts as Record<string, unknown>) : {};
+  ctx.modulePath = modulePathLevels(root.binary);
   const config = root.config;
   ctx.config = config && typeof config === "object" && !Array.isArray(config) ? (config as Record<string, unknown>) : {};
   ctx.freshStage = () => {
@@ -17846,6 +17880,7 @@ function installViewCore(files: FileMap): InstallView {
     c.self = ctx.self;
     c.raw = ctx.raw;
     c.config = ctx.config;
+    c.modulePath = ctx.modulePath;
     return c;
   };
   walkStrings(root.exports, (s) => {
