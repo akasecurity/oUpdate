@@ -99,6 +99,11 @@ export async function restartUpgraded(
         out.push(`${pkg}(FAILED: no launchd plist for ${label})`);
       } else if (!(await env.exists(h.path))) {
         out.push(`${pkg}(FAILED: ${h.path} missing)`);
+      } else if (o.helperRunning?.get(pkg) !== undefined && groupAlive(o.helperRunning.get(pkg)!)) {
+        // The deferred helper would run beside the one still running as root.
+        const running = o.helperRunning.get(pkg)!;
+        o.log?.push(`  ${basename(h.path)} for ${pkg} is still running (pid ${running}) — the deferred restart is not scheduled`);
+        out.push(`${pkg}(FAILED to restart, helper pid ${running} still running)`);
       } else {
         try {
           // Fixed script; the helper and package are positional arguments, never spliced in.

@@ -4,11 +4,11 @@
 import { groupAlive, type Exec } from "./exec.ts";
 import { basename, dirname, join } from "node:path";
 import { kegHolders, lsofMaps, type Holder, type KegEnv } from "./kegs.ts";
-import { matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, writeQueue, type OwnerWaiterEnv, type QueuedOwner } from "./owner-waiter.ts";
+import { matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, psStartTime, writeQueue, type OwnerWaiterEnv, type QueuedOwner } from "./owner-waiter.ts";
 import { ownerPendingOf, adoptInstalled, asUser, brewView, installedAbove, kegDirFor, failOptLink, failUnauthorized, invalidateRecord, pendingText, resume, findCheck, holdFailed, loadPending, pendingPath, readHold, runHook, savePending, type PendingCheck } from "./release-checks.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { recordPath, recordText } from "./tailscale-sweep.ts";
-import { type RunCtx, last, liveRestartPid, named, ownerArgvKey, ownerArgvs } from "./run-ctx.ts";
+import { type RunCtx, last, liveRestartPid, named, noteHelper, ownerArgvKey, ownerArgvs } from "./run-ctx.ts";
 
 /** How long a release check waits for the owner waiter's lock before its check waits for a later run. */
 const LOCK_WAIT_MS = 10 * 60_000;
@@ -185,6 +185,8 @@ export async function releaseChecksSection(rt: RunCtx) {
     let locked = false;
     /** The pid of a restart process still running as root: no `after`, no lock release, no waiter beside it. */
     const helperHeld = () => liveRestartPid(restartOpts.helperRunning, p.formula, ownerArgvs(cfg.staleOwners, [...(findCheck(cfg.releaseChecks, f)?.owners ?? []), ...(p.owners ?? []).map((q) => q.label)]));
+    // The formula's helper still running as root is kept on its record (pid and start time), or taken off once it has ended, so the next run does not race it.
+    if (noteHelper(p, restartOpts.helperRunning ?? new Map(), psStartTime)) await savePending(rcEnv, p);
     const lockPath = ownerFiles(ownerDir(cfg.stateDir)).lock;
     try {
       // A record of an unauthorized version still to be removed (the removal failed, or the run died before it): removed before anything else, every run until it is gone.
@@ -394,7 +396,11 @@ export async function releaseChecksSection(rt: RunCtx) {
         restartOwner: async (phase) => {
           const keg = join(p.rack, phase === "new" ? p.from : to);
           const into: string[] = [];
-          if (phase === "restored") await restartUpgraded({ exec: x, restartExec: waiterEnv.exec, exists: fs.exists, spawnDetached: fs.spawnDetached, home: fs.home, uid: fs.uid }, [p.formula], { ...restartOpts, into });
+          if (phase === "restored") {
+            await restartUpgraded({ exec: x, restartExec: waiterEnv.exec, exists: fs.exists, spawnDetached: fs.spawnDetached, home: fs.home, uid: fs.uid }, [p.formula], { ...restartOpts, into });
+            // A helper this restart left running as root is kept on the record too, whether or not an after is wanted.
+            if (noteHelper(p, restartOpts.helperRunning ?? new Map(), psStartTime)) await savePending(rcEnv, p);
+          }
           // The version the owners must run after the restart: every other keg of the formula is stale.
           const expect = join(p.rack, phase === "new" ? to : p.from);
           const jobs = await requiredJobs(rt, f, keg, expect);
@@ -455,6 +461,7 @@ export async function releaseChecksSection(rt: RunCtx) {
         if (holdPid !== undefined) {
           p.afterWithheld = (p.afterWithheld ?? 0) + 1;
           const n = p.afterWithheld;
+          noteHelper(p, restartOpts.helperRunning ?? new Map(), psStartTime);
           // On the record at once: a stop during the notice below must not lose this run's count.
           await savePending(rcEnv, p);
           if (n < AFTER_WITHHELD_RUNS) {
@@ -462,7 +469,7 @@ export async function releaseChecksSection(rt: RunCtx) {
             log.push(`  release check ${f}: after not run — a restart process (pid ${holdPid}) is still running as root, after stays owed to a later run (${n}/${AFTER_WITHHELD_RUNS})`);
             b.failed.push(`release-check-after:${f}`);
             b.flagged = true;
-            await notify(`⚠️ <b>${host} release check ${f}: after withheld (${n}/${AFTER_WITHHELD_RUNS})</b>\nA restart process (pid ${holdPid}) is still running as root: the host stays out of rotation for this run only. The hold lasts one run: the pid is kept for this run, not saved, so the next run runs after unless a fresh helper hangs again. The count reaches ${AFTER_WITHHELD_RUNS} only if a fresh helper hangs ${AFTER_WITHHELD_RUNS} runs in a row, and after then runs anyway.\nLog: ${cfg.logFile ?? "-"}`);
+            await notify(`⚠️ <b>${host} release check ${f}: after withheld (${n}/${AFTER_WITHHELD_RUNS})</b>\nA restart process (pid ${holdPid}) is still running as root: the host stays out of rotation for this run only. The pid and its start time are kept on the record: each run holds after while that same process runs. The count reaches ${AFTER_WITHHELD_RUNS} only if a helper is still running in ${AFTER_WITHHELD_RUNS} runs in a row, and after then runs anyway.\nLog: ${cfg.logFile ?? "-"}`);
           } else {
             log.push(`  release check ${f}: after run anyway — withheld ${n} runs while a restart process (pid ${holdPid}) is still running as root`);
             b.flagged = true;
@@ -491,8 +498,9 @@ export async function releaseChecksSection(rt: RunCtx) {
             // Waiting: after ran for this run's before. afterRan stays, so a later verdict owes none.
             p.beforeRan = false;
           }
-          // The record goes only once the check is over and no after is owed.
-          if (p.ended && !(owed && !p.afterRan) && !withheld && !republishFailed && !p.invalidate) {
+          // The record goes only once the check is over and no after is owed, and no helper of its own is still running as root (its pid and start time are what the next run holds by).
+          noteHelper(p, restartOpts.helperRunning ?? new Map(), psStartTime);
+          if (p.ended && !(owed && !p.afterRan) && !withheld && !republishFailed && !p.invalidate && p.helperPid === undefined) {
             await fs.remove(pendingPath(cfg.stateDir, f));
             rcPending.delete(f);
           } else await savePending(rcEnv, p);

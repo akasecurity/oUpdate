@@ -479,11 +479,20 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   /** Makes the restart; returns how a package on this target is accounted for. */
   const restartOnce = async (pkg: string, label: string, target: string, system: boolean, helper: boolean, pid: string, keg: string): Promise<Outcome> => {
     // A helper from step 2 still running as root: no second helper, kickstart or owner restart races it.
-    const recorded = o.helperRunning?.get(pkg);
-    // Rechecked: a helper that has exited since step 2 no longer blocks the restart.
-    const running = recorded !== undefined && groupAlive(recorded) ? recorded : undefined;
+    // Held by the launchd target, not by the first keg the pid maps: a dependency keg sorting before the helper's keg must not restart the label under it.
+    let running: number | undefined;
+    let heldBy = pkg;
+    for (const p of new Set([pkg, ...held.filter((q) => q.pid === pid).map((q) => q.pkg)])) {
+      const recorded = o.helperRunning?.get(p);
+      // Rechecked: a helper that has exited since step 2 no longer blocks the restart.
+      if (recorded !== undefined && groupAlive(recorded)) {
+        running = recorded;
+        heldBy = p;
+        break;
+      }
+    }
     if (running !== undefined) {
-      log.push(`    ${pkg}: its restart helper (pid ${running}) is still running from the restart step — ${target} is not restarted again; once \`ps -g ${running}\` shows it gone, check ${target}`);
+      log.push(`    ${heldBy}: its restart helper (pid ${running}) is still running from the restart step — ${target} is not restarted again; once \`ps -g ${running}\` shows it gone, check ${target}`);
       return { said: "restart helper still running", record: (p) => add(unresolved, `${p}(restart helper pid ${running} still running)`) };
     }
     // An owner restarted at an idle moment: queued for the waiter, before any other policy.
