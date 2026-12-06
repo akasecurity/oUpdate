@@ -253,6 +253,7 @@
   "test/install-closure-string-continuation.test.ts",
   "test/install-closure-unresolved.test.ts",
   "test/install-closure-write-spawn.test.ts",
+  "test/js-loader-addon.test.ts",
   "test/linediff-lexer-openers.test.ts",
   "test/lockfile-hostless.test.ts",
   "test/map-parity-fuzz.test.ts",
