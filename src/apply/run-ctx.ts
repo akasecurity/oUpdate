@@ -353,7 +353,7 @@ export interface RunCtx {
   kegEnv: KegEnv;
   /** Labels the restart step handed to their owner command: the stale-keg check never hands them again. */
   ownerHanded: Map<string, string>;
-  /** Packages whose restart helper still ran after its bound (package → pid). */
+  /** Packages whose restart helper still ran after its bound (last path segment of the package → pid). */
   helperRunning: Map<string, number>;
   /** Runs each helper that only the seed file keeps has held the owner restart waiter (counted in startDeferredWaiter, saved with the seed). */
   helperWithheld: SeedWithheld;

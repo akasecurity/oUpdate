@@ -569,6 +569,27 @@ describe("staleKegCheck: the label from launchd, by pid", () => {
       await child.exited;
     }
   });
+  test("an interpreter daemon of a brew service label is held by the helper recorded under the package the label names", async () => {
+    // Fails on: the label-named package added to the hold in restartOnce (kegs.ts): the executable is node's keg, the helper is recorded under foo, so the label would be kickstarted under it.
+    const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      const mk = () => fakeEnv(base({
+        lsof: [`${lsofLine("20", `${CELLAR}/node/1.0/bin/node`)}\n${stale()}`],
+        out: { [PRINT]: print(["20", "homebrew.mxcl.foo"]) },
+      }));
+      const held = mk();
+      const v = await staleKegCheck(held.env, opts({ helperRunning: new Map([["foo", child.pid]]) }).o);
+      expect(held.calls.some((c) => c.includes("kickstart"))).toBe(false);
+      expect(v.log.some((l) => l.includes(`its restart helper (pid ${child.pid}) is still running from the restart step`))).toBe(true);
+      // A helper recorded under another package holds nothing of this label.
+      const free = mk();
+      await staleKegCheck(free.env, opts({ helperRunning: new Map([["other", child.pid]]) }).o);
+      expect(free.calls).toContain("sudo -n launchctl kickstart -k system/homebrew.mxcl.foo");
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  });
   test("a daemon of one package that maps another package's keg as a library is not held by that other package's helper", async () => {
     // Fails on: the package of the pid's executable in restartOnce (kegs.ts): a helper of aaa-lib, which this daemon only maps, would block the restart of the daemon's own label.
     const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
