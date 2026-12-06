@@ -5435,13 +5435,36 @@ function scanJs(ctx: Ctx, key: string): void {
 }
 
 // A script that loads node-gyp-build or bindings (`require("node-gyp-build")(__dirname)`, `require("bindings")("addon")`, an import of either, then the
-// call) loads a compiled addon from build/Release or prebuilds, so those files are in the closure as node-gyp-build's bin puts them. The directory
-// or name given to the call is not resolved: every file of those directories is read, which only adds to what is held.
-const LOADER_MODULE = /(?:\brequire|\bimport|\bfrom)\s*(?:\(\s*)?(["'`])(?:node-gyp-build(?:-optional-packages|-optional)?|bindings)\1/;
+// call; also the subpath spellings node-gyp-build/node-gyp-build, node-gyp-build/index(.js), bindings/bindings(.js)) loads a compiled addon from a
+// directory the loaders search, so the addons there are in the closure. The directory or name given to the call is not resolved: every .node file under a
+// directory of LOADER_DIRS, and the native libraries beside it, at the package root or beside a script in a subdirectory, is read, which only adds to what is held. Under-inclusion is the
+// danger: a changed addon that is loaded and not held.
+const LOADER_MODULE = /(?:\brequire|\bimport|\bfrom)\s*(?:\(\s*)?(["'`])(?:node-gyp-build(?:-optional-packages|-optional)?(?:\/(?:node-gyp-build|index)(?:\.js)?)?|bindings(?:\/bindings(?:\.js)?)?)\1/;
+const LOADER_DIRS = new Set(["prebuilds", "build", "release", "debug", "compiled", "addon-build"]);
+// An addon and the native libraries loaded beside it (.dll, .so, .so.N, .dylib); a script or text file there is not loaded by the loaders.
+const LOADER_LIB = /\.(?:node|dll|dylib|so(?:\.\d+)*)$/i;
+// Tested on the file name first, then on the directory names one by one (any case: a case-insensitive disk spells build/release): no backtracking over a long path.
+function loaderFile(logical: string): boolean {
+  const parts = logical.split("/");
+  if (!LOADER_LIB.test(parts[parts.length - 1]!)) return false;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const d = parts[i]!.toLowerCase();
+    if (LOADER_DIRS.has(d) || (d === "lib" && parts[i + 1]?.toLowerCase() === "binding" && i + 1 < parts.length - 1)) return true;
+  }
+  return false;
+}
+// True while followLoaders adds addons: an addon or library it adds is a binary nothing reads, so the scan cap does not charge it.
+let addingLoaderAddons = false;
 function followLoaders(ctx: Ctx, text: string): void {
   if (ctx.hold || !LOADER_MODULE.test(text)) return;
-  for (const logical of ctx.logical.keys()) {
-    if (PREBUILD_DIRS.some((d) => underDir(logical, d))) addLogical(ctx, logical);
+  const saved = addingLoaderAddons;
+  addingLoaderAddons = true;
+  try {
+    for (const logical of ctx.logical.keys()) {
+      if (loaderFile(logical)) addLogical(ctx, logical);
+    }
+  } finally {
+    addingLoaderAddons = saved;
   }
 }
 
@@ -12255,8 +12278,8 @@ function scanAdded(ctx: Ctx, key: string): void {
   // A `.node` file is a binary nothing here reads. The wide read counts it against the scan cap as it always did (a name that reaches it, `require("./addon.node")`,
   // stops the scan at the cap); the narrow read does not: settled() already skips it by stem in the wide read, so only the narrow read would stop on a
   // file the wide read never took in, and hold a package whose version only moved.
-  const addon = /\.node$/i.test(base);
-  if (!(noWiden && addon) && capCount(ctx, "scanned") >= DEPTH && !(ctx.realSets ?? ctx).scanned.has(key) && !ctx.lookupSets?.scanned.has(key)) {
+  const addon = /\.node$/i.test(base) || (addingLoaderAddons && LOADER_LIB.test(base));
+  if (!((noWiden || addingLoaderAddons) && addon) && capCount(ctx, "scanned") >= DEPTH && !(ctx.realSets ?? ctx).scanned.has(key) && !ctx.lookupSets?.scanned.has(key)) {
     fail(ctx, "unresolved: script depth");
     return;
   }
