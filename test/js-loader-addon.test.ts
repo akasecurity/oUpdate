@@ -96,3 +96,80 @@ describe("a loader call adds nothing when no addon it loads changed", () => {
   test("not held: a script that names no loader, a changed addon nothing reaches", () => expect(held(3, "requires", `module.exports = 1;\n`)).toBe(false));
   test("not held: the word bindings in a string is not a loader", () => expect(held(3, "requires", `const s = "bindings";\n`)).toBe(false));
 });
+
+const BIND = LOADERS['bindings("addon")']!;
+const spread = (dir: string, n: number, ext: string) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`${dir}/s${i}${ext}`, "1;\n"]));
+
+describe("exactly 64 scanned files plus a loader is not a cap hit", () => {
+  // Fails on: scanAdded, whose cap test counts an addon the loader rule adds against the 64 files already scanned.
+  for (const shape of ["requires", "dirs"] as Shape[]) {
+    test(`held: a changed addon, ${shape}, 64 files`, () => expect(held(64, shape, BIND)).toBe(true));
+    test(`not held: a version-only bump, ${shape}, 64 files`, () => expect(held(64, shape, BIND, "docs/note.txt")).toBe(false));
+  }
+});
+
+describe("only addon files under the loader directories count", () => {
+  // Fails on: followLoaders, which adds every file of the directories, so a script or a text file there is scanned and held by type.
+  test("not held: 70 scripts under build/Release, version-only bump", () => expect(held(3, "requires", BIND, "docs/note.txt", spread("build/Release", 70, ".js"))).toBe(false));
+  for (const f of ["build/Release/README", "build/Release/helper.js", "build/Debug/x.ts", "prebuilds/linux-x64/index.js", "prebuilds/linux-x64/node"])
+    test(`not held: a changed ${f}`, () => expect(held(3, "requires", BIND, f, { [f]: "t" })).toBe(false));
+  test("held: a changed .NODE name still counts", () => expect(held(3, "requires", BIND, "build/Release/A.NODE", { "build/Release/A.NODE": "bin" })).toBe(true));
+});
+
+describe("the subpath spellings of the loaders are loaders", () => {
+  // Fails on: LOADER_MODULE, which names only the bare module.
+  const forms: Record<string, string> = {
+    "node-gyp-build/node-gyp-build": `require("node-gyp-build/node-gyp-build")(__dirname);\n`,
+    "node-gyp-build/index.js": `require("node-gyp-build/index.js")(__dirname);\n`,
+    "node-gyp-build/index": `require("node-gyp-build/index")(__dirname);\n`,
+    "bindings/bindings.js": `require("bindings/bindings.js")("addon");\n`,
+    "bindings/bindings": `require("bindings/bindings")("addon");\n`,
+    "import bindings/bindings.js": `import b from "bindings/bindings.js";\nb("addon");\n`,
+  };
+  for (const [name, loader] of Object.entries(forms)) {
+    test(`held: ${name}`, () => expect(held(3, "requires", loader)).toBe(true));
+    test(`not held, no addon change: ${name}`, () => expect(held(3, "requires", loader, "docs/note.txt")).toBe(false));
+  }
+  test("not held: a longer module name is no loader", () => expect(held(3, "requires", `require("bindings/other")("a");\n`)).toBe(false));
+});
+
+describe("the other directories bindings searches are read", () => {
+  // Fails on: LOADER_DIRS, which names the directories followLoaders reads.
+  for (const f of ["build/bindings/a.node", "build/default/a.node", "out/Release/a.node", "out/Debug/a.node", "Release/a.node", "Debug/a.node", "compiled/18.0.0/linux/x64/a.node", "lib/binding/node-v108-linux-x64/a.node", "addon-build/release/install-root/a.node"])
+    test(`held: a changed ${f}`, () => expect(held(3, "requires", BIND, f, { [f]: "bin" })).toBe(true));
+  test("not held: a changed text file in out/Release", () => expect(held(3, "requires", BIND, "out/Release/note.txt", { "out/Release/note.txt": "t" })).toBe(false));
+  test("not held: a changed addon outside every searched directory", () => expect(held(3, "requires", BIND, "src/a.node", { "src/a.node": "bin" })).toBe(false));
+});
+
+describe("a loader in a subdirectory reads the directories beside it", () => {
+  // Fails on: followLoaders, which tests a path from the package root only.
+  for (const f of ["sub/build/Release/addon.node", "sub/deep/prebuilds/linux-x64/a.node", "sub/out/Release/a.node"])
+    test(`held: a changed ${f}`, () => expect(held(3, "requires", BIND, f, { [f]: "bin" })).toBe(true));
+});
+
+describe("native libraries beside the addon are held, and a long repeated directory path is cheap", () => {
+  // Fails on: loaderFile, whose file-name test names .node, .dll, .so, .so.N and .dylib.
+  for (const f of ["prebuilds/win32-x64/foo.dll", "build/Release/libfoo.so", "build/Release/libfoo.so.1", "build/Release/libfoo.so.1.2.3", "prebuilds/darwin-arm64/libfoo.dylib", "build/Debug/FOO.DLL", "sub/build/Release/libfoo.so.2"])
+    test(`held: a changed ${f}`, () => expect(held(3, "requires", BIND, f, { [f]: "bin" })).toBe(true));
+  test("held: a changed library, 64 files", () => expect(held(64, "requires", BIND, "prebuilds/win32-x64/foo.dll", { "prebuilds/win32-x64/foo.dll": "bin" })).toBe(true));
+  test("not held: a file whose name only starts like a library", () => expect(held(3, "requires", BIND, "build/Release/libfoo.sox", { "build/Release/libfoo.sox": "t" })).toBe(false));
+  // Fails on: loaderFile, which must not backtrack over a path of repeated directory names.
+  for (const word of ["build/", "lib/"])
+    test(`${word} repeated 20000 times then a name finishes fast`, () => {
+      const f = `${word.repeat(20000)}x`;
+      const t = performance.now();
+      held(3, "requires", BIND, "docs/note.txt", { [f]: "t" });
+      expect(performance.now() - t).toBeLessThan(1500);
+    });
+});
+
+describe("a library the loader rule adds is not charged to the scan cap", () => {
+  // Fails on: scanAdded, whose cap test counts a library as it counts a script unless followLoaders is adding it.
+  test("not held: a version-only bump, 64 files, an unchanged library beside the addon", () => expect(held(64, "requires", BIND, "docs/note.txt", { "prebuilds/win32-x64/foo.dll": "bin", "build/Release/libfoo.so.1": "bin" })).toBe(false));
+});
+
+describe("directory names match in any case", () => {
+  // Fails on: loaderFile, which lowercases each directory name before it tests the list.
+  for (const f of ["build/release/x.node", "Build/Release/x.node", "Prebuilds/linux-x64/a.node", "build/DEBUG/x.node", "Lib/Binding/x.node", "lib/BINDING/node-v108/x.node", "Compiled/18.0.0/linux/x64/x.node", "Addon-Build/release/install-root/x.node"])
+    test(`held: a changed ${f}`, () => expect(held(3, "requires", BIND, f, { [f]: "bin" })).toBe(true));
+});
