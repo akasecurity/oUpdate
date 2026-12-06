@@ -37,9 +37,11 @@ jobs:
           sudo apt-get update && sudo apt-get install -y libarchive-tools
           sudo ln -sfn "$(command -v bun)" /usr/local/bin/bun
           echo /usr/local/bin >> "$GITHUB_PATH"
-      # One third of the test files per job: the single job was 24 to 25 minutes of a 30 minute limit.
+      # The test files are split across the jobs by test/shards.json (scripts/shards.ts), balanced from measured
+      # per-file times: Bun's own --shard by file count left the slowest job at 2 to 3 times the fastest.
+      # A file the list does not name still runs, and test/shards.test.ts fails until it is added.
       # The same per-test timeout as `bun run test`: the 5 s default fails slow-runner rows that pass in under 2 s locally.
-      - run: bun test --timeout 30000 --shard=${{ matrix.shard }}/3
+      - run: bun test --timeout 30000 $(bun scripts/shards.ts ${{ matrix.shard }})
 
   # The one status the pull request waits on, under the name it always had.
   check:
