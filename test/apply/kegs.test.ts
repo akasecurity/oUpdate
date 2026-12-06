@@ -552,11 +552,11 @@ describe("staleKegCheck: the label from launchd, by pid", () => {
     expect(notices[0]).toContain("bun(system/org.example.agent-daemon)");
   });
   test("a pid that maps a dependency keg sorting before the helper's keg: the helper's pid still holds the target, no kickstart", async () => {
-    // Fails on: the lookup of helperRunning over the pid's other packages in restartOnce (kegs.ts), which holds the dependency keg by the launchd target; read by the first keg's package alone, the dependency keg kickstarts the label under the helper.
+    // Fails on: the package of the pid's executable in restartOnce (kegs.ts), which holds the target by the daemon's own package; read by the first keg's package alone (the dependency keg sorts first), the label is kickstarted under the helper.
     const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
     try {
       const { env, calls } = fakeEnv(base({
-        lsof: [`${lsofLine("20", `${CELLAR}/aaa-lib/1.0_old/lib/a.dylib`)}\n${stale()}`],
+        lsof: [`${stale()}\n${lsofLine("20", `${CELLAR}/aaa-lib/1.0_old/lib/a.dylib`)}`],
         out: { [PRINT]: print(["20", "org.example.agent-daemon"]) },
       }));
       const { o, notices } = opts({ helperRunning: new Map([["bun", child.pid]]) });
@@ -564,6 +564,73 @@ describe("staleKegCheck: the label from launchd, by pid", () => {
       expect(calls.some((c) => c.includes("kickstart"))).toBe(false);
       expect(v.log.some((l) => l.includes(`its restart helper (pid ${child.pid}) is still running from the restart step`))).toBe(true);
       expect(notices.join("\n")).toContain(`restart helper pid ${child.pid} still running`);
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  });
+  test("a daemon of one package that maps another package's keg as a library is not held by that other package's helper", async () => {
+    // Fails on: the package of the pid's executable in restartOnce (kegs.ts): a helper of aaa-lib, which this daemon only maps, would block the restart of the daemon's own label.
+    const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      const { env, calls } = fakeEnv(base({
+        lsof: [`${stale()}\n${lsofLine("20", `${CELLAR}/aaa-lib/1.0_old/lib/a.dylib`)}`],
+        out: { [PRINT]: print(["20", "org.example.agent-daemon"]) },
+      }));
+      const { o } = opts({ helperRunning: new Map([["aaa-lib", child.pid]]) });
+      const v = await staleKegCheck(env, o);
+      expect(calls).toContain("sudo -n launchctl kickstart -k system/org.example.agent-daemon");
+      expect(v.log.some((l) => l.includes("is still running from the restart step"))).toBe(false);
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  });
+  test("a daemon whose executable is outside the cellar is held by the package whose keg it maps", async () => {
+    // Fails on: the hold of the mapped packages when the executable is not in the cellar (restartOnce, kegs.ts): with no package of its own, the daemon would be restarted under the helper of the keg it maps.
+    const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      const { env, calls } = fakeEnv(base({
+        lsof: [`${lsofLine("20", "/usr/local/opt/other/bin/other")}\n${stale()}`],
+        out: { [PRINT]: print(["20", "org.example.agent-daemon"]) },
+      }));
+      const { o } = opts({ helperRunning: new Map([["bun", child.pid]]) });
+      const v = await staleKegCheck(env, o);
+      expect(calls.some((c) => c.includes("kickstart"))).toBe(false);
+      expect(v.log.some((l) => l.includes(`its restart helper (pid ${child.pid}) is still running from the restart step`))).toBe(true);
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  });
+  test("a library row listed before the executable is not taken for the executable: the daemon is not held by the library's helper", async () => {
+    // Fails on: the shared-library skip in exePath (kegs.ts): the first txt row, a dylib of aaa-lib, would make aaa-lib the daemon's own package and its helper would hold the restart.
+    const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      const { env, calls } = fakeEnv(base({
+        lsof: [`${lsofLine("20", `${CELLAR}/aaa-lib/1.0_old/lib/A.DYLIB`)}\n${lsofLine("20", `${CELLAR}/aaa-lib/1.0_old/lib/b.so.3`)}\n${stale()}`],
+        out: { [PRINT]: print(["20", "org.example.agent-daemon"]) },
+      }));
+      const { o } = opts({ helperRunning: new Map([["aaa-lib", child.pid]]) });
+      await staleKegCheck(env, o);
+      expect(calls).toContain("sudo -n launchctl kickstart -k system/org.example.agent-daemon");
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  });
+  test("an executable that cannot be placed in the cellar: every package the pid maps can hold it, the dependency keg sorting first included", async () => {
+    // Fails on: the all-mapped-packages hold when the executable is not in the cellar (restartOnce, kegs.ts): read by the first keg's package alone, the dependency keg's lack of a helper lets the kickstart through under bun's helper.
+    const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      const { env, calls } = fakeEnv(base({
+        lsof: [`${lsofLine("20", "/usr/local/opt/bun/bin/bun")}\n${lsofLine("20", `${CELLAR}/aaa-lib/1.0_old/lib/a.dylib`)}\n${stale()}`],
+        out: { [PRINT]: print(["20", "org.example.agent-daemon"]) },
+      }));
+      const { o } = opts({ helperRunning: new Map([["bun", child.pid]]) });
+      const v = await staleKegCheck(env, o);
+      expect(calls.some((c) => c.includes("kickstart"))).toBe(false);
+      expect(v.log.some((l) => l.includes(`its restart helper (pid ${child.pid}) is still running from the restart step`))).toBe(true);
     } finally {
       child.kill("SIGKILL");
       await child.exited;

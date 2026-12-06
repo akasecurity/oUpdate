@@ -99,11 +99,14 @@ export async function lsofMaps(env: KegEnv, bin: string, log: string[], strict =
   return undefined;
 }
 
-/** The pid's executable: its first txt map in lsof output (lsof lists it first), or undefined. */
+/** A shared library or loadable module by its file name: lsof marks these txt too, and one can be listed before the executable. */
+const SHARED_LIB = /\.(dylib|so|node|dll)(\.[\w.]+)?$/i;
+/** The pid's executable: its first txt map that is not a shared library, or undefined. */
 export function exePath(lsofOut: string, pid: string): string | undefined {
   for (const line of lsofOut.split("\n")) {
     const f = line.trim().split(/\s+/);
-    if (f[1] === pid && f[3] === "txt") return f.at(-1);
+    const name = f.at(-1) ?? "";
+    if (f[1] === pid && f[3] === "txt" && !SHARED_LIB.test(name)) return name;
   }
   return undefined;
 }
@@ -479,10 +482,15 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   /** Makes the restart; returns how a package on this target is accounted for. */
   const restartOnce = async (pkg: string, label: string, target: string, system: boolean, helper: boolean, pid: string, keg: string): Promise<Outcome> => {
     // A helper from step 2 still running as root: no second helper, kickstart or owner restart races it.
-    // Held by the launchd target, not by the first keg the pid maps: a dependency keg sorting before the helper's keg must not restart the label under it.
+    // Held by the daemon's own package when its executable is a keg file in the cellar: a dependency keg sorting before the helper's keg must not
+    // restart the label under it, and a helper of a package the daemon only maps as a library holds nothing of it. An executable that cannot be placed
+    // there (a link path, no row) may belong to any package the pid maps: each of them holds it (when unsure, hold).
+    const exe = exePath(maps, pid);
+    const own = exe?.startsWith(`${cellar}/`) ? exe.slice(cellar.length + 1).split("/")[0] : undefined;
+    const owner = own ? [own] : [...new Set([pkg, ...held.filter((q) => q.pid === pid).map((q) => q.pkg)])];
     let running: number | undefined;
     let heldBy = pkg;
-    for (const p of new Set([pkg, ...held.filter((q) => q.pid === pid).map((q) => q.pkg)])) {
+    for (const p of owner) {
       const recorded = o.helperRunning?.get(p);
       // Rechecked: a helper that has exited since step 2 no longer blocks the restart.
       if (recorded !== undefined && groupAlive(recorded)) {
