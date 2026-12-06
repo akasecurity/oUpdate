@@ -239,6 +239,84 @@ describe("helper seeds: a helper of a package with no pending record, kept betwe
       await c.exited;
     }
   });
+  const ARGV = ["/usr/local/sbin/restart-owner", "gui/501/org.example.serving"];
+  test("an owner argv restart is saved with its start time and loaded by the next run, which then finds it for that owner's argv", async () => {
+    // Fails on: the owner-argv acceptance in parse (helper-seeds.ts): the key is dropped on load, the next run holds nothing and restarts the owner beside the live process.
+    const c = await child();
+    try {
+      const m = memory();
+      const key = ownerArgvKey(ARGV);
+      expect(await saveHelperSeeds(m.fs, FILE, new Map([[key, c.pid]]), () => START, never)).toBe(true);
+      const next = new Map<string, number>();
+      await loadHelperSeeds(m.fs, FILE, next, () => START);
+      expect(next.get(key)).toBe(c.pid);
+      expect(liveRestartPid(next, "gadget", [ARGV])).toBe(c.pid);
+      expect(liveRestartPid(next, "gadget", [["/usr/local/sbin/restart-owner", "gui/501/org.example.other"]])).toBeUndefined();
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("the longest argv the config takes (64 entries of 4096 quote characters) is saved and loaded", async () => {
+    // Fails on: MAX_OWNER_ARGV_KEY (helper-seeds.ts): a lower bound drops a long valid argv, and the next run restarts the owner beside the live process.
+    const c = await child();
+    try {
+      const argv = ["/usr/local/sbin/restart-owner", ...Array.from({ length: 63 }, () => '"'.repeat(4096))];
+      const key = ownerArgvKey(argv);
+      const m = memory();
+      expect(await saveHelperSeeds(m.fs, FILE, new Map([[key, c.pid]]), () => START, never)).toBe(true);
+      const next = new Map<string, number>();
+      await loadHelperSeeds(m.fs, FILE, next, () => START);
+      expect(liveRestartPid(next, "gadget", [argv])).toBe(c.pid);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("an owner argv entry whose pid was reused (another start time), or whose process has ended, holds nothing", async () => {
+    // Fails on: the start time comparison and the groupAlive check in loadHelperSeeds: a recycled or dead pid would hold the owner's restart.
+    const live = await child();
+    const dead = await child();
+    dead.kill("SIGKILL");
+    await dead.exited;
+    try {
+      const key = ownerArgvKey(ARGV);
+      const key2 = ownerArgvKey([...ARGV, "second"]);
+      const m = memory({ [FILE]: JSON.stringify({ [key]: { pid: live.pid, startedUtc: START }, [key2]: { pid: dead.pid, startedUtc: START } }) });
+      const next = new Map<string, number>();
+      await loadHelperSeeds(m.fs, FILE, next, () => "Sun Dec  6 01:00:00 2026");
+      expect(next.size).toBe(0);
+      const same = new Map<string, number>();
+      await loadHelperSeeds(m.fs, FILE, same, () => START);
+      expect([...same.keys()]).toEqual([key]);
+    } finally {
+      live.kill("SIGKILL");
+      await live.exited;
+    }
+  });
+  for (const [why, key] of [
+    ["no JSON after the prefix", "owner restart argv "],
+    ["JSON that is not an array", `owner restart argv ${JSON.stringify({ a: 1 })}`],
+    ["a malformed array", 'owner restart argv ["/bin/x", '],
+    ["an empty array", "owner restart argv []"],
+    ["a non-string element", `owner restart argv ${JSON.stringify(["/bin/x", 5])}`],
+    ["an oversized key", `owner restart argv ${JSON.stringify(["/bin/x", "a".repeat(1_700_000)])}`],
+    ["another prefix", `owner restart argvs ${JSON.stringify(["/bin/x"])}`],
+  ] as const) {
+    test(`a seed key with ${why} is not loaded`, async () => {
+      // Fails on: isOwnerArgvKey (helper-seeds.ts): a stale or hand-edited key would hold a restart for as long as its process lives.
+      const c = await child();
+      try {
+        const m = memory({ [FILE]: JSON.stringify({ [key]: { pid: c.pid } }) });
+        const next = new Map<string, number>();
+        await loadHelperSeeds(m.fs, FILE, next, () => START);
+        expect(next.size).toBe(0);
+      } finally {
+        c.kill("SIGKILL");
+        await c.exited;
+      }
+    });
+  }
   test("a package whose pending record carries its helper, and a helper that has ended, are not saved; the file goes when none is left", async () => {
     // Fails on: the `covered(key)` and `groupAlive(pid)` skips of saveHelperSeeds, and the remove of an empty file.
     const live = await child();
@@ -409,7 +487,7 @@ describe("helper seeds: a helper of a package with no pending record, kept betwe
     // Fails on: no key check in loadHelperSeeds (a key of the file is a name only run.ts's own map should hold).
     const c = await child();
     try {
-      const m = memory({ [FILE]: JSON.stringify({ "bad key; x": { pid: c.pid, startedUtc: START }, "owner restart argv [\"a\"]": { pid: c.pid, startedUtc: START }, gadget: { pid: c.pid, startedUtc: START } }) });
+      const m = memory({ [FILE]: JSON.stringify({ "bad key; x": { pid: c.pid, startedUtc: START }, "owner restart argv not-json": { pid: c.pid, startedUtc: START }, gadget: { pid: c.pid, startedUtc: START } }) });
       const next = new Map<string, number>();
       await loadHelperSeeds(m.fs, FILE, next, () => START);
       expect([...next.keys()]).toEqual(["gadget"]);
