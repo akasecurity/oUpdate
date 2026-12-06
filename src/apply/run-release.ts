@@ -1,14 +1,14 @@
 // The release-check step of the host apply run (run.ts drives it): each unfinished check's owner restarts, its
 // pre-check gate and its verdict, and the owner jobs a check requires.
 
-import { groupAlive, type Exec } from "./exec.ts";
+import { type Exec } from "./exec.ts";
 import { basename, dirname, join } from "node:path";
 import { kegHolders, lsofMaps, type Holder, type KegEnv } from "./kegs.ts";
 import { matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, psStartTime, writeQueue, type OwnerWaiterEnv, type QueuedOwner } from "./owner-waiter.ts";
 import { ownerPendingOf, adoptInstalled, asUser, brewView, installedAbove, kegDirFor, failOptLink, failUnauthorized, invalidateRecord, pendingText, resume, findCheck, holdFailed, loadPending, pendingPath, readHold, runHook, savePending, type PendingCheck } from "./release-checks.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { recordPath, recordText } from "./tailscale-sweep.ts";
-import { type RunCtx, last, liveRestartPid, named, noteHelper, ownerArgvKey, ownerArgvs } from "./run-ctx.ts";
+import { type RunCtx, last, liveRestartPid, named, noteHelper, ownerArgvKey, ownerArgvs, waiterHolders } from "./run-ctx.ts";
 
 /** How long a release check waits for the owner waiter's lock before its check waits for a later run. */
 const LOCK_WAIT_MS = 10 * 60_000;
@@ -531,7 +531,8 @@ export async function releaseChecksSection(rt: RunCtx) {
  */
 async function startDeferredWaiter(rt: RunCtx) {
   const { opts, dryRun, log, restartOpts, cfg, fs } = rt;
-  const heldPid = [...(restartOpts.helperRunning?.values() ?? [])].find((pid) => groupAlive(pid));
+  const holders = waiterHolders(restartOpts.helperRunning, rt.rcPending.values());
+  const heldPid = holders[0]?.pid;
   let takenHere = false;
   try {
   // A queue file left by a run that ended after its record was removed and before its waiter started: the waiter starts for it too.
@@ -554,7 +555,16 @@ async function startDeferredWaiter(rt: RunCtx) {
     if (entries.length && (rt.sweepLock.held === true || takenHere)) rt.st.waiterDeferred = `${entries.length} queued job${entries.length === 1 ? "" : "s"}`;
     else if (left.length && !takenHere) log.push(`  owner restart queue left by an earlier run: ${left.length} job${left.length === 1 ? "" : "s"} stay queued, this run does not hold the sweep lock`);
   }
-  if (rt.st.waiterDeferred && !dryRun && heldPid !== undefined) log.push(`  owner restart waiter not started: a restart helper (pid ${heldPid}) is still running as root, ${rt.st.waiterDeferred} stay queued for a later run`);
+  if (rt.st.waiterDeferred && !dryRun && heldPid !== undefined) {
+    // Counted on each helper's record, as after is: a helper stuck for ever holds the waiter WAITER_WITHHELD_RUNS runs, not every run.
+    for (const h of holders) {
+      // Only a record whose check is still configured: a dropped check's record is removed under the sweep lock, and a save here would write it back.
+      if (!h.record || !findCheck(cfg.releaseChecks, h.record.formula)) continue;
+      h.record.waiterWithheld = (h.record.waiterWithheld ?? 0) + 1;
+      await savePending(rt.rcEnv, h.record);
+    }
+    log.push(`  owner restart waiter not started: a restart helper (pid ${heldPid}) is still running as root, ${rt.st.waiterDeferred} stay queued for a later run`);
+  }
   else if (rt.st.waiterDeferred && !dryRun) {
     const labels = rt.st.waiterDeferred;
     rt.st.waiterDeferred = "";

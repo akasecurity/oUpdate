@@ -1,6 +1,6 @@
 // liveRestartPid: which root restart process still running holds a release check's owner restarts, its after and the stop path's after.
 import { describe, expect, test } from "bun:test";
-import { liveRestartPid, noteHelper, ownerArgvKey, ownerArgvs, seedHelpers } from "../../src/apply/run-ctx.ts";
+import { liveRestartPid, noteHelper, ownerArgvKey, ownerArgvs, seedHelpers, waiterHolders, WAITER_WITHHELD_RUNS } from "../../src/apply/run-ctx.ts";
 import type { PendingCheck } from "../../src/apply/release-checks.ts";
 
 const ARGV = ["/usr/bin/sudo", "-n", "/usr/local/sbin/restart-helper", "svc"];
@@ -152,5 +152,47 @@ describe("noteHelper", () => {
     expect(p.helperPid).toBeUndefined();
     expect(p.helperStarted).toBeUndefined();
     expect(noteHelper(p, new Map(), () => START)).toBe(false);
+  });
+});
+
+describe("waiterHolders", () => {
+  test("a live helper whose record has held the waiter fewer than the limit holds it; at the limit it does not", async () => {
+    // Fails on: the `>= WAITER_WITHHELD_RUNS` skip in waiterHolders (a helper stuck for ever would hold the waiter every run), and on `>` (one run too many).
+    const c = await child();
+    try {
+      const running = new Map([["gadget", c.pid]]);
+      for (const n of [0, 1, WAITER_WITHHELD_RUNS - 1]) expect(waiterHolders(running, [rec({ helperPid: c.pid, waiterWithheld: n })]).map((h) => h.pid)).toEqual([c.pid]);
+      expect(waiterHolders(running, [rec({ helperPid: c.pid, waiterWithheld: WAITER_WITHHELD_RUNS })])).toEqual([]);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("a live helper no record keeps holds the waiter, and a helper that has ended holds nothing", async () => {
+    // Fails on: the `record &&` in the skip (an unrecorded helper would never hold), and on dropping the groupAlive test.
+    const c = await child();
+    const dead = await child();
+    dead.kill("SIGKILL");
+    await dead.exited;
+    try {
+      expect(waiterHolders(new Map([["gadget", c.pid]]), []).map((h) => h.pid)).toEqual([c.pid]);
+      expect(waiterHolders(new Map([["gadget", dead.pid]]), [rec({ helperPid: dead.pid })])).toEqual([]);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("a count belongs to its own helper: another pid on the record starts from none", async () => {
+    // Fails on: the `p.helperPid === pid` match in waiterHolders, and the `delete p.waiterWithheld` of noteHelper for a new pid.
+    const c = await child();
+    try {
+      expect(waiterHolders(new Map([["gadget", c.pid]]), [rec({ helperPid: c.pid + 1, waiterWithheld: WAITER_WITHHELD_RUNS })]).map((h) => h.pid)).toEqual([c.pid]);
+      const p = rec({ helperPid: c.pid + 1, helperStarted: START, waiterWithheld: 2 });
+      noteHelper(p, new Map([["gadget", c.pid]]), () => START);
+      expect(p.waiterWithheld).toBeUndefined();
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
   });
 });

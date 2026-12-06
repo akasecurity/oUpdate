@@ -113,6 +113,24 @@ export const seedHelpers = (records: Iterable<PendingCheck>, running: Map<string
     if (now === undefined || now === p.helperStarted) running.set(key, p.helperPid);
   }
 };
+/** Runs a helper recorded across runs may hold the owner restart waiter before the waiter starts anyway (a helper stuck for ever as root must not hold other owners for ever). */
+export const WAITER_WITHHELD_RUNS = 3;
+/**
+ * The root restart helpers still running that hold the owner restart waiter this run, each with the record that counts its runs (undefined for a helper no record
+ * keeps: one that hung in this run, held for this run only). A helper whose record has held the waiter WAITER_WITHHELD_RUNS runs holds it no more.
+ * Under-inclusion is the danger: a helper that really runs holds the waiter until the count is reached.
+ */
+export const waiterHolders = (running: ReadonlyMap<string, number> | undefined, records: Iterable<PendingCheck>): { pid: number; record?: PendingCheck }[] => {
+  const all = [...records];
+  const out: { pid: number; record?: PendingCheck }[] = [];
+  for (const [key, pid] of running ?? []) {
+    if (!groupAlive(pid)) continue;
+    const record = all.find((p) => last(p.formula) === key && p.helperPid === pid);
+    if (record && (record.waiterWithheld ?? 0) >= WAITER_WITHHELD_RUNS) continue;
+    out.push({ pid, ...(record ? { record } : {}) });
+  }
+  return out;
+};
 /** Brings a record's helper pid and start time in line with the run's map; true when the record changed. */
 export const noteHelper = (p: PendingCheck, running: ReadonlyMap<string, number>, startOf: (pid: number) => string | undefined): boolean => {
   const pid = running.get(last(p.formula));
@@ -122,6 +140,7 @@ export const noteHelper = (p: PendingCheck, running: ReadonlyMap<string, number>
   if (alive && started === undefined && p.helperPid === pid) return false;
   if (pid !== undefined && started !== undefined) {
     if (p.helperPid === pid && p.helperStarted === started) return false;
+    delete p.waiterWithheld;
     p.helperPid = pid;
     p.helperStarted = started;
     return true;
@@ -129,6 +148,7 @@ export const noteHelper = (p: PendingCheck, running: ReadonlyMap<string, number>
   if (p.helperPid === undefined && p.helperStarted === undefined) return false;
   delete p.helperPid;
   delete p.helperStarted;
+  delete p.waiterWithheld;
   return true;
 };
 /**
