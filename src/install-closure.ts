@@ -5409,6 +5409,7 @@ function scanJs(ctx: Ctx, key: string): void {
     if (stripPkgJsonEnv(text).includes("npm_package_")) fail(ctx, "unresolved: manifest");
     if (!provablyStatic(text)) widenJs(ctx, key, text);
     followLoads(ctx, key, text); // a large file still names the files it loads, whether or not it is static
+    followLoaders(ctx, text);
     return;
   }
   if (capCount(ctx, "scanned") >= DEPTH && !(ctx.realSets ?? ctx).scanned.has(key) && !ctx.lookupSets?.scanned.has(key)) {
@@ -5417,6 +5418,7 @@ function scanJs(ctx: Ctx, key: string): void {
   }
   ctx.scanned.add(key);
   followLoads(ctx, key, text);
+  followLoaders(ctx, text);
   // The precise walk above is the whole surface only when the file cannot name another path. A scan that runs out of budget still gets the
   // manifest check below (it is what holds a file that names the package's own config) before the failure goes on to the entry above.
   let outOfBudget: ScanBudgetError | undefined;
@@ -5430,6 +5432,17 @@ function scanJs(ctx: Ctx, key: string): void {
   if (refs === undefined) fail(ctx, "unresolved: manifest");
   else for (const val of refs) addRef(ctx, val);
   if (outOfBudget) throw outOfBudget;
+}
+
+// A script that loads node-gyp-build or bindings (`require("node-gyp-build")(__dirname)`, `require("bindings")("addon")`, an import of either, then the
+// call) loads a compiled addon from build/Release or prebuilds, so those files are in the closure as node-gyp-build's bin puts them. The directory
+// or name given to the call is not resolved: every file of those directories is read, which only adds to what is held.
+const LOADER_MODULE = /(?:\brequire|\bimport|\bfrom)\s*(?:\(\s*)?(["'`])(?:node-gyp-build(?:-optional-packages|-optional)?|bindings)\1/;
+function followLoaders(ctx: Ctx, text: string): void {
+  if (ctx.hold || !LOADER_MODULE.test(text)) return;
+  for (const logical of ctx.logical.keys()) {
+    if (PREBUILD_DIRS.some((d) => underDir(logical, d))) addLogical(ctx, logical);
+  }
 }
 
 // What a file's reads of the package's own config name: the values it resolves to, or undefined when one cannot be resolved (the file is held).
