@@ -93,6 +93,39 @@ describe("restartUpgraded", () => {
       await child.exited;
     }
   });
+  // The run's helperRunning map is keyed by the last path segment (seedHelpers, noteHelper and waiterHolders read it so): a tap-qualified restart-list name is
+  // recorded and looked up under `foo`, not `user/tap/foo`.
+  test("a helper still running for a tap-qualified package is recorded under its last path segment", async () => {
+    // Fails on: `o.helperRunning?.set(pkg, alive)` in restartUpgraded (restarts.ts), which records the key `user/tap/foo`.
+    const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      const { e } = env(["/Library/LaunchDaemons/sh.brew.user/tap/foo.plist", HELPER]);
+      const running = new Map<string, number>();
+      const ex: RestartEnv = { ...e, sleep: async () => {}, exec: async () => ({ rc: 143, out: "", err: "", timedOut: true, pid: child.pid }) };
+      await restartUpgraded(ex, ["user/tap/foo"], { deferred: [], helper: { path: HELPER, packages: ["user/tap/foo"] }, detachedLog: "/log.test", helperRunning: running });
+      expect([...running]).toEqual([["foo", child.pid]]);
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  });
+  test("a helper recorded under the last path segment holds a tap-qualified package: no second helper, no deferred one", async () => {
+    // Fails on: `o.helperRunning?.get(pkg)` in the helper branch and in the detached branch of restartUpgraded (restarts.ts): the key `user/tap/foo` finds nothing under `foo`.
+    const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      const { e, calls, spawned } = env(["/Library/LaunchDaemons/sh.brew.user/tap/foo.plist", HELPER]);
+      const running = new Map([["foo", child.pid]]);
+      const base = { deferred: [], detachedLog: "/log.test", helperRunning: running };
+      const held = `user/tap/foo(FAILED to restart, helper pid ${child.pid} still running)`;
+      expect(await restartUpgraded(e, ["user/tap/foo"], { ...base, helper: { path: HELPER, packages: ["user/tap/foo"] } })).toEqual([held]);
+      expect(calls).toEqual([]);
+      expect(await restartUpgraded(e, ["user/tap/foo"], { ...base, helper: { path: HELPER, packages: [], detached: ["user/tap/foo"] } })).toEqual([held]);
+      expect(spawned).toEqual([]);
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  });
   test("a passing helper logs no TIMEOUT line", async () => {
     // Mutant caught: `if (hr.timedOut)` -> `if (true)` in restarts.ts.
     const { e } = env(["/Library/LaunchDaemons/sh.brew.a.plist", HELPER]);

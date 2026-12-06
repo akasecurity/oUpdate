@@ -160,7 +160,7 @@ export interface KegOptions {
   detachedLog?: string;
   /** Labels the restart step already handed to their owner command this run (label → command name). */
   ownerHanded?: ReadonlyMap<string, string>;
-  /** Packages whose restart helper was still running (as root) after its bound earlier this run (package → pid): never restarted again here. */
+  /** Packages whose restart helper was still running (as root) after its bound earlier this run (last path segment of the package → pid): never restarted again here. */
   helperRunning?: Map<string, number>;
   /** Counts the still-stale packages in the stale-keg lane; returns the stuck entries. */
   trackStuck: (still: string[]) => string[];
@@ -482,12 +482,16 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   /** Makes the restart; returns how a package on this target is accounted for. */
   const restartOnce = async (pkg: string, label: string, target: string, system: boolean, helper: boolean, pid: string, keg: string): Promise<Outcome> => {
     // A helper from step 2 still running as root: no second helper, kickstart or owner restart races it.
-    // Held by the daemon's own package when its executable is a keg file in the cellar: a dependency keg sorting before the helper's keg must not
+    // Held by the daemon's own package (and the package its brew service label names, below) when its executable is a keg file in the cellar: a dependency keg sorting before the helper's keg must not
     // restart the label under it, and a helper of a package the daemon only maps as a library holds nothing of it. An executable that cannot be placed
     // there (a link path, no row) may belong to any package the pid maps: each of them holds it (when unsure, hold).
     const exe = exePath(maps, pid);
     const own = exe?.startsWith(`${cellar}/`) ? exe.slice(cellar.length + 1).split("/")[0] : undefined;
     const owner = own ? [own] : [...new Set([pkg, ...held.filter((q) => q.pid === pid).map((q) => q.pkg)])];
+    // An interpreter or launcher daemon (node, bun, python@3.12) runs a package's service whose helper is recorded under that package: the label of a
+    // brew service names it (`homebrew.mxcl.foo`, `sh.brew.foo`), so that package holds the label too.
+    const named = label.replace(/^(?:sh\.brew|homebrew\.mxcl)\./, "").split("/").at(-1)!;
+    if (!owner.includes(named)) owner.push(named);
     let running: number | undefined;
     let heldBy = pkg;
     for (const p of owner) {
