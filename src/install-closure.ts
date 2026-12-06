@@ -13064,6 +13064,17 @@ function noteUnreadable(ctx: Ctx, text: string, unsplit = false): void {
 // own, so it cannot change what the reading read, marked or widened, and nothing the reading did can hide from it what a stage reaches.
 // It adds the files it reached (compared apart, as stageAll) and a hold it met.
 const STAGE_JOBS_MAX = 256;
+// A line with an unresolved part waits here for runLooseJobs. The cap is checked before the insert, so the map never holds more than
+// STAGE_JOBS_MAX lines and a read past it stops at once, held like the other caps.
+function addLooseJob(ctx: Ctx, key: string, job: { text: string; cwd: string; ignoreHooks?: boolean; noEnvIgnore?: boolean }): void {
+  const jobs = (ctx.looseJobs ??= new Map());
+  if (jobs.has(key)) return;
+  if (jobs.size >= STAGE_JOBS_MAX) {
+    fail(ctx, `stage count > ${STAGE_JOBS_MAX}`);
+    return;
+  }
+  jobs.set(key, job);
+}
 function runStageJobs(ctx: Ctx): void {
   const jobs = ctx.stageJobs;
   const make = ctx.freshStage;
@@ -13078,23 +13089,27 @@ function runStageJobs(ctx: Ctx): void {
     fail(ctx, `stage count > ${STAGE_JOBS_MAX}`);
     return;
   }
+  // Each distinct line is run once, whatever the number of ways the lines reach it: the cap counts lines, not paths.
+  const seen = new Set<string>(jobs.keys());
   for (let i = 0; i < todo.length; i++) {
     const job = todo[i]!;
     sc.cwd = job.cwd;
     sc.ignoreHooks = job.ignoreHooks;
     sc.noEnvIgnore = job.noEnvIgnore;
     dispatchScriptStages(sc, job.text, 0, true);
-    for (const next of sc.stageJobs?.values() ?? []) {
+    for (const [key, next] of sc.stageJobs ?? []) {
+      if (seen.has(key)) continue;
       // A line the pass cannot read is not a quiet one: past the cap the surface is not computed, so it is held like the other caps.
       if (todo.length >= STAGE_JOBS_MAX) {
         fail(ctx, `stage count > ${STAGE_JOBS_MAX}`);
         return;
       }
+      seen.add(key);
       todo.push(next);
     }
     sc.stageJobs = undefined;
     // A line with an unresolved part that a stage met is replayed like one the parent met: its replay is queued on the parent.
-    for (const [key, next] of sc.looseJobs ?? []) (ctx.looseJobs ??= new Map()).set(key, next);
+    for (const [key, next] of sc.looseJobs ?? []) addLooseJob(ctx, key, next);
     sc.looseJobs = undefined;
     // A stage that reaches a gyp build (`prebuild-install | cat`) reaches it as the bare command does: the parent reads the gyp files.
     if (sc.reachGyp) ctx.reachGyp = true;
@@ -14186,8 +14201,8 @@ function runBody(ctx: Ctx, body: string, carry?: HotLookup): void {
         texts.push(...inner);
         if (loose === null) continue;
         const key = `${ctx.cwd}\0${ctx.ignoreHooks ? "i" : "n"}${ctx.noEnvIgnore ? "w" : "e"}\0${loose}`;
-        const jobs = (ctx.looseJobs ??= new Map());
-        if (!jobs.has(key)) jobs.set(key, { text: loose, cwd: ctx.cwd, ignoreHooks: ctx.ignoreHooks, noEnvIgnore: ctx.noEnvIgnore });
+        addLooseJob(ctx, key, { text: loose, cwd: ctx.cwd, ignoreHooks: ctx.ignoreHooks, noEnvIgnore: ctx.noEnvIgnore });
+        if (ctx.hold) return;
       }
       // Texts past the cap are not replayed: hold, not a silent drop.
       if (texts.length > 64) fail(ctx, `stage count: ${texts.length} substitution texts > 64`);
