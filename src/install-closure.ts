@@ -12916,6 +12916,9 @@ function dispatchScriptStages(ctx: Ctx, text: string, depth = 0, unsplit = false
     if (bin === "npx" || (bin === "npm" && /^(?:exec|x)$/.test(ws[1] ?? ""))) {
       const k = ws.findIndex((w, j) => j > (bin === "npx" ? 0 : 1) && !w.startsWith("-"));
       run = k < 0 ? undefined : ws.slice(k);
+      // npm takes its own -q and --quiet before a bare `--`: the command it runs never sees them.
+      const dd = ws.indexOf("--");
+      if (run && bin === "npm" && (dd < 0 || dd > k)) run = dropNpmQuiet(run);
     }
     let readOnly = false;
     if (run && SCRIPT_RUNNERS.has(runnerName(run[0]!))) readOnly = dispatchRunner(ctx, run, ignoring);
@@ -14741,7 +14744,21 @@ function noteNpmPaths(ctx: Ctx, argv: string[], i: number): void {
   }
 }
 
+// npm-run-all has no -q and no --quiet: it rejects the line before any task starts, so no name on it runs. The words that are the value
+// of another option (--npm-path -q, --name:key -q) are not options.
+export function runsRejected(argv: string[], i: number): boolean {
+  for (let j = i; j < argv.length; j++) {
+    const w = argv[j]!;
+    if (w === "--") return false;
+    if (w === "-q" || w === "--quiet") return true;
+    const ow = /^--([^:]+?):([^=]+?)(?:=(.+))?$/.exec(w);
+    if (w === "--npm-path" || VALUE_FLAGS.has(w) || RUNS_VALUE_FLAGS.has(w) || (ow && ow[3] === undefined)) j++;
+  }
+  return false;
+}
+
 function dispatchRuns(ctx: Ctx, argv: string[], i: number): void {
+  if (runsRejected(argv, i)) return;
   noteNpmPaths(ctx, argv, i);
   for (let j = i; j < argv.length; j++) {
     if (ctx.hold) return;
@@ -14883,6 +14900,12 @@ function localEntry(w: string): boolean {
 // `npm exec` runs the command after its flags, so that command is dispatched. A named package (`-p`,
 // `--package`) or a command that is not a local path is fetched when it is not installed, so it is never
 // resolved: it widens and holds as the unknown runner does. `-c`/`--call` hands a shell string to runBody.
+// npm takes -q and --quiet itself (its short forms of --loglevel warn) anywhere before a bare `--`: the command `npm exec` runs gets neither.
+function dropNpmQuiet(ws: string[]): string[] {
+  const dd = ws.indexOf("--");
+  return ws.filter((w, j) => (dd >= 0 && j >= dd) || (w !== "-q" && w !== "--quiet"));
+}
+
 function npmExec(ctx: Ctx, argv: string[], from: number, ex: number): void {
   // Flags before `exec` that are not known to stay in place widen, and the command after them is still read.
   if (npmFlagWidens(argv.slice(0, ex), from)) widenAll(ctx);
@@ -14925,7 +14948,8 @@ function npmExec(ctx: Ctx, argv: string[], from: number, ex: number): void {
     }
     return;
   }
-  if (argv[k] === "--") k++;
+  const afterDashes = argv[k] === "--";
+  if (afterDashes) k++;
   else if (k < argv.length && npmFlagWidens(argv, k + 1)) {
     // Flags after the command word are npm's own: widen, and still dispatch the command word.
     widenAll(ctx);
@@ -14933,7 +14957,7 @@ function npmExec(ctx: Ctx, argv: string[], from: number, ex: number): void {
   }
   // The command word is a file the run executes, so it is read itself, inert path or not.
   if (k < argv.length && localEntry(argv[k]!)) closeUnknownRunner(ctx, argv, k);
-  const inner = argv.slice(k).map((a) => reQuote(ctx, a)).join(" ");
+  const inner = (afterDashes ? argv.slice(k) : dropNpmQuiet(argv.slice(k))).map((a) => reQuote(ctx, a)).join(" ");
   if (ctx.depth >= DEPTH) {
     ctx.widenInert = true;
     widenAll(ctx);

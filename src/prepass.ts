@@ -4,7 +4,7 @@
 
 import { dependencySignals, isNpmManifest } from "./dependency-signals.ts";
 import { ecosystemSignals } from "./ecosystem-signals.ts";
-import { installView, otherInstallEntry, prepareInert } from "./install-closure.ts";
+import { installView, otherInstallEntry, prepareInert, runsRejected } from "./install-closure.ts";
 
 export type FileMap = Map<string, Uint8Array>;
 export type Ecosystem = "npm" | "pypi";
@@ -403,6 +403,8 @@ function referencedScripts(argv: string[], scripts: Record<string, unknown>): st
   }
   if (bin === "run-s" || bin === "run-p" || bin === "npm-run-all") {
     i++;
+    // npm-run-all rejects -q and --quiet before any task starts: no name on the line runs.
+    if (runsRejected(argv, i)) return [];
     const keys = Object.keys(scripts);
     const pool = keys.length > STAR_KEY_MAX ? keys.slice(0, STAR_KEY_MAX) : keys;
     for (; i < argv.length; i++) {
