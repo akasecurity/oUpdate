@@ -2,6 +2,7 @@
 // Only the bytes of the addon change between the two releases unless a row says otherwise, so a hold shows the addon was read.
 import { describe, expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { allowFaults } from "./fault-guard.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const holds = (old: FileMap, now: FileMap) => prepass("npm", old, now).hard.some((s) => s.kind === "install-script");
@@ -42,6 +43,30 @@ const LOADERS: Record<string, string> = {
 };
 const SHAPES: Shape[] = ["requires", "dirs", "and"];
 const LENGTHS = [1, 10, 59, 60, 61, 62, 63];
+
+// First in the file: placed after the other rows the 300 KB row stayed green on the mutant, so it runs before them.
+describe("a long text beside a loader call is read in linear time", () => {
+  // Fails on: the comma-form regex in loadsLoader, which without a lookbehind restarts at every character of an identifier run (4x per doubling: 3 s at 80 KB, a minute at 300 KB).
+  test("a 300 KB identifier run beside a loader call finishes fast", () => {
+    allowFaults();
+    const loader = `import { createRequire } from "node:module";\n${"a".repeat(300_000)}\nfoo("bindings");\n`;
+    const a = release("1.0.0", 2, "requires", loader, "docs/note.txt");
+    const b = release("1.0.1", 2, "requires", loader, "docs/note.txt");
+    const t = performance.now();
+    holds(a, b);
+    expect(performance.now() - t).toBeLessThan(5000);
+  });
+  // Measured, not a fix: many nested createRequire( calls read through argsOf must not be quadratic.
+  test("20000 nested createRequire( calls finish fast", () => {
+    allowFaults();
+    const loader = `${"createRequire(".repeat(20_000)}x${")".repeat(20_000)}\nfoo("bindings");\n`;
+    const a = release("1.0.0", 2, "requires", loader, "docs/note.txt");
+    const b = release("1.0.1", 2, "requires", loader, "docs/note.txt");
+    const t = performance.now();
+    holds(a, b);
+    expect(performance.now() - t).toBeLessThan(20000);
+  });
+});
 
 describe("a loader call reaches the compiled addon, at every chain length", () => {
   // Fails on: followLoaders, called from scanJs, which adds the files of build/Release and prebuilds when a script loads either module.
@@ -172,4 +197,64 @@ describe("directory names match in any case", () => {
   // Fails on: loaderFile, which lowercases each directory name before it tests the list.
   for (const f of ["build/release/x.node", "Build/Release/x.node", "Prebuilds/linux-x64/a.node", "build/DEBUG/x.node", "Lib/Binding/x.node", "lib/BINDING/node-v108/x.node", "Compiled/18.0.0/linux/x64/x.node", "Addon-Build/release/install-root/x.node"])
     test(`held: a changed ${f}`, () => expect(held(3, "requires", BIND, f, { [f]: "bin" })).toBe(true));
+});
+
+describe("a call on a name bound to createRequire(...) or to require reaches the addon", () => {
+  // Fails on: loadsLoader, which tests the call sites of the names loaderNames finds (bound to require or to a createRequire(...) result) and a call on createRequire(...) itself.
+  // Rows marked (widening) are also held by the widening of an unresolved createRequire or a require handed on as a value: they stay as controls and do not show loadsLoader.
+  const forms: Record<string, string> = {
+    "createRequire(...)(bindings) (widening)": `import { createRequire } from "node:module";\ncreateRequire(import.meta.url)("bindings")("addon");\n`,
+    "createRequire(...)(node-gyp-build) (widening)": `import { createRequire } from "node:module";\ncreateRequire(import.meta.url)("node-gyp-build")(import.meta.dirname);\n`,
+    "const r = require (widening)": `const r = require;\nr("bindings")("addon");\n`,
+    "const r = module.require (widening)": `const r = module.require;\nr('node-gyp-build')(__dirname);\n`,
+    "const $r = createRequire(...)": `const $r = createRequire(import.meta.url);\n$r("bindings")("addon");\n`,
+    "const req = createRequire(...)": `import { createRequire } from "node:module";\nconst req = createRequire(import.meta.url);\nreq("bindings")("addon");\n`,
+    "module.createRequire(...)": `const m = require("module");\nconst req = m.createRequire(__filename);\nreq("bindings")("addon");\n`,
+    "renamed createRequire": `const { createRequire: cr } = require("module");\nconst req = cr(__filename);\nreq("bindings")("addon");\n`,
+    "ternary": `const req = cond ? createRequire(a) : other;\nreq("bindings")("addon");\n`,
+    "comment after =": `const req = /* the loader */ createRequire(__filename);\nreq("bindings")("addon");\n`,
+    "(0, createRequire)(url)": `const req = (0, createRequire)(__filename);\nreq("bindings")("addon");\n`,
+  };
+  for (const [name, loader] of Object.entries(forms))
+    for (const shape of SHAPES) for (const n of [1, 3, 60, 64]) test(`held: ${name}, ${shape}, ${n} files`, () => expect(held(n, shape, loader)).toBe(true));
+  test("not held: a name bound to something else calls bindings", () => expect(held(3, "requires", `const r = (x) => x;\nr("bindings");\n`, "docs/note.txt")).toBe(false));
+  // Fails on: loadsLoader, which must read a text of 100000 aliases in one pass (a regex built from the names backtracks over all of them at each call).
+  test("100000 aliases of require finish fast", () => {
+    allowFaults(); // other readers of the scan fault on a text this size; the time bound is on the whole pass
+    const loader = `${Array.from({ length: 100_000 }, (_, i) => `a${i}=require;`).join("")}\nfoo("bindings");\n`;
+    const a = release("1.0.0", 2, "requires", loader, "docs/note.txt");
+    const b = release("1.0.1", 2, "requires", loader, "docs/note.txt");
+    const t = performance.now();
+    holds(a, b);
+    expect(performance.now() - t).toBeLessThan(20000);
+  });
+});
+
+describe("the pkg-prebuilds and node-pre-gyp loaders read the directories they search", () => {
+  // Fails on: LOADER_MODULE, which names neither pkg-prebuilds nor the pre-binding subpath of node-pre-gyp.
+  const loaders: Record<string, string> = {
+    "pkg-prebuilds": `const load = require("pkg-prebuilds");\nload(__dirname, {});\n`,
+    "pkg-prebuilds/bindings": `import load from "pkg-prebuilds/bindings";\nload(__dirname, {});\n`,
+    "@mapbox/node-pre-gyp": `const b = require("@mapbox/node-pre-gyp");\nrequire(b.find(__dirname));\n`,
+    "node-pre-gyp": `const b = require('node-pre-gyp');\nrequire(b.find(__dirname));\n`,
+    "@mapbox/node-pre-gyp/lib/pre-binding": `require("@mapbox/node-pre-gyp/lib/pre-binding");\n`,
+    "node-pre-gyp/lib/pre-binding.js": `require("node-pre-gyp/lib/pre-binding.js");\n`,
+    "node-pre-gyp/lib/node-pre-gyp.js": `require("node-pre-gyp/lib/node-pre-gyp.js");\n`,
+    "pkg-prebuilds/bindings.js": `require("pkg-prebuilds/bindings.js");\n`,
+  };
+  for (const [name, loader] of Object.entries(loaders))
+    for (const f of ["prebuilds/linux-x64/pkg.node", "lib/binding/napi-v3/pkg.node", "build/stage/1.0.0/pkg.node"])
+      test(`held: ${name}, a changed ${f}`, () => expect(held(3, "requires", loader, f, { [f]: "bin" })).toBe(true));
+  test("not held: a longer module name is no loader", () => expect(held(3, "requires", `require("pkg-prebuilds-extra")("a");\n`)).toBe(false));
+});
+
+describe("the scan cap skip belongs to the key followLoaders adds, not to what that key reaches", () => {
+  // Fails on: scanAdded, whose cap skip must not stay on while a script reached through a directory named like an addon (a.node/package.json) scans.
+  const files = {
+    "build/Release/a.node": "bin",
+    "build/Release/a.node/package.json": JSON.stringify({ main: "m.js" }),
+    "build/Release/a.node/m.js": `require("./lib.dll");\n`,
+    "build/Release/a.node/lib.dll": "bin",
+  };
+  test("held: a script behind an addon-named directory that reaches a library at 63 files", () => expect(held(63, "and", BIND, "docs/note.txt", files)).toBe(true));
 });
