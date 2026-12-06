@@ -16625,11 +16625,18 @@ function dispatchText(ctx: Ctx, cmd: string): void {
     // npm reads a flag wherever it sits before `--`, and accepts unique prefixes (`--prefi`) and joined short
     // options (`-sw`), so any flag that is not a known quiet one widens, in every position.
     // `npm exec` takes its own `-c`, `--call`, `-p` and `--package`, so it is read before the flag rule.
-    const ex = argv.findIndex((a, j) => j >= i && (a === "exec" || a === "x") && flagsOnly(argv.slice(i, j)));
-    const dd = argv.indexOf("--");
+    // `npm -- exec run-s evil` runs exec: a `--` that follows only flags is dropped (as in the corepack branch above).
+    const d0 = argv.indexOf("--", i);
+    const av = d0 >= 0 && /^(?:exec|x)$/.test(argv[d0 + 1] ?? "") && flagsOnly(argv.slice(i, d0)) ? argv.filter((_, j) => j !== d0) : argv;
+    const ex = av.findIndex((a, j) => j >= i && (a === "exec" || a === "x") && flagsOnly(av.slice(i, j)));
+    const dd = av.indexOf("--");
     if (ex >= 0 && (dd < 0 || dd > ex)) {
-      npmExec(ctx, argv, i, ex);
-      return;
+      // `npm exec cd sub` runs the cd in a child: the directory the reader is in stays.
+      const cwd = ctx.cwd;
+      npmExec(ctx, av, i, ex);
+      ctx.cwd = cwd;
+      // A dropped `--` only adds this reading: the original line goes on to the reading it had, so a changed inert file stays held.
+      if (av === argv) return;
     }
     if (npmFlagWidens(argv, i)) {
       widenAll(ctx);
