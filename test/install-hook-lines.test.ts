@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { installView } from "../src/install-closure.ts";
 
 const enc = new TextEncoder();
 const map = (f: Record<string, string>): FileMap => new Map(Object.entries(f).map(([k, v]) => [k, enc.encode(v)]));
@@ -185,6 +186,32 @@ describe("an install hook of several lines: every line the shell runs is read", 
       expect(big, `${what}: ${big.toFixed(0)} ms`).toBeLessThan(10_000);
     }
   }, 60_000);
+  test("the narrow read of a hook that widens costs a fraction of the wide read, not the same again", () => {
+    // Fails on: the shared results of shellStages and logicalLines, whose results the wide and the narrow read of installView share: unshared, the narrow read repeats the cut of the 200000-character line and the ratio is 1.7 to 2.
+    // On build the ratio was 1.69 to 1.99 before and 1.10 to 1.16 after; the bound is 1.5.
+    const f = map({ "package.json": pj({ postinstall: `x${"(".repeat(200000)}\n${P}\n${B}` }), "README.md": "a", "sub/x.js": "changed()", "other/y.js": "changed()" });
+    const med = (run: () => void) => {
+      const t: number[] = [];
+      for (let i = 0; i < 7; i++) {
+        const t0 = performance.now();
+        run();
+        t.push(performance.now() - t0);
+      }
+      return t.sort((a, b) => a - b)[3]!;
+    };
+    installView(f);
+    const wide = med(() => installView(f, { narrow: false }));
+    const both = med(() => installView(f));
+    expect(both / wide, `${wide.toFixed(0)} ms wide, ${both.toFixed(0)} ms with the narrow read`).toBeLessThan(1.5);
+  });
+  test("the lines one read shares are not carried to the next: a changed hook changes the view", () => {
+    const a = installView(map({ "package.json": pj({ postinstall: "node a.js" }), "a.js": "1", "b.js": "1" }));
+    const b = installView(map({ "package.json": pj({ postinstall: "node b.js" }), "a.js": "1", "b.js": "1" }));
+    expect(a.files).toContain("a.js");
+    expect(a.files).not.toContain("b.js");
+    expect(b.files).toContain("b.js");
+    expect(b.files).not.toContain("a.js");
+  });
   test("a here-string, # and quotes inside ${ } and $( ) in a substitution or a loose line", () => {
     expect(reads(`X=$(cat <<< hi)\n)\n${B2}\n${P}`)).toBe(true);
     expect(reads(`X=$(echo \${x:- #})\n${B2}\n${P}`)).toBe(true);
