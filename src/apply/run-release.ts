@@ -8,6 +8,7 @@ import { matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, psStartTime, wr
 import { ownerPendingOf, adoptInstalled, asUser, brewView, installedAbove, kegDirFor, failOptLink, failUnauthorized, invalidateRecord, pendingText, resume, findCheck, holdFailed, loadPending, pendingPath, readHold, runHook, savePending, type PendingCheck } from "./release-checks.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { recordPath, recordText } from "./tailscale-sweep.ts";
+import { seedWithheld } from "./helper-seeds.ts";
 import { type RunCtx, last, liveRestartPid, named, noteHelper, ownerArgvKey, ownerArgvs, waiterHolders } from "./run-ctx.ts";
 
 /** How long a release check waits for the owner waiter's lock before its check waits for a later run. */
@@ -531,7 +532,7 @@ export async function releaseChecksSection(rt: RunCtx) {
  */
 async function startDeferredWaiter(rt: RunCtx) {
   const { opts, dryRun, log, restartOpts, cfg, fs } = rt;
-  const holders = waiterHolders(restartOpts.helperRunning, rt.rcPending.values());
+  const holders = waiterHolders(restartOpts.helperRunning, rt.rcPending.values(), rt.helperWithheld);
   const heldPid = holders[0]?.pid;
   let takenHere = false;
   try {
@@ -559,7 +560,12 @@ async function startDeferredWaiter(rt: RunCtx) {
     // Counted on each helper's record, as after is: a helper stuck for ever holds the waiter WAITER_WITHHELD_RUNS runs, not every run.
     for (const h of holders) {
       // Only a record whose check is still configured: a dropped check's record is removed under the sweep lock, and a save here would write it back.
-      if (!h.record || !findCheck(cfg.releaseChecks, h.record.formula)) continue;
+      // A helper no record keeps is counted with its seed (saved as the step ends).
+      if (!h.record) {
+        rt.helperWithheld.set(h.key, { pid: h.pid, n: seedWithheld(rt.helperWithheld, h.key, h.pid) + 1 });
+        continue;
+      }
+      if (!findCheck(cfg.releaseChecks, h.record.formula)) continue;
       h.record.waiterWithheld = (h.record.waiterWithheld ?? 0) + 1;
       await savePending(rt.rcEnv, h.record);
     }

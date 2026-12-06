@@ -858,6 +858,34 @@ describe("release checks: owners (custom launchd labels)", () => {
       }
     }, 20_000);
   }
+  test("a root helper kept only in the seed file holds an unrelated owner's waiter for WAITER_WITHHELD_RUNS runs, then the waiter starts", async () => {
+    // Fails on: the count written in startDeferredWaiter for a holder with no record (run-release.ts): the waiter would never start while the helper lives.
+    const WAITER = ["/brew/bin/bun", "/app.test/src/cli.ts", "host", "--stale-owners-waiter", "--config", "/conf.test/config.json"];
+    const child = Bun.spawn(["/bin/sleep", "120"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      const d = daemon();
+      const guiOther = "gui/501 = {\n\tservices = {\n\t\t      66      - \torg.example.serving\n\t}\n}\n";
+      const started = psStartTime(child.pid);
+      expect(started).toBeDefined();
+      let files: Record<string, string> = { "/state.test/helper-seeds.json": JSON.stringify({ other: { pid: child.pid, started } }) };
+      const ran: boolean[] = [];
+      for (let run = 1; run <= 6; run++) {
+        const r = await rcRun({
+          cfg: { ...OWNED, staleOwners: [{ match: "org.example.serv*", probe: ["/opt/svc.test/idle"] }] }, cfgArgv: WAITER, onFs: d.onFs, candidate: "1.2.0",
+          script: { lsof: [`${LSOF_HEAD}bun 66 u txt REG 1,4 1 2 /brew/Cellar/bun/1.0_old/bin/bun\n`], ps: { "66": { comm: "bun", command: "bun serve.ts", ppid: "1" } } },
+          files,
+          answer: async (line, argv) => (line === "launchctl print gui/501" ? { rc: 0, out: guiOther, err: "" } : d.answer(line, argv)),
+        });
+        ran.push(r.spawned.some((s) => s.join(" ") === WAITER.join(" ")));
+        files = Object.fromEntries([...r.files.entries()].map(([k, v]) => [k, typeof v === "string" ? v : new TextDecoder().decode(v as Uint8Array)]));
+      }
+      expect(ran.slice(0, 3)).toEqual([false, false, false]);
+      expect(ran.slice(3).some(Boolean)).toBe(true);
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  }, 60_000);
   test("a root helper recorded across runs holds an unrelated owner's waiter for AFTER_WITHHELD_RUNS runs, then the waiter starts", async () => {
     // Fails on: the waiter gate in startDeferredWaiter (run-release.ts), which defers on any live recorded helper with no count: the waiter would never start while the helper lives.
     const HELPER = "/usr/local/sbin/helper.test";

@@ -897,13 +897,13 @@ describe("slice 7 re-review", () => {
   describe("step 2's helper still running as root: the stale-keg step does not restart the same package again", () => {
     const HELPER = "/usr/local/sbin/helper.test";
     const lsof = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\ngood-a 77 u txt REG 1,4 1 2 /brew/Cellar/good-a/1.0/bin/good-a\n";
-    const probe = async (byLaunchdPid: boolean) => {
+    const probe = async (byLaunchdPid: boolean, keep?: { child: { pid: number }; files?: Record<string, string> }) => {
       // A live process in its own group stands for the root helper that outlived its bound.
-      const child = Bun.spawn(["/bin/sleep", "60"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+      const child = keep?.child ?? Bun.spawn(["/bin/sleep", "60"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
       try {
         const h = fakeHost({
           formulas: "good-a", verbose: "good-a (1.0) < 1.1", formulaTaps: { "good-a": "homebrew/core" }, dirs: ["/brew/Cellar"], lsof: [lsof], ps: { "77": { comm: "good-a", ppid: "1" } },
-          files: { "/Library/LaunchDaemons/sh.brew.good-a.plist": "", [HELPER]: "" },
+          files: { "/Library/LaunchDaemons/sh.brew.good-a.plist": "", [HELPER]: "", ...keep?.files },
         });
         const listDir = h.fs.listDir;
         h.fs.listDir = async (d) => (d === "/Library/LaunchDaemons" ? ["sh.brew.good-a.plist"] : listDir(d));
@@ -920,12 +920,31 @@ describe("slice 7 re-review", () => {
           return h.exec(argv, o);
         };
         const res = await applyHost(testConfig({ npm: null, restartHelper: { path: HELPER, packages: ["good-a"] } }), exec, h.fs, { dryRun: false, reviewer: scripted([], "APPROVE").r, typeB: fakeTypeB(0).typeB, now: new Date(2026, 9, 22, 7, 0) });
-        return { res, calls: h.calls, pid: child.pid };
+        return { res, calls: h.calls, pid: child.pid, files: h.files };
+      } finally {
+        if (!keep) {
+          (child as ReturnType<typeof Bun.spawn>).kill("SIGKILL");
+          await (child as ReturnType<typeof Bun.spawn>).exited;
+        }
+      }
+    };
+    test("a helper of a package with no pending record is kept in a file: the next run does not start a second one", async () => {
+      // Fails on: the saveHelperSeeds call after each step (run.ts keepHelpers): run 2 then runs the helper again beside the one still going.
+      const child = Bun.spawn(["/bin/sleep", "60"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+      try {
+        const first = await probe(true, { child });
+        const seed = first.files.get("/state.test/helper-seeds.json");
+        expect(JSON.parse(seed ?? "{}")["good-a"].pid).toBe(child.pid);
+        const second = await probe(true, { child, files: { "/state.test/helper-seeds.json": seed! } });
+        expect(second.calls.filter((c) => c.includes(HELPER))).toEqual([]);
+        // The same run without the file starts one: the hold above is the file's.
+        const bare = await probe(true, { child });
+        expect(bare.calls.filter((c) => c.includes(HELPER))).toEqual([`sudo -n ${HELPER} good-a`]);
       } finally {
         child.kill("SIGKILL");
         await child.exited;
       }
-    };
+    }, 30_000);
     test("the stale daemon found by its launchd pid: no kickstart while the helper runs", async () => {
       // Mutant caught: helperRunning not carried from step 2 to the stale-keg step (it then ran `sudo -n launchctl kickstart -k system/sh.brew.good-a`).
       const r = await probe(true);
