@@ -7,6 +7,7 @@ import type { Exec } from "../../src/apply/exec.ts";
 import type { ApplyFs } from "../../src/apply/fs.ts";
 import { LSOF_STREAM_BYTES, isStopping, killLive, realExec, resetStopping, runStopTasks } from "../../src/apply/exec.ts";
 import { applyHost } from "../../src/apply/run.ts";
+import { psStartTime } from "../../src/apply/owner-waiter.ts";
 import { fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
 import { execFile } from "node:child_process";
@@ -857,6 +858,41 @@ describe("release checks: owners (custom launchd labels)", () => {
       }
     }, 20_000);
   }
+  test("a root helper recorded across runs holds an unrelated owner's waiter for AFTER_WITHHELD_RUNS runs, then the waiter starts", async () => {
+    // Fails on: the waiter gate in startDeferredWaiter (run-release.ts), which defers on any live recorded helper with no count: the waiter would never start while the helper lives.
+    const HELPER = "/usr/local/sbin/helper.test";
+    const WAITER = ["/brew/bin/bun", "/app.test/src/cli.ts", "host", "--stale-owners-waiter", "--config", "/conf.test/config.json"];
+    const child = Bun.spawn(["/bin/sleep", "120"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      const d = daemon();
+      const guiOther = "gui/501 = {\n\tservices = {\n\t\t      66      - \torg.example.serving\n\t}\n}\n";
+      let files: Record<string, string> = { "/Library/LaunchDaemons/sh.brew.gadget.plist": "", [HELPER]: "" };
+      const started: boolean[] = [];
+      const counts: (number | undefined)[] = [];
+      for (let run = 1; run <= 6; run++) {
+        const r = await rcRun({
+          cfg: { ...OWNED, restartHelper: { path: HELPER, packages: ["gadget"] }, staleOwners: [{ match: "org.example.serv*", probe: ["/opt/svc.test/idle"] }] }, cfgArgv: WAITER, onFs: d.onFs,
+          script: { lsof: [`${LSOF_HEAD}bun 66 u txt REG 1,4 1 2 /brew/Cellar/bun/1.0_old/bin/bun\n`], ps: { "66": { comm: "bun", command: "bun serve.ts", ppid: "1" } } },
+          files,
+          answer: async (line, argv) => {
+            if (line === `sudo -n ${HELPER} gadget`) return { rc: 143, out: "", err: "", timedOut: true, pid: child.pid };
+            if (line === "launchctl print gui/501") return { rc: 0, out: guiOther, err: "" };
+            return d.answer(line, argv);
+          },
+        });
+        started.push(r.spawned.some((s) => s.join(" ") === WAITER.join(" ")));
+        counts.push(r.files.has(PENDING) ? JSON.parse(r.files.get(PENDING)!).waiterWithheld : undefined);
+        files = Object.fromEntries([...r.files.entries()].map(([k, v]) => [k, typeof v === "string" ? v : new TextDecoder().decode(v as Uint8Array)]));
+      }
+      // The helper lives through every run: the waiter is withheld in the first runs, then starts, and a later run does not withhold it again.
+      expect(started.slice(0, 3)).toEqual([false, false, false]);
+      expect(started.slice(3).some(Boolean)).toBe(true);
+      expect(counts.slice(0, 3)).toEqual([1, 2, 3]);
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  }, 60_000);
   test("a stop signal while step 2's helper still runs as root: the stop path does not run after (the host stays out of rotation), after stays owed on the record", async () => {
     // Mutant caught: oweAfter running after without checking the root restart process (the host back in rotation while it runs).
     const HELPER = "/usr/local/sbin/helper.test";
@@ -1577,6 +1613,29 @@ describe("release checks: review round 6 (2eeb039)", () => {
     expect(saved.helperPid).toBeGreaterThan(1);
     expect(typeof saved.helperStarted).toBe("string");
     expect(saved.helperStarted.length).toBeGreaterThan(0);
+  }, 20_000);
+  test("a dropped check's record with a live helper holds the waiter this run, and is not written back after its removal", async () => {
+    // Fails on: the `findCheck` filter in startDeferredWaiter's count (run-release.ts): the removed record would be saved again, outside the sweep lock.
+    const HELPER = "/usr/local/sbin/helper.test";
+    const WAITER = ["/brew/bin/bun", "/app.test/src/cli.ts", "host", "--stale-owners-waiter", "--config", "/conf.test/config.json"];
+    const child = Bun.spawn(["/bin/sleep", "60"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      const guiOther = "gui/501 = {\n\tservices = {\n\t\t      66      - \torg.example.serving\n\t}\n}\n";
+      const record = { ...waited(0), ended: true, after: "run", helperPid: child.pid, helperStarted: psStartTime(child.pid) };
+      const r = await rcRun({
+        cfg: { releaseChecks: [], staleOwners: [{ match: "org.example.serv*", probe: ["/opt/svc.test/idle"] }] }, cfgArgv: WAITER,
+        script: { lsof: [`${LSOF_HEAD}bun 66 u txt REG 1,4 1 2 /brew/Cellar/bun/1.0_old/bin/bun\n`], ps: { "66": { comm: "bun", command: "bun serve.ts", ppid: "1" } } },
+        files: { [PENDING]: `${JSON.stringify(record)}\n`, "/Library/LaunchDaemons/sh.brew.gadget.plist": "", [HELPER]: "" },
+        answer: async (line) => (line === "launchctl print gui/501" ? { rc: 0, out: guiOther, err: "" } : undefined),
+      });
+      // The helper still holds the waiter this run, and the dropped record stays dropped.
+      expect(r.spawned.some((s) => s.join(" ") === WAITER.join(" "))).toBe(false);
+      expect(r.res.log.some((l) => l.includes("owner restart waiter not started") && l.includes("still running as root"))).toBe(true);
+      expect(r.files.has(PENDING)).toBe(false);
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
   }, 20_000);
   /** A fresh upgrade of gadget whose old keg (pid 78, plist-named job) the stale-keg step restarts through a root helper that hangs; `helper` answers its calls in order. */
   const routeRun = async (o: { plist: string; helper: (n: number, pid: number) => { rc: number; timedOut?: boolean; pid?: number }; timeoutPrefix?: boolean }) => {
