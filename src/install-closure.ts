@@ -16600,6 +16600,13 @@ function dispatchText(ctx: Ctx, cmd: string): void {
     dispatchSh(ctx, argv, i);
     return;
   }
+  // `corepack npm exec run-s evil` runs the command after exec as `npm exec run-s evil` does: it is dispatched too. The run goes on to the
+  // unknown-runner reading below, as it did, so nothing it held before is released.
+  if (bin === "corepack" && runnerName(argv[i] ?? "") === "npm" && ctx.depth < DEPTH) {
+    const ex = argv.findIndex((a, j) => j > i && (a === "exec" || a === "x") && flagsOnly(argv.slice(i + 1, j)));
+    const dd = argv.indexOf("--");
+    if (ex >= 0 && (dd < 0 || dd > ex)) npmExec(ctx, argv, i + 1, ex);
+  }
   if (bin === "npm") {
     // Every argument before a bare `--` is checked, so a flag value cannot hide a later workspace flag.
     // npm reads a flag wherever it sits before `--`, and accepts unique prefixes (`--prefi`) and joined short
