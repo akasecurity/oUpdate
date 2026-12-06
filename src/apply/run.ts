@@ -58,7 +58,8 @@ import { brewSection, casksSection, appBundlesSection, cleanup, gkEnv } from "./
 import { releaseChecksSection } from "./run-release.ts";
 import { sweepLockPath } from "./tailscale-sweep.ts";
 import { claudeCodeStep, finishRun, npmStep, postUpgradeChecks, staleKegStep } from "./run-steps.ts";
-import { PhaseTimeout, last, liveRestartPid, makeNotify, ownerArgvs, newBrewState, seedHelpers, type ApplyOptions, type ApplyResult, type RunCtx, type RunState } from "./run-ctx.ts";
+import { loadHelperSeeds, saveHelperSeeds, type SeedWithheld } from "./helper-seeds.ts";
+import { PhaseTimeout, last, liveRestartPid, makeNotify, ownerArgvs, newBrewState, PKG_NAME, seedHelpers, type ApplyOptions, type ApplyResult, type RunCtx, type RunState } from "./run-ctx.ts";
 export { runsUnderBrewBun, holdRunningBun, named, makeNotify } from "./run-ctx.ts";
 export type { GkOps, ApplyOptions, ApplyResult } from "./run-ctx.ts";
 
@@ -190,6 +191,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const ownerHanded = new Map<string, string>();
   // Packages whose restart helper was still running as root after its bound (package → pid): no later step restarts them again this run.
   const helperRunning = new Map<string, number>();
+  const helperWithheld: SeedWithheld = new Map();
   let phase: "brew" | "npm" = "brew";
   const x: Exec = async (argv, o = {}) => {
     const env = argv[0] === cfg.brew ? { HOMEBREW_NO_AUTO_UPDATE: "1", ...o.env } : o.env;
@@ -229,6 +231,18 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
         log.push(`  ${label}: aborted (${e instanceof Error ? e.message : String(e)}) — ${name} phase FAILED (${token})`);
       }
       log.push(`phase ${name}: ${label} did not complete — continuing`);
+    }
+    await keepHelpers();
+  };
+  // A restart helper still running as root for a package with no pending record is written down as each step ends, so the next run
+  // holds that package too (a package with a pending record carries its helper on the record). Never in a dry run.
+  const helperSeedFile = join(cfg.stateDir, "helper-seeds.json");
+  const keepHelpers = async () => {
+    if (dryRun) return;
+    try {
+      await saveHelperSeeds(fs, helperSeedFile, helperRunning, psStartTime, (key) => !PKG_NAME.test(key) || [...rcPending.keys()].some((f) => last(f) === key), helperWithheld);
+    } catch (e) {
+      log.push(`  WARNING: could not write ${helperSeedFile} (${e instanceof Error ? e.message : "error"})`);
     }
   };
 
@@ -331,6 +345,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   if (sweepLock.held === false) for (const k of [...rcPending.keys()]) if (findCheck(cfg.releaseChecks, k)?.builtin) rcPending.delete(k);
   // A restart helper an earlier run left running as root (its record names the pid and start time): held for this run too.
   seedHelpers(rcPending.values(), helperRunning, psStartTime);
+  await loadHelperSeeds(fs, helperSeedFile, helperRunning, psStartTime, helperWithheld, log).catch((e) => log.push(`  WARNING: ${helperSeedFile} not read (${e instanceof Error ? e.message : "error"})`));
   const rcThisRun = new Set<string>();
   const rcUnchecked = new Map<string, { owners: string[]; name: string; ran?: boolean }>();
   const rcJobs = new Map<string, QueuedOwner[]>();
@@ -440,7 +455,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const rt: RunCtx = {
     opts, cfg, fs, exec, dryRun, now, host, r, tb, log, stamp, b, brewHeld, brewHeldBase, record, x, notify, step, tbEnv, tbOpts, brewFailed, quarantined, installEnv,
     rcEnv, rcPending, rcBroken, rcThisRun, rcUnchecked, rcJobs, rcRemovedJobs, rcReadFailed, mergeOwners, rcStopOff, stoppingNow, afterOwed, oweAfter, expectedKeg, retiredFor, gatedOutdated, sweepGated, sweepLock,
-    ownerLock, clock, restartOpts, waiterEnv, kegEnv, ownerHanded, helperRunning, track, recoverTo, releaseRacks, npmFailed, st,
+    ownerLock, clock, restartOpts, waiterEnv, kegEnv, ownerHanded, helperRunning, helperWithheld, track, recoverTo, releaseRacks, npmFailed, st,
   };
 
   // ── pre-flight, report only and only in a dry run (preflight.ts): a real run never probes or refuses ──

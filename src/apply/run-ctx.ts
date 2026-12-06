@@ -7,6 +7,7 @@ import type { AppNet } from "./appbundle.ts";
 import type { Reviewer } from "../review.ts";
 import type { ApplyConfig } from "./config.ts";
 import { groupAlive, type Exec } from "./exec.ts";
+import { seedWithheld, type SeedWithheld } from "./helper-seeds.ts";
 import type { ApplyFs } from "./fs.ts";
 import type { KegEnv } from "./kegs.ts";
 import type { GkPrior } from "./gatekeeper.ts";
@@ -120,14 +121,16 @@ export const WAITER_WITHHELD_RUNS = 3;
  * keeps: one that hung in this run, held for this run only). A helper whose record has held the waiter WAITER_WITHHELD_RUNS runs holds it no more.
  * Under-inclusion is the danger: a helper that really runs holds the waiter until the count is reached.
  */
-export const waiterHolders = (running: ReadonlyMap<string, number> | undefined, records: Iterable<PendingCheck>): { pid: number; record?: PendingCheck }[] => {
+export const waiterHolders = (running: ReadonlyMap<string, number> | undefined, records: Iterable<PendingCheck>, seedCounts?: SeedWithheld): { key: string; pid: number; record?: PendingCheck }[] => {
   const all = [...records];
-  const out: { pid: number; record?: PendingCheck }[] = [];
+  const out: { key: string; pid: number; record?: PendingCheck }[] = [];
   for (const [key, pid] of running ?? []) {
     if (!groupAlive(pid)) continue;
     const record = all.find((p) => last(p.formula) === key && p.helperPid === pid);
     if (record && (record.waiterWithheld ?? 0) >= WAITER_WITHHELD_RUNS) continue;
-    out.push({ pid, ...(record ? { record } : {}) });
+    // A helper only the seed file keeps is counted there, the same way.
+    if (!record && seedWithheld(seedCounts, key, pid) >= WAITER_WITHHELD_RUNS) continue;
+    out.push({ key, pid, ...(record ? { record } : {}) });
   }
   return out;
 };
@@ -352,6 +355,8 @@ export interface RunCtx {
   ownerHanded: Map<string, string>;
   /** Packages whose restart helper still ran after its bound (package → pid). */
   helperRunning: Map<string, number>;
+  /** Runs each helper that only the seed file keeps has held the owner restart waiter (counted in startDeferredWaiter, saved with the seed). */
+  helperWithheld: SeedWithheld;
   /** Stuck tracking for a lane: the packages pending for the configured number of runs, undefined when the state is unreadable. */
   track: (lane: string, pending: string[]) => string[] | undefined;
   recoverTo: (p: PendingCheck, said: string) => Promise<void>;

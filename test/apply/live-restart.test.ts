@@ -1,6 +1,7 @@
 // liveRestartPid: which root restart process still running holds a release check's owner restarts, its after and the stop path's after.
 import { describe, expect, test } from "bun:test";
 import { liveRestartPid, noteHelper, ownerArgvKey, ownerArgvs, seedHelpers, waiterHolders, WAITER_WITHHELD_RUNS } from "../../src/apply/run-ctx.ts";
+import { loadHelperSeeds, saveHelperSeeds, type SeedFs, type SeedWithheld } from "../../src/apply/helper-seeds.ts";
 import type { PendingCheck } from "../../src/apply/release-checks.ts";
 
 const ARGV = ["/usr/bin/sudo", "-n", "/usr/local/sbin/restart-helper", "svc"];
@@ -196,3 +197,126 @@ describe("waiterHolders", () => {
     }
   });
 });
+
+describe("helper seeds: a helper of a package with no pending record, kept between runs", () => {
+  const FILE = "/state/helper-seeds.json";
+  const memory = (init: Record<string, string> = {}) => {
+    const files = new Map(Object.entries(init));
+    const fs: SeedFs = {
+      exists: async (p) => files.has(p),
+      readFile: async (p) => files.get(p),
+      writeFile: async (p, t) => void files.set(p, t),
+      remove: async (p) => void files.delete(p),
+    };
+    return { files, fs };
+  };
+  const never = () => false;
+  test("saved with its start time, then loaded by the next run's map", async () => {
+    // Fails on: the `running.set` of loadHelperSeeds (helper-seeds.ts): the next run would start a second helper.
+    const c = await child();
+    try {
+      const m = memory();
+      expect(await saveHelperSeeds(m.fs, FILE, new Map([["gadget", c.pid]]), () => START, never)).toBe(true);
+      expect(JSON.parse(m.files.get(FILE)!)).toEqual({ gadget: { pid: c.pid, started: START } });
+      const next = new Map<string, number>();
+      await loadHelperSeeds(m.fs, FILE, next, () => START);
+      expect(next.get("gadget")).toBe(c.pid);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("a reused pid (another start time) holds nothing", async () => {
+    // Fails on: the start time comparison in loadHelperSeeds (`now === s.started`).
+    const c = await child();
+    try {
+      const m = memory({ [FILE]: JSON.stringify({ gadget: { pid: c.pid, started: START } }) });
+      const next = new Map<string, number>();
+      await loadHelperSeeds(m.fs, FILE, next, () => "Sun Dec  6 01:00:00 2026");
+      expect(next.size).toBe(0);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("a package whose pending record carries its helper, and a helper that has ended, are not saved; the file goes when none is left", async () => {
+    // Fails on: the `covered(key)` and `groupAlive(pid)` skips of saveHelperSeeds, and the remove of an empty file.
+    const live = await child();
+    const dead = await child();
+    dead.kill("SIGKILL");
+    await dead.exited;
+    try {
+      const m = memory({ [FILE]: JSON.stringify({ old: { pid: dead.pid, started: START } }) });
+      await saveHelperSeeds(m.fs, FILE, new Map([["gadget", live.pid], ["covered", live.pid], ["gone", dead.pid]]), () => START, (k) => k === "covered");
+      expect(Object.keys(JSON.parse(m.files.get(FILE)!))).toEqual(["gadget"]);
+      await saveHelperSeeds(m.fs, FILE, new Map([["gone", dead.pid]]), () => START, never);
+      expect(m.files.has(FILE)).toBe(false);
+    } finally {
+      live.kill("SIGKILL");
+      await live.exited;
+    }
+  });
+  test("an alive helper whose start time cannot be read keeps the entry the file has", async () => {
+    // Fails on: the `had[key]?.pid === pid` keep in saveHelperSeeds.
+    const c = await child();
+    try {
+      const m = memory({ [FILE]: JSON.stringify({ gadget: { pid: c.pid, started: START } }) });
+      expect(await saveHelperSeeds(m.fs, FILE, new Map([["gadget", c.pid]]), () => undefined, never)).toBe(false);
+      expect(JSON.parse(m.files.get(FILE)!).gadget.started).toBe(START);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("a seed-only helper holds the waiter for WAITER_WITHHELD_RUNS counted runs, then no more; a new pid starts again", async () => {
+    // Fails on: the `seedWithheld(...) >= WAITER_WITHHELD_RUNS` skip in waiterHolders (a hung seed-only helper would hold the waiter every run), and on the pid match in seedWithheld.
+    const c = await child();
+    try {
+      const running = new Map([["gadget", c.pid]]);
+      for (const n of [0, 1, WAITER_WITHHELD_RUNS - 1]) expect(waiterHolders(running, [], new Map([["gadget", { pid: c.pid, n }]])).map((h) => h.pid)).toEqual([c.pid]);
+      expect(waiterHolders(running, [], new Map([["gadget", { pid: c.pid, n: WAITER_WITHHELD_RUNS }]]))).toEqual([]);
+      expect(waiterHolders(running, [], new Map([["gadget", { pid: c.pid + 1, n: WAITER_WITHHELD_RUNS }]])).map((h) => h.pid)).toEqual([c.pid]);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("the count is saved with the seed and loaded back for the same process only", async () => {
+    // Fails on: the `withheld` written by saveHelperSeeds and read by loadHelperSeeds (the count would restart at 0 every run).
+    const c = await child();
+    try {
+      const m = memory();
+      await saveHelperSeeds(m.fs, FILE, new Map([["gadget", c.pid]]), () => START, never, new Map([["gadget", { pid: c.pid, n: 2 }]]));
+      expect(JSON.parse(m.files.get(FILE)!).gadget.withheld).toBe(2);
+      const counts: SeedWithheld = new Map();
+      await loadHelperSeeds(m.fs, FILE, new Map(), () => START, counts);
+      expect(counts.get("gadget")).toEqual({ pid: c.pid, n: 2 });
+      // Another process under the same key: the old count is not its count.
+      await saveHelperSeeds(m.fs, FILE, new Map([["gadget", c.pid]]), () => START, never, new Map([["gadget", { pid: c.pid + 1, n: 2 }]]));
+      expect(JSON.parse(m.files.get(FILE)!).gadget.withheld).toBeUndefined();
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("an unreadable file is named in the log and replaced by the next save, or removed when nothing is left", async () => {
+    // Fails on: the log line in loadHelperSeeds, and the `parsed !== undefined` keep-as-is in saveHelperSeeds (the file stayed garbage for ever).
+    const c = await child();
+    try {
+      const m = memory({ [FILE]: "{not json" });
+      const log: string[] = [];
+      await loadHelperSeeds(m.fs, FILE, new Map(), () => START, undefined, log);
+      expect(log.length).toBe(1);
+      expect(log[0]).toContain(FILE);
+      expect(await saveHelperSeeds(m.fs, FILE, new Map([["gadget", c.pid]]), () => START, never)).toBe(true);
+      expect(JSON.parse(m.files.get(FILE)!)).toEqual({ gadget: { pid: c.pid, started: START } });
+      const gone = memory({ [FILE]: "{not json" });
+      await saveHelperSeeds(gone.fs, FILE, new Map(), () => START, never);
+      expect(gone.files.has(FILE)).toBe(false);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+});
+
