@@ -44,3 +44,18 @@ describe("the lines waiting for a replay never pass the cap", () => {
   test("the 257th waiting line is held where it is read", () => expect(run(193)).toEqual(["stage count > 256"]));
   test("a queue of 256 lines is not held before the line that follows", () => expect(run(192)).toEqual(["stage count: 71 substitution texts > 64"]));
 });
+
+describe("a hold met while a stage's waiting lines are collected keeps its reason", () => {
+  const line = (n: number) => `sh -c 'echo $X | cat && node . # ${n}'`;
+  const subs = `echo $X ${Array.from({ length: 70 }, (_, i) => `$(echo ${i})`).join(" ")}`;
+  const many = (base: number) => Array.from({ length: 190 }, (_, i) => line(base + i)).join("; ");
+  // Fails on: the loop over sc.looseJobs in runStageJobs, which goes on to the next stage line after the full queue held the package,
+  // so the later stage's own hold (the substitution count) takes the place of the first reason.
+  // One stage line per hook. The first stage line queues about 253 waiting lines, the second pushes the queue past 256, and the third holds on its own.
+  const run = (v: string) =>
+    pkg(
+      { preinstall: "cross-env npm run a | cat", install: "cross-env npm run b | cat", postinstall: "cross-env npm run c | cat", a: many(0), b: many(1000), c: subs },
+      v,
+    );
+  test("the full queue is the reason, not the later stage's hold", () => expect(details(run("1.0.0"), run("1.0.1"))).toEqual(["stage count > 256"]));
+});
