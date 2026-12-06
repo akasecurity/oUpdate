@@ -1074,7 +1074,7 @@ describe("fifth amend: forged lines, open OSC, survivors, lows", () => {
   test("npm names get the same text-removed marker and empty-name text as brew names", async () => {
     const { t } = await run({}, { "npm outdated -g --json": { rc: 1, out: JSON.stringify({ "al\u200dpha": { current: "1", latest: "2" }, alpha: { current: "1", latest: "2" }, "\u200d": { current: "1", latest: "2" } }) } });
     expect(t).toContain("alpha (text removed) 1 → 2");
-    expect(t).toContain("<empty name> (text removed) 1 → 2");
+    expect(t).toContain("<empty name> [U+200D] (text removed) 1 → 2");
   });
   test("two names that differ only by | and ¦ are told apart", async () => {
     const { t } = await run({}, { "brew outdated --formula --verbose": { rc: 0, out: "foo|bar (1.0) < 2.0\nfoo¦bar (1.0) < 2.0\n" } });
@@ -2211,5 +2211,85 @@ describe("amend 30: an npm error line with an invisible character between the wo
       expect(t).toContain("npm globals: not checked");
       expect(r.rc).toBe(1);
     }
+  });
+});
+
+describe("readiness follow-ups: failure words, partial lists, mas 127, pin repo with a line break, blank npm text", () => {
+  const BREW = "brew outdated --formula --verbose";
+  const NPM = "npm outdated -g --json";
+  test.each([
+    ["unable", "Warning: Unable to fetch the tap"],
+    ["could not", "Warning: could not read the tap"],
+    ["cannot", "Warning: cannot reach the tap"],
+    ["not found", "Warning: tap not found"],
+    ["timed out", "Warning: the fetch timed out"],
+    ["EAI_AGAIN", "Warning: getaddrinfo EAI_AGAIN github.com"],
+  ])("brew '%s' in a Warning line next to an empty list is not benign (rc 1)", async (_n, err) => {
+    const { t, r } = await run({}, { [BREW]: { rc: 0, out: "", err } });
+    expect(t).toContain("brew formulae: not checked");
+    expect(r.rc).toBe(1);
+  });
+  test.each([
+    ["unable", "npm warn unable to reach the registry"],
+    ["timed out", "npm warn the fetch timed out"],
+    ["EAI_AGAIN", "npm warn getaddrinfo EAI_AGAIN registry.npmjs.org"],
+  ])("npm '%s' in a warn line next to {} is not benign (rc 1)", async (_n, err) => {
+    const { t, r } = await run({}, { [NPM]: { rc: 0, out: "{}", err } });
+    expect(t).toContain("npm globals: not checked");
+    expect(r.rc).toBe(1);
+  });
+  test("a plain brew Warning line next to an empty list stays quiet", async () => {
+    const { t, r } = await run({}, { [BREW]: { rc: 0, out: "", err: "Warning: a formula is deprecated" } });
+    expect(t).toContain("brew formulae outdated (0):");
+    expect(r.rc).toBe(0);
+  });
+  test("brew rows next to an Error line stay listed at rc 0, with the note that the list may be incomplete", async () => {
+    const { t, r } = await run({}, { [BREW]: { rc: 0, out: "alpha (1.0) < 2.0\n", err: "Error: could not load beta" } });
+    expect(t).toContain("alpha 1.0 → 2.0");
+    expect(t).toContain("note: brew also printed an error or text that is not a warning; the brew formulae list above may be incomplete");
+    expect(r.rc).toBe(0);
+  });
+  test("brew rows next to a plain Warning have no such note", async () => {
+    const { t } = await run({}, { [BREW]: { rc: 0, out: "alpha (1.0) < 2.0\n", err: "Warning: a formula is deprecated" } });
+    expect(t).not.toContain("may be incomplete");
+  });
+  test("npm entries next to an error line stay listed at rc 0, with the note", async () => {
+    const { t, r } = await run({}, { [NPM]: { rc: 1, out: JSON.stringify({ p: { current: "1", latest: "2" } }), err: "npm ERR! partial" } });
+    expect(t).toContain("p 1 → 2");
+    expect(t).toContain("note: npm also printed an error or text that is not a warning; the npm globals list below may be incomplete");
+    expect(r.rc).toBe(0);
+  });
+  test("mas exiting 127 with a not-found start failure or no text is not installed", async () => {
+    for (const err of ["", 'Executable not found in $PATH: "mas"', "ENOENT: no such file or directory, posix_spawn 'mas'", "sh: mas: command not found"]) {
+      const { t, r } = await run({}, { "mas outdated": { rc: 127, out: "", err } });
+      expect(t).toContain("mas: not checked — mas not installed");
+      expect(r.rc).toBe(0);
+    }
+  });
+  test("mas exiting 127 for another reason (a shim that cannot start its tool) is a failed read, rc 1", async () => {
+    const { t, r } = await run({}, { "mas outdated": { rc: 127, out: "", err: "env: node: No such file or directory" } });
+    expect(t).toContain("mas: not checked — mas outdated failed (rc 127)");
+    expect(t).not.toContain("mas not installed");
+    expect(r.rc).toBe(1);
+  });
+  test("a pins.json repo name with a line break still shows its pin", async () => {
+    const files = [{ repo: "sh\nared", path: "/r/shared/pins.json", text: JSON.stringify({ brew: { tailscale: "1.104.4: travel" } }) }];
+    const { t } = await run({ pinFiles: files });
+    expect(t).toContain("tailscale 1.104.4 → 1.106.0 | pin: pins.json (shared) |");
+  });
+  test.each([["version", { current: "\u{1D159}", latest: "2" }], ["both versions", { current: "\u{1D159}", latest: "\u{1D159}" }]])("an npm %s of only U+1D159 is a failure", async (_n, v) => {
+    const { t, r } = await run({}, { [NPM]: { rc: 1, out: JSON.stringify({ a: v }) } });
+    expect(t).toContain("npm globals: not checked");
+    expect(r.rc).toBe(1);
+  });
+  test("npm names of only blank characters show their code points, so two of them are told apart", async () => {
+    const { t } = await run({}, { [NPM]: { rc: 1, out: JSON.stringify({ "⠀": { current: "1", latest: "2" }, "⠀⠀": { current: "3", latest: "4" }, "\u{1D159}": { current: "5", latest: "6" } }) } });
+    expect(t).toContain("<empty name> [U+2800] 1 → 2");
+    expect(t).toContain("<empty name> [U+2800 U+2800] 3 → 4");
+    expect(t).toContain("<empty name> [U+1D159] 5 → 6");
+  });
+  test("a blank npm name of more than 8 characters lists the first 8 code points and an ellipsis", async () => {
+    const { t } = await run({}, { [NPM]: { rc: 1, out: JSON.stringify({ ["\u2800".repeat(10)]: { current: "1", latest: "2" } }) } });
+    expect(t).toContain(`<empty name> [${Array(8).fill("U+2800").join(" ")} …] 1 → 2`);
   });
 });
