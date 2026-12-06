@@ -74,6 +74,25 @@ describe("restartUpgraded", () => {
       await child.exited;
     }
   });
+  test("a detached restart is not scheduled beside a helper of the same package still running as root", async () => {
+    // Fails on: the helperRunning check in the detached branch of restartUpgraded (restarts.ts); without it the deferred helper is spawned and runs beside the hung one.
+    const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      const { e, spawned } = env(["/Library/LaunchDaemons/sh.brew.a.plist", HELPER]);
+      const log: string[] = [];
+      const o = { deferred: [], helper: { path: HELPER, packages: [], detached: ["a"] }, detachedLog: "/log.test", helperRunning: new Map([["a", child.pid]]), log };
+      expect(await restartUpgraded(e, ["a"], o)).toEqual([`a(FAILED to restart, helper pid ${child.pid} still running)`]);
+      expect(spawned).toEqual([]);
+      expect(log.some((l) => l.includes(`pid ${child.pid}`) && l.includes("not scheduled"))).toBe(true);
+      // The same package with no helper running is scheduled as before.
+      const free = await restartUpgraded(e, ["a"], { ...o, helperRunning: new Map() });
+      expect(free).toEqual(["a(sys,deferred)"]);
+      expect(spawned.length).toBe(1);
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  });
   test("a passing helper logs no TIMEOUT line", async () => {
     // Mutant caught: `if (hr.timedOut)` -> `if (true)` in restarts.ts.
     const { e } = env(["/Library/LaunchDaemons/sh.brew.a.plist", HELPER]);

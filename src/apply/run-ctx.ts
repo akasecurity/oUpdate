@@ -101,6 +101,37 @@ export const ownerArgvs = (staleOwners: readonly StaleOwner[] | undefined, label
   return [...seen.values()];
 };
 /**
+ * Puts the helpers that records say are still running into the run's map (formula name → pid): the same process only, so a pid
+ * the system has reused for another one (a different start time, or none readable) holds nothing.
+ */
+export const seedHelpers = (records: Iterable<PendingCheck>, running: Map<string, number>, startOf: (pid: number) => string | undefined): void => {
+  for (const p of records) {
+    const key = last(p.formula);
+    if (p.helperPid === undefined || p.helperStarted === undefined || running.has(key)) continue;
+    // A pid cannot be reused while its process group lives: an unreadable start time (the leader exited) still holds; another readable one is a reused pid.
+    const now = groupAlive(p.helperPid) ? startOf(p.helperPid) : null;
+    if (now === undefined || now === p.helperStarted) running.set(key, p.helperPid);
+  }
+};
+/** Brings a record's helper pid and start time in line with the run's map; true when the record changed. */
+export const noteHelper = (p: PendingCheck, running: ReadonlyMap<string, number>, startOf: (pid: number) => string | undefined): boolean => {
+  const pid = running.get(last(p.formula));
+  const alive = pid !== undefined && groupAlive(pid);
+  const started = alive ? startOf(pid) : undefined;
+  // Alive with no readable start (the leader exited, its group lives): the record stays as it is.
+  if (alive && started === undefined && p.helperPid === pid) return false;
+  if (pid !== undefined && started !== undefined) {
+    if (p.helperPid === pid && p.helperStarted === started) return false;
+    p.helperPid = pid;
+    p.helperStarted = started;
+    return true;
+  }
+  if (p.helperPid === undefined && p.helperStarted === undefined) return false;
+  delete p.helperPid;
+  delete p.helperStarted;
+  return true;
+};
+/**
  * The pid of a root restart process still running after its bound that holds this formula, else undefined: the formula's
  * own helper (by package), or a running owner argv restart that is the argv of one of this check's owners (`argvs`: a
  * glob staleOwners entry shared between checks runs the same root argv for each, and the host is shared). A restart of an

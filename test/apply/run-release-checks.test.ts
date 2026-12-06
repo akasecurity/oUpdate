@@ -615,6 +615,37 @@ describe("release checks: review fixes (OUP review of feat/release-checks)", () 
       await child.exited;
     }
   }, 20_000);
+  test("restored phase: the helper it left running is on the record as soon as the restart returns, not only at the end of the run", async () => {
+    // Fails on: the noteHelper call after the restored-phase restartUpgraded (run-release.ts): the record read right after the helper call carries no pid.
+    const HELPER = "/usr/local/sbin/helper.test";
+    const child = Bun.spawn(["/bin/sleep", "60"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      const o = owner();
+      let rolledBack = false;
+      let helped = false;
+      let seen: string | undefined;
+      let fsRef: ApplyFs | undefined;
+      await rcRun({
+        ...o, cfg: { ...SVC, restartHelper: { path: HELPER, packages: ["gadget"] } }, script: o.script, check: { "1.3.0": [1, 1] },
+        files: { "/Library/LaunchDaemons/sh.brew.gadget.plist": "", [HELPER]: "" },
+        onFs: (fs: ApplyFs) => { fsRef = fs; },
+        answer: async (line, argv, opt) => {
+          if (line === "brew uninstall example/tap/gadget") rolledBack = true;
+          if (rolledBack && line === `sudo -n ${HELPER} gadget`) {
+            helped = true;
+            return { rc: 143, out: "", err: "", timedOut: true, pid: child.pid };
+          }
+          if (helped && seen === undefined) seen = (await fsRef!.readFile(PENDING)) ?? "";
+          return o.answer(line, argv);
+        },
+      });
+      expect(helped).toBe(true);
+      expect(typeof JSON.parse(seen || "{}").helperPid).toBe("number");
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  }, 20_000);
 });
 
 describe("release checks: review round 2 (b8c02f7)", () => {
@@ -1538,6 +1569,15 @@ describe("release checks: review round 6 (2eeb039)", () => {
       resetStopping();
     }
   }, 20_000);
+  test("a helper still running as root is kept on the record with its start time, for the next run", async () => {
+    // Fails on: the noteHelper call in the release phase (run-release.ts): the record would carry no pid, and the next run would restart beside the helper.
+    const r = await hungRun({ ...waited(0), afterRan: false, ended: true, after: "run" }, CHECK);
+    const saved = JSON.parse(r.files.get(PENDING)!);
+    expect(typeof saved.helperPid).toBe("number");
+    expect(saved.helperPid).toBeGreaterThan(1);
+    expect(typeof saved.helperStarted).toBe("string");
+    expect(saved.helperStarted.length).toBeGreaterThan(0);
+  }, 20_000);
   /** A fresh upgrade of gadget whose old keg (pid 78, plist-named job) the stale-keg step restarts through a root helper that hangs; `helper` answers its calls in order. */
   const routeRun = async (o: { plist: string; helper: (n: number, pid: number) => { rc: number; timedOut?: boolean; pid?: number }; timeoutPrefix?: boolean }) => {
     const HELPER = "/usr/local/sbin/helper.test";
@@ -1819,10 +1859,12 @@ describe("release checks: review round 6 (2eeb039)", () => {
       await child.exited;
     }
   }, 20_000);
-  test("M4: a helper held but no after owed (it already ran): nothing is withheld, counted or marked FAILED, the ended record goes", async () => {
-    // Mutant caught: the withhold test without `wanted &&` (the record kept one more run, "after stays owed" said wrongly).
+  test("M4: a helper held but no after owed (it already ran): nothing is withheld, counted or marked FAILED, the ended record stays only for the helper's pid", async () => {
+    // Mutant caught: the withhold test without `wanted &&` (the record kept one more run, "after stays owed" said wrongly); the `p.helperPid === undefined` condition on the record's removal (run-release.ts): the record, and the pid with it, would go while the helper runs.
     const r = await hungRun({ ...waited(0), afterRan: true, ended: true, after: "run" }, CHECK);
-    expect(r.files.has(PENDING)).toBe(false);
+    expect(typeof JSON.parse(r.files.get(PENDING)!).helperPid).toBe("number");
+    expect(typeof JSON.parse(r.files.get(PENDING)!).helperStarted).toBe("string");
+    expect(JSON.parse(r.files.get(PENDING)!).afterWithheld).toBeUndefined();
     expect(r.res.log.some((l) => l.includes("after not run — a restart process"))).toBe(false);
     expect(r.brew).not.toContain("release-check-after");
   }, 20_000);
@@ -1830,12 +1872,12 @@ describe("release checks: review round 6 (2eeb039)", () => {
     // Mutant caught: `!!rc.after` removed from `wanted` (a check without after counted as owing one).
     const { after: _after, ...noAfter } = CHECK;
     const r = await hungRun({ ...waited(0), afterRan: false, ended: true, after: "run" }, noAfter);
-    expect(r.files.has(PENDING)).toBe(false);
+    expect(JSON.parse(r.files.get(PENDING)!).afterWithheld).toBeUndefined();
     expect(r.res.log.some((l) => l.includes("after not run — a restart process"))).toBe(false);
     expect(r.brew).not.toContain("release-check-after");
     expect(r.flow.filter((c) => c.startsWith("svcctl on"))).toEqual([]);
   }, 20_000);
-  test("PC: an ended record with after owed and a stale-keg helper that hangs every run: after withheld with FAILED and a notice in runs 1 and 2, run in run 3 (the record then goes)", async () => {
+  test("PC: an ended record with after owed and a stale-keg helper that hangs every run: after withheld with FAILED and a notice in runs 1 and 2, run in run 3 (the record stays only for the helper)", async () => {
     // Mutant caught: no counter on the record (after withheld for ever, the host out of rotation).
     const HELPER = "/usr/local/sbin/helper.test";
     const child = Bun.spawn(["/bin/sleep", "120"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
@@ -1872,7 +1914,8 @@ describe("release checks: review round 6 (2eeb039)", () => {
       expect(r3.res.log.some((l) => l.includes("after run anyway — withheld 3 runs"))).toBe(true);
       // Mutant caught: the notice dropped (an operator would never be told the host went back in rotation beside a root process).
       expect(r3.notices().some((m) => m.includes("after runs anyway after 3 withheld runs") && m.includes("pid"))).toBe(true);
-      expect(r3.files.has(PENDING)).toBe(false);
+      // The helper still runs: the record stays for its pid, with the count of withheld runs.
+      expect(typeof JSON.parse(r3.files.get(PENDING)!).helperPid).toBe("number");
     } finally {
       child.kill("SIGKILL");
       await child.exited;

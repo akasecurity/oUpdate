@@ -98,7 +98,10 @@ export interface PendingCheck {
    * verdict, notified; a decided one is notified and goes on.
    */
   unresolvedWaits?: number;
-  /** Runs in which after was withheld because a restart process was still running as root (at AFTER_WITHHELD_RUNS it runs anyway; the count grows only while a fresh helper hangs in each run, as the pid is not kept across runs). */
+  /** The formula's restart helper still running as root when a run last looked, and its start time (`ps -o lstart=`): the next run holds its restarts while that same process runs; a reused pid has another start time. */
+  helperPid?: number;
+  helperStarted?: string;
+  /** Runs in which after was withheld because a restart process was still running as root (at AFTER_WITHHELD_RUNS it runs anyway; the count grows each run the helper recorded above is still running, or a fresh one hangs). */
   afterWithheld?: number;
   /** The new keg was removed and `from` is in use again (the release is held). */
   rolledBack?: boolean;
