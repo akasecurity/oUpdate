@@ -198,9 +198,9 @@ describe("firewall-grant", () => {
     const f = files();
     expect(f.map((x) => x.sha256)).toEqual([
       "5f100bc6340399dba6ce173c789b8356ca2ed581c7c301167e70d0039aef16e2",
-      "d596c22e3edc80c75c248cf9e6a3c2f4c2d2ac9589e0c2829bfd1e4ba4d764cb",
+      "0eb20ec088feb2e5a76f6e8a79c9c040da4df9f83e8681cb39ce818262e5fcf2",
       "6ab7bf738f7d1c8c58d6a1fd64c60b30fae166db0e9005b67d2159aae5b6bfef",
-      "a4605b55020e52d4a09e75217bb995ddb28a9dce0bbf844b4d49bb071ba71cfb",
+      "2890a60a30cca37199a64440531af94e29b130e7729320fd562d330c3c1f49e8",
     ]);
     expect(f[0]!.text).toBe("tailscale|/opt/homebrew/opt/tailscale/bin/tailscaled|/opt/homebrew/Cellar/tailscale|adhoc\n");
     expect(f[2]!.text).toBe(`fwuser ALL=(root) NOPASSWD: ${FW_HELPER} tailscale, ${FW_HELPER} tailscale --remove-stale\n`);
