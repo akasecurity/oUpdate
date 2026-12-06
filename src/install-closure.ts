@@ -13116,6 +13116,11 @@ function runStageJobs(ctx: Ctx): void {
     // A line with an unresolved part that a stage met is replayed like one the parent met: its replay is queued on the parent.
     for (const [key, next] of sc.looseJobs ?? []) addLooseJob(ctx, key, next);
     sc.looseJobs = undefined;
+    // A hold the queue met stays the reason: the next stage line must not replace it.
+    if (ctx.hold) {
+      carryWriteSpawn(ctx, sc);
+      return;
+    }
     // A stage that reaches a gyp build (`prebuild-install | cat`) reaches it as the bare command does: the parent reads the gyp files.
     if (sc.reachGyp) ctx.reachGyp = true;
     if (sc.sawNodeGyp) ctx.sawNodeGyp = true;
