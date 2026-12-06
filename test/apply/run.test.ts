@@ -5,7 +5,7 @@
 // promise and the summary read back by the host shadow parser.
 import { describe, expect, test } from "bun:test";
 import type { AppNet } from "../../src/apply/appbundle.ts";
-import { KILL_GRACE_MS, realExec, type Exec } from "../../src/apply/exec.ts";
+import { KILL_GRACE_MS, realExec, runStopTasks, type Exec } from "../../src/apply/exec.ts";
 import { applyHost, type GkOps } from "../../src/apply/run.ts";
 import { parsePrevSummary } from "../../src/host/prev-log.ts";
 import { fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
@@ -940,6 +940,57 @@ describe("slice 7 re-review", () => {
         // The same run without the file starts one: the hold above is the file's.
         const bare = await probe(true, { child });
         expect(bare.calls.filter((c) => c.includes(HELPER))).toEqual([`sudo -n ${HELPER} good-a`]);
+      } finally {
+        child.kill("SIGKILL");
+        await child.exited;
+      }
+    }, 30_000);
+    test("(b) a stop part-way through the restart step still writes the helper seed", async () => {
+      // Fails on: no stop task for the seed save (run.ts): a run stopped before its step ended lost the helper, and the next run started a second one.
+      const child = Bun.spawn(["/bin/sleep", "60"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+      try {
+        const h = fakeHost({
+          formulas: "good-a good-b", verbose: "good-a (1.0) < 1.1\ngood-b (1.0) < 1.1", formulaTaps: { "good-a": "homebrew/core", "good-b": "homebrew/core" }, dirs: ["/brew/Cellar"], lsof: ["COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n"],
+          files: { "/Library/LaunchDaemons/sh.brew.good-a.plist": "", "/Library/LaunchDaemons/sh.brew.good-b.plist": "", [HELPER]: "" },
+        });
+        let seenAtStop: string | undefined;
+        const exec: Exec = async (argv, o) => {
+          const line = argv.join(" ");
+          if (line === `sudo -n ${HELPER} good-a`) return { rc: 143, out: "", err: "", timedOut: true, pid: child.pid };
+          // The next package's restart, in the same step: the signal arrives here.
+          if (line === "sudo -n launchctl kickstart -k system/sh.brew.good-b") {
+            await runStopTasks();
+            seenAtStop = h.files.get("/state.test/helper-seeds.json");
+          }
+          return h.exec(argv, o);
+        };
+        await applyHost(testConfig({ npm: null, restartHelper: { path: HELPER, packages: ["good-a"] } }), exec, h.fs, { dryRun: false, reviewer: scripted([], "APPROVE").r, typeB: fakeTypeB(0).typeB, now: new Date(2026, 9, 22, 7, 0) });
+        expect(seenAtStop).toBeDefined();
+        expect(JSON.parse(seenAtStop!)["good-a"].pid).toBe(child.pid);
+      } finally {
+        child.kill("SIGKILL");
+        await child.exited;
+      }
+    }, 30_000);
+    test("a stop before the pending records are loaded writes no warning and keeps the file", async () => {
+      // Fails on: the stop task of the seed save registered before `rcPending` is declared (run.ts): the covered closure threw a ReferenceError and the run logged a false warning.
+      const child = Bun.spawn(["/bin/sleep", "60"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+      try {
+        const seeds = `${JSON.stringify({ other: { pid: child.pid } })}\n`;
+        const h = fakeHost({ formulas: "good-a", verbose: "good-a (1.0) < 1.1", formulaTaps: { "good-a": "homebrew/core" }, dirs: ["/brew/Cellar"], lsof: ["COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n"], files: { "/state.test/helper-seeds.json": seeds } });
+        let stopped = false;
+        // The first read of the stuck-state file comes after the stop task is registered and before the pending records are loaded.
+        const fs = { ...h.fs, exists: async (p: string) => {
+          if (!stopped && p.endsWith("pending-state.tsv")) {
+            stopped = true;
+            await runStopTasks();
+          }
+          return h.fs.exists(p);
+        } };
+        const res = await applyHost(testConfig({ npm: null }), h.exec, fs, { dryRun: false, reviewer: scripted([], "APPROVE").r, typeB: fakeTypeB(0).typeB, now: new Date(2026, 9, 22, 7, 0) });
+        expect(stopped).toBe(true);
+        expect(res.log.some((l) => l.includes("could not write"))).toBe(false);
+        expect(JSON.parse(h.files.get("/state.test/helper-seeds.json")!).other.pid).toBe(child.pid);
       } finally {
         child.kill("SIGKILL");
         await child.exited;
