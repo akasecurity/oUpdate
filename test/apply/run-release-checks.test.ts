@@ -914,6 +914,37 @@ describe("release checks: owners (custom launchd labels)", () => {
       await child.exited;
     }
   }, 60_000);
+  for (const held of [true, false]) {
+    test(`a queue left by an earlier run, ${held ? "while a root restart process holds the waiter: no sweep lock is taken and no stay-queued line is logged" : "with no restart process and the sweep lock busy: the stay-queued line is logged and the waiter is not started"}`, async () => {
+      // Fails on: the `heldPid === undefined` term of the lock-take guard in startDeferredWaiter (run-release.ts) dropped or flipped (the lock is taken while held), and the `heldPid === undefined` term of the queue-left log guard flipped (no line when nothing holds). Dropping that last term changes nothing: while held, the defer branch before it always fires.
+      const WAITER = ["/brew/bin/bun", "/app.test/src/cli.ts", "host", "--stale-owners-waiter", "--config", "/conf.test/config.json"];
+      const QDIR = "/state.test/owner-restarts/queue";
+      const LEFT = `${QDIR}/gui%2F501%2Forg.example.left.json`;
+      const child = Bun.spawn(["/bin/sleep", "120"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+      try {
+        const d = daemon();
+        const started = psStartTime(child.pid);
+        expect(started).toBeDefined();
+        const files: Record<string, string> = { [LEFT]: JSON.stringify({ label: "org.example.left", target: "gui/501/org.example.left", pid: "66" }) };
+        if (held) files["/state.test/helper-seeds.json"] = JSON.stringify({ other: { pid: child.pid, started } });
+        const r = await rcRun({
+          cfg: { ...OWNED, staleOwners: [{ match: "org.example.left", probe: ["/opt/svc.test/idle"] }] }, cfgArgv: WAITER, candidate: "1.2.0", files, answer: d.answer, lock: [false],
+          onFs: (fs) => {
+            d.onFs(fs);
+            const listDir = fs.listDir;
+            fs.listDir = async (dir) => (dir === QDIR ? [...Object.keys(files)].filter((k) => k.startsWith(`${dir}/`)).map((k) => k.slice(dir.length + 1)) : listDir(dir));
+          },
+        });
+        const stayQueued = r.res.log.some((l) => l.includes("owner restart queue left by an earlier run") && l.includes("stay queued"));
+        expect(r.calls.filter((c) => c.startsWith("lock ")).length).toBe(held ? 0 : 1);
+        expect(stayQueued).toBe(!held);
+        expect(r.spawned.some((s) => s.join(" ") === WAITER.join(" "))).toBe(false);
+      } finally {
+        child.kill("SIGKILL");
+        await child.exited;
+      }
+    }, 20_000);
+  }
   test("a root helper recorded across runs holds an unrelated owner's waiter for AFTER_WITHHELD_RUNS runs, then the waiter starts", async () => {
     // Fails on: the waiter gate in startDeferredWaiter (run-release.ts), which defers on any live recorded helper with no count: the waiter would never start while the helper lives.
     const HELPER = "/usr/local/sbin/helper.test";
