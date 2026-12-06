@@ -12686,7 +12686,22 @@ function noteUnparsedMake(ctx: Ctx, text: string): void {
 // after a backslash does not end one; a comment is dropped; the text of a heredoc is skipped up to its terminator.
 // An unclosed quote, substitution or heredoc takes the rest of the body.
 function logicalLines(text: string, heredocs?: string[], capped?: { hit: boolean }): string[] {
-  return withScanBudget(() => logicalLinesAt(text, heredocs, capped));
+  // The same text read again (the narrow read of an install view repeats the wide read's lines) gives the same lines: the result depends on the text alone.
+  // The cap flag is always computed, so a call that does not ask for it and one that does share one table entry.
+  const memo = scanMemo()?.lines;
+  const hit = memo?.get(text);
+  if (hit) {
+    heredocs?.push(...hit.hds);
+    if (capped && hit.hit) capped.hit = true;
+    return hit.out;
+  }
+  const hds: string[] = [];
+  const cap = { hit: false };
+  const out = withScanBudget(() => logicalLinesAt(text, hds, cap));
+  heredocs?.push(...hds);
+  if (capped && cap.hit) capped.hit = true;
+  if (memo && memo.size < SCAN_MEMO_MAX) memo.set(text, { out, hds, hit: cap.hit });
+  return out;
 }
 function logicalLinesAt(text: string, heredocs: string[] | undefined, capped: { hit: boolean } | undefined): string[] {
   const out: string[] = [];
@@ -13433,7 +13448,21 @@ function unTick(body: string): string {
 // substitution that never closes.
 type StageFeed = { stages: StageWord[][]; feed: ([number, number] | null)[]; fed: boolean[]; fedUnres: boolean[]; bodies: string[]; unsure: boolean };
 function shellStages(line: string): StageFeed {
-  return withScanBudget(() => shellStagesAt(line));
+  // As logicalLines: the stages of a line depend on the line alone, so a line read by the wide and the narrow read, or by several of the checks of one read, is cut apart once.
+  const memo = scanMemo();
+  const hit = memo?.stages.get(line);
+  if (hit) return hit;
+  const r = withScanBudget(() => shellStagesAt(line));
+  if (memo && memo.stages.size < SCAN_MEMO_MAX) memo.stages.set(line, r);
+  return r;
+}
+// The results of logicalLines and shellStages for one installView call (its wide and its narrow read), dropped when it ends. Only a read made outside any nested span scan is kept:
+// inside one the span depth cuts the scan short and the result is not the text's alone.
+const SCAN_MEMO_MAX = 20000;
+type LinesMemo = Map<string, { out: string[]; hds: string[]; hit: boolean }>;
+let scanMemos: { lines: LinesMemo; stages: Map<string, StageFeed> } | undefined;
+function scanMemo(): NonNullable<typeof scanMemos> | undefined {
+  return spanDepth === 0 ? scanMemos : undefined;
 }
 function shellStagesAt(line: string): StageFeed {
   const stages: StageWord[][] = [];
@@ -17754,6 +17783,15 @@ function notePrebuild(ctx: Ctx, root: Record<string, unknown>): void {
 }
 
 export function installView(files: FileMap, o: { narrow?: boolean } = {}): InstallView {
+  const outer = scanMemos;
+  scanMemos ??= { lines: new Map(), stages: new Map() };
+  try {
+    return installViewMemo(files, o);
+  } finally {
+    scanMemos = outer;
+  }
+}
+function installViewMemo(files: FileMap, o: { narrow?: boolean }): InstallView {
   widened = false;
   fnNames = new Set();
   aliasSeen = false;
