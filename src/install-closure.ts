@@ -5439,7 +5439,8 @@ function scanJs(ctx: Ctx, key: string): void {
 // directory the loaders search, so the addons there are in the closure. The directory or name given to the call is not resolved: every .node file under a
 // directory of LOADER_DIRS, and the native libraries beside it, at the package root or beside a script in a subdirectory, is read, which only adds to what is held. Under-inclusion is the
 // danger: a changed addon that is loaded and not held.
-const LOADER_MODULE = /(?:\brequire|\bimport|\bfrom)\s*(?:\(\s*)?(["'`])(?:node-gyp-build(?:-optional-packages|-optional)?(?:\/(?:node-gyp-build|index)(?:\.js)?)?|bindings(?:\/bindings(?:\.js)?)?)\1/;
+const LOADER_NAMES = String.raw`(?:@mapbox\/)?node-pre-gyp(?:\/lib\/(?:node-pre-gyp|pre-binding)(?:\.js)?)?|pkg-prebuilds(?:\/bindings(?:\.js)?)?|node-gyp-build(?:-optional-packages|-optional)?(?:\/(?:node-gyp-build|index)(?:\.js)?)?|bindings(?:\/bindings(?:\.js)?)?`;
+const LOADER_MODULE = new RegExp(String.raw`(?:\brequire|\bimport|\bfrom)\s*(?:\(\s*)?(["'\x60])(?:${LOADER_NAMES})\1`);
 const LOADER_DIRS = new Set(["prebuilds", "build", "release", "debug", "compiled", "addon-build"]);
 // An addon and the native libraries loaded beside it (.dll, .so, .so.N, .dylib); a script or text file there is not loaded by the loaders.
 const LOADER_LIB = /\.(?:node|dll|dylib|so(?:\.\d+)*)$/i;
@@ -5453,18 +5454,47 @@ function loaderFile(logical: string): boolean {
   }
   return false;
 }
-// True while followLoaders adds addons: an addon or library it adds is a binary nothing reads, so the scan cap does not charge it.
-let addingLoaderAddons = false;
-function followLoaders(ctx: Ctx, text: string): void {
-  if (ctx.hold || !LOADER_MODULE.test(text)) return;
-  const saved = addingLoaderAddons;
-  addingLoaderAddons = true;
-  try {
-    for (const logical of ctx.logical.keys()) {
-      if (loaderFile(logical)) addLogical(ctx, logical);
+// A call on a name bound to require or to a createRequire(...) result (the names loaderNames finds) loads like require, and so does a call on a createRequire(...)
+// result at once: `const req = createRequire(import.meta.url); req("bindings")`, `createRequire(import.meta.url)("bindings")`. One linear scan over the call sites,
+// each tested against the set of names: a thousand aliases cost one pass.
+const LOADER_SPEC = new RegExp(String.raw`(["'\x60])(?:${LOADER_NAMES})\1`);
+// Sticky: the spec must start right at lastIndex, after the call's open paren (or after createRequire(...)'s close paren and its own open paren).
+const SPEC_AT = new RegExp(String.raw`\s*${LOADER_SPEC.source}`, "y");
+const CALL_SPEC_AT = new RegExp(String.raw`\s*\(\s*${LOADER_SPEC.source}`, "y");
+function loadsLoader(text: string): boolean {
+  if (!LOADER_SPEC.test(text)) return false;
+  if (LOADER_MODULE.test(text)) return true;
+  const overflow = loaderOverflow;
+  const names = new Set(loaderNames(text));
+  loaderOverflow = overflow;
+  const makers = new Set(createRequireNames(text));
+  jsStep(text.length);
+  // `const req = (0, createRequire)(url)`: the comma form loaderNames does not read.
+  // The lookbehind keeps a long identifier run from restarting the match at every character. createRequireNames always holds createRequire, so the alternation is never empty.
+  const comma = new RegExp(String.raw`(?<![\w$.])([A-Za-z_$][\w$]*)\s*=\s*\(\s*0\s*,\s*(?:${[...makers].map((n) => n.replace(/\$/g, "\\$")).join("|")})\s*\)\s*\(`, "g");
+  for (const m of text.matchAll(comma)) names.add(m[1]!);
+  for (const m of text.matchAll(/(?<![\w$])([A-Za-z_$][\w$]*)\s*\(/g)) {
+    const id = m[1]!;
+    const open = (m.index ?? 0) + m[0].length - 1;
+    if (makers.has(id)) {
+      const args = argsOf(text, open);
+      if (args !== undefined) {
+        CALL_SPEC_AT.lastIndex = open + args.length + 2;
+        if (CALL_SPEC_AT.test(text)) return true;
+      }
     }
-  } finally {
-    addingLoaderAddons = saved;
+    if (names.has(id) && text[(m.index ?? 0) - 1] !== ".") {
+      SPEC_AT.lastIndex = open + 1;
+      if (SPEC_AT.test(text)) return true;
+    }
+  }
+  return false;
+}
+// An addon or library followLoaders adds is a binary nothing reads, so the scan cap does not charge it (addLogical's loaderAdd).
+function followLoaders(ctx: Ctx, text: string): void {
+  if (ctx.hold || !loadsLoader(text)) return;
+  for (const logical of ctx.logical.keys()) {
+    if (loaderFile(logical)) addLogical(ctx, logical, true);
   }
 }
 
@@ -5485,7 +5515,7 @@ function manifestRefs(ctx: Ctx, text: string): string[] | undefined {
   return refs;
 }
 
-function addLogical(ctx: Ctx, logical: string): void {
+function addLogical(ctx: Ctx, logical: string, loaderAdd = false): void {
   if (ctx.hold) return;
   if (badPath(logical)) {
     fail(ctx, "unresolved: path");
@@ -5512,7 +5542,7 @@ function addLogical(ctx: Ctx, logical: string): void {
     // Inert exclusion applies only inside widenAll, addBundled, and the same-directory widen.
     ctx.files.add(k);
     if (ctx.fromGyp) ctx.gypFiles.add(k);
-    scanAdded(ctx, k);
+    scanAdded(ctx, k, loaderAdd);
   }
 }
 
@@ -12267,7 +12297,8 @@ function addLiteralToken(ctx: Ctx, token: string, operand = false): void {
   if (hits && hits.length === 1) addLogical(ctx, hits[0]!);
 }
 
-function scanAdded(ctx: Ctx, key: string): void {
+// loaderAdd: followLoaders is adding this very key, so the scan cap does not charge it. Only this key: a script it reaches scans under the plain rule.
+function scanAdded(ctx: Ctx, key: string, loaderAdd = false): void {
   if (ctx.hold || scanDone(ctx, key)) return;
   const base = key.slice(key.lastIndexOf("/") + 1);
   if (/\.(?:js|cjs|mjs)$/i.test(base)) {
@@ -12278,8 +12309,8 @@ function scanAdded(ctx: Ctx, key: string): void {
   // A `.node` file is a binary nothing here reads. The wide read counts it against the scan cap as it always did (a name that reaches it, `require("./addon.node")`,
   // stops the scan at the cap); the narrow read does not: settled() already skips it by stem in the wide read, so only the narrow read would stop on a
   // file the wide read never took in, and hold a package whose version only moved.
-  const addon = /\.node$/i.test(base) || (addingLoaderAddons && LOADER_LIB.test(base));
-  if (!((noWiden || addingLoaderAddons) && addon) && capCount(ctx, "scanned") >= DEPTH && !(ctx.realSets ?? ctx).scanned.has(key) && !ctx.lookupSets?.scanned.has(key)) {
+  const addon = /\.node$/i.test(base) || (loaderAdd && LOADER_LIB.test(base));
+  if (!((noWiden || loaderAdd) && addon) && capCount(ctx, "scanned") >= DEPTH && !(ctx.realSets ?? ctx).scanned.has(key) && !ctx.lookupSets?.scanned.has(key)) {
     fail(ctx, "unresolved: script depth");
     return;
   }
