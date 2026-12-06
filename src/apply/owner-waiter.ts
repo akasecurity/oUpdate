@@ -713,6 +713,17 @@ export function psStartTime(pid: number): string | undefined {
   }
 }
 
+/** `ps -o lstart=` read in UTC: the same text for a process whatever zone the reading run has (the helper seed file compares it). */
+export function psStartTimeUtc(pid: number): string | undefined {
+  try {
+    const p = Bun.spawnSync(["ps", "-o", "lstart=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore", env: { ...process.env, TZ: "UTC" } });
+    const t = p.stdout.toString().trim();
+    return p.exitCode === 0 && t ? t : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const LOCK_EX = 2;
 const LOCK_NB = 4;
 
