@@ -44,7 +44,7 @@ import { gkCheck, gkRelease, gkRevert, realGates, type GkOptions } from "./gatek
 import { linkageCheck, relinkUpgraded, type KegEnv } from "./kegs.ts";
 import { linkageRepair } from "./reinstall.ts";
 import { type NpmRun } from "./npm.ts";
-import { ownerDir, ownerWaiterReport, psStartTime, realHttpStatus, realReleaseLock, realTakeLock, type QueuedOwner } from "./owner-waiter.ts";
+import { ownerDir, ownerWaiterReport, psStartTime, psStartTimeUtc, realHttpStatus, realReleaseLock, realTakeLock, type QueuedOwner } from "./owner-waiter.ts";
 import { adoptInstalled, brewView, kegDirFor, findCheck, shortName, loadPending, runHook, savePending, type PendingCheck, type ReleaseEnv } from "./release-checks.ts";
 import { heldFromPinned } from "./pins.ts";
 import { preflight } from "./preflight.ts";
@@ -240,7 +240,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const keepHelpers = async () => {
     if (dryRun) return;
     try {
-      await saveHelperSeeds(fs, helperSeedFile, helperRunning, psStartTime, (key) => !PKG_NAME.test(key) || [...rcPending.keys()].some((f) => last(f) === key), helperWithheld);
+      await saveHelperSeeds(fs, helperSeedFile, helperRunning, psStartTimeUtc, (key) => !PKG_NAME.test(key) || [...rcPending.keys()].some((f) => last(f) === key), helperWithheld);
     } catch (e) {
       log.push(`  WARNING: could not write ${helperSeedFile} (${e instanceof Error ? e.message : "error"})`);
     }
@@ -337,6 +337,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   };
   const ownerLock = opts.ownerLock ?? { take: realTakeLock, release: realReleaseLock };
   const rcPending = new Map<string, PendingCheck>();
+  // A stop part-way through a step writes the seeds too (the step's own save would not be reached); registered once rcPending exists, which the covered check reads.
+  const seedStopOff = dryRun ? undefined : onStop(async () => keepHelpers());
   /** Formulae whose pending record is unreadable: held from upgrades, their kegs kept from cleanup. */
   const rcBroken: string[] = [];
   for (const p of await loadPending(rcEnv, log, rcBroken, (cfg.releaseChecks ?? []).map((c) => shortName(c.formula)))) rcPending.set(p.formula, p);
@@ -345,7 +347,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   if (sweepLock.held === false) for (const k of [...rcPending.keys()]) if (findCheck(cfg.releaseChecks, k)?.builtin) rcPending.delete(k);
   // A restart helper an earlier run left running as root (its record names the pid and start time): held for this run too.
   seedHelpers(rcPending.values(), helperRunning, psStartTime);
-  await loadHelperSeeds(fs, helperSeedFile, helperRunning, psStartTime, helperWithheld, log).catch((e) => log.push(`  WARNING: ${helperSeedFile} not read (${e instanceof Error ? e.message : "error"})`));
+  await loadHelperSeeds(fs, helperSeedFile, helperRunning, psStartTimeUtc, helperWithheld, log).catch((e) => log.push(`  WARNING: ${helperSeedFile} not read (${e instanceof Error ? e.message : "error"})`));
   const rcThisRun = new Set<string>();
   const rcUnchecked = new Map<string, { owners: string[]; name: string; ran?: boolean }>();
   const rcJobs = new Map<string, QueuedOwner[]>();
@@ -595,5 +597,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   }
   if (stuckBroken) b.failed.push("stuck-state-unreadable");
 
+  await keepHelpers();
+  seedStopOff?.();
   return finishRun(rt, { npmRun, npmStatus, ccPart, prevName });
 }

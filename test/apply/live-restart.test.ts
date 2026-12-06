@@ -217,7 +217,7 @@ describe("helper seeds: a helper of a package with no pending record, kept betwe
     try {
       const m = memory();
       expect(await saveHelperSeeds(m.fs, FILE, new Map([["gadget", c.pid]]), () => START, never)).toBe(true);
-      expect(JSON.parse(m.files.get(FILE)!)).toEqual({ gadget: { pid: c.pid, started: START } });
+      expect(JSON.parse(m.files.get(FILE)!)).toEqual({ gadget: { pid: c.pid, startedUtc: START } });
       const next = new Map<string, number>();
       await loadHelperSeeds(m.fs, FILE, next, () => START);
       expect(next.get("gadget")).toBe(c.pid);
@@ -227,10 +227,10 @@ describe("helper seeds: a helper of a package with no pending record, kept betwe
     }
   });
   test("a reused pid (another start time) holds nothing", async () => {
-    // Fails on: the start time comparison in loadHelperSeeds (`now === s.started`).
+    // Fails on: the start time comparison in loadHelperSeeds (`now === s.startedUtc`).
     const c = await child();
     try {
-      const m = memory({ [FILE]: JSON.stringify({ gadget: { pid: c.pid, started: START } }) });
+      const m = memory({ [FILE]: JSON.stringify({ gadget: { pid: c.pid, startedUtc: START } }) });
       const next = new Map<string, number>();
       await loadHelperSeeds(m.fs, FILE, next, () => "Sun Dec  6 01:00:00 2026");
       expect(next.size).toBe(0);
@@ -246,9 +246,12 @@ describe("helper seeds: a helper of a package with no pending record, kept betwe
     dead.kill("SIGKILL");
     await dead.exited;
     try {
-      const m = memory({ [FILE]: JSON.stringify({ old: { pid: dead.pid, started: START } }) });
+      const m = memory({ [FILE]: JSON.stringify({ old: { pid: dead.pid, startedUtc: START } }) });
       await saveHelperSeeds(m.fs, FILE, new Map([["gadget", live.pid], ["covered", live.pid], ["gone", dead.pid]]), () => START, (k) => k === "covered");
       expect(Object.keys(JSON.parse(m.files.get(FILE)!))).toEqual(["gadget"]);
+      // The helper in the file ends: nothing is left, the file goes.
+      live.kill("SIGKILL");
+      await live.exited;
       await saveHelperSeeds(m.fs, FILE, new Map([["gone", dead.pid]]), () => START, never);
       expect(m.files.has(FILE)).toBe(false);
     } finally {
@@ -260,9 +263,9 @@ describe("helper seeds: a helper of a package with no pending record, kept betwe
     // Fails on: the `had[key]?.pid === pid` keep in saveHelperSeeds.
     const c = await child();
     try {
-      const m = memory({ [FILE]: JSON.stringify({ gadget: { pid: c.pid, started: START } }) });
+      const m = memory({ [FILE]: JSON.stringify({ gadget: { pid: c.pid, startedUtc: START } }) });
       expect(await saveHelperSeeds(m.fs, FILE, new Map([["gadget", c.pid]]), () => undefined, never)).toBe(false);
-      expect(JSON.parse(m.files.get(FILE)!).gadget.started).toBe(START);
+      expect(JSON.parse(m.files.get(FILE)!).gadget.startedUtc).toBe(START);
     } finally {
       c.kill("SIGKILL");
       await c.exited;
@@ -309,10 +312,120 @@ describe("helper seeds: a helper of a package with no pending record, kept betwe
       expect(log.length).toBe(1);
       expect(log[0]).toContain(FILE);
       expect(await saveHelperSeeds(m.fs, FILE, new Map([["gadget", c.pid]]), () => START, never)).toBe(true);
-      expect(JSON.parse(m.files.get(FILE)!)).toEqual({ gadget: { pid: c.pid, started: START } });
+      expect(JSON.parse(m.files.get(FILE)!)).toEqual({ gadget: { pid: c.pid, startedUtc: START } });
       const gone = memory({ [FILE]: "{not json" });
       await saveHelperSeeds(gone.fs, FILE, new Map(), () => START, never);
       expect(gone.files.has(FILE)).toBe(false);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("(a) a save keeps the entry another run wrote for a helper that still runs", async () => {
+    // Fails on: saveHelperSeeds writing only this run's map (a second run's file overwrote the first's entry).
+    const mine = await child();
+    const theirs = await child();
+    try {
+      const m = memory({ [FILE]: JSON.stringify({ other: { pid: theirs.pid, startedUtc: START } }) });
+      await saveHelperSeeds(m.fs, FILE, new Map([["gadget", mine.pid]]), () => START, never);
+      expect(Object.keys(JSON.parse(m.files.get(FILE)!)).sort()).toEqual(["gadget", "other"]);
+    } finally {
+      for (const c of [mine, theirs]) {
+        c.kill("SIGKILL");
+        await c.exited;
+      }
+    }
+  });
+  test("(a) this run's helper for a package has ended and another run's live helper is in the file: the file's entry stays", async () => {
+    // Fails on: `!running.has(key)` in the merge of saveHelperSeeds: the key is in this run's map (its own pid dead), so the other run's live entry was dropped.
+    const mine = await child();
+    const theirs = await child();
+    try {
+      const deadPid = mine.pid;
+      mine.kill("SIGKILL");
+      await mine.exited;
+      const m = memory({ [FILE]: JSON.stringify({ gadget: { pid: theirs.pid, startedUtc: START } }) });
+      await saveHelperSeeds(m.fs, FILE, new Map([["gadget", deadPid]]), () => START, never);
+      expect(JSON.parse(m.files.get(FILE)!)).toEqual({ gadget: { pid: theirs.pid, startedUtc: START } });
+    } finally {
+      theirs.kill("SIGKILL");
+      await theirs.exited;
+    }
+  });
+  test("(a) another run's entry for a package a pending record now carries is not kept", async () => {
+    // Fails on: the `!covered(key)` of the merge in saveHelperSeeds (the record and the file would both name the helper).
+    const theirs = await child();
+    try {
+      const m = memory({ [FILE]: JSON.stringify({ other: { pid: theirs.pid, startedUtc: START } }) });
+      expect(await saveHelperSeeds(m.fs, FILE, new Map(), () => START, (key) => key === "other")).toBe(true);
+      expect(m.files.has(FILE)).toBe(false);
+    } finally {
+      theirs.kill("SIGKILL");
+      await theirs.exited;
+    }
+  });
+  test("(c) a live helper whose start time cannot be read is saved, and loaded back", async () => {
+    // Fails on: the save of an entry with no start time (the helper was dropped at save).
+    const c = await child();
+    try {
+      const m = memory();
+      await saveHelperSeeds(m.fs, FILE, new Map([["gadget", c.pid]]), () => undefined, never);
+      const next = new Map<string, number>();
+      await loadHelperSeeds(m.fs, FILE, next, () => undefined);
+      expect(next.get("gadget")).toBe(c.pid);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("(c) a saved start time that cannot be read at load still holds while the group lives", async () => {
+    const c = await child();
+    try {
+      const m = memory({ [FILE]: JSON.stringify({ gadget: { pid: c.pid, startedUtc: START } }) });
+      const next = new Map<string, number>();
+      await loadHelperSeeds(m.fs, FILE, next, () => undefined);
+      expect(next.get("gadget")).toBe(c.pid);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("(d) the start time read for a process is the same whatever time zone the reading run has", async () => {
+    // Fails on: a start time in local time (`ps -o lstart=` follows the run's TZ): a run in another zone found the same process "reused".
+    const c = await child();
+    try {
+      const mod = new URL("../../src/apply/owner-waiter.ts", import.meta.url).pathname;
+      const read = (tz: string) =>
+        Bun.spawnSync([process.execPath, "-e", `import { psStartTimeUtc as f } from ${JSON.stringify(mod)}; console.log(f(${c.pid}))`], { env: { ...process.env, TZ: tz }, stdout: "pipe" }).stdout.toString().trim();
+      const a = read("Pacific/Honolulu");
+      expect(a).not.toBe("");
+      expect(read("Asia/Tokyo")).toBe(a);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("(e) a saved key that is no package name is not loaded", async () => {
+    // Fails on: no key check in loadHelperSeeds (a key of the file is a name only run.ts's own map should hold).
+    const c = await child();
+    try {
+      const m = memory({ [FILE]: JSON.stringify({ "bad key; x": { pid: c.pid, startedUtc: START }, "owner restart argv [\"a\"]": { pid: c.pid, startedUtc: START }, gadget: { pid: c.pid, startedUtc: START } }) });
+      const next = new Map<string, number>();
+      await loadHelperSeeds(m.fs, FILE, next, () => START);
+      expect([...next.keys()]).toEqual(["gadget"]);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("an entry an earlier version wrote (a start time in local time, under another name) holds while its group lives", async () => {
+    // Fails on: reading the old `started` field as a start time to compare (a zone-dependent text would drop the helper at the first run).
+    const c = await child();
+    try {
+      const m = memory({ [FILE]: JSON.stringify({ gadget: { pid: c.pid, started: "Sat Dec  5 22:00:00 2026" } }) });
+      const next = new Map<string, number>();
+      await loadHelperSeeds(m.fs, FILE, next, () => "another text");
+      expect(next.get("gadget")).toBe(c.pid);
     } finally {
       c.kill("SIGKILL");
       await c.exited;
