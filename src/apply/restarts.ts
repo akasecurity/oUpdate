@@ -39,7 +39,7 @@ export async function restartUpgraded(
     staleOwners?: StaleOwner[];
     /** Filled with each label handed to its owner command (label → command name), for the stale-keg check. */
     ownerHanded?: Map<string, string>;
-    /** Packages whose helper is still running as root after its bound (package → pid): filled here, read by the stale-keg step and the restored phase. */
+    /** Packages whose helper is still running as root after its bound (last path segment of the package → pid): filled here, read by the stale-keg step and the restored phase. */
     helperRunning?: Map<string, number>;
     /** The run's log: a helper that passed its bound is named there. */
     log?: string[];
@@ -93,15 +93,17 @@ export async function restartUpgraded(
       continue;
     }
     const h = o.helper;
+    // The run's helperRunning map is keyed by the last path segment (a tap-qualified name `user/tap/foo` is `foo`), as its other readers key it.
+    const hkey = pkg.split("/").at(-1)!;
     if (h?.detached?.includes(pkg)) {
       // A restart that would cut this run's own connection: later, detached, through the helper.
       if (!(await env.exists(`${daemons}/${label}.plist`))) {
         out.push(`${pkg}(FAILED: no launchd plist for ${label})`);
       } else if (!(await env.exists(h.path))) {
         out.push(`${pkg}(FAILED: ${h.path} missing)`);
-      } else if (o.helperRunning?.get(pkg) !== undefined && groupAlive(o.helperRunning.get(pkg)!)) {
+      } else if (o.helperRunning?.get(hkey) !== undefined && groupAlive(o.helperRunning.get(hkey)!)) {
         // The deferred helper would run beside the one still running as root.
-        const running = o.helperRunning.get(pkg)!;
+        const running = o.helperRunning.get(hkey)!;
         o.log?.push(`  ${basename(h.path)} for ${pkg} is still running (pid ${running}) — the deferred restart is not scheduled`);
         out.push(`${pkg}(FAILED to restart, helper pid ${running} still running)`);
       } else {
@@ -118,7 +120,7 @@ export async function restartUpgraded(
     if (await env.exists(`${daemons}/${label}.plist`)) {
       let ok = false;
       if (h?.packages.includes(pkg)) {
-        const recorded = o.helperRunning?.get(pkg);
+        const recorded = o.helperRunning?.get(hkey);
         const running = recorded !== undefined && groupAlive(recorded) ? recorded : undefined;
         if (running !== undefined) {
           // Its helper from earlier this run is still going: no second one alongside it.
@@ -136,7 +138,7 @@ export async function restartUpgraded(
             const alive = await stillRunningAfterTimeout(hr, env.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))));
             if (alive !== undefined) {
               o.log?.push(`  ${basename(h.path)} still running after its time bound (pid ${alive}) — oupdate cannot signal a root process, check ${label} once \`ps -g ${alive}\` shows it gone`);
-              o.helperRunning?.set(pkg, alive);
+              o.helperRunning?.set(hkey, alive);
               out.push(`${pkg}(FAILED to restart, helper pid ${alive} still running)`);
               continue;
             }
