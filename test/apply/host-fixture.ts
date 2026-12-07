@@ -42,6 +42,10 @@ export interface HostScript {
   /** Only when `--include-implicit` is in the argv / only when `--include-optional` is: the extra `brew deps` output by name. */
   implicitDeps?: Record<string, string>;
   optionalDeps?: Record<string, string>;
+  /** brew info --json=v2 --formula: uses_from_macos and uses_from_macos_bounds by name (absent: the keys are left out). */
+  /** `sw_vers -productVersion` (absent: the command prints nothing). */
+  macos?: string;
+  usesFromMacos?: Record<string, { entries: unknown; bounds?: unknown }>;
   /** brew info --json=v2 --formula: alias -> canonical name; the installed keg's used_options by name. */
   aliases?: Record<string, string>;
   usedOptions?: Record<string, string[]>;
@@ -126,7 +130,7 @@ export function fakeHost(s: HostScript = {}) {
       }
       if (rest.startsWith("info --json=v2 --formula ")) {
         const nm = a.at(-1)!;
-        return ok(JSON.stringify({ formulae: [{ name: (s.aliases?.[nm] ?? nm).split("/").at(-1), full_name: s.fullNames?.[nm] ?? s.aliases?.[nm] ?? nm, dependencies: [], build_dependencies: s.buildDeps?.[nm] ?? [], installed: s.installedKegs?.[nm] ?? [{ used_options: s.usedOptions?.[nm] ?? [] }] }] }));
+        return ok(JSON.stringify({ formulae: [{ name: (s.aliases?.[nm] ?? nm).split("/").at(-1), full_name: s.fullNames?.[nm] ?? s.aliases?.[nm] ?? nm, dependencies: [], build_dependencies: s.buildDeps?.[nm] ?? [], ...(s.usesFromMacos?.[nm] ? { uses_from_macos: s.usesFromMacos[nm].entries, ...(s.usesFromMacos[nm].bounds !== undefined ? { uses_from_macos_bounds: s.usesFromMacos[nm].bounds } : {}) } : {}), installed: s.installedKegs?.[nm] ?? [{ used_options: s.usedOptions?.[nm] ?? [] }] }] }));
       }
       if (rest.startsWith("info --json=v2 ")) {
         const fs = a.slice(2);
@@ -145,6 +149,7 @@ export function fakeHost(s: HostScript = {}) {
       const next = lsof.length > 1 ? lsof.shift()! : lsof[0];
       return next === undefined ? { rc: 1, out: "", err: "" } : typeof next === "string" ? ok(next) : { rc: 0, out: next.out, err: next.err };
     }
+    if (cmd === "sw_vers") return ok(s.macos === undefined ? "" : `${s.macos}\n`);
     if (cmd === "ps") {
       const p = s.ps?.[argv[4]!];
       const v = argv[2] === "comm=" ? p?.comm : argv[2] === "command=" ? p?.command : p?.ppid;
