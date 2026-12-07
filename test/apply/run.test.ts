@@ -7,6 +7,8 @@ import { describe, expect, test } from "bun:test";
 import type { AppNet } from "../../src/apply/appbundle.ts";
 import { KILL_GRACE_MS, realExec, runStopTasks, type Exec } from "../../src/apply/exec.ts";
 import { applyHost, type GkOps } from "../../src/apply/run.ts";
+import { helperStartTime } from "../../src/apply/run-ctx.ts";
+import { pendingPath } from "../../src/apply/release-checks.ts";
 import { parsePrevSummary } from "../../src/host/prev-log.ts";
 import { fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
@@ -1017,6 +1019,31 @@ describe("slice 7 re-review", () => {
         expect(stopped).toBe(true);
         expect(res.log.some((l) => l.includes("could not write"))).toBe(false);
         expect(JSON.parse(h.files.get("/state.test/helper-seeds.json")!).other.pid).toBe(child.pid);
+      } finally {
+        child.kill("SIGKILL");
+        await child.exited;
+      }
+    }, 30_000);
+    test("a helper whose record another run deleted during this run is kept in the seed file", async () => {
+      // Fails on: the covered closure of saveHelperSeeds in run.ts keepHelpers (a key read from this run's rcPending counts as carried by a record): the record is gone from disk, the file leaves the helper out, and the next run holds nothing for it.
+      const child = Bun.spawn(["/bin/sleep", "60"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+      try {
+        const path = pendingPath("/state.test", "example/tap/other");
+        const record = { formula: "example/tap/other", full: "example/tap/other", rack: "/brew/Cellar/other", from: "1", beforeRan: true, at: "t", helperPid: child.pid, helperStarted: helperStartTime(child.pid) };
+        const h = fakeHost({ formulas: "good-a", verbose: "good-a (1.0) < 1.1", formulaTaps: { "good-a": "homebrew/core" }, dirs: ["/brew/Cellar"], lsof: ["COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n"], files: { [path]: `${JSON.stringify(record)}\n` } });
+        // Another run ends the check and deletes the record right after this run has read it.
+        const dir = path.slice(0, path.lastIndexOf("/"));
+        const listDir = h.fs.listDir;
+        h.fs.listDir = async (d) => (d === dir ? ["example%2Ftap%2Fother.json"] : listDir(d));
+        const readFile = h.fs.readFile;
+        h.fs.readFile = async (p) => {
+          const t = await readFile(p);
+          if (p === path) h.files.delete(path);
+          return t;
+        };
+        await applyHost(testConfig({ npm: null }), h.exec, h.fs, { dryRun: false, reviewer: scripted([], "APPROVE").r, typeB: fakeTypeB(0).typeB, now: new Date(2026, 9, 22, 7, 0) });
+        expect(h.files.has(path)).toBe(false);
+        expect(JSON.parse(h.files.get("/state.test/helper-seeds.json") ?? "{}").other?.pid).toBe(child.pid);
       } finally {
         child.kill("SIGKILL");
         await child.exited;
