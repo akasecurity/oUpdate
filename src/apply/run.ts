@@ -255,13 +255,14 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   }
   let stuckDirty = false;
   let stuckBroken = false;
+  // A cask exclusion applies to casks only: the brew lane filters casks itself (pendingFromOutdated holds them), and no other lane carries cask names.
   const track = (lane: string, pending: string[]): string[] | undefined => {
     if (dryRun) return [];
     if (stuckState === undefined) {
       stuckBroken = true;
       return undefined;
     }
-    const t = trackStuck(stuckState, lane, pending, { today, after: cfg.stuckAfter, exclude: cfg.caskExclude });
+    const t = trackStuck(stuckState, lane, pending, { today, after: cfg.stuckAfter });
     stuckState = t.state;
     stuckDirty = true;
     if (t.stuck.length) log.push(`  STUCK [${lane}]: ${t.stuck.join(" ")} — pending ${cfg.stuckAfter}+ consecutive runs`);
