@@ -7,7 +7,7 @@ import type { AppNet } from "./appbundle.ts";
 import type { Reviewer } from "../review.ts";
 import type { ApplyConfig } from "./config.ts";
 import { groupAlive, type Exec } from "./exec.ts";
-import { seedWithheld, type SeedWithheld } from "./helper-seeds.ts";
+import { OWNER_ARGV_PREFIX, seedWithheld, type SeedWithheld } from "./helper-seeds.ts";
 import type { ApplyFs } from "./fs.ts";
 import type { KegEnv } from "./kegs.ts";
 import type { GkPrior } from "./gatekeeper.ts";
@@ -90,7 +90,6 @@ export const PKG_NAME = /^[\w@.+-]+(\/[\w@.+-]+){0,2}$/;
 export const uniq = (xs: string[]) => [...new Set(xs)];
 export const last = (n: string) => n.split("/").at(-1)!;
 /** The key an owner argv restart still running is recorded under in the run's helperRunning map (the key is no package name). */
-const OWNER_ARGV_PREFIX = "owner restart argv ";
 export const ownerArgvKey = (argv: readonly string[]) => `${OWNER_ARGV_PREFIX}${JSON.stringify(argv)}`;
 /** The restart argvs the staleOwners entries give these owner labels (a glob entry gives the same argv to every label it matches). */
 export const ownerArgvs = (staleOwners: readonly StaleOwner[] | undefined, labels: readonly string[]): string[][] => {

@@ -19,6 +19,25 @@ type Seeds = Record<string, { pid: number; startedUtc?: string; withheld?: numbe
 /** The pattern of a package key (the same as PKG_NAME in run-ctx.ts, which cannot be imported here without a cycle). */
 export const SEED_KEY = /^[\w@.+-]+(\/[\w@.+-]+){0,2}$/;
 
+/**
+ * The key an owner argv restart still running is recorded under in a run's helper map (it is no package name). Here rather than in run-ctx.ts, which imports this
+ * file. A seed file from an earlier version, or edited by hand, must not hold anything it cannot name: the key is the prefix and a JSON array of strings, and no longer
+ * than MAX_OWNER_ARGV_KEY (what any argv the config takes writes to).
+ */
+export const OWNER_ARGV_PREFIX = "owner restart argv ";
+// The longest key a config argv can make: at most 64 entries (owner-waiter.ts RESTART_ARGV_MAX) of at most 4096 characters (config.ts ARG_MAX), each of which JSON
+// writes in at most 6 characters per character (\uXXXX) plus 2 quotes and a comma, in brackets, after the prefix. A longer key is no config argv.
+const MAX_OWNER_ARGV_KEY = OWNER_ARGV_PREFIX.length + 2 + 64 * (4096 * 6 + 3);
+export const isOwnerArgvKey = (key: string): boolean => {
+  if (!key.startsWith(OWNER_ARGV_PREFIX) || key.length > MAX_OWNER_ARGV_KEY) return false;
+  try {
+    const v: unknown = JSON.parse(key.slice(OWNER_ARGV_PREFIX.length));
+    return Array.isArray(v) && v.length > 0 && v.every((a) => typeof a === "string");
+  } catch {
+    return false;
+  }
+};
+
 /** Runs in which each seed-only helper (no pending record) held the owner restart waiter: key → its pid and the count (a new pid starts again at 0). */
 export type SeedWithheld = Map<string, { pid: number; n: number }>;
 export const seedWithheld = (counts: SeedWithheld | undefined, key: string, pid: number): number => {
@@ -33,7 +52,7 @@ const parse = (text: string | undefined): Seeds | undefined => {
     if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
     const out: Seeds = {};
     for (const [k, e] of Object.entries(v)) {
-      if (!SEED_KEY.test(k)) continue;
+      if (!SEED_KEY.test(k) && !isOwnerArgvKey(k)) continue;
       const { pid, startedUtc, withheld } = (e ?? {}) as { pid?: unknown; startedUtc?: unknown; withheld?: unknown };
       if (Number.isInteger(pid) && (pid as number) > 1) {
         out[k] = {
