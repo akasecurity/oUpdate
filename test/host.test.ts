@@ -285,6 +285,13 @@ describe("hostReport", () => {
     expect(r.notes.join(" ")).toContain("npm part(s) the report cannot read: upgraded: a;FAILED — z");
     expect(r.compare?.unrecognized).toEqual(["upgraded: a;FAILED — z"]);
   });
+  test("an unrecognized npm part prints without terminal control bytes; a plain part prints unchanged", async () => {
+    const bad = (part: string) => ["=== host-update hosta 2026-10-21 07:00 ===", "=== hosta summary ===", "  brew: nothing to update", `  npm:  ${part}`].join("\n");
+    const note = async (part: string) => (await hostReport({ host: "hosta", raw, prevLog: bad(part), prev: undefined, feed: { query: async () => [] }, now: new Date("2026-10-21T20:00:00Z") })).notes.find((n) => n.includes("cannot read"))!;
+    const n = await note("weird\u001b[31m red\u0007 part\u202e");
+    expect(n).toBe("1 npm part(s) the report cannot read: weird[31m red part");
+    expect(await note("odd part")).toBe("1 npm part(s) the report cannot read: odd part");
+  });
   test("no previous updater block: compare is null and the report says so", async () => {
     const r = await hostReport({ host: "otherhost", raw, prevLog: "", prev: undefined, feed: { query: async () => [] }, now: new Date("2026-10-21T20:00:00Z") });
     expect(r.compare).toBeNull();
