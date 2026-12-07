@@ -396,6 +396,8 @@ export async function applyMain(c: Extract<HostCommand, { mode: "apply" | "gatek
       return { text: lines.join("\n"), rc: await settle(g.rc) };
     }
     if (!c.dryRun) mkdirSync(cfg.stateDir, { recursive: true });
+    // config.json's mtime before the run: the backup cleanup is skipped if it changed meanwhile.
+    const cfgMtimeBefore = await deps.fs.mtimeMs?.(c.config);
     const r = await applyHost(cfg, deps.exec, deps.fs, { dryRun: c.dryRun, now, onLine: (l) => emit(l), isStopping: () => stopCode !== undefined, cliRc: () => stopCode ?? (logBroken ? 1 : undefined), ownerWaiterArgv: deps.ownerWaiterArgv ?? ownerWaiterArgv(c.config), ...(deps.previousUpdater ? { previousUpdater: deps.previousUpdater } : {}), ...(deps.jobRunners ? { jobRunners: deps.jobRunners } : {}) });
     // The end-of-run notice is logged after the summary block: emitted by applyHost already.
     // The policy check's warnings, after the summary (the digest reads only the run block above it).
@@ -406,7 +408,7 @@ export async function applyMain(c: Extract<HostCommand, { mode: "apply" | "gatek
       try {
         // The age reference is <dir>/config.json: only a run read from a file of that name cleans (a --config named like a backup never does).
         if (basename(c.config) !== "config.json") emit(`config backup: cleanup skipped — --config is ${basename(c.config)}, not config.json`);
-        else for (const l of await cleanOldBackups(dirname(c.config), deps.fs, c.dryRun)) emit(l);
+        else for (const l of await cleanOldBackups(dirname(c.config), deps.fs, c.dryRun, cfgMtimeBefore)) emit(l);
       } catch (e) {
         emit(`WARNING: config backup: cleanup skipped (${e instanceof Error ? e.message : String(e)})`);
       }

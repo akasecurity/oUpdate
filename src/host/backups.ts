@@ -16,12 +16,14 @@ export const isBackupName = (name: string) => BACKUP_PREFIXES.some((p) => name.l
 /**
  * Deletes the old backups in `dir`; returns the log lines. A backup is old when its mtime is before
  * config.json's. A failed delete is a warning line, never a failure. No config.json (or no way to
- * read mtimes): nothing is deleted.
+ * read mtimes): nothing is deleted. `before` is config.json's mtime when the run began: if it has
+ * changed since, someone edited the file during the run, and the backup that edit made is not old.
  */
-export async function cleanOldBackups(dir: string, fs: Pick<ApplyFs, "listDir" | "mtimeMs" | "remove">, dryRun: boolean): Promise<string[]> {
+export async function cleanOldBackups(dir: string, fs: Pick<ApplyFs, "listDir" | "mtimeMs" | "remove">, dryRun: boolean, before?: number): Promise<string[]> {
   if (!fs.mtimeMs) return [];
   const cur = await fs.mtimeMs(at(dir, "config.json"));
   if (cur === undefined) return [];
+  if (before !== undefined && cur !== before) return ["config backup: cleanup skipped — config.json changed during the run"];
   const lines: string[] = [];
   for (const name of (await fs.listDir(dir)).filter(isBackupName).sort()) {
     const path = at(dir, name);
