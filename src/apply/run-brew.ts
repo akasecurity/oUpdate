@@ -101,6 +101,7 @@ export function assembleBrew(rt: RunCtx): string {
 export async function brewSection(rt: RunCtx) {
   const { opts, dryRun, host, r, tb, log, b, brewHeldBase, x, notify, step, tbEnv, tbOpts, brewFailed, rcEnv, rcPending, rcBroken, rcUnchecked, gatedOutdated, cfg, fs } = rt;
   log.push("", "--- brew ---");
+  b.holdsUnread = true;
   const v = await x([cfg.brew, "--version"]);
   if (v.rc === 127) {
     log.push(`${cfg.brew} not found — skipping the brew phase`);
@@ -189,6 +190,7 @@ export async function brewSection(rt: RunCtx) {
     b.pinWarn = `WARNING: brew list --pinned failed (rc ${pinnedQ.rc}) — brew pins not read, repo pins still held`;
     log.push(`  ${b.pinWarn}`);
   }
+  b.holdsUnread = false;
   for (const e of cfg.policyEntries?.pinRoots ?? []) log.push(`  pin root ${JSON.stringify(e.value)} from the policy: owner ${JSON.stringify(e.owner)}, reason ${JSON.stringify(e.reason)}`);
   const files = fs.pinFiles(cfg.pinRoots);
   for (const [kind, names] of [["brew", formulas], ["cask", casks]] as const) {

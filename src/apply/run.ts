@@ -552,8 +552,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     if (dryRun || b.noBrew) return;
     // A failed brew update (a non-zero exit or a timeout) ended the brew phase before the holds were read (pins, self-bun, release
     // checks, running casks): the brew lane's stuck tracking is skipped, so this run counts toward no streak. Other lanes keep their own rows.
-    if (b.updateFailed) {
-      log.push("stuck tracking skipped: brew update failed, nothing was checked this run");
+    if (b.updateFailed || b.holdsUnread) {
+      log.push(`stuck tracking skipped: ${b.updateFailed ? "brew update failed" : "a brew call timed out before the holds were read"}, nothing was checked this run`);
       return;
     }
     const q = await x([cfg.brew, "outdated", "--json=v2", "--greedy-auto-updates", ...(b.fetchHead ? ["--fetch-HEAD"] : [])]);

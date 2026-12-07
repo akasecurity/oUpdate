@@ -1448,6 +1448,26 @@ describe("a failed brew update ends the brew phase (OUP-326)", () => {
     expect(r.brew).not.toContain("STUCK");
     expect(r.files.get(STATE_FILE)).toBe(seed);
   });
+  for (const call of ["brew outdated --cask", "brew list --pinned"]) {
+    test(`a timed-out ${call} (before the holds are read) is not counted stuck: no STUCK line, the state file as it was`, async () => {
+      const seed = `brew${T}other=1${T}5${T}2026-10-01\n`;
+      const r = await run({
+        formulas: "duckdb good-a", verbose: "duckdb (1.5.5) < 2.0.0\ngood-a (1.0) < 1.1", formulaTaps: { duckdb: "homebrew/core", "good-a": "homebrew/core" },
+        pinFiles: [{ repo: "example-repo", path: "/repos.test/example-repo/pins.json", text: '{"brew":{"duckdb":"1.5.5"}}' }],
+        files: { [STATE_FILE]: seed }, timeout: [call],
+      }, { cfg: { stuckAfter: 1 } });
+      expect(r.brew).not.toContain("STUCK");
+      expect(r.files.get(STATE_FILE)).toBe(seed);
+    });
+  }
+  test("control: holds read, a failed upgrade still counts as stuck", async () => {
+    const r = await run({
+      formulas: "duckdb good-a", verbose: "duckdb (1.5.5) < 2.0.0\ngood-a (1.0) < 1.1", formulaTaps: { duckdb: "homebrew/core", "good-a": "homebrew/core" },
+      pinFiles: [{ repo: "example-repo", path: "/repos.test/example-repo/pins.json", text: '{"brew":{"duckdb":"1.5.5"}}' }],
+      upgradeRc: { "good-a": 1 },
+    }, { cfg: { stuckAfter: 1 } });
+    expect(r.brew).toContain("STUCK: good-a=");
+  });
   test("a failed upgrade of a package named update, after a successful brew update, still advances the streak", async () => {
     const r = await run({ formulas: "update", verbose: "update (1.0) < 1.1", formulaTaps: { update: "homebrew/core" }, upgradeRc: { update: 1 } }, { cfg: { stuckAfter: 1 } });
     expect(r.calls).toContain("brew upgrade update");
