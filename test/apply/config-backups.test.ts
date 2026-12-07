@@ -166,6 +166,28 @@ describe("old config backups", () => {
     for (const f of Object.keys(OLD)) expect(existsSync(join(c.dir, f))).toBe(true);
   });
 
+  test("a config.json edited during the run keeps every backup; an untouched one still cleans", async () => {
+    const c = setup({ ...OLD });
+    const h = fakeHost();
+    let edited = false;
+    const exec: Exec = async (argv, o) => {
+      if (!edited) {
+        edited = true;
+        // An editor saves a backup of the old file, then rewrites config.json, mid-run.
+        utimesSync(c.cfg, T0 + 2000, T0 + 2000);
+      }
+      return h.exec(argv, o);
+    };
+    const r = await applyMain({ mode: "apply", config: c.cfg, dryRun: false, host: "hosta" }, { exec, fs: fsFor(c.dir), out: () => {} });
+    expect(edited).toBe(true);
+    expect(r.text).toContain("config backup: cleanup skipped — config.json changed during the run");
+    for (const f of Object.keys(OLD)) expect(existsSync(join(c.dir, f))).toBe(true);
+    // Control: the same dir, nothing edited during the run: the old backups go.
+    const r2 = await run(c, false);
+    expect(r2.text).toContain("config backup: deleted");
+    for (const f of Object.keys(OLD)) expect(existsSync(join(c.dir, f))).toBe(false);
+  });
+
   test("a failed apply run (rc 1) deletes nothing", async () => {
     const c = setup({ ...OLD });
     const h = fakeHost({ lsof: ["COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nlaunchd 1 root txt REG 1,4 1 2 /sbin/launchd\n"], casks: "app", caskTaps: { app: "homebrew/cask" }, verbose: "app (1.0) != 1.1", upgradeRc: { "--cask --greedy app": 1 } });
