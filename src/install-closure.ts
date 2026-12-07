@@ -1727,14 +1727,37 @@ const FS_READ_ONLY = new Set(["readFile", "readFileSync", "readdir", "readdirSyn
 // imported for createRequire or builtinModules is no write receiver.
 // The receivers a module's own require is read through: module, require.main, module.parent, process.mainModule (each hands out the real loader).
 const LOAD_RECEIVER = String.raw`(?:(?:module|require\s*\.\s*main|module\s*\.\s*parent|process\s*\.\s*mainModule)\s*\.\s*)?`;
+// The word a load is spelled with: `require`, and the names bound to a createRequire result (`const req = createRequire(import.meta.url); req("fs")`), at most 16.
+function requireWord(text: string): string {
+  if (!text.includes("createRequire")) return "require";
+  const ns = new Set<string>();
+  for (const m of text.matchAll(/(?<![\w$.])([\w$]+)\s*=(?!=)\s*(?:await\s+)?(?:[\w$]+\s*\.\s*)?createRequire\s*\(/g)) if (ns.size < 16) ns.add(m[1]!.replace(/\$/g, "\\$"));
+  return ns.size ? `(?:require|${[...ns].join("|")})` : "require";
+}
+// The transpiled forms wrap a load (`__importStar(require("fs"))`, `tslib_1.__importStar(...)`, `_interopRequireWildcard(...)`, `__toESM(x, !0)`): the result is the module too.
+const WRAP_HELPERS = String.raw`(?:[\w$]+\s*\.\s*)?(?:__importDefault|__importStar|__toESM|_interopRequireDefault|_interopRequireWildcard)`;
+const WRAP_ARG = String.raw`(?:\s*,\s*[\w$.!]{1,20})?`;
 function moduleReceiver(text: string): boolean {
   const names = new Set<string>();
-  for (const m of text.matchAll(new RegExp(String.raw`(?<![\w$])([\w$]+)\s*=(?!=)\s*(?:await\s+)?${LOAD_RECEIVER}(?:require\s*\(\s*|import\s*\(\s*|process\s*\.\s*getBuiltinModule\s*\(\s*)["'\x60](?:node:)?module["'\x60]\s*\)|\bimport(?![\w$])\s*(?:([\w$]+)\s*(?:,\s*)?)?(?:\*\s*as\s+([\w$]+)\s*)?from\s*["'\x60](?:node:)?module["'\x60]`, "g"))) for (const g of [m[1], m[2], m[3]]) if (g) names.add(g);
+  const REQ = requireWord(text);
+  const MOD = String.raw`(?:${LOAD_RECEIVER}(?:${REQ}\s*\(\s*|import\s*\(\s*|process\s*\.\s*getBuiltinModule\s*\(\s*)["'\x60](?:node:)?module["'\x60]\s*\))`;
+  for (const m of text.matchAll(new RegExp(String.raw`(?<![\w$])([\w$]+)\s*=(?!=)\s*(?:await\s+)?(?:${MOD}|${WRAP_HELPERS}\s*\(\s*${MOD}${WRAP_ARG}\s*\)(?:\s*\.\s*default)?)|\bimport(?![\w$])\s*(?:([\w$]+)\s*(?:,\s*)?)?(?:\*\s*as\s+([\w$]+)\s*)?from\s*["'\x60](?:node:)?module["'\x60]`, "g"))) for (const g of [m[1], m[2], m[3]]) if (g) names.add(g);
+  // The class itself taken from the builtin (`const { Module } = require("module")`, `import { Module } from "module"`, `{ Module: K }`) is the builtin too.
+  for (const m of text.matchAll(new RegExp(String.raw`\{([^{}]*)\}\s*=(?!=)\s*(?:await\s+)?(?:${MOD}|${WRAP_HELPERS}\s*\(\s*${MOD}${WRAP_ARG}\s*\))|\bimport(?![\w$])\s*(?:[\w$]+\s*,\s*)?\{([^{}]*)\}\s*from\s*["'\x60](?:node:)?module["'\x60]`, "g"))) {
+    for (const part of (m[1] ?? m[2] ?? "").split(",")) {
+      const tok = part.trim().split(/[:\s]+/);
+      if (tok[0] === "Module") names.add((tok[1] === "as" ? tok[2] : tok[1]) || "Module");
+    }
+  }
   names.delete("");
-  // A name bound to a name of the builtin (`const N = M`) is the same builtin (twice: a chain of two).
-  for (let pass = 0; pass < 2 && names.size; pass++) for (const m of text.matchAll(/(?<![\w$.])([\w$]+)\s*=(?!=)\s*([\w$]+)(?![\w$.(\[])/g)) if (names.has(m[2]!)) names.add(m[1]!);
+  // A name bound to a name of the builtin (`const N = M`, `= (M)`, `= M.Module`) is the same builtin (twice: a chain of two).
+  for (let pass = 0; pass < 2 && names.size; pass++) for (const m of text.matchAll(/(?<![\w$.])([\w$]+)\s*=(?!=)[\s(]*([\w$]+)(?:\s*\.\s*(?:Module|default))?\s*\)?(?![\w$.(\[])/g)) if (names.has(m[2]!)) names.add(m[1]!);
   if (names.size === 0) return false;
-  for (const m of text.matchAll(/(?<![\w$.])([\w$]+)\s*(?:\?\.|\.)\s*(?:prototype|__proto__)(?![\w$])/g)) {
+  // A name bound to the builtin's prototype (`const P = M.prototype`) is a write receiver of its own.
+  const protos = new Set<string>();
+  for (const m of text.matchAll(/(?<![\w$.])([\w$]+)\s*=(?!=)\s*([\w$]+)(?:\s*\.\s*(?:Module|default))?\s*(?:\?\.|\.)\s*prototype(?![\w$])/g)) if (names.has(m[2]!)) protos.add(m[1]!);
+  for (const m of text.matchAll(/(?<![\w$.])([\w$]+)\s*(?:\?\.|\.)\s*[\w$]+\s*(?:\?\?|\|\||&&|\*\*|>>>|<<|>>|[-+*\/%&|^])?=(?!=)|(?:defineProperty|defineProperties|setPrototypeOf|Reflect\s*\.\s*set|Object\s*\.\s*assign)\s*\(\s*([\w$]+)/g)) if (protos.has(m[1] ?? m[2] ?? "")) return true;
+  for (const m of text.matchAll(/(?<![\w$.])([\w$]+)(?:\s*\.\s*(?:Module|default))?\s*(?:\?\.|\.)\s*(?:prototype|__proto__)(?![\w$])/g)) {
     if (!names.has(m[1]!)) continue;
     // A write on that receiver: an assignment to it or a member of it, or it as the target of a defineProperty-like call. A read beside a start is no write.
     const at = m.index ?? 0;
@@ -1750,9 +1773,10 @@ function writesLoaderSurfaceAndStarts(text: string, blank: string): boolean {
   const taken = new Set<string>();
   // A load of the module: require("fs"), module.require("fs"), process.getBuiltinModule("fs"), import("fs"), each optionally awaited. Any `name =` before it binds
   // the name (a declaration, a comma declarator, an assignment).
-  const LOAD = String.raw`(?:\(\s*)?(?:await\s+)?${LOAD_RECEIVER}(?:require\s*\(\s*|process\s*\.\s*getBuiltinModule\s*\(\s*|import\s*\(\s*)["'\x60]${FS_MODULE}["'\x60]\s*\)`;
+  const REQ = requireWord(text);
+  const LOAD = String.raw`(?:\(\s*)?(?:await\s+)?${LOAD_RECEIVER}(?:${REQ}\s*\(\s*|process\s*\.\s*getBuiltinModule\s*\(\s*|import\s*\(\s*)["'\x60]${FS_MODULE}["'\x60]\s*\)`;
   // The transpiled forms wrap the load (`__importStar(require("fs"))`, `__toESM(require("fs"), 1)`): the name is the module too.
-  const WRAPPED = String.raw`(?:__importDefault|__importStar|__toESM)\s*\(\s*${LOAD}(?:\s*,\s*[\w$.]{1,20})?\s*\)`;
+  const WRAPPED = String.raw`${WRAP_HELPERS}\s*\(\s*${LOAD}${WRAP_ARG}\s*\)(?:\s*\.\s*default)?`;
   for (const m of text.matchAll(new RegExp(String.raw`(?<![\w$])([\w$]+)\s*=(?!=)\s*(?:${LOAD}|${WRAPPED})|\bimport(?![\w$])\s*(?:([\w$]+)\s*(?:,\s*)?)?(?:\*\s*as\s+([\w$]+)\s*)?from\s*["'\x60]${FS_MODULE}["'\x60]|\bimport(?![\w$])\s*([\w$]+)\s*,\s*\{[^{}]*\}\s*from\s*["'\x60]${FS_MODULE}["'\x60]`, "g"))) for (const g of [m[1], m[2], m[3], m[4]]) if (g) fsNames.add(g);
   // The members of a destructuring pattern (one level of nesting: `{ promises: { writeFile } }`): `a`, `a: b`, `a as b`, `...a`. The token split is linear in a run of spaces
   // (a split on `\s+as\s+` is not).
@@ -1765,25 +1789,30 @@ function writesLoaderSurfaceAndStarts(text: string, blank: string): boolean {
       else if (name) taken.add(name);
     }
   };
-  for (const m of text.matchAll(new RegExp(String.raw`\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}\s*=(?!=)\s*${LOAD}|\bimport(?![\w$])\s*(?:[\w$]+\s*,\s*)?\{([^{}]*)\}\s*from\s*["'\x60]${FS_MODULE}["'\x60]`, "g"))) takeParts(m[1] ?? m[2] ?? "");
+  for (const m of text.matchAll(new RegExp(String.raw`\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}\s*=(?!=)\s*(?:${LOAD}|${WRAPPED})|\bimport(?![\w$])\s*(?:[\w$]+\s*,\s*)?\{([^{}]*)\}\s*from\s*["'\x60]${FS_MODULE}["'\x60]`, "g"))) takeParts(m[1] ?? m[2] ?? "");
   // A name bound to a member read of a binding (`const p = fs.promises`) or to the binding itself (`const f = fs`) is the same module (twice: a chain of two); a
   // pattern taken from a binding (`const { writeFileSync: w } = fs`, `= fs.promises`) takes its members.
   for (let pass = 0; pass < 2 && fsNames.size; pass++) {
-    for (const m of blank.matchAll(/(?<![\w$])([\w$]+)\s*=(?!=)\s*(?:await\s+)?([\w$]+)(?:\s*(?:\?\.|\.)\s*promises)?(?![\w$])(?!\s*[.(\[])/g)) if (fsNames.has(m[2]!)) fsNames.add(m[1]!);
+    for (const m of blank.matchAll(/(?<![\w$])([\w$]+)\s*=(?!=)\s*(?:await\s+)?([\w$]+)(?:\s*(?:\?\.|\.)\s*default)?(?:\s*(?:\?\.|\.)\s*promises)?(?![\w$])(?!\s*[.(\[])/g)) if (fsNames.has(m[2]!)) fsNames.add(m[1]!);
   }
-  if (fsNames.size) for (const m of blank.matchAll(/\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}\s*=(?!=)\s*(?:await\s+)?([\w$]+)(?:\s*(?:\?\.|\.)\s*promises)?(?![\w$])(?!\s*[.(\[])/g)) if (fsNames.has(m[2]!)) takeParts(m[1]!);
+  if (fsNames.size) for (const m of blank.matchAll(/\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}\s*=(?!=)\s*(?:await\s+)?([\w$]+)(?:\s*(?:\?\.|\.)\s*default)?(?:\s*(?:\?\.|\.)\s*promises)?(?![\w$])(?!\s*[.(\[])/g)) if (fsNames.has(m[2]!)) takeParts(m[1]!);
   const fsLoaded = fsNames.size > 0 || taken.size > 0 || new RegExp(String.raw`["'\x60]${FS_MODULE}["'\x60]`).test(text);
   const fsWrites = new Set<string>();
   for (const name of taken) if (!FS_READ_ONLY.has(name)) fsWrites.add(name);
   // A member of an inline load: require("fs").writeFileSync(...).
-  for (const m of text.matchAll(new RegExp(String.raw`\b(?:require|import)\s*\(\s*["'\x60]${FS_MODULE}["'\x60]\s*\)(?:\s*\))?\s*(?:\?\.|\.)\s*(?:promises\s*(?:\?\.|\.)\s*)?([\w$]+)`, "g"))) if (!FS_READ_ONLY.has(m[1]!)) fsWrites.add(m[1]!);
+  for (const m of text.matchAll(new RegExp(String.raw`\b(?:${REQ}|import)\s*\(\s*["'\x60]${FS_MODULE}["'\x60]\s*\)(?:\s*\))?\s*(?:\?\.|\.)\s*(?:promises\s*(?:\?\.|\.)\s*)?([\w$]+)`, "g"))) if (!FS_READ_ONLY.has(m[1]!)) fsWrites.add(m[1]!);
   if (fsNames.size) {
     // One pass over the members taken from any of the names, and one each for a computed key or a call, and a hand-off: a set lookup per match.
-    for (const m of blank.matchAll(/(?<![\w$.])([\w$]+)\s*(?:\?\.|\.)\s*(?:promises\s*(?:\?\.|\.)\s*)?([\w$]+)/g)) if (fsNames.has(m[1]!) && !FS_READ_ONLY.has(m[2]!)) fsWrites.add(m[2]!);
+    for (const m of blank.matchAll(/(?<![\w$.])([\w$]+)\s*(?:\?\.|\.)\s*(?:default\s*(?:\?\.|\.)\s*)?(?:promises\s*(?:\?\.|\.)\s*)?([\w$]+)/g)) {
+      if (!fsNames.has(m[1]!)) continue;
+      // `promises` indexed or called (`fs.promises["writeFile"]`) reaches any member.
+      if (m[2] === "promises" && /^\s*[\[(]/.test(blank.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 40))) fsWrites.add("*");
+      else if (!FS_READ_ONLY.has(m[2]!)) fsWrites.add(m[2]!);
+    }
     // The binding indexed by a computed key, called, or handed on as a value can reach any member.
     for (const m of blank.matchAll(/(?<![\w$.])([\w$]+)\s*(?:\[|\()/g)) if (fsNames.has(m[1]!)) { fsWrites.add("*"); break; }
     // A call argument, an array or object element or a keyed value (`f(fs)`, `[fs]`, `{ a: fs }`, `f(fs.promises)`); the parenthesis of `if (fs)`, `while (fs)` is not a call.
-    for (const m of blank.matchAll(/[(,{\[:]\s*([\w$]+)(?:\s*(?:\?\.|\.)\s*promises)?\s*(?=[,)}\]])/g)) {
+    for (const m of blank.matchAll(/[(,{\[:]\s*([\w$]+)(?:\s*(?:\?\.|\.)\s*default)?(?:\s*(?:\?\.|\.)\s*promises)?\s*(?=[,)}\]])/g)) {
       if (!fsNames.has(m[1]!)) continue;
       if (m[0].startsWith("(") && /(?:^|[^\w$.])(?:if|while|switch|for|with|catch|return|typeof)\s*$/.test(blank.slice(Math.max(0, (m.index ?? 0) - 12), m.index ?? 0))) continue;
       fsWrites.add("*");
