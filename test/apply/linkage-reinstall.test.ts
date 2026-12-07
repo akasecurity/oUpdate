@@ -108,7 +108,7 @@ describe("linkage then reinstall (OUP-326)", () => {
     expect(reinstalls(r.calls)).toEqual([REINSTALL("b")]);
     expect(r.lastRun.linkage).toContain("not reinstalled (held): a");
     expect(r.text).toContain("linkage: a not reinstalled (it depends on openssl@3, which is outdated)");
-    const u = await run({ names: ["a"], linkage: [BAD("a")], script: { ...outdated, rc: { "brew deps --formula --include-implicit a": 1 } } });
+    const u = await run({ names: ["a"], linkage: [BAD("a")], script: { ...outdated, rc: { "brew deps --formula --full-name --include-implicit a": 1 } } });
     expect(reinstalls(u.calls)).toEqual([]);
     expect(u.text).toContain("linkage: a not reinstalled (its dependencies could not be read)");
   });
@@ -191,7 +191,7 @@ describe("linkage then reinstall (OUP-326)", () => {
     const r = await run({ names: ["x"], linkage: [BAD("x")], installed: ["meson"], script: { buildDeps: { x: ["meson"] }, deps: { meson: "libz\n" } } });
     expect(reinstalls(r.calls)).toEqual([]);
     expect(r.lastRun.linkage).toContain("missing dependency, held: x needs libz");
-    expect(r.calls).toContain("brew deps --formula --include-implicit meson");
+    expect(r.calls).toContain("brew deps --formula --full-name --include-implicit meson");
   });
   test("a build dependency declared by an alias resolves to the installed formula it names: not held", async () => {
     const r = await run({ names: ["x"], linkage: [BAD("x"), ""], installed: ["pkgconf"], script: { buildDeps: { x: ["pkg-config"] }, aliases: { "pkg-config": "pkgconf" } } });
@@ -242,14 +242,99 @@ describe("linkage then reinstall (OUP-326)", () => {
   test("the same bare name in two taps is two formulae: the build dependency is asked by its full name and compared exactly", async () => {
     const script = { buildDeps: { x: ["foo"] }, fullNames: { foo: "tapb/tools/foo" }, deps: { "tapb/tools/foo": "" } };
     const r = await run({ names: ["x"], linkage: [BAD("x")], installed: ["tapa/tools/foo"], script });
-    expect(r.calls).toContain("brew deps --formula --include-implicit tapb/tools/foo");
+    expect(r.calls).toContain("brew deps --formula --full-name --include-implicit tapb/tools/foo");
     expect(reinstalls(r.calls)).toEqual([]);
     expect(r.lastRun.linkage).toContain("missing dependency, held: x needs foo");
     const ok = await run({ names: ["x"], linkage: [BAD("x"), ""], installed: ["tapb/tools/foo"], script });
     expect(reinstalls(ok.calls)).toEqual([REINSTALL("x")]);
   });
+  describe("uses_from_macos with a since bound", () => {
+    const uses = (entries: unknown, bounds?: unknown, macos = "12.6") => ({ macos, usesFromMacos: { x: { entries, bounds } } });
+    test("a bounded dependency that is not installed holds the formula: an older macOS would build it unreviewed", async () => {
+      const r = await run({ names: ["x"], linkage: [BAD("x")], script: uses(["bzip2"], [{ since: "ventura" }]) });
+      expect(reinstalls(r.calls)).toEqual([]);
+      expect(r.lastRun.linkage).toContain("missing dependency, held: x needs bzip2");
+    });
+    test("a bounded dependency named in an object entry (a build tag) counts the same", async () => {
+      const r = await run({ names: ["x"], linkage: [BAD("x")], script: uses([{ python: "build" }], [{ since: "sonoma" }]) });
+      expect(reinstalls(r.calls)).toEqual([]);
+      expect(r.lastRun.linkage).toContain("missing dependency, held: x needs python");
+    });
+    test("a bounded dependency that is outdated holds the formula", async () => {
+      const r = await run({ names: ["x"], linkage: [BAD("x")], installed: ["bzip2"], script: { ...uses(["bzip2"], [{ since: "ventura" }]), formulas: "bzip2", verbose: "bzip2 (1.0) < 1.1", formulaTaps: { bzip2: "homebrew/core" } } });
+      expect(reinstalls(r.calls)).toEqual([]);
+      expect(r.text).toContain("linkage: x not reinstalled (it depends on bzip2, which is outdated)");
+    });
+    test("control: an installed, current bounded dependency releases the reinstall", async () => {
+      const r = await run({ names: ["x"], linkage: [BAD("x"), ""], installed: ["bzip2"], script: uses(["bzip2"], [{ since: "ventura" }]) });
+      expect(reinstalls(r.calls)).toEqual([REINSTALL("x")]);
+    });
+    test("control: an unbounded uses_from_macos entry is macOS's own and holds nothing", async () => {
+      const r = await run({ names: ["x"], linkage: [BAD("x"), ""], script: uses(["zlib", { python: "build" }], [{}, {}]) });
+      expect(reinstalls(r.calls)).toEqual([REINSTALL("x")]);
+    });
+    test("a bound older than the running macOS is macOS's own: a dependency that is not installed does not hold", async () => {
+      const r = await run({ names: ["x"], linkage: [BAD("x"), ""], script: uses(["zlib"], [{ since: "catalina" }], "15.1.1") });
+      expect(reinstalls(r.calls)).toEqual([REINSTALL("x")]);
+    });
+    test("a bound equal to the running macOS is macOS's own too (10.x compared by its minor)", async () => {
+      const r = await run({ names: ["x"], linkage: [BAD("x"), ""], script: uses(["zlib"], [{ since: "catalina" }], "10.15.7") });
+      expect(reinstalls(r.calls)).toEqual([REINSTALL("x")]);
+    });
+    test("a bound newer than the running macOS holds a dependency that is not installed", async () => {
+      const r = await run({ names: ["x"], linkage: [BAD("x")], script: uses(["zlib"], [{ since: "sequoia" }], "14.5") });
+      expect(reinstalls(r.calls)).toEqual([]);
+      expect(r.lastRun.linkage).toContain("missing dependency, held: x needs zlib");
+    });
+    test.each([
+      ["an unknown release name", "futureos", "15.1.1"],
+      ["an Object.prototype name (constructor)", "constructor", "15.1.1"],
+      ["an Object.prototype name (__proto__)", "__proto__", "15.1.1"],
+      ["an unreadable running macOS", "catalina", ""],
+    ])("%s holds: unknown never releases", async (_n, since, macos) => {
+      const r = await run({ names: ["x"], linkage: [BAD("x")], script: uses(["zlib"], [{ since }], macos) });
+      expect(reinstalls(r.calls)).toEqual([]);
+      expect(r.lastRun.linkage).toContain("missing dependency, held: x needs zlib");
+    });
+    test.each([
+      ["a test tag", "test"],
+      ["a symbol test tag", ":test"],
+      ["a tag list of only test tags", ["test", ":test"]],
+    ])("a test-only entry (%s) adds nothing: a source reinstall never installs it", async (_n, tag) => {
+      const r = await run({ names: ["x"], linkage: [BAD("x"), ""], script: uses([{ foo: tag }], [{ since: "sonoma" }], "12.6") });
+      expect(reinstalls(r.calls)).toEqual([REINSTALL("x")]);
+    });
+    test("a tag list that also names build is needed at build time: it stays in the set and holds", async () => {
+      const r = await run({ names: ["x"], linkage: [BAD("x")], script: uses([{ foo: [":build", ":test"] }], [{ since: "sonoma" }], "12.6") });
+      expect(reinstalls(r.calls)).toEqual([]);
+      expect(r.lastRun.linkage).toContain("missing dependency, held: x needs foo");
+    });
+    test("control: an empty tag list is not test-only: it stays in the set and holds", async () => {
+      const r = await run({ names: ["x"], linkage: [BAD("x")], script: uses([{ foo: [] }], [{ since: "sonoma" }], "12.6") });
+      expect(reinstalls(r.calls)).toEqual([]);
+    });
+    test("control: an unknown tag on a bounded entry stays in the set and holds", async () => {
+      const r = await run({ names: ["x"], linkage: [BAD("x")], script: uses([{ foo: "mystery" }], [{ since: "sonoma" }], "12.6") });
+      expect(reinstalls(r.calls)).toEqual([]);
+      expect(r.lastRun.linkage).toContain("missing dependency, held: x needs foo");
+    });
+    test("malformed uses_from_macos metadata holds the formula: dependencies not read", async () => {
+      for (const sc of [uses("zlib", []), uses([1], [{}]), uses(["bzip2"], "ventura"), uses(["bzip2"], [null]), uses(["bzip2"], [{ since: "" }])]) {
+        const r = await run({ names: ["x"], linkage: [BAD("x")], script: sc });
+        expect(reinstalls(r.calls)).toEqual([]);
+        expect(r.text).toContain("linkage: x not reinstalled (its dependencies could not be read)");
+      }
+    });
+  });
+  test("a bare dependency name is a core formula: the same name from another tap does not stand in for it", async () => {
+    const r = await run({ names: ["x"], linkage: [BAD("x")], installed: ["othertap/tools/foo"], script: { deps: { x: "foo\n" } } });
+    expect(reinstalls(r.calls)).toEqual([]);
+    expect(r.lastRun.linkage).toContain("missing dependency, held: x needs foo");
+    const ok = await run({ names: ["x"], linkage: [BAD("x"), ""], installed: ["foo"], script: { deps: { x: "foo\n" } } });
+    expect(reinstalls(ok.calls)).toEqual([REINSTALL("x")]);
+  });
   test("a build dependency whose own query fails holds the formula (fail closed)", async () => {
-    const r = await run({ names: ["x"], linkage: [BAD("x")], installed: ["meson"], script: { buildDeps: { x: ["meson"] }, rc: { "brew deps --formula --include-implicit meson": 1 } } });
+    const r = await run({ names: ["x"], linkage: [BAD("x")], installed: ["meson"], script: { buildDeps: { x: ["meson"] }, rc: { "brew deps --formula --full-name --include-implicit meson": 1 } } });
     expect(reinstalls(r.calls)).toEqual([]);
     expect(r.text).toContain("linkage: x not reinstalled (its dependencies could not be read)");
   });
@@ -265,7 +350,7 @@ describe("linkage then reinstall (OUP-326)", () => {
   });
   test("the dependency query is formulae only", async () => {
     const r = await run({ names: ["a"], linkage: [BAD("a"), ""] });
-    expect(r.calls).toContain("brew deps --formula --include-implicit a");
+    expect(r.calls).toContain("brew deps --formula --full-name --include-implicit a");
     expect(r.calls).toContain("brew info --json=v2 --formula a");
   });
   test("a pins.json whose brew section is not an object reinstalls nothing", async () => {
