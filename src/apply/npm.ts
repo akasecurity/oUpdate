@@ -351,6 +351,7 @@ One-line reason if FLAG. 6 lines max.`;
     if (got !== v.next) {
       const what = `${pkg} installed ${got ?? "unknown"}, reviewed ${v.next}`;
       off.push(what);
+      run.failed.push(pkg);
       log.push(`npm: ${what} — FLAGGED`);
       await send(`⚠️ <b>${o.host} npm FLAGGED</b>\n${esc(what)}\nLog: ${o.logFile ?? "-"}`);
     } else run.upgraded.push(pkg);
