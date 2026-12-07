@@ -1756,7 +1756,7 @@ function moduleReceiver(text: string): boolean {
   // A name bound to the builtin's prototype (`const P = M.prototype`) is a write receiver of its own.
   const protos = new Set<string>();
   for (const m of text.matchAll(/(?<![\w$.])([\w$]+)\s*=(?!=)\s*([\w$]+)(?:\s*\.\s*(?:Module|default))?\s*(?:\?\.|\.)\s*prototype(?![\w$])/g)) if (names.has(m[2]!)) protos.add(m[1]!);
-  for (const m of text.matchAll(/(?<![\w$.])([\w$]+)\s*(?:\?\.|\.)\s*[\w$]+\s*(?:\?\?|\|\||&&|\*\*|>>>|<<|>>|[-+*\/%&|^])?=(?!=)|(?:defineProperty|defineProperties|setPrototypeOf|Reflect\s*\.\s*set|Object\s*\.\s*assign)\s*\(\s*([\w$]+)/g)) if (protos.has(m[1] ?? m[2] ?? "")) return true;
+  for (const m of text.matchAll(/(?<![\w$.])([\w$]+)\s*(?:(?:\?\.|\.)\s*[\w$]+|\[[^\]]{0,40}\])\s*(?:\?\?|\|\||&&|\*\*|>>>|<<|>>|[-+*\/%&|^])?=(?!=)|(?:defineProperty|defineProperties|setPrototypeOf|Reflect\s*\.\s*set|Object\s*\.\s*assign)\s*\(\s*([\w$]+)/g)) if (protos.has(m[1] ?? m[2] ?? "")) return true;
   for (const m of text.matchAll(/(?<![\w$.])([\w$]+)(?:\s*\.\s*(?:Module|default))?\s*(?:\?\.|\.)\s*(?:prototype|__proto__)(?![\w$])/g)) {
     if (!names.has(m[1]!)) continue;
     // A write on that receiver: an assignment to it or a member of it, or it as the target of a defineProperty-like call. A read beside a start is no write.
