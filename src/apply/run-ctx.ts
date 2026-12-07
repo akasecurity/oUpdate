@@ -221,6 +221,8 @@ export function newBrewState(dryRun: boolean) {
     started: false,
     /** `brew update` failed (a non-zero exit or a timeout): the holds were never read, so the brew lane's stuck tracking is skipped. */
     updateFailed: false,
+    /** Set when the brew section starts, cleared once the pins are read: a call that times out before then leaves the holds unread, so the brew lane's stuck tracking is skipped. */
+    holdsUnread: false,
     sectionDone: false,
     flaggedAtSection: false,
     flagged: false,
