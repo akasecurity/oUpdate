@@ -1725,10 +1725,14 @@ const FS_READ_ONLY = new Set(["readFile", "readFileSync", "readdir", "readdirSyn
 // a record of their own, so every reach and every detail the other rules compute stays as it was).
 // A prototype or __proto__ read through a name bound to the module builtin (`const M = require("module"); M.prototype._load = ...`): the module builtin
 // imported for createRequire or builtinModules is no write receiver.
+// The receivers a module's own require is read through: module, require.main, module.parent, process.mainModule (each hands out the real loader).
+const LOAD_RECEIVER = String.raw`(?:(?:module|require\s*\.\s*main|module\s*\.\s*parent|process\s*\.\s*mainModule)\s*\.\s*)?`;
 function moduleReceiver(text: string): boolean {
   const names = new Set<string>();
-  for (const m of text.matchAll(/(?<![\w$])([\w$]+)\s*=(?!=)\s*(?:await\s+)?(?:module\s*\.\s*)?(?:require\s*\(\s*|import\s*\(\s*|process\s*\.\s*getBuiltinModule\s*\(\s*)["'`](?:node:)?module["'`]\s*\)|\bimport(?![\w$])\s*(?:([\w$]+)\s*(?:,\s*)?)?(?:\*\s*as\s+([\w$]+)\s*)?from\s*["'`](?:node:)?module["'`]/g)) for (const g of [m[1], m[2], m[3]]) if (g) names.add(g);
+  for (const m of text.matchAll(new RegExp(String.raw`(?<![\w$])([\w$]+)\s*=(?!=)\s*(?:await\s+)?${LOAD_RECEIVER}(?:require\s*\(\s*|import\s*\(\s*|process\s*\.\s*getBuiltinModule\s*\(\s*)["'\x60](?:node:)?module["'\x60]\s*\)|\bimport(?![\w$])\s*(?:([\w$]+)\s*(?:,\s*)?)?(?:\*\s*as\s+([\w$]+)\s*)?from\s*["'\x60](?:node:)?module["'\x60]`, "g"))) for (const g of [m[1], m[2], m[3]]) if (g) names.add(g);
   names.delete("");
+  // A name bound to a name of the builtin (`const N = M`) is the same builtin (twice: a chain of two).
+  for (let pass = 0; pass < 2 && names.size; pass++) for (const m of text.matchAll(/(?<![\w$.])([\w$]+)\s*=(?!=)\s*([\w$]+)(?![\w$.(\[])/g)) if (names.has(m[2]!)) names.add(m[1]!);
   if (names.size === 0) return false;
   for (const m of text.matchAll(/(?<![\w$.])([\w$]+)\s*(?:\?\.|\.)\s*(?:prototype|__proto__)(?![\w$])/g)) {
     if (!names.has(m[1]!)) continue;
@@ -1746,8 +1750,10 @@ function writesLoaderSurfaceAndStarts(text: string, blank: string): boolean {
   const taken = new Set<string>();
   // A load of the module: require("fs"), module.require("fs"), process.getBuiltinModule("fs"), import("fs"), each optionally awaited. Any `name =` before it binds
   // the name (a declaration, a comma declarator, an assignment).
-  const LOAD = String.raw`(?:\(\s*)?(?:await\s+)?(?:module\s*\.\s*)?(?:require\s*\(\s*|process\s*\.\s*getBuiltinModule\s*\(\s*|import\s*\(\s*)["'\x60]${FS_MODULE}["'\x60]\s*\)`;
-  for (const m of text.matchAll(new RegExp(String.raw`(?<![\w$])([\w$]+)\s*=(?!=)\s*${LOAD}|\bimport(?![\w$])\s*(?:([\w$]+)\s*(?:,\s*)?)?(?:\*\s*as\s+([\w$]+)\s*)?from\s*["'\x60]${FS_MODULE}["'\x60]|\bimport(?![\w$])\s*([\w$]+)\s*,\s*\{[^{}]*\}\s*from\s*["'\x60]${FS_MODULE}["'\x60]`, "g"))) for (const g of [m[1], m[2], m[3], m[4]]) if (g) fsNames.add(g);
+  const LOAD = String.raw`(?:\(\s*)?(?:await\s+)?${LOAD_RECEIVER}(?:require\s*\(\s*|process\s*\.\s*getBuiltinModule\s*\(\s*|import\s*\(\s*)["'\x60]${FS_MODULE}["'\x60]\s*\)`;
+  // The transpiled forms wrap the load (`__importStar(require("fs"))`, `__toESM(require("fs"), 1)`): the name is the module too.
+  const WRAPPED = String.raw`(?:__importDefault|__importStar|__toESM)\s*\(\s*${LOAD}(?:\s*,\s*[\w$.]{1,20})?\s*\)`;
+  for (const m of text.matchAll(new RegExp(String.raw`(?<![\w$])([\w$]+)\s*=(?!=)\s*(?:${LOAD}|${WRAPPED})|\bimport(?![\w$])\s*(?:([\w$]+)\s*(?:,\s*)?)?(?:\*\s*as\s+([\w$]+)\s*)?from\s*["'\x60]${FS_MODULE}["'\x60]|\bimport(?![\w$])\s*([\w$]+)\s*,\s*\{[^{}]*\}\s*from\s*["'\x60]${FS_MODULE}["'\x60]`, "g"))) for (const g of [m[1], m[2], m[3], m[4]]) if (g) fsNames.add(g);
   // The members of a destructuring pattern (one level of nesting: `{ promises: { writeFile } }`): `a`, `a: b`, `a as b`, `...a`. The token split is linear in a run of spaces
   // (a split on `\s+as\s+` is not).
   const takeParts = (pattern: string): void => {
