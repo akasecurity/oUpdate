@@ -1699,7 +1699,7 @@ describe("release checks: review round 6 (2eeb039)", () => {
     expect(typeof saved.helperPid).toBe("number");
     expect(saved.helperPid).toBeGreaterThan(1);
     expect(typeof saved.helperStarted).toBe("string");
-    expect(saved.helperStarted.length).toBeGreaterThan(0);
+    expect(saved.helperStarted).toMatch(/^\w{3} \w{3} +\d+ [\d:]{8} \d{4} UTC$/);
   }, 20_000);
   test("a dropped check's record with a live helper holds the waiter this run, and is not written back after its removal", async () => {
     // Fails on: the `findCheck` filter in startDeferredWaiter's count (run-release.ts): the removed record would be saved again, outside the sweep lock.

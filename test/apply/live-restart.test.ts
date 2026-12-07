@@ -1,6 +1,6 @@
 // liveRestartPid: which root restart process still running holds a release check's owner restarts, its after and the stop path's after.
 import { describe, expect, test } from "bun:test";
-import { liveRestartPid, noteHelper, ownerArgvKey, ownerArgvs, seedHelpers, waiterHolders, WAITER_WITHHELD_RUNS } from "../../src/apply/run-ctx.ts";
+import { helperStartTime, liveRestartPid, noteHelper, ownerArgvKey, ownerArgvs, seedHelpers, waiterHolders, WAITER_WITHHELD_RUNS } from "../../src/apply/run-ctx.ts";
 import { loadHelperSeeds, saveHelperSeeds, type SeedFs, type SeedWithheld } from "../../src/apply/helper-seeds.ts";
 import type { PendingCheck } from "../../src/apply/release-checks.ts";
 
@@ -61,7 +61,7 @@ describe("ownerArgvs", () => {
 });
 
 const rec = (over: Partial<PendingCheck> = {}): PendingCheck => ({ formula: "example/tap/gadget", full: "example/tap/gadget", rack: "/c/gadget", from: "1", beforeRan: true, at: "t", ...over });
-const START = "Sat Dec  5 22:00:00 2026";
+const START = "Sat Dec  5 22:00:00 2026 UTC";
 
 describe("seedHelpers", () => {
   test("a recorded helper that is still running with the recorded start time holds the formula for this run", async () => {
@@ -77,12 +77,64 @@ describe("seedHelpers", () => {
       await c.exited;
     }
   });
+  test("a record written in one zone still holds the live helper when the next run reads in another", async () => {
+    // Fails on: the start time the callers record and compare (run-ctx.ts helperStartTime): local `ps` text differs per zone, so a zone change dropped the hold.
+    const c = await child();
+    const zone = process.env.TZ;
+    try {
+      process.env.TZ = "America/New_York";
+      const p = rec();
+      expect(noteHelper(p, new Map([["gadget", c.pid]]), helperStartTime)).toBe(true);
+      expect(p.helperStarted).toMatch(/ UTC$/);
+      process.env.TZ = "Asia/Tokyo";
+      const running = new Map<string, number>();
+      seedHelpers([p], running, helperStartTime);
+      expect(running.get("gadget")).toBe(c.pid);
+    } finally {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("a record in the older local form holds while its group lives, whatever zone reads it", async () => {
+    // Fails on: the HELPER_UTC check in seedHelpers: an old record's local text can never equal the UTC reading, so its hold was dropped.
+    const c = await child();
+    try {
+      const running = new Map<string, number>();
+      seedHelpers([rec({ helperPid: c.pid, helperStarted: "Mon Dec  7 10:24:25 2026" })], running, helperStartTime);
+      expect(running.get("gadget")).toBe(c.pid);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("a record in the older local form whose group is dead holds nothing, and a live seed under the same key still holds", async () => {
+    // Fails on: the `groupAlive` guard of the older-form clause in seedHelpers (run-ctx.ts): a dead pid entered the map, so the live seed under its key was skipped and nothing held.
+    const dead = await child();
+    dead.kill("SIGKILL");
+    await dead.exited;
+    const live = await child();
+    try {
+      const running = new Map<string, number>();
+      seedHelpers([rec({ helperPid: dead.pid, helperStarted: "Mon Dec  7 10:24:25 2026" })], running, helperStartTime);
+      expect(running.size).toBe(0);
+      const FILE = "/state/helper-seeds.json";
+      const files = new Map([[FILE, JSON.stringify({ gadget: { pid: live.pid, startedUtc: START } })]]);
+      const fs: SeedFs = { exists: async (p) => files.has(p), readFile: async (p) => files.get(p), writeFile: async (p, t) => void files.set(p, t), remove: async (p) => void files.delete(p) };
+      await loadHelperSeeds(fs, FILE, running, () => START);
+      expect(running.get("gadget")).toBe(live.pid);
+    } finally {
+      live.kill("SIGKILL");
+      await live.exited;
+    }
+  });
   test("a live pid with another start time is a reused pid, not the helper", async () => {
     // Fails on: the start time comparison in seedHelpers (`=== p.helperStarted`): a reused pid would hold the formula.
     const c = await child();
     try {
       const running = new Map<string, number>();
-      seedHelpers([rec({ helperPid: c.pid, helperStarted: START })], running, () => "Sun Dec  6 01:00:00 2026");
+      seedHelpers([rec({ helperPid: c.pid, helperStarted: START })], running, () => "Sun Dec  6 01:00:00 2026 UTC");
       expect(running.size).toBe(0);
     } finally {
       c.kill("SIGKILL");

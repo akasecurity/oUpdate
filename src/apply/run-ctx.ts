@@ -11,7 +11,7 @@ import { OWNER_ARGV_PREFIX, seedWithheld, type SeedWithheld } from "./helper-see
 import type { ApplyFs } from "./fs.ts";
 import type { KegEnv } from "./kegs.ts";
 import type { GkPrior } from "./gatekeeper.ts";
-import { matchOwner, type OwnerReport, type QueuedOwner, type StaleOwner } from "./owner-waiter.ts";
+import { matchOwner, psStartTimeUtc, type OwnerReport, type QueuedOwner, type StaleOwner } from "./owner-waiter.ts";
 import type { PendingCheck, ReleaseEnv } from "./release-checks.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { awaitingTapApproval, typeBUpgrades, type TypeBEnv, type TypeBOptions } from "./typeb.ts";
@@ -100,9 +100,17 @@ export const ownerArgvs = (staleOwners: readonly StaleOwner[] | undefined, label
   }
   return [...seen.values()];
 };
+/** A recorded helper start time ends with this when it was read in UTC: the same text whatever zone a later run has. A record without it holds the local `ps` text of an older run, which a zone change makes unreadable. */
+export const HELPER_UTC = " UTC";
+/** The start time a helper record keeps: `ps -o lstart=` read in UTC (owner-waiter psStartTimeUtc) with the HELPER_UTC mark. */
+export const helperStartTime = (pid: number): string | undefined => {
+  const t = psStartTimeUtc(pid);
+  return t === undefined ? undefined : t + HELPER_UTC;
+};
 /**
  * Puts the helpers that records say are still running into the run's map (formula name → pid): the same process only, so a pid
  * the system has reused for another one (a different start time, or none readable) holds nothing.
+ * A record in the older local form cannot be compared under another zone: it holds while the group lives (under-inclusion is the danger, so it errs toward holding) and is rewritten in UTC at the next note.
  */
 export const seedHelpers = (records: Iterable<PendingCheck>, running: Map<string, number>, startOf: (pid: number) => string | undefined): void => {
   for (const p of records) {
@@ -110,7 +118,7 @@ export const seedHelpers = (records: Iterable<PendingCheck>, running: Map<string
     if (p.helperPid === undefined || p.helperStarted === undefined || running.has(key)) continue;
     // A pid cannot be reused while its process group lives: an unreadable start time (the leader exited) still holds; another readable one is a reused pid.
     const now = groupAlive(p.helperPid) ? startOf(p.helperPid) : null;
-    if (now === undefined || now === p.helperStarted) running.set(key, p.helperPid);
+    if (now === undefined || now === p.helperStarted || (now !== null && !p.helperStarted.endsWith(HELPER_UTC))) running.set(key, p.helperPid);
   }
 };
 /** Runs a helper recorded across runs may hold the owner restart waiter before the waiter starts anyway (a helper stuck for ever as root must not hold other owners for ever). */
