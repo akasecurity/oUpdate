@@ -18,11 +18,11 @@ import { parseNpmOutdated } from "../apply/npm.ts";
 import { outdatedVersions } from "../apply/taps.ts";
 
 // Whole escape sequences (CSI "ESC [ ... final", OSC "ESC ] ... BEL|ST"; an OSC left open ends at the next
-// whitespace, so it cannot eat the rest of the line), then every remaining control, format, invisible,
+// whitespace, so it cannot eat the rest of the line; a lone code such as "ESC 7" or "ESC c", so its letter is not left), then every remaining control, format, invisible,
 // line/paragraph-separator, bidi and tag character and every lone surrogate: the text of brew, npm, mas
 // and the dry run is untrusted and may carry ESC/OSC, CR, a line break, U+202E and the like. A line is
 // cut at MAX_LINE code points.
-const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b\s]*(?:\u0007|\u001b\\)?)/g;
+const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b\s]*(?:\u0007|\u001b\\)?|[0-Z\\^-~])/g;
 const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Default_Ignorable_Code_Point}]/gu;
 const MAX_LINE = 400;
 const clean = (s: string) => s.replace(ANSI, "").replace(/\t/g, " ").replace(HIDDEN, "");
@@ -254,6 +254,7 @@ export async function readiness(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, o: { 
     // entry that is not an object with a string current or latest are all failures (as the dry run's parse).
     const parsed = parseNpmOutdated(n.out);
     const j = parsed ? (JSON.parse(n.out.trim() || "{}") as Record<string, { current?: unknown; latest?: unknown }>) : {};
+    // An empty list with stderr that is not a known warning ("npm error code E403" / "E404", ENOTFOUND, a bare "error:") is a failed read, not "nothing outdated".
     // A version is judged as it is shown: one that is empty or blank after cleaning is a failure, like the empty string.
     const shownVersion = (x: unknown) => x === undefined || (typeof x === "string" && !blank(x));
     const failed = (n.rc !== 0 && n.rc !== 1) || !parsed || (!parsed.size && unknownErr(n.err, BENIGN_NPM)) || (n.rc === 1 && !parsed.size) || !Object.values(j).every((v) => (typeof v.current === "string" || typeof v.latest === "string") && shownVersion(v.current) && shownVersion(v.latest));

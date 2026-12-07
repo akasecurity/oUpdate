@@ -2293,3 +2293,17 @@ describe("readiness follow-ups: failure words, partial lists, mas 127, pin repo 
     expect(t).toContain(`<empty name> [${Array(8).fill("U+2800").join(" ")} …] 1 → 2`);
   });
 });
+
+describe("a lone escape code in a shown field leaves no letter behind", () => {
+  const N = "npm outdated -g --json";
+  test.each([["ESC 7 (save cursor)", "\u001b7"], ["ESC c (reset)", "\u001bc"]])("an npm name with %s", async (_l, esc) => {
+    const { t, r } = await run({}, { [N]: { rc: 1, out: JSON.stringify({ [`al${esc}pha`]: { current: "1", latest: "2" } }) } });
+    expect(t).toContain("alpha (text removed) 1 → 2");
+    expect(r.rc).toBe(0);
+  });
+  test.each([["ESC 7 (save cursor)", "\u001b7"], ["ESC c (reset)", "\u001bc"]])("an npm version with %s", async (_l, esc) => {
+    const { t, r } = await run({}, { [N]: { rc: 1, out: JSON.stringify({ pk: { current: `1${esc}0`, latest: "2" } }) } });
+    expect(t).toContain("pk 10 → 2");
+    expect(r.rc).toBe(0);
+  });
+});
