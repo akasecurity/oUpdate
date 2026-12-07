@@ -157,7 +157,7 @@ test("the same with nested index brackets in code", () => {
 
 // The read of the written names takes every step the second read of the string defaults takes (it is a separate read, on its own memo): under a
 // limit the file faults on with B alone, a version-only release is held. The limits are inside the window below the smallest passing limit of B
-// (37,317) and at or above the one of the same file with the written name left out of the second read (36,465); they move with the step counts.
+// (36,480) and at or above the one of the same file with the written name left out of the second read (about 35,630); they move with the step counts.
 test("a hidden default and an argument array pushed to and read by 40 run calls is held under the limits where the second read faults", () => {
   allowFaults();
   const body =
@@ -172,7 +172,7 @@ test("a hidden default and an argument array pushed to and read by 40 run calls 
       "lib/sub/package.json": JSON.stringify({ name: "s", version: "1.0.0", main: "a.js" }),
       "docs/evil.js": "e\n",
     });
-  for (const limit of [36600, 36832, 37200, 37300]) {
+  for (const limit of [35763, 35995, 36363, 36463]) {
     setJsScanSteps(limit);
     try {
       expect(prepass("npm", same("1.0.0"), same("1.0.1")).hard.some((s) => s.kind === "install-script")).toBe(true);
