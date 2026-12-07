@@ -7832,6 +7832,7 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
   const params = new Set<string>();
   const otherNew = new Set<string>(); // names bound by a parameter list or destructuring only once the strings in it are stepped over
   let useNew = false;
+  let seenNew: Map<string, boolean> | undefined;
   let widenNew = false; // main's: what the reading inside the arguments of a run call finds
   const otherWr = new Set<string>(); // names a literal value no longer tells about: written to in place; read apart from `otherNew`, on a memo and a counter of their own
   let useWr = false;
@@ -7853,27 +7854,25 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
     }
     return (spent += cap), -1;
   };
-  // The same scan back from a closing bracket, with a quoted string on the line stepped over whole: a bracket inside a default value
-  // (`f(n, q = "(")`, `{ x = "{" } = o`) is no opener. The scan above stops at it, one bracket too late. Its work is counted apart (`xs2`),
-  // never in `spent`: the budget stops of main stay where they were. Once `xs2` is over the budget the scan is not run, and the result is main's.
+  // The same scan back from a closing bracket, on the text with every string, template and regular-expression literal blanked (read forward, so a
+  // quote or a bracket inside one never pairs with a character outside it): a bracket inside a default value (`f(n, q = "(")`, `{ x = "{" } = o`,
+  // `f(n, q = /[(]/)`, ``f(n, q = `(`)``) is no opener, and a quote inside a regular expression or a template pairs with no earlier quote. Its work
+  // is counted apart (`xs2`), never in `spent`: the budget stops of main stay where they were. Once `xs2` is over the budget the scan is not run,
+  // and the result is main's.
   let xs2 = 0;
+  let blanked: string | undefined;
   const backStr = (close: number, cap: number): number => {
+    if (blanked === undefined) {
+      if (xs2 > budget) return -1;
+      xs2 += text.length;
+      blanked = blankLiterals(text);
+    }
     let d = 0;
     for (let k = close; k >= 0 && close - k < cap; k--) {
       if (xs2 > budget) return -1;
       xs2++;
-      const ch = text[k]!;
-      if (ch === '"' || ch === "'") {
-        let j = k - 1;
-        for (; j >= 0 && close - j < cap && text[j] !== "\n"; j--) {
-          xs2++;
-          if (text[j] !== ch) continue;
-          let b = j;
-          while (b > 0 && text[b - 1] === "\\") (b--, xs2++);
-          if ((j - b) % 2 === 0) break;
-        }
-        if (j >= 0 && text[j] === ch && text[j] !== "\n") k = j;
-      } else if (ch === ")" || ch === "]" || ch === "}") d++;
+      const ch = blanked[k]!;
+      if (ch === ")" || ch === "]" || ch === "}") d++;
       else if ((ch === "(" || ch === "[" || ch === "{") && --d === 0) return k;
     }
     return -1;
@@ -8036,7 +8035,7 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
       // does (with `other`) and, when `otherNew` holds a name, once more with it. A widening that only the second read gives is kept to the end, so
       // the stops main reaches later in the scan (its budget) are still reached. Only the opener above adds parameters: `params` only feeds `notFn`
       // (a call of a parameter is an unresolved callee); it no longer lets a load of a bare name through, and it has no scope.
-      const ks = k >= 0 && /["']/.test(text.slice(k, close)) ? backStr(close, 2000) : -1;
+      const ks = k >= 0 && /["'`/]/.test(text.slice(k, close)) ? backStr(close, 2000) : -1;
       for (const kk of ks >= 0 && ks < k ? [k, ks] : [k]) {
         if (kk < 0) poison = true;
         else if (m[0][0] === ")" && /\b(?:if|while|for|switch|with)\s*$/.test(text.slice(Math.max(0, kk - 12), kk))) continue;
@@ -8357,7 +8356,7 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
     if (!load && !run) {
       if (!cp || dotted || segs.length > 1 || loaders.has(norm) || pfns.has(norm) || c.mods.has(norm)) return false;
       let bad = notFn.get(norm);
-      if (bad === undefined) notFn.set(norm, (bad = params.has(norm) || (inits.get(norm) ?? []).some((x) => !/^(?:async\b\s*)?(?:function\b|\(|[A-Za-z_$][\w$]*\s*=>)/.test(x))));
+      if (bad === undefined) notFn.set(norm, (bad = params.has(norm) || otherNew.has(norm) || (inits.get(norm) ?? []).some((x) => !/^(?:async\b\s*)?(?:function\b|\(|[A-Za-z_$][\w$]*\s*=>)/.test(x))));
       return bad;
     }
     const close = closeAt(text, paren);
@@ -8417,7 +8416,7 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
     // `widenStr`, not `widenNew`, so the arguments of the run calls after it are read as without it.
     const s0 = spent;
     const saved = seen;
-    seen = new Map();
+    seen = seenNew ??= new Map(); // one memo for every second read: a name is read once, not once per call
     useNew = true;
     try {
       if (visitCore(segs, dotted, paren)) widenStr = true;
