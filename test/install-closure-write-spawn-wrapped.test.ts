@@ -136,3 +136,20 @@ describe("a prototype held by a name, written by a bracket key", () => {
     expect(held(body)).toBe(false);
   });
 });
+
+describe("a prototype write through a long chain of aliases", () => {
+  test.each([
+    ["the hops written in reverse order", `const M = require("module");\nlet C, B, A;\nC = B;\nB = A;\nA = M;\nC${PROTO}${CP}${RUN}`],
+    ["one hop of the prototype", `const M = require("module");\nconst P = M.prototype;\nconst Q = P;\nQ._load = function () {};\n${CP}${RUN}`],
+    ["three hops of the prototype, a bracket write", `const M = require("module");\nconst P = M.prototype;\nconst Q = P;\nconst R = Q;\nconst S = R;\nS["_load"] = function () {};\n${CP}${RUN}`],
+  ])("held: %s", (_why, body) => {
+    expect(held(body)).toBe(true);
+  });
+  test.each([
+    ["a chain of the builtin, a read of the prototype", `const M = require("module");\nconst A = M;\nconst B = A;\nconst C = B;\nconst p = C.prototype;\n${CP}${RUN}`],
+    ["a chain from a name that is no module", `const M = require("module");\nconst A = other;\nconst B = A;\nconst C = B;\nC${PROTO}${CP}${RUN}`],
+    ["a prototype chain that is only read", `const M = require("module");\nconst P = M.prototype;\nconst Q = P;\nconst R = Q;\nconst n = R._load;\n${CP}${RUN}`],
+  ])("control: %s stays released", (_why, body) => {
+    expect(held(body)).toBe(false);
+  });
+});
