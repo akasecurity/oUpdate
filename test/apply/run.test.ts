@@ -277,8 +277,34 @@ test("a tap-qualified excluded cask is matched on its last segment and kept out 
 });
 
 test("a cask exclusion does not hide a formula of the same name from the review table or the version record", async () => {
-  const r = await run({ formulas: "big", verbose: "big (1.0) < 1.1", formulaTaps: { big: "homebrew/core" } }, { cfg: { caskExclude: ["big"] } });
+  const r = await run({ formulas: "big", verbose: "big (1.0) < 1.1", formulaTaps: { big: "homebrew/core" }, upgradeRc: { big: 1 }, lsof: [LSOF_NONE] }, { cfg: { caskExclude: ["big"] } });
   expect(r.log.some((l) => l.startsWith("big (1.0) < 1.1"))).toBe(true);
+  // The version record: the formula's pending row is written, the cask exclusion does not hide it.
+  const rows = (r.files.get("/state.test/pending-state.tsv") ?? "").split("\n").filter(Boolean);
+  expect(rows.some((l) => l.startsWith(`brew\tbig=`))).toBe(true);
+});
+
+describe("a cask exclusion reaches only the casks lane of stuck tracking", () => {
+  const STATE = "/state.test/pending-state.tsv";
+  const lsof = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\ngood-a 77 u txt REG 1,4 1 2 /brew/Cellar/good-a/1.0/bin/good-a\n";
+  const KEG: HostScript = {
+    formulas: "good-a", verbose: "good-a (1.0) < 1.1", formulaTaps: { "good-a": "homebrew/core" },
+    dirs: ["/brew/Cellar"], lsof: [lsof], ps: { "77": { comm: "good-a", ppid: "1" } },
+  };
+  const kegRows = (r: { files: Map<string, string> }) => (r.files.get(STATE) ?? "").split("\n").filter((l) => l.startsWith("stale-keg\tgood-a\t"));
+  test("control: a stale keg of a formula is counted in the stale-keg lane", async () => {
+    const r = await run(KEG, { cfg: { stuckAfter: 1 } });
+    expect(kegRows(r)).toHaveLength(1);
+  });
+  test("a stale keg of a formula named like an excluded cask is still counted", async () => {
+    const r = await run(KEG, { cfg: { stuckAfter: 1, caskExclude: ["good-a"] } });
+    expect(kegRows(r)).toHaveLength(1);
+  });
+  test("a cask with an excluded name stays out of the brew lane", async () => {
+    const r = await run({ casks: "big", caskTaps: { big: "homebrew/cask" }, verbose: "big (1) != 2", upgradeRc: { big: 1 }, lsof: [LSOF_NONE] }, { cfg: { stuckAfter: 1, caskExclude: ["big"] } });
+    expect((r.files.get(STATE) ?? "").split("\n").some((l) => l.startsWith("brew\tbig="))).toBe(false);
+    expect(r.brew).not.toContain("STUCK");
+  });
 });
 
 describe("the cask phase and Gatekeeper (port 06)", () => {
