@@ -256,6 +256,7 @@
   "test/install-closure-string-continuation.test.ts",
   "test/install-closure-unresolved.test.ts",
   "test/install-closure-write-spawn-corners.test.ts",
+  "test/install-closure-write-spawn-wrapped.test.ts",
   "test/install-closure-write-spawn.test.ts",
   "test/js-loader-addon.test.ts",
   "test/linediff-lexer-openers.test.ts",
