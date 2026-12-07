@@ -243,7 +243,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
       // A key is carried by its record only while the record is still on disk: another run may have deleted it since this run loaded it, and then the file keeps the helper.
       const recorded = new Set<string>();
       for (const f of rcPending.keys()) if (await fs.exists(pendingPath(cfg.stateDir, f)).catch(() => false)) recorded.add(last(f));
-      await saveHelperSeeds(fs, helperSeedFile, helperRunning, psStartTimeUtc, (key) => (!PKG_NAME.test(key) && !isOwnerArgvKey(key)) || recorded.has(key), helperWithheld);
+      await saveHelperSeeds(fs, helperSeedFile, helperRunning, psStartTimeUtc, (key) => (!PKG_NAME.test(key) && !isOwnerArgvKey(key)) || recorded.has(key), helperWithheld, { take: realTakeLock, release: realReleaseLock });
     } catch (e) {
       log.push(`  WARNING: could not write ${helperSeedFile} (${e instanceof Error ? e.message : "error"})`);
     }

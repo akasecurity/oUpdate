@@ -86,12 +86,45 @@ export async function loadHelperSeeds(
   }
 }
 
+/** The lock the seed file's read-then-write takes: the owner lock's shape (a kernel advisory lock the kernel drops when its holder dies, so a dead holder never blocks). */
+export interface SeedLock {
+  take(path: string): Promise<boolean>;
+  release(path: string): Promise<void>;
+}
+/** Tries to take the lock this many times, SEED_LOCK_WAIT_MS apart (about a second in all), then goes on without it: a save never waits on a holder that is alive and slow. */
+export const SEED_LOCK_TRIES = 40;
+export const SEED_LOCK_WAIT_MS = 25;
+
 /**
  * Writes the running helpers of packages `covered` does not name (those ride on their pending record), and removes the file when none
  * is left. The file is read again just before it is written, and an entry another run wrote for a helper that still runs is kept
  * (a run's own map never held it). An alive helper whose start time cannot be read is written without one. Returns true when the file changed.
+ * With a `lock` the read and the write happen under it, so two saves cannot both read before either writes (the second would drop the first's entry);
+ * a lock not taken within SEED_LOCK_TRIES tries is skipped, which leaves the window open as it was.
  */
 export async function saveHelperSeeds(
+  fs: SeedFs, file: string, running: ReadonlyMap<string, number>, startOf: (pid: number) => string | undefined, covered: (key: string) => boolean, counts?: SeedWithheld, lock?: SeedLock,
+): Promise<boolean> {
+  const lockPath = `${file}.lock`;
+  let held = false;
+  if (lock) {
+    for (let i = 0; i < SEED_LOCK_TRIES && !held; i++) {
+      try {
+        held = await lock.take(lockPath);
+      } catch {
+        break; // a lock that cannot be taken at all (not one a live run holds) is not worth waiting for
+      }
+      if (!held) await new Promise((r) => setTimeout(r, SEED_LOCK_WAIT_MS));
+    }
+  }
+  try {
+    return await saveLocked(fs, file, running, startOf, covered, counts);
+  } finally {
+    if (held) await lock!.release(lockPath).catch(() => {});
+  }
+}
+
+async function saveLocked(
   fs: SeedFs, file: string, running: ReadonlyMap<string, number>, startOf: (pid: number) => string | undefined, covered: (key: string) => boolean, counts?: SeedWithheld,
 ): Promise<boolean> {
   const parsed = (await fs.exists(file)) ? parse(await fs.readFile(file)) : {};
