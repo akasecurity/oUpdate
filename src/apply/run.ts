@@ -58,7 +58,7 @@ import { brewSection, casksSection, appBundlesSection, cleanup, gkEnv } from "./
 import { releaseChecksSection } from "./run-release.ts";
 import { sweepLockPath } from "./tailscale-sweep.ts";
 import { claudeCodeStep, finishRun, npmStep, postUpgradeChecks, staleKegStep } from "./run-steps.ts";
-import { loadHelperSeeds, saveHelperSeeds, type SeedWithheld } from "./helper-seeds.ts";
+import { isOwnerArgvKey, loadHelperSeeds, saveHelperSeeds, type SeedWithheld } from "./helper-seeds.ts";
 import { PhaseTimeout, last, liveRestartPid, makeNotify, ownerArgvs, newBrewState, PKG_NAME, seedHelpers, type ApplyOptions, type ApplyResult, type RunCtx, type RunState } from "./run-ctx.ts";
 export { runsUnderBrewBun, holdRunningBun, named, makeNotify } from "./run-ctx.ts";
 export type { GkOps, ApplyOptions, ApplyResult } from "./run-ctx.ts";
@@ -240,7 +240,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const keepHelpers = async () => {
     if (dryRun) return;
     try {
-      await saveHelperSeeds(fs, helperSeedFile, helperRunning, psStartTimeUtc, (key) => !PKG_NAME.test(key) || [...rcPending.keys()].some((f) => last(f) === key), helperWithheld);
+      await saveHelperSeeds(fs, helperSeedFile, helperRunning, psStartTimeUtc, (key) => (!PKG_NAME.test(key) && !isOwnerArgvKey(key)) || [...rcPending.keys()].some((f) => last(f) === key), helperWithheld);
     } catch (e) {
       log.push(`  WARNING: could not write ${helperSeedFile} (${e instanceof Error ? e.message : "error"})`);
     }

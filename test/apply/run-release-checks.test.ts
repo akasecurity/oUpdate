@@ -1821,6 +1821,44 @@ describe("release checks: review round 6 (2eeb039)", () => {
       }
     }, 20_000);
   }
+  test("PB (next run): a root argv owner restart that outlived its run still holds the owner's restart in the next run: the argv is not run again", async () => {
+    // Fails on: the owner-argv key in the seed file (helper-seeds.ts parse, run.ts save's covered closure): run 2 finds no live restart for the owner and runs the argv beside the live process.
+    const L = "com.example.svc-a";
+    const ARGV = ["/usr/bin/sudo", "-n", "/usr/local/sbin/restart-helper", "svc"];
+    const child = Bun.spawn(["/bin/sleep", "60"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      let files: Record<string, string> = { [PENDING]: `${JSON.stringify({ ...waited(0), afterRan: false, beforeRan: true })}\n` };
+      const runs: { argvCalls: number; held: boolean }[] = [];
+      for (let run = 1; run <= 2; run++) {
+        let prints = 0;
+        const r = await rcRun({
+          cfg: { releaseChecks: [{ ...CHECK, owners: [L] }], staleOwners: [{ match: L, restart: ARGV }] }, startLinked: "1.3.0", script: { formulas: "", verbose: "", lsof: [LSOF_HEAD] }, files,
+          onFs: (fs: ApplyFs) => {
+            const exists = fs.exists;
+            fs.exists = async (p: string) => p === `/Library/LaunchDaemons/${L}.plist` || exists(p);
+          },
+          answer: async (line, argv) => {
+            if (line === ARGV.join(" ")) return { rc: 143, out: "", err: "", timedOut: true, pid: child.pid };
+            if (line === `launchctl print system/${L}`) {
+              prints++;
+              return { rc: 0, out: `\tstate = running\n\tpid = ${prints <= 3 ? 77 : 88}\n\tpath = /Library/LaunchDaemons/${L}.plist\n`, err: "" };
+            }
+            if (argv[0]!.endsWith("lsof") && argv.includes("-iTCP")) return { rc: 1, out: "", err: "" };
+            if (argv[0]!.endsWith("lsof") && argv.includes("-p")) return { rc: 0, out: `${LSOF_HEAD}svc ${argv[argv.indexOf("-p") + 1]} u txt REG 1,4 1 2 /brew/Cellar/gadget/1.3.0/bin/gadget\n`, err: "" };
+            if (argv[0]!.endsWith("lsof")) return { rc: 0, out: LSOF_HEAD, err: "" };
+            return undefined;
+          },
+        });
+        runs.push({ argvCalls: r.calls.filter((c) => c === ARGV.join(" ")).length, held: r.res.log.some((l) => l.includes("root restart process")) });
+        files = Object.fromEntries([...r.files.entries()].map(([k, v]) => [k, typeof v === "string" ? v : new TextDecoder().decode(v as Uint8Array)]));
+      }
+      expect(runs[0]!.argvCalls).toBe(1);
+      expect(runs[1]).toEqual({ argvCalls: 0, held: true });
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  }, 30_000);
   for (const decided of [true]) {
     test(`PB (record only): zeta's owner is only on its record (not in its config): two pending checks sharing an owner label${decided ? ", the second already decided" : ", the second undecided"}: while the first's root argv restart still runs, the second runs neither the argv again nor its ${decided ? "after" : "owner restart"}`, async () => {
       // Mutant caught: the hold reading the config's owners only, not the record's (also: the hold read per formula only (the second check re-ran the glob argv / ran its after beside the first's root restart)).
