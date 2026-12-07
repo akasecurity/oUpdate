@@ -33,6 +33,7 @@
   "test/install-closure-backslash.test.ts",
   "test/install-closure-bin-stamp-terms.test.ts",
   "test/install-closure-bracket-lookups.test.ts",
+  "test/install-closure-default-regex.test.ts",
   "test/install-closure-default-strings.test.ts",
   "test/install-closure-evalspec.test.ts",
   "test/install-closure-gaps.test.ts",
