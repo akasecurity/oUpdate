@@ -157,6 +157,24 @@ describe("last-run.json (OUP-326)", () => {
     const r = await run({ npmOutdated: JSON.stringify({ a: { current: "1", wanted: "2", latest: "2" }, b: { current: "1", wanted: "2", latest: "2" } }), rc: { "npm install -g a@2": 1, "npm install -g b@2": 1 } });
     expect(r.doc.failed).toEqual(["npm:a", "npm:b"]);
   });
+  const ONE = JSON.stringify({ tool: { current: "1.0.0", wanted: "1.1.0", latest: "1.1.0" } });
+  const LS = "npm ls -g --depth=0 --json tool";
+  test("an npm install that lands another version is a failure: rc 1, the token npm:<pkg>, not upgraded, FLAGGED text kept", async () => {
+    const r = await run({ npmOutdated: ONE }, { onCall: (line) => (line === LS ? { rc: 0, out: JSON.stringify({ dependencies: { tool: { version: "1.2.0" } } }), err: "" } : undefined) });
+    expect(r.rc).toBe(1);
+    expect(r.doc).toMatchObject({ ok: false, rc: 1, failed: ["npm:tool"], upgraded: [] });
+    expect(r.log.join("\n")).toContain("npm: tool installed 1.2.0, reviewed 1.1.0 — FLAGGED");
+  });
+  test("an npm install whose version cannot be read is the same failure", async () => {
+    const r = await run({ npmOutdated: ONE }, { onCall: (line) => (line === LS ? { rc: 1, out: "", err: "" } : undefined) });
+    expect(r.rc).toBe(1);
+    expect(r.doc).toMatchObject({ rc: 1, failed: ["npm:tool"] });
+  });
+  test("control: an npm install that lands the reviewed version stays rc 0", async () => {
+    const r = await run({ npmOutdated: ONE });
+    expect(r.rc).toBe(0);
+    expect(r.doc).toMatchObject({ rc: 0, failed: [], upgraded: ["tool"] });
+  });
   test("an npm timeout is one token, not the package twice", async () => {
     const r = await run({ npmOutdated: JSON.stringify({ tool: { current: "1.0.0", wanted: "1.1.0", latest: "1.1.0" } }), timeout: ["npm install -g tool@1.1.0"] });
     expect(r.doc.failed).toEqual(["timeout:npm"]);
