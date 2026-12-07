@@ -319,4 +319,71 @@ describe("review of b491d7a", () => {
     }
     for (const h of ["export FOO", "declare -x FOO", "export FOO=1"]) expect(det(h, ["ctl/z.js"]), h).toEqual([]);
   });
+  // The code a node -e/-p/--eval runs is unknown when it holds an expansion: the stage holds the package whether or not a pipe follows it.
+  describe("node's code argument holds an expansion", () => {
+    const held = (hook: string): string[] => {
+      const base = { "package.json": pj({ postinstall: hook }), "README.md": "a", "docs/a.js": "1", "lib/ok.js": "1" };
+      const n = { ...base, "docs/a.js": "changed()", "lib/ok.js": "changed()" };
+      return prepass("npm", map(base), map(n)).hard.filter((s) => s.kind === "install-script").map((s) => s.detail);
+    };
+    const BOTH = ["file docs/a.js", "file lib/ok.js"];
+    const forms: [string, (code: string) => string][] = [
+      ["node -e", (c) => `node -e "${c}"`],
+      ["env node -e", (c) => `env node -e "${c}"`],
+      ["node -p", (c) => `node -p "${c}"`],
+      ["node --eval", (c) => `node --eval "${c}"`],
+      ["node --eval=", (c) => `node --eval="${c}"`],
+      ["node --no-warnings -e", (c) => `node --no-warnings -e "${c}"`],
+    ];
+    for (const [what, make] of forms) {
+      for (const code of ["console.log($x)", "console.log(${x})", "console.log($)", "console.log($((1+2)))", 'console.log(\\"$x\\")']) {
+        test(`${what} ${code}: a pipe after it holds what no pipe holds`, () => {
+          expect(held(make(code)), code).toEqual(BOTH);
+          expect(held(`${make(code)} | cat`), `${code} | cat`).toEqual(BOTH);
+        });
+      }
+    }
+    for (const line of ['bun build src/i.ts -e "$EXT"', 'bun build src/i.ts -p "$EXT"', 'bun test --preload ./p.ts -e "$x"']) {
+      test(`${line}: a bun subcommand's own flag, so a pipe after it releases as no pipe does`, () => {
+        expect(held(line), line).toEqual([]);
+        expect(held(`${line} | tee log`), `${line} | tee log`).toEqual([]);
+      });
+    }
+    for (const line of ['bun -e "$x"', 'bun run -e "$x"', 'bun x.ts -p "$PORT"', 'bun run x.ts -e "$x"', 'bun x.ts build -e "$x"', 'cat x | bun -e "$x"', 'node build.js -e "$ENV"', 'node scripts/x.js -p "$PORT"', 'node -- -e "$x"', 'cat x | node -e "$x"', 'cat x | node -r ./pre.js -e "$x"']) {
+      test(`${line}: holds with and without a pipe after it`, () => {
+        expect(held(line), line).toEqual(BOTH);
+        expect(held(`${line} | tee log`), `${line} | tee log`).toEqual(BOTH);
+      });
+    }
+    for (const line of ['node -e 1 -e "$x"', 'node --eval=0 -p "$x"', 'node -e "$x" -e 1', 'node -e -e "$x"']) {
+      test(`${line}: any eval code word with an expansion holds, with and without a pipe after it`, () => {
+        expect(held(line), line).toEqual(BOTH);
+        expect(held(`${line} | tee log`), `${line} | tee log`).toEqual(BOTH);
+      });
+    }
+    test("bun build -e before the script releases piped, as unpiped", () => {
+      expect(held('bun build -e "$EXT" src/i.ts')).toEqual([]);
+      expect(held('bun build -e "$EXT" src/i.ts | cat')).toEqual([]);
+    });
+    test("bun --preload before the subcommand: piped holds what unpiped holds", () => {
+      const line = 'bun --preload ./p.ts build src/i.ts -e "$EXT"';
+      expect(held(`${line} | cat`)).toEqual(held(line));
+    });
+    test("code with no expansion is still read: a pipe after it releases", () => {
+      expect(held(`node -e "console.log()" | cat`)).toEqual([]);
+      expect(held("env node -e 'console.log(`x`)' | cat")).toEqual([]);
+      expect(held(`node -e 'console.log("$x")' | cat`)).toEqual([]);
+    });
+    test("an expansion outside the code word is not the code: a pipe after it releases", () => {
+      expect(held('node -e 1 | grep "$x"')).toEqual([]);
+      expect(held('node -e 1 | tee "$LOG"')).toEqual([]);
+      expect(held('node -p 1 | cat "$f"')).toEqual([]);
+    });
+    test("the = forms of -e and -p hold with and without a pipe, as the spaced forms do", () => {
+      for (const line of ['node -e="$x"', 'node -p="$x"', 'node -pe="$x"', 'env node -e="$x"', 'node -e="console.log($x)"']) {
+        expect(held(line), line).toEqual(BOTH);
+        expect(held(`${line} | cat`), `${line} | cat`).toEqual(BOTH);
+      }
+    });
+  });
 });

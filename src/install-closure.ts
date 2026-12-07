@@ -12966,6 +12966,28 @@ function stageCommand(words: string[], assigns?: string[]): string[] {
   return words.slice(h);
 }
 
+// Does the stage `node -e <code>` (or -p, --eval, --print, also `--eval=<code>`) have an expansion in any of its eval code words (node runs the last, the unpiped
+// reader scans them all)? Only the code words are checked, not the script's other words. The line is read with an expansion it could not resolve already replaced
+// by UNRESOLVED, so that counts as one.
+const hasExpansion = (w: StageWord | undefined): boolean => w !== undefined && (w.sub || w.v || w.t.includes(UNRESOLVED));
+function stageEvalsExpansion(stage: StageWord[]): boolean {
+  const ws = stageCommand(stage.map((w) => w.t));
+  if (!ws.length || !/^(?:node|nodejs|bun)$/.test(foldedBin(ws[0]!))) return false;
+  const at = stage.length - ws.length; // index of ws[0] in the stage
+  // bun's own subcommands (build, install, test, ...) run no script word, and their flags are their own (`bun build src/i.ts -e "$EXT"`: -e is --external): the unpiped line releases, so does this.
+  // Anything else, node included: only the eval code word is checked. An expansion in a script word's arguments is not (a known leftover: the unpiped line holds it, the piped one does not yet).
+  if (foldedBin(ws[0]!) === "bun" && ws[1] !== undefined && PM_OWN.bun!.has(ws[1])) return false;
+  for (let k = 1; k < ws.length; k++) {
+    const w = ws[k]!;
+    if (/^--(?:eval|print)=/.test(w) || /^-[A-Za-z]*[ep][A-Za-z]*=/.test(w)) {
+      if (hasExpansion(stage[at + k])) return true;
+    } else if (w === "--eval" || w === "--print" || (/^-[A-Za-z]+$/.test(w) && /[ep]/.test(w))) {
+      if (hasExpansion(stage[at + k + 1])) return true;
+    }
+  }
+  return false;
+}
+
 // A line that is not split into commands (a pipe, a redirect, a subshell, a function definition) still runs the commands in
 // it. The stages are cut apart by the shell reader (quotes, comments, heredoc bodies and redirect operands are not stages),
 // and a stage that starts with a script runner and holds no expansion the scan could not resolve is dispatched on its own:
@@ -14041,7 +14063,14 @@ function unreadableUnresolved(ctx: Ctx, loose: string, orig: string, carry?: Hot
   const bare = !loose.includes(UNRESOLVED);
   if (bare && !ARITH_COMMAND.test(loose)) return;
   const r = stageHazard(orig, 0, undefined, false, carry);
-  if (!r.hit) return;
+  if (!r.hit) {
+    // The code a node -e, -p or --eval runs is unknown when it holds an expansion: the stage holds the package, as the same stage with no pipe after it does.
+    if (!bare && shellStages(loose).stages.some(stageEvalsExpansion)) {
+      ctx.widenInert = true;
+      widenAll(ctx);
+    }
+    return;
+  }
   if (bare) {
     // A line main did not read: its widening runs on records of a kind of its own (files kept apart from the other kinds), so a retarget
     // of main to a file only that widening reached, or one the backslash reading shows, is not hidden by it.
