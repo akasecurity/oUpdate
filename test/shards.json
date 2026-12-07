@@ -242,6 +242,7 @@
   "test/install-closure-numeric-key.test.ts",
   "test/install-closure-parens.test.ts",
   "test/install-closure-path-scans.test.ts",
+  "test/install-closure-piped-parity.test.ts",
   "test/install-closure-process.test.ts",
   "test/install-closure-proto-const.test.ts",
   "test/install-closure-receiver-charge.test.ts",
