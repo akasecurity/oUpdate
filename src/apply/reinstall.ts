@@ -47,11 +47,10 @@ export async function linkageRepair(rt: RunCtx, bad: string[], note: string): Pr
     const listQ = await x([cfg.brew, "list", "--formula", "--full-name"]);
     const installedOk = listQ.rc === 0;
     if (!installedOk) log.push(`  linkage: brew list --formula failed (rc ${listQ.rc}) — nothing is reinstalled`);
-    // Full names (tap/name; core formulae bare). A qualified member must match exactly (the same bare name in two taps is two
-    // formulae); a bare member matches a full name or the last segment of one, as brew resolves a bare name.
+    // Full names (tap/name; core formulae bare), compared exactly: `brew deps --full-name` gives core formulae bare and the rest
+    // qualified, so a bare member is a core formula and a same-named formula from another tap is not it.
     const installedFull = new Set(words(listQ.out));
-    const installedLast = new Set(words(listQ.out).map(last));
-    const isInstalled = (m: string) => (m.includes("/") ? installedFull.has(m) : installedFull.has(m) || installedLast.has(m));
+    const isInstalled = (m: string) => installedFull.has(m);
     const outdatedQ = await x([cfg.brew, "outdated", "--formula"]);
     const outdatedOk = outdatedQ.rc === 0;
     if (!outdatedOk) log.push(`  linkage: brew outdated --formula failed (rc ${outdatedQ.rc}) — nothing is reinstalled`);
@@ -192,7 +191,7 @@ const strings = (v: unknown): string[] | undefined => (Array.isArray(v) && v.eve
 async function dependencySet(rt: RunCtx, name: string, cache: BuildCache): Promise<string[] | undefined> {
   const { cfg, x } = rt;
   const info = await x([cfg.brew, "info", "--json=v2", "--formula", name]);
-  const f = info.rc === 0 ? (jsonOf(info.out)?.formulae as { build_dependencies?: unknown; installed?: unknown }[] | undefined) : undefined;
+  const f = info.rc === 0 ? (jsonOf(info.out)?.formulae as { build_dependencies?: unknown; installed?: unknown; uses_from_macos?: unknown; uses_from_macos_bounds?: unknown }[] | undefined) : undefined;
   const build = strings(f?.[0]?.build_dependencies);
   const installed = f?.[0]?.installed;
   if (!build || !Array.isArray(installed) || build.length > MAX_BUILD_DEPS) return undefined;
@@ -204,9 +203,14 @@ async function dependencySet(rt: RunCtx, name: string, cache: BuildCache): Promi
     if (!used) return undefined;
     if (used.length) optional = true;
   }
-  const d = await x([cfg.brew, "deps", "--formula", ...(optional ? ["--include-optional"] : []), "--include-implicit", name]);
+  const bounded = await usesFromMacosSince(f?.[0], async () => {
+    const v = await x(["sw_vers", "-productVersion"]);
+    return v.rc === 0 ? v.out.trim() : "";
+  });
+  if (!bounded) return undefined;
+  const d = await x([cfg.brew, "deps", "--formula", "--full-name", ...(optional ? ["--include-optional"] : []), "--include-implicit", name]);
   if (d.rc !== 0) return undefined;
-  const members = [...words(d.out)];
+  const members = [...words(d.out), ...bounded];
   for (const b of build) {
     if (!PKG_NAME.test(b) || b.startsWith("-")) return undefined;
     if (!cache.has(b)) cache.set(b, await buildDependency(rt, b));
@@ -218,6 +222,54 @@ async function dependencySet(rt: RunCtx, name: string, cache: BuildCache): Promi
   return all.every((m) => PKG_NAME.test(m)) ? all : undefined;
 }
 
+/** macOS release names brew writes in a `since` bound, as an ordered key: the major version (10.x as 10.minor). */
+const MACOS_RELEASES: Record<string, number> = {
+  el_capitan: 10.11, sierra: 10.12, high_sierra: 10.13, mojave: 10.14, catalina: 10.15,
+  big_sur: 11, monterey: 12, ventura: 13, sonoma: 14, sequoia: 15, tahoe: 26,
+};
+/** `sw_vers -productVersion` ("15.1.1", "10.15.7") as the same ordered key; undefined when unreadable. */
+const macosKey = (v: string): number | undefined => {
+  const m = /^(\d+)(?:\.(\d+))?/.exec(v);
+  if (!m) return undefined;
+  const major = Number(m[1]);
+  return major === 10 ? 10 + Number(m[2] ?? 0) / 100 : major;
+};
+/** A dependency tagged only test (`{"foo": "test"}`, `{"foo": [":test"]}`): a source reinstall never installs it; one that also names build is needed to build. */
+const testOnly = (tag: unknown): boolean => {
+  const tags = [tag].flat();
+  return tags.length > 0 && tags.every((t) => t === "test" || t === ":test");
+};
+
+/**
+ * The uses_from_macos dependencies that carry a `since` bound and that brew installs on this macOS: it installs one on a macOS
+ * older than the bound (a source build included) although neither the dependency list nor build_dependencies names it, so it
+ * joins the set and is held when not installed or outdated. A bound at or below the running macOS means macOS provides it and
+ * adds nothing; a bound newer than the running macOS, an unknown release name, or an unreadable running version stays in the set
+ * (unknown holds, never releases). An unbounded entry is always macOS's own, and a test-only entry is never installed by a source
+ * reinstall: neither adds anything. Undefined when the metadata is malformed, an empty `since` included (the caller holds); keys
+ * brew leaves out mean none.
+ */
+async function usesFromMacosSince(f: { uses_from_macos?: unknown; uses_from_macos_bounds?: unknown } | undefined, running: () => Promise<string>): Promise<string[] | undefined> {
+  if (f?.uses_from_macos === undefined && f?.uses_from_macos_bounds === undefined) return [];
+  const entries = f?.uses_from_macos;
+  const bounds = f?.uses_from_macos_bounds;
+  if (!Array.isArray(entries) || !Array.isArray(bounds) || bounds.length !== entries.length) return undefined;
+  const out: { name: string; since: string }[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i] as unknown;
+    const tagged = !!e && typeof e === "object" && !Array.isArray(e) && Object.keys(e).length === 1;
+    const name = typeof e === "string" ? e : tagged ? Object.keys(e as object)[0] : undefined;
+    const bd = bounds[i] as unknown;
+    if (name === undefined || !bd || typeof bd !== "object" || Array.isArray(bd)) return undefined;
+    const since = (bd as { since?: unknown }).since;
+    if (since !== undefined && (typeof since !== "string" || since === "")) return undefined;
+    if (since && !(tagged && testOnly((e as Record<string, unknown>)[name]))) out.push({ name, since });
+  }
+  if (!out.length) return [];
+  const now = macosKey(await running());
+  return out.filter((o) => now === undefined || !Object.hasOwn(MACOS_RELEASES, o.since) || MACOS_RELEASES[o.since]! > now).map((o) => o.name);
+}
+
 /** A build dependency's canonical name (an alias resolved) and its recursive runtime and implicit dependencies. */
 async function buildDependency(rt: RunCtx, b: string): Promise<string[] | undefined> {
   const { cfg, x } = rt;
@@ -226,6 +278,6 @@ async function buildDependency(rt: RunCtx, b: string): Promise<string[] | undefi
   // The tap-qualified name when brew gives one (the same bare name in two taps is two formulae), else the name.
   const canonical = typeof f?.[0]?.full_name === "string" ? f[0].full_name : f?.[0]?.name;
   if (typeof canonical !== "string" || !PKG_NAME.test(canonical)) return undefined;
-  const d = await x([cfg.brew, "deps", "--formula", "--include-implicit", canonical]);
+  const d = await x([cfg.brew, "deps", "--formula", "--full-name", "--include-implicit", canonical]);
   return d.rc === 0 ? [canonical, ...words(d.out)] : undefined;
 }
