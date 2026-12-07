@@ -7917,7 +7917,9 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
   const names = (re: RegExp, set: Set<string>, extra?: Set<string>): void => {
     for (const m of text.matchAll(re)) for (const n of ids(m[1]!)) (set.add(n), extra?.add(n));
   };
-  names(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)(?![\w$]|\s*=(?![=>])|\s*[;,\n])/g, other);
+  // Names a for-of or for-in head or a destructure binds: a bare load of one has no value here, but is not a name nothing binds. Parameters are left out: wrappers that forward a parameter to require are common and held rows pin their release.
+  const bound = new Set<string>();
+  names(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)(?![\w$]|\s*=(?![=>])|\s*[;,\n])/g, other, bound);
   names(/\b(?:function(?![\w$])[\s*]*|class\s+)([A-Za-z_$][\w$]*)/g, other);
   names(/\bcatch\s*\(\s*([A-Za-z_$][\w$]*)/g, other, params);
   names(/\bimport(?![\w$])([^'";()]{0,300}?)\bfrom\b/g, other);
@@ -7926,7 +7928,7 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
   names(/(?:\+\+|--)\s*([A-Za-z_$][\w$]*)/g, other);
   // A for-of or for-in head that assigns a name it does not declare.
   // The blanks between the parentheses are each read by one `\s*` (two adjacent ones split a long run every way when the next token is not a name).
-  names(/\bfor\s*(?:await\s*)?\(\s*(?:\(\s*)*([A-Za-z_$][\w$]*)(?:\s*\))*\s+(?:of|in)(?![\w$])/g, other);
+  names(/\bfor\s*(?:await\s*)?\(\s*(?:\(\s*)*([A-Za-z_$][\w$]*)(?:\s*\))*\s+(?:of|in)(?![\w$])/g, other, bound);
   // A name whose value is changed in place: an array pushed to, spliced or filled, written by index, or handed to a call that writes to it
   // (`args.push(x)`, `args[0] = x`, `Array.prototype.push.call(args, x)`, `Object.assign(o, x)`). Its literal value no longer tells what it holds.
   const MUT = "push|unshift|splice|fill|copyWithin";
@@ -8045,7 +8047,7 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
       for (const kk of ks >= 0 && ks < k ? [k, ks] : [k]) {
         if (kk < 0) poison = true;
         else if (m[0][0] === ")" && /\b(?:if|while|for|switch|with)\s*$/.test(text.slice(Math.max(0, kk - 12), kk))) continue;
-        else for (const n of ids(text.slice(kk, close))) kk === k ? (other.add(n), m[0][0] === ")" && params.add(n)) : otherNew.add(n);
+        else for (const n of ids(text.slice(kk, close))) (m[0][0] !== ")" && bound.add(n), kk === k ? (other.add(n), m[0][0] === ")" && params.add(n)) : otherNew.add(n));
       }
     }
   }
@@ -8374,7 +8376,7 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
     // no scope, so `var n = <dynamic>; function g(n, q = 1) {} require(n)` read the load outside g as g's parameter and released it. A name with a
     // value here is read as a value (a parameter of the same name is also in `other`, so ok() does not take it as a constant).
     if (load && viaCall) a = last === "apply" ? elems(a[1]).map((x) => x.trim()) : a.slice(1);
-    if (load) return !(/^[A-Za-z_$][\w$]*$/.test(a[0] ?? "") && !inits.has(a[0]!)) && !ok(a[0] ?? "", 0);
+    if (load) return !(/^[A-Za-z_$][\w$]*$/.test(a[0] ?? "") && !inits.has(a[0]!) && !bound.has(a[0]!)) && !ok(a[0] ?? "", 0);
     let fn = name;
     if (reflect) {
       fn = /([\w$]+)["'`\]\s]*$/.exec((a[0] ?? "").slice(-80))?.[1] ?? "";
