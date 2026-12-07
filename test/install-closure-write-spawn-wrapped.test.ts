@@ -171,3 +171,22 @@ describe("a destructuring default beside the member name", () => {
     expect(held(body)).toBe(false);
   });
 });
+
+describe("decoy createRequire names beside the real one", () => {
+  const decoys = (n: number) => Array.from({ length: n }, (_, i) => `const d${i} = createRequire(__filename);\n`).join("");
+  const HEAD = `const { createRequire } = require("module");\n`;
+  test.each([
+    ["17 decoys, then the fs load", `${HEAD}${decoys(17)}const req = createRequire(__filename);\nconst fs = req("fs");\n${CP}fs${WRITE}${RUN}`],
+    ["30 decoys, then the module builtin", `${HEAD}${decoys(30)}const req = createRequire(__filename);\nconst M = req("module");\nM${PROTO}${CP}${RUN}`],
+    ["16 decoys, then the real name", `${HEAD}${decoys(16)}const req = createRequire(__filename);\nconst fs = req("fs");\n${CP}fs${WRITE}${RUN}`],
+  ])("held: %s", (_why, body) => {
+    expect(held(body)).toBe(true);
+  });
+  test.each([
+    ["decoys, then an fs read", `${HEAD}${decoys(20)}const req = createRequire(__filename);\nconst fs = req("fs");\n${CP}fs.readFileSync("a");\n${RUN}`],
+    ["decoys, then a write of no loader surface", `${HEAD}${decoys(20)}const req = createRequire(__filename);\nconst fs = req("fs");\n${CP}fs.writeFileSync("out.txt", "x");\n${RUN}`],
+    ["decoys, then a name that loads a package", `${HEAD}${decoys(20)}const req = createRequire(__filename);\nconst x = req("left-pad");\n${CP}x.writeFileSync(".profile", "x");\n${RUN}`],
+  ])("control: %s stays released", (_why, body) => {
+    expect(held(body)).toBe(false);
+  });
+});
