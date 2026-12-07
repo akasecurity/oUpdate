@@ -1731,7 +1731,11 @@ const LOAD_RECEIVER = String.raw`(?:(?:module|require\s*\.\s*main|module\s*\.\s*
 function requireWord(text: string): string {
   if (!text.includes("createRequire")) return "require";
   const ns = new Set<string>();
-  for (const m of text.matchAll(/(?<![\w$.])([\w$]+)\s*=(?!=)\s*(?:await\s+)?(?:[\w$]+\s*\.\s*)?createRequire\s*\(/g)) if (ns.size < 16) ns.add(m[1]!.replace(/\$/g, "\\$"));
+  for (const m of text.matchAll(/(?<![\w$.])([\w$]+)\s*=(?!=)\s*(?:await\s+)?(?:[\w$]+\s*\.\s*)?createRequire\s*\(/g)) {
+    // More than 16 names (decoys can fill the list ahead of the real one): any name called with a builtin's literal is read as a load.
+    if (ns.size >= 16) return String.raw`[\w$]+`;
+    ns.add(m[1]!.replace(/\$/g, "\\$"));
+  }
   return ns.size ? `(?:require|${[...ns].join("|")})` : "require";
 }
 // The transpiled forms wrap a load (`__importStar(require("fs"))`, `tslib_1.__importStar(...)`, `_interopRequireWildcard(...)`, `__toESM(x, !0)`): the result is the module too.
