@@ -231,6 +231,7 @@
   "test/install-closure-backslash-lost.test.ts",
   "test/install-closure-backslash-split.test.ts",
   "test/install-closure-backslash-state.test.ts",
+  "test/install-closure-bare-load-bindings.test.ts",
   "test/install-closure-bundled-retarget.test.ts",
   "test/install-closure-callee.test.ts",
   "test/install-closure-dots.test.ts",
