@@ -45,7 +45,7 @@ import { linkageCheck, relinkUpgraded, type KegEnv } from "./kegs.ts";
 import { linkageRepair } from "./reinstall.ts";
 import { type NpmRun } from "./npm.ts";
 import { ownerDir, ownerWaiterReport, psStartTimeUtc, realHttpStatus, realReleaseLock, realTakeLock, type QueuedOwner } from "./owner-waiter.ts";
-import { adoptInstalled, brewView, kegDirFor, findCheck, shortName, loadPending, runHook, savePending, type PendingCheck, type ReleaseEnv } from "./release-checks.ts";
+import { adoptInstalled, brewView, kegDirFor, findCheck, pendingPath, shortName, loadPending, runHook, savePending, type PendingCheck, type ReleaseEnv } from "./release-checks.ts";
 import { heldFromPinned } from "./pins.ts";
 import { preflight } from "./preflight.ts";
 import { makeRunRecord } from "./run-record.ts";
@@ -240,7 +240,10 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const keepHelpers = async () => {
     if (dryRun) return;
     try {
-      await saveHelperSeeds(fs, helperSeedFile, helperRunning, psStartTimeUtc, (key) => (!PKG_NAME.test(key) && !isOwnerArgvKey(key)) || [...rcPending.keys()].some((f) => last(f) === key), helperWithheld);
+      // A key is carried by its record only while the record is still on disk: another run may have deleted it since this run loaded it, and then the file keeps the helper.
+      const recorded = new Set<string>();
+      for (const f of rcPending.keys()) if (await fs.exists(pendingPath(cfg.stateDir, f)).catch(() => false)) recorded.add(last(f));
+      await saveHelperSeeds(fs, helperSeedFile, helperRunning, psStartTimeUtc, (key) => (!PKG_NAME.test(key) && !isOwnerArgvKey(key)) || recorded.has(key), helperWithheld);
     } catch (e) {
       log.push(`  WARNING: could not write ${helperSeedFile} (${e instanceof Error ? e.message : "error"})`);
     }
