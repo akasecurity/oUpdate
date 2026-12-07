@@ -12972,23 +12972,48 @@ function stageCommand(words: string[], assigns?: string[]): string[] {
   return words.slice(h);
 }
 
+// The command a stage runs past the wrappers the unpiped reader unwraps (WRAP_BINS, WRAPPER_SPEC): the words of the stage from the
+// command on, or the words it was given when what the wrapper runs cannot be told apart as the end of the stage.
+function unwrapEvalStage(ws0: string[], stage: StageWord[]): string[] {
+  let ws = ws0;
+  for (let guard = 0; guard < 8 && ws.length > 1; guard++) {
+    const bin = runnerName(ws[0]!.replace(/^\\+/, ""));
+    let inner: string[] | undefined;
+    if (WRAP_BINS.has(bin) || WRAPPER_SPEC[bin]) {
+      const un = unwrapSink(ws).words;
+      const own = stripWrapper(ws);
+      inner = own && (un.length >= ws.length || own.length < un.length) ? own : un;
+    }
+    if (!inner || !inner.length || inner.length >= ws.length) break;
+    // The words stay a tail of the stage, so each keeps its expansion marks.
+    if (inner.some((w, j) => stage[stage.length - inner!.length + j]?.t !== w)) break;
+    ws = stageCommand(inner);
+  }
+  return ws;
+}
+
 // Does the stage `node -e <code>` (or -p, --eval, --print, also `--eval=<code>`) have an expansion in any of its eval code words (node runs the last, the unpiped
 // reader scans them all)? Only the code words are checked, not the script's other words. The line is read with an expansion it could not resolve already replaced
 // by UNRESOLVED, so that counts as one.
 const hasExpansion = (w: StageWord | undefined): boolean => w !== undefined && (w.sub || w.v || w.t.includes(UNRESOLVED));
 function stageEvalsExpansion(stage: StageWord[]): boolean {
-  const ws = stageCommand(stage.map((w) => w.t));
+  const ws = unwrapEvalStage(stageCommand(stage.map((w) => w.t)), stage);
   if (!ws.length || !/^(?:node|nodejs|bun)$/.test(foldedBin(ws[0]!))) return false;
   const at = stage.length - ws.length; // index of ws[0] in the stage
   // bun's own subcommands (build, install, test, ...) run no script word, and their flags are their own (`bun build src/i.ts -e "$EXT"`: -e is --external): the unpiped line releases, so does this.
   // Anything else, node included: only the eval code word is checked. An expansion in a script word's arguments is not (a known leftover: the unpiped line holds it, the piped one does not yet).
   if (foldedBin(ws[0]!) === "bun" && ws[1] !== undefined && PM_OWN.bun!.has(ws[1])) return false;
+  // A literal path word (`node lib/ok.js "$X"`) keeps the directory-scoped read, and so does an unresolved script word itself (`node "$F"`): the lines the pipe leaves released today.
+  const pathScript = ws.slice(1).some((x) => !x.startsWith("-") && x.includes("/") && !x.includes(UNRESOLVED));
   for (let k = 1; k < ws.length; k++) {
     const w = ws[k]!;
     if (/^--(?:eval|print)=/.test(w) || /^-[A-Za-z]*[ep][A-Za-z]*=/.test(w)) {
       if (hasExpansion(stage[at + k])) return true;
     } else if (w === "--eval" || w === "--print" || (/^-[A-Za-z]+$/.test(w) && /[ep]/.test(w))) {
       if (hasExpansion(stage[at + k + 1])) return true;
+    } else if (!w.startsWith("-") && foldedBin(ws[0]!) !== "bun" && k > 1 && !pathScript && stage[at + k]!.t.includes(UNRESOLVED) && !stage[at + k]!.t.includes("/") && !/^(?:-r|--require|--import|--loader|--experimental-loader)$/.test(ws[k - 1] ?? "")) {
+      // A word with an expansion the scan could not resolve and no `/` (a script's argument, an option's value): the unpiped reader holds the package for it, node's -r preload word aside.
+      return true;
     }
   }
   return false;
