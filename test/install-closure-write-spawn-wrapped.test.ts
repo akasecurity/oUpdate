@@ -153,3 +153,21 @@ describe("a prototype write through a long chain of aliases", () => {
     expect(held(body)).toBe(false);
   });
 });
+
+describe("a destructuring default beside the member name", () => {
+  test.each([
+    ["the Module class with a default", `const { Module = null } = require("module");\nModule${PROTO}${CP}${RUN}`],
+    ["the Module class with a default, from a wrapped load", `const { Module = null } = __importStar(require("module"));\nModule${PROTO}${CP}${RUN}`],
+    ["a sibling with a default before the Module class", `const { createRequire = null, Module = null } = require("module");\nModule${PROTO}${CP}${RUN}`],
+    ["promises with a default", `const { promises = null } = require("fs");\n${CP}promises.writeFile(".profile", "x");\n${RUN}`],
+  ])("held: %s", (_why, body) => {
+    expect(held(body)).toBe(true);
+  });
+  test.each([
+    ["a default on a name that is no Module", `const { Other = null } = require("module");\nOther${PROTO}${CP}${RUN}`],
+    ["a Module default taken from a name that is no module", `const { Module = null } = other;\nModule${PROTO}${CP}${RUN}`],
+    ["promises with a default, a read", `const { promises = null } = require("fs");\n${CP}promises.readFile(".profile");\n${RUN}`],
+  ])("control: %s stays released", (_why, body) => {
+    expect(held(body)).toBe(false);
+  });
+});

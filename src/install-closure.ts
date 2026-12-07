@@ -1745,7 +1745,8 @@ function moduleReceiver(text: string): boolean {
   // The class itself taken from the builtin (`const { Module } = require("module")`, `import { Module } from "module"`, `{ Module: K }`) is the builtin too.
   for (const m of text.matchAll(new RegExp(String.raw`\{([^{}]*)\}\s*=(?!=)\s*(?:await\s+)?(?:${MOD}|${WRAP_HELPERS}\s*\(\s*${MOD}${WRAP_ARG}\s*\))|\bimport(?![\w$])\s*(?:[\w$]+\s*,\s*)?\{([^{}]*)\}\s*from\s*["'\x60](?:node:)?module["'\x60]`, "g"))) {
     for (const part of (m[1] ?? m[2] ?? "").split(",")) {
-      const tok = part.trim().split(/[:\s]+/);
+      // A default value (`{ Module = null }`, `{ Module: K = null }`) is no part of the name.
+      const tok = (part.split("=", 1)[0] ?? "").trim().split(/[:\s]+/);
       if (tok[0] === "Module") names.add((tok[1] === "as" ? tok[2] : tok[1]) || "Module");
     }
   }
@@ -1793,7 +1794,7 @@ function writesLoaderSurfaceAndStarts(text: string, blank: string): boolean {
   // (a split on `\s+as\s+` is not).
   const takeParts = (pattern: string): void => {
     for (const part of pattern.split(/[,{}]/)) {
-      const tok = part.trim().replace(/^\.\.\./, "").split(/[:\s]+/);
+      const tok = (part.split("=", 1)[0] ?? "").trim().replace(/^\.\.\./, "").split(/[:\s]+/);
       const name = tok[0] ?? "";
       const alias = (tok[1] === "as" ? tok[2] : tok[1]) ?? "";
       if (name === "promises") fsNames.add(alias || "promises");
