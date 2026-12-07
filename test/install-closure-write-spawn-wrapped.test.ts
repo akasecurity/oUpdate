@@ -118,3 +118,21 @@ describe("a long run of spaces around an assignment", () => {
     expect(performance.now() - t).toBeLessThan(3000);
   });
 });
+
+describe("a prototype held by a name, written by a bracket key", () => {
+  test.each([
+    ["a string key", `const M = require("module");\nconst P = M.prototype;\nP["_load"] = function () {};\n${CP}${RUN}`],
+    ["a template key", `const M = require("module");\nconst P = M.prototype;\nP[\`_load\`] = function () {};\n${CP}${RUN}`],
+    ["a compound assignment", `const M = require("module");\nconst P = M.prototype;\nP["_load"] ||= function () {};\n${CP}${RUN}`],
+    ["the dot write, as before", `const M = require("module");\nconst P = M.prototype;\nP._load = function () {};\n${CP}${RUN}`],
+  ])("held: %s", (_why, body) => {
+    expect(held(body)).toBe(true);
+  });
+  test.each([
+    ["a bracket read", `const M = require("module");\nconst P = M.prototype;\nconst n = P["_load"];\n${CP}${RUN}`],
+    ["a bracket comparison", `const M = require("module");\nconst P = M.prototype;\nif (P["_load"] == null) {}\n${CP}${RUN}`],
+    ["a bracket write on a name that is no prototype", `const M = require("module");\nconst P = other;\nP["_load"] = 1;\n${CP}${RUN}`],
+  ])("control: %s stays released", (_why, body) => {
+    expect(held(body)).toBe(false);
+  });
+});
