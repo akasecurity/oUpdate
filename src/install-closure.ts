@@ -1822,11 +1822,11 @@ function writesLoaderSurfaceAndStarts(text: string, blank: string): boolean {
     for (const m of blank.matchAll(/(?<![\w$.])([\w$]+)\s*(?:\?\.|\.)\s*(?:default\s*(?:\?\.|\.)\s*)?(?:promises\s*(?:\?\.|\.)\s*)?([\w$]+)/g)) {
       if (!fsNames.has(m[1]!)) continue;
       // `promises` indexed or called (`fs.promises["writeFile"]`) reaches any member.
-      if (m[2] === "promises" && /^\s*[\[(]/.test(blank.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 40))) fsWrites.add("*");
+      if (m[2] === "promises" && /^\s*(?:\?\.\s*)?[\[(]/.test(blank.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 40))) fsWrites.add("*");
       else if (!FS_READ_ONLY.has(m[2]!)) fsWrites.add(m[2]!);
     }
     // The binding indexed by a computed key, called, or handed on as a value can reach any member.
-    for (const m of blank.matchAll(/(?<![\w$.])([\w$]+)\s*(?:\[|\()/g)) if (fsNames.has(m[1]!)) { fsWrites.add("*"); break; }
+    for (const m of blank.matchAll(/(?<![\w$.])([\w$]+)\s*(?:\?\.\s*)?(?:\[|\()/g)) if (fsNames.has(m[1]!)) { fsWrites.add("*"); break; }
     // A call argument, an array or object element or a keyed value (`f(fs)`, `[fs]`, `{ a: fs }`, `f(fs.promises)`); the parenthesis of `if (fs)`, `while (fs)` is not a call.
     for (const m of blank.matchAll(/[(,{\[:]\s*([\w$]+)(?:\s*(?:\?\.|\.)\s*default)?(?:\s*(?:\?\.|\.)\s*promises)?\s*(?=[,)}\]])/g)) {
       if (!fsNames.has(m[1]!)) continue;
