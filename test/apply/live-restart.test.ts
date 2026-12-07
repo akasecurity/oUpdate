@@ -2,6 +2,10 @@
 import { describe, expect, test } from "bun:test";
 import { helperStartTime, liveRestartPid, noteHelper, ownerArgvKey, ownerArgvs, seedHelpers, waiterHolders, WAITER_WITHHELD_RUNS } from "../../src/apply/run-ctx.ts";
 import { loadHelperSeeds, saveHelperSeeds, type SeedFs, type SeedWithheld } from "../../src/apply/helper-seeds.ts";
+import { realReleaseLock, realTakeLock } from "../../src/apply/owner-waiter.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { PendingCheck } from "../../src/apply/release-checks.ts";
 
 const ARGV = ["/usr/bin/sudo", "-n", "/usr/local/sbin/restart-helper", "svc"];
@@ -263,6 +267,33 @@ describe("helper seeds: a helper of a package with no pending record, kept betwe
     return { files, fs };
   };
   const never = () => false;
+  test("two saves in one read-write window keep both helpers", async () => {
+    // Fails on: the lock around the read and the write in saveHelperSeeds (helper-seeds.ts): both saves read the empty file, and the second write dropped the first's entry.
+    const a = await child();
+    const b = await child();
+    const dir = mkdtempSync(join(tmpdir(), "seeds-"));
+    try {
+      const file = join(dir, "helper-seeds.json");
+      const m = memory();
+      const slow: SeedFs = { ...m.fs, readFile: async (p) => {
+        const t = await m.fs.readFile(p);
+        await new Promise((r) => setTimeout(r, 20));
+        return t;
+      } };
+      const lock = { take: realTakeLock, release: realReleaseLock };
+      await Promise.all([
+        saveHelperSeeds(slow, file, new Map([["gadget-a", a.pid]]), () => START, never, undefined, lock),
+        saveHelperSeeds(slow, file, new Map([["gadget-b", b.pid]]), () => START, never, undefined, lock),
+      ]);
+      expect(Object.keys(JSON.parse(m.files.get(file)!)).sort()).toEqual(["gadget-a", "gadget-b"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      for (const c of [a, b]) {
+        c.kill("SIGKILL");
+        await c.exited;
+      }
+    }
+  });
   test("saved with its start time, then loaded by the next run's map", async () => {
     // Fails on: the `running.set` of loadHelperSeeds (helper-seeds.ts): the next run would start a second helper.
     const c = await child();
