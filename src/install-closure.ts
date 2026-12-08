@@ -13113,19 +13113,22 @@ function stageEvalsExpansion(stage: StageWord[]): boolean {
   // stageCommand can rewrite a word into several (env --split-string): ws is then no tail of the stage, its words have no marks to read, and the stage holds. A guard only: no line tried (env --split-string with or without an expansion, piped or in a shell body) reaches it with the guard removed.
   if (at < 0) return true;
   // bun's own subcommands (build, install, test, ...) run no script word, and their flags are their own (`bun build src/i.ts -e "$EXT"`: -e is --external): the unpiped line releases, so does this.
-  // Anything else, node included: only the eval code word is checked. An expansion in a script word's arguments is not (a known leftover: the unpiped line holds it, the piped one does not yet).
+  // Anything else, node included: the eval code words, then the script's arguments.
   if (foldedBin(ws[0]!) === "bun" && ws[1] !== undefined && PM_OWN.bun!.has(ws[1])) return false;
-  // A literal path word (`node lib/ok.js "$X"`) keeps the directory-scoped read, and so does an unresolved script word itself (`node "$F"`): the lines the pipe leaves released today.
+  // A literal path word (`node lib/ok.js "$X"`) keeps the directory-scoped read, and so does an unresolved script word itself (`node "$F"`): the unpiped line releases them too.
   const pathScript = ws.slice(1).some((x) => !x.startsWith("-") && x.includes("/") && !x.includes(UNRESOLVED));
+  const preload = /^(?:-r|--require|--import|--loader|--experimental-loader)$/;
   for (let k = 1; k < ws.length; k++) {
     const w = ws[k]!;
     if (/^--(?:eval|print)=/.test(w) || /^-[A-Za-z]*[ep][A-Za-z]*=/.test(w)) {
       if (hasExpansion(stage[at + k])) return true;
     } else if (w === "--eval" || w === "--print" || (/^-[A-Za-z]+$/.test(w) && /[ep]/.test(w))) {
       if (hasExpansion(stage[at + k + 1])) return true;
-    } else if (!w.startsWith("-") && foldedBin(ws[0]!) !== "bun" && k > 1 && !pathScript && stage[at + k]!.t.includes(UNRESOLVED) && !stage[at + k]!.t.includes("/") && !/^(?:-r|--require|--import|--loader|--experimental-loader)$/.test(ws[k - 1] ?? "")) {
-      // A word with an expansion the scan could not resolve and no `/` (a script's argument, an option's value): the unpiped reader holds the package for it, node's -r preload word aside.
-      return true;
+    } else if (pathScript || /^--(?:require|import|loader|experimental-loader)=/.test(w)) {
+      continue;
+    } else if (w.startsWith("-") ? w.includes("=") : k > 1 && !preload.test(ws[k - 1] ?? "")) {
+      // A word with an expansion (a script's argument, an option's value, a word with a `/` in it): the unpiped reader holds the package for it, node's preload words aside. bun's script word counts like node's.
+      if (hasExpansion(stage[at + k])) return true;
     }
   }
   return false;
