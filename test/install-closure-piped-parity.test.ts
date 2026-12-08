@@ -114,3 +114,29 @@ describe("the nested reader is as complete as the top-level one", () => {
     expect(held(line)).toEqual([]);
   });
 });
+
+describe("a piped line reads the wrappers the unpiped reader holds outside its lists", () => {
+  test.each([
+    // Fails on: unwrapEvalStage, which unwraps only WRAP_BINS and WRAPPER_SPEC: dotenv is in neither, so it stays the command word and no node -e is seen behind it.
+    'dotenv -- node -e "$x"',
+    'dotenv -e .env -- node -e "$x"',
+    // Fails on: nestedEvalsExpansion, which reads a body only from a shell's -c: the text cross-env-shell, flock -c and env -S run as a line is never read.
+    `cross-env-shell 'node -e "$x"'`,
+    `cross-env-shell A=1 node -e '"$x"'`,
+    `env -S 'node -e "$x"'`,
+    `env --split-string='node -e "$x"'`,
+    `flock -c 'node -e "$x"' /tmp/l`,
+    `flock /tmp/l -c 'node -e "$x"'`,
+    `flock --command 'node -e "$x"' /tmp/l`,
+  ])("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  test.each([
+    `dotenv -- node -e 1 | tee "$LOG"`,
+    `dotenv -e .env -- echo "$a" | cat`,
+    `flock -c 'echo "$a"' /tmp/l | cat`,
+  ])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+});

@@ -13077,7 +13077,13 @@ function unwrapEvalStage(ws0: string[], stage: StageWord[]): string[] {
   for (let guard = 0; guard < 8 && ws.length > 1; guard++) {
     const bin = runnerName(ws[0]!.replace(/^\\+/, ""));
     let inner: string[] | undefined;
-    if (WRAP_BINS.has(bin) || WRAPPER_SPEC[bin]) {
+    if (bin === "dotenv") {
+      // dotenv-cli: its options (-e FILE, -v NAME=VALUE, -p VAR, -c [ENV], -o, -x, ...) come first, then `--` or the command.
+      let i = 1;
+      while (i < ws.length && ws[i]!.startsWith("-") && ws[i] !== "--") i += /^-[evp]$/.test(ws[i]!) ? 2 : 1;
+      if (ws[i] === "--") i++;
+      inner = ws.slice(i);
+    } else if (WRAP_BINS.has(bin) || WRAPPER_SPEC[bin]) {
       const un = unwrapSink(ws).words;
       const own = stripWrapper(ws);
       inner = own && (un.length >= ws.length || own.length < un.length) ? own : un;
@@ -13127,9 +13133,48 @@ function bodyEvalsExpansion(text: string, depth: number): boolean {
   if (depth > EVAL_BODY_DEPTH) return /\b(?:node|nodejs|bun)\b/.test(text);
   return shellStages(text).stages.some(stageEvalsExpansion) || nestedEvalsExpansion(text, depth);
 }
+// The text a wrapper outside the shell list runs as a line of its own (the unpiped reader reads it as one): `cross-env-shell [A=1] <line>`, `flock [opts] file -c <line>`
+// (also --command), `env -S <line>` (--split-string). Read from the stage's own words, since stageCommand treats env as a prefix and flock's -c as a flag.
+function wrapperLineText(stage: StageWord[]): string | undefined {
+  const words = stage.map((w) => w.t);
+  let i = 0;
+  while (i < words.length && ASSIGN.test(words[i]!)) i++;
+  for (let guard = 0; guard < 8 && i < words.length; guard++) {
+    const bin = runnerName(words[i]!.replace(/^\\+/, ""));
+    const rest = words.slice(i + 1);
+    if (bin === "cross-env-shell") {
+      let k = 0;
+      while (k < rest.length && (rest[k]!.startsWith("-") || ASSIGN.test(rest[k]!))) k++;
+      return k < rest.length ? rest.slice(k).join(" ") : undefined;
+    }
+    if (bin === "flock") {
+      for (let k = 0; k < rest.length; k++) {
+        if (/^(?:-c|--command)$/.test(rest[k]!)) return rest[k + 1];
+        if (rest[k]!.startsWith("--command=")) return rest[k]!.slice(10);
+      }
+      return undefined;
+    }
+    if (bin === "env") {
+      for (let k = 0; k < rest.length; k++) {
+        if (/^(?:-S|--split-string)$/.test(rest[k]!)) return rest[k + 1];
+        if (rest[k]!.startsWith("--split-string=")) return rest[k]!.slice(15);
+        if (/^-S./.test(rest[k]!)) return rest[k]!.slice(2);
+        if (!rest[k]!.startsWith("-") && !ASSIGN.test(rest[k]!)) break;
+      }
+      return undefined;
+    }
+    // Another wrapper in front: step past it with the unwrapping the stage reader does.
+    const next = unwrapEvalStage(words.slice(i), stage);
+    if (next.length >= words.length - i || !next.length) return undefined;
+    i = words.length - next.length;
+  }
+  return undefined;
+}
 function nestedEvalsExpansion(text: string, depth = 0): boolean {
   const { stages, bodies } = shellStages(text);
   for (const stage of stages) {
+    const line = wrapperLineText(stage);
+    if (line !== undefined && bodyEvalsExpansion(line, depth + 1)) return true;
     // The command past the wrappers the top-level check unwraps (xargs, cross-env, setsid, doas, flock, busybox, ...).
     const ws = unwrapEvalStage(stageCommand(stage.map((w) => w.t)), stage);
     if (!ws.length || !SHELL_NAME.test(foldedBin(ws[0]!))) continue;
