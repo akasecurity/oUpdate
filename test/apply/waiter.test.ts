@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { killLive, realExec, resetStopping, type Exec } from "../../src/apply/exec.ts";
 import { staleKegCheck, type KegEnv } from "../../src/apply/kegs.ts";
-import { matchOwner, ownerOps, ownerWaiterReport, queueOwners, makeFlockLock, realTakeLock, runOwnerWaiter, type OwnerWaiterEnv, type QueuedOwner } from "../../src/apply/owner-waiter.ts";
+import { matchOwner, parsePrintCommand, ownerOps, ownerWaiterReport, queueOwners, makeFlockLock, realTakeLock, runOwnerWaiter, type OwnerWaiterEnv, type QueuedOwner } from "../../src/apply/owner-waiter.ts";
 import { handoff, mtimeDayOf, realSpawnDetached, waiterReport, type DeferredService, type WaiterEnv } from "../../src/apply/waiter.ts";
 
 const root = mkdtempSync(join(tmpdir(), "oupdate-waiter-"));
@@ -1274,5 +1274,21 @@ describe("owner waiter", () => {
     expect(await runOwnerWaiter(c.env, opts)).toBe(0);
     expect(c.outcome()).toEqual(["held: org.example.svc not running"]);
     expect(c.calls.some((x) => x.includes("kickstart"))).toBe(false);
+  });
+});
+
+describe("parsePrintCommand", () => {
+  const job = (body: string) => `system/x = {\n\tstate = running\n${body}\n\tpid = 20\n}\n`;
+  test("the program and each argument of the arguments block, in order", () => {
+    expect(parsePrintCommand(job("\tprogram = /bin/node\n\targuments = {\n\t\t/bin/node\n\t\t/srv/a.js\n\t}"))).toEqual(["/bin/node", "/bin/node", "/srv/a.js"]);
+  });
+  test("empty output, no program and no block give nothing; a program alone is read", () => {
+    expect(parsePrintCommand("")).toEqual([]);
+    expect(parsePrintCommand(job("\targuments = {\n\t\t/srv/a.js\n\t}"))).toEqual(["/srv/a.js"]);
+    expect(parsePrintCommand(job("\tprogram = /bin/node"))).toEqual(["/bin/node"]);
+  });
+  test("an unterminated block keeps what it read; a nested environment block is not an argument", () => {
+    expect(parsePrintCommand(job("\targuments = {\n\t\t/srv/a.js"))).toEqual(["/srv/a.js"]);
+    expect(parsePrintCommand(job("\targuments = {\n\t\t/srv/a.js\n\t}\n\tenvironment = {\n\t\tPATH => /brew/opt/foo/bin\n\t}"))).toEqual(["/srv/a.js"]);
   });
 });

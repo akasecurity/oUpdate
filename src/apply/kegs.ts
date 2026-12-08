@@ -14,9 +14,9 @@
 // is still stale. lsof failing is a reported failure, never "nothing stale".
 
 import { basename, dirname } from "node:path";
-import { helperTimeoutLine, liveHelperFor, isStopping, LOG_ONLY, LSOF_STREAM_BYTES, stillRunningAfterTimeout, type Exec } from "./exec.ts";
+import { groupAlive, helperTimeoutLine, liveHelperFor, isStopping, LOG_ONLY, LSOF_STREAM_BYTES, stillRunningAfterTimeout, type Exec } from "./exec.ts";
 import { kegHolders, type Holder } from "./holders.ts";
-import { matchOwner, parsePrint, type QueuedOwner, type StaleOwner } from "./owner-waiter.ts";
+import { matchOwner, parsePrint, parsePrintCommand, type QueuedOwner, type StaleOwner } from "./owner-waiter.ts";
 
 export { kegHolders, type Holder };
 
@@ -339,18 +339,18 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   // launchd's own answer, asked once per check and only when a holder needs a label. A query that
   // fails, times out or throws is a note; the plist name match then decides.
   const queries = new Map<string, Promise<string | undefined>>();
-  const ask = (argv: string[]) => {
+  const ask = (argv: string[], then = "falling back to the plist name") => {
     const key = argv.join(" ");
     let q = queries.get(key);
     if (!q) {
       q = (async () => {
         try {
           const r = await (env.query ?? env.exec)(argv);
-          if (r.timedOut) log.push(`    ${key} timed out — falling back to the plist name`);
-          else if (r.rc !== 0) log.push(`    ${key} failed (rc ${r.rc}) — falling back to the plist name`);
+          if (r.timedOut) log.push(`    ${key} timed out — ${then}`);
+          else if (r.rc !== 0) log.push(`    ${key} failed (rc ${r.rc}) — ${then}`);
           else return r.out;
         } catch (e) {
-          log.push(`    ${key} failed (${e instanceof Error ? e.message : String(e)}) — falling back to the plist name`);
+          log.push(`    ${key} failed (${e instanceof Error ? e.message : String(e)}) — ${then}`);
         }
         return undefined;
       })();
@@ -492,6 +492,24 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     // brew service names it (`homebrew.mxcl.foo`, `sh.brew.foo`), so that package holds the label too.
     const named = label.replace(/^(?:sh\.brew|homebrew\.mxcl)\./, "").split("/").at(-1)!;
     if (!owner.includes(named)) owner.push(named);
+    // A custom label names no package: launchd's own answer for it (its program and arguments) names the packages whose files it runs, and each of them holds the label too.
+    // A file is a keg file (`<cellar>/<pkg>/...`) or a link into one (`<prefix>/opt/<pkg>/...`), alone or after an `=` (`--script=<path>`). Asked only while a restart helper is running:
+    // with none, nothing can hold the label. An answer that cannot be read leaves the packages unknown: any running helper holds (when unsure, hold).
+    let unsure = false;
+    if (cellar && o.helperRunning?.size && named === label.split("/").at(-1)) {
+      const shown = await ask(["launchctl", "print", target], "the packages it runs are unknown, a running helper holds it");
+      if (shown === undefined) unsure = true;
+      else {
+        const opt = `${dirname(cellar)}/opt/`;
+        for (const a of parsePrintCommand(shown)) {
+          for (const path of [a, a.slice(a.indexOf("=") + 1)]) {
+            const rest = path.startsWith(`${cellar}/`) ? path.slice(cellar.length + 1) : path.startsWith(opt) ? path.slice(opt.length) : undefined;
+            const q = rest?.split("/")[0];
+            if (q && !owner.includes(q)) owner.push(q);
+          }
+        }
+      }
+    }
     let running: number | undefined;
     let heldBy = pkg;
     for (const p of owner) {
@@ -501,6 +519,11 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
         running = live.pid;
         heldBy = live.key;
         break;
+      }
+    }
+    if (running === undefined && unsure) {
+      for (const [key, pid] of o.helperRunning ?? []) {
+        if (groupAlive(pid)) { running = pid; heldBy = key; break; }
       }
     }
     if (running !== undefined) {

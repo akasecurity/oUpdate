@@ -590,6 +590,80 @@ describe("staleKegCheck: the label from launchd, by pid", () => {
       await child.exited;
     }
   });
+  test("an interpreter daemon under a custom label is held by the helper of the package whose keg file launchd shows in its arguments", async () => {
+    // Fails on: the package read from the label's launchctl print arguments in restartOnce (kegs.ts): the label names no package, the executable is node's keg, the helper is recorded under foo, so the label was kickstarted under it.
+    const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      const label = "org.example.custom-svc";
+      const shown = (args: string[]) => `system/${label} = {\n\tpath = /Library/LaunchDaemons/${label}.plist\n\tstate = running\n\tprogram = ${args[0]}\n\targuments = {\n${args.map((a) => `\t\t${a}`).join("\n")}\n\t}\n\tpid = 20\n}\n`;
+      const mk = (args: string[]) => fakeEnv(base({
+        lsof: [`${lsofLine("20", `${CELLAR}/node/1.0/bin/node`)}\n${stale()}`],
+        out: { [PRINT]: print(["20", label]), [`launchctl print system/${label}`]: shown(args) },
+      }));
+      const named = [`${CELLAR}/node/1.0/bin/node`, `${CELLAR}/foo/2.0/libexec/server.js`];
+      const held = mk(named);
+      const v = await staleKegCheck(held.env, opts({ helperRunning: new Map([["foo", child.pid]]) }).o);
+      expect(held.calls.some((c) => c.includes("kickstart"))).toBe(false);
+      expect(v.log.some((l) => l.includes(`its restart helper (pid ${child.pid}) is still running from the restart step`))).toBe(true);
+      // Control: a helper recorded under a package the arguments do not name holds nothing of this label.
+      const other = mk(named);
+      await staleKegCheck(other.env, opts({ helperRunning: new Map([["other", child.pid]]) }).o);
+      expect(other.calls).toContain(`sudo -n launchctl kickstart -k system/${label}`);
+      // Control: arguments that name no keg file hold nothing either.
+      const none = mk([`${CELLAR}/node/1.0/bin/node`, "/srv/app/server.js"]);
+      await staleKegCheck(none.env, opts({ helperRunning: new Map([["foo", child.pid]]) }).o);
+      expect(none.calls).toContain(`sudo -n launchctl kickstart -k system/${label}`);
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  });
+  describe("a custom label's launchctl print arguments (kegs.ts restartOnce)", () => {
+    const label = "org.example.custom-svc";
+    const shown = (args: string[]) => `system/${label} = {\n\tpath = /Library/LaunchDaemons/${label}.plist\n\tstate = running\n\tprogram = ${args[0]}\n\targuments = {\n${args.map((a) => `\t\t${a}`).join("\n")}\n\t}\n\tpid = 20\n}\n`;
+    const mk = (args: string[] | null, extra: Partial<Fake> = {}) => fakeEnv(base({
+      lsof: [`${lsofLine("20", `${CELLAR}/node/1.0/bin/node`)}\n${stale()}`],
+      out: { [PRINT]: print(["20", label]), ...(args ? { [`launchctl print system/${label}`]: shown(args) } : {}) },
+      ...extra,
+    }));
+    const withHelper = async (run: (pid: number) => Promise<void>) => {
+      const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+      try { await run(child.pid); } finally { child.kill("SIGKILL"); await child.exited; }
+    };
+    const node = `${CELLAR}/node/1.0/bin/node`;
+    test("a link path <prefix>/opt/<pkg>/ or a `--flag=<keg path>` argument names the package, an opt path of another package holds nothing", async () => {
+      // Fails on: the opt-path and `=` forms in the package read from the print arguments (kegs.ts restartOnce): only a leading <cellar>/ path was read, so the label was kickstarted under foo's helper.
+      await withHelper(async (pid) => {
+        for (const arg of ["/brew/opt/foo/libexec/server.js", `--script=${CELLAR}/foo/2.0/libexec/server.js`]) {
+          const held = mk([node, arg]);
+          await staleKegCheck(held.env, opts({ helperRunning: new Map([["foo", pid]]) }).o);
+          expect(held.calls.some((c) => c.includes("kickstart"))).toBe(false);
+        }
+        const other = mk([node, "/brew/opt/other/libexec/server.js"]);
+        await staleKegCheck(other.env, opts({ helperRunning: new Map([["foo", pid]]) }).o);
+        expect(other.calls).toContain(`sudo -n launchctl kickstart -k system/${label}`);
+      });
+    });
+    test("a print that fails or times out while a helper is running holds the label, with a log line that says so", async () => {
+      // Fails on: the `unsure` hold after the print query in restartOnce (kegs.ts): an unreadable answer named no package, so the label was kickstarted under the running helper.
+      await withHelper(async (pid) => {
+        for (const bad of [{ rc: { [`launchctl print system/${label}`]: 1 } }, { timeout: [`launchctl print system/${label}`] }] as Partial<Fake>[]) {
+          const f = mk(null, bad);
+          const v = await staleKegCheck(f.env, opts({ helperRunning: new Map([["foo", pid]]) }).o);
+          expect(f.calls.some((c) => c.includes("kickstart"))).toBe(false);
+          expect(v.log.some((l) => l.includes(`its restart helper (pid ${pid}) is still running`))).toBe(true);
+          expect(v.log.some((l) => l.includes(`launchctl print system/${label}`) && l.includes("a running helper holds it"))).toBe(true);
+        }
+      });
+    });
+    test("no helper running: no print of the label is asked and the label restarts", async () => {
+      // Fails on: the `o.helperRunning?.size` guard on the query in restartOnce (kegs.ts): the label was printed although nothing could hold it.
+      const f = mk([node, "/brew/opt/foo/libexec/server.js"]);
+      await staleKegCheck(f.env, opts().o);
+      expect(f.calls).not.toContain(`launchctl print system/${label}`);
+      expect(f.calls).toContain(`sudo -n launchctl kickstart -k system/${label}`);
+    });
+  });
   test("a versioned and an unversioned name of one service hold each other's label, another service's helper holds nothing", async () => {
     // Fails on: the version-stripped comparison of the helper keys in restartOnce (kegs.ts): a helper recorded under `postgresql` did not hold `homebrew.mxcl.postgresql@16` (nor the reverse), so the label was kickstarted under it.
     const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
