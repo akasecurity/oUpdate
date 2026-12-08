@@ -241,6 +241,8 @@ interface Ctx {
   logical: Map<string, string>;
   // The literal directory levels binary.module_path starts with, before its first {template} (see modulePathLevels), or undefined when the manifest names none.
   modulePath?: string[];
+  // The nested package.json files that name a binary.module_path, read once on the first script that loads an addon (see nestedMatches); shared by every stage.
+  nested?: NestedModules;
   raw: Record<string, unknown>;
   config: Record<string, unknown>;
   bytes: FileMap;
@@ -5522,11 +5524,11 @@ const CALL_SPEC_AT = new RegExp(String.raw`\s*\(\s*${LOADER_SPEC.source}`, "y");
 // A `..` that leaves the package root, or that follows a template (it may pop one or several directories), gives up on the prefix before it: an empty prefix holds
 // every addon in the package, or the literal levels before the template. No pattern is built from the package's text: a level is compared to a directory name, so the cost is linear.
 const MODULE_LEVELS = 64;
-function modulePathLevels(binary: unknown): string[] | undefined {
+function modulePathLevels(binary: unknown, base: string[] = []): string[] | undefined {
   if (!binary || typeof binary !== "object" || Array.isArray(binary)) return undefined;
   const mp = (binary as Record<string, unknown>).module_path;
   if (typeof mp !== "string") return undefined;
-  const out: (string | null)[] = [];
+  const out: (string | null)[] = base.map((d) => d.toLowerCase());
   for (const seg of mp.replace(/\\/g, "/").split("/")) {
     if (seg === "" || seg === ".") continue;
     if (seg === "..") {
@@ -5540,11 +5542,52 @@ function modulePathLevels(binary: unknown): string[] | undefined {
   const t = out.indexOf(null);
   return (t < 0 ? out : out.slice(0, t)).slice(0, MODULE_LEVELS) as string[];
 }
+// A package.json below the root that names binary.module_path: node-pre-gyp run in that folder resolves the path against it, not against the package root.
+// Read only when a script loads an addon (followLoaders), so a package with no such script pays nothing and never meets the cap.
+const NESTED_MANIFESTS_MAX = 256;
+interface NestedModules {
+  logical: Map<string, string>;
+  files: FileMap;
+  // The addons under any nested module_path, and the count of manifests naming one when it passes the cap.
+  matched?: string[];
+  over?: number;
+}
+let moduleSplits = 0;
+/** Paths split on "/" to match them against the nested module paths, for tests. */
+export function modulePathSplitCount(): number {
+  return moduleSplits;
+}
 function inModulePath(levels: string[], logical: string): boolean {
+  if (!LOADER_LIB.test(logical)) return false;
   const parts = logical.split("/");
-  if (parts.length - 1 < levels.length || !LOADER_LIB.test(parts[parts.length - 1]!)) return false;
+  if (parts.length - 1 < levels.length) return false;
   for (let i = 0; i < levels.length; i++) if (parts[i]!.toLowerCase() !== levels[i]) return false;
   return true;
+}
+function nestedMatches(n: NestedModules): string[] {
+  if (n.matched) return n.matched;
+  const all: string[][] = [];
+  for (const [lp, orig] of n.logical) {
+    if (!lp.includes("/") || !/(^|\/)package\.json$/i.test(lp)) continue;
+    const levels = modulePathLevels(parseJson(n.files.get(orig))?.binary, lp.split("/").slice(0, -1));
+    if (!levels) continue;
+    if (all.length >= NESTED_MANIFESTS_MAX) {
+      n.over = all.length + 1;
+      break;
+    }
+    all.push(levels);
+  }
+  const out: string[] = [];
+  if (all.length && !n.over) {
+    for (const lp of n.logical.keys()) {
+      if (!LOADER_LIB.test(lp)) continue;
+      moduleSplits++;
+      const parts = lp.split("/");
+      if (all.some((lv) => parts.length - 1 >= lv.length && lv.every((d, i) => parts[i]!.toLowerCase() === d))) out.push(lp);
+    }
+  }
+  n.matched = out;
+  return out;
 }
 function loadsLoader(text: string): boolean {
   if (!LOADER_SPEC.test(text)) return false;
@@ -5578,9 +5621,15 @@ function loadsLoader(text: string): boolean {
 // An addon or library followLoaders adds is a binary nothing reads, so the scan cap does not charge it (addLogical's loaderAdd).
 function followLoaders(ctx: Ctx, text: string): void {
   if (ctx.hold || !loadsLoader(text)) return;
+  const nested = ctx.nested ? nestedMatches(ctx.nested) : [];
+  if (ctx.nested?.over) {
+    fail(ctx, `key count ${ctx.nested.over} > ${NESTED_MANIFESTS_MAX}`);
+    return;
+  }
   for (const logical of ctx.logical.keys()) {
     if (loaderFile(logical) || (ctx.modulePath && inModulePath(ctx.modulePath, logical))) addLogical(ctx, logical, true);
   }
+  for (const logical of nested) addLogical(ctx, logical, true);
 }
 
 // What a file's reads of the package's own config name: the values it resolves to, or undefined when one cannot be resolved (the file is held).
@@ -18042,6 +18091,7 @@ function installViewScan(files: FileMap): InstallView {
   const scripts = root.scripts;
   ctx.raw = scripts && typeof scripts === "object" && !Array.isArray(scripts) ? (scripts as Record<string, unknown>) : {};
   ctx.modulePath = modulePathLevels(root.binary);
+  ctx.nested = { logical: indexed.logical, files };
   const config = root.config;
   ctx.config = config && typeof config === "object" && !Array.isArray(config) ? (config as Record<string, unknown>) : {};
   ctx.freshStage = () => {
@@ -18051,6 +18101,7 @@ function installViewScan(files: FileMap): InstallView {
     c.raw = ctx.raw;
     c.config = ctx.config;
     c.modulePath = ctx.modulePath;
+    c.nested = ctx.nested;
     return c;
   };
   walkStrings(root.exports, (s) => {
