@@ -17472,7 +17472,15 @@ function indexFiles(files: FileMap): { logical: Map<string, string>; manifest?: 
       put(at, k);
     }
     // With the prefix resolved a clash can only be a root file against a file inside the prefix: the root file shadows it, so that holds too.
-    scopeUnclear = clash || (strip === undefined && surfaced);
+    // A first directory of ".", or a manifest or binding.gyp left below the root once the prefix is guessed (package/package/, a backslash path, one directory too deep), is a layout
+    // the scan cannot tell either: with no root manifest or binding.gyp the view would be empty and nothing would hold.
+    let atRoot = false;
+    let deep = false;
+    for (const k of logical.keys()) {
+      if (/^(package\.json|binding\.gyp)$/i.test(k)) atRoot = true;
+      else if (/(^|[\\/])(package\.json|binding\.gyp)$/i.test(k)) deep = true;
+    }
+    scopeUnclear = clash || (strip === undefined && surfaced) || dirs.has(".") || (!atRoot && deep);
   }
   let gyp: string | undefined;
   for (const [logicalPath, orig] of logical) {
