@@ -17394,18 +17394,35 @@ function parseJson(bytes: Uint8Array | undefined): Record<string, unknown> | und
   }
 }
 
-function indexFiles(files: FileMap): { logical: Map<string, string>; manifest?: string; gyp?: string; foldClash: boolean } {
+// An archive with no root manifest has one leading directory to strip. Only the npm-style `package/` (every entry under it) or a single first directory whose own
+// package.json proves it is the package root is stripped. Any other layout has no scope the scan can tell: when guessing a prefix would make a manifest or a
+// binding.gyp appear at the root, or put two paths on one, it holds instead of merging the directories into one package.
+function indexFiles(files: FileMap): { logical: Map<string, string>; manifest?: string; gyp?: string; foldClash: boolean; scopeUnclear: boolean } {
   const logical = new Map<string, string>();
   const put = (logicalPath: string, orig: string) => {
     if (!logical.has(logicalPath)) logical.set(logicalPath, orig);
   };
+  let scopeUnclear = false;
   if (files.has("package.json")) {
     for (const k of files.keys()) put(k, k);
   } else {
+    const dirs = new Set<string>();
     for (const k of files.keys()) {
       const slash = k.indexOf("/");
-      put(slash < 0 ? k : k.slice(slash + 1), k);
+      if (slash >= 0) dirs.add(k.slice(0, slash));
     }
+    const only = dirs.size === 1 ? [...dirs][0]! : "";
+    const strip = dirs.size === 0 ? "" : only === "package" || (only !== "" && files.has(`${only}/package.json`)) ? only : undefined;
+    let clash = false;
+    let surfaced = false;
+    for (const k of files.keys()) {
+      const slash = k.indexOf("/");
+      const at = slash < 0 || (strip !== undefined && k.slice(0, slash) !== strip) ? k : k.slice(slash + 1);
+      if (logical.has(at)) clash = true;
+      if (strip === undefined && slash >= 0 && /^(package\.json|binding\.gyp)$/i.test(at)) surfaced = true;
+      put(at, k);
+    }
+    scopeUnclear = strip === undefined && (clash || surfaced);
   }
   let gyp: string | undefined;
   for (const [logicalPath, orig] of logical) {
@@ -17417,7 +17434,7 @@ function indexFiles(files: FileMap): { logical: Map<string, string>; manifest?: 
   const rootFolds = [...logical.keys()].filter((k) => !k.includes("/") && k.toLowerCase() === "package.json");
   let manifest = logical.get("package.json");
   if (!manifest && rootFolds.length === 1) manifest = logical.get(rootFolds[0]!);
-  return { logical, manifest, gyp, foldClash: rootFolds.length > 1 };
+  return { logical, manifest, gyp, foldClash: rootFolds.length > 1, scopeUnclear };
 }
 
 function walkStrings(v: unknown, fn: (s: string) => void): void {
@@ -17965,7 +17982,14 @@ function installViewBackslash(files: FileMap): InstallView {
   };
 }
 
+// The scan reads the archive with the guessed prefix, so the files it lists are what the old code listed; an unclear package scope is recorded as the hold after it.
 function installViewCore(files: FileMap): InstallView {
+  const v = installViewScan(files);
+  if (v.hold || !indexFiles(files).scopeUnclear) return v;
+  return { ...v, hold: "unresolved: package scope", holds: [...(v.holds ?? []), "unresolved: package scope"] };
+}
+
+function installViewScan(files: FileMap): InstallView {
   const indexed = indexFiles(files);
   const manifest = indexed.manifest ?? "package.json";
   if (!indexed.manifest && !indexed.gyp && !indexed.foldClash) {

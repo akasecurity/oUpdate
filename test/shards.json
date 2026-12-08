@@ -241,6 +241,7 @@
   "test/install-closure-nodestr-misses.test.ts",
   "test/install-closure-nodestr.test.ts",
   "test/install-closure-numeric-key.test.ts",
+  "test/install-closure-package-prefix.test.ts",
   "test/install-closure-parens.test.ts",
   "test/install-closure-path-scans.test.ts",
   "test/install-closure-piped-parity.test.ts",
