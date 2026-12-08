@@ -150,6 +150,7 @@
   "test/install-closure-loaderresiduals.test.ts",
   "test/install-closure-loaders.test.ts",
   "test/install-closure-loads.test.ts",
+  "test/install-closure-nested-module-path.test.ts",
   "test/install-closure-nested-stage.test.ts",
   "test/install-closure-params-scope.test.ts",
   "test/install-closure-path-wall.test.ts",
