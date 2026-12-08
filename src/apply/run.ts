@@ -309,7 +309,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     readFile: fs.readFile,
     git: gitVia(x),
   };
-  const tbOpts: TypeBOptions = { officialTaps: cfg.officialTaps, host, logFile: cfg.logFile, notify, caps: cfg.caps, upstreamTaps: cfg.upstreamTaps };
+  const tbOpts: TypeBOptions = { officialTaps: cfg.officialTaps, host, logFile: cfg.logFile, notify, caps: cfg.caps, upstreamTaps: cfg.upstreamTaps, allowPrerelease: cfg.allowPrerelease };
 
   const brewFailed = async (name: string) => {
     b.failed.push(name);

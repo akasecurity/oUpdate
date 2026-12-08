@@ -27,7 +27,23 @@ export interface TypeBOptions {
   caps?: Caps;
   /** Taps that are the upstream source repo: their release diff is reviewed by its supply-chain surface. */
   upstreamTaps?: string[];
+  /** True: a formula version with a prerelease tag may install (default: it is held). */
+  allowPrerelease?: boolean;
 }
+
+/**
+ * A prerelease tag in a formula version, tested after NFKC (so fullwidth letters cannot hide one): alpha, beta, rc, pre, prerelease, preview, dev, devel, snapshot,
+ * nightly, canary, next, unstable or ea as its own word (0.8.6rc1, 1.0-beta.2, 2024.1.rc, 3.0~pre1, 5.0-ea); an a or b between digits (PEP 440: 1.0b1, 2.0a3); a
+ * milestone M and digits after a separator (2.0.0-M1). A bare letter after a digit (openssl's 1.1.1a), a revision (1.0.0-1), build metadata (2.0.0+build5) and a
+ * word that only contains a tag (1.0-arch, 1.0-prebuilt, 1.0.0-develop, 1.0.0-alphabet: a letter on either side) are not.
+ */
+const PRERELEASE_WORD = /(?<![A-Za-z])(?:alpha|beta|rc|pre|prerelease|preview|dev|devel|snapshot|nightly|canary|next|unstable|ea)(?![A-Za-z])/i;
+const PRERELEASE_PEP440 = /(?<=\d)[ab](?=\d)/i;
+const PRERELEASE_MILESTONE = /(?<![A-Za-z0-9])M\d/;
+export const isPrereleaseVersion = (v: string): boolean => {
+  const n = v.normalize("NFKC");
+  return PRERELEASE_WORD.test(n) || PRERELEASE_PEP440.test(n) || PRERELEASE_MILESTONE.test(n);
+};
 
 export interface TypeBReview {
   /** 0 may install, 1 FLAG, 2 no review could be made (held). */
@@ -39,6 +55,8 @@ export interface TypeBReview {
   log: string[];
   /** The deterministic gate could not read the installed formula (formulaReview's flag, never the reviewer's text). */
   unreadable?: true;
+  /** Why a FLAG was raised before any review: the advisory item shows it instead of a bare FLAG. */
+  reason?: string;
 }
 
 const firstVersion = (out: string) => out.trim().split("\n")[0]?.trim().split(/\s+/)[1] ?? "";
@@ -60,6 +78,15 @@ export async function typeBReview(env: TypeBEnv, r: Reviewer, pkg: string, tap: 
     return { rc: 2, calls: 0, log };
   }
   log.push(`--- Type B review: ${pkg} (${oldVer} → ${newVer}, tap: ${tap}) ---`);
+  if (isPrereleaseVersion(newVer) && !o.allowPrerelease) {
+    log.push(`  ${pkg}: ${newVer} is a prerelease — FLAG, not upgrading (apply.allowPrerelease lets one install)`);
+    try {
+      await o.notify(`⚠️ <b>${o.host} Type B FLAG — ${pkg}</b>\n${newVer} is a prerelease — not upgraded\nUpgrade: ${oldVer} → ${newVer}\nLog: ${o.logFile ?? "-"}`);
+    } catch {
+      log.push(`${pkg}: the notice could not be sent`);
+    }
+    return { rc: 1, calls: 0, log, reason: "prerelease version held" };
+  }
   const stableUrl = typeof info?.urls?.stable?.url === "string" ? info.urls.stable.url : "";
   const artifact = artifactKind(stableUrl);
   const upstream = artifact === "source" && tapIn(tap, o.upstreamTaps ?? []);
@@ -251,6 +278,7 @@ export async function awaitingTapApproval(
     log.push(...v.log);
     let verdict = v.rc === 0 ? "APPROVE" : v.rc === 1 ? "FLAG" : "n/a";
     if (v.kind) verdict += ` (${v.kind})`;
+    if (v.reason) verdict += ` (${v.reason})`;
     items.push(`${tap} (${pkg} ${outdatedVersions(pkg, verbose, "<")}, review: ${verdict})`);
   }
   for (const { pkg, tap } of casks) {
