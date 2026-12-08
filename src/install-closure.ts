@@ -1806,10 +1806,11 @@ function writesLoaderSurfaceAndStarts(text: string, blank: string): boolean {
     }
   };
   for (const m of text.matchAll(new RegExp(String.raw`\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}\s*=(?!=)\s*(?:${LOAD}|${WRAPPED})|\bimport(?![\w$])\s*(?:[\w$]+\s*,\s*)?\{([^{}]*)\}\s*from\s*["'\x60]${FS_MODULE}["'\x60]`, "g"))) takeParts(m[1] ?? m[2] ?? "");
-  // A name bound to a member read of a binding (`const p = fs.promises`) or to the binding itself (`const f = fs`) is the same module (twice: a chain of two); a
+  // A name bound to a member read of a binding (`const p = fs.promises`) or to the binding itself (`const f = fs`) is the same module (followed until no name is added); a
   // pattern taken from a binding (`const { writeFileSync: w } = fs`, `= fs.promises`) takes its members.
-  for (let pass = 0; pass < 2 && fsNames.size; pass++) {
-    for (const m of blank.matchAll(/(?<![\w$])([\w$]+)\s*=(?!=)\s*(?:await\s+)?([\w$]+)(?:\s*(?:\?\.|\.)\s*default)?(?:\s*(?:\?\.|\.)\s*promises)?(?![\w$])(?!\s*[.(\[])/g)) if (fsNames.has(m[2]!)) fsNames.add(m[1]!);
+  for (let grew = fsNames.size > 0; grew; ) {
+    grew = false;
+    for (const m of blank.matchAll(/(?<![\w$])([\w$]+)\s*=(?!=)\s*(?:await\s+)?([\w$]+)(?:\s*(?:\?\.|\.)\s*default)?(?:\s*(?:\?\.|\.)\s*promises)?(?![\w$])(?!\s*[.(\[])/g)) if (fsNames.has(m[2]!) && !fsNames.has(m[1]!)) (fsNames.add(m[1]!), (grew = true));
   }
   if (fsNames.size) for (const m of blank.matchAll(/\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}\s*=(?!=)\s*(?:await\s+)?([\w$]+)(?:\s*(?:\?\.|\.)\s*default)?(?:\s*(?:\?\.|\.)\s*promises)?(?![\w$])(?!\s*[.(\[])/g)) if (fsNames.has(m[2]!)) takeParts(m[1]!);
   const fsLoaded = fsNames.size > 0 || taken.size > 0 || new RegExp(String.raw`["'\x60]${FS_MODULE}["'\x60]`).test(text);
