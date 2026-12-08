@@ -93,3 +93,25 @@ describe("a root sibling that clashes with a file inside the resolved package/ p
     expect(prepass("npm", rel("{}"), rel("{}")).hard.map((s) => s.detail).join("\n")).toContain("unresolved: package scope");
   });
 });
+
+describe("layouts the prefix guess cannot read hold instead of giving an empty view", () => {
+  const held = (o: Record<string, string>) => installView(files(o)).hold;
+  test.each([
+    ["a first directory of .", { "./package.json": manifest, "./lib/x.js": "1;\n" }],
+    ["package/package/", { "package/package/package.json": manifest, "package/package/lib/x.js": "1;\n" }],
+    ["backslash paths", { "pkg\\package.json": manifest, "pkg\\lib\\x.js": "1;\n" }],
+    ["a manifest one directory too deep", { "a/b/package.json": manifest, "a/c.js": "1;\n" }],
+    ["a binding.gyp one directory too deep", { "a/b/binding.gyp": "{}\n", "a/c.c": "int x;\n" }],
+    ["a deep PACKAGE.JSON with no root manifest", { "a/b/PACKAGE.JSON": manifest, "a/c.js": "1;\n" }],
+  ])("held: %s", (_name, o) => {
+    expect(held(o)).toBe("unresolved: package scope");
+  });
+  test.each([
+    ["package/ with its manifest", { "package/package.json": manifest, "package/lib/x.js": "1;\n" }],
+    ["a root manifest with a nested one", { "package.json": manifest, "lib/x.js": "1;\n", "sub/package.json": "{}\n" }],
+    ["package/ with a package/node_modules/a/package.json nested", { "package/package.json": manifest, "package/lib/x.js": "1;\n", "package/node_modules/a/package.json": "{}\n" }],
+    ["no manifest or binding.gyp anywhere", { "README.md": "r\n", "lib/x.js": "1;\n" }],
+  ])("released: %s", (_name, o) => {
+    expect(held(o)).toBeUndefined();
+  });
+});
