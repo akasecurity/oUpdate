@@ -6,7 +6,7 @@ import { realpathSync } from "node:fs";
 import type { AppNet } from "./appbundle.ts";
 import type { Reviewer } from "../review.ts";
 import type { ApplyConfig } from "./config.ts";
-import { groupAlive, type Exec } from "./exec.ts";
+import { groupAlive, liveHelperFor, type Exec } from "./exec.ts";
 import { OWNER_ARGV_PREFIX, seedWithheld, type SeedWithheld } from "./helper-seeds.ts";
 import type { ApplyFs } from "./fs.ts";
 import type { KegEnv } from "./kegs.ts";
@@ -143,8 +143,9 @@ export const waiterHolders = (running: ReadonlyMap<string, number> | undefined, 
 };
 /** Brings a record's helper pid and start time in line with the run's map; true when the record changed. */
 export const noteHelper = (p: PendingCheck, running: ReadonlyMap<string, number>, startOf: (pid: number) => string | undefined): boolean => {
-  const pid = running.get(last(p.formula));
-  const alive = pid !== undefined && groupAlive(pid);
+  // A helper recorded under the other name of the formula (`postgresql` for `postgresql@16`) is its helper too.
+  const pid = liveHelperFor(running, last(p.formula))?.pid;
+  const alive = pid !== undefined;
   const started = alive ? startOf(pid) : undefined;
   // Alive with no readable start (the leader exited, its group lives): the record stays as it is.
   if (alive && started === undefined && p.helperPid === pid) return false;
@@ -169,8 +170,8 @@ export const noteHelper = (p: PendingCheck, running: ReadonlyMap<string, number>
  */
 export const liveRestartPid = (running: ReadonlyMap<string, number> | undefined, formula: string, argvs: readonly (readonly string[])[] = []): number | undefined => {
   for (const key of [last(formula), ...argvs.map(ownerArgvKey)]) {
-    const pid = running?.get(key);
-    if (pid !== undefined && groupAlive(pid)) return pid;
+    const live = liveHelperFor(running, key);
+    if (live) return live.pid;
   }
   return undefined;
 };

@@ -54,6 +54,25 @@ const pidAlive = (pid: number) => {
 };
 export const groupAlive = (pid: number) => pidAlive(-pid);
 
+/** A formula name with an optional `@version`: the only keys of the helper map that name a package. */
+const PLAIN_FORMULA = /^[a-z0-9][a-z0-9._+-]*(@[0-9][0-9.]*)?$/;
+/**
+ * The key and pid of a restart helper still running that holds the package `name`, from the run's helperRunning map: the exact key first, then any key of the
+ * same service under a versioned or unversioned name (`postgresql`, `postgresql@16`; a helper under another major also holds, which over-holds: the safe direction).
+ */
+export const liveHelperFor = (running: ReadonlyMap<string, number> | undefined, name: string): { key: string; pid: number } | undefined => {
+  if (!running) return undefined;
+  // Only plain formula names have a sibling: any other key (an owner argv key, which holds `root@host` and the like) is held by its exact key alone.
+  const sibling = PLAIN_FORMULA.test(name);
+  const baseOf = (n: string) => n.replace(/@.*$/, "");
+  const base = baseOf(name);
+  for (const key of [name, ...(sibling ? [...running.keys()].filter((k) => k !== name && PLAIN_FORMULA.test(k) && baseOf(k) === base) : [])]) {
+    const pid = running.get(key);
+    if (pid !== undefined && groupAlive(pid)) return { key, pid };
+  }
+  return undefined;
+};
+
 /** The log line for a restart helper that passed its bound (the run's wrapper writes its own TIMEOUT line for the other commands). */
 export const helperTimeoutLine = (argv: string[], timeoutSec: number | undefined) =>
   `  TIMEOUT after ${timeoutSec !== undefined ? `${timeoutSec * 1000} ms` : "the run's command limit"}: ${argv.join(" ")} — restart helper killed (a root process may not be signalled)`;

@@ -14,7 +14,7 @@
 // is still stale. lsof failing is a reported failure, never "nothing stale".
 
 import { basename, dirname } from "node:path";
-import { groupAlive, helperTimeoutLine, isStopping, LOG_ONLY, LSOF_STREAM_BYTES, stillRunningAfterTimeout, type Exec } from "./exec.ts";
+import { helperTimeoutLine, liveHelperFor, isStopping, LOG_ONLY, LSOF_STREAM_BYTES, stillRunningAfterTimeout, type Exec } from "./exec.ts";
 import { kegHolders, type Holder } from "./holders.ts";
 import { matchOwner, parsePrint, type QueuedOwner, type StaleOwner } from "./owner-waiter.ts";
 
@@ -495,11 +495,11 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     let running: number | undefined;
     let heldBy = pkg;
     for (const p of owner) {
-      const recorded = o.helperRunning?.get(p);
-      // Rechecked: a helper that has exited since step 2 no longer blocks the restart.
-      if (recorded !== undefined && groupAlive(recorded)) {
-        running = recorded;
-        heldBy = p;
+      // Rechecked: a helper that has exited since step 2 no longer blocks the restart. A versioned and an unversioned name of one service hold each other.
+      const live = liveHelperFor(o.helperRunning, p);
+      if (live) {
+        running = live.pid;
+        heldBy = live.key;
         break;
       }
     }

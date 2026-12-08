@@ -126,6 +126,53 @@ describe("restartUpgraded", () => {
       await child.exited;
     }
   });
+  test("a helper recorded under a versioned name holds the unversioned package and the reverse: no second helper, no deferred one", async () => {
+    // Fails on: `o.helperRunning?.get(hkey)` in the helper branch and in the detached branch of restartUpgraded (restarts.ts): the key `postgresql@16` finds nothing under `postgresql`.
+    const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      for (const [pkg, key] of [["postgresql", "postgresql@16"], ["postgresql@16", "postgresql"]] as const) {
+        const { e, calls, spawned } = env([`/Library/LaunchDaemons/sh.brew.${pkg}.plist`, HELPER]);
+        const base = { deferred: [], detachedLog: "/log.test", helperRunning: new Map([[key, child.pid]]) };
+        const held = `${pkg}(FAILED to restart, helper pid ${child.pid} still running)`;
+        expect(await restartUpgraded(e, [pkg], { ...base, helper: { path: HELPER, packages: [pkg] } })).toEqual([held]);
+        expect(calls).toEqual([]);
+        expect(await restartUpgraded(e, [pkg], { ...base, helper: { path: HELPER, packages: [], detached: [pkg] } })).toEqual([held]);
+        expect(spawned).toEqual([]);
+      }
+      // Another service's helper holds nothing.
+      const { e, spawned } = env(["/Library/LaunchDaemons/sh.brew.postgresql.plist", HELPER]);
+      expect(await restartUpgraded(e, ["postgresql"], { deferred: [], detachedLog: "/log.test", helperRunning: new Map([["postgres-tools", child.pid]]), helper: { path: HELPER, packages: [], detached: ["postgresql"] } })).toEqual(["postgresql(sys,deferred)"]);
+      expect(spawned.length).toBe(1);
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  });
+  test("a helper that exits between the two lookups of the detached branch does not throw, and the log names the helper's own key", async () => {
+    // Fails on: the second `liveHelperFor(o.helperRunning, hkey)!.pid` in the detached branch of restartUpgraded (restarts.ts) throws when the helper is gone by the second lookup; and `for ${pkg}` names the wrong key.
+    const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      const { e } = env(["/Library/LaunchDaemons/sh.brew.postgresql.plist", HELPER]);
+      const log: string[] = [];
+      // The helper is seen on the first read of the map and gone on every later one.
+      let served = false;
+      const running = new Map([["postgresql@16", child.pid]]);
+      const flaky: Map<string, number> = Object.assign(new Map(running), {
+        get: (k: string) => {
+          const v = served ? undefined : running.get(k);
+          if (v !== undefined) served = true;
+          return v;
+        },
+      });
+      const o = { deferred: [], helper: { path: HELPER, packages: [], detached: ["postgresql"] }, detachedLog: "/log.test", helperRunning: flaky, log };
+      const out = await restartUpgraded(e, ["postgresql"], o);
+      expect(out).toEqual([`postgresql(FAILED to restart, helper pid ${child.pid} still running)`]);
+      expect(log.some((l) => l.includes("for postgresql@16 is still running") && l.includes(`pid ${child.pid}`))).toBe(true);
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  });
   test("a passing helper logs no TIMEOUT line", async () => {
     // Mutant caught: `if (hr.timedOut)` -> `if (true)` in restarts.ts.
     const { e } = env(["/Library/LaunchDaemons/sh.brew.a.plist", HELPER]);
