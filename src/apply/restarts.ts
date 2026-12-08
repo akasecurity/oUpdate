@@ -12,7 +12,7 @@
 // not listed. staleKegUnlisted "report" applies here too: a label with a plist not in labelRestart is reported only.
 // A staleOwners label comes before all of these: it is left to the stale-keg check, which queues it for the idle waiter.
 
-import { groupAlive, helperTimeoutLine, isStopping, LOG_ONLY, stillRunningAfterTimeout, type Exec } from "./exec.ts";
+import { helperTimeoutLine, liveHelperFor, isStopping, LOG_ONLY, stillRunningAfterTimeout, type Exec } from "./exec.ts";
 import { basename } from "node:path";
 import type { RestartHelper } from "./config.ts";
 import type { LabelRestart } from "./kegs.ts";
@@ -95,17 +95,18 @@ export async function restartUpgraded(
     const h = o.helper;
     // The run's helperRunning map is keyed by the last path segment (a tap-qualified name `user/tap/foo` is `foo`), as its other readers key it.
     const hkey = pkg.split("/").at(-1)!;
+    // One lookup, kept: the helper may exit between two.
+    const live = liveHelperFor(o.helperRunning, hkey);
     if (h?.detached?.includes(pkg)) {
       // A restart that would cut this run's own connection: later, detached, through the helper.
       if (!(await env.exists(`${daemons}/${label}.plist`))) {
         out.push(`${pkg}(FAILED: no launchd plist for ${label})`);
       } else if (!(await env.exists(h.path))) {
         out.push(`${pkg}(FAILED: ${h.path} missing)`);
-      } else if (o.helperRunning?.get(hkey) !== undefined && groupAlive(o.helperRunning.get(hkey)!)) {
+      } else if (live) {
         // The deferred helper would run beside the one still running as root.
-        const running = o.helperRunning.get(hkey)!;
-        o.log?.push(`  ${basename(h.path)} for ${pkg} is still running (pid ${running}) — the deferred restart is not scheduled`);
-        out.push(`${pkg}(FAILED to restart, helper pid ${running} still running)`);
+        o.log?.push(`  ${basename(h.path)} for ${live.key === hkey ? pkg : live.key} is still running (pid ${live.pid}) — the deferred restart is not scheduled`);
+        out.push(`${pkg}(FAILED to restart, helper pid ${live.pid} still running)`);
       } else {
         try {
           // Fixed script; the helper and package are positional arguments, never spliced in.
@@ -120,11 +121,10 @@ export async function restartUpgraded(
     if (await env.exists(`${daemons}/${label}.plist`)) {
       let ok = false;
       if (h?.packages.includes(pkg)) {
-        const recorded = o.helperRunning?.get(hkey);
-        const running = recorded !== undefined && groupAlive(recorded) ? recorded : undefined;
-        if (running !== undefined) {
+        const running = live?.pid;
+        if (live && running !== undefined) {
           // Its helper from earlier this run is still going: no second one alongside it.
-          o.log?.push(`  ${basename(h.path)} for ${pkg} is still running (pid ${running}) — not run again`);
+          o.log?.push(`  ${basename(h.path)} for ${live.key === hkey ? pkg : live.key} is still running (pid ${running}) — not run again`);
           out.push(`${pkg}(FAILED to restart, helper pid ${running} still running)`);
           continue;
         }

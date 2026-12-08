@@ -25,6 +25,34 @@ describe("liveRestartPid", () => {
       await c.exited;
     }
   });
+  test("a helper under the versioned or unversioned name of the formula holds it, another service's does not", async () => {
+    // Fails on: the exact `running?.get(key)` in liveRestartPid (run-ctx.ts): the key `postgresql` finds nothing for the formula `postgresql@16`.
+    const c = await child();
+    try {
+      expect(liveRestartPid(new Map([["postgresql", c.pid]]), "postgresql@16")).toBe(c.pid);
+      expect(liveRestartPid(new Map([["postgresql@16", c.pid]]), "example/tap/postgresql")).toBe(c.pid);
+      expect(liveRestartPid(new Map([["postgres-tools", c.pid]]), "postgresql@16")).toBeUndefined();
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("owner argv keys hold only their own argv: two ssh restarts to different hosts, or of postgresql@14 and @16, hold nothing of each other", async () => {
+    // Fails on: the same-base match in liveHelperFor (exec.ts) applied to a key that is no formula name: the cut at the first `@` makes both ssh argv keys one base.
+    const c = await child();
+    try {
+      const a = ["ssh", "root@hostA", "restart", "svc"];
+      const b = ["ssh", "root@hostB", "restart", "svc"];
+      expect(liveRestartPid(new Map([[ownerArgvKey(a), c.pid]]), "gadget", [b])).toBeUndefined();
+      expect(liveRestartPid(new Map([[ownerArgvKey(a), c.pid]]), "gadget", [a])).toBe(c.pid);
+      const v14 = ["/usr/local/sbin/restart-helper", "postgresql@14"];
+      const v16 = ["/usr/local/sbin/restart-helper", "postgresql@16"];
+      expect(liveRestartPid(new Map([[ownerArgvKey(v14), c.pid]]), "gadget", [v16])).toBeUndefined();
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
   test("another package's helper does not hold this formula", async () => {
     // Mutant caught: matching every key (a helper for an unrelated package holding every check).
     const c = await child();
@@ -181,6 +209,22 @@ describe("noteHelper", () => {
       expect(p.helperPid).toBe(c.pid);
       expect(p.helperStarted).toBe(START);
       expect(noteHelper(p, running, () => START)).toBe(false);
+    } finally {
+      c.kill("SIGKILL");
+      await c.exited;
+    }
+  });
+  test("a helper recorded under the other name of the formula is put on the record, and kept when it is still the one running", async () => {
+    // Fails on: the exact `running.get(last(p.formula))` in noteHelper (run-ctx.ts): the key `postgresql` finds nothing for `postgresql@16`, and the record's helper is wiped.
+    const c = await child();
+    try {
+      const p = rec({ formula: "postgresql@16" });
+      const running = new Map([["postgresql", c.pid]]);
+      expect(noteHelper(p, running, () => START)).toBe(true);
+      expect(p.helperPid).toBe(c.pid);
+      expect(noteHelper(p, running, () => START)).toBe(false);
+      expect(p.helperPid).toBe(c.pid);
+      expect(p.helperStarted).toBe(START);
     } finally {
       c.kill("SIGKILL");
       await c.exited;

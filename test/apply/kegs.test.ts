@@ -590,6 +590,28 @@ describe("staleKegCheck: the label from launchd, by pid", () => {
       await child.exited;
     }
   });
+  test("a versioned and an unversioned name of one service hold each other's label, another service's helper holds nothing", async () => {
+    // Fails on: the version-stripped comparison of the helper keys in restartOnce (kegs.ts): a helper recorded under `postgresql` did not hold `homebrew.mxcl.postgresql@16` (nor the reverse), so the label was kickstarted under it.
+    const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+    try {
+      const mk = (label: string) => fakeEnv(base({
+        lsof: [`${lsofLine("20", `${CELLAR}/node/1.0/bin/node`)}\n${stale()}`],
+        out: { [PRINT]: print(["20", label]) },
+      }));
+      for (const [label, key] of [["homebrew.mxcl.postgresql@16", "postgresql"], ["homebrew.mxcl.postgresql", "postgresql@16"], ["homebrew.mxcl.postgresql@16", "postgresql@17"]] as const) {
+        const held = mk(label);
+        const v = await staleKegCheck(held.env, opts({ helperRunning: new Map([[key, child.pid]]) }).o);
+        expect(held.calls.some((c) => c.includes("kickstart"))).toBe(false);
+        expect(v.log.some((l) => l.includes(`its restart helper (pid ${child.pid}) is still running from the restart step`))).toBe(true);
+      }
+      const free = mk("homebrew.mxcl.postgresql@16");
+      await staleKegCheck(free.env, opts({ helperRunning: new Map([["postgres-tools", child.pid]]) }).o);
+      expect(free.calls).toContain("sudo -n launchctl kickstart -k system/homebrew.mxcl.postgresql@16");
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  });
   test("a daemon of one package that maps another package's keg as a library is not held by that other package's helper", async () => {
     // Fails on: the package of the pid's executable in restartOnce (kegs.ts): a helper of aaa-lib, which this daemon only maps, would block the restart of the daemon's own label.
     const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
