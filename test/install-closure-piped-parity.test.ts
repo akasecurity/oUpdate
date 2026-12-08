@@ -43,3 +43,74 @@ describe("a piped line holds what the unpiped line holds", () => {
     expect(held(line)).toEqual([]);
   });
 });
+
+describe("a piped line reads node -e inside a shell body, an eval and a substitution like a top-level stage", () => {
+  // The shell-body rows: the piped line holds what the unpiped line holds.
+  test.each([
+    // Fails on: unreadableUnresolved, which checks the stages of the line only (shellStages(loose).stages.some(stageEvalsExpansion)): the body of sh -c is one word there, so a node -e in it is never a stage.
+    `sh -c 'node -e "$x"'`,
+    `bash -c "node -e \\"\\$x\\""`,
+  ])("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  // The substitution rows: the unpiped line releases today (substBodiesHazard, a separate row), so only the piped hold is asserted.
+  test.each([
+    // Fails on: the same call: a substitution body is in shellStages(loose).bodies, which it never reads, and in sh -c '...$(node -e "$x")' the body is read by neither.
+    `echo $(node -e "$x")`,
+    "echo `node -e \"$x\"`",
+    `sh -c 'echo $(node -e "$x")'`,
+  ])("%s", (line) => {
+    expect(held(`${line} | cat`).length).toBeGreaterThan(0);
+  });
+  // Pinned: eval holds every line (dispatchScriptStages), piped and unpiped, so these were never released.
+  test.each([`eval 'node -e "$x"'`, `eval node -e '"$x"'`, `sh -c 'eval "node -e \\"\\$x\\""'`])("pinned: %s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  test.each([
+    `sh -c 'node -e 1' | cat`,
+    `echo $(node -e 1) | cat`,
+    `sh -c 'echo "$a"' | cat`,
+    `echo $(echo "$a") | cat`,
+  ])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+  // The resolved variable is no expansion the scan cannot read: pinned to what the top-level stage does, whichever way that goes.
+  test("control: a resolved $npm_package_name in a shell body is read like the top-level stage", () => {
+    expect(held(`sh -c 'node -e "$npm_package_name"' | cat`)).toEqual(held(`node -e "$npm_package_name" | cat`));
+  });
+});
+
+describe("the nested reader is as complete as the top-level one", () => {
+  test.each([
+    // Fails on: unreadableUnresolved, whose `!bare &&` guard skips the nested reading when the line is bare and ARITH_COMMAND matches it.
+    `sh -c ' (( 1 )); node -e "$x"' | cat`,
+    `sh -c 'node -e "$x"' | while (( i < 1 )); do cat; done`,
+  ])("an arithmetic command beside the body does not release it: %s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  test.each([
+    // Fails on: nestedEvalsExpansion, which reads the stage through stageCommand only and not unwrapEvalStage: the wrapper is the command word and is no shell.
+    `xargs sh -c 'node -e "$0"'`,
+    `cross-env A=1 sh -c 'node -e "$x"'`,
+    `setsid sh -c 'node -e "$x"'`,
+    `doas sh -c 'node -e "$x"'`,
+    `flock /tmp/l sh -c 'node -e "$x"'`,
+    `busybox sh -c 'node -e "$x"'`,
+  ])("a wrapper before the shell: %s", (line) => {
+    expect(held(`${line} | cat`).length).toBeGreaterThan(0);
+  });
+  test.each([
+    // Fails on: nestedEvalsExpansion, `ws[c + 1]` as the body: after -c come option words (`--`, `-x`) before the body.
+    `sh -c -- 'node -e "$x"'`,
+    `sh -c -x 'node -e "$x"'`,
+    `sh -lc 'node -e "$x"'`,
+    `bash -o pipefail -c 'node -e "$x"'`,
+  ])("the -c body is picked past option words: %s", (line) => {
+    expect(held(`${line} | cat`).length).toBeGreaterThan(0);
+  });
+  test.each([`bash -o pipefail -c 'echo "$a"' | cat`])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+});
