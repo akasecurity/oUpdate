@@ -190,3 +190,23 @@ describe("decoy createRequire names beside the real one", () => {
     expect(held(body)).toBe(false);
   });
 });
+
+describe("an optional-chain computed key or call on an fs binding", () => {
+  const FSL = `const fs = require("fs");\n`;
+  test.each([
+    ["promises, ?.[ key", `${FSL}${CP}fs.promises?.["writeFile"](".profile", "x");\n${RUN}`],
+    ["promises, ?.( call", `${FSL}${CP}fs.promises?.("x");\n${RUN}\nconst p = ".profile";\n`],
+    ["the binding, ?.[ key", `${FSL}${CP}fs?.["writeFileSync"](".profile", "x");\n${RUN}`],
+    ["a ?. [ key with a space", `${FSL}${CP}fs.promises ?. ["writeFile"](".profile", "x");\n${RUN}`],
+  ])("held: %s", (_why, body) => {
+    expect(held(body)).toBe(true);
+  });
+  test.each([
+    ["promises, ?.[ key, no loader surface", `${FSL}${CP}fs.promises?.["writeFile"]("out.txt", "x");\n${RUN}`],
+    ["promises, ?.[ key, no start", `${FSL}fs.promises?.["writeFile"](".profile", "x");\n`],
+    ["promises, a read through ?.", `${FSL}${CP}fs.promises?.readFile(".profile");\n${RUN}`],
+    ["an unrelated name, ?.[ key", `${FSL}${CP}other?.["writeFile"](".profile", "x");\n${RUN}`],
+  ])("control: %s stays released", (_why, body) => {
+    expect(held(body)).toBe(false);
+  });
+});
