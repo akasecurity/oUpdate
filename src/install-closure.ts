@@ -1747,7 +1747,7 @@ function moduleReceiver(text: string): boolean {
   const MOD = String.raw`(?:${LOAD_RECEIVER}(?:${REQ}\s*\(\s*|import\s*\(\s*|process\s*\.\s*getBuiltinModule\s*\(\s*)["'\x60](?:node:)?module["'\x60]\s*\))`;
   for (const m of text.matchAll(new RegExp(String.raw`(?<![\w$])([\w$]+)\s*=(?!=)\s*(?:await\s+)?(?:${MOD}|${WRAP_HELPERS}\s*\(\s*${MOD}${WRAP_ARG}\s*\)(?:\s*\.\s*default)?)|\bimport(?![\w$])\s*(?:([\w$]+)\s*(?:,\s*)?)?(?:\*\s*as\s+([\w$]+)\s*)?from\s*["'\x60](?:node:)?module["'\x60]`, "g"))) for (const g of [m[1], m[2], m[3]]) if (g) names.add(g);
   // The class itself taken from the builtin (`const { Module } = require("module")`, `import { Module } from "module"`, `{ Module: K }`) is the builtin too.
-  for (const m of text.matchAll(new RegExp(String.raw`\{([^{}]*)\}\s*=(?!=)\s*(?:await\s+)?(?:${MOD}|${WRAP_HELPERS}\s*\(\s*${MOD}${WRAP_ARG}\s*\))|\bimport(?![\w$])\s*(?:[\w$]+\s*,\s*)?\{([^{}]*)\}\s*from\s*["'\x60](?:node:)?module["'\x60]`, "g"))) {
+  for (const m of text.matchAll(new RegExp(String.raw`\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}\s*=(?!=)\s*(?:await\s+)?(?:${MOD}|${WRAP_HELPERS}\s*\(\s*${MOD}${WRAP_ARG}\s*\))|\bimport(?![\w$])\s*(?:[\w$]+\s*,\s*)?\{([^{}]*)\}\s*from\s*["'\x60](?:node:)?module["'\x60]`, "g"))) {
     for (const part of (m[1] ?? m[2] ?? "").split(",")) {
       // A default value (`{ Module = null }`, `{ Module: K = null }`) is no part of the name.
       const tok = (part.split("=", 1)[0] ?? "").trim().split(/[:\s]+/);
