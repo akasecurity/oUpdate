@@ -13083,6 +13083,12 @@ function unwrapEvalStage(ws0: string[], stage: StageWord[]): string[] {
       while (i < ws.length && ws[i]!.startsWith("-") && ws[i] !== "--") i += /^-[evp]$/.test(ws[i]!) ? 2 : 1;
       if (ws[i] === "--") i++;
       inner = ws.slice(i);
+    } else if (/^(?:npx|bunx|pnpx)$/.test(bin) || (/^(?:npm|pnpm|yarn)$/.test(bin) && /^(?:exec|dlx)$/.test(ws[1] ?? ""))) {
+      // A package runner runs the command after its own options (`npx -y node ...`, `pnpm exec node ...`, `npm exec -- node ...`).
+      let i = /^(?:npx|bunx|pnpx)$/.test(bin) ? 1 : 2;
+      while (i < ws.length && ws[i]!.startsWith("-") && ws[i] !== "--") i += /^(?:-p|--package|-w|--workspace|--prefix|--cache|--userconfig|-C|--dir|-F|--filter|--registry)$/.test(ws[i]!) ? 2 : 1;
+      if (ws[i] === "--") i++;
+      inner = ws.slice(i);
     } else if (WRAP_BINS.has(bin) || WRAPPER_SPEC[bin]) {
       const un = unwrapSink(ws).words;
       const own = stripWrapper(ws);
