@@ -62,3 +62,34 @@ describe("the prepass holds a release whose package scope is unclear", () => {
     expect(hard.join("\n")).toContain("unresolved: package scope");
   });
 });
+
+// With package/ resolved as the prefix, a root file that lands on the same logical path as a file inside package/ shadows it. The listing stays as it was; the clash is a hold.
+describe("a root sibling that clashes with a file inside the resolved package/ prefix holds", () => {
+  const pkg = JSON.stringify({ name: "p", version: "1.0.0", gypfile: true });
+  test("a root binding.gyp beside package/binding.gyp holds, and the listing is unchanged", () => {
+    const v = installView(files({ "binding.gyp": "{}", "package/package.json": pkg, "package/binding.gyp": '{"targets":[]}' }));
+    expect(v.hold).toMatch(/^unresolved: package scope/);
+    expect(v.gyp).toBe("binding.gyp");
+  });
+  test("the clash holds whichever of the two paths is listed first", () => {
+    const v = installView(files({ "package/package.json": pkg, "package/binding.gyp": '{"targets":[]}', "binding.gyp": "{}" }));
+    expect(v.hold).toMatch(/^unresolved: package scope/);
+  });
+  test("a root sibling that clashes on any other path holds too", () => {
+    const v = installView(files({ "README": "root\n", "package/package.json": pkg, "package/README": "inner\n" }));
+    expect(v.hold).toMatch(/^unresolved: package scope/);
+  });
+  test("control: package/ alone, no root sibling, is not held", () => {
+    const v = installView(files({ "package/package.json": pkg, "package/binding.gyp": '{"targets":[]}' }));
+    expect(v.hold).toBeUndefined();
+    expect(v.gyp).toBe("package/binding.gyp");
+  });
+  test("control: a root sibling with no clash is not held", () => {
+    const v = installView(files({ "LICENSE": "x\n", "package/package.json": pkg, "package/binding.gyp": '{"targets":[]}' }));
+    expect(v.hold).toBeUndefined();
+  });
+  test("the prepass hold names the capped reason", () => {
+    const rel = (g: string) => files({ "binding.gyp": g, "package/package.json": pkg, "package/binding.gyp": g });
+    expect(prepass("npm", rel("{}"), rel("{}")).hard.map((s) => s.detail).join("\n")).toContain("unresolved: package scope");
+  });
+});
