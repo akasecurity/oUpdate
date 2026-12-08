@@ -244,3 +244,20 @@ describe("an object default inside the Module destructure", () => {
     expect(held(body)).toBe(false);
   });
 });
+
+describe("a chain of Module and default reads before the prototype", () => {
+  test.each([
+    ["default then Module, written", `var _module = _interopRequireDefault(require("module"));\n${CP}_module.default.Module.prototype._load = function () {};\n${RUN}`],
+    ["Module then default, written", `const M = require("module");\n${CP}M.Module.default.prototype._load = function () {};\n${RUN}`],
+    ["the prototype of a default-Module chain held by a name", `const m = __importDefault(require("module"));\nconst P = m.default.Module.prototype;\n${CP}P._load = function () {};\n${RUN}`],
+    ["a name bound to a default-Module chain", `const m = __importDefault(require("module"));\nconst N = m.default.Module;\n${CP}N.prototype._load = function () {};\n${RUN}`],
+  ])("held: %s", (_why, body) => {
+    expect(held(body)).toBe(true);
+  });
+  test.each([
+    ["a read of the prototype through the chain", `var _module = _interopRequireDefault(require("module"));\nconst p = _module.default.Module.prototype;\n${CP}${RUN}`],
+    ["a write through a chain on a name that is no module", `const m = other;\n${CP}m.default.Module.prototype._load = function () {};\n${RUN}`],
+  ])("control: %s stays released", (_why, body) => {
+    expect(held(body)).toBe(false);
+  });
+});
