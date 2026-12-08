@@ -17422,7 +17422,8 @@ function indexFiles(files: FileMap): { logical: Map<string, string>; manifest?: 
       if (strip === undefined && slash >= 0 && /^(package\.json|binding\.gyp)$/i.test(at)) surfaced = true;
       put(at, k);
     }
-    scopeUnclear = strip === undefined && (clash || surfaced);
+    // With the prefix resolved a clash can only be a root file against a file inside the prefix: the root file shadows it, so that holds too.
+    scopeUnclear = clash || (strip === undefined && surfaced);
   }
   let gyp: string | undefined;
   for (const [logicalPath, orig] of logical) {
