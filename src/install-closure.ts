@@ -1758,7 +1758,7 @@ function moduleReceiver(text: string): boolean {
   // A name bound to a name of the builtin (`const N = M`, `= (M)`, `= M.Module`) is the same builtin, however long the chain: the bindings are read once and followed
   // from each name to those bound to it (a pass per hop would be quadratic in a long chain).
   const bound = new Map<string, string[]>();
-  if (names.size) for (const m of text.matchAll(/(?<![\w$.])([\w$]+)\s*=(?!=)[\s(]*([\w$]+)(?:\s*\.\s*(?:Module|default))?\s*\)?(?![\w$.(\[])/g)) {
+  if (names.size) for (const m of text.matchAll(/(?<![\w$.])([\w$]+)\s*=(?!=)[\s(]*([\w$]+)(?:\s*\.\s*(?:Module|default)){0,4}\s*\)?(?![\w$.(\[])/g)) {
     const to = bound.get(m[2]!);
     if (to) to.push(m[1]!);
     else bound.set(m[2]!, [m[1]!]);
@@ -1770,10 +1770,10 @@ function moduleReceiver(text: string): boolean {
   if (names.size === 0) return false;
   // A name bound to the builtin's prototype (`const P = M.prototype`) is a write receiver of its own.
   const protos = new Set<string>();
-  for (const m of text.matchAll(/(?<![\w$.])([\w$]+)\s*=(?!=)\s*([\w$]+)(?:\s*\.\s*(?:Module|default))?\s*(?:\?\.|\.)\s*prototype(?![\w$])/g)) if (names.has(m[2]!)) protos.add(m[1]!);
+  for (const m of text.matchAll(/(?<![\w$.])([\w$]+)\s*=(?!=)\s*([\w$]+)(?:\s*\.\s*(?:Module|default)){0,4}\s*(?:\?\.|\.)\s*prototype(?![\w$])/g)) if (names.has(m[2]!)) protos.add(m[1]!);
   follow(protos);
   for (const m of text.matchAll(/(?<![\w$.])([\w$]+)\s*(?:(?:\?\.|\.)\s*[\w$]+|\[[^\]]{0,40}\])\s*(?:\?\?|\|\||&&|\*\*|>>>|<<|>>|[-+*\/%&|^])?=(?!=)|(?:defineProperty|defineProperties|setPrototypeOf|Reflect\s*\.\s*set|Object\s*\.\s*assign)\s*\(\s*([\w$]+)/g)) if (protos.has(m[1] ?? m[2] ?? "")) return true;
-  for (const m of text.matchAll(/(?<![\w$.])([\w$]+)(?:\s*\.\s*(?:Module|default))?\s*(?:\?\.|\.)\s*(?:prototype|__proto__)(?![\w$])/g)) {
+  for (const m of text.matchAll(/(?<![\w$.])([\w$]+)(?:\s*\.\s*(?:Module|default)){0,4}\s*(?:\?\.|\.)\s*(?:prototype|__proto__)(?![\w$])/g)) {
     if (!names.has(m[1]!)) continue;
     // A write on that receiver: an assignment to it or a member of it, or it as the target of a defineProperty-like call. A read beside a start is no write.
     const at = m.index ?? 0;
