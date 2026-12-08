@@ -99,6 +99,8 @@ export interface Fx {
   artifact?: "prebuilt" | "source";
   /** `brew list --versions` output for the package (default "tool 1.0"). */
   installed?: string;
+  /** The version `brew info` offers (default "1.1"). */
+  newVersion?: string;
   /** `brew deps --installed --full-name` output, or an Error for a failed call. */
   deps?: string | Error;
   /** `brew outdated --quiet --formula <name>`: printed text, or an Error for a failed call. */
@@ -133,7 +135,7 @@ export function fixture(f: Fx = {}) {
   const env: TypeBEnv = {
     brewInfo: async (name) =>
       name === `${TAP}/tool`
-        ? { ruby_source_path: f.rbPath ?? "Formula/tool.rb", dependencies: f.infoDeps ?? [], versions: { stable: "1.1" }, urls: { stable: { url: f.newUrl ?? PREBUILT("1.1") } } }
+        ? { ruby_source_path: f.rbPath ?? "Formula/tool.rb", dependencies: f.infoDeps ?? [], versions: { stable: f.newVersion ?? "1.1" }, urls: { stable: { url: f.newUrl ?? PREBUILT("1.1") } } }
         : OTHER[name],
     brew: async (args) => {
       const a = args.join(" ");
