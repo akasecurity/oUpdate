@@ -140,3 +140,25 @@ describe("a piped line reads the wrappers the unpiped reader holds outside its l
     expect(held(line)).toEqual([]);
   });
 });
+
+describe("a piped line unwraps a package runner in front of node like the unpiped line", () => {
+  test.each([
+    // Fails on: unwrapEvalStage, which unwraps WRAP_BINS, WRAPPER_SPEC and dotenv only: npx, bunx, pnpx and the exec subcommands of npm and pnpm stay the command word, so no node is seen behind them.
+    'npx node build.js "$ENV"',
+    'bunx node -e "$x"',
+    'pnpx node -e "$x"',
+    'npm exec -- node -e "$x"',
+    'pnpm exec node -e "$x"',
+    'pnpm dlx node -e "$x"',
+    'yarn exec node -e "$x"',
+  ])("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  test.each([
+    'npx node -e 1 | tee "$LOG"',
+    'pnpm exec echo "$a" | cat',
+  ])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+});
