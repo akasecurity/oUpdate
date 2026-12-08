@@ -227,3 +227,20 @@ describe("a file-system alias chain of any length", () => {
     expect(held(body)).toBe(false);
   });
 });
+
+describe("an object default inside the Module destructure", () => {
+  test.each([
+    ["Module with an object default", `const { Module = {} } = require("module");\n${CP}Module.prototype._load = function () {};\n${RUN}`],
+    ["Module renamed, with an object default", `const { Module: K = {} } = require("module");\n${CP}K.prototype._load = function () {};\n${RUN}`],
+    ["an object default ahead of Module", `const { other = { a: 1 }, Module } = require("module");\n${CP}Module.prototype._load = function () {};\n${RUN}`],
+    ["Module with an object default, from __importStar", `const { Module = {} } = __importStar(require("module"));\n${CP}Module.prototype._load = function () {};\n${RUN}`],
+  ])("held: %s", (_why, body) => {
+    expect(held(body)).toBe(true);
+  });
+  test.each([
+    ["an object default on a name that is no Module", `const { Other = {} } = require("module");\nOther.prototype._load = function () {};\n${CP}${RUN}`],
+    ["Module with an object default, no write", `const { Module = {} } = require("module");\nconst p = Module.prototype;\n${CP}${RUN}`],
+  ])("control: %s stays released", (_why, body) => {
+    expect(held(body)).toBe(false);
+  });
+});
