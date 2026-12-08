@@ -352,6 +352,23 @@ export function parsePrint(out: string): { pid?: string; state?: string; path?: 
   return r;
 }
 
+/** The program and the arguments `launchctl print` shows for a job (what launchd runs, not a guess from the label). */
+export function parsePrintCommand(out: string): string[] {
+  const r: string[] = [];
+  let inArgs = false;
+  for (const line of out.split("\n")) {
+    if (inArgs) {
+      if (/^\t\t\S/.test(line)) r.push(line.trim());
+      else if (/^\t\}/.test(line)) inArgs = false;
+      continue;
+    }
+    const m = line.match(/^\t(program) = (.+)$/);
+    if (m) r.push(m[2]!.trim());
+    else if (/^\targuments = \{/.test(line)) inArgs = true;
+  }
+  return r;
+}
+
 /** A label as an outcome line shows it: control characters (newline, ESC) JSON-escaped, a ";" too (the summary parser splits there). */
 const shown = (label: string) => escapeRaw(JSON.stringify(String(label)).slice(1, -1)).replace(/;/g, "\\u003b");
 /** The label a shown one was made from (the report compares raw labels); text that is not a shown label is kept as it is. */
