@@ -4,6 +4,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { awaitingTapApproval, offTapDepsCurrent, tapUnchangedSinceReview, typeBReview, typeBUpgrades, type TypeBOptions } from "../../src/apply/typeb.ts";
+import * as typeb from "../../src/apply/typeb.ts";
 import type { Reviewer } from "../../src/review.ts";
 import { scripted } from "./helpers.ts";
 import { APPROVE, cleanupFixtures, fixture, git, OFFICIAL, SOURCE, TAP, type Fx } from "./tap-fixture.ts";
@@ -238,5 +239,45 @@ describe("awaitingTapApproval", () => {
     expect(notices).toEqual([]);
     await typeBUpgrades(fx.env, scripted([], FLAG).r, [{ pkg: "tool", tap: TAP }], { ...o, dryRun: false, upgrade: async () => 0 });
     expect(notices.some((n) => n.startsWith("⚠️ <b>fixture Type B FLAG — tool (formula)</b>"))).toBe(true);
+  });
+});
+
+describe("a prerelease formula version is held unless the host allows it", () => {
+  test("0.8.6rc1 is held with no reviewer call and a notice; the upgrade is never run", async () => {
+    const { r, prompts } = scripted([], APPROVE);
+    const { run, upgrades, notices } = await upgradeRun({ newVersion: "0.8.6rc1" }, r);
+    expect(upgrades).toEqual([]);
+    expect(prompts).toHaveLength(0);
+    expect(run.flagged).toBe(true);
+    expect(run.upgraded).toEqual([]);
+    expect(run.log.join("\n")).toContain("0.8.6rc1 is a prerelease");
+    expect(notices[0]).toContain("0.8.6rc1 is a prerelease");
+  });
+  test("the same version installs when the host allows prereleases", async () => {
+    const fx = fixture({ newVersion: "0.8.6rc1" });
+    const { r } = scripted([], APPROVE);
+    const upgrades: string[] = [];
+    const run = await typeBUpgrades(fx.env, r, [{ pkg: "tool", tap: TAP }], { ...opts().o, allowPrerelease: true, dryRun: false, upgrade: async (n) => (upgrades.push(n), 0) });
+    expect(upgrades).toEqual([`${TAP}/tool`]);
+    expect(run.upgraded).toEqual(["tool"]);
+  });
+  test("a stable version still installs", async () => {
+    const { r } = scripted([], APPROVE);
+    const { run, upgrades } = await upgradeRun({ newVersion: "1.2.0" }, r);
+    expect(upgrades).toEqual([`${TAP}/tool`]);
+    expect(run.flagged).toBe(false);
+  });
+  test.each(["0.8.6rc1", "1.0.0-beta.2", "2.0.0-alpha", "2024.1.rc", "3.0~pre1", "1.0-preview", "4.0.0-dev", "1.0.0-RC2", "5.0.0.nightly", "1.0-prerelease", "1.0b1", "2.0a3", "0.9.0-devel", "3.0.0-canary.4", "1.0.0-next.2", "2.0.0-M1", "1.0-unstable", "5.0-ea", "1.0.0-ｒｃ1", "1.0.0-ｂｅｔａ"])("held: %s", (v) => {
+    expect(typeb.isPrereleaseVersion(v)).toBe(true);
+  });
+  test.each(["1.0.0", "1.0.0-1", "2.0.0_2", "1.1.1a", "2.0.0+build5", "20240101", "1.0-arch", "1.0-prebuilt", "1.0.0-develop", "3.2.1-brewed", "2024.1.0", "1.0.0-alphabet", "1.0.0-pretty", "1.0-nextgen", "1.0-m1", "2.0-lea", "1.0.0-easy", "1.0a", "1.0.0-unstableish"])("released: %s", (v) => {
+    expect(typeb.isPrereleaseVersion(v)).toBe(false);
+  });
+  test("an unapproved tap's advisory item says the prerelease was the reason for the FLAG", async () => {
+    const fx = fixture({ newVersion: "0.8.6rc1" });
+    const { r, prompts } = scripted([], APPROVE);
+    const { items } = await awaitingTapApproval(fx.env, r, [{ pkg: "tool", tap: TAP }], [], `${TAP}/tool (1.0) < 1.1\n`, opts().o);
+    expect(items).toBe(`${TAP} (tool 1.0→1.1, review: FLAG (prerelease version held))`);
+    expect(prompts).toHaveLength(0);
   });
 });

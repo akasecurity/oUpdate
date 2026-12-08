@@ -82,6 +82,8 @@ export interface ApplyConfig {
    * every changed source file. Off (empty) by default; a tap listed here must also be approved as Type B.
    */
   upstreamTaps: string[];
+  /** True: a Type B formula version with a prerelease tag (rc, beta, alpha) may install. Off by default: it is held. */
+  allowPrerelease?: boolean;
   /** Per-host tap approvals, "<tap>\t<host or *>\t<date>\t<note>" rows; adds to typeBTaps. */
   approvedTapsFile?: string;
   /** The policy file naming an owner and reason per pin entry (policy.ts); default: oupdate-policy.json beside the config file. */
@@ -190,7 +192,7 @@ export const DEFAULTS = {
 };
 
 const KEYS = new Set([
-  "host", "stateDir", "logFile", "brew", "npm", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
+  "host", "stateDir", "logFile", "brew", "npm", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
   "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "labelRestart", "staleKegUnlisted", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "timeoutMs", "upgradeTimeoutMs", "npmRegistry", "firewallAllow", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
@@ -202,6 +204,13 @@ function str(o: Obj, k: string, where: string): string | undefined {
   const v = o[k];
   if (v === undefined) return undefined;
   if (typeof v !== "string" || !v) throw new Error(`${where}.${k} must be a non-empty string`);
+  return v;
+}
+
+function flag(o: Obj, k: string, where: string): boolean {
+  const v = o[k];
+  if (v === undefined) return false;
+  if (typeof v !== "boolean") throw new Error(`${where}.${k} must be true or false`);
   return v;
 }
 
@@ -457,6 +466,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     officialTaps: (list(a, "officialTaps", w, true) ?? DEFAULTS.officialTaps).map((t) => t.toLowerCase()),
     typeBTaps: (list(a, "typeBTaps", w) ?? []).map((t) => t.toLowerCase()),
     upstreamTaps: (list(a, "upstreamTaps", w) ?? []).map((t) => t.toLowerCase()),
+    ...(flag(a, "allowPrerelease", w) ? { allowPrerelease: true } : {}),
     approvedTapsFile: path(a, "approvedTapsFile", w),
     policyFile: path(a, "policyFile", w),
     adoptedScriptsDir: pathOrHome(a, "adoptedScriptsDir", w),
