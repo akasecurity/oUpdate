@@ -1728,7 +1728,8 @@ const FS_READ_ONLY = new Set(["readFile", "readFileSync", "readdir", "readdirSyn
 // A prototype or __proto__ read through a name bound to the module builtin (`const M = require("module"); M.prototype._load = ...`): the module builtin
 // imported for createRequire or builtinModules is no write receiver.
 // The receivers a module's own require is read through: module, require.main, module.parent, process.mainModule (each hands out the real loader).
-const LOAD_RECEIVER = String.raw`(?:(?:module|require\s*\.\s*main|module\s*\.\s*parent|process\s*\.\s*mainModule)\s*\.\s*)?`;
+const RECEIVER_DOT = String.raw`\s*(?:\?\.|\.)\s*`; // a plain dot or an optional-chaining one (`?.` takes no space inside it)
+const LOAD_RECEIVER = String.raw`(?:(?:module|require${RECEIVER_DOT}main|module${RECEIVER_DOT}parent|process${RECEIVER_DOT}mainModule)${RECEIVER_DOT})?`;
 // The word a load is spelled with: `require`, and the names bound to a createRequire result (`const req = createRequire(import.meta.url); req("fs")`), at most 16.
 function requireWord(text: string): string {
   if (!text.includes("createRequire")) return "require";
