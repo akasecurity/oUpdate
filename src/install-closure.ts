@@ -13097,6 +13097,8 @@ function stageEvalsExpansion(stage: StageWord[]): boolean {
   const ws = unwrapEvalStage(stageCommand(stage.map((w) => w.t)), stage);
   if (!ws.length || !/^(?:node|nodejs|bun)$/.test(foldedBin(ws[0]!))) return false;
   const at = stage.length - ws.length; // index of ws[0] in the stage
+  // stageCommand can rewrite a word into several (env --split-string): ws is then no tail of the stage, its words have no marks to read, and the stage holds. A guard only: no line tried (env --split-string with or without an expansion, piped or in a shell body) reaches it with the guard removed.
+  if (at < 0) return true;
   // bun's own subcommands (build, install, test, ...) run no script word, and their flags are their own (`bun build src/i.ts -e "$EXT"`: -e is --external): the unpiped line releases, so does this.
   // Anything else, node included: only the eval code word is checked. An expansion in a script word's arguments is not (a known leftover: the unpiped line holds it, the piped one does not yet).
   if (foldedBin(ws[0]!) === "bun" && ws[1] !== undefined && PM_OWN.bun!.has(ws[1])) return false;
@@ -13114,6 +13116,29 @@ function stageEvalsExpansion(stage: StageWord[]): boolean {
     }
   }
   return false;
+}
+
+// The same question for the bodies a line runs inside itself: the text a shell's -c is given and the substitutions ($(...), backticks) are lines of their own, so a
+// `node -e` with an expansion in one of them is read as it is at the top level. A body is read through its stages and, in turn, its own bodies; past the depth cap a body
+// that names node or bun holds, as a body the scan cannot read to the end.
+const EVAL_BODY_DEPTH = 6;
+function bodyEvalsExpansion(text: string, depth: number): boolean {
+  if (depth > EVAL_BODY_DEPTH) return /\b(?:node|nodejs|bun)\b/.test(text);
+  return shellStages(text).stages.some(stageEvalsExpansion) || nestedEvalsExpansion(text, depth);
+}
+function nestedEvalsExpansion(text: string, depth = 0): boolean {
+  const { stages, bodies } = shellStages(text);
+  for (const stage of stages) {
+    // The command past the wrappers the top-level check unwraps (xargs, cross-env, setsid, doas, flock, busybox, ...).
+    const ws = unwrapEvalStage(stageCommand(stage.map((w) => w.t)), stage);
+    if (!ws.length || !SHELL_NAME.test(foldedBin(ws[0]!))) continue;
+    const c = ws.findIndex((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w));
+    if (c < 0) continue;
+    // The body is the first word after -c that is no option (`sh -c -- 'body'`, `sh -c -x 'body'`).
+    const body = ws.slice(c + 1).find((w) => !w.startsWith("-") || w === "-");
+    if (body !== undefined && bodyEvalsExpansion(body, depth + 1)) return true;
+  }
+  return bodies.some((b) => bodyEvalsExpansion(b, depth + 1));
 }
 
 // A line that is not split into commands (a pipe, a redirect, a subshell, a function definition) still runs the commands in
@@ -14189,11 +14214,20 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
 function unreadableUnresolved(ctx: Ctx, loose: string, orig: string, carry?: HotLookup): void {
   // A bare `((` command holds no placeholder when it names a variable (`(( x == 0 ))`): its words are still evaluated as arithmetic.
   const bare = !loose.includes(UNRESOLVED);
-  if (bare && !ARITH_COMMAND.test(loose)) return;
+  if (bare && !ARITH_COMMAND.test(loose)) {
+    // A `$x` inside the single quotes of a shell's -c body is text to this reading (no placeholder), yet the inner shell expands it: the body is read as a line of its own.
+    if (nestedEvalsExpansion(orig)) {
+      ctx.widenInert = true;
+      widenAll(ctx);
+    }
+    return;
+  }
   const r = stageHazard(orig, 0, undefined, false, carry);
   if (!r.hit) {
     // The code a node -e, -p or --eval runs is unknown when it holds an expansion: the stage holds the package, as the same stage with no pipe after it does.
-    if (!bare && shellStages(loose).stages.some(stageEvalsExpansion)) {
+    // The same for a node -e inside the body of a shell's -c or of a substitution (read from the text as written, where a substitution is still a body).
+    // A bare line (no placeholder) that matched ARITH_COMMAND gets only the nested reading: the stage reading needs a placeholder.
+    if ((!bare && shellStages(loose).stages.some(stageEvalsExpansion)) || nestedEvalsExpansion(loose) || nestedEvalsExpansion(orig)) {
       ctx.widenInert = true;
       widenAll(ctx);
     }
