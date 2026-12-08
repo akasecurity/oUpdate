@@ -210,3 +210,20 @@ describe("an optional-chain computed key or call on an fs binding", () => {
     expect(held(body)).toBe(false);
   });
 });
+
+
+describe("a file-system alias chain of any length", () => {
+  test.each([
+    ["a chain of four, the hops in reverse order", `const f = require("fs");\nlet a;\nlet b;\nlet c;\nlet d;\nd = c;\nc = b;\nb = a;\na = f;\nd.writeFileSync(".profile", "x");\n${CP}${RUN}`],
+    ["a chain of five, the hops in reverse order", `const f = require("fs");\nlet a;\nlet b;\nlet c;\nlet d;\nlet e;\ne = d;\nd = c;\nc = b;\nb = a;\na = f;\ne.writeFileSync(".profile", "x");\n${CP}${RUN}`],
+    ["a reverse chain of three ending in promises", `const f = require("fs");\nlet a;\nlet b;\nlet p;\np = b.promises;\nb = a;\na = f;\np.writeFile(".profile", "x");\n${CP}${RUN}`],
+  ])("held: %s", (_why, body) => {
+    expect(held(body)).toBe(true);
+  });
+  test.each([
+    ["a long chain, a read", `const f = require("fs");\nconst a = f;\nconst b = a;\nconst c = b;\nc.readFileSync(".profile");\n${CP}${RUN}`],
+    ["a long chain from a name that is no module", `const f = require("fs");\nconst a = other;\nconst b = a;\nconst c = b;\nc.writeFileSync(".profile", "x");\n${CP}${RUN}`],
+  ])("control: %s stays released", (_why, body) => {
+    expect(held(body)).toBe(false);
+  });
+});
