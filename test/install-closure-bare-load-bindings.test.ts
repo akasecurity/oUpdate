@@ -32,6 +32,8 @@ const LONG = [
   ["a long object pattern before its value", `const {n,${pad(700)}} = { n: ${D} }; require(n);\n`],
   ["a long array pattern before its value", `const [n,${pad(700)}] = [${D}]; require(n);\n`],
   ["a long object pattern in a for-of head", `for (const {n,${pad(700)}} of [{ n: ${D} }]) require(n);\n`],
+  ["a long object pattern with a bracket in a string near its end", `const {n,${pad(700)}, z = "{"} = { n: ${D} }; require(n);\n`],
+  ["a long array pattern with a bracket in a string near its end", `const [n,${pad(700)}, z = "["] = [${D}]; require(n);\n`],
 ] as [string, string][];
 
 // Fails on: the opener search `back(close, 2000)` in the destructuring scan: no opener inside the cap gives -1, and the names of the pattern are never bound (`other`), so `require(n)` reads as a name with no value.
