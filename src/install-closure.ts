@@ -7943,6 +7943,7 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
   let xs3 = 0; // the work of the index scan, the alias walk and that read: never charged to `xs2`, which is the second read of the string defaults
   let widenStr = false; // the second read's own: what only it finds, read at the exit alone, so main's flag and counter stay as they were
   let poison = false;
+  let lostPattern = false; // a destructuring whose opener is past the look-back: the names it binds are unknown, so a load of a bare name is held
   // A name that is not an object key (no binding). It starts at the start of an identifier: a start inside a long one retried every suffix of it (quadratic).
   const ids = (s: string): string[] => s.match(/(?<![\w$])[A-Za-z_$][\w$]*(?![\w$])(?!\s*:)/g) ?? [];
   // Every name of a value, a key before a colon included: in `x ? r : 0` the name before the colon is a branch, not a key.
@@ -8141,7 +8142,7 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
       // (a call of a parameter is an unresolved callee); it no longer lets a load of a bare name through, and it has no scope.
       const ks = k >= 0 && /["'`/]/.test(text.slice(k, close)) ? backStr(close, 2000) : -1;
       for (const kk of ks >= 0 && ks < k ? [k, ks] : [k]) {
-        if (kk < 0) poison = true;
+        if (kk < 0) (poison = true, m[0][0] !== ")" && (lostPattern = true));
         else if (m[0][0] === ")" && /\b(?:if|while|for|switch|with)\s*$/.test(text.slice(Math.max(0, kk - 12), kk))) continue;
         else for (const n of ids(text.slice(kk, close))) (m[0][0] !== ")" && bound.add(n), kk === k ? (other.add(n), m[0][0] === ")" && params.add(n)) : otherNew.add(n));
       }
@@ -8472,7 +8473,7 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
     // no scope, so `var n = <dynamic>; function g(n, q = 1) {} require(n)` read the load outside g as g's parameter and released it. A name with a
     // value here is read as a value (a parameter of the same name is also in `other`, so ok() does not take it as a constant).
     if (load && viaCall) a = last === "apply" ? elems(a[1]).map((x) => x.trim()) : a.slice(1);
-    if (load) return !(/^[A-Za-z_$][\w$]*$/.test(a[0] ?? "") && !inits.has(a[0]!) && !bound.has(a[0]!)) && !ok(a[0] ?? "", 0);
+    if (load) return !(/^[A-Za-z_$][\w$]*$/.test(a[0] ?? "") && !lostPattern && !inits.has(a[0]!) && !bound.has(a[0]!)) && !ok(a[0] ?? "", 0);
     let fn = name;
     if (reflect) {
       fn = /([\w$]+)["'`\]\s]*$/.exec((a[0] ?? "").slice(-80))?.[1] ?? "";
@@ -13103,7 +13104,7 @@ function unwrapEvalStage(ws0: string[], stage: StageWord[]): string[] {
 }
 
 // Does the stage `node -e <code>` (or -p, --eval, --print, also `--eval=<code>`) have an expansion in any of its eval code words (node runs the last, the unpiped
-// reader scans them all)? Only the code words are checked, not the script's other words. The line is read with an expansion it could not resolve already replaced
+// reader scans them all)? The code words are checked, and for node the script's arguments too (a literal path script keeps the directory-scoped read, see below). The line is read with an expansion it could not resolve already replaced
 // by UNRESOLVED, so that counts as one.
 const hasExpansion = (w: StageWord | undefined): boolean => w !== undefined && (w.sub || w.v || w.t.includes(UNRESOLVED));
 function stageEvalsExpansion(stage: StageWord[]): boolean {
