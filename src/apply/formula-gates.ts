@@ -61,21 +61,242 @@ export function artifactKind(url: string): "prebuilt" | "source" {
   return "source";
 }
 
-/** Changed tap files brew may load or run: anything but formulae, casks and docs. */
-export function supportFilesChanged(changed: string[]): string[] {
-  return changed.filter(
-    (f) =>
-      f !== "" &&
-      !/^(Formula|HomebrewFormula|Casks)\//.test(f) &&
-      !f.startsWith(".github/") &&
-      !f.endsWith(".md") &&
-      !(/(^|\/)LICENSE[^/]*$/.test(f) && !f.endsWith(".rb")),
+/** A formula or cask file at its directory, cased as brew writes it: the other formulae of a tap, never its tooling. */
+export const isFormulaFile = (f: string) => /^(Formula|HomebrewFormula|Casks)\/.*\.rb$/.test(f);
+/** Docs, readmes, licenses and .github/: what a formula reads only when it names them. */
+const isDoc = (f: string) => f.startsWith(".github/") || f.endsWith(".md") || (/(^|\/)(LICENSE|README)[^/]*$/.test(f) && !/\.rb$/i.test(f));
+
+/**
+ * Whether brew may load, run, or resolve a name with a tap path (case ignored, as APFS does):
+ * - any `.rb` file at any depth (Ruby that brew or a formula can require);
+ * - `cmd`, `lib`, `Library`, `Aliases`, `.brew`, `audit_exceptions`, `style_exceptions`, and anything under them; the bare
+ *   name too, which is how git lists a symlink or a submodule (gitlink) there;
+ * - a top-level `*.json` file (formula_renames, cask_renames, tap_migrations, synced_versions_formulae, the audit and style
+ *   exception lists, and any later one: brew reads the tap root's json files).
+ */
+export function brewLoads(f: string): boolean {
+  return /\.rb$/i.test(f) || /^(cmd|lib|Library|Aliases|\.brew|audit_exceptions|style_exceptions)(\/|$)/i.test(f) || /^[^/]+\.json$/i.test(f);
+}
+
+/**
+ * Whether a path is reached from the roots (case ignored): it is one, is under one, or holds one (a submodule or a link at
+ * vendor reaches the root vendor/bin). The root "" is the whole tap.
+ */
+export function underRoot(f: string, roots: string[]): boolean {
+  const l = f.toLowerCase();
+  return roots.some((root) => {
+    const r = root.toLowerCase();
+    return r === "" || l === r || l.startsWith(`${r}/`) || r.startsWith(`${l}/`);
+  });
+}
+
+/**
+ * A symlink's target as a tap path ("" is the tap root), or undefined when it is absolute or leaves the tap. A ".." after a
+ * path that is itself a symlink (isLink) goes up from that link's target, which text alone cannot tell: the whole tap ("").
+ */
+export function linkTarget(link: string, target: string, isLink: (p: string) => boolean = () => false): string | undefined {
+  if (target.startsWith("/")) return undefined;
+  const parts = link.split("/").slice(0, -1);
+  for (const p of target.split("/")) {
+    if (p === "" || p === ".") continue;
+    if (p !== "..") parts.push(p);
+    else if (parts.length && isLink(parts.join("/"))) return "";
+    else if (!parts.pop()) return undefined;
+  }
+  return parts.join("/");
+}
+
+/**
+ * Changed tap files that hold a formula update, besides the formula and cask files.
+ * A prebuilt formula: only the files brew may load, run, or use to resolve a name (brewLoads), and anything `linked`
+ * reaches, the tap paths a symlink at such a path points to (cmd/brew-x -> ../scripts/x.sh, or cmd -> tools).
+ * Anything else (build tooling, scripts, tests, a Makefile, .gitignore, docs) is never loaded by brew, so it does not hold a
+ * prebuilt update on its own. A source-built formula may build this very repository (a tap that is the project's own source
+ * repo and not listed as an upstream tap), so for it every file but docs, licenses and .github/ still holds the update.
+ * A formula that reads other files, or names one, still makes the changed tap files part of it (otherTapFiles).
+ */
+export function supportFilesChanged(changed: string[], sourceBuilt = false, linked: string[] = []): string[] {
+  return changed.filter((f) => f !== "" && !isFormulaFile(f) && (sourceBuilt ? !isDoc(f) : brewLoads(f) || underRoot(f, linked)));
+}
+
+/**
+ * The changed tap files a formula that loads other files can reach, besides its own file. Other formula and cask files count
+ * only when a require or load line names them or the formula finds files by its own location (dynamicPath: a Dir glob or
+ * a read at __dir__ can reach every one); otherwise a tap that bumps many formulae would hold each one on the others. A doc
+ * (a readme, license, *.md, .github/) counts only when its file name is in the formula's text.
+ */
+export function otherTapFiles(changed: string[], rbPath: string, text: string, code?: string): string[] {
+  const near = dynamicPath(text, code);
+  return changed.filter((f) => {
+    if (f === "" || f === rbPath) return false;
+    if (isDoc(f)) return text.includes(f.split("/").at(-1)!);
+    return !isFormulaFile(f) || near || namesFile(text, f);
+  });
+}
+
+/** The changed tap files a formula's text names as paths (namesFile), docs left out: doc.install "README.md" is the archive's. */
+export function namedTapFiles(others: string[], text: string): string[] {
+  return others.filter((f) => !isDoc(f) && namesFile(text, f));
+}
+
+const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** Keg directories a formula writes into (bin/"x", etc/"x"): a tap path by that name counts only after __dir__ or a path. */
+const KEG = /^(bin|sbin|etc|libexec|share|prefix|lib|include|man|pkgshare|var|opt|doc|frameworks)$/i;
+
+/**
+ * Whether a formula's text names a tap file as a path, case kept: a quoted or /-led directory of it ("scripts/" for
+ * scripts/post.sh, "helpers/" for Formula/helpers/post.sh), or its file name quoted when it has an extension ("post.sh").
+ * A bare word never counts (version, test do, def install). A directory named like a keg directory (bin/"foo", etc/"x")
+ * counts only after __dir__ or a path ("#{__dir__}/bin/", path/"../bin/"), and its file name alone never does.
+ * For another formula or cask, only a require or load line that names it (its name without .rb) counts.
+ */
+export function namesFile(text: string, f: string): boolean {
+  const parts = f.split("/");
+  const base = parts.at(-1)!;
+  if (isFormulaFile(f)) {
+    const stem = esc(base.slice(0, -3));
+    return new RegExp(`(require_relative|require|load)\\b[^\\n]*(^|[^\\w-])${stem}($|[^\\w-])`, "m").test(text);
+  }
+  for (let i = 0; i < parts.length - 1; i++) {
+    const dir = esc(parts.slice(i, -1).join("/"));
+    const keg = KEG.test(parts[i]!);
+    if (new RegExp(keg ? `(__dir__\\}?|path\\s*\\/\\s*["'])\\/?(\\.\\.\\/)*${dir}\\/` : `["'/]${dir}\\/`).test(text)) return true;
+  }
+  if (parts.length > 1 && KEG.test(parts[0]!)) return false;
+  return base.includes(".") && new RegExp(`["'/]${esc(base)}["']`).test(text);
+}
+
+/**
+ * A Ruby program for brew's own Ruby (`brew ruby -e`, the formula text on stdin) that prints the text with string contents,
+ * character literals, comments, heredoc bodies, =begin/=end blocks, the data after __END__ and local variable names (a block's
+ * |path|, its reads, an assignment) blanked, byte for byte (newlines kept), lexed by Ripper, so only code is left. It exits non-zero when Ripper cannot
+ * parse the text (2), the text is not UTF-8 (3), or a token is not where Ripper says it is (4).
+ */
+export const RUBY_CODE_ONLY = `require "ripper"
+src = STDIN.binmode.read.force_encoding(Encoding::UTF_8)
+exit 3 unless src.valid_encoding?
+tree = Ripper.sexp(src)
+exit 2 unless tree
+starts = [0]
+src.each_byte.with_index { |b, i| starts << i + 1 if b == 10 }
+out = src.b
+blank = lambda { |from, size| (from...from + size).each { |i| out.setbyte(i, 32) unless out.getbyte(i) == 10 } }
+spot = lambda { |pos, tok| s = starts[pos[0] - 1] + pos[1]; exit 4 unless src.byteslice(s, tok.bytesize) == tok; s }
+Ripper.lex(src).each do |pos, ev, tok|
+  case ev
+  when :on_tstring_content, :on_comment, :on_embdoc, :on_embdoc_beg, :on_embdoc_end, :on_CHAR then blank.(spot.(pos, tok), tok.bytesize)
+  when :on___end__ then s = spot.(pos, tok); blank.(s, src.bytesize - s)
+  end
+end
+names = lambda do |n|
+  next unless n.is_a?(Array)
+  if n[0] == :@ident then blank.(spot.(n[2], n[1]), n[1].bytesize)
+  elsif !n[0].is_a?(Symbol) then n.each { |k| names.(k) }
+  elsif %i[rest_param blockarg kwrest_param mlhs mlhs_paren mlhs_add_star mlhs_add_post].include?(n[0]) then n[1..-1].each { |k| names.(k) }
+  end
+end
+walk = lambda do |n|
+  next unless n.is_a?(Array)
+  if (n[0] == :var_ref || n[0] == :var_field) && n[1].is_a?(Array) && n[1][0] == :@ident then names.(n[1]) end
+  if n[0] == :params
+    [1, 3, 4, 6, 7].each { |i| names.(n[i]) }
+    (n[2] || []).each { |pair| names.(pair[0]) }
+  end
+  names.(n[2]) if n[0] == :block_var
+  n.each { |k| walk.(k) }
+end
+walk.(tree)
+STDOUT.binmode.write(out)
+`;
+
+/** Runs a Ruby program with the given stdin. why: what kept it from running, when it did not. */
+export type RubyRun = (program: string, stdin: string) => Promise<{ rc: number; out: string; timedOut?: boolean; why?: string }>;
+
+/** Settings that would change what the Ruby loads before the program runs. */
+const RUBY_ENV = /^(RUBYOPT|RUBYLIB|GEM_HOME|GEM_PATH|BUNDLE_.*)$/;
+
+/**
+ * brew's own portable Ruby, run directly: <brew --repository>/Library/Homebrew/vendor/portable-ruby/current/bin/ruby, with
+ * --disable-gems and RUBYOPT, RUBYLIB, GEM_HOME, GEM_PATH and BUNDLE_* unset. Never `brew ruby`: it is a developer command,
+ * and its first use turns brew's developer mode on for good (brew update then follows master).
+ */
+export function portableRuby(
+  exec: (argv: string[], o: { stdin?: string; timeoutMs?: number; soft?: boolean }) => Promise<{ rc: number; out: string; timedOut?: boolean }>,
+  brew: string,
+  canRun: (path: string) => Promise<boolean>,
+  env: Record<string, string | undefined> = process.env,
+  timeoutMs = 60_000,
+): RubyRun {
+  return async (program, stdin) => {
+    const repo = await exec([brew, "--repository"], { timeoutMs, soft: true });
+    const root = repo.out.trim();
+    if (repo.rc !== 0 || repo.timedOut || !root.startsWith("/")) return { rc: 127, out: "", why: `brew --repository failed (rc ${repo.rc})` };
+    const bin = `${root}/Library/Homebrew/vendor/portable-ruby/current/bin/ruby`;
+    if (!(await canRun(bin))) return { rc: 127, out: "", why: `no runnable Ruby at ${bin}` };
+    const unset = Object.keys(env).filter((k) => RUBY_ENV.test(k)).flatMap((k) => ["-u", k]);
+    return exec(["/usr/bin/env", ...unset, bin, "--disable-gems", "-e", program], { stdin, timeoutMs, soft: true });
+  };
+}
+
+/** What RUBY_CODE_ONLY's exit codes mean. */
+const RUBY_RC: Record<number, string> = { 2: "Ripper cannot parse the formula", 3: "the formula is not UTF-8", 4: "a token is not where Ripper says", 125: "its answer is over the output bound" };
+
+/**
+ * A formula's code (RUBY_CODE_ONLY), or why it cannot be read that way: no Ruby, a non-zero exit, a timeout, a throw, or an
+ * answer whose length is not the text's. The caller then reads the raw text (fails closed) and logs why.
+ */
+export async function rubyCode(text: string, ruby: RubyRun | undefined): Promise<{ code: string } | { why: string }> {
+  if (!ruby) return { why: "no Ruby" };
+  try {
+    const r = await ruby(RUBY_CODE_ONLY, text);
+    if (r.why) return { why: r.why };
+    if (r.timedOut) return { why: "Ruby timed out" };
+    if (r.rc !== 0) return { why: `Ruby exit ${r.rc}${RUBY_RC[r.rc] ? `: ${RUBY_RC[r.rc]}` : ""}` };
+    if (Buffer.byteLength(r.out) !== Buffer.byteLength(text)) return { why: "Ruby's answer is not the formula's length" };
+    return { code: r.out };
+  } catch (e) {
+    return { why: `Ruby could not run: ${e instanceof Error ? e.message : String(e)}` };
+  }
+}
+
+/**
+ * A call of the formula's own path or tap method in its code (a local variable of that name is blanked by rubyCode), bare, on
+ * self or as its @path/@tap field, whatever follows it; a .path call on a receiver that is not a local variable (another
+ * formula's file: Formula["a/b/c"].path, Formulary.factory(n).path); or a .tap call without a block or with a block other than
+ * &:symbol (a variable holding the tap; Object#tap takes a block).
+ */
+const PATH_OR_TAP =
+  /(?<![\w$:.])(path|tap)\b(?![?!:])|self\s*&?\.\s*(path|tap)\b|[\w\])](\n\s*)?&?\.\s*path\b(?![?!:])|\.\s*tap\b(?!\s*(do\b|\{|\(?\s*&:\w))/;
+
+/**
+ * Whether a formula finds files by its own location: __dir__, __FILE__, a path or tap call (in its code), Tap:: or Tap. (not
+ * CoreTap), TAP_DIRECTORY, HOMEBREW_LIBRARY, HOMEBREW_REPOSITORY, or a Taps path. Always on the raw text: send, __send__,
+ * public_send or method( of path or tap, and instance_variable_get of @path or @tap.
+ */
+export function dynamicPath(text: string, code: string = text): boolean {
+  return (
+    /__dir__|HOMEBREW_(LIBRARY|REPOSITORY)|TAP_DIRECTORY/.test(text) ||
+    /(^|[/"'])Taps($|[/"'])/m.test(text) ||
+    /(__send__|public_send|send|method)\s*(\(\s*:?["']?|:["']?|["'])(path|tap)\b(?![?!])|instance_variable_get\s*\(?\s*:?["']?@(path|tap)\b/.test(text) ||
+    /__FILE__|(?<!\w)Tap(\.|::)/.test(code) ||
+    PATH_OR_TAP.test(code)
   );
 }
 
-/** A formula that reads other files makes every changed tap file part of it. */
-export function loadsOtherFiles(text: string): boolean {
-  return /(^|[^A-Za-z0-9_])(require_relative|require|load)[\s(]|(^|[^A-Za-z0-9])eval[\s(]|(instance|class|module)_eval|send\s*\(?\s*:(require_relative|require|load)|__dir__|__FILE__|(IO|File)\.(read|binread|open|readlines|foreach)|Pathname/m.test(
-    text,
+/**
+ * A formula that reads other files makes the changed tap files part of it. Read on its code (rubyCode; the raw text when that
+ * fails, which fails closed), never inside a string or a comment: loading Ruby (require, load, autoload, eval, *_eval), reading
+ * a file (IO/File reads, Pathname), and finding files by its own location (dynamicPath). File.dirname and File.expand_path
+ * count only through what they are given (__dir__, __FILE__, a path or tap call). Always on the raw text: send, __send__,
+ * public_send or method( of a load (by symbol, quoted symbol or string). Dir[...] and Dir.glob are not counted: in a formula
+ * they list the build or staging directory (bin.install Dir["*"]); one aimed at the tap needs one of the forms above.
+ */
+export function loadsOtherFiles(text: string, code: string = text): boolean {
+  return (
+    /(?<![\w$@])(require_relative|require|autoload|load)(?=[\s("'%),;]|$)|(?<![\w$@])eval(?=[\s("')]|$)|(instance|class|module)_eval|(IO|File)\.(read|binread|open|readlines|foreach)|Pathname/m.test(
+      code,
+    ) ||
+    dynamicPath(text, code) ||
+    /(__send__|public_send|send|method)\s*\(?\s*:?["']?(require_relative|require|autoload|load|eval|instance_eval|class_eval|module_eval)\b/.test(text)
   );
 }

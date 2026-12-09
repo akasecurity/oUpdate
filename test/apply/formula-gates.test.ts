@@ -1,6 +1,13 @@
 // The deterministic formula gates, ported from the previous updater's helpers.
 import { describe, expect, test } from "bun:test";
-import { artifactKind, formulaDeps, formulaUrls, loadsOtherFiles, supportFilesChanged, urlOrigin } from "../../src/apply/formula-gates.ts";
+import { artifactKind, formulaDeps, formulaUrls, linkTarget, loadsOtherFiles, namedTapFiles, namesFile, otherTapFiles, dynamicPath, portableRuby, rubyCode, supportFilesChanged, urlOrigin } from "../../src/apply/formula-gates.ts";
+import { realRuby } from "./tap-fixture.ts";
+
+const codeOf = async (text: string) => {
+  const c = await rubyCode(text, realRuby);
+  return "code" in c ? c.code : undefined;
+};
+const reads = async (text: string) => loadsOtherFiles(text, await codeOf(text));
 
 const PREBUILT = "https://github.com/example/tool/releases/download/v1.1/tool-darwin-arm64.tar.gz";
 const SOURCE = "https://github.com/example/tool/archive/refs/tags/v1.1.tar.gz";
@@ -76,13 +83,41 @@ describe("artifactKind", () => {
 });
 
 describe("supportFilesChanged", () => {
-  test("formulae, casks and docs are fine; anything else brew may load is named", () => {
+  test("formulae, casks, docs and tooling brew never loads are fine; files brew loads or resolves names with are named", () => {
     expect(
       supportFilesChanged([
         "Formula/tool.rb", "HomebrewFormula/x.rb", "Casks/app.rb", ".github/workflows/ci.yml", "README.md", "docs/a.md", "LICENSE", "LICENSE.txt",
-        "cmd/evil.rb", "tap_migrations.json", "formula_renames.json", "scripts/post.sh", "Aliases/tool", "LICENSE.rb", "",
+        "util/foo.go", "Makefile", ".gitignore", "scripts/post.py", "test/x_test.go", "sub/data.json",
+        "cmd/evil.rb", "cmd/x.sh", "lib/helper.rb", "lib/data.txt", "Library/x.txt", "tap_migrations.json", "formula_renames.json",
+        "audit_exceptions/a.json", "style_exceptions/b.txt", "Aliases/tool", ".brew/x", "sub/thing.rb", "LICENSE.rb", "",
       ]),
-    ).toEqual(["cmd/evil.rb", "tap_migrations.json", "formula_renames.json", "scripts/post.sh", "Aliases/tool", "LICENSE.rb"]);
+    ).toEqual([
+      "cmd/evil.rb", "cmd/x.sh", "lib/helper.rb", "lib/data.txt", "Library/x.txt", "tap_migrations.json", "formula_renames.json",
+      "audit_exceptions/a.json", "style_exceptions/b.txt", "Aliases/tool", ".brew/x", "sub/thing.rb", "LICENSE.rb",
+    ]);
+  });
+  test("tooling alone (util/foo.go and a Makefile) holds nothing", () => {
+    expect(supportFilesChanged(["util/foo.go", "Makefile"])).toEqual([]);
+  });
+  test("matching ignores case (APFS loads CMD/ as cmd/): mixed-case kept paths are named, and so is a .rb in a mixed-case formula directory", () => {
+    expect(supportFilesChanged(["CMD/x.sh", "Aliases/t", "aliases/t", "Lib/x", "sub/Thing.RB", "Tap_Migrations.JSON", "formula/tool.rb", "CASKS/app.rb"])).toEqual([
+      "CMD/x.sh", "Aliases/t", "aliases/t", "Lib/x", "sub/Thing.RB", "Tap_Migrations.JSON", "formula/tool.rb", "CASKS/app.rb",
+    ]);
+  });
+  test("a bare cmd, lib or Aliases (a symlink or a submodule there, as git lists it) is named; a bare Formula is not support", () => {
+    expect(supportFilesChanged(["cmd", "lib", "Aliases", "Library", "cmdx", "libexec/x", "Formula/x.rb"])).toEqual(["cmd", "lib", "Aliases", "Library"]);
+  });
+  test("a file a loadable symlink reaches holds the update; the same file with no such link does not", () => {
+    const changed = ["scripts/x.sh", "tools/a", "Tools/B", "toolsx/c", "util/foo.go"];
+    expect(supportFilesChanged(changed, false, ["scripts/x.sh", "tools"])).toEqual(["scripts/x.sh", "tools/a", "Tools/B"]);
+    expect(supportFilesChanged(changed, false, [])).toEqual([]);
+    expect(supportFilesChanged(changed, false, [""])).toEqual(changed);
+  });
+  test("a changed submodule or link that holds a linked path is reached (vendor holds the root vendor/bin)", () => {
+    expect(supportFilesChanged(["vendor", "vend", "vendor/bin/x"], false, ["vendor/bin"])).toEqual(["vendor", "vendor/bin/x"]);
+  });
+  test("a source-built formula may build this repository: tooling and source files still hold it", () => {
+    expect(supportFilesChanged(["util/foo.go", "Makefile", "README.md", "LICENSE", ".github/x.yml", "Formula/tool.rb"], true)).toEqual(["util/foo.go", "Makefile"]);
   });
 });
 
@@ -91,10 +126,197 @@ describe("loadsOtherFiles", () => {
     `  require_relative "helper"`, `  Kernel.require "json"`, `  load "x.rb"`, `  instance_eval IO.read("#{__FILE__}/../x.rb")`,
     `  LIST = File.readlines(buildpath/"x")`, `  HELPER = Pathname.new("x")`, `  eval "1"`, `  class_eval File.binread(File.dirname(__FILE__)+"/x")`,
     `  module_eval(IO.binread(x))`, `  send(:require, x)`, `  File.foreach("x") { }`, `  p __dir__`,
+    `    system tap.path/"scripts/post.sh"`, `    Tap.fetch("example/tool")`, `    cp HOMEBREW_LIBRARY/"x", prefix`, `    cd path.dirname`,
+    `    x = path.parent/"scripts"`, `  autoload :Helper, "helper"`, `    system "ruby", "-e", "load %(#{path}/../../lib/x.rb)"`,
+    `    Tap::Cask.x`, `    p TAP_DIRECTORY`, `    system "x", tap`, `    s = File.expand_path("../x", __dir__)`,
+    `    system path/"../scripts/post.sh"`, `    system tap&.path/"scripts/post.sh"`, `    system "#{HOMEBREW_REPOSITORY}/Library/Taps/example/homebrew-tool/x.sh"`,
+    `    load"scripts/post"`, `    __send__(:load, "x")`, `    public_send(:require, "x")`, `    p path.realpath`,
+    `    self.tap.path.find { |f| system f if f.extname == ".sh" }`, `    p formula.tap.path`, `    cd self.path.dirname`,
+    `    public_send("load", f)`, `    (HOMEBREW_PREFIX/"Library"/"Taps").glob("*")`, `    system "#{__dir__}/helpers/post.sh"`,
+    `  def caveats\n    <<~EOS\n      don't\n    EOS\n  end\n  require "x"`,
+    `    bin.install @tap.path/"bin/x"`, `    p @path`, `    p ::Tap.fetch("me/t").path`, `    p Formula["me/t/y"].path`,
+    `    p Formulary.factory(n).path`, `    p send(:tap)`, `    m = method(:path)`, `    p instance_variable_get(:@tap)`,
+    `    x.tap(&blk)`, `    x.tap &blk`, `    p Formula["me/t/y"]\n      .path`,
   ]) {
-    test(`reads other files: ${line.trim()}`, () => expect(loadsOtherFiles(`class Tool < Formula\n${line}\nend`)).toBe(true));
+    test(`reads other files: ${line.trim()}`, async () => expect(await reads(`class Tool < Formula\n${line}\nend`)).toBe(true));
   }
-  test("an ordinary formula does not", () => {
-    expect(loadsOtherFiles(`class Tool < Formula\n  url "${PREBUILT}"\n  def install\n    bin.install "tool"\n  end\n  def post_install\n    (var/"tool").mkpath\n  end\nend`)).toBe(false);
+  for (const line of [
+    `    bin.install Dir["*"]`, `    bin.install Dir.glob("bin/*")`, `  homepage "https://tap.example.com"`, `    (buildpath/"x").write "y"`,
+    `    bin.install "load"`, `    inreplace "lib/path.c", "a", "b"`, `    system "./configure", "--load"`, `    system bin/"jq", "eval"`,
+    `  desc "a tap. helper"`, `    s = File.dirname(x)`, `    s = File.expand_path("../x", x)`, `    CoreTap.instance.x`,
+    `    args.tap(&:freeze)`, `    x.tap do |y| y end`, `    x.tap { |y| y }`, `    a = { path: "x" }`, `  # load the tap.path helpers`, `  def caveats\n    <<~EOS\n      To load tool at login, run tap.path's script\n    EOS\n  end`,
+    `    Dir["*"].each { |f| p f.path }`, `    Dir["*"].each { |f| p f\n      .path }`, `    Dir["*"].each { |f| p f&.path }`, `  desc "send tap info"`, `    x.tap &:freeze`,
+  ]) {
+    test(`does not read other files: ${line.trim()}`, async () => expect(await reads(`class Tool < Formula\n${line}\nend`)).toBe(false));
+  }
+  test("an ordinary formula does not", async () => {
+    expect(await reads(`class Tool < Formula\n  url "${PREBUILT}"\n  def install\n    bin.install "tool"\n  end\n  def post_install\n    (var/"tool").mkpath\n  end\nend`)).toBe(false);
+  });
+});
+
+describe("rubyCode and loadsOtherFiles on it", () => {
+  // Reads files without __dir__ or HOMEBREW_* (those are read on the raw text): only code reading sees it.
+  const BODY = `system File.dirname(__FILE__) + "/../scripts/p.sh"`;
+  test.each([
+    ["a character literal quote", `c = ?"; ${BODY}`],
+    ["a character literal single quote", `c = ?'; ${BODY}`],
+    ["a $\" global", `c = $"; ${BODY}`],
+    ["a quote in a regexp", `x =~ /"/ and ${BODY}`],
+    ["a quote in %w", `w = %w(")\n    ${BODY}`],
+    ["a # character literal", `c = ?#; ${BODY}`],
+    ["a # in a regexp", `x =~ /#/ and ${BODY}`],
+    ["a # in %r", `x =~ %r{#} and ${BODY}`],
+    ["a # in %w", `w = %w(#); ${BODY}`],
+    ["a string across lines", `x = "a\n"; ${BODY}`],
+    ["a string with a backslash-newline", `x = "a\\\n"; ${BODY}`],
+    ["an append of a string", `args = []\n    args<<"pre"\n    ${BODY}`],
+    ["a shift by a constant", `n = 1 <<SHIFT\n    ${BODY}`],
+    ["a tap held in a variable", `t = self.tap\n    system "#{t.path}/scripts/p.sh"`],
+    [".path on the next line", `system self.tap\n      .path.to_s + "/scripts/p.sh"`],
+  ])("code after %s is read", async (_, line) => {
+    expect(await reads(`class Tool < Formula\n  def post_install\n    ${line}\n  end\nend`)).toBe(true);
+  });
+  test.each([
+    ["an indented EOS inside a plain heredoc", `    x = <<EOS\n  EOS\n  load it\nEOS`],
+    ["interpolation in a single-quoted heredoc", `    x = <<~'EOS'\n      #{__FILE__} require\n    EOS`],
+    ["=begin/=end", `=begin\nrequire "x"\n=end`],
+    ["a block's local named path", `    Dir["*"].each { |path| bin.install path/"x" }`],
+  ])("no code in %s", async (_, line) => {
+    expect(await reads(`class Tool < Formula\n  def install\n${line}\n  end\nend`)).toBe(false);
+  });
+  test("the data after __END__ is not code", async () => {
+    expect(await reads(`class Tool < Formula\nend\n__END__\nrequire "x"\n`)).toBe(false);
+  });
+  test("blanks string contents, comments and heredoc bodies, keeps interpolation and the byte length", async () => {
+    const text = `a "x#{__FILE__}é" 'z' # c\nb <<~EOS\n  q #{w}\nEOS\nc`;
+    expect(await rubyCode(text, realRuby)).toEqual({ code: `a " #{__FILE__}  " ' '    \nb <<~EOS\n    #{w}\nEOS\nc` });
+  });
+  test("a Ruby that fails, times out, throws or answers short leaves the raw text, and says why: it fails closed", async () => {
+    const text = `class Tool < Formula\n  desc "require x"\nend`;
+    expect(await reads(text)).toBe(false);
+    const fails: [Parameters<typeof rubyCode>[1], string][] = [
+      [async () => ({ rc: 2, out: text }), "Ruby exit 2: Ripper cannot parse the formula"],
+      [async () => ({ rc: 125, out: "" }), "Ruby exit 125: its answer is over the output bound"],
+      [async () => ({ rc: 0, out: text, timedOut: true }), "Ruby timed out"],
+      [async () => ({ rc: 0, out: "" }), "Ruby's answer is not the formula's length"],
+      [async () => ({ rc: 127, out: "", why: "no runnable Ruby at /x" }), "no runnable Ruby at /x"],
+      [async () => Promise.reject(new Error("spawn failed")), "Ruby could not run: spawn failed"],
+      [undefined, "no Ruby"],
+    ];
+    for (const [ruby, why] of fails) {
+      const c = await rubyCode(text, ruby);
+      expect(c).toEqual({ why });
+      expect(loadsOtherFiles(text, "code" in c ? c.code : undefined)).toBe(true);
+    }
+    expect(await rubyCode(`x = "unterminated`, realRuby)).toEqual({ why: "Ruby exit 2: Ripper cannot parse the formula" });
+  });
+  test("__dir__, HOMEBREW_LIBRARY, send(:\"load\") and method(:load) are read on the raw text, even where the code is blank", () => {
+    for (const line of [`  s = '#{__dir__}'`, `  s = 'HOMEBREW_LIBRARY'`, `  send(:"load", f)`, `  method(:load).call(f)`]) {
+      expect([line, loadsOtherFiles(line, " ".repeat(line.length))]).toEqual([line, true]);
+    }
+  });
+});
+
+describe("portableRuby", () => {
+  const BIN = "/opt/brew/Library/Homebrew/vendor/portable-ruby/current/bin/ruby";
+  const stub = (repo: { rc: number; out: string }) => {
+    const calls: string[][] = [];
+    const exec = async (argv: string[], o: { stdin?: string }) => {
+      calls.push(argv);
+      return argv[1] === "--repository" ? repo : { rc: 0, out: o.stdin ?? "" };
+    };
+    return { calls, exec };
+  };
+  test("runs brew's portable Ruby directly, gems off and Ruby settings unset; never brew ruby", async () => {
+    const { calls, exec } = stub({ rc: 0, out: "/opt/brew\n" });
+    const env = { PATH: "/bin", RUBYOPT: "-rx", RUBYLIB: "/l", GEM_HOME: "/g", GEM_PATH: "/p", BUNDLE_GEMFILE: "/G", RUBY_X: "keep" };
+    const r = await portableRuby(exec, "/opt/brew/bin/brew", async (p) => p === BIN, env)("PROG", "text");
+    expect(r).toEqual({ rc: 0, out: "text" });
+    expect(calls).toEqual([
+      ["/opt/brew/bin/brew", "--repository"],
+      ["/usr/bin/env", "-u", "RUBYOPT", "-u", "RUBYLIB", "-u", "GEM_HOME", "-u", "GEM_PATH", "-u", "BUNDLE_GEMFILE", BIN, "--disable-gems", "-e", "PROG"],
+    ]);
+    expect(calls.some((a) => a[0] === "/opt/brew/bin/brew" && a[1] === "ruby")).toBe(false);
+  });
+  test("no Ruby there, or brew --repository failing, runs nothing more and says why", async () => {
+    const a = stub({ rc: 0, out: "/opt/brew\n" });
+    expect(await portableRuby(a.exec, "/opt/brew/bin/brew", async () => false, {})("PROG", "text")).toEqual({ rc: 127, out: "", why: `no runnable Ruby at ${BIN}` });
+    expect(a.calls).toHaveLength(1);
+    const b = stub({ rc: 1, out: "" });
+    expect(await portableRuby(b.exec, "/opt/brew/bin/brew", async () => true, {})("PROG", "text")).toEqual({ rc: 127, out: "", why: "brew --repository failed (rc 1)" });
+    expect(b.calls).toHaveLength(1);
+  });
+});
+
+describe("dynamicPath and the sibling and doc files it lets in", () => {
+  test.each([
+    [`  eval File.read("#{__dir__}/common.rb")`, true],
+    [`  Dir["#{__dir__}/*.rb"].each { |f| require f }`, true],
+    [`  x = File.dirname(__FILE__)`, true],
+    [`  system "ruby", "-e", "load %(#{path}/x.rb)"`, true],
+    [`  CoreTap.instance`, false],
+    [`  Dir["*"].each { |path| bin.install path }`, false],
+    [`  f = ->(path = nil, *tap) { path }`, false],
+    [`  path = 1; p path`, false],
+    [`  f = ->(a = path) { a }`, true],
+    [`  require_relative "helper"`, false],
+  ])("%s → %p", async (line, want) => {
+    const text = `class Tool < Formula\n${line}\nend`;
+    expect(dynamicPath(text, await codeOf(text))).toBe(want);
+  });
+  test("a formula that finds files by its own location reaches every sibling formula and cask; one that does not, only those it names", async () => {
+    const changed = ["Formula/tool.rb", "Formula/common.rb", "Casks/app.rb", "util/foo.go"];
+    for (const line of [`  eval File.read("#{__dir__}/common.rb")`, `  Dir["#{__dir__}/*.rb"].each { |f| require f }`]) {
+      const text = `class Tool < Formula\n${line}\nend`;
+      expect(otherTapFiles(changed, "Formula/tool.rb", text, await codeOf(text))).toEqual(["Formula/common.rb", "Casks/app.rb", "util/foo.go"]);
+    }
+    const plain = `class Tool < Formula\n  CONF = File.read("x")\nend`;
+    expect(otherTapFiles(changed, "Formula/tool.rb", plain, await codeOf(plain))).toEqual(["util/foo.go"]);
+  });
+  test("a doc counts only when its file name is in the formula's text", async () => {
+    const changed = ["README.md", "README", "LICENSE.txt", ".github/ci.yml", "docs/usage.md"];
+    const text = `class Tool < Formula\n  def install\n    doc.install "usage.md"\n    x = File.dirname(buildpath)\n  end\nend`;
+    expect(otherTapFiles(changed, "Formula/tool.rb", text, await codeOf(text))).toEqual(["docs/usage.md"]);
+    expect(loadsOtherFiles(text, await codeOf(text))).toBe(false);
+  });
+});
+
+describe("linkTarget", () => {
+  test.each([
+    ["cmd/brew-x", "../scripts/x.sh", "scripts/x.sh"],
+    ["cmd", "tools", "tools"],
+    ["cmd", "./tools/", "tools"],
+    ["a/b/c", "../../d", "d"],
+    ["cmd", ".", ""],
+    ["cmd", "/usr/local/bin/x", undefined],
+    ["cmd/x", "../../outside", undefined],
+  ] as const)("%s -> %s is %p", (link, target, want) => expect(linkTarget(link, target)).toBe(want));
+  test("a .. after a path that is itself a link cannot be told from text: the whole tap", () => {
+    expect(linkTarget("cmd/x", "../lnk/../s/x.sh", (p) => p === "lnk")).toBe("");
+    expect(linkTarget("cmd/x", "../lnk/../s/x.sh", () => false)).toBe("s/x.sh");
+  });
+});
+
+describe("namesFile, otherTapFiles and namedTapFiles", () => {
+  const text = `class Tool < Formula\n  require_relative "helper"\n  version "1.2"\n  def install\n    bin.install "tool"\n    (bin/"foo").write "x"\n    (etc/"x").mkpath\n  end\n  def post_install\n    load"scripts/post"\n    system "run.sh"\n  end\n  test do\n  end\nend`;
+  test("a file named as a path (a quoted or /-led directory, or a quoted file name with an extension) is named", () => {
+    expect(namesFile(text, "scripts/post.sh")).toBe(true);
+    expect(namesFile(text, "tools/run.sh")).toBe(true);
+    expect(namesFile(`${text}\n# x\nsystem "#{__dir__}/bin/up.sh"`, "bin/up.sh")).toBe(true);
+    expect(namesFile(`system path/"../bin/up.sh"`, "bin/up.sh")).toBe(true);
+  });
+  test("a bare word, another case, or a keg directory (bin/\"foo\", etc/\"x\") is not", () => {
+    for (const f of ["VERSION", "version", "script/test", "bin/install", "bin/foo", "etc/x", "util/foo.go", "rerun.sh", "Scripts/post.sh", "tool"]) expect([f, namesFile(text, f)]).toEqual([f, false]);
+  });
+  test("another formula counts only when a require or load line names it", () => {
+    expect(namesFile(text, "Formula/helper.rb")).toBe(true);
+    expect(namesFile(text, "Formula/helper2.rb")).toBe(false);
+    expect(namesFile(`class Tool < Formula\n  depends_on "helper"\nend`, "Formula/helper.rb")).toBe(false);
+  });
+  test("other tap files leave out the formula itself, formula files it does not require and docs it does not name; non-.rb files in Formula/ stay", () => {
+    const changed = ["Formula/tool.rb", "Formula/helper.rb", "Formula/other.rb", "Casks/app.rb", "Formula/helpers/post.sh", "README.md", "LICENSE", ".github/x.yml", "util/foo.go", ""];
+    const others = otherTapFiles(changed, "Formula/tool.rb", text);
+    expect(others).toEqual(["Formula/helper.rb", "Formula/helpers/post.sh", "util/foo.go"]);
+    expect(namedTapFiles([...others, "scripts/post.sh", "docs/run.sh.md"], text)).toEqual(["Formula/helper.rb", "scripts/post.sh"]);
   });
 });
