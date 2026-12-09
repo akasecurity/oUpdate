@@ -805,6 +805,38 @@ describe("slice 7 review", () => {
     expect(r.calls).toContain("brew cleanup");
   });
 
+  test("containers lane: a configured compose project adds one summary lane, report-only (rc stays 0), read with no pull or start", async () => {
+    // Fails on: the containers lane in finishRun (run-steps.ts): the summary had no containers row, so a stale image was never shown.
+    const ref = "registry.example/team/app-a:1.4.0";
+    const r = await run({ answers: {
+      "docker compose version": { rc: 0, out: "" }, "docker info": { rc: 0, out: "" },
+      "docker compose config --images": { rc: 0, out: `${ref}\n` },
+      [`docker image inspect --format {{.Created}} ${ref}`]: { rc: 0, out: "2020-01-02T03:04:05.000000000Z\n" },
+    } }, { cfg: { containers: { composeDir: "/srv.test/compose", staleImageDays: 21 }, notify: ["send-notice"] } });
+    expect(r.summary.at(-1)).toMatch(/^ {2}containers: STALE image registry\.example\/team\/app-a:1\.4\.0 \d+d old \(created 2020-01-02, limit 21d\)$/);
+    expect(r.summary.slice(0, -1).some((l) => l.includes("containers:"))).toBe(false);
+    expect(r.rc).toBe(0);
+    expect(r.calls.filter((c) => c.startsWith("docker") && /\b(pull|up|down|stop|rm|prune|restart)\b/.test(c))).toEqual([]);
+  });
+  test("containers lane: docker not reachable is a flagged skip in the summary; the run's rc is unchanged", async () => {
+    const r = await run({ answers: { "docker compose version": { rc: 0, out: "" }, "docker info": { rc: 1, out: "" } } }, { cfg: { containers: { composeDir: "/srv.test/compose", staleImageDays: 21 } } });
+    expect(r.summary.at(-1)).toBe("  containers: flag: images not checked, no docker daemon");
+    expect(r.rc).toBe(0);
+  });
+  test("containers lane: a docker call that times out is a flagged skip in the lane only: no failed token, no phase FAILED line, rc unchanged", async () => {
+    // Fails on: the soft exec in containersLane (containers.ts): the run's wrapper recorded timeout:docker as a phase failure.
+    const r = await run({ timeout: ["docker info"], answers: { "docker compose version": { rc: 0, out: "" } } }, { cfg: { containers: { composeDir: "/srv.test/compose", staleImageDays: 21 } } });
+    expect(r.summary.at(-1)).toBe("  containers: flag: images not checked, docker could not run");
+    expect(r.rc).toBe(0);
+    expect(r.text).not.toContain("timeout:docker");
+    expect(r.log.some((l) => /phase (brew|npm) FAILED/.test(l))).toBe(false);
+    expect(r.brew).not.toContain("FAILED");
+  });
+  test("containers lane: not configured means no lane and no docker call", async () => {
+    const r = await run({});
+    expect(r.summary.some((l) => l.includes("containers:"))).toBe(false);
+    expect(r.calls.some((c) => c.startsWith("docker"))).toBe(false);
+  });
   test("8: the end-of-run notice and the unported phases are in the summary", async () => {
     const r = await run({}, { cfg: { notify: ["send-notice"] } });
     expect(r.summary).toContain("  mas:  not checked — the App Store phase is not in oupdate");

@@ -23,6 +23,18 @@ describe("parseApplyConfig", () => {
     expect(parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta").upgradeTimeoutMs).toBe(1200000);
     expect(parseApplyConfig(cfg({ stateDir: "/state.test", upgradeTimeoutMs: 1234 }), "hosta").upgradeTimeoutMs).toBe(1234);
   });
+  test("containers: absent by default; composeDir required, staleImageDays 21 by default, 0 allowed, an unknown key or a bad value an error", () => {
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta").containers).toBeUndefined();
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test", containers: { composeDir: "/srv.test/compose" } }), "hosta").containers).toEqual({ composeDir: "/srv.test/compose", staleImageDays: 21 });
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test", containers: { composeDir: "/srv.test/compose", staleImageDays: 0 } }), "hosta").containers?.staleImageDays).toBe(0);
+    const bad = (c: unknown) => () => parseApplyConfig(cfg({ stateDir: "/state.test", containers: c }), "hosta");
+    expect(bad({})).toThrow("apply.containers.composeDir is required");
+    expect(bad({ composeDir: "rel/dir" })).toThrow("must be an absolute path");
+    expect(bad({ composeDir: "/srv.test/c", staleImageDays: -1 })).toThrow("staleImageDays must be a non-negative integer");
+    expect(bad({ composeDir: "/srv.test/c", staleImageDays: 1.5 })).toThrow("staleImageDays must be a non-negative integer");
+    expect(bad({ composeDir: "/srv.test/c", services: {} })).toThrow("apply.containers: unknown key services");
+    expect(bad("/srv.test/c")).toThrow("apply.containers must be an object");
+  });
   test("claudeCode: the native binary's absolute path", () => {
     expect(parseApplyConfig(cfg({ stateDir: "/state.test", claudeCode: "/opt.test/bin/claude" }), "hosta").claudeCode).toBe("/opt.test/bin/claude");
   });

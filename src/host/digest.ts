@@ -333,6 +333,12 @@ export function renderDigest(a: DigestInput): string {
   // Every lane line, a repeated one too: a hold is never hidden by a later line.
   for (const { lane, text } of run.lanes) readLine(text, lane, o);
   for (const n of new Set(o.unreadable)) if (!heldNames.has(n) && !heldNames.has(n.split("/").at(-1)!)) o.held.push(`${n}: held, the reviewer cannot read the formula; it needs a manual look`);
+  // The containers lane (containers.ts): a stale image or a skipped read waits on the reader; "age unknown" is a note; fresh images need nothing.
+  for (const c of run.containers) {
+    const text = one(c);
+    if (/^STALE |^flag: /.test(text)) o.waiting.push(`containers: ${text}`);
+    else if (/age unknown/.test(text)) o.notes.push(`containers: ${text}`);
+  }
   // A line of the block that is no lane line (a hold text that broke across lines): shown, never dropped.
   for (const l of run.other) o.waiting.push(`unrecognized: ${one(l)}`);
 
