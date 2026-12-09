@@ -13077,9 +13077,9 @@ function stageCommand(words: string[], assigns?: string[]): string[] {
 
 // The command a stage runs past the wrappers the unpiped reader unwraps (WRAP_BINS, WRAPPER_SPEC): the words of the stage from the
 // command on, or the words it was given when what the wrapper runs cannot be told apart as the end of the stage.
-function unwrapEvalStage(ws0: string[], stage: StageWord[]): string[] {
+function unwrapEvalStage(ws0: string[], stage: StageWord[], layers = 8, raw = false): string[] {
   let ws = ws0;
-  for (let guard = 0; guard < 8 && ws.length > 1; guard++) {
+  for (let guard = 0; guard < layers && ws.length > 1; guard++) {
     const bin = runnerName(ws[0]!.replace(/^\\+/, ""));
     let inner: string[] | undefined;
     if (bin === "dotenv") {
@@ -13095,14 +13095,14 @@ function unwrapEvalStage(ws0: string[], stage: StageWord[]): string[] {
       if (ws[i] === "--") i++;
       inner = ws.slice(i);
     } else if (WRAP_BINS.has(bin) || WRAPPER_SPEC[bin]) {
-      const un = unwrapSink(ws).words;
+      const un = unwrapSink(ws, raw).words;
       const own = stripWrapper(ws);
       inner = own && (un.length >= ws.length || own.length < un.length) ? own : un;
     }
     if (!inner || !inner.length || inner.length >= ws.length) break;
     // The words stay a tail of the stage, so each keeps its expansion marks.
     if (inner.some((w, j) => stage[stage.length - inner!.length + j]?.t !== w)) break;
-    ws = stageCommand(inner);
+    ws = raw ? inner : stageCommand(inner);
   }
   return ws;
 }
@@ -13147,13 +13147,31 @@ function bodyEvalsExpansion(text: string, depth: number): boolean {
   if (depth > EVAL_BODY_DEPTH) return /\b(?:node|nodejs|bun)\b/.test(text);
   return shellStages(text).stages.some(stageEvalsExpansion) || nestedEvalsExpansion(text, depth);
 }
+// The env options the stage reader (unwrapSink) skips a value for. It stays this narrow: reading -P or -a's value there would step over a
+// wrapper written after them, which the stage reader holds today.
+const ENV_SINK_VALUE_OPT = /^(?:-[uC]|--unset|--chdir)$/;
+// env's options that take the next word as a value, read by the one-layer wrapper walk: -u NAME and -P PATH
+// (macOS and GNU), -C DIR, --chdir, -a and --argv0 (GNU), also last in a cluster (`-iu NAME`). A value is never an -S word: `env -a -S '...'` reads the
+// -S text, as a reader that does not know -a's value does.
+const ENV_VALUE_OPT = /^(?:-[A-Za-z]*[uCPa]|--unset|--chdir|--argv0)$/;
+const ENV_SPLIT_WORD = /^(?:-S|--split-string)$|^-S.|^--split-string=/;
+function envTakesValue(w: string, next: string | undefined): boolean {
+  return ENV_VALUE_OPT.test(w) && !/S/.test(w.slice(1, -1)) && !(next !== undefined && ENV_SPLIT_WORD.test(next));
+}
 // The text a wrapper outside the shell list runs as a line of its own (the unpiped reader reads it as one): `cross-env-shell [A=1] <line>`, `flock [opts] file -c <line>`
 // (also --command), `env -S <line>` (--split-string). Read from the stage's own words, since stageCommand treats env as a prefix and flock's -c as a flag.
-function wrapperLineText(stage: StageWord[]): string | undefined {
+// Two walks past the wrappers in front: one layer at a time (all layers at once would step over a flock or env -S behind them), and all layers at once
+// (which steps past `command`, `builtin` and an env with no -S that the one-layer step stops at). Both lines are read, so a wrapper stack that either walk reaches holds.
+function wrapperLineTexts(stage: StageWord[]): string[] {
+  const lines = [wrapperLineWalk(stage, true), wrapperLineWalk(stage, false)].filter((t): t is string => t !== undefined);
+  return lines.length === 2 && lines[0] === lines[1] ? [lines[0]!] : lines;
+}
+function wrapperLineWalk(stage: StageWord[], oneLayer: boolean): string | undefined {
   const words = stage.map((w) => w.t);
   let i = 0;
   while (i < words.length && ASSIGN.test(words[i]!)) i++;
-  for (let guard = 0; guard < 8 && i < words.length; guard++) {
+  // Each pass moves i forward, so the walk ends; there is no cap on the number of wrappers.
+  for (let guard = 0; guard <= words.length && i < words.length; guard++) {
     const bin = runnerName(words[i]!.replace(/^\\+/, ""));
     const rest = words.slice(i + 1);
     if (bin === "cross-env-shell") {
@@ -13163,22 +13181,44 @@ function wrapperLineText(stage: StageWord[]): string | undefined {
     }
     if (bin === "flock") {
       for (let k = 0; k < rest.length; k++) {
-        if (/^(?:-c|--command)$/.test(rest[k]!)) return rest[k + 1];
+        // `-c` may be one of several short flags (`-nc`); it takes the command string as its value.
+        if (/^(?:-c|--command|-[A-Za-z]+c)$/.test(rest[k]!)) return rest[k + 1];
         if (rest[k]!.startsWith("--command=")) return rest[k]!.slice(10);
       }
       return undefined;
     }
     if (bin === "env") {
-      for (let k = 0; k < rest.length; k++) {
+      let k = 0;
+      for (; k < rest.length; k++) {
         if (/^(?:-S|--split-string)$/.test(rest[k]!)) return rest[k + 1];
         if (rest[k]!.startsWith("--split-string=")) return rest[k]!.slice(15);
         if (/^-S./.test(rest[k]!)) return rest[k]!.slice(2);
-        if (!rest[k]!.startsWith("-") && !ASSIGN.test(rest[k]!)) break;
+        // An option that takes its value as the next word (`-u NAME`, `-C DIR`): the value is no command word. The one-layer walk reads every
+        // value option; the all-layers walk reads env as the stage reader does (only -u and -C take a value), so a word after -P or -a that
+        // is a wrapper (`env -P cross-env-shell ...`) is still read as the command by one of the two walks.
+        if (oneLayer ? envTakesValue(rest[k]!, rest[k + 1]) : ENV_SINK_VALUE_OPT.test(rest[k]!)) {
+          k++;
+          continue;
+        }
+        if (rest[k]!.startsWith("-") || ASSIGN.test(rest[k]!)) continue;
+        break;
       }
-      return undefined;
+      // No -S: env runs the command word that follows its options and assignments (`env FOO=1 cross-env-shell ...`), which may be a wrapper in turn.
+      if (k >= rest.length) return undefined;
+      i += 1 + k;
+      continue;
+    }
+    // `command [-p]` and `builtin` run the word after them (`command -v` and `-V` only name it).
+    if (bin === "command" || bin === "builtin") {
+      let k = 0;
+      while (k < rest.length && /^-p+$/.test(rest[k]!)) k++;
+      if (rest[k] === "--") k++;
+      if (k >= rest.length || rest[k]!.startsWith("-")) return undefined;
+      i += 1 + k;
+      continue;
     }
     // Another wrapper in front: step past it with the unwrapping the stage reader does.
-    const next = unwrapEvalStage(words.slice(i), stage);
+    const next = oneLayer ? unwrapEvalStage(words.slice(i), stage, 1, true) : unwrapEvalStage(words.slice(i), stage);
     if (next.length >= words.length - i || !next.length) return undefined;
     i = words.length - next.length;
   }
@@ -13187,8 +13227,7 @@ function wrapperLineText(stage: StageWord[]): string | undefined {
 function nestedEvalsExpansion(text: string, depth = 0): boolean {
   const { stages, bodies } = shellStages(text);
   for (const stage of stages) {
-    const line = wrapperLineText(stage);
-    if (line !== undefined && bodyEvalsExpansion(line, depth + 1)) return true;
+    if (wrapperLineTexts(stage).some((line) => bodyEvalsExpansion(line, depth + 1))) return true;
     // The command past the wrappers the top-level check unwraps (xargs, cross-env, setsid, doas, flock, busybox, ...).
     const ws = unwrapEvalStage(stageCommand(stage.map((w) => w.t)), stage);
     if (!ws.length || !SHELL_NAME.test(foldedBin(ws[0]!))) continue;
@@ -16062,14 +16101,18 @@ function spaceRedirects(t: string): string {
   return out;
 }
 
-function unwrapSink(w0: string[]): { words: string[]; xargs: boolean; lead: string } {
+function unwrapSink(w0: string[], once = false): { words: string[]; xargs: boolean; lead: string } {
   let w = w0;
   let i = 0;
   let xargs = false;
+  let layer = false;
   for (let guard = 0; i < w.length && guard < 64; guard++) {
+    // `once`: stop after one wrapper, so the words behind it stay as they are written (an `env -S` string is not split).
+    if (once && layer && !ASSIGN.test(w[i]!)) break;
     const n = runnerName(w[i]!.replace(/^\\+/, ""));
     if (ASSIGN.test(w[i]!)) i++;
     else if (WRAPPERS.has(n) || n === "busybox") {
+      layer = true;
       i++;
       while (i < w.length && (w[i]!.startsWith("-") || ASSIGN.test(w[i]!))) {
         // `env -S 'sh -s'` splits its string into the command: the string's words come next.
@@ -16080,13 +16123,15 @@ function unwrapSink(w0: string[]): { words: string[]; xargs: boolean; lead: stri
           i = 0;
           break;
         }
-        i += n === "env" && /^(?:-[uC]|--unset|--chdir)$/.test(w[i]!) ? 2 : 1;
+        i += n === "env" && ENV_SINK_VALUE_OPT.test(w[i]!) ? 2 : 1;
       }
     } else if (n === "sudo" || n === "doas") {
+      layer = true;
       i++;
       while (i < w.length && w[i]!.startsWith("-")) i += /^-[ughpCDRTU]$/.test(w[i]!) ? 2 : 1;
     } else if (n === "xargs") {
       xargs = true;
+      layer = true;
       i++;
       while (i < w.length && w[i]!.startsWith("-")) i += /^-[IiLnPsdEaJ]$/.test(w[i]!) ? 2 : 1;
     } else break;
@@ -16097,7 +16142,7 @@ function unwrapSink(w0: string[]): { words: string[]; xargs: boolean; lead: stri
   // first shell or interpreter word after it: unless the first word is itself one or a known plain command, the
   // sink is read from that word on.
   const first = runnerName((ws[0] ?? "").replace(/^\\+/, ""));
-  if (ws.length > 0 && !SINK_WORD.test(first) && !PLAIN_CMDS.has(first)) {
+  if (!once && ws.length > 0 && !SINK_WORD.test(first) && !PLAIN_CMDS.has(first)) {
     const at = ws.findIndex((t, q) => q > 0 && SINK_WORD.test(runnerName(t.replace(/^\\+/, ""))));
     if (at > 0) ws = ws.slice(at);
   }
