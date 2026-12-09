@@ -18,7 +18,8 @@ interface Fake {
   dirs?: string[];
   files?: string[];
   plists?: Record<string, string[]>;
-  ps?: Record<string, { comm?: string; command?: string; ppid?: string }>;
+  /** uid: `ps -o uid=` (default "501", the fake run's own). */
+  ps?: Record<string, { comm?: string; command?: string; ppid?: string; uid?: string }>;
   rc?: Record<string, number>; // exit code for a command line (default 0)
   out?: Record<string, string>;
   timeout?: readonly string[]; // command lines that time out
@@ -56,7 +57,7 @@ function fakeEnv(f: Fake) {
     }
     if (argv[0] === "ps") {
       const p = f.ps?.[argv[4]!] ?? {};
-      const v = argv[2] === "comm=" ? p.comm : argv[2] === "command=" ? p.command : p.ppid;
+      const v = argv[2] === "comm=" ? p.comm : argv[2] === "command=" ? p.command : argv[2] === "uid=" ? (p.uid ?? "501") : p.ppid;
       return { rc: v === undefined ? 1 : 0, out: v === undefined ? "" : `${v}\n`, err: "" };
     }
     if (line === "brew --cellar") return { rc: 0, out: `${CELLAR}\n`, err: "" };
@@ -448,6 +449,8 @@ describe("staleKegCheck: restart", () => {
     const { o, notices } = opts();
     const v = await staleKegCheck(env, o);
     expect(v.log).toContain("    cannot restart unattended — run: sudo launchctl kickstart -k system/sh.brew.redis");
+    // Fails on kegs.ts' second line after "cannot restart unattended" (dropped: only the manual sudo line is named).
+    expect(v.log).toContain('    to restart it unattended: an apply.staleOwners entry {"match": "sh.brew.redis", "restart": ["/usr/bin/sudo", "-n", "<root restart helper>", ...]} (a helper sudo lets this user run without a password)');
     expect(v.note).toBe("STALE KEG: redis still running from a deleted keg");
     expect(v.note).toMatch(TROUBLE_RE);
     expect(notices[0]).toContain("Needs an operator: redis(system/sh.brew.redis)");
@@ -1315,7 +1318,7 @@ describe("staleKegCheck: stale owners, job runner jobs and orphans", () => {
     expect(queued).toEqual([]);
     expect(calls.some((c) => c.includes("kickstart"))).toBe(false);
     expect(v.log).toContain("    org.example.serving.bun matched by plist name, but launchd does not run pid 20 under it — reported as an orphan");
-    expect(v.note).toBe("STALE KEG: bun(orphans 1: pid 20) still running from a deleted keg");
+    expect(v.note).toBe("STALE KEG: bun(orphans 1: pid 20, add a staleOwners command entry) still running from a deleted keg");
   });
   test("dry run: says it would queue, queues nothing", async () => {
     const { env, calls } = fakeEnv({ lsof: [stale("20")], ps: { "20": { comm: "bun", ppid: "1" } }, out: { [GUI]: rows("gui/501", ["20", "org.example.serving"]) } });
@@ -1361,8 +1364,115 @@ describe("staleKegCheck: stale owners, job runner jobs and orphans", () => {
     const { o, notices } = opts();
     const v = await staleKegCheck(env, o);
     expect(calls.some((c) => c.includes("kickstart"))).toBe(false);
-    expect(v.note).toBe("STALE KEG: bun(orphans 2: pid 20 25) still running from a deleted keg");
+    expect(v.note).toBe("STALE KEG: bun(orphans 2: pid 20 25, add a staleOwners command entry) still running from a deleted keg");
     expect(notices[0]).toContain("bun(no label found)");
+  });
+  const VM = "/brew/bin/vmctl hostagent --pidfile /home.test/.vm/default/ha.pid default";
+  const VM_OWNER = { command: "/brew/bin/vmctl hostagent *", restart: ["/brew/bin/vm", "restart"] };
+  test("an orphan a staleOwners command glob matches is queued for the waiter by that glob, never kickstarted, not an orphan", async () => {
+    // Fails on kegs.ts `if (await queueOrphan(h, cmd)) return;` (dropped: reported as an orphan, nothing queued).
+    const { env, calls } = fakeEnv({ lsof: [stale("20")], ps: { "20": { comm: "vmctl", command: VM, ppid: "1" } }, out: { [GUI]: rows("gui/501"), [PRINT]: rows("system") } });
+    const { o, queued } = queueOpts({ staleOwners: [VM_OWNER] });
+    const v = await staleKegCheck(env, o);
+    expect(calls.some((c) => c.includes("kickstart"))).toBe(false);
+    expect(queued).toEqual([[{ label: VM_OWNER.command, target: `command/20/${VM_OWNER.command}`, command: VM_OWNER.command, pid: "20", keg: KEG, restart: VM_OWNER.restart }]]);
+    expect(v.log).toContain(`    bun: pid 20 matches staleOwners command ${VM_OWNER.command} — queued for an idle restart`);
+    expect(v.note).toStartWith("STALE KEG: bun(waiting for idle restart 1) still running from a deleted keg");
+    expect(v.unresolved.size).toBe(0);
+  });
+  test("two orphans one command glob matches are a job each, so each is health-checked on its own", async () => {
+    // Fails on kegs.ts queueOrphan's `command/${h.pid}/${glob}` target (the pid dropped: the second pid shares the first's job, its health never checked).
+    const lsof = [stale("20"), stale("25")].join("\n");
+    const { env } = fakeEnv({ lsof: [lsof], ps: { "20": { comm: "vmctl", command: VM, ppid: "1" }, "25": { comm: "vmctl", command: `${VM} --net`, ppid: "1" } }, out: { [GUI]: rows("gui/501"), [PRINT]: rows("system") } });
+    const { o, queued } = queueOpts({ staleOwners: [VM_OWNER] });
+    await staleKegCheck(env, o);
+    expect(queued[0]?.map((q) => [q.pid, q.target])).toEqual([["20", `command/20/${VM_OWNER.command}`], ["25", `command/25/${VM_OWNER.command}`]]);
+  });
+  test("one pid on two deleted kegs is one job: the second keg shares it", async () => {
+    // Fails on kegs.ts queueOrphan's `const earlier = commandQueued.get(target)` (ignored: the same pid's argv queued twice).
+    const lsof = [stale("20"), lsofLine("20", `${CELLAR}/libz/1.0_old/lib/libz.dylib`)].join("\n");
+    const { env } = fakeEnv({ lsof: [lsof], ps: { "20": { comm: "vmctl", command: VM, ppid: "1" } }, out: { [GUI]: rows("gui/501"), [PRINT]: rows("system") } });
+    const { o, queued } = queueOpts({ staleOwners: [VM_OWNER] });
+    const v = await staleKegCheck(env, o);
+    expect(queued[0]?.map((q) => q.pid)).toEqual(["20"]);
+    expect(v.log).toContain(`    pid 20 matches staleOwners command ${VM_OWNER.command}: its job was already queued for an idle restart this run`);
+  });
+  test("a matching orphan that runs as another user is never queued: reported as an orphan", async () => {
+    // Fails on kegs.ts queueOrphan's `uid !== String(env.uid)` (dropped: a root process's command line, which it sets itself, runs the argv).
+    const { env } = fakeEnv({ lsof: [stale("20")], ps: { "20": { comm: "vmctl", command: VM, ppid: "1", uid: "0" } }, out: { [GUI]: rows("gui/501"), [PRINT]: rows("system") } });
+    const { o, queued } = queueOpts({ staleOwners: [VM_OWNER] });
+    const v = await staleKegCheck(env, o);
+    expect(queued).toEqual([]);
+    expect(v.log).toContain(`    pid 20 matches staleOwners command ${VM_OWNER.command}, but runs as uid 0, not this run's uid 501 — not queued`);
+    expect(v.note).toBe("STALE KEG: bun(orphans 1: pid 20, add a staleOwners command entry) still running from a deleted keg");
+  });
+  test("a matching orphan whose executable is not a file of a deleted keg is never queued (argv[0] is the process's own to set)", async () => {
+    // Fails on kegs.ts queueOrphan's `kegOfExe !== h.keg && !isRetired(kegOfExe) && (await env.isDir(kegOfExe))` (dropped: a live binary that only maps the keg runs the argv).
+    const lsof = [lsofLine("20", `${CELLAR}/other/2.0/bin/other`), lsofLine("20", `${CELLAR}/bun/1.0_old/lib/libbun.dylib`)].join("\n");
+    const { env } = fakeEnv({ lsof: [lsof], dirs: [`${CELLAR}/other/2.0`], ps: { "20": { comm: "vmctl", command: VM, ppid: "1" } }, out: { [GUI]: rows("gui/501"), [PRINT]: rows("system") } });
+    const { o, queued } = queueOpts({ staleOwners: [VM_OWNER] });
+    const v = await staleKegCheck(env, o);
+    expect(queued).toEqual([]);
+    expect(v.log).toContain(`    pid 20 matches staleOwners command ${VM_OWNER.command}, but its executable ${CELLAR}/other/2.0/bin/other is not a file of a deleted keg — not queued`);
+    // Its executable outside the cellar: the same.
+    // Fails on kegs.ts queueOrphan's `!kegOfExe` (dropped: a binary outside the cellar runs the argv).
+    const out = fakeEnv({ lsof: [[lsofLine("20", "/usr/local/bin/vmctl"), lsofLine("20", `${CELLAR}/bun/1.0_old/lib/libbun.dylib`)].join("\n")], ps: { "20": { comm: "vmctl", command: VM, ppid: "1" } }, out: { [GUI]: rows("gui/501"), [PRINT]: rows("system") } });
+    const q2 = queueOpts({ staleOwners: [VM_OWNER] });
+    await staleKegCheck(out.env, q2.o);
+    expect(q2.queued).toEqual([]);
+  });
+  test("a matching orphan running a deleted keg's binary while it holds another deleted keg is queued", async () => {
+    const lsof = [lsofLine("20", `${CELLAR}/vmctl/1.0_old/bin/vmctl`), lsofLine("20", `${CELLAR}/bun/1.0_old/lib/libbun.dylib`)].join("\n");
+    const { env } = fakeEnv({ lsof: [lsof], ps: { "20": { comm: "vmctl", command: VM, ppid: "1" } }, out: { [GUI]: rows("gui/501"), [PRINT]: rows("system") } });
+    const { o, queued } = queueOpts({ staleOwners: [VM_OWNER] });
+    await staleKegCheck(env, o);
+    expect(queued[0]?.map((q) => q.pid)).toEqual(["20"]);
+  });
+  test("an orphan whose plist-name label launchd runs under another pid is queued by a matching command glob", async () => {
+    // Fails on kegs.ts `if (await queueOrphan(h, cmd)) return;` in the unproven-plist branch (dropped: reported as an orphan, nothing queued).
+    const { env } = fakeEnv({
+      lsof: [stale("20")], ps: { "20": { comm: "vmctl", command: VM, ppid: "1" } }, plists: { "/Library/LaunchDaemons": ["org.example.serving.bun.plist"] },
+      out: { "launchctl print system/org.example.serving.bun": "system/org.example.serving.bun = {\n\tstate = running\n\tpid = 31\n}\n" },
+    });
+    const { o, queued } = queueOpts({ staleOwners: [VM_OWNER] });
+    const v = await staleKegCheck(env, o);
+    expect(queued[0]?.map((q) => q.target)).toEqual([`command/20/${VM_OWNER.command}`]);
+    expect(v.log).not.toContain("    org.example.serving.bun matched by plist name, but launchd does not run pid 20 under it — reported as an orphan");
+  });
+  test("a matching orphan in a dry run is said, not queued; a glob the waiter reported busy is counted busy", async () => {
+    // Fails on kegs.ts queueOrphan's `else if (o.dryRun)` (dropped: a dry run queues the argv).
+    const dry = fakeEnv({ lsof: [stale("20")], ps: { "20": { comm: "vmctl", command: VM, ppid: "1" } }, out: { [GUI]: rows("gui/501"), [PRINT]: rows("system") } });
+    const d = queueOpts({ staleOwners: [VM_OWNER], dryRun: true });
+    const dv = await staleKegCheck(dry.env, d.o);
+    expect(d.queued).toEqual([]);
+    expect(dv.log).toContain(`    dry-run: would queue pid 20 (staleOwners command ${VM_OWNER.command}) for an idle restart`);
+    // Fails on kegs.ts queueOrphan's `o.ownerBusy?.has(glob) ? "busy"` (dropped: always waiting).
+    const busy = fakeEnv({ lsof: [stale("20")], ps: { "20": { comm: "vmctl", command: VM, ppid: "1" } }, out: { [GUI]: rows("gui/501"), [PRINT]: rows("system") } });
+    const b = queueOpts({ staleOwners: [VM_OWNER], ownerBusy: new Set([VM_OWNER.command]) });
+    const bv = await staleKegCheck(busy.env, b.o);
+    expect(bv.note).toStartWith("STALE KEG: bun(held busy 1) still running");
+  });
+  test("an orphan the command glob does not match stays an orphan, and its log names the config that clears it", async () => {
+    const { env } = fakeEnv({ lsof: [stale("20")], ps: { "20": { comm: "bun", command: "bun serve.ts --port 4000", ppid: "1" } }, out: { [GUI]: rows("gui/501"), [PRINT]: rows("system") } });
+    const { o, queued } = queueOpts({ staleOwners: [VM_OWNER] });
+    const v = await staleKegCheck(env, o);
+    expect(queued).toEqual([]);
+    expect(v.note).toBe("STALE KEG: bun(orphans 1: pid 20, add a staleOwners command entry) still running from a deleted keg");
+    expect(v.log).toContain('    to restart it at an idle moment: an apply.staleOwners entry {"command": "<glob of its command line>", "restart": ["/abs/argv", ...]}');
+  });
+  test("a command glob the waiter failed earlier is not queued again: FAILED", async () => {
+    const { env } = fakeEnv({ lsof: [stale("20")], ps: { "20": { comm: "vmctl", command: VM, ppid: "1" } }, out: { [GUI]: rows("gui/501"), [PRINT]: rows("system") } });
+    const { o, queued } = queueOpts({ staleOwners: [VM_OWNER], ownerFailed: new Set([VM_OWNER.command]) });
+    const v = await staleKegCheck(env, o);
+    expect(queued).toEqual([]);
+    expect(v.note).toStartWith("STALE KEG: bun(FAILED 1) still running");
+  });
+  test("a launchd job's label is never matched by a command glob: only an orphan is", async () => {
+    // Fails on owner-waiter.ts matchOwner's `o.match !== undefined` (dropped: a command entry's undefined glob throws).
+    const { env } = fakeEnv({ lsof: [stale("20")], ps: { "20": { comm: "vmctl", command: VM, ppid: "1" } }, out: { [GUI]: rows("gui/501", ["20", "org.example.plain"]) } });
+    const { o, queued } = queueOpts({ staleOwners: [VM_OWNER] });
+    await staleKegCheck(env, o);
+    expect(queued).toEqual([]);
   });
   test("line-493 masking gone: one package's every outcome is counted, left-to-owner no longer hides the rest", async () => {
     // Mutant caught: the first special outcome (left to its owner) named alone, the queued, restarted and job pids dropped.
@@ -1377,7 +1487,7 @@ describe("staleKegCheck: stale owners, job runner jobs and orphans", () => {
     });
     const { o } = queueOpts({ labelRestart: { "org.example.owned": "skip" } });
     const v = await staleKegCheck(env, o);
-    expect(v.note).toStartWith("STALE KEG: bun(restarted 1, waiting for idle restart 1, runner jobs on old keg 1: job-c-3 (pid 23), orphans 1: pid 25, restart left to its owner) still running from a deleted keg");
+    expect(v.note).toStartWith("STALE KEG: bun(restarted 1, waiting for idle restart 1, runner jobs on old keg 1: job-c-3 (pid 23), orphans 1: pid 25, add a staleOwners command entry, restart left to its owner) still running from a deleted keg");
     // No ";" inside the package's outcomes: the summary parser splits the brew line there.
     expect(v.note.split("still running")[0]).not.toContain(";");
   });
@@ -1479,6 +1589,87 @@ describe("linkageCheck", () => {
     expect(v.note).toMatch(TROUBLE_RE);
     expect(v.log.join("\n")).toContain("libaws-c-s3.1.2.dylib");
     expect(notices).toHaveLength(1);
+  });
+  // brew linkage --test exits 1 when a formula links a library its formula does not declare (git linking curl): nothing is broken.
+  const UNDECLARED = "==> Checking ca-certificates linkage\n==> Checking curl linkage\n==> Checking git linkage\nUndeclared dependencies with linkage:\n  curl\n==> Checking zstd linkage\n";
+  const ALL = "brew linkage --test ca-certificates curl git zstd";
+  test("undeclared dependencies only: named in a note, not LINKAGE FAILED, nothing to reinstall, no notice", async () => {
+    // Fails on kegs.ts `if (undeclaredOnly(found, r))` (dropped, the unparsed LINKAGE FAILED comes back) and on linkageFindings' undeclared item branch.
+    const { env } = fakeEnv({ out: { "brew list --formula": "ca-certificates\ncurl\ngit\nzstd\n", [ALL]: UNDECLARED }, rc: { [ALL]: 1 } });
+    const { o, notices } = opts();
+    const v = await linkageCheck(env, o);
+    expect(v.note).toBe("");
+    expect(v.bad).toEqual([]);
+    expect(v.undeclared).toBe("linkage: undeclared dependencies, not broken (formula metadata, a reinstall does not change it): git links curl");
+    expect(v.undeclared).not.toMatch(TROUBLE_RE);
+    expect(v.log.join("\n")).toContain("    Undeclared dependencies with linkage:");
+    expect(notices).toEqual([]);
+  });
+  test("a broken formula beside an undeclared one: only the broken one is LINKAGE FAILED, the other is named apart", async () => {
+    const out = `==> Checking awscli linkage\nMissing libraries:\n  /brew/opt/aws-c-s3/lib/libaws-c-s3.1.2.dylib\n${UNDECLARED}`;
+    const line = "brew linkage --test awscli ca-certificates curl git zstd";
+    const { env } = fakeEnv({ out: { "brew list --formula": "awscli\nca-certificates\ncurl\ngit\nzstd\n", [line]: out }, rc: { [line]: 1 } });
+    const { o, notices } = opts();
+    const v = await linkageCheck(env, o);
+    expect(v.note).toBe("LINKAGE FAILED: awscli; fix: brew reinstall --build-from-source <formula>");
+    expect(v.bad).toEqual(["awscli"]);
+    expect(v.undeclared).toEndWith(": git links curl");
+    expect(notices).toHaveLength(1);
+  });
+  test("another section brew failed beside the undeclared one is still the unparsed LINKAGE FAILED", async () => {
+    // Fails on kegs.ts `!found.other.length` (dropped: the conflict would read as nothing broken).
+    const out = `${UNDECLARED}==> Checking zz linkage\nConflicting libraries:\n  libssl.3.dylib (openssl@3)\n`;
+    const line = "brew linkage --test ca-certificates curl git zstd zz";
+    const { env } = fakeEnv({ out: { "brew list --formula": "ca-certificates\ncurl\ngit\nzstd\nzz\n", [line]: out }, rc: { [line]: 1 } });
+    const v = await linkageCheck(env, opts().o);
+    expect(v.note).toBe("LINKAGE FAILED: brew linkage --test (unparsed, see log); fix: brew reinstall --build-from-source <formula>");
+    expect(v.undeclared).toEndWith(": git links curl");
+  });
+  const UNPARSED = "LINKAGE FAILED: brew linkage --test (unparsed, see log); fix: brew reinstall --build-from-source <formula>";
+  const undeclaredRun = async (out: string, r: Partial<{ rc: number; timedOut: boolean; truncated: true }> = {}) => {
+    const f = fakeEnv({ out: { "brew list --formula": "ca-certificates\ncurl\ngit\nzstd\n" } });
+    const exec = f.env.exec;
+    f.env.exec = async (argv, o) => (argv.join(" ") === ALL ? { rc: 1, out, err: "", ...r } : exec(argv, o));
+    const { o, notices } = opts();
+    return { v: await linkageCheck(f.env, o), notices };
+  };
+  test("an Error line beside an undeclared section is the unparsed LINKAGE FAILED, never undeclared-only", async () => {
+    // Fails on kegs.ts undeclaredOnly's `!found.unparsed.length` (dropped: brew's error reads as formula metadata, no notice).
+    const { v, notices } = await undeclaredRun(`Error: Failed to read Mach-O binary: /x\n${UNDECLARED}`);
+    expect(v.note).toBe(UNPARSED);
+    expect(v.log).toContain("    Error: Failed to read Mach-O binary: /x");
+    expect(notices).toHaveLength(1);
+    // An item under no section is unplaced too.
+    // Fails on linkageFindings' `else if (!section) unparsed.push(line)` (dropped: a stray item is skipped).
+    expect((await undeclaredRun(`  libstray.dylib\n${UNDECLARED}`)).v.note).toBe(UNPARSED);
+  });
+  test("a timed-out, cut or signalled linkage test after an undeclared section is a failure: the formulae after it were never tested", async () => {
+    // Fails on kegs.ts undeclaredOnly's `!r.timedOut` (dropped: a test that ran out of time passes as undeclared-only).
+    expect((await undeclaredRun(UNDECLARED, { timedOut: true })).v.note).toBe(UNPARSED);
+    // Fails on undeclaredOnly's `!r.truncated` (dropped).
+    expect((await undeclaredRun(UNDECLARED, { truncated: true })).v.note).toBe(UNPARSED);
+    // Fails on undeclaredOnly's `r.rc === 1` (widened to any failure: a signal's exit reads as undeclared-only).
+    expect((await undeclaredRun(UNDECLARED, { rc: 143 })).v.note).toBe(UNPARSED);
+  });
+  test("a section before any ==> Checking line names no formula: never read as undeclared-only", async () => {
+    // Fails on kegs.ts linkageFindings' `if (!f) unparsed.push(line)` (dropped: its missing library belongs to no formula and the run passes as undeclared-only).
+    const { v, notices } = await undeclaredRun(`Missing libraries:\n  /brew/opt/x/lib/libx.dylib\n${UNDECLARED}`);
+    expect(v.note).toBe(UNPARSED);
+    expect(v.log).toContain("    Missing libraries:");
+    expect(notices).toHaveLength(1);
+  });
+  test("a section label with trailing spaces is still read: a missing library is never \"not broken\"", async () => {
+    // Fails on linkageFindings' `raw.trimEnd()` (dropped: "Missing libraries: " is no section, its item unplaced or lost).
+    const { v } = await undeclaredRun(`==> Checking curl linkage\nMissing libraries:  \n  /brew/opt/x/lib/libx.dylib\n${UNDECLARED}`);
+    expect(v.note).toBe("LINKAGE FAILED: curl; fix: brew reinstall --build-from-source <formula>");
+    expect(v.bad).toEqual(["curl"]);
+  });
+  test("an exit 1 with no section brew prints is still the unparsed LINKAGE FAILED", async () => {
+    const line = "brew linkage --test zstd";
+    const { env } = fakeEnv({ out: { "brew list --formula": "zstd\n", [line]: "Error: something went wrong\n" }, rc: { [line]: 1 } });
+    const v = await linkageCheck(env, opts().o);
+    expect(v.note).toBe("LINKAGE FAILED: brew linkage --test (unparsed, see log); fix: brew reinstall --build-from-source <formula>");
+    expect(v.undeclared).toBe("");
   });
   test("all clean → no note, no notice", async () => {
     const { env } = fakeEnv({ out: { "brew list --formula": "zstd\n" } });

@@ -273,6 +273,14 @@ describe("renderDigest: summary parts", () => {
     expect(unknown).toContain("Nothing waits on you.");
   });
 
+  test("an undeclared linkage dependency is a note, never waiting on you", () => {
+    // Fails on digest.ts' `linkage: undeclared dependencies` part (dropped: "unrecognized" under Waiting on you).
+    const text = digest("=== studio summary ===\n  brew: upgraded: redis; linkage: undeclared dependencies, not broken (formula metadata, a reinstall does not change it): git links curl, foo links bar baz\n");
+    expect(section(text, "Notes")).toBe("- linkage: git links curl, foo links bar baz (undeclared in the formula, nothing broken; no action)");
+    expect(text).not.toContain("Waiting on you\n-");
+    expect(text).not.toContain("unrecognized");
+  });
+
   test("stale-keg and linkage notes land where they belong", () => {
     const text = digest(
       "=== studio summary ===\n  brew: upgraded: redis; STALE KEG: postgres(restarted 1, FAILED 1) still running from a deleted keg; restarted onto new keg: redis valkey; STALE KEG: svc handed to waiter (homebrew.mxcl.svc); STALE KEG: pg not handed to waiter (homebrew.mxcl.pg): oupdate is stopping [postgres(3 runs, since 2026-10-30) ]; LINKAGE CHECK FAILED: brew list --formula failed, linkage not checked\n",

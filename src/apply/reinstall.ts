@@ -17,7 +17,7 @@
 // the note: it says so. A dry run reinstalls nothing and says what it would do.
 
 import { LOG_ONLY } from "./exec.ts";
-import { linkageBroken } from "./kegs.ts";
+import { linkageFindings, undeclaredOnly } from "./kegs.ts";
 import { key, pinFilter } from "./pins.ts";
 import { findCheck } from "./release-checks.ts";
 import { DECLARED_DEPS, holdRunningBun, last, PhaseTimeout, PKG_NAME, uniq, words, type RunCtx } from "./run-ctx.ts";
@@ -127,9 +127,12 @@ export async function linkageRepair(rt: RunCtx, bad: string[], note: string): Pr
       if (done.length) {
         // The linkage test again, for the names that were reinstalled only; only what it names is still broken.
         const again = await x([cfg.brew, "linkage", "--test", ...done], { env: { HOMEBREW_DEV_CMD_RUN: "1" } });
-        const named = linkageBroken(`${again.out}${again.err}`).filter((n) => done.includes(n));
+        // brew prints no "==> Checking" line when it tests one formula: that one is named.
+        const found = linkageFindings(`${again.out}${again.err}`, done.length === 1 ? done[0] : "");
+        const named = found.broken.filter((n) => done.includes(n));
         if (opts.isStopping?.() || again.rc >= 128) problem = "linkage repair interrupted";
-        else if (again.rc === 0) repaired.push(...done);
+        // Exit 1 for undeclared dependencies only is formula metadata, not a broken link: repaired.
+        else if (again.rc === 0 || undeclaredOnly(found, again)) repaired.push(...done);
         else if (named.length) {
           stillBroken = named;
           repaired.push(...done.filter((n) => !named.includes(n)));

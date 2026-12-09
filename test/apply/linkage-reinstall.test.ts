@@ -42,6 +42,36 @@ describe("linkage then reinstall (OUP-326)", () => {
     expect(r.rc).toBe(0);
     expect(r.lastRun).toMatchObject({ ok: true, failed: [], linkage: "linkage repaired by reinstall: good-a" });
   });
+  const UNDECLARED = (n: string, lib: string) => `==> Checking ${n} linkage\nUndeclared dependencies with linkage:\n  ${lib}\n`;
+  test("undeclared dependencies only: nothing is reinstalled, the run is ok, its note names the formula and library", async () => {
+    // Fails on run.ts `[..., l.undeclared].filter(Boolean)` (dropped: the note is lost) and on kegs.ts' undeclared-only return.
+    const r = await run({ names: ["curl", "git"], linkage: [UNDECLARED("git", "curl")] });
+    expect(reinstalls(r.calls)).toEqual([]);
+    expect(r.rc).toBe(0);
+    expect(r.lastRun).toMatchObject({ ok: true, failed: [], linkage: "linkage: undeclared dependencies, not broken (formula metadata, a reinstall does not change it): git links curl" });
+  });
+  test("a broken formula beside an undeclared one: the broken one is reinstalled and the undeclared one is named after it", async () => {
+    const r = await run({ names: ["a", "git"], linkage: [`${BAD("a")}${UNDECLARED("git", "curl")}`, ""] });
+    expect(reinstalls(r.calls)).toEqual([REINSTALL("a")]);
+    expect(r.lastRun.linkage).toBe("linkage repaired by reinstall: a; linkage: undeclared dependencies, not broken (formula metadata, a reinstall does not change it): git links curl");
+  });
+  test("the second test of one formula (brew prints no Checking line) naming only an undeclared dependency: repaired", async () => {
+    // Fails on reinstall.ts' undeclared-only `repaired.push(...done)` branch (dropped: "linkage test failed, names unknown").
+    const r = await run({ linkage: [BAD("good-a"), "Undeclared dependencies with linkage:\n  curl\n"] });
+    expect(r.lastRun.linkage).toBe("linkage repaired by reinstall: good-a");
+  });
+  test("the second test naming an undeclared dependency beside an Error line is not repaired", async () => {
+    // Fails on reinstall.ts `undeclaredOnly(found, again)` (back to the old undeclared-only test, which ignores the Error line: repaired).
+    const r = await run({ linkage: [BAD("good-a"), "Error: Failed to read Mach-O binary: /x\nUndeclared dependencies with linkage:\n  curl\n"] });
+    expect(r.lastRun.linkage).toContain("LINKAGE FAILED: good-a");
+    expect(r.lastRun.linkage).not.toContain("repaired");
+  });
+  test("the second test of one formula (no Checking line) still missing a library names it still broken", async () => {
+    // Fails on reinstall.ts `done.length === 1 ? done[0] : ""` (always "": the missing library is unattributed, "names unknown").
+    const r = await run({ linkage: [BAD("good-a"), "Missing libraries:\n  libx.dylib\n"] });
+    expect(r.lastRun.linkage).toContain("LINKAGE FAILED: good-a");
+    expect(r.lastRun.linkage).not.toContain("names unknown");
+  });
   test("still broken after the reinstall: not repaired", async () => {
     const r = await run({ linkage: [BAD("good-a"), BAD("good-a")] });
     expect(r.lastRun.linkage).toContain("LINKAGE FAILED: good-a");

@@ -312,7 +312,7 @@ function appBundle(v: unknown, i: number): AppBundle {
   return { name, app, repo, asset, ...(restart ? { restart } : {}) };
 }
 
-const OWNER_KEYS = ["match", "probe", "health", "restart", "healthWithinSec", "restartTimeoutSec"];
+const OWNER_KEYS = ["match", "command", "probe", "health", "restart", "healthWithinSec", "restartTimeoutSec"];
 
 /** An argv entry the config takes: a non-empty string with no NUL, at most ARG_MAX characters (refused at load, never failed at run). */
 const ARG_MAX = 4096;
@@ -323,7 +323,12 @@ function staleOwner(v: unknown, i: number): StaleOwner {
   if (!isObj(v)) throw new Error(`${where} must be an object`);
   for (const k of Object.keys(v)) if (!OWNER_KEYS.includes(k)) throw new Error(`${where}: unknown key ${k}`);
   const match = str(v, "match", where);
-  if (!match) throw new Error(`${where}.match is required`);
+  const command = str(v, "command", where);
+  if (match !== undefined && command !== undefined) throw new Error(`${where}: match and command cannot both be set (one entry matches a launchd label or a command line)`);
+  if (command === undefined && !match) throw new Error(`${where}.match is required`);
+  if (command !== undefined && !command.trim()) throw new Error(`${where}.command must be a non-empty glob of a command line`);
+  // The glob's first word is the executable's whole literal absolute path (no wildcard in it): "/opt/*" or a bare `*` would match another program's orphan and run this entry's argv for it.
+  if (command !== undefined && !/^\/[^*?[\]\s]*[^/*?[\]\s](\s|$)/.test(command)) throw new Error(`${where}.command must start with the executable's whole absolute path, no wildcard in it (e.g. "/opt/homebrew/bin/x *")`);
   const probe = list(v, "probe", where, true);
   if (probe && !isAbsolute(probe[0]!)) throw new Error(`${where}.probe[0] must be an absolute path`);
   const health = str(v, "health", where);
@@ -334,11 +339,13 @@ function staleOwner(v: unknown, i: number): StaleOwner {
   else if (isObj(r) && Object.keys(r).length === 1 && typeof r.bootstrap === "string" && isAbsolute(r.bootstrap)) restart = { bootstrap: r.bootstrap };
   else if (Array.isArray(r) && r.length > 0 && r.length <= RESTART_ARGV_MAX && r.every(argWord) && isAbsolute(r[0] as string)) restart = [...(r as string[])];
   else if (r !== undefined) throw new Error(`${where}.restart must be "kickstart", {"bootstrap": "<absolute plist path>"} or an argv of at most ${RESTART_ARGV_MAX} entries, non-empty strings (no NUL, at most ${ARG_MAX} characters each) whose first entry is an absolute path`);
+  // A command entry has no launchd job to kickstart or bootstrap: its restart is an argv, always.
+  if (command !== undefined && !Array.isArray(restart)) throw new Error(`${where}.restart is required with command: an argv whose first entry is an absolute path`);
   const healthWithinSec = posInt(v, "healthWithinSec", where);
   // A timer takes at most 2^31-1 ms: a longer bound would fire at once.
   const restartTimeoutSec = posInt(v, "restartTimeoutSec", where, 2147483);
   return {
-    match, ...(probe ? { probe: [...probe] } : {}), ...(health ? { health } : {}), ...(restart ? { restart } : {}), ...(healthWithinSec ? { healthWithinSec } : {}),
+    ...(command !== undefined ? { command } : { match }), ...(probe ? { probe: [...probe] } : {}), ...(health ? { health } : {}), ...(restart ? { restart } : {}), ...(healthWithinSec ? { healthWithinSec } : {}),
     ...(restartTimeoutSec ? { restartTimeoutSec } : {}),
   };
 }
