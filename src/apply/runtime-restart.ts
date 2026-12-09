@@ -25,11 +25,39 @@ export type RestartOutcome =
   /** A restart exited non-zero or timed out: the services after it did not run. */
   | { state: "failed"; service: string };
 
-/** The formulae with a pending record. A directory that cannot be listed throws: an unread state is never no state. */
-export async function pendingRestarts(env: Pick<RestartEnv, "fs" | "stateDir">): Promise<string[]> {
+/** A formula name as brew spells it: it starts with a letter or digit, so a record file can never put an option (`--prune=all`) into a brew argv. */
+const FORMULA_NAME = /^[A-Za-z0-9][A-Za-z0-9@+._-]*$/;
+
+/** Writes the record that says the formula's services still have to be restarted; throws when it cannot be written. */
+export async function recordPendingRestart(env: Pick<RestartEnv, "fs" | "stateDir">, formula: string, reason: string): Promise<void> {
+  await env.fs.writeFile(recordPath(env.stateDir, formula), `${JSON.stringify({ formula, reason })}\n`);
+}
+
+/** Removes the record of a formula whose upgrade did not happen; a record that cannot be removed is logged, it is retried next run. */
+export async function clearPendingRestart(env: Pick<RestartEnv, "fs" | "stateDir" | "log">, formula: string): Promise<void> {
+  try {
+    await env.fs.remove(recordPath(env.stateDir, formula));
+  } catch (e) {
+    env.log.push(`  WARNING: could not remove the pending record of ${formula}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+/** The formulae with a pending record. A directory that cannot be listed throws: an unread state is never no state. A file whose name is not a formula name is skipped (and logged when a log is given). */
+export async function pendingRestarts(env: Pick<RestartEnv, "fs" | "stateDir"> & { log?: string[] }): Promise<string[]> {
   const dir = pendingRestartDir(env.stateDir);
   const names = env.fs.listState ? await env.fs.listState(dir) : await env.fs.listDir(dir);
-  return names.filter((n) => n.endsWith(".json")).sort().map((n) => decodeURIComponent(n.slice(0, -".json".length)));
+  const out: string[] = [];
+  for (const n of names.filter((m) => m.endsWith(".json")).sort()) {
+    let f: string;
+    try {
+      f = decodeURIComponent(n.slice(0, -".json".length));
+    } catch {
+      f = "";
+    }
+    if (FORMULA_NAME.test(f)) out.push(f);
+    else env.log?.push(`  ignoring the pending restart record ${JSON.stringify(n)}: its name is not a formula name`);
+  }
+  return out;
 }
 
 const DEFAULT_TIMEOUT_SEC = 60;
@@ -42,7 +70,7 @@ export async function runRestarts(env: RestartEnv, restart: RuntimeRestart, form
   const { exec, log } = env;
   const pend = async (reason: string): Promise<void> => {
     try {
-      await env.fs.writeFile(recordPath(env.stateDir, formula), `${JSON.stringify({ formula, reason })}\n`);
+      await recordPendingRestart(env, formula, reason);
     } catch (e) {
       log.push(`  FAILED: could not record the pending restart of ${formula}: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -64,10 +92,6 @@ export async function runRestarts(env: RestartEnv, restart: RuntimeRestart, form
     }
     log.push(`  restarted ${s.name} (order ${s.order})`);
   }
-  try {
-    await env.fs.remove(recordPath(env.stateDir, formula));
-  } catch (e) {
-    log.push(`  WARNING: could not remove the pending record of ${formula}: ${e instanceof Error ? e.message : String(e)}`);
-  }
+  await clearPendingRestart(env, formula);
   return { state: "done" };
 }

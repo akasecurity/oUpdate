@@ -104,6 +104,54 @@ describe("the runtime formula the updater runs under (config restart)", () => {
   });
 });
 
+describe("review fixes", () => {
+  // Fails on: the `!b.runtimePending.has(n)` test in the cleanup loop of runtimeRestartStep: an old record cleared by its retry, then this run's upgrade meets a busy guard.
+  test("1: a name cleared by the retry and pending again after this run's upgrade is not cleaned", async () => {
+    const r = await run({ restart: R, script: { files: { [RECORD]: '{"formula":"bun"}' }, rcSeq: { [GUARD]: [0, 1] } } });
+    expect(r.calls.filter((c) => c === GUARD).length).toBe(2);
+    expect(cleansBun(r.calls)).toBe(false);
+    expect(r.brew).toContain("RESTART PENDING: bun (guard says busy)");
+    expect(r.files.has(RECORD)).toBe(true);
+  });
+
+  // Fails on: recordPendingRestart before the upgrade in brewSection: brew exits non-zero after installing, so nothing restarts and no record exists.
+  test("2: the record exists before the upgrade; a failed brew upgrade keeps it and the old keg", async () => {
+    const r = await run({ restart: R, script: { upgradeRc: { bun: 1 } } });
+    expect(r.files.has(RECORD)).toBe(true);
+    expect(cleansBun(r.calls)).toBe(false);
+    expect(r.calls.some((c) => c.startsWith(RESTART))).toBe(false);
+    expect(r.brew).toContain("RESTART PENDING: bun (upgrade did not finish cleanly)");
+  });
+  test("2: the upgrade is gated off (nothing installed): the record is removed again", async () => {
+    const r = await run({ restart: R, script: { pinned: "bun\n" } });
+    expect(r.files.has(RECORD)).toBe(false);
+  });
+  // Fails on: the catch in brewSection's record write: a record that cannot be written must stop the upgrade.
+  test("2: a record that cannot be written stops the upgrade", async () => {
+    const r = await run({ restart: R, script: { failWrite: [RECORD] } });
+    expect(r.calls).not.toContain("brew upgrade bun");
+    expect(r.calls.some((c) => c.startsWith(RESTART))).toBe(false);
+    expect(r.brew).toContain("FAILED:");
+    expect(r.brew).toContain("pending-restart-record:bun");
+  });
+
+  // Fails on: settleRestart's brewFailed for state "failed": the summary said "upgraded: bun" with no FAILED part.
+  test("3: a failed service restart is a failure of the run; a busy guard is not", async () => {
+    const f = await run({ restart: R, script: { rc: { [`${RESTART} example-service`]: 3 } } });
+    expect(f.brew).toContain("FAILED: restart:example-service");
+    const b = await run({ restart: R, script: { rc: { [GUARD]: 1 } } });
+    expect(b.brew).not.toContain("FAILED");
+  });
+
+  // Fails on: the FORMULA_NAME test in pendingRestarts: a file named --prune=all.json reaches brew cleanup as an option and starts the restarts.
+  test("4: a record file that is not a formula name does nothing", async () => {
+    const odd = "/state.test/pending-restarts/--prune%3Dall.json";
+    const r = await run({ restart: R, outdated: false, script: { files: { [odd]: "{}" } } });
+    expect(r.calls.some((c) => c.startsWith("brew cleanup --") || c === GUARD || c.startsWith(RESTART))).toBe(false);
+    expect(r.text).toContain("is not a formula name");
+  });
+});
+
 describe("runRestarts", () => {
   const stub = (rc: Record<string, number> = {}) => {
     const argvs: string[][] = [];
