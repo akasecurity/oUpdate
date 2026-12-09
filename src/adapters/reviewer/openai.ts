@@ -107,6 +107,63 @@ async function probeOutage(cfg: OpenAIReviewerConfig): Promise<string | undefine
   return `reviewer ${cfg.name} not reachable: ${errors.join("; ")}`;
 }
 
+/**
+ * One tiny request per base, sent the way a review is sent (same URL, key and headers, the review's own key-safety skips and
+ * cold-load retries), max_tokens 1. Healthy when any base answers with a 2xx (or a 429: it is up, only busy). Else the
+ * status each base gave: the HTTP status, "no worker eligible" when the answer's text says so, "unreachable" for a network
+ * failure or timeout, "base skipped" for a base this adapter will not send the key to. Never throws: a hold stays a hold.
+ */
+export async function probeHealth(cfg: OpenAIReviewerConfig): Promise<{ model: string; status: string } | undefined> {
+  const key = cfg.apiKeyEnv ? process.env[cfg.apiKeyEnv] : undefined;
+  const hasHeaders = !!cfg.headers && Object.keys(cfg.headers).length > 0;
+  const seen: string[] = [];
+  for (const base of cfg.baseUrls) {
+    let status = "unreachable";
+    try {
+      const url = chatUrl(base);
+      if (!/^https?:$/.test(new URL(url).protocol) || ((key || hasHeaders) && !keySafeUrl(url))) {
+        seen.push("base skipped");
+        continue;
+      }
+      const headers = new Headers({ "content-type": "application/json", ...cfg.headers, ...(key ? { authorization: `Bearer ${key}` } : {}) });
+      const signal = AbortSignal.timeout(Math.min(cfg.timeoutMs ?? 900_000, 120_000));
+      for (const wait of [...(cfg.retryDelaysMs ?? COLD_LOAD_DELAYS_MS), undefined]) {
+        let retry = false;
+        try {
+          const r = await fetch(url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ model: cfg.model, max_tokens: 1, temperature: DEFAULT_TEMPERATURE, messages: [{ role: "user", content: "ok" }] }),
+            signal,
+            timeout: false,
+            redirect: "manual",
+          } as RequestInit);
+          if (r.ok || r.status === 429) {
+            await r.body?.cancel().catch(() => {});
+            return undefined;
+          }
+          const text = (await r.text().catch(() => "")).slice(0, 2000);
+          status = /no worker eligible/i.test(text) ? "no worker eligible" : String(r.status);
+          retry = r.status === 503 && !/no worker eligible/i.test(text);
+        } catch (e) {
+          status = "unreachable";
+          retry = refused(e);
+        }
+        if (!retry || wait === undefined) break;
+        await new Promise<void>((res, rej) => {
+          const t = setTimeout(res, wait);
+          signal.addEventListener("abort", () => (clearTimeout(t), rej(signal.reason)), { once: true });
+        }).catch(() => undefined);
+        if (signal.aborted) break;
+      }
+    } catch {
+      status = "base skipped";
+    }
+    seen.push(status);
+  }
+  return { model: cfg.model, status: [...new Set(seen)].join(", ") || "no base configured" };
+}
+
 // Config-derived text that leaves this adapter (the reason in a thrown error, ready()'s diagnostic) is kept in a budget
 // stop's detail, the results store and logs, so a base URL's credentials must not reach it. Never applied to a model's
 // answer: that is the model reading package content, and rewriting it could change its verdict line.
@@ -188,6 +245,7 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig): Reviewer {
   return {
     name: cfg.name,
     ready: () => probeOutage(cfg),
+    health: () => probeHealth(cfg),
     lastServedBy: () => served,
     lastUnverified: () => unverified,
     async review(prompt, opts) {

@@ -73,6 +73,8 @@ export interface RunBlock {
   lanes: { lane: "brew" | "npm"; text: string }[];
   /** The text of each containers lane line of the summary block (containers.ts), in order. */
   containers: string[];
+  /** The text of each reviewer line of the summary block (reviewer-health.ts), in order. */
+  reviewer: string[];
   /** Lines of the summary block that are no lane line (brew, npm or mas) and not blank, such as a lane text that broke across lines. */
   other: string[];
   /** An "=== ABORTED" line in the run, before or after its summary: the run did not complete. */
@@ -102,7 +104,7 @@ const runOwnLine = (l: string, prev: string | undefined) =>
  * then read as this run's. Pass a log that holds only this run (or give `dated`) to bound it.
  */
 export function readRunBlock(lines: string[], at: number, o: { host: string; dated?: RegExp; end: (l: string) => boolean }): RunBlock {
-  const r: RunBlock = { typeB: [], excluded: [], lanes: [], containers: [], other: [], aborted: false };
+  const r: RunBlock = { typeB: [], excluded: [], lanes: [], containers: [], reviewer: [], other: [], aborted: false };
   for (let i = at - 1; i >= 0; i--) {
     const l = lines[i]!;
     const h = o.dated && l.match(o.dated);
@@ -127,8 +129,10 @@ export function readRunBlock(lines: string[], at: number, o: { host: string; dat
     if (o.end(l)) break;
     const m = l.match(/^\s+(brew|npm):\s+(.*)$/);
     const c = l.match(/^\s+containers:\s+(.*)$/);
+    const rv = l.match(/^\s+reviewer:\s+(.*)$/);
     if (m) r.lanes.push({ lane: m[1] as "brew" | "npm", text: m[2]! });
     else if (c) r.containers.push(c[1]!);
+    else if (rv) r.reviewer.push(rv[1]!);
     else if (l.trim() && !runOwnLine(l, lines[i - 1])) r.other.push(l);
   }
   return r;

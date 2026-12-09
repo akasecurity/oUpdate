@@ -171,6 +171,8 @@ export interface ApplyConfig {
   /** A notify command: the notice text is passed as its last argument. [] is log-only by choice; absent is "not configured". */
   notify?: string[];
   reviewer?: ReviewerSpec;
+  /** Every configured reviewer in order: `reviewers`, or the single `reviewer` as a list of one; absent when none. The first one that passes the health check is used. `reviewer` above is the first of them. */
+  reviewers?: ReviewerSpec[];
   /**
    * Package name (brew formula, cask or npm global; a tap-qualified brew name matches on its last segment) to the argv run after
    * that package was upgraded this run, e.g. {"git": ["git", "--version"]}. A non-zero exit or a timeout is logged, notified and
@@ -218,7 +220,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "timeoutMs", "upgradeTimeoutMs", "npmRegistry", "firewallAllow", "caps",
+  "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "timeoutMs", "upgradeTimeoutMs", "npmRegistry", "firewallAllow", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
 
@@ -409,6 +411,21 @@ function tailscaleKeys(a: Obj, w: string, host: string, stateDir: string, checks
   return { risky, order, ...(read ? { read } : {}), ...(verify ? { verify } : {}), ...(out.length ? { releaseChecks: out } : {}) };
 }
 
+/** `reviewer` (one object) or `reviewers` (a non-empty list, first healthy one is used), never both; the names in a list are distinct, since a verdict names its reviewer. */
+function reviewerFields(a: Record<string, unknown>, w: string): { reviewer?: ReviewerSpec; reviewers?: ReviewerSpec[] } {
+  if (a.reviewer !== undefined && a.reviewers !== undefined) throw new Error(`${w}: reviewer and reviewers are both set; use one (reviewers is a list, reviewer is a list of one)`);
+  if (a.reviewers !== undefined) {
+    if (!Array.isArray(a.reviewers) || !a.reviewers.length) throw new Error(`${w}.reviewers must be a non-empty list of reviewer objects`);
+    const list = a.reviewers.map((v) => validateReviewerSpec(v));
+    const dup = list.find((r, i) => list.findIndex((o) => o.name === r.name) !== i);
+    if (dup) throw new Error(`${w}.reviewers: two reviewers are named ${dup.name}; each needs its own name`);
+    return { reviewer: list[0]!, reviewers: list };
+  }
+  if (a.reviewer === undefined) return {};
+  const one = validateReviewerSpec(a.reviewer);
+  return { reviewer: one, reviewers: [one] };
+}
+
 /** Parses the config file's text, ${NAME} read from env; `host` is the fallback when the file names none. */
 export function parseApplyConfig(text: string, fallbackHost: string, env: Record<string, string | undefined> = process.env): ApplyConfig {
   const expanded = expandEnv(text, env);
@@ -555,7 +572,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     tailscaleCanaryOrder: sweep.order,
     ...(sweep.read ? { tailscaleSweepRead: sweep.read } : {}),
     ...(sweep.verify ? { tailscaleVerify: sweep.verify } : {}),
-    reviewer: a.reviewer === undefined ? undefined : validateReviewerSpec(a.reviewer),
+    ...reviewerFields(a, w),
     timeoutMs: posInt(a, "timeoutMs", w) ?? DEFAULTS.timeoutMs,
     upgradeTimeoutMs: posInt(a, "upgradeTimeoutMs", w, 2147483647) ?? DEFAULTS.upgradeTimeoutMs,
     npmRegistry: str(a, "npmRegistry", w) ?? DEFAULTS.npmRegistry,

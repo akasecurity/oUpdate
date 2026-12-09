@@ -57,6 +57,21 @@ describe("parseApplyConfig", () => {
       { formula: "fourth", command: ["/opt/gate.test/fourth"], retries: 1, timeoutSec: 900, owners: ["com.example.fourth-server"] },
     ]);
   });
+  test("reviewers: a list loads in order, a single reviewer is a list of one, both or an empty or repeated one is an error", () => {
+    // Fails on: reviewerFields in config.ts (the `reviewers` key was unknown, so the list form was refused).
+    const cmd = (name: string) => ({ type: "command", name, argv: [`${name}-cmd`] });
+    const list = parseApplyConfig(cfg({ stateDir: "/state.test", reviewers: [cmd("first"), cmd("second")] }), "hosta");
+    expect(list.reviewers?.map((r) => r.name)).toEqual(["first", "second"]);
+    expect(list.reviewer?.name).toBe("first");
+    const one = parseApplyConfig(cfg({ stateDir: "/state.test", reviewer: cmd("solo") }), "hosta");
+    expect(one.reviewers?.map((r) => r.name)).toEqual(["solo"]);
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta").reviewers).toBeUndefined();
+    expect(() => parseApplyConfig(cfg({ stateDir: "/state.test", reviewer: cmd("a"), reviewers: [cmd("b")] }), "hosta")).toThrow(/both set/);
+    expect(() => parseApplyConfig(cfg({ stateDir: "/state.test", reviewers: [] }), "hosta")).toThrow(/non-empty list/);
+    expect(() => parseApplyConfig(cfg({ stateDir: "/state.test", reviewers: "x" }), "hosta")).toThrow(/non-empty list/);
+    expect(() => parseApplyConfig(cfg({ stateDir: "/state.test", reviewers: [cmd("a"), cmd("a")] }), "hosta")).toThrow(/two reviewers are named a/);
+    expect(() => parseApplyConfig(cfg({ stateDir: "/state.test", reviewers: [{ ...cmd("a"), bogus: 1 }] }), "hosta")).toThrow(/unknown key bogus/);
+  });
   test("notify [] is kept: log-only by choice, not unconfigured", () => {
     expect(parseApplyConfig(cfg({ stateDir: "/state.test", notify: [] }), "hosta").notify).toEqual([]);
   });

@@ -350,6 +350,8 @@ export function renderDigest(a: DigestInput): string {
     if (/^STALE |^flag: /.test(text)) o.waiting.push(`containers: ${text}`);
     else if (/age unknown/.test(text)) o.notes.push(`containers: ${text}`);
   }
+  // The reviewer health line (reviewer-health.ts): the reviewer cannot answer, so every review holds; only the reader can fix its config.
+  for (const t of run.reviewer) o.waiting.push(`reviewer: ${one(t)}`);
   // A line of the block that is no lane line (a hold text that broke across lines): shown, never dropped.
   for (const l of run.other) o.waiting.push(`unrecognized: ${one(l)}`);
 
