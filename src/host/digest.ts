@@ -191,6 +191,17 @@ const PARTS: Part[] = [
     },
   },
   { re: /^HELD: (.*)$/, on: (m, o) => { for (const s of m[1]!.split(", ")) o.held.push(`${one(s.replace(/ \(runs under it\)$/, ""))}: the updater runs under it, so the run does not upgrade it; upgrade it by hand between runs`); } },
+  // The runtime formula the updater runs under was upgraded and its restarts are still pending (config `restart`): the next run retries them first.
+  {
+    re: /^RESTART PENDING: (.*)$/,
+    on: (m, o) => {
+      for (const s of m[1]!.split(", ")) {
+        const e = /^(\S+) \((.*)\)$/.exec(s);
+        o.waiting.push(e ? `${one(e[1]!)}: upgraded, restart pending (${one(e[2]!)}); retried at the start of the next run` : `unrecognized: RESTART PENDING: ${one(s)}`);
+      }
+    },
+  },
+  { re: /^RESTART RECORDS IGNORED: (.*)$/, on: (m, o) => { for (const s of m[1]!.split(", ")) o.waiting.push(`${one(s)}: a file in the pending-restarts directory that is not a formula record is ignored; remove it`); } },
   // A FAIL, a failed step or a check that could not run needs a person; a PASS or a wait is a note.
   {
     re: /^release check: (.*)$/,

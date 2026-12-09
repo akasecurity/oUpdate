@@ -33,6 +33,8 @@ export interface HostScript {
   timeout?: string[];
   /** rc for a command line (exact). */
   rc?: Record<string, number>;
+  /** rc for a command line by call number: the first call takes the first entry, the last entry repeats. */
+  rcSeq?: Record<string, number[]>;
   /** `brew deps --include-build ... <name>`: the output by name (default: none). */
   deps?: Record<string, string>;
   /** `brew info --json=v2 --formula <name>`: its build_dependencies (default: none). */
@@ -94,6 +96,8 @@ export function fakeHost(s: HostScript = {}) {
     callOpts.push({ line, opts });
     if ((s.timeout ?? []).some((t) => line.startsWith(t))) return { rc: 143, out: "", err: "", timedOut: true };
     if (s.rc?.[line] !== undefined) return { rc: s.rc[line]!, out: "", err: "" };
+    const seq = s.rcSeq?.[line];
+    if (seq?.length) return { rc: seq.length > 1 ? seq.shift()! : seq[0]!, out: "", err: "" };
     if (s.answers?.[line] !== undefined) return { err: "", ...s.answers[line]! };
     const [cmd, ...a] = argv;
     const rest = a.join(" ");
@@ -188,7 +192,8 @@ export function fakeHost(s: HostScript = {}) {
     isSymlink: async () => false,
     kind: async (p) => ((s.failStat ?? []).includes(p) ? undefined : dirs.has(p) ? "dir" : "file"),
     isExecutable: async (p) => (s.executables ?? []).includes(p),
-    listDir: async () => [],
+    // The pending-restarts record directory lists the files written under it (the other directories list nothing, as before).
+    listDir: async (p) => (p.endsWith("/pending-restarts") ? [...files.keys()].filter((k) => k.startsWith(`${p}/`)).map((k) => k.slice(p.length + 1)) : []),
     readFile: async (p) => {
       if ((s.failRead ?? []).includes(p)) throw new Error("EISDIR: illegal operation on a directory");
       return files.get(p);

@@ -226,6 +226,14 @@ describe("renderDigest: summary parts", () => {
     });
   }
 
+  test("a runtime formula's pending restarts are a line that says why and when they are retried", () => {
+    const text = digest("=== studio summary ===\n  brew: upgraded: bun; RESTART PENDING: bun (guard says busy), other (restart of example-service failed)\n");
+    expect(section(text, "Waiting on you")).toBe(
+      "- bun: upgraded, restart pending (guard says busy); retried at the start of the next run\n- other: upgraded, restart pending (restart of example-service failed); retried at the start of the next run",
+    );
+    expect(text).not.toContain("unrecognized");
+  });
+
   test("release-check holds are read per item, not split on every space", () => {
     const text = digest("=== studio summary ===\n  brew: nothing to update; HELD by release check: foo 1.2.3 bar (record unreadable) baz (hold unreadable)\n");
     expect(section(text, "Held")).toBe("- foo: its release check failed on 1.2.3 and it was rolled back; a newer release is tried");
