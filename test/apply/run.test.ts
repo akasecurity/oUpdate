@@ -9,6 +9,7 @@ import { KILL_GRACE_MS, realExec, runStopTasks, type Exec } from "../../src/appl
 import { applyHost, type GkOps } from "../../src/apply/run.ts";
 import { helperStartTime } from "../../src/apply/run-ctx.ts";
 import { pendingPath } from "../../src/apply/release-checks.ts";
+import type { Reviewer } from "../../src/review.ts";
 import { parsePrevSummary } from "../../src/host/prev-log.ts";
 import { fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
@@ -31,10 +32,10 @@ const LSOF_NONE = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nlaunchd 1 roo
 /** lsof's header alone: no process listed, so not a complete scan. */
 const LSOF_HEADER = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n";
 
-async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string } = {}) {
+async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string; health?: NonNullable<Reviewer["health"]> } = {}) {
   const h = fakeHost(script);
   const tb = o.tb ?? fakeTypeB(0);
-  const res = await applyHost(testConfig(o.cfg), h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, now: new Date(2026, 9, 22, 7, 0) });
+  const res = await applyHost(testConfig(o.cfg), h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, now: new Date(2026, 9, 22, 7, 0) });
   const text = [...res.log, ...res.summary].join("\n");
   return { ...res, ...h, tb, text, brew: brewLine(res.summary), npm: npmLine(res.summary) };
 }
@@ -831,6 +832,23 @@ describe("slice 7 review", () => {
     expect(r.text).not.toContain("timeout:docker");
     expect(r.log.some((l) => /phase (brew|npm) FAILED/.test(l))).toBe(false);
     expect(r.brew).not.toContain("FAILED");
+  });
+  test("reviewer health: a reviewer that cannot answer is one loud summary row, the log and the notice; the run still goes on and rc is unchanged", async () => {
+    // Fails on: the health check call at the start of runApply (run.ts): the summary had no reviewer row, so a retired model held reviews silently.
+    const want = "model example-model unavailable (404): reviews will hold; fix the reviewer config";
+    const r = await run({}, { cfg: { notify: ["send-notice"] }, health: async () => ({ model: "example-model", status: "404" }) });
+    expect(r.summary.at(-1)).toBe(`  reviewer: ${want}`);
+    expect(r.log).toContain(`reviewer: ${want}`);
+    expect(r.calls.some((c) => c.startsWith("send-notice") && c.includes(want))).toBe(true);
+    expect(r.rc).toBe(0);
+    expect(r.summary.some((l) => l.includes("brew:"))).toBe(true);
+    const d = await run({}, { dryRun: true, health: async () => ({ model: "example-model", status: "404" }) });
+    expect(d.summary.at(-1)).toBe(`  reviewer: ${want}`);
+  });
+  test("reviewer health: an answering reviewer adds no row and no log line", async () => {
+    const r = await run({}, { health: async () => undefined });
+    expect(r.summary.some((l) => l.includes("reviewer:"))).toBe(false);
+    expect(r.log.some((l) => l.startsWith("reviewer:"))).toBe(false);
   });
   test("containers lane: not configured means no lane and no docker call", async () => {
     const r = await run({});
