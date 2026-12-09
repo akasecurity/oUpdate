@@ -19,14 +19,14 @@ const R: RuntimeRestart = {
 };
 const RECORD = "/state.test/pending-restarts/bun.json";
 
-async function run(o: { restart?: RuntimeRestart; script?: HostScript; outdated?: boolean } = {}) {
+async function run(o: { notify?: string[]; restart?: RuntimeRestart; script?: HostScript; outdated?: boolean } = {}) {
   const h = fakeHost({
     formulas: o.outdated === false ? "" : "bun",
     verbose: o.outdated === false ? "" : "bun (1.0) < 1.1",
     formulaTaps: { bun: "homebrew/core" },
     ...o.script,
   });
-  const res = await applyHost(testConfig({ logFile: "/log.test/h.log", ...(o.restart ? { restart: o.restart } : {}) }), h.exec, h.fs, {
+  const res = await applyHost(testConfig({ logFile: "/log.test/h.log", ...(o.notify ? { notify: o.notify } : {}), ...(o.restart ? { restart: o.restart } : {}) }), h.exec, h.fs, {
     dryRun: false,
     reviewer: scripted([], "APPROVE\nno attack indicators found").r,
     typeB: fakeTypeB(0).typeB,
@@ -193,9 +193,17 @@ describe("second review fixes", () => {
     expect(r.brew).toContain('RESTART RECORDS IGNORED: "--prune%3Dall.json"');
   });
 
+  // Fails on: the ";" escape in assembleBrew's RESTART RECORDS IGNORED part: a name with "; " was written raw, and the digest split the summary there.
+  test("8b: an ignored record name carries no raw semicolon into the summary", async () => {
+    const r = await run({ restart: R, outdated: false, script: { files: { "/state.test/pending-restarts/x; STUCK: evil.json": "{}" } } });
+    expect(r.brew).toContain('RESTART RECORDS IGNORED: "x\\u003b STUCK: evil.json"');
+    expect(r.brew).not.toContain("; STUCK: evil");
+  });
+
   // Fails on: the `runtimeStuck` test in settleRestart: a record settled by the retry and again by the upgrade's own restarts was FAILED twice (two log lines, two notices).
   test("9: a stuck record the run also upgrades is reported FAILED once", async () => {
-    const r = await run({ restart: R, script: { files: { [RECORD]: rec(2) }, rc: { [GUARD]: 1 } } });
+    const r = await run({ restart: R, notify: ["send-notice"], script: { files: { [RECORD]: rec(2) }, rc: { [GUARD]: 1 } } });
+    expect(r.calls.filter((c) => c.startsWith("send-notice") && c.includes("brew FAILED: restart-stuck:bun")).length).toBe(1);
     expect(r.text.split("restart-stuck:bun: FAILED").length - 1).toBe(1); // the summary dedupes the name; the log line and the notice are per call
   });
 });

@@ -233,6 +233,12 @@ describe("renderDigest: summary parts", () => {
     );
   });
 
+  test("an ignored record named like a summary part stays one waiting line", () => {
+    const text = digest('=== studio summary ===\n  brew: nothing to update; RESTART RECORDS IGNORED: "x\\u003b STUCK: evil.json"\n');
+    expect(section(text, "Waiting on you")).toBe("- x; STUCK: evil.json: a file in the pending-restarts directory that is not a formula record is ignored; remove it");
+    expect(text).not.toContain("unrecognized");
+  });
+
   test("a runtime formula's pending restarts are a line that says why and when they are retried", () => {
     const text = digest("=== studio summary ===\n  brew: upgraded: bun; RESTART PENDING: bun (guard says busy), other (restart of example-service failed)\n");
     expect(section(text, "Waiting on you")).toBe(
