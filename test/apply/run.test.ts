@@ -850,6 +850,22 @@ describe("slice 7 review", () => {
     expect(r.summary.some((l) => l.includes("reviewer:"))).toBe(false);
     expect(r.log.some((l) => l.startsWith("reviewer:"))).toBe(false);
   });
+  test("reviewers list from the config (no injected reviewer): a down primary and a healthy backup give the degraded row, and the backup is the one asked", async () => {
+    // Fails on: the `cfg.reviewers` list in runApply (run.ts): a config list was ignored, so the primary alone was checked and named unavailable.
+    const seen = { primary: 0, backup: 0 };
+    const down = Bun.serve({ port: 0, fetch: () => (seen.primary++, new Response("not configured", { status: 404 })) });
+    const up = Bun.serve({ port: 0, fetch: () => (seen.backup++, Response.json({ choices: [{ message: { content: "ok" } }] })) });
+    try {
+      const mk = (name: string, model: string, s: ReturnType<typeof Bun.serve>) => ({ type: "openai" as const, name, baseUrls: [`http://127.0.0.1:${s.port}`], model, retryDelaysMs: [1] });
+      const h = fakeHost({});
+      const res = await applyHost(testConfig({ reviewers: [mk("primary", "retired-model", down), mk("backup", "example-model", up)] }), h.exec, h.fs, { dryRun: false, typeB: fakeTypeB(0).typeB, now: new Date(2026, 9, 22, 7, 0) });
+      expect(res.summary.at(-1)).toBe("  reviewer: model retired-model failed the check (404): reviewer backup answers instead; fix the reviewer config");
+      expect([seen.primary, seen.backup]).toEqual([1, 1]);
+    } finally {
+      down.stop(true);
+      up.stop(true);
+    }
+  });
   test("containers lane: not configured means no lane and no docker call", async () => {
     const r = await run({});
     expect(r.summary.some((l) => l.includes("containers:"))).toBe(false);
