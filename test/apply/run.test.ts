@@ -149,7 +149,7 @@ describe("tap approval in the brew phase (port 03)", () => {
     expect(r.calls.some((c) => c.startsWith("send-notice"))).toBe(false);
     // Nothing that changes the host: no tap sync, HEAD fetch, upgrade, cleanup, restart or write.
     expect(r.calls.filter((c) => /^brew (update|upgrade|cleanup|link|unlink)\b|--fetch-HEAD|launchctl|^sudo|^npm (update|install)|^spawn/.test(c))).toEqual([]);
-    expect(r.writes).toEqual([]);
+    expect(r.writes).toEqual(["/state.test/freshness.json"]); // the freshness record is the one write a dry run makes
     expect(r.log).toContain("dry-run: would upgrade Type A formulas=[good-a] casks=[]");
     expect(r.plan.typeAUp).toEqual(["formula:good-a"]);
     expect(r.brew).toMatch(/^ {2}brew: FLAGGED — awaiting tap approval: example\/tf/);

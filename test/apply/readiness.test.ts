@@ -52,10 +52,10 @@ describe("host --readiness", () => {
     expect(t).toContain("=== hosta dry-run summary (nothing applied) ===");
   });
 
-  test("changes nothing: no write, no spawn, and no upgrade, install, pin, update or cleanup command", async () => {
+  test("changes nothing but the freshness record: no other write, no spawn, and no upgrade, install, pin, update or cleanup command", async () => {
     const h = fakeHost(base);
     await readiness(testConfig({ pinRoots: ["/r"] }), h.exec, h.fs, {});
-    expect(h.writes).toEqual([]);
+    expect(h.writes).toEqual(["/state.test/freshness.json"]); // only the freshness record
     expect(h.spawned).toEqual([]);
     expect(h.calls.filter((c) => /^brew (upgrade|install|pin|unpin|update|cleanup|services)|^npm (install|update|uninstall)|^mas (upgrade|install)|^claude update/.test(c))).toEqual([]);
   });
@@ -168,7 +168,7 @@ describe("the dry run it reuses writes nothing", () => {
     const bundle = { name: "ex", app: "/Applications/Ex.app", repo: "owner/ex", asset: "Ex.*dmg", restart: ["/bin/true"] };
     const { h, t } = await run({}, {}, testConfig({ pinRoots: ["/r"], appBundles: [bundle as never] }));
     expect(h.calls.filter((c) => /^git /.test(c))).toEqual([]);
-    expect(h.writes).toEqual([]);
+    expect(h.writes).toEqual(["/state.test/freshness.json"]); // only the freshness record
     expect(t).toContain("app bundles: not checked in readiness (1 configured");
   });
   test("a registry that is not an http(s) URL is not handed to curl (no option injection)", async () => {

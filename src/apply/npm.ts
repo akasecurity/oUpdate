@@ -220,6 +220,7 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
   }
   if (!outdated.size) {
     log.push("npm: nothing to update");
+    await o.record?.([]);
     return { status: "nothing to update", log };
   }
   await o.record?.([...outdated].map(([name, v]) => ({ manager: "npm" as const, name, from: v.current, to: v.next })));

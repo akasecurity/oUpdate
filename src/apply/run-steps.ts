@@ -6,7 +6,8 @@ import { groupAlive, isStopping as execStopping, LOG_ONLY } from "./exec.ts";
 import { containersLane } from "./containers.ts";
 import { staleKegCheck } from "./kegs.ts";
 import { MAS_NOT_CHECKED } from "./summary-text.ts";
-import { isoZone, writeLastRun } from "./last-run.ts";
+import { DEFAULT_FRESHNESS, behindList, daysBetween, freshnessRows, isDay, recordFreshness, type Behind, type FreshKind } from "./freshness.ts";
+import { isoZone, lastOkOf, lastRunPath, writeLastRun } from "./last-run.ts";
 import { npmSection, type NpmRun } from "./npm.ts";
 import { ownerDir, queueOwners } from "./owner-waiter.ts";
 import { findCheck, loadPending, ownerPendingOf, pendingText, savePending } from "./release-checks.ts";
@@ -156,7 +157,7 @@ export async function npmStep(rt: RunCtx, npmRun: NpmRun): Promise<string> {
         npm, host, registry: cfg.npmRegistry, dryRun, logFile: cfg.logFile, notify,
         trackStuck: (pending) => track("npm", pending),
         into: npmRun,
-        record: (e) => rt.record.add(e),
+        record: (e) => (rt.fresh.note(["npm"], e.map((x) => ({ kind: "npm" as const, name: x.name, from: x.from, to: x.to }))), rt.record.add(e)),
       });
       npmStatus = n.status;
     });
@@ -256,7 +257,7 @@ export async function postUpgradeChecks(rt: RunCtx, npmRun: NpmRun): Promise<voi
  * The summary block's lines. A status can carry free text (a reviewer's reason) with line breaks;
  * each lane stays one line, so a reader never meets a continuation line of its own.
  */
-export function summaryLines(host: string, dryRun: boolean, brewStatus: string, npmLine: string, mas: string, containers?: string, reviewer?: string): string[] {
+export function summaryLines(host: string, dryRun: boolean, brewStatus: string, npmLine: string, mas: string, containers?: string, reviewer?: string, freshness?: { behind: string[]; loud: string[] }): string[] {
   const flat = (t: string) => t.replace(/\s*[\r\n\u2028\u2029]+\s*/g, " ");
   return [
     "",
@@ -266,7 +267,28 @@ export function summaryLines(host: string, dryRun: boolean, brewStatus: string, 
     `  mas:  ${flat(mas)}`,
     ...(containers === undefined ? [] : [`  containers: ${flat(containers)}`]),
     ...(reviewer === undefined ? [] : [`  reviewer: ${flat(reviewer)}`]),
+    ...(freshness?.loud ?? []).map((t) => `  ${flat(t)}`),
+    ...(freshness?.behind ?? []).map((t) => `  behind: ${flat(t)}`),
   ];
+}
+
+const dayOf = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+/** Merges this run's findings into the freshness record, less what this run upgraded; what is behind now and the days since the last successful run (undefined: none is known, or its day is not a real day up to today). */
+async function freshnessOf(rt: RunCtx, today: string, upgraded: { kind: FreshKind; name: string }[], failed: boolean): Promise<{ behind: Behind[]; sinceRun: number | undefined } | undefined> {
+  const entries = await recordFreshness({ fs: rt.fs, stateDir: rt.cfg.stateDir, c: { seen: rt.fresh.seen.filter((x) => !upgraded.some((u) => u.kind === x.kind && u.name === x.name)), queried: rt.fresh.queried }, today, log: rt.log });
+  if (!entries) return undefined;
+  let sinceRun: number | undefined;
+  try {
+    const lastOk = lastOkOf(JSON.parse((await rt.fs.readFile(lastRunPath(rt.cfg.stateDir))) ?? "null"));
+    const day = lastOk?.slice(0, 10);
+    if (day && isDay(day) && day <= today) sinceRun = daysBetween(day, today);
+  } catch {
+    // an unreadable last-run file: no stale-run line, never a failure
+  }
+  // A failed run with no ok run to count from says so, rather than a silent stale-run check.
+  if (sinceRun === undefined && failed) rt.log.push("  freshness: no successful run known, so no stale-run count");
+  return { behind: behindList(entries, today, rt.fresh.queried), sinceRun };
 }
 
 /** The summary block, the done notice and the result. */
@@ -291,7 +313,10 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   const rc: 0 | 1 = b.failed.length || npmFailed.length || npmRun.failed.length || npmRun.errored || ccFailed ? 1 : 0;
   // Read-only and report-only: it never changes rc, and a stop leaves it out.
   const containers = cfg.containers && !opts.isStopping?.() ? await containersLane(cfg.containers, rt.x, now) : undefined;
-  const summary = summaryLines(host, dryRun, brewStatus, npmLine, mas, containers, rt.reviewerLine);
+  // The freshness record (freshness.ts): read-only evidence, never a change of rc; a stop leaves it out.
+  const today = dayOf(now);
+  const fresh = opts.isStopping?.() ? undefined : await freshnessOf(rt, today, [...b.upgraded.map((n) => ({ kind: "formula" as const, name: last(n) })), ...b.casksUp.map((n) => ({ kind: "cask" as const, name: last(n) })), ...npmRun.upgraded.map((n) => ({ kind: "npm" as const, name: n }))], rc !== 0);
+  const summary = summaryLines(host, dryRun, brewStatus, npmLine, mas, containers, rt.reviewerLine, fresh && freshnessRows(fresh.behind, fresh.sinceRun, cfg.freshness ?? DEFAULT_FRESHNESS));
   for (const l of summary) sink?.(l);
   // A run being stopped by a signal sends no done notice: its ABORTED line is the last word.
   // A notice that cannot be sent never ends the run: a warning, and the result file is still written.
@@ -318,6 +343,7 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
       upgraded: [...b.upgraded, ...b.casksUp, ...b.appUpgraded, ...npmRun.upgraded],
       held: uniq(heldNames),
       linkage: b.linkageNote, log: rt.cfg.logFile ?? "",
+      ...(fresh ? { freshness: { behind: fresh.behind.map((x) => ({ name: x.name, days: x.days, ...(x.unchecked ? { unchecked: true as const } : {}) })), daysSinceRun: fresh.sinceRun ?? null } } : {}),
     },
   });
   return { log, summary, rc, plan: { holds: Object.fromEntries(rt.b.plan.holds), typeAHeld: [...rt.b.plan.typeAHeld], typeAUp: [...rt.b.plan.typeAUp] } };

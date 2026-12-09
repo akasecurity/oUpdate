@@ -8,6 +8,7 @@
   "test/apply/config.test.ts",
   "test/apply/containers.test.ts",
   "test/apply/formula.test.ts",
+  "test/apply/freshness.test.ts",
   "test/apply/ground.test.ts",
   "test/apply/linkage-reinstall.test.ts",
   "test/apply/readiness.test.ts",

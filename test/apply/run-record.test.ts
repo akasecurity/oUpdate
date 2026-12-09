@@ -104,7 +104,7 @@ describe("the per-run from-version record", () => {
   test("a dry run writes nothing at all", async () => {
     const h = fakeHost(base);
     await applyHost(testConfig(), h.exec, h.fs, { dryRun: true, now });
-    expect(h.writes).toEqual([]);
+    expect(h.writes).toEqual(["/state.test/freshness.json"]); // only the freshness record
     expect([...h.files.keys()].filter((k) => k.includes("/runs/"))).toEqual([]);
   });
 

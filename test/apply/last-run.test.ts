@@ -209,6 +209,12 @@ describe("last-run.json (OUP-326)", () => {
     const r = await run({ ...BREW, answers: { "brew linkage --test good-a": { rc: 1, out: "==> Checking good-a linkage\nMissing libraries:\n  libx.dylib\n" } } });
     expect(r.doc.linkage).toContain("LINKAGE FAILED: good-a");
   });
+  test("a stopped run carries the previous lastOk, never its own end time", async () => {
+    // Fails on: `ok` in writeLastRun (last-run.ts): a stopped run with rc 0 counted as ok and reset the stale-run count.
+    const files = { [FILE]: JSON.stringify({ ok: false, lastOk: "2026-10-18T07:00:00-07:00" }) };
+    const r = await run({ ...BREW, files }, { apply: { isStopping: () => true, cliRc: () => 0 } });
+    expect(r.doc).toMatchObject({ ok: false, stopped: true, lastOk: "2026-10-18T07:00:00-07:00" });
+  });
   test("a run a signal stopped is not ok and says stopped, with the rc of the apply result", async () => {
     const r = await run(BREW, { apply: { isStopping: () => true, cliRc: () => 143 } });
     expect(r.doc).toMatchObject({ ok: false, rc: 143, stopped: true });
@@ -224,6 +230,6 @@ describe("last-run.json (OUP-326)", () => {
     expect(r.text).toBeDefined();
     expect(r.text).not.toContain("SECRET-NOTIFY-TOKEN-9f3");
     expect(r.text).not.toContain("CONFIG-VALUE-7c1");
-    expect(Object.keys(r.doc).sort()).toEqual(["ended", "failed", "held", "host", "linkage", "log", "ok", "pid", "rc", "started", "upgraded", "version"]);
+    expect(Object.keys(r.doc).sort()).toEqual(["ended", "failed", "freshness", "held", "host", "lastOk", "linkage", "log", "ok", "pid", "rc", "started", "upgraded", "version"]);
   });
 });

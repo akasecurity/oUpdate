@@ -2,6 +2,7 @@
 // option and result types, the run's context and brew bookkeeping, and the small name helpers.
 
 import type { RunRecord } from "./run-record.ts";
+import type { FreshCollector } from "./freshness.ts";
 import { realpathSync } from "node:fs";
 import type { AppNet } from "./appbundle.ts";
 import type { Reviewer } from "../review.ts";
@@ -328,6 +329,8 @@ export interface RunCtx {
   r: Reviewer;
   /** The reviewer health check's loud text (reviewer-health.ts), set at the start of the run; undefined when it answered. */
   reviewerLine?: string;
+  /** What the package queries found outdated this run, for the freshness record (freshness.ts). */
+  fresh: FreshCollector;
   tb: NonNullable<ApplyOptions["typeB"]>;
   log: string[];
   stamp: string;

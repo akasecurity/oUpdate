@@ -152,6 +152,7 @@ export async function brewSection(rt: RunCtx) {
   let casks: string[] = [];
   if (c.rc !== 0) await brewFailed("cask-outdated-query");
   else casks = words(c.out);
+  const caskAll = [...casks]; // before the exclusions: a package that is only held or excluded is still behind
 
   // Casks never auto-managed here.
   casks = casks.filter((k) => {
@@ -310,7 +311,23 @@ export async function brewSection(rt: RunCtx) {
     formulas = keep;
   }
 
+  const brewOk = f.rc === 0 && c.rc === 0;
+  // Every outdated row for the freshness record, held, pinned and excluded ones too: a hold is what must show as behind.
+  const noteRows = (out: string) =>
+    rt.fresh.note(["formula", "cask"], out.split("\n").flatMap((l) => {
+      const m = l.trim().match(/^(\S+) \([^)]*\)(?:, \S+ \([^)]*\))* (<|!=) /);
+      if (!m) return [];
+      const name = last(m[1]!);
+      const [from = "?", to = "?"] = outdatedVersions(name, l).split("→");
+      return [{ kind: m[2] === "<" ? "formula" : "cask", name, from, to } as const];
+    }));
   if (!formulas.length && !casks.length) {
+    if (brewOk && !outdatedAll.length && !caskAll.length) rt.fresh.note(["formula", "cask"], []);
+    else if (brewOk) {
+      // Everything outdated is held or excluded: read the rows for their versions; a failed read notes nothing, so no entry is pruned.
+      const hq = await x([cfg.brew, "outdated", "--verbose", "--greedy-auto-updates", ...(b.fetchHead ? ["--fetch-HEAD"] : [])]);
+      if (hq.rc === 0) noteRows(`${hq.out}${hq.err}`);
+    }
     log.push("brew: nothing to update");
     if (!b.failed.length) b.nothing = true;
     return;
@@ -322,6 +339,7 @@ export async function brewSection(rt: RunCtx) {
     await brewFailed("outdated-query");
     return;
   }
+  if (brewOk) noteRows(`${vq.out}${vq.err}`);
   // Excluded and held names stay out of the review table too (literal, by last segment). A cask exclusion hides a cask row only:
   // a formula that shares the name stays in the table (and so in the version record) unless a pin or hold names it.
   const hold = brewHeldBase();
