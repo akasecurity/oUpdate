@@ -212,3 +212,26 @@ describe("parseApplyConfig", () => {
     expect(() => parseApplyConfig(text, "hosta", { OUP_STATE: "/state.test", base_url: "https://h.test/v1", OUP_KEY: "" })).toThrow("OUP_KEY");
   });
 });
+
+describe("parseApplyConfig: restart", () => {
+  const S = { stateDir: "/state.test" };
+  const svc = { name: "example-service", command: ["/usr/local/bin/example-restart", "a b;c"], order: 2 };
+  // Fails on: the `restart` branch of parseApplyConfig (absent: the key is not returned, so the formula stays held).
+  test("absent: no restart key; present: services keep their argv as an array and the guard is read", () => {
+    expect(parseApplyConfig(cfg(S), "hosta").restart).toBeUndefined();
+    const c = parseApplyConfig(cfg({ ...S, restart: { guard: ["/usr/local/bin/example-idle"], services: [svc, { ...svc, name: "other", order: 1, timeoutSec: 5 }] } }), "hosta");
+    expect(c.restart).toEqual({ guard: ["/usr/local/bin/example-idle"], services: [svc, { name: "other", command: svc.command, order: 1, timeoutSec: 5 }] });
+  });
+  test("mistakes are errors: unknown key, a shell string, a relative argv, a missing or fractional order, a repeated name, no services", () => {
+    const bad = (restart: unknown) => () => parseApplyConfig(cfg({ ...S, restart }), "hosta");
+    expect(bad({ services: [svc], extra: 1 })).toThrow("apply.restart: unknown key extra");
+    expect(bad({ services: [{ ...svc, extra: 1 }] })).toThrow("apply.restart.services[0]: unknown key extra");
+    expect(bad({ services: [{ ...svc, command: "/usr/local/bin/example-restart a" }] })).toThrow("services[0].command must be an argv");
+    expect(bad({ services: [{ ...svc, command: ["example-restart"] }] })).toThrow("first entry is an absolute path");
+    expect(bad({ services: [{ name: "x", command: svc.command }] })).toThrow("services[0].order must be an integer");
+    expect(bad({ services: [{ ...svc, order: 1.5 }] })).toThrow("order must be an integer");
+    expect(bad({ services: [svc, svc] })).toThrow("is listed twice");
+    expect(bad({ services: [] })).toThrow("services must be a non-empty array");
+    expect(bad({ services: [svc], guard: "/usr/local/bin/g" })).toThrow("restart.guard must be an argv");
+  });
+});
