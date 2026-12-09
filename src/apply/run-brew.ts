@@ -93,7 +93,7 @@ export function assembleBrew(rt: RunCtx): string {
     b.stuck.length ? `STUCK: ${b.stuck.join(" ")}` : "",
     b.pinned.length ? `PINNED: ${b.pinned.join(" ")}` : "",
     b.selfBun.length ? `HELD: ${b.selfBun.map((n) => `${n} (runs under it)`).join(", ")}` : "",
-    b.runtimeIgnored.length ? `RESTART RECORDS IGNORED: ${b.runtimeIgnored.map((f) => JSON.stringify(f)).join(", ")}` : "",
+    b.runtimeIgnored.length ? `RESTART RECORDS IGNORED: ${b.runtimeIgnored.map((f) => JSON.stringify(f).replace(/;/g, "\\u003b")).join(", ")}` : "",
     b.runtimeNotes.length ? `RESTART PENDING: ${b.runtimeNotes.join(", ")}` : "",
     b.rcHeld.length ? `HELD by release check: ${b.rcHeld.join(" ")}` : "",
     b.rcNotes.length ? `release check: ${b.rcNotes.join(", ")}` : "",
