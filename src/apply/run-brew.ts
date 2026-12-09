@@ -6,6 +6,7 @@ import { TAILSCALE } from "./tailscale-verify.ts";
 import { join } from "node:path";
 import { appBundleUpgrade, realAppNet } from "./appbundle.ts";
 import { upgradeUnits } from "./dependents.ts";
+import { pendingRestarts, runRestarts } from "./runtime-restart.ts";
 import type { ApplyConfig, ReleaseCheck } from "./config.ts";
 import { LOG_ONLY, type Exec } from "./exec.ts";
 import { gkCheck, gkRelease, gkSnapshot, realGates, type GkEnv, type GkOptions } from "./gatekeeper.ts";
@@ -92,6 +93,7 @@ export function assembleBrew(rt: RunCtx): string {
     b.stuck.length ? `STUCK: ${b.stuck.join(" ")}` : "",
     b.pinned.length ? `PINNED: ${b.pinned.join(" ")}` : "",
     b.selfBun.length ? `HELD: ${b.selfBun.map((n) => `${n} (runs under it)`).join(", ")}` : "",
+    b.runtimeNotes.length ? `RESTART PENDING: ${b.runtimeNotes.join(", ")}` : "",
     b.rcHeld.length ? `HELD by release check: ${b.rcHeld.join(" ")}` : "",
     b.rcNotes.length ? `release check: ${b.rcNotes.join(", ")}` : "",
     b.pinWarn, stale, b.linkageNote, b.waiterNote, notifyNote,
@@ -110,6 +112,7 @@ export async function brewSection(rt: RunCtx) {
     return;
   }
   b.started = true;
+  await retryPendingRestarts(rt);
 
   // 1. Sync the formula repo. A failed update ends the brew phase: the outdated list and any upgrade
   // would run against a stale tap.
@@ -177,6 +180,14 @@ export async function brewSection(rt: RunCtx) {
   // The bun this run is executing. Upgrading Homebrew's bun replaces that binary mid-run
   // (brew cleanup then deletes the keg). It is held; a deliberate step updates it later.
   const self = holdRunningBun(formulas, opts.bunExec ?? process.execPath);
+  // With config `restart` it is upgraded instead, its old keg kept until the restarts are done (runtimeRestartStep), so no hold stays open past the run.
+  if (cfg.restart && self.held.length) {
+    for (const n of self.held) log.push(`  ${dryRun ? "dry-run: would upgrade" : "upgrading"} ${n} under the run (restart.services: its old keg is kept until the restarts are done)`);
+    b.runtimeSelf.push(...self.held);
+    rt.installEnv.HOMEBREW_NO_INSTALL_CLEANUP = "1";
+    self.kept = [...formulas];
+    self.held = [];
+  }
   for (const n of self.held) {
     log.push(`  holding ${n} (runs under it)`);
     holdOf(b, "formula", n, "runs under it");
@@ -507,13 +518,50 @@ export async function brewSection(rt: RunCtx) {
   }
 }
 
+/** A record left by an earlier run: its restarts are retried before anything else, and its old keg is kept (no install cleanup) while it is pending. */
+async function retryPendingRestarts(rt: RunCtx) {
+  const { cfg, log, b, fs, dryRun, x } = rt;
+  if (!cfg.restart || dryRun) return;
+  let names: string[];
+  try {
+    names = await pendingRestarts({ fs, stateDir: cfg.stateDir });
+  } catch (e) {
+    log.push(`  FAILED: the pending restart records cannot be read (${e instanceof Error ? e.message : String(e)}) — no install cleanup this run`);
+    b.failed.push("pending-restarts-unread");
+    rt.installEnv.HOMEBREW_NO_INSTALL_CLEANUP = "1";
+    return;
+  }
+  if (names.length) rt.installEnv.HOMEBREW_NO_INSTALL_CLEANUP = "1";
+  for (const n of names) {
+    log.push(`--- pending restarts of ${n} ---`);
+    const o = await runRestarts({ exec: x, fs, stateDir: cfg.stateDir, log }, cfg.restart, n);
+    if (o.state === "done") b.runtimeClean.push(n);
+    else (b.runtimePending.add(n), b.runtimeNotes.push(`${n} (${o.state === "busy" ? "guard says busy" : `restart of ${o.service} failed`})`));
+  }
+}
+
+/** After the run's other upgrades: the restarts for a runtime formula this run upgraded, then the cleanup of its old keg and of those a retry cleared. Only here does the old keg go, so nothing the run starts later loses its binary. */
+export async function runtimeRestartStep(rt: RunCtx) {
+  const { cfg, log, b, fs, x } = rt;
+  if (!cfg.restart || rt.dryRun) return;
+  const upgraded = new Set(b.upgraded.map(last));
+  for (const n of b.runtimeSelf.map(last).filter((m) => upgraded.has(m))) {
+    log.push("", `--- restarts after ${n} ---`);
+    const o = await runRestarts({ exec: x, fs, stateDir: cfg.stateDir, log }, cfg.restart, n);
+    if (o.state === "done") b.runtimeClean.push(n);
+    else (b.runtimePending.add(n), b.runtimeNotes.push(`${n} (${o.state === "busy" ? "guard says busy" : `restart of ${o.service} failed`})`));
+  }
+  for (const n of b.runtimeClean) log.push(`  cleanup ${n}:`, ...(await x([cfg.brew, "cleanup", n], { ...LOG_ONLY })).out.trimEnd().split("\n").slice(-5));
+}
+
 export async function cleanup(rt: RunCtx) {
   const { log, x, quarantined, rcPending, rcBroken, cfg } = rt;
   log.push("--- brew cleanup ---");
   // A quarantined service's reviewed keg, and a formula whose release check has not decided (its
   // previous keg is the rollback): clean everything else by name.
   // A risky package (tailscale) is never cleaned: its previous keg stays after a pass until the next verified upgrade replaces it with the then-previous one.
-  const skip = [...new Set([...(quarantined ? [quarantined.name] : []), ...rcPending.keys(), ...rcBroken, ...cfg.riskyKeepPrevious.map(last)])];
+  // A runtime formula the updater runs under is cleaned by runtimeRestartStep once its restarts are done, and never before.
+  const skip = [...new Set([...rt.b.runtimeSelf.map(last), ...rt.b.runtimePending, ...(quarantined ? [quarantined.name] : []), ...rcPending.keys(), ...rcBroken, ...cfg.riskyKeepPrevious.map(last)])];
   if (skip.length) {
     const fl = await x([cfg.brew, "list", "--formula", "--full-name"]);
     const cl = await x([cfg.brew, "list", "--cask"]);

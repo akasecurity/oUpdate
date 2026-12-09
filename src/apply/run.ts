@@ -54,7 +54,7 @@ import { firewallAllow } from "./firewall.ts";
 import { pendingFromOutdated, trackStuck } from "./stuck.ts";
 import { awaitingTapApproval, typeBUpgrades, type TypeBEnv, type TypeBOptions } from "./typeb.ts";
 import { handoff, waiterReport, type DeferredService, type WaiterEnv } from "./waiter.ts";
-import { brewSection, casksSection, appBundlesSection, cleanup, gkEnv } from "./run-brew.ts";
+import { brewSection, casksSection, appBundlesSection, cleanup, gkEnv, runtimeRestartStep } from "./run-brew.ts";
 import { releaseChecksSection } from "./run-release.ts";
 import { sweepLockPath } from "./tailscale-sweep.ts";
 import { claudeCodeStep, finishRun, npmStep, postUpgradeChecks, staleKegStep } from "./run-steps.ts";
@@ -547,6 +547,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     // Reinstall what the check names (never a pinned or held formula), then test those names again; the note says what is left.
     b.linkageNote = await linkageRepair(rt, l.bad, l.note);
   });
+  await step("brew", "runtime restarts", () => runtimeRestartStep(rt));
   await step("brew", "firewall allow", async () => {
     if (b.noBrew || !cfg.firewallAllow.length || process.platform !== "darwin") return;
     log.push("", "--- firewall allow ---");

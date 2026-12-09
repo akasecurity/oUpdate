@@ -188,7 +188,8 @@ export function fakeHost(s: HostScript = {}) {
     isSymlink: async () => false,
     kind: async (p) => ((s.failStat ?? []).includes(p) ? undefined : dirs.has(p) ? "dir" : "file"),
     isExecutable: async (p) => (s.executables ?? []).includes(p),
-    listDir: async () => [],
+    // The pending-restarts record directory lists the files written under it (the other directories list nothing, as before).
+    listDir: async (p) => (p.endsWith("/pending-restarts") ? [...files.keys()].filter((k) => k.startsWith(`${p}/`)).map((k) => k.slice(p.length + 1)) : []),
     readFile: async (p) => {
       if ((s.failRead ?? []).includes(p)) throw new Error("EISDIR: illegal operation on a directory");
       return files.get(p);

@@ -279,6 +279,12 @@ export function newBrewState(dryRun: boolean) {
     rcHeldNames: [] as string[],
     /** Formulae named bun held because this process is that Homebrew binary. */
     selfBun: [] as string[],
+    /** With config `restart`: the formulae the updater runs under that this run may upgrade (not held), and those whose restarts are still pending ("<formula> (<why>)", read by the summary). */
+    runtimeSelf: [] as string[],
+    runtimeNotes: [] as string[],
+    runtimePending: new Set<string>(),
+    /** The formulae whose restarts all exited 0 this run: their old keg is cleaned at the end of the brew phase. */
+    runtimeClean: [] as string[],
     /** The decisions as data (ApplyPlan); the first hold of a name stays. */
     plan: { holds: new Map<string, string>(), typeAHeld: new Set<string>(), typeAUp: new Set<string>() },
   };
