@@ -41,6 +41,7 @@ import type { Exec, ExecResult } from "./exec.ts";
 import { gitVia } from "./surface.ts";
 import type { BrewFormulaInfo } from "./formula.ts";
 import type { ApplyFs } from "./fs.ts";
+import { portableRuby } from "./formula-gates.ts";
 import { gkCheck, gkRelease, gkRevert, realGates, type GkOptions } from "./gatekeeper.ts";
 import { linkageCheck, relinkUpgraded, type KegEnv } from "./kegs.ts";
 import { linkageRepair } from "./reinstall.ts";
@@ -310,6 +311,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     },
     readFile: fs.readFile,
     git: gitVia(x),
+    ruby: portableRuby(x, cfg.brew, (p) => fs.isExecutable(p)),
   };
   const tbOpts: TypeBOptions = { officialTaps: cfg.officialTaps, host, logFile: cfg.logFile, notify, caps: cfg.caps, upstreamTaps: cfg.upstreamTaps, allowPrerelease: cfg.allowPrerelease };
 

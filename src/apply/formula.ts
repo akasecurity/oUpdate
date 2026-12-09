@@ -9,7 +9,7 @@
 
 import type { Reviewer } from "../review.ts";
 import { chunkedReview, type Caps } from "./chunked.ts";
-import { artifactKind, formulaDeps, formulaUrls, loadsOtherFiles, supportFilesChanged, urlOrigin } from "./formula-gates.ts";
+import { artifactKind, brewLoads, formulaDeps, formulaUrls, isFormulaFile, linkTarget, loadsOtherFiles, namedTapFiles, otherTapFiles, rubyCode, supportFilesChanged, underRoot, urlOrigin, type RubyRun } from "./formula-gates.ts";
 import { gatherSurface, gitFailed, type Git, type Surface } from "./surface.ts";
 import { tapIn } from "./taps.ts";
 
@@ -34,6 +34,8 @@ export interface FormulaEnv {
   cellar(name: string): Promise<string>;
   readFile(path: string): Promise<string | undefined>;
   git: Git;
+  /** brew's portable Ruby (portableRuby), to read a formula's code with Ripper; without it the raw text is read (fails closed). */
+  ruby?: RubyRun;
 }
 
 export interface TapPin {
@@ -198,9 +200,10 @@ export async function formulaReview(env: FormulaEnv, r: Reviewer, a: FormulaRevi
     oldText = shown.out;
     if (!fdiff) wholeNote = `the formula file shows no change between ${oldRev.slice(0, 12)} and the current tap checkout`;
     // Every path, a rename's source too (not left to rename detection or the user's diff.renames).
-    const names = await env.git(a.tapDir, ["diff", "--no-renames", "--name-only", `${oldRev}..${a.head}`]);
+    // NUL-separated (-z), as the ls-tree above: git never C-quotes a path then, so a non-ASCII cmd/ name is still matched.
+    const names = await env.git(a.tapDir, ["diff", "--no-renames", "--name-only", "-z", `${oldRev}..${a.head}`]);
     if (gitFailed(names)) return gate(`git could not list the changed tap files (rc ${names.rc}) — manual review`);
-    const changed = names.out.split("\n").filter(Boolean);
+    const changed = names.out.split("\0").filter(Boolean);
     if (a.upstream) {
       const g = await gatherSurface(env.git, a.tapDir, oldRev, a.head);
       if (!g.ok) surfaceWhy = g.why;
@@ -209,15 +212,53 @@ export async function formulaReview(env: FormulaEnv, r: Reviewer, a: FormulaRevi
         if (surface.findings.length) return gate(`upstream release surface — manual review: ${surface.findings.join("; ")}`);
       }
     } else {
-      const bad = supportFilesChanged(changed);
+      const sourceBuilt = a.artifact === "source";
+      // A prebuilt formula with a changed file brew would not load by its path: follow the tap's symlinks from every path brew
+      // loads (cmd -> tools, cmd/brew-x -> ../scripts/x.sh, and on through further links), so their targets count as loadable.
+      const linked: string[] = [];
+      if (!sourceBuilt && changed.some((f) => !isFormulaFile(f) && !brewLoads(f))) {
+        const tree = await env.git(a.tapDir, ["ls-tree", "-r", "-z", a.head]);
+        if (gitFailed(tree)) return gate(`cannot list the tap at ${a.head.slice(0, 12)} to follow its symlinks — manual review`);
+        const all = new Set(
+          tree.out
+            .split("\0")
+            .filter((e) => e.startsWith("120000 "))
+            .map((e) => e.slice(e.indexOf("\t") + 1)),
+        );
+        const links = new Set(all);
+        for (let grew = true; grew; ) {
+          grew = false;
+          for (const l of [...links]) {
+            if (!brewLoads(l) && !underRoot(l, linked)) continue;
+            links.delete(l);
+            const t = await env.git(a.tapDir, ["cat-file", "blob", `${a.head}:${l}`]);
+            if (gitFailed(t)) return gate(`cannot read the tap symlink ${l} — manual review`);
+            const to = linkTarget(l, t.out, (p) => all.has(p));
+            if (to !== undefined) {
+              linked.push(to);
+              grew = true;
+            }
+          }
+        }
+      }
+      const bad = supportFilesChanged(changed, sourceBuilt, linked);
       if (bad.length) return gate(`tap support files changed — manual review: ${bad.join(" ")}`);
     }
-    const others = changed.filter((f) => f !== rbPath);
-    if (others.length && loadsOtherFiles(ftext)) {
+    // The formula's code, read by Ruby only when another tap file changed; when Ruby cannot read it, its raw text is read
+    // (fails closed) and the run log and the hold say why, so a hold that never clears can be traced.
+    const lexed = changed.some((f) => f !== "" && f !== rbPath) ? await rubyCode(ftext, env.ruby) : { code: ftext };
+    const code = "code" in lexed ? lexed.code : undefined;
+    const why = "why" in lexed ? lexed.why : undefined;
+    const rawNote = why ? ` (the formula's raw text was read: ${why})` : "";
+    if (why) log.push(`${a.pkg}: formula code not read by Ruby (${why}); its raw text is read`);
+    const others = otherTapFiles(changed, rbPath, ftext, code);
+    if (others.length && loadsOtherFiles(ftext, code)) {
       return gate(
-        `formula loads other tap files (require/load/*eval/send(:require)/__dir__/__FILE__/IO|File reads/Pathname) and other tap files changed — manual review: ${others.join(" ")}`,
+        `formula loads other tap files (require/load/*eval/send/__dir__/__FILE__/IO|File reads/Pathname/the tap's path) and other tap files changed — manual review: ${others.join(" ")}${rawNote}`,
       );
     }
+    const named = namedTapFiles(others, ftext);
+    if (named.length) return gate(`formula names changed tap files — manual review: ${named.join(" ")}`);
   }
 
   if (a.upstream && !surface) return gate(`upstream tap: the release diff cannot be established (${surfaceWhy}) — manual review`);

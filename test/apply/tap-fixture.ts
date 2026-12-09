@@ -36,6 +36,15 @@ end
 /** A fixture git call that outlives this is killed and reported, so a hang is a named failure and not a blank answer. */
 export const GIT_TIMEOUT_MS = 15_000;
 
+/** A real Ruby for the Ripper program: the host's ruby. Never brew (a `brew ruby` would turn on brew's developer mode). */
+export const realRuby = async (program: string, stdin: string) => {
+  const ruby = Bun.which("ruby");
+  if (!ruby) throw new Error("these tests need a ruby on PATH");
+  const p = Bun.spawn([ruby, "--disable-gems", "-e", program], { stdin: new TextEncoder().encode(stdin), stdout: "pipe", stderr: "ignore" });
+  const out = await new Response(p.stdout).text();
+  return { rc: await p.exited, out };
+};
+
 /**
  * One git call, hermetic: no user or system config, no auto gc or maintenance (a detached one can hold the output
  * pipe open), no prompts. A call that outlives `timeoutMs` is killed and says so (rc 124), never an empty answer.
@@ -155,6 +164,7 @@ export function fixture(f: Fx = {}) {
       return (await file.exists()) ? file.text() : undefined;
     },
     git: async (d, args) => git(d, ...args),
+    ruby: realRuby,
   };
   return { env, tap, head, oldRev };
 }
