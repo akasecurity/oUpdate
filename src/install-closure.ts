@@ -8140,7 +8140,10 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
       // does (with `other`) and, when `otherNew` holds a name, once more with it. A widening that only the second read gives is kept to the end, so
       // the stops main reaches later in the scan (its budget) are still reached. Only the opener above adds parameters: `params` only feeds `notFn`
       // (a call of a parameter is an unresolved callee); it no longer lets a load of a bare name through, and it has no scope.
-      const ks = k >= 0 && /["'`/]/.test(text.slice(k, close)) ? backStr(close, 2000) : -1;
+      const lit = k >= 0 && /["'`/]/.test(text.slice(k, close));
+      const ks = lit ? backStr(close, 2000) : -1;
+      // A bracket inside a string near the end of a long pattern stops `back` at the wrong opener, and the string-blind scan finds none within the look-back: the names the pattern binds are unknown.
+      if (lit && ks < 0 && m[0][0] !== ")") lostPattern = true;
       for (const kk of ks >= 0 && ks < k ? [k, ks] : [k]) {
         if (kk < 0) (poison = true, m[0][0] !== ")" && (lostPattern = true));
         else if (m[0][0] === ")" && /\b(?:if|while|for|switch|with)\s*$/.test(text.slice(Math.max(0, kk - 12), kk))) continue;
