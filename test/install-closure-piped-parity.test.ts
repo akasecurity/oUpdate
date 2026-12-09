@@ -162,3 +162,22 @@ describe("a piped line unwraps a package runner in front of node like the unpipe
     expect(held(line)).toEqual([]);
   });
 });
+
+describe("a piped line reads an expansion in a script word's arguments like the unpiped line", () => {
+  test.each([
+    // Fails on: stageEvalsExpansion, whose script-argument branch skipped a word with a `/` (`"$A/b"`), a flag word (`--mode="$ENV"`) and every bun script.
+    'node build.js --mode="$ENV"',
+    'node build.js "$A/b"',
+    'bun build.js "$ENV"',
+    'bun build.js --mode="$ENV"',
+  ])("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  test.each([
+    'node build.js | tee "$LOG"',
+    'bun build src/i.ts -e "$EXT" | cat',
+  ])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+});
