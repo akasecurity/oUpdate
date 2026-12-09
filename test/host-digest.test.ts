@@ -417,6 +417,25 @@ describe("renderDigest: summary parts", () => {
     expect(section(dry, "Waiting on you")).toBe("Nothing waits on you.");
   });
 
+  test("the containers lane: a stale image or a flagged skip waits on the reader, age unknown is a note, fresh images are quiet", () => {
+    // Fails on: the containers lane's reading in renderDigest (digest.ts): the lane line was shown as an unrecognized line.
+    const lane = (t: string) => digest(`${QUIET}  mas:  not checked — the App Store phase is not in oupdate\n  containers: ${t}\n`);
+    const stale = lane("STALE image registry.example/team/app-a:1.4.0 37d old (created 2026-11-01, limit 21d)");
+    expect(section(stale, "Waiting on you")).toBe("- containers: STALE image registry.example/team/app-a:1.4.0 37d old (created 2026-11-01, limit 21d)");
+    expect(section(lane("flag: images not checked, no docker daemon"), "Waiting on you")).toBe("- containers: flag: images not checked, no docker daemon");
+    const unknown = lane("images within 21d; age unknown for 1 image");
+    expect(section(unknown, "Waiting on you")).toBe("Nothing waits on you.");
+    expect(section(unknown, "Notes")).toBe("- containers: images within 21d; age unknown for 1 image");
+    const fresh = lane("images within 21d");
+    expect(section(fresh, "Waiting on you")).toBe("Nothing waits on you.");
+    expect(fresh).not.toContain("unrecognized");
+  });
+  test("summaryLines: a containers lane is the fifth row, one line; none given adds no row", () => {
+    expect(summaryLines("studio", false, "nothing to update", "nothing to update", "m", "STALE image a/b:1 30d old\n=== x")).toEqual([
+      "", "=== studio summary ===", "  brew: nothing to update", "  npm:  nothing to update", "  mas:  m", "  containers: STALE image a/b:1 30d old === x",
+    ]);
+    expect(summaryLines("studio", false, "b", "n", "m")).toHaveLength(5);
+  });
   test("a status with line breaks is written as one line per lane, so no continuation can end or hide the block", () => {
     const lines = summaryLines("studio", false, "FLAGGED — FLAG: first half\n=== second half\n  npm: FAILED — foo", "nothing to update", "not checked — the App Store phase is not in oupdate");
     expect(summaryLines("studio", false, "FLAGGED — FLAG: a\rb\u2028c\u2029d\r\ne", "nothing to update", "m")[2]).toBe("  brew: FLAGGED — FLAG: a b c d e");

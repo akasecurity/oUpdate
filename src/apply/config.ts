@@ -10,6 +10,7 @@ import type { LabelRestart } from "./kegs.ts";
 import type { AppBundle } from "./appbundle.ts";
 import { RESTART_ARGV_MAX, type StaleOwner } from "./owner-waiter.ts";
 import { DEFAULT_CANARY_ORDER, DEFAULT_RISKY_KEEP_PREVIOUS, verifyPeers } from "./tailscale-sweep.ts";
+import { DEFAULT_STALE_IMAGE_DAYS, type ContainersConfig } from "./containers.ts";
 import { parseFirewallAllow, type FirewallAllow } from "./firewall.ts";
 import { validateReviewerSpec, type ReviewerSpec } from "../adapters/reviewer/spec.ts";
 
@@ -125,6 +126,11 @@ export interface ApplyConfig {
    * (argv[0] absolute) is run detached with the label appended, never waited for.
    */
   labelRestart?: LabelRestart;
+  /**
+   * The containers lane of the summary (containers.ts): a compose project whose images older than staleImageDays are named STALE. Report-only.
+   * An object so a later key (a per-service policy) adds to it; an unknown key is an error today. Absent: no lane.
+   */
+  containers?: ContainersConfig;
   /** A stale-keg label not in labelRestart: "kickstart" (the default) restarts it, "report" only names it. */
   staleKegUnlisted?: "kickstart" | "report";
   /**
@@ -193,7 +199,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "labelRestart", "staleKegUnlisted", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "timeoutMs", "upgradeTimeoutMs", "npmRegistry", "firewallAllow", "caps",
+  "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "labelRestart", "staleKegUnlisted", "containers", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "timeoutMs", "upgradeTimeoutMs", "npmRegistry", "firewallAllow", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
 
@@ -438,6 +444,17 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     }
     postUpgradeCheck = Object.fromEntries(entries);
   }
+  let containers: ContainersConfig | undefined;
+  if (a.containers !== undefined) {
+    const cw = `${w}.containers`;
+    const c = a.containers;
+    if (!isObj(c)) throw new Error(`${cw} must be an object`);
+    for (const k of Object.keys(c)) if (k !== "composeDir" && k !== "staleImageDays") throw new Error(`${cw}: unknown key ${k}`);
+    const composeDir = path(c, "composeDir", cw);
+    if (!composeDir) throw new Error(`${cw}.composeDir is required`);
+    if (c.staleImageDays !== undefined && (typeof c.staleImageDays !== "number" || !Number.isInteger(c.staleImageDays) || c.staleImageDays < 0)) throw new Error(`${cw}.staleImageDays must be a non-negative integer (0 turns the lane off)`);
+    containers = { composeDir, staleImageDays: (c.staleImageDays as number | undefined) ?? DEFAULT_STALE_IMAGE_DAYS };
+  }
   const staleKegUnlisted = a.staleKegUnlisted === "report" ? "report" : "kickstart";
   if (a.staleKegUnlisted !== undefined && a.staleKegUnlisted !== staleKegUnlisted) throw new Error(`${w}.staleKegUnlisted must be "kickstart" or "report"`);
   const jobRunners = list(a, "jobRunners", w);
@@ -484,6 +501,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     restartHelper,
     labelRestart,
     staleKegUnlisted,
+    ...(containers ? { containers } : {}),
     ...(jobRunners ? { jobRunners } : {}),
     ...(a.staleOwners !== undefined ? { staleOwners: (a.staleOwners as unknown[]).map(staleOwner) } : {}),
     appBundles: ((a.appBundles as unknown[] | undefined) ?? []).map(appBundle),

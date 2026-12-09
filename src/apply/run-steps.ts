@@ -3,6 +3,7 @@
 
 import { basename, dirname, join } from "node:path";
 import { groupAlive, isStopping as execStopping, LOG_ONLY } from "./exec.ts";
+import { containersLane } from "./containers.ts";
 import { staleKegCheck } from "./kegs.ts";
 import { MAS_NOT_CHECKED } from "./summary-text.ts";
 import { isoZone, writeLastRun } from "./last-run.ts";
@@ -255,7 +256,7 @@ export async function postUpgradeChecks(rt: RunCtx, npmRun: NpmRun): Promise<voi
  * The summary block's lines. A status can carry free text (a reviewer's reason) with line breaks;
  * each lane stays one line, so a reader never meets a continuation line of its own.
  */
-export function summaryLines(host: string, dryRun: boolean, brewStatus: string, npmLine: string, mas: string): string[] {
+export function summaryLines(host: string, dryRun: boolean, brewStatus: string, npmLine: string, mas: string, containers?: string): string[] {
   const flat = (t: string) => t.replace(/\s*[\r\n\u2028\u2029]+\s*/g, " ");
   return [
     "",
@@ -263,12 +264,13 @@ export function summaryLines(host: string, dryRun: boolean, brewStatus: string, 
     `  brew: ${flat(brewStatus)}`,
     `  npm:  ${flat(npmLine)}`,
     `  mas:  ${flat(mas)}`,
+    ...(containers === undefined ? [] : [`  containers: ${flat(containers)}`]),
   ];
 }
 
 /** The summary block, the done notice and the result. */
 export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: string; ccPart: string | undefined; prevName: string }): Promise<ApplyResult> {
-  const { opts, dryRun, host, log, b, notify, npmFailed } = rt;
+  const { opts, dryRun, host, log, b, notify, npmFailed, cfg, now } = rt;
   const { npmRun, npmStatus, ccPart, prevName } = a;
   const sink = opts.onLine;
   const brewStatus = assembleBrew(rt);
@@ -286,13 +288,15 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   // From the structured failures, never from the status text: a hold reason quoted there may contain the word FAILED or ERROR.
   const ccFailed = !!ccPart?.startsWith("claude-code: FAILED");
   const rc: 0 | 1 = b.failed.length || npmFailed.length || npmRun.failed.length || npmRun.errored || ccFailed ? 1 : 0;
-  const summary = summaryLines(host, dryRun, brewStatus, npmLine, mas);
+  // Read-only and report-only: it never changes rc, and a stop leaves it out.
+  const containers = cfg.containers && !opts.isStopping?.() ? await containersLane(cfg.containers, rt.x, now) : undefined;
+  const summary = summaryLines(host, dryRun, brewStatus, npmLine, mas, containers);
   for (const l of summary) sink?.(l);
   // A run being stopped by a signal sends no done notice: its ABORTED line is the last word.
   // A notice that cannot be sent never ends the run: a warning, and the result file is still written.
   if (!dryRun && !opts.isStopping?.()) {
     try {
-      await notify(`📋 <b>${host} ${prevName} done (oupdate)</b>\nbrew: ${brewStatus}\nnpm:  ${npmLine}\nmas:  ${mas}`);
+      await notify(`📋 <b>${host} ${prevName} done (oupdate)</b>\nbrew: ${brewStatus}\nnpm:  ${npmLine}\nmas:  ${mas}${containers === undefined ? "" : `\ncontainers: ${containers}`}`);
     } catch (e) {
       log.push(`  WARNING: the done notice failed (${e instanceof Error ? e.message : String(e)})`);
     }
