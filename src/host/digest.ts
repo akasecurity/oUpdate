@@ -33,6 +33,14 @@ const one = (s: string) => {
   const cut = cps.length > MAX_REASON ? `${cps.slice(0, MAX_REASON - 1).join("")}…` : t;
   return cut.replace(/</g, "\\<").replace(/\]\(/g, "]\\(");
 };
+/** A quoted record file name, as the summary writes it (JSON); an unreadable quote stays as written. */
+const jsonName = (s: string): string => {
+  try {
+    return String(JSON.parse(s));
+  } catch {
+    return s;
+  }
+};
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** A name safe to print inside a copyable command: never one that reads as an option. */
 const SAFE_NAME = /^(?!-)[A-Za-z0-9@+._/-]+$/;
@@ -201,7 +209,7 @@ const PARTS: Part[] = [
       }
     },
   },
-  { re: /^RESTART RECORDS IGNORED: (.*)$/, on: (m, o) => { for (const s of m[1]!.split(", ")) o.waiting.push(`${one(s)}: a file in the pending-restarts directory that is not a formula record is ignored; remove it`); } },
+  { re: /^RESTART RECORDS IGNORED: (.*)$/, on: (m, o) => { for (const s of m[1]!.match(/"(?:[^"\\]|\\.)*"|[^,\s][^,]*/g) ?? []) o.waiting.push(`${one(s.startsWith('"') ? jsonName(s) : s)}: a file in the pending-restarts directory that is not a formula record is ignored; remove it`); } },
   // A FAIL, a failed step or a check that could not run needs a person; a PASS or a wait is a note.
   {
     re: /^release check: (.*)$/,

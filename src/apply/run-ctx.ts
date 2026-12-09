@@ -285,6 +285,8 @@ export function newBrewState(dryRun: boolean) {
     runtimePending: new Set<string>(),
     /** Files in the pending-restarts directory that are not formula names: listed in the summary, never acted on. */
     runtimeIgnored: [] as string[],
+    /** The formulae already reported as restart-stuck this run: a record settled twice in one run (the retry, then the upgrade's own restarts) is one failure. */
+    runtimeStuck: new Set<string>(),
     /** The formulae whose restarts all exited 0 this run: their old keg is cleaned at the end of the brew phase. */
     runtimeClean: [] as string[],
     /** The decisions as data (ApplyPlan); the first hold of a name stays. */

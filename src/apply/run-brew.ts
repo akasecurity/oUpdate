@@ -93,7 +93,7 @@ export function assembleBrew(rt: RunCtx): string {
     b.stuck.length ? `STUCK: ${b.stuck.join(" ")}` : "",
     b.pinned.length ? `PINNED: ${b.pinned.join(" ")}` : "",
     b.selfBun.length ? `HELD: ${b.selfBun.map((n) => `${n} (runs under it)`).join(", ")}` : "",
-    b.runtimeIgnored.length ? `RESTART RECORDS IGNORED: ${b.runtimeIgnored.join(", ")}` : "",
+    b.runtimeIgnored.length ? `RESTART RECORDS IGNORED: ${b.runtimeIgnored.map((f) => JSON.stringify(f)).join(", ")}` : "",
     b.runtimeNotes.length ? `RESTART PENDING: ${b.runtimeNotes.join(", ")}` : "",
     b.rcHeld.length ? `HELD by release check: ${b.rcHeld.join(" ")}` : "",
     b.rcNotes.length ? `release check: ${b.rcNotes.join(", ")}` : "",
@@ -563,7 +563,7 @@ async function settleRestart(rt: RunCtx, n: string, o: RestartResult) {
   b.runtimeNotes.push(`${n} (${o.state === "busy" ? "guard says busy" : `restart of ${o.service} failed`})`);
   if (o.state === "failed") await rt.brewFailed(`restart:${o.service}`);
   // A record that stays pending run after run is a failure a person sees (a guard that is never idle shows nothing else).
-  if ((o.runs ?? 0) >= STUCK_AFTER_RUNS) await rt.brewFailed(`restart-stuck:${n}`);
+  if ((o.runs ?? 0) >= STUCK_AFTER_RUNS && !b.runtimeStuck.has(n)) (b.runtimeStuck.add(n), await rt.brewFailed(`restart-stuck:${n}`));
 }
 
 /** After the run's other upgrades: the restarts for a runtime formula this run upgraded, then the cleanup of its old keg and of those a retry cleared. Only here does the old keg go, so nothing the run starts later loses its binary. */

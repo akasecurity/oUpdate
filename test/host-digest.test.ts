@@ -226,6 +226,13 @@ describe("renderDigest: summary parts", () => {
     });
   }
 
+  test("ignored restart records are a waiting line each, a quoted name with a comma stays one", () => {
+    const text = digest('=== studio summary ===\n  brew: nothing to update; RESTART RECORDS IGNORED: "a.json", "b, c.json"\n');
+    expect(section(text, "Waiting on you")).toBe(
+      "- a.json: a file in the pending-restarts directory that is not a formula record is ignored; remove it\n- b, c.json: a file in the pending-restarts directory that is not a formula record is ignored; remove it",
+    );
+  });
+
   test("a runtime formula's pending restarts are a line that says why and when they are retried", () => {
     const text = digest("=== studio summary ===\n  brew: upgraded: bun; RESTART PENDING: bun (guard says busy), other (restart of example-service failed)\n");
     expect(section(text, "Waiting on you")).toBe(
