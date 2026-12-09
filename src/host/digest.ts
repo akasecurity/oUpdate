@@ -20,6 +20,8 @@ export interface DigestInput {
 }
 
 const MAX_REASON = 200;
+/** Longest Behind list in the digest; the rest is a "+N more" row (the run log and last-run.json keep every package). */
+const BEHIND_ROWS = 20;
 const words = (s: string) => s.split(/\s+/).filter(Boolean);
 // Whole escape sequences (CSI "ESC [ ... letter", OSC "ESC ] ... BEL|ST"), then the remaining controls.
 const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?)/g;
@@ -332,6 +334,8 @@ export function renderDigest(a: DigestInput): string {
   const heldNames = new Set<string>();
   const run = readRunBlock(lines, at, { host: a.host, end: (l) => /^=== /.test(l) });
 
+  // The loud freshness lines (freshness.ts) come first, under the title.
+  if (run.freshness.length) out.push(...run.freshness.map(one), "");
   if (run.aborted) o.waiting.push("the run was stopped and did not complete; read the run log");
   for (const { name: raw, kind } of run.typeB) {
     if (heldNames.has(raw)) continue;
@@ -372,5 +376,7 @@ export function renderDigest(a: DigestInput): string {
   list("Held", o.held, "Nothing is held.");
   list("Waiting on you", o.waiting, "Nothing waits on you.");
   if (o.notes.length) list("Notes", o.notes, "");
+  // Every outdated package and how long it has been behind (freshness.ts), most behind first; nothing behind adds no block.
+  if (run.behind.length) list("Behind", [...run.behind.slice(0, BEHIND_ROWS).map(one), ...(run.behind.length > BEHIND_ROWS ? [`+${run.behind.length - BEHIND_ROWS} more`] : [])], "");
   return out.join("\n");
 }

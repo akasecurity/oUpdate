@@ -108,7 +108,7 @@ describe("the apply run", () => {
     const t = r.log.join("\n");
     expect(t).toContain("dry-run: preflight (report only, nothing is refused): would refuse — disk 1.0 GiB free on /brew, under 10 GiB");
     expect(r.rc).toBe(0);
-    expect(h.writes).toEqual([]);
+    expect(h.writes).toEqual(["/state.test/freshness.json"]); // only the freshness record
   });
   test("a dry run with skipPreflight (host --readiness, which reads df and the registry itself) makes no pre-flight call and prints no pre-flight line", async () => {
     const h = fakeHost({ answers: { "df -k -- /brew": DF(1), ...ok } });

@@ -11,6 +11,7 @@ import type { AppBundle } from "./appbundle.ts";
 import { RESTART_ARGV_MAX, type StaleOwner } from "./owner-waiter.ts";
 import { DEFAULT_CANARY_ORDER, DEFAULT_RISKY_KEEP_PREVIOUS, verifyPeers } from "./tailscale-sweep.ts";
 import { DEFAULT_STALE_IMAGE_DAYS, type ContainersConfig } from "./containers.ts";
+import { DEFAULT_FRESHNESS, type FreshnessConfig } from "./freshness.ts";
 import { parseFirewallAllow, type FirewallAllow } from "./firewall.ts";
 import { validateReviewerSpec, type ReviewerSpec } from "../adapters/reviewer/spec.ts";
 
@@ -150,6 +151,11 @@ export interface ApplyConfig {
    * An object so a later key (a per-service policy) adds to it; an unknown key is an error today. Absent: no lane.
    */
   containers?: ContainersConfig;
+  /**
+   * The freshness thresholds (freshness.ts): a package more than maxDaysBehind days behind, or a last successful run more than
+   * maxDaysSinceRun days old, is a FRESHNESS line at the top of the digest. Defaults 3 and 2. Always present once parsed.
+   */
+  freshness?: FreshnessConfig;
   /** A stale-keg label not in labelRestart: "kickstart" (the default) restarts it, "report" only names it. */
   staleKegUnlisted?: "kickstart" | "report";
   /**
@@ -220,7 +226,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "timeoutMs", "upgradeTimeoutMs", "npmRegistry", "firewallAllow", "caps",
+  "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "timeoutMs", "upgradeTimeoutMs", "npmRegistry", "firewallAllow", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
 
@@ -514,6 +520,15 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     if (c.staleImageDays !== undefined && (typeof c.staleImageDays !== "number" || !Number.isInteger(c.staleImageDays) || c.staleImageDays < 0)) throw new Error(`${cw}.staleImageDays must be a non-negative integer (0 turns the lane off)`);
     containers = { composeDir, staleImageDays: (c.staleImageDays as number | undefined) ?? DEFAULT_STALE_IMAGE_DAYS };
   }
+  let freshness: FreshnessConfig | undefined;
+  if (a.freshness !== undefined) {
+    const fw = `${w}.freshness`;
+    const f = a.freshness;
+    if (!isObj(f)) throw new Error(`${fw} must be an object`);
+    for (const k of Object.keys(f)) if (k !== "maxDaysBehind" && k !== "maxDaysSinceRun") throw new Error(`${fw}: unknown key ${k}`);
+    for (const k of ["maxDaysBehind", "maxDaysSinceRun"] as const) if (f[k] !== undefined && (typeof f[k] !== "number" || !Number.isInteger(f[k]) || (f[k] as number) < 0)) throw new Error(`${fw}.${k} must be a non-negative integer`);
+    freshness = { maxDaysBehind: (f.maxDaysBehind as number | undefined) ?? DEFAULT_FRESHNESS.maxDaysBehind, maxDaysSinceRun: (f.maxDaysSinceRun as number | undefined) ?? DEFAULT_FRESHNESS.maxDaysSinceRun };
+  }
   const staleKegUnlisted = a.staleKegUnlisted === "report" ? "report" : "kickstart";
   if (a.staleKegUnlisted !== undefined && a.staleKegUnlisted !== staleKegUnlisted) throw new Error(`${w}.staleKegUnlisted must be "kickstart" or "report"`);
   const jobRunners = list(a, "jobRunners", w);
@@ -562,6 +577,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     labelRestart,
     staleKegUnlisted,
     ...(containers ? { containers } : {}),
+    ...(freshness ? { freshness } : {}),
     ...(jobRunners ? { jobRunners } : {}),
     ...(a.staleOwners !== undefined ? { staleOwners: (a.staleOwners as unknown[]).map(staleOwner) } : {}),
     appBundles: ((a.appBundles as unknown[] | undefined) ?? []).map(appBundle),

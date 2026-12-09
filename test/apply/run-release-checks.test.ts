@@ -345,7 +345,7 @@ describe("release checks in the run", () => {
   test("dry run: says what it would run, runs none of it and writes nothing", async () => {
     const r = await rcRun({ dryRun: true });
     expect(r.flow).toEqual([]);
-    expect(r.writes).toEqual([]);
+    expect(r.writes).toEqual(["/state.test/freshness.json"]); // only the freshness record
     expect(r.res.log).toContain("  dry-run: release check gadget: would run before [svcctl off --now], the upgrade to 1.3.0 keeping the previous keg 1.2.0, the owner restart, the check [/opt/gate.test/check] with GATE_VERSION=1.3.0, then after [svcctl on]");
   });
   test("a staleOwners job on the previous keg is restarted inline before the check, never queued for the waiter", async () => {

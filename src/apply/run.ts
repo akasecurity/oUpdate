@@ -35,6 +35,7 @@ import { basename, dirname, join } from "node:path";
 import { isStopping as execStopping, onStop } from "./exec.ts";
 import type { Reviewer } from "../review.ts";
 import { makeReviewer } from "../adapters/reviewer/spec.ts";
+import { makeFreshCollector } from "./freshness.ts";
 import { reviewerChain, reviewerHealthLine } from "./reviewer-health.ts";
 import type { ApplyConfig } from "./config.ts";
 import type { Exec, ExecResult } from "./exec.ts";
@@ -465,7 +466,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const rt: RunCtx = {
     opts, cfg, fs, exec, dryRun, now, host, r, tb, log, stamp, b, brewHeld, brewHeldBase, record, x, notify, step, tbEnv, tbOpts, brewFailed, quarantined, installEnv,
     rcEnv, rcPending, rcBroken, rcThisRun, rcUnchecked, rcJobs, rcRemovedJobs, rcReadFailed, mergeOwners, rcStopOff, stoppingNow, afterOwed, oweAfter, expectedKeg, retiredFor, gatedOutdated, sweepGated, sweepLock,
-    ownerLock, clock, restartOpts, waiterEnv, kegEnv, ownerHanded, helperRunning, helperWithheld, track, recoverTo, releaseRacks, npmFailed, st,
+    fresh: makeFreshCollector(), ownerLock, clock, restartOpts, waiterEnv, kegEnv, ownerHanded, helperRunning, helperWithheld, track, recoverTo, releaseRacks, npmFailed, st,
   };
 
   // One tiny request to the reviewer before any review (reviewer-health.ts): said in the log and the notice, never a gate.

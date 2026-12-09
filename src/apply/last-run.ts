@@ -5,6 +5,7 @@
 // A dry run writes nothing. A file that cannot be written is a warning line, never a change of the run's rc.
 
 import pkg from "../../package.json";
+import { isDay } from "./freshness.ts";
 import type { ApplyFs } from "./fs.ts";
 
 export interface LastRun {
@@ -23,6 +24,10 @@ export interface LastRun {
   linkage: string;
   log: string;
   version: string;
+  /** `ended` of the last ok run: this one when ok, else carried from the previous file (absent: no ok run is known). */
+  lastOk?: string;
+  /** Per package days behind (freshness.ts; unchecked: its kind was not checked this run) and the days since the last ok run (null: none is known), so a fleet reader can alarm without parsing text. */
+  freshness?: { behind: { name: string; days: number; unchecked?: true }[]; daysSinceRun: number | null };
 }
 
 const p2 = (n: number) => String(n).padStart(2, "0");
@@ -36,12 +41,30 @@ export function isoZone(d: Date): string {
 
 export const lastRunPath = (stateDir: string) => `${stateDir}/last-run.json`;
 
+/** A time that starts with a real day (YYYY-MM-DD...), and is a short text. */
+const dated = (v: unknown): v is string => typeof v === "string" && v.length <= 64 && isDay(v.slice(0, 10));
+/** The last ok run's end time a last-run.json document records: its lastOk, else its own `ended` when it was ok (a file written before lastOk existed); a value that does not start with a real day is not one. */
+export function lastOkOf(doc: unknown): string | undefined {
+  const d = doc as { lastOk?: unknown; ok?: unknown; ended?: unknown } | null;
+  if (!d || typeof d !== "object") return undefined;
+  if (dated(d.lastOk)) return d.lastOk;
+  return d.ok === true && dated(d.ended) ? d.ended : undefined;
+}
+
 export async function writeLastRun(o: { fs: ApplyFs; stateDir: string; dryRun: boolean; log: string[]; run: Omit<LastRun, "version" | "ok" | "stopped"> & { stopped: boolean } }): Promise<void> {
   if (o.dryRun) return;
   const path = lastRunPath(o.stateDir);
   try {
     const { stopped, ...rest } = o.run;
-    const doc: LastRun = { ...rest, ...(stopped ? { stopped: true as const } : {}), ok: rest.rc === 0 && !stopped, version: pkg.version };
+    const ok = rest.rc === 0 && !stopped;
+    let prevOk: string | undefined;
+    try {
+      prevOk = lastOkOf(JSON.parse((await o.fs.readFile(path)) ?? "null"));
+    } catch {
+      // an unreadable previous file: no ok run is carried
+    }
+    const lastOk = ok ? rest.ended : prevOk;
+    const doc: LastRun = { ...rest, ...(stopped ? { stopped: true as const } : {}), ok, ...(lastOk ? { lastOk } : {}), version: pkg.version };
     await o.fs.writeFile(path, JSON.stringify(doc, null, 2) + "\n");
   } catch (e) {
     o.log.push(`  WARNING: could not write the last-run file ${path} (${e instanceof Error ? e.message : String(e)})`);
