@@ -244,6 +244,66 @@ describe("env's value options and command -v or -- in front of a wrapper line", 
   });
 });
 
+describe("a node -e with an expansion inside a substitution or a shell body holds with no pipe too", () => {
+  test.each([
+    // Fails on: substBodiesHazard, which read each substitution body through stageHazard only: a `node -e "$x"` in a body is no hazard there, though the same stage on a line with a pipe held.
+    `echo $(node -e "$x")`,
+    "echo `node -e \"$x\"`",
+    `x=$(node -e "$y")`,
+    `: $(sh -c 'node -e "$x"')`,
+    `sh -c 'echo $(node -e "$x")'`,
+  ])("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  test.each([`echo $(node -e 1)`, `x=$(node -e 1)`, `echo $(echo "$a")`])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+});
+
+describe("the -c body is picked past option values and a lone dash", () => {
+  test.each([
+    // Fails on: nestedEvalsExpansion's body pick, which took the first word that is no option: `-` (a lone dash), `pipefail` (the value of -o), `extglob` (-O) and `+x` were taken as the body.
+    `sh -c - 'node -e "$x"'`,
+    `bash -c -o pipefail 'node -e "$x"'`,
+    `bash -c -O extglob 'node -e "$x"'`,
+    `bash -c +x 'node -e "$x"'`,
+    // Fails on: shellOptValues, which takes one value per o or O in a flag group: `-xo` and `+xo` take pipefail, `-xO` takes extglob.
+    `bash -c -xo pipefail 'node -e "$x"'`,
+    `bash -c +xo pipefail 'node -e "$x"'`,
+    `bash -c -xO extglob 'node -e "$x"'`,
+    // Fails on: the same count on the -c word itself, whose o takes the word after it (`-co pipefail`, `-oc pipefail`).
+    `bash -co pipefail 'node -e "$x"'`,
+    `bash -oc pipefail 'node -e "$x"'`,
+    // Fails on: the same function's shell-name test, which knew sh, bash, dash, zsh and ksh only.
+    `ash -c 'node -e "$x"'`,
+    `mksh -c 'node -e "$x"'`,
+    `yash -c 'node -e "$x"'`,
+    `fish -c 'node -e "$x"'`,
+  ])("%s", (line) => {
+    expect(held(`${line} | cat`).length).toBeGreaterThan(0);
+  });
+  test.each([
+    // Fails on: the option-aware pick alone, which after a `--` took the next word as the body even when it starts with a dash, and read no later word,
+    // where the first-word pick read it.
+    `bash -c -- -x 'node -e "$x"'`,
+    `bash -c -- -o 'node -e "$x"'`,
+    `bash -c -x -- -e 'echo $(node -e "$x")'`,
+  ])("a dash word after --: %s", (line) => {
+    expect(held(`${line} | cat`).length).toBeGreaterThan(0);
+  });
+  test.each([
+    `sh -c - 'echo "$a"' | cat`,
+    `bash -c +x 'echo "$a"' | cat`,
+    `bash -c -O extglob 'echo "$a"' | cat`,
+    `mksh -c 'echo "$a"' | cat`,
+    `bash -c -xo pipefail 'echo "$a"' | cat`,
+    `bash -co pipefail 'echo "$a"' | cat`,
+  ])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+});
+
 describe("a piped line unwraps a package runner in front of node like the unpiped line", () => {
   test.each([
     // Fails on: unwrapEvalStage, which unwraps WRAP_BINS, WRAPPER_SPEC and dotenv only: npx, bunx, pnpx and the exec subcommands of npm and pnpm stay the command word, so no node is seen behind them.

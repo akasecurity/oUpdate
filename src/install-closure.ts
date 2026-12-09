@@ -13224,18 +13224,35 @@ function wrapperLineWalk(stage: StageWord[], oneLayer: boolean): string | undefi
   }
   return undefined;
 }
+// The number of value words a shell flag group takes: one per o or O in it (`-o pipefail`, `-xo pipefail`, `-co pipefail`, `+oO a b`).
+function shellOptValues(w: string): number {
+  return /^[-+][A-Za-z]+$/.test(w) ? (w.match(/[oO]/g)?.length ?? 0) : 0;
+}
+// The body of a shell's -c, from the words after the -c: past option words (`-x`, `+x`), the values of o and O in a flag group
+// (`-o pipefail`, `-xO extglob`), and a `--` or a lone `-`, after which the next word is the body whatever it starts with.
+function shellCBody(after: string[]): string | undefined {
+  for (let k = 0; k < after.length; k++) {
+    const w = after[k]!;
+    if (w === "--" || w === "-") return after[k + 1];
+    if (/^[-+]/.test(w)) k += shellOptValues(w);
+    else return w;
+  }
+  return undefined;
+}
 function nestedEvalsExpansion(text: string, depth = 0): boolean {
   const { stages, bodies } = shellStages(text);
   for (const stage of stages) {
     if (wrapperLineTexts(stage).some((line) => bodyEvalsExpansion(line, depth + 1))) return true;
     // The command past the wrappers the top-level check unwraps (xargs, cross-env, setsid, doas, flock, busybox, ...).
     const ws = unwrapEvalStage(stageCommand(stage.map((w) => w.t)), stage);
-    if (!ws.length || !SHELL_NAME.test(foldedBin(ws[0]!))) continue;
+    if (!ws.length || !(SHELL_RUNNER.test(foldedBin(ws[0]!)) || foldedBin(ws[0]!) === "fish")) continue;
     const c = ws.findIndex((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w));
     if (c < 0) continue;
-    // The body is the first word after -c that is no option (`sh -c -- 'body'`, `sh -c -x 'body'`).
-    const body = ws.slice(c + 1).find((w) => !w.startsWith("-") || w === "-");
-    if (body !== undefined && bodyEvalsExpansion(body, depth + 1)) return true;
+    // Both picks are read: the option-aware one, and the first word after -c that is no option (`sh -c -o 'node -e "$x"'` gives -o no value there).
+    // The -c word's own o or O letters take the first words after it as values (`bash -co pipefail 'body'`).
+    const after = ws.slice(c + 1);
+    const picks = new Set([shellCBody(after.slice(shellOptValues(ws[c]!))), after.find((w) => !w.startsWith("-") || w === "-")]);
+    for (const body of picks) if (body !== undefined && bodyEvalsExpansion(body, depth + 1)) return true;
   }
   return bodies.some((b) => bodyEvalsExpansion(b, depth + 1));
 }
@@ -14358,6 +14375,11 @@ function substBodiesHazard(ctx: Ctx, orig: string, carry?: HotLookup): void {
       hit = true;
       inert ||= r.inert;
     }
+  }
+  // A node -e whose code holds an expansion, inside a substitution body or a shell's -c body: its code is unknown, as on a line with a pipe.
+  if (!hit && nestedEvalsExpansion(orig)) {
+    hit = true;
+    inert = true;
   }
   if (!hit) return;
   if (inert) ctx.widenInert = true;
