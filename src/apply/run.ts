@@ -35,7 +35,7 @@ import { basename, dirname, join } from "node:path";
 import { isStopping as execStopping, onStop } from "./exec.ts";
 import type { Reviewer } from "../review.ts";
 import { makeReviewer } from "../adapters/reviewer/spec.ts";
-import { reviewerHealthLine } from "./reviewer-health.ts";
+import { reviewerChain, reviewerHealthLine } from "./reviewer-health.ts";
 import type { ApplyConfig } from "./config.ts";
 import type { Exec, ExecResult } from "./exec.ts";
 import { gitVia } from "./surface.ts";
@@ -153,7 +153,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const now = opts.now ?? new Date();
   const today = day(now);
   const host = cfg.host;
-  const r = opts.reviewer ?? (cfg.reviewer ? makeReviewer(cfg.reviewer) : unavailable);
+  const specs = cfg.reviewers ?? (cfg.reviewer ? [cfg.reviewer] : []);
+  const r = opts.reviewer ?? (specs.length ? reviewerChain(specs.map(makeReviewer)) : unavailable);
   const tb = opts.typeB ?? { upgrades: typeBUpgrades, awaiting: awaitingTapApproval };
 
   // Streamed: every line reaches the sink as it is pushed, so a run that hangs or is killed still

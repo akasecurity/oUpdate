@@ -50,6 +50,10 @@ export interface Reviewer {
   ready?(): Promise<string | undefined>;
   /** One tiny real request, before any review: undefined when the reviewer answered, else the model and why not (a status such as 404, "no worker eligible", or "unreachable"). Absent: assumed healthy. */
   health?(): Promise<{ model: string; status: string } | undefined>;
+  /** A list of reviewers whose earlier members failed the check while a later one answers: which failed and who answers; read after `health`. */
+  degraded?(): { failed: { model: string; status: string }[]; answers: string } | undefined;
+  /** A chain of reviewers only: the name of the reviewer that produced the latest answer, so the verdict text can say who gave it. */
+  answeredBy?(): string | undefined;
   /** Who served the latest answer, when the reviewer's endpoint says (the router's served-by header); undefined when it did not say or the call failed. One value per reviewer instance: calls running at the same time on one instance overwrite it, so a parallel caller must capture it per call. */
   lastServedBy?(): string | undefined;
   /** True when the latest answer came from a base that failed the expected-header check (only a FLAG is ever taken from one): it holds, but is no verdict to keep. Same one-value-per-instance caveat as lastServedBy. */

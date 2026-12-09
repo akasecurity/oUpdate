@@ -1,7 +1,9 @@
 // The reviewer health check (probeHealth in openai.ts, reviewerHealthLine in apply/reviewer-health.ts): the HTTP edge is a local stub server.
 import { afterAll, describe, expect, test } from "bun:test";
 import { openaiReviewer, probeHealth } from "../src/adapters/reviewer/openai.ts";
-import { reviewerHealthLine } from "../src/apply/reviewer-health.ts";
+import { reviewerChain, reviewerHealthLine } from "../src/apply/reviewer-health.ts";
+import { reviewChunk } from "../src/apply/verdict.ts";
+import type { Reviewer } from "../src/review.ts";
 
 const servers: ReturnType<typeof Bun.serve>[] = [];
 afterAll(() => servers.forEach((s) => s.stop(true)));
@@ -80,5 +82,70 @@ describe("reviewerHealthLine", () => {
   test("a check that throws is a line, not a crash", async () => {
     const r = { name: "example-router", review: async () => "", health: async () => { throw new Error("boom"); } };
     expect(await reviewerHealthLine(r)).toBe("model example-router unavailable (health check failed): reviews will hold; fix the reviewer config");
+  });
+});
+
+describe("reviewerChain", () => {
+  const rv = (name: string, health: Reviewer["health"] | undefined, answer = "APPROVE\nfine"): Reviewer & { asked: number; checks: number } => {
+    const r = { name, asked: 0, checks: 0, review: async () => (r.asked++, answer), ...(health ? { health: async () => (r.checks++, health()) } : {}) };
+    return r as Reviewer & { asked: number; checks: number };
+  };
+  const down = (status: string) => async () => ({ model: "m", status });
+  const grounded = () => "GROUNDED" as const;
+
+  test("a failing first reviewer falls to the second, and the verdict text names the second", async () => {
+    // Fails on: the first-healthy choice in reviewerChain (reviewer-health.ts): every review went to the first reviewer.
+    const a = rv("first", down("404"));
+    const b = rv("second", async () => undefined, "APPROVE\nno attack indicators");
+    const c = reviewerChain([a, b]);
+    expect(await c.health!()).toBeUndefined();
+    const v = await reviewChunk(c, "P", { ground: grounded });
+    expect(v.verdict).toBe("APPROVE");
+    expect(v.log[0]).toBe("┌─ review (reviewer second)");
+    expect([a.asked, b.asked]).toEqual([0, 1]);
+    expect(c.name).toBe("second");
+  });
+  test("the first healthy reviewer is used and the later ones are not even checked; the check runs once", async () => {
+    const a = rv("first", async () => undefined);
+    const b = rv("second", async () => undefined);
+    const c = reviewerChain([a, b]);
+    await c.health!();
+    await reviewChunk(c, "P", { ground: grounded });
+    await reviewChunk(c, "P", { ground: grounded });
+    expect([a.asked, a.checks, b.asked, b.checks]).toEqual([2, 1, 0, 0]);
+  });
+  test("none healthy: the check says each model and status once, and a review is unavailable (held), asking no one", async () => {
+    const a = rv("first", async () => ({ model: "model-a", status: "404" }));
+    const b = rv("second", async () => ({ model: "model-b", status: "unreachable" }));
+    const c = reviewerChain([a, b]);
+    expect(await reviewerHealthLine(c)).toBe("model model-a, model-b unavailable (404, unreachable): reviews will hold; fix the reviewer config");
+    const v = await reviewChunk(c, "P", { ground: grounded });
+    expect(v.verdict).toBe("UNAVAILABLE");
+    expect([a.asked, b.asked]).toEqual([0, 0]);
+  });
+  test("a down primary with a healthy backup is said: which listed reviewers failed the check and which one answers", async () => {
+    // Fails on: reviewerChain (reviewer-health.ts) setting `down` only when every reviewer fails: a retired first reviewer was silent.
+    const a = rv("first", async () => ({ model: "model-a", status: "404" }));
+    const b = rv("second", async () => undefined);
+    const c = reviewerChain([a, b]);
+    expect(await reviewerHealthLine(c)).toBe("model model-a failed the check (404): reviewer second answers instead; fix the reviewer config");
+    expect((await reviewChunk(c, "P", { ground: grounded })).log[0]).toBe("┌─ review (reviewer second)");
+  });
+  test("a healthy first reviewer and a healthy list say nothing", async () => {
+    const c = reviewerChain([rv("first", async () => undefined), rv("second", async () => undefined)]);
+    expect(await reviewerHealthLine(c)).toBeUndefined();
+  });
+  test("a reviewer with no check (a command) counts as healthy; a check that throws is a failure, not a crash", async () => {
+    const cmd = rv("cmd", undefined);
+    const bad = rv("bad", async () => { throw new Error("boom"); });
+    const c = reviewerChain([bad, cmd]);
+    expect(await c.health!()).toBeUndefined();
+    expect((await reviewChunk(c, "P", { ground: grounded })).verdict).toBe("APPROVE");
+    expect(cmd.asked).toBe(1);
+  });
+  test("a list of one is that reviewer itself: no suffix in the verdict text", async () => {
+    const a = rv("solo", async () => undefined);
+    expect(reviewerChain([a])).toBe(a);
+    expect((await reviewChunk(a, "P", { ground: grounded })).log[0]).toBe("┌─ review");
   });
 });
