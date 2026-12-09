@@ -35,6 +35,7 @@ import { basename, dirname, join } from "node:path";
 import { isStopping as execStopping, onStop } from "./exec.ts";
 import type { Reviewer } from "../review.ts";
 import { makeReviewer } from "../adapters/reviewer/spec.ts";
+import { reviewerChain, reviewerHealthLine } from "./reviewer-health.ts";
 import type { ApplyConfig } from "./config.ts";
 import type { Exec, ExecResult } from "./exec.ts";
 import { gitVia } from "./surface.ts";
@@ -152,7 +153,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const now = opts.now ?? new Date();
   const today = day(now);
   const host = cfg.host;
-  const r = opts.reviewer ?? (cfg.reviewer ? makeReviewer(cfg.reviewer) : unavailable);
+  const specs = cfg.reviewers ?? (cfg.reviewer ? [cfg.reviewer] : []);
+  const r = opts.reviewer ?? (specs.length ? reviewerChain(specs.map(makeReviewer)) : unavailable);
   const tb = opts.typeB ?? { upgrades: typeBUpgrades, awaiting: awaitingTapApproval };
 
   // Streamed: every line reaches the sink as it is pushed, so a run that hangs or is killed still
@@ -463,6 +465,17 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     rcEnv, rcPending, rcBroken, rcThisRun, rcUnchecked, rcJobs, rcRemovedJobs, rcReadFailed, mergeOwners, rcStopOff, stoppingNow, afterOwed, oweAfter, expectedKeg, retiredFor, gatedOutdated, sweepGated, sweepLock,
     ownerLock, clock, restartOpts, waiterEnv, kegEnv, ownerHanded, helperRunning, helperWithheld, track, recoverTo, releaseRacks, npmFailed, st,
   };
+
+  // One tiny request to the reviewer before any review (reviewer-health.ts): said in the log and the notice, never a gate.
+  rt.reviewerLine = await reviewerHealthLine(r);
+  if (rt.reviewerLine) {
+    log.push(`reviewer: ${rt.reviewerLine}`);
+    try {
+      await notify(`${host}: reviewer: ${rt.reviewerLine}`);
+    } catch (e) {
+      log.push(`  warning: the reviewer notice could not be sent (${e instanceof Error ? e.message : String(e)})`);
+    }
+  }
 
   // ── pre-flight, report only and only in a dry run (preflight.ts): a real run never probes or refuses ──
   if (dryRun && !opts.skipPreflight) {

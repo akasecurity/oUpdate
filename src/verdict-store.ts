@@ -65,6 +65,7 @@ export function cachedReviewer(inner: Reviewer, dir: string, host: string, finge
     name: inner.name,
     storeHits: 0,
     ...(inner.ready ? { ready: () => inner.ready!() } : {}),
+    ...(inner.health ? { health: () => inner.health!() } : {}),
     ...(inner.lastServedBy ? { lastServedBy: () => (fromStore ? undefined : inner.lastServedBy!()) } : {}),
     ...(inner.lastUnverified ? { lastUnverified: () => !fromStore && inner.lastUnverified!() } : {}),
     async review(prompt, opts) {

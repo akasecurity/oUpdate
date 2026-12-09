@@ -438,6 +438,18 @@ describe("renderDigest: summary parts", () => {
     expect(section(fresh, "Waiting on you")).toBe("Nothing waits on you.");
     expect(fresh).not.toContain("unrecognized");
   });
+  test("the reviewer line: a reviewer that cannot answer waits on the reader, once, never as an unrecognized line", () => {
+    // Fails on: the reviewer reading in renderDigest (digest.ts) and RunBlock.reviewer (prev-log.ts): the line was shown as unrecognized.
+    const text = "model example-model unavailable (404): reviews will hold; fix the reviewer config";
+    const d = digest(`${QUIET}  mas:  not checked — the App Store phase is not in oupdate\n  reviewer: ${text}\n`);
+    expect(section(d, "Waiting on you")).toBe(`- reviewer: ${text}`);
+    expect(d).not.toContain("unrecognized");
+    expect(section(digest(`${QUIET}  mas:  not checked — the App Store phase is not in oupdate\n`), "Waiting on you")).toBe("Nothing waits on you.");
+  });
+  test("summaryLines: a reviewer row comes last, only when given", () => {
+    expect(summaryLines("studio", false, "b", "n", "m", undefined, "model x unavailable (404): reviews will hold; fix the reviewer config").at(-1)).toBe("  reviewer: model x unavailable (404): reviews will hold; fix the reviewer config");
+    expect(summaryLines("studio", false, "b", "n", "m")).toHaveLength(5);
+  });
   test("summaryLines: a containers lane is the fifth row, one line; none given adds no row", () => {
     expect(summaryLines("studio", false, "nothing to update", "nothing to update", "m", "STALE image a/b:1 30d old\n=== x")).toEqual([
       "", "=== studio summary ===", "  brew: nothing to update", "  npm:  nothing to update", "  mas:  m", "  containers: STALE image a/b:1 30d old === x",

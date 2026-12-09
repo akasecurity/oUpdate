@@ -324,6 +324,8 @@ export interface RunCtx {
   now: Date;
   host: string;
   r: Reviewer;
+  /** The reviewer health check's loud text (reviewer-health.ts), set at the start of the run; undefined when it answered. */
+  reviewerLine?: string;
   tb: NonNullable<ApplyOptions["typeB"]>;
   log: string[];
   stamp: string;

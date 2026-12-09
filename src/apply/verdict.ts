@@ -86,7 +86,9 @@ export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: G
       log.push(...reviewBox(opts.box ?? "review", "[reviewer unavailable]"));
       return { verdict: "UNAVAILABLE", calls, log, reason: "[no review output: reviewer unavailable]" };
     }
-    log.push(...reviewBox(opts.box ?? "review", text));
+    // A chain of reviewers says which one answered, so a held update shows who read it.
+    const by = r.answeredBy?.();
+    log.push(...reviewBox(`${opts.box ?? "review"}${by ? ` (reviewer ${by})` : ""}`, text));
     const first = text.replace(/\r\n?/g, "\n").split("\n").find((l) => l.trim() !== "")?.trim() ?? "";
     const reason = (why = "") => (first ? first + why : "[no review output]");
     const v = firstVerdict(text);
