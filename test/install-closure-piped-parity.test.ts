@@ -141,6 +141,109 @@ describe("a piped line reads the wrappers the unpiped reader holds outside its l
   });
 });
 
+describe("a wrapper stacked in front of flock -c or env -S does not release the piped line", () => {
+  test.each([
+    // Fails on: wrapperLineText, which stepped past the wrappers in front with unwrapEvalStage in one call: nohup, sudo, timeout and dotenv unwrapped the flock or env behind them too, so its -c or -S text was never read.
+    `nohup flock /tmp/l -c 'node -e "$x"'`,
+    `timeout 5 flock /tmp/l -c 'node -e "$x"'`,
+    `sudo flock /tmp/l -c 'node -e "$x"'`,
+    `dotenv -- flock /tmp/l -c 'node -e "$x"'`,
+    `nohup sudo flock /tmp/l -c 'node -e "$x"'`,
+    `nohup env -S 'node -e "$x"'`,
+    `timeout 5 env -S 'node -e "$x"'`,
+    `sudo env -S 'node -e "$x"'`,
+    `dotenv -- env -S 'node -e "$x"'`,
+    `nohup sudo env -S 'node -e "$x"'`,
+    // Fails on: the env branch of wrapperLineText, which broke at the value of -u or -C (read as the command word) before it reached -S.
+    `env -u FOO -S 'node -e "$x"'`,
+    `env -C /tmp -S 'node -e "$x"'`,
+    `nohup env -u FOO -S 'node -e "$x"'`,
+    // Fails on: the flock branch, whose -c test matched the bare flag only: in a cluster (`-nc`) the next word is the command.
+    `flock -nc 'node -e "$x"' /tmp/l`,
+    `nohup flock -nc 'node -e "$x"' /tmp/l`,
+  ])("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  test.each([
+    `timeout 5 env echo "$a" | cat`,
+    `sudo env -u FOO echo "$a" | cat`,
+    `nohup flock -n /tmp/l echo "$a" | cat`,
+    `nohup flock /tmp/l cat "$a" | cat`,
+  ])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+});
+
+describe("env, command or builtin in a wrapper stack in front of cross-env-shell, flock -c or env -S does not release the piped line", () => {
+  test.each([
+    // Fails on: wrapperLineText's one-layer step, which stopped at `env` with no -S (it returned at the command word) and at `command` or `builtin` (no
+    // wrapper the one-layer unwrap knows): the cross-env-shell text behind them was never read, where the all-layers step reached it.
+    `nohup env cross-env-shell 'node -e "$x"'`,
+    `nohup command cross-env-shell 'node -e "$x"'`,
+    `sudo env FOO=1 cross-env-shell 'node -e "$x"'`,
+    `timeout 5 builtin cross-env-shell 'node -e "$x"'`,
+    `xargs env cross-env-shell 'node -e "$x"'`,
+    // Fails on: the same step, which also stopped at a `command` or `builtin` in front of flock -c or env -S.
+    `command env -S 'node -e "$x"'`,
+    `builtin flock /tmp/l -c 'node -e "$x"'`,
+    `nohup command -p flock /tmp/l -c 'node -e "$x"'`,
+    `sudo builtin env -S 'node -e "$x"'`,
+  ])("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  test.each([
+    `nohup env FOO=1 echo "$a" | cat`,
+    `sudo command echo "$a" | cat`,
+    `nohup env cross-env-shell 'echo "$a"' | cat`,
+  ])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+});
+
+describe("every two-wrapper stack in front of flock -c, env -S or cross-env-shell holds piped as it holds unpiped", () => {
+  // Fails on: the same wrapper walk; before the env, command and builtin steps, 460 of these lines released piped while they held unpiped.
+  test("the generated stacks", () => {
+    const W = ["nohup", "sudo", "timeout 5", "dotenv --", "env", "env FOO=1", "command", "builtin", "exec", "time", "nice", "setsid", "cross-env A=1", "doas", "ionice", "stdbuf -o L", "xargs", "busybox", "chrt 1", "caffeinate", "arch"];
+    const T = [`flock /tmp/l -c 'node -e "$x"'`, `env -S 'node -e "$x"'`, `cross-env-shell 'node -e "$x"'`];
+    const released: string[] = [];
+    for (const t of T)
+      for (const a of ["", ...W])
+        for (const b of a ? ["", ...W] : [""]) {
+          const line = [a, b, t].filter(Boolean).join(" ");
+          if (held(line).length > 0 && held(`${line} | cat`).length === 0) released.push(line);
+        }
+    expect(released).toEqual([]);
+  });
+});
+
+describe("env's value options and command -v or -- in front of a wrapper line", () => {
+  test.each([
+    // Fails on: envTakesValue's option list in the one-layer walk: without -a, -P or a cluster ending in u, the value is read as the command word before -S.
+    `env -a -S 'node -e "$x"'`,
+    `env -P /bin -S 'node -e "$x"'`,
+    `env -iu FOO -S 'node -e "$x"'`,
+    // Fails on: the all-layers walk reading -P or -a's value like the one-layer walk: both then step over a cross-env-shell written after them.
+    `nohup env -P cross-env-shell 'node -e "$x"'`,
+    `nohup env -a cross-env-shell 'node -e "$x"'`,
+  ])("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  test.each([
+    // Fails on: the `--` skip in the command and builtin step: without it `--` stops the walk.
+    `command -- env -S 'node -e "$x"' | cat`,
+    `builtin -- flock /tmp/l -c 'node -e "$x"' | cat`,
+  ])("%s holds", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // `command -v` only names the word after it: the piped line runs nothing behind it.
+  test("control: command -v env -S ... | cat stays released", () => {
+    expect(held(`command -v env -S 'node -e "$x"' | cat`)).toEqual([]);
+  });
+});
+
 describe("a piped line unwraps a package runner in front of node like the unpiped line", () => {
   test.each([
     // Fails on: unwrapEvalStage, which unwraps WRAP_BINS, WRAPPER_SPEC and dotenv only: npx, bunx, pnpx and the exec subcommands of npm and pnpm stay the command word, so no node is seen behind them.
