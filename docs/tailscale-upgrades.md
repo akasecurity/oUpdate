@@ -7,7 +7,7 @@ A Tailscale upgrade can cut the host off the network it is managed over, so oupd
 | key | default | meaning |
 |---|---|---|
 | `riskyKeepPrevious` | `["tailscale"]` | packages whose previous version is kept through an upgrade and rolled back when the verify fails. Every entry has a release check (`releaseChecks`); `tailscale` has a built-in one. `[]` turns the list off. A name is matched by its last segment (`homebrew/core/tailscale` is `tailscale`), and listing a package twice that way is an error |
-| `tailscaleCanaryOrder` | the order set in `src/apply/tailscale-sweep.ts` | host names, first the canary. A host that is not in the list never upgrades Tailscale (an unknown host is refused) |
+| `tailscaleCanaryOrder` | none | host names, first the canary, for example `["host-a", "host-b", "host-c"]`; set the same list on every host. A host that is not in the list never upgrades Tailscale (an unknown host is refused); with none set, every host is refused |
 | `tailscaleSweepRead` | none | argv (absolute first entry); the target version is appended. Prints the other hosts' records (`<host> <version>`, see below). With none, only the first host of the order may upgrade |
 | `tailscaleVerify` | the local verify | argv that replaces the local verify, for example one that runs the ping from a peer. Exit 0 pass, 1 fail, anything else could not run |
 
@@ -19,7 +19,7 @@ While `riskyKeepPrevious` is not empty, brew's install cleanup is off for every 
 
 Before a Tailscale upgrade the run reads the version brew would install and decides:
 
-1. The host is not in `tailscaleCanaryOrder`: held, `host <name> is not in tailscaleCanaryOrder (refused)`.
+1. No `tailscaleCanaryOrder` is set: held, `no tailscaleCanaryOrder is set: no host upgrades tailscale until the config lists the hosts, canary first`. The host is not in `tailscaleCanaryOrder`: held, `host <name> is not in tailscaleCanaryOrder (refused)`.
 2. The host is first in the order: it goes, no record needed.
 3. Otherwise `tailscaleSweepRead` is run with the version appended. Each line it prints is `<host> <version>` (a verified host) or `<host> <version> failed`. A line counts only for the version asked, spelled exactly: a line for another version (a stale record) is ignored, a line with no version cannot authorize anything. The host goes only when every host before it in the order is verified and none of them failed. **The reader must validate each record it reads (host, version and status) and that it is current (read live, not cached) before it prints a line**: oupdate trusts what the reader prints, and this host's removal of an invalidated record only reaches the fleet through the reader.
 4. Any other case holds Tailscale for this run with the reason in the log: no reader set (`waiting for <host>: tailscaleSweepRead not set`), a reader that fails, times out, prints too much or prints something that is not this format (`gave no answer`: a line that is not `<host> <version>` or `<host> <version> failed`), a host before it that is not verified yet (`waiting for <host>`), a failed host before it (`the sweep stopped at <host>: its verify failed`). A hold is never an error: the rest of the run goes on and the next scheduled run asks again.

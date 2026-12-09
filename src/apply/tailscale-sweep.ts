@@ -13,8 +13,8 @@ import { join } from "node:path";
 import type { Exec } from "./exec.ts";
 
 export const DEFAULT_RISKY_KEEP_PREVIOUS = ["tailscale"];
-/** Canary first; host-h and host-i (a GUI app, updated by hand) are not in it. */
-export const DEFAULT_CANARY_ORDER = ["host-a", "host-b", "host-c", "host-d", "host-e", "host-f", "host-g"];
+/** No built-in order: each host lists the order in its config (tailscaleCanaryOrder, canary first). With none set, every host is refused and Tailscale is never upgraded. */
+export const DEFAULT_CANARY_ORDER: readonly string[] = [];
 /** The most a reader may print and the longest it may run. */
 const READ_TIMEOUT_MS = 60_000;
 const READ_MAX_BYTES = 64 * 1024;
@@ -97,6 +97,7 @@ export interface Turn {
  * A host not in the order is refused; the first host needs no record; any other needs every host before it verified and none failed.
  */
 export function turnFor(host: string, order: readonly string[], records: ReadonlyMap<string, SweepStatus> | undefined, readerSet: boolean): Turn {
+  if (!order.length) return { go: false, why: "no tailscaleCanaryOrder is set: no host upgrades tailscale until the config lists the hosts, canary first" };
   const i = order.indexOf(host);
   if (i < 0) return { go: false, why: `host ${host} is not in tailscaleCanaryOrder (refused)` };
   if (i === 0) return { go: true };

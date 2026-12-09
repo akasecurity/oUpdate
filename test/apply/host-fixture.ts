@@ -1,7 +1,6 @@
 // A scripted host for the apply run: brew, lsof, launchctl, npm and the notify command answer from
 // a script, as the previous updater's brew mocks did, and the file system is in memory. Every command
 // line is recorded in order, so tests can assert on what ran and in which order.
-import { DEFAULT_CANARY_ORDER } from "../../src/apply/tailscale-sweep.ts";
 import type { ApplyConfig } from "../../src/apply/config.ts";
 import { DEFAULTS } from "../../src/apply/config.ts";
 import type { Exec, ExecResult } from "../../src/apply/exec.ts";
@@ -242,7 +241,7 @@ export function testConfig(over: Partial<ApplyConfig> = {}): ApplyConfig {
     upgradeTimeoutMs: 500,
     npmRegistry: DEFAULTS.npmRegistry,
     riskyKeepPrevious: [],
-    tailscaleCanaryOrder: DEFAULT_CANARY_ORDER,
+    tailscaleCanaryOrder: ["host-a", "host-b", "host-c", "host-d", "host-e", "host-f", "host-g"],
     firewallAllow: [],
     ...over,
   };
