@@ -201,6 +201,7 @@ const PARTS: Part[] = [
       }
     },
   },
+  { re: /^RESTART RECORDS IGNORED: (.*)$/, on: (m, o) => { for (const s of m[1]!.split(", ")) o.waiting.push(`${one(s)}: a file in the pending-restarts directory that is not a formula record is ignored; remove it`); } },
   // A FAIL, a failed step or a check that could not run needs a person; a PASS or a wait is a note.
   {
     re: /^release check: (.*)$/,

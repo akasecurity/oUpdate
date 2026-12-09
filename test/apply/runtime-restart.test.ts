@@ -70,7 +70,7 @@ describe("the runtime formula the updater runs under (config restart)", () => {
     expect(busy.calls.some((c) => c.startsWith(RESTART))).toBe(false);
     expect(cleansBun(busy.calls)).toBe(false);
     expect(busy.calls).toContain("brew upgrade bun");
-    expect(JSON.parse(busy.files.get(RECORD)!)).toEqual({ formula: "bun", reason: "guard busy" });
+    expect(JSON.parse(busy.files.get(RECORD)!)).toEqual({ formula: "bun", reason: "guard busy", runs: 1 });
     expect(busy.brew).toContain("RESTART PENDING: bun (guard says busy)");
     expect(busy.brew).not.toContain("HELD:");
 
@@ -90,7 +90,7 @@ describe("the runtime formula the updater runs under (config restart)", () => {
     expect(r.text).toContain("FAILED: restart of example-service for bun exited 3");
     expect(r.calls).not.toContain(`${RESTART} example-late`);
     expect(cleansBun(r.calls)).toBe(false);
-    expect(JSON.parse(r.files.get(RECORD)!)).toEqual({ formula: "bun", reason: "restart failed: example-service" });
+    expect(JSON.parse(r.files.get(RECORD)!)).toEqual({ formula: "bun", reason: "restart failed: example-service", runs: 1 });
     expect(r.brew).toContain("RESTART PENDING: bun (restart of example-service failed)");
   });
 
@@ -152,12 +152,54 @@ describe("review fixes", () => {
   });
 });
 
+describe("second review fixes", () => {
+  const rec = (runs: number) => JSON.stringify({ formula: "bun", reason: "guard busy", runs });
+  // Fails on: the `!b.runtimePending.has(n)` test before clearPendingRestart in runtimeRestartStep: a record the retry kept pending was deleted when the upgrade was then gated off.
+  test("5: an existing record, the retry busy, the new upgrade gated off: the record stays, nothing is cleaned, still pending", async () => {
+    const r = await run({ restart: R, script: { files: { [RECORD]: rec(1) }, rc: { [GUARD]: 1 }, pinned: "bun\n" } });
+    expect(r.files.has(RECORD)).toBe(true);
+    expect(cleansBun(r.calls)).toBe(false);
+    expect(r.brew).toContain("RESTART PENDING: bun (guard says busy)");
+  });
+
+  // Fails on: last(n) in the record write of brewSection: a tap-qualified name wrote <tap>%2F<tap>%2Fbun.json, never cleared and ignored by the next run.
+  test("6: a tap-qualified name is recorded as bun.json; a failed upgrade keeps it and the next run retries the restarts", async () => {
+    const script: HostScript = { formulas: "homebrew/core/bun", verbose: "homebrew/core/bun (1.0) < 1.1", formulaTaps: { "homebrew/core/bun": "homebrew/core" }, upgradeRc: { "homebrew/core/bun": 1 } };
+    const h = fakeHost(script);
+    const base = { dryRun: false, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB, now: new Date(2026, 9, 22, 7, 0), bunExec: BIN };
+    await applyHost(testConfig({ logFile: "/log.test/h.log", restart: R }), h.exec, h.fs, base);
+    expect([...h.files.keys()].filter((k) => k.includes("pending-restarts"))).toEqual([RECORD]);
+    const next = fakeHost({ formulas: "", verbose: "", files: { [RECORD]: h.files.get(RECORD)! } });
+    await applyHost(testConfig({ logFile: "/log.test/h.log", restart: R }), next.exec, next.fs, base);
+    expect(next.calls).toContain(`${RESTART} example-service`);
+    expect(next.calls).toContain("brew cleanup bun");
+    expect(next.files.has(RECORD)).toBe(false);
+  });
+
+  // Fails on: the STUCK_AFTER_RUNS test in settleRestart: a guard that is never idle stayed a quiet pending line for ever.
+  test("7: the third run a record is still pending is FAILED restart-stuck; the second is only the pending line", async () => {
+    const third = await run({ restart: R, outdated: false, script: { files: { [RECORD]: rec(2) }, rc: { [GUARD]: 1 } } });
+    expect(third.brew).toContain("FAILED: restart-stuck:bun");
+    expect(JSON.parse(third.files.get(RECORD)!).runs).toBe(3);
+    const second = await run({ restart: R, outdated: false, script: { files: { [RECORD]: rec(1) }, rc: { [GUARD]: 1 } } });
+    expect(second.brew).not.toContain("FAILED");
+    expect(second.brew).toContain("RESTART PENDING: bun (guard says busy)");
+    expect(JSON.parse(second.files.get(RECORD)!).runs).toBe(2);
+  });
+
+  // Fails on: b.runtimeIgnored in assembleBrew: an ignored record file showed only in the log.
+  test("8: an ignored record file is named in the summary", async () => {
+    const r = await run({ restart: R, outdated: false, script: { files: { "/state.test/pending-restarts/--prune%3Dall.json": "{}" } } });
+    expect(r.brew).toContain("RESTART RECORDS IGNORED: --prune%3Dall.json");
+  });
+});
+
 describe("runRestarts", () => {
   const stub = (rc: Record<string, number> = {}) => {
     const argvs: string[][] = [];
     const exec: Exec = async (argv) => (argvs.push(argv), { rc: rc[argv.join("\u0000")] ?? 0, out: "", err: "" });
     const files = new Map<string, string>();
-    const fs = { writeFile: async (p: string, t: string) => void files.set(p, t), remove: async (p: string) => void files.delete(p), listDir: async (p: string) => [...files.keys()].filter((k) => k.startsWith(`${p}/`)).map((k) => k.slice(p.length + 1)) };
+    const fs = { readFile: async (p: string) => { const t = files.get(p); if (t === undefined) throw new Error("ENOENT"); return t; }, writeFile: async (p: string, t: string) => void files.set(p, t), remove: async (p: string) => void files.delete(p), listDir: async (p: string) => [...files.keys()].filter((k) => k.startsWith(`${p}/`)).map((k) => k.slice(p.length + 1)) };
     return { exec, argvs, files, fs, log: [] as string[] };
   };
   // Fails on: the `exec(s.command, ...)` call: a shell string would split a word with a space and a `;`.
@@ -173,7 +215,7 @@ describe("runRestarts", () => {
     const t = stub();
     const exec: Exec = async (argv) => (t.argvs.push(argv), { rc: 143, out: "", err: "", timedOut: true });
     const o = await runRestarts({ exec, fs: t.fs, stateDir: "/s.test", log: t.log }, { services: [{ name: "example-service", command: [RESTART, "x"], order: 1, timeoutSec: 7 }] }, "bun");
-    expect(o).toEqual({ state: "failed", service: "example-service" });
+    expect(o).toEqual({ state: "failed", service: "example-service", runs: 1 });
     expect(await pendingRestarts({ fs: t.fs, stateDir: "/s.test" })).toEqual(["bun"]);
     expect(pendingRestartDir("/s.test")).toBe("/s.test/pending-restarts");
   });
