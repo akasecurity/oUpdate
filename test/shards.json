@@ -213,6 +213,7 @@
   "test/apply/last-run.test.ts",
   "test/apply/launchd.test.ts",
   "test/apply/pins-warnings.test.ts",
+  "test/apply/runtime-restart.test.ts",
   "test/apply/run.test.ts",
   "test/apply/self-bun.test.ts",
   "test/apply/surface-truncated.test.ts",

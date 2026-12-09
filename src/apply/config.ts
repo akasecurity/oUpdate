@@ -26,6 +26,24 @@ export interface RestartHelper {
   timeoutSec?: number;
 }
 
+/** One command run after the runtime formula the updater runs under is upgraded (restart.services). */
+export interface RuntimeRestartService {
+  name: string;
+  /** An argv, never a shell string; argv[0] absolute. */
+  command: string[];
+  /** Services run lowest order first, one at a time. */
+  order: number;
+  /** Bound on the command, in seconds (default 60). */
+  timeoutSec?: number;
+}
+
+/** What follows an upgrade of the runtime formula the updater runs under: the restarts, and the check that says it is safe to make them. Absent: that formula stays held. */
+export interface RuntimeRestart {
+  services: RuntimeRestartService[];
+  /** Run before the restarts: exit 0 is safe to restart, anything else is busy. */
+  guard?: string[];
+}
+
 /** A gated formula: after its upgrade and owner restart, a quality check; a confirmed fail rolls it back and holds the release (release-checks.ts). */
 export interface ReleaseCheck {
   /** Bare or tap-qualified; matched on its last segment. */
@@ -120,6 +138,7 @@ export interface ApplyConfig {
   /** Services restarted only through their idle waiter. */
   deferred: DeferredService[];
   restartHelper?: RestartHelper;
+  restart?: RuntimeRestart;
   /**
    * Stale-keg restarts by launchd label (matched literally): "skip" leaves the restart to the job's
    * owner; "kickstart" restarts it as usual (an allow entry under staleKegUnlisted "report"); an argv
@@ -199,7 +218,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "labelRestart", "staleKegUnlisted", "containers", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "timeoutMs", "upgradeTimeoutMs", "npmRegistry", "firewallAllow", "caps",
+  "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "timeoutMs", "upgradeTimeoutMs", "npmRegistry", "firewallAllow", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
 
@@ -418,6 +437,29 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     if (!p) throw new Error(`${hw}.path is required`);
     restartHelper = { path: p, packages: list(h, "packages", hw) ?? [], detached: list(h, "detached", hw), delaySec: posInt(h, "delaySec", hw), timeoutSec: posInt(h, "timeoutSec", hw, 2147483) };
   }
+  let restart: RuntimeRestart | undefined;
+  if (a.restart !== undefined) {
+    const rw = `${w}.restart`;
+    const r = a.restart;
+    if (!isObj(r)) throw new Error(`${rw} must be an object`);
+    for (const k of Object.keys(r)) if (!["services", "guard"].includes(k)) throw new Error(`${rw}: unknown key ${k}`);
+    if (!Array.isArray(r.services) || !r.services.length) throw new Error(`${rw}.services must be a non-empty array`);
+    const names = new Set<string>();
+    const services = r.services.map((v, i): RuntimeRestartService => {
+      const sw = `${rw}.services[${i}]`;
+      if (!isObj(v)) throw new Error(`${sw} must be an object`);
+      for (const k of Object.keys(v)) if (!["name", "command", "order", "timeoutSec"].includes(k)) throw new Error(`${sw}: unknown key ${k}`);
+      const name = str(v, "name", sw);
+      if (!name) throw new Error(`${sw}.name is required`);
+      if (names.has(name)) throw new Error(`${sw}.name ${name} is listed twice`);
+      names.add(name);
+      const command = absArgv(v, "command", sw);
+      if (!command) throw new Error(`${sw}.command is required`);
+      if (typeof v.order !== "number" || !Number.isInteger(v.order)) throw new Error(`${sw}.order must be an integer`);
+      return { name, command, order: v.order, ...(v.timeoutSec !== undefined ? { timeoutSec: posInt(v, "timeoutSec", sw, 2147483)! } : {}) };
+    });
+    restart = { services, ...(r.guard !== undefined ? { guard: absArgv(r, "guard", rw)! } : {}) };
+  }
   let labelRestart: LabelRestart | undefined;
   if (a.labelRestart !== undefined) {
     const lw = `${w}.labelRestart`;
@@ -499,6 +541,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     sensitive: list(a, "sensitive", w) ?? DEFAULTS.sensitive,
     deferred: ((a.deferred as unknown[] | undefined) ?? []).map(service),
     restartHelper,
+    ...(restart ? { restart } : {}),
     labelRestart,
     staleKegUnlisted,
     ...(containers ? { containers } : {}),
