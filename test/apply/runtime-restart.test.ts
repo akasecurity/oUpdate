@@ -190,7 +190,13 @@ describe("second review fixes", () => {
   // Fails on: b.runtimeIgnored in assembleBrew: an ignored record file showed only in the log.
   test("8: an ignored record file is named in the summary", async () => {
     const r = await run({ restart: R, outdated: false, script: { files: { "/state.test/pending-restarts/--prune%3Dall.json": "{}" } } });
-    expect(r.brew).toContain("RESTART RECORDS IGNORED: --prune%3Dall.json");
+    expect(r.brew).toContain('RESTART RECORDS IGNORED: "--prune%3Dall.json"');
+  });
+
+  // Fails on: the `runtimeStuck` test in settleRestart: a record settled by the retry and again by the upgrade's own restarts was FAILED twice (two log lines, two notices).
+  test("9: a stuck record the run also upgrades is reported FAILED once", async () => {
+    const r = await run({ restart: R, script: { files: { [RECORD]: rec(2) }, rc: { [GUARD]: 1 } } });
+    expect(r.text.split("restart-stuck:bun: FAILED").length - 1).toBe(1); // the summary dedupes the name; the log line and the notice are per call
   });
 });
 

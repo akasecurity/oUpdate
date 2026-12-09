@@ -42,7 +42,8 @@ test.each(LONG)("%s: the load is held", (_label, body) => {
 });
 test.each([
   ["a short object pattern", `const {n,${pad(20)}} = { n: ${D} }; require(n);\n`],
+  ["a short pattern with a string default and a name it does not bind", `const {m, z = "{"} = { m: 1 }; require(n);\n`],
   ["a name no pattern binds", `const {m,${pad(700)}} = { m: 1 }; require("./a.js");\n`],
 ])("control: %s", (label, body) => {
-  expect(held(body)).toBe(label.startsWith("a short"));
+  expect(held(body)).toBe(label.startsWith("a short object"));
 });

@@ -7960,8 +7960,9 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
   // The same scan back from a closing bracket, on the text with every string, template and regular-expression literal blanked (read forward, so a
   // quote or a bracket inside one never pairs with a character outside it): a bracket inside a default value (`f(n, q = "(")`, `{ x = "{" } = o`,
   // `f(n, q = /[(]/)`, ``f(n, q = `(`)``) is no opener, and a quote inside a regular expression or a template pairs with no earlier quote. Its work
-  // is counted apart (`xs2`), never in `spent`: the budget stops of main stay where they were. Once `xs2` is over the budget the scan is not run,
-  // and the result is main's.
+  // is counted apart (`xs2`), never in `spent`: the budget stops of main stay where they were. Once `xs2` is over the budget the scan is not run and
+  // answers -1, which the caller reads as a lost pattern (the load is held). `xs2` is at most the text plus the look-back steps `spent` also counts, so
+  // it passes the budget only within one file's length of main's own stop (`spent > budget` holds the file), never on a file main would release.
   let xs2 = 0;
   let blanked: string | undefined;
   const backStr = (close: number, cap: number): number => {
