@@ -466,6 +466,23 @@ describe("renderDigest: summary parts", () => {
     expect(section(fresh, "Waiting on you")).toBe("Nothing waits on you.");
     expect(fresh).not.toContain("unrecognized");
   });
+  test("the containers lane with compose parts: a failed up -d is an error, held and pinned wait, an update is a note; the age text reads as before", () => {
+    // Fails on: the compose parts in the containers reading of renderDigest (digest.ts): the whole lane was judged by its first part.
+    const lane = (t: string) => digest(`${QUIET}  mas:  not checked — the App Store phase is not in oupdate\n  containers: ${t}\n`);
+    const was = `sha256:${"a".repeat(64)}`;
+    const now = `sha256:${"b".repeat(64)}`;
+    const d = lane(`FAILED: service web up -d after pull, was ${was}, pulled ${now}; flag: PINNED service db, will not update; updated service api (registry.example/team/app-b:2.0); STALE image registry.example/team/app-a:1.4.0 37d old (created 2026-11-01, limit 21d)`);
+    expect(section(d, "Waiting on you").split("\n")).toEqual([
+      `- containers: ERROR service web up -d after pull, was ${was}, pulled ${now}; the service may be down, re-point it by hand`,
+      "- containers: flag: PINNED service db, will not update",
+      "- containers: STALE image registry.example/team/app-a:1.4.0 37d old (created 2026-11-01, limit 21d)",
+    ]);
+    expect(section(d, "Notes")).toBe("- containers: updated service api (registry.example/team/app-b:2.0)");
+    // Moved control: an update with fresh images is a note only.
+    const moved = lane("updated service api (registry.example/team/app-b:2.0); images within 21d");
+    expect(section(moved, "Waiting on you")).toBe("Nothing waits on you.");
+    expect(moved).not.toContain("unrecognized");
+  });
   test("the reviewer line: a reviewer that cannot answer waits on the reader, once, never as an unrecognized line", () => {
     // Fails on: the reviewer reading in renderDigest (digest.ts) and RunBlock.reviewer (prev-log.ts): the line was shown as unrecognized.
     const text = "model example-model unavailable (404): reviews will hold; fix the reviewer config";

@@ -4,6 +4,7 @@
   "eval/limits/stamp.test.ts",
   "test/acceptance-samples.test.ts",
   "test/apply/apply-cli.test.ts",
+  "test/apply/compose-local.test.ts",
   "test/apply/config-backups.test.ts",
   "test/apply/config.test.ts",
   "test/apply/containers.test.ts",

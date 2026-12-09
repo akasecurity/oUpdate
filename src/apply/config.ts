@@ -11,6 +11,7 @@ import type { AppBundle } from "./appbundle.ts";
 import { RESTART_ARGV_MAX, type StaleOwner } from "./owner-waiter.ts";
 import { DEFAULT_CANARY_ORDER, DEFAULT_RISKY_KEEP_PREVIOUS, verifyPeers } from "./tailscale-sweep.ts";
 import { DEFAULT_STALE_IMAGE_DAYS, type ContainersConfig } from "./containers.ts";
+import { IMAGE_DIGEST, SERVICE_NAME, type ServiceConfig } from "./compose-local.ts";
 import { DEFAULT_FRESHNESS, type FreshnessConfig } from "./freshness.ts";
 import { parseFirewallAllow, type FirewallAllow } from "./firewall.ts";
 import { validateReviewerSpec, type ReviewerSpec } from "../adapters/reviewer/spec.ts";
@@ -148,7 +149,8 @@ export interface ApplyConfig {
   labelRestart?: LabelRestart;
   /**
    * The containers lane of the summary (containers.ts): a compose project whose images older than staleImageDays are named STALE. Report-only.
-   * An object so a later key (a per-service policy) adds to it; an unknown key is an error today. Absent: no lane.
+   * `services` gives a service a policy (compose-local.ts): auto (pulled, reviewed, started), pinned (never moves), report (the default).
+   * An unknown key is an error. Absent: no lane.
    */
   containers?: ContainersConfig;
   /**
@@ -521,11 +523,29 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     const cw = `${w}.containers`;
     const c = a.containers;
     if (!isObj(c)) throw new Error(`${cw} must be an object`);
-    for (const k of Object.keys(c)) if (k !== "composeDir" && k !== "staleImageDays") throw new Error(`${cw}: unknown key ${k}`);
+    for (const k of Object.keys(c)) if (k !== "composeDir" && k !== "staleImageDays" && k !== "services") throw new Error(`${cw}: unknown key ${k}`);
     const composeDir = path(c, "composeDir", cw);
     if (!composeDir) throw new Error(`${cw}.composeDir is required`);
     if (c.staleImageDays !== undefined && (typeof c.staleImageDays !== "number" || !Number.isInteger(c.staleImageDays) || c.staleImageDays < 0)) throw new Error(`${cw}.staleImageDays must be a non-negative integer (0 turns the lane off)`);
-    containers = { composeDir, staleImageDays: (c.staleImageDays as number | undefined) ?? DEFAULT_STALE_IMAGE_DAYS };
+    let services: Record<string, ServiceConfig> | undefined;
+    if (c.services !== undefined) {
+      const sw = `${cw}.services`;
+      if (!isObj(c.services)) throw new Error(`${sw} must be an object`);
+      services = {};
+      for (const [name, v] of Object.entries(c.services)) {
+        const nw = `${sw}[${JSON.stringify(name)}]`;
+        if (!SERVICE_NAME.test(name)) throw new Error(`${nw}: not a compose service name`);
+        if (!isObj(v)) throw new Error(`${nw} must be an object`);
+        for (const k of Object.keys(v)) if (k !== "policy" && k !== "pin") throw new Error(`${nw}: unknown key ${k}`);
+        if (v.policy !== "auto" && v.policy !== "report" && v.policy !== "pinned") throw new Error(`${nw}.policy must be auto, report or pinned`);
+        if (v.pin !== undefined) {
+          if (v.policy !== "pinned") throw new Error(`${nw}.pin is only for policy pinned`);
+          if (typeof v.pin !== "string" || !IMAGE_DIGEST.test(v.pin)) throw new Error(`${nw}.pin must be an image digest sha256:<64 hex>`);
+        }
+        services[name] = { policy: v.policy, ...(v.pin !== undefined ? { pin: v.pin as string } : {}) };
+      }
+    }
+    containers = { composeDir, staleImageDays: (c.staleImageDays as number | undefined) ?? DEFAULT_STALE_IMAGE_DAYS, ...(services ? { services } : {}) };
   }
   let freshness: FreshnessConfig | undefined;
   if (a.freshness !== undefined) {

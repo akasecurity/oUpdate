@@ -4,6 +4,7 @@
 import { basename, dirname, join } from "node:path";
 import { groupAlive, isStopping as execStopping, LOG_ONLY } from "./exec.ts";
 import { containersLane } from "./containers.ts";
+import { composeStep } from "./compose-local.ts";
 import { staleKegCheck } from "./kegs.ts";
 import { MAS_NOT_CHECKED } from "./summary-text.ts";
 import { DEFAULT_FRESHNESS, behindList, daysBetween, freshnessRows, isDay, recordFreshness, type Behind, type FreshKind } from "./freshness.ts";
@@ -310,9 +311,16 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   const mas = MAS_NOT_CHECKED;
   // From the structured failures, never from the status text: a hold reason quoted there may contain the word FAILED or ERROR.
   const ccFailed = !!ccPart?.startsWith("claude-code: FAILED");
-  const rc: 0 | 1 = b.failed.length || npmFailed.length || npmRun.failed.length || npmRun.errored || ccFailed ? 1 : 0;
-  // Read-only and report-only: it never changes rc, and a stop leaves it out.
-  const containers = cfg.containers && !opts.isStopping?.() ? await containersLane(cfg.containers, rt.x, now) : undefined;
+  // The compose step (compose-local.ts), before the age lane so the lane reads the images it left: only a failed up -d after a pull
+  // changes rc; a stop leaves it out.
+  const compose = cfg.containers && !opts.isStopping?.() ? await composeStep(cfg.containers, rt.x, rt.r, { dryRun, now }) : undefined;
+  if (compose) log.push(...compose.lines.map((l) => `  ${l}`));
+  const composeFailed = compose?.failed ?? [];
+  const rc: 0 | 1 = b.failed.length || npmFailed.length || npmRun.failed.length || npmRun.errored || ccFailed || composeFailed.length ? 1 : 0;
+  // The age lane is read-only and report-only: it never changes rc, and a stop leaves it out.
+  const age = cfg.containers && !opts.isStopping?.() ? await containersLane(cfg.containers, rt.x, now) : undefined;
+  const containerParts = [...(compose?.parts ?? []), ...(age === undefined ? [] : [age])];
+  const containers = containerParts.length ? containerParts.join("; ") : undefined;
   // The freshness record (freshness.ts): read-only evidence, never a change of rc; a stop leaves it out.
   const today = dayOf(now);
   const fresh = opts.isStopping?.() ? undefined : await freshnessOf(rt, today, [...b.upgraded.map((n) => ({ kind: "formula" as const, name: last(n) })), ...b.casksUp.map((n) => ({ kind: "cask" as const, name: last(n) })), ...npmRun.upgraded.map((n) => ({ kind: "npm" as const, name: n }))], rc !== 0);
@@ -339,7 +347,7 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
     fs: rt.fs, stateDir: rt.cfg.stateDir, dryRun, log,
     run: {
       host, pid: process.pid, started: isoZone(rt.now), ended: isoZone(new Date()), rc: opts.cliRc?.() ?? rc, stopped: stoppedRun,
-      failed: uniq([...b.failed.map((t, i) => b.timeoutAt.brew.get(i) ?? t), ...npmTokens, ...(ccFailed ? ["claude-code"] : [])]),
+      failed: uniq([...b.failed.map((t, i) => b.timeoutAt.brew.get(i) ?? t), ...npmTokens, ...(ccFailed ? ["claude-code"] : []), ...composeFailed.map((n) => `compose:${n}`)]),
       upgraded: [...b.upgraded, ...b.casksUp, ...b.appUpgraded, ...npmRun.upgraded],
       held: uniq(heldNames),
       linkage: b.linkageNote, log: rt.cfg.logFile ?? "",
