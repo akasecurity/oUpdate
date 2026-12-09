@@ -139,6 +139,13 @@ describe("renderDigest: summary parts", () => {
     expect(text).not.toContain("unrecognized");
   });
 
+  test("an untapped tap item: held with the untapped tap and what to do, not as unresolved", () => {
+    const text = digest("=== studio summary ===\n  brew: FLAGGED — awaiting tap approval: (untapped other/gone) (other/gone/orph 1.0→1.1, review: n/a); (unresolved tap) (gamma 3→4, review: n/a) — approve a tap by adding it to /etc/taps.tsv; upgraded: gh\n");
+    expect(section(text, "Held")).toBe("- other/gone/orph: its tap other/gone is no longer tapped: tap it again or uninstall the formula\n- gamma: its tap could not be resolved");
+    expect(text).toContain("other/gone/orph: run brew tap other/gone, or brew uninstall other/gone/orph");
+    expect(text).not.toContain("unrecognized");
+  });
+
   test("every Gatekeeper note is listed", () => {
     const text = digest("=== studio summary ===\n  brew: casks upgraded: a b; GATEKEEPER pending: a: 2 unapproved; b: 1 unapproved + 1 dylib; STUCK: c=1(4 runs, since 2026-10-01)\n");
     expect(section(text, "Waiting on you")).toBe("- Gatekeeper: a: 2 unapproved\n- Gatekeeper: b: 1 unapproved + 1 dylib\n- c: pending for 4 runs since 2026-10-01; upgrade it by hand or find what blocks it");

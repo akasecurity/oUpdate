@@ -110,11 +110,43 @@ describe("tap approval in the brew phase (port 03)", () => {
     expect(r.brew).toContain("upgraded: good-a wm");
   });
 
-  test("brew info exiting non-zero for the formulae: none is Type A, even when it printed a tap", async () => {
-    const r = await run({ ...BREW, answers: { "brew info --json=v2 good-a wm": { rc: 1, out: JSON.stringify({ formulae: [{ name: "good-a", tap: "homebrew/core" }] }) } } });
-    expect(r.text).toContain("WARNING: brew info exited 1 — treating all pending formulae as unverified");
+  test("brew info exiting non-zero for the formulae, as a batch and per name: none is Type A, even when it printed a tap", async () => {
+    const printed = { rc: 1, out: JSON.stringify({ formulae: [{ name: "good-a", tap: "homebrew/core" }] }) };
+    const r = await run({ ...BREW, answers: { "brew info --json=v2 good-a wm": printed, "brew info --json=v2 good-a": printed, "brew info --json=v2 wm": printed } });
+    expect(r.text).toContain("WARNING: could not read formula tap data from brew for: good-a wm — treating them as unverified");
     expect(r.text).toContain("good-a(tap-unresolved)");
     expect(r.calls).not.toContain("brew upgrade good-a");
+  });
+
+  // One installed formula whose tap was removed makes brew fail the whole batch (rc 1, stdout empty).
+  const ORPHAN: HostScript = {
+    formulas: "gh other/gone/orph",
+    verbose: ["gh (2.0) < 2.1", "other/gone/orph (1.0) < 1.1"].join("\n"),
+    formulaTaps: { gh: "homebrew/core" },
+    answers: {
+      "brew info --json=v2 gh other/gone/orph": { rc: 1, out: "", err: "Error: No available formula with the name \"other/gone/orph\". Please tap it and then try again: brew tap other/gone" },
+      "brew info --json=v2 other/gone/orph": { rc: 1, out: "", err: "Error: No available formula" },
+      "brew tap": { rc: 0, out: "homebrew/core\nexample/wm\n" },
+    },
+  };
+  test("brew info failing as a batch: retried per formula, so only the orphan is held, with its untapped tap", async () => {
+    const r = await run(ORPHAN);
+    expect(r.calls).toContain("brew info --json=v2 gh");
+    expect(r.calls).toContain("brew upgrade gh");
+    expect(r.calls.some((c) => /^brew upgrade .*orph/.test(c))).toBe(false);
+    expect(r.text).toContain("Unknown tap: other/gone/orph(untapped:other/gone)");
+    expect(r.brew).toContain("FLAGGED — awaiting tap approval: (untapped other/gone) (other/gone/orph 1.0→1.1, review: n/a)");
+    expect(r.brew).toContain("upgraded: gh");
+  });
+  test("brew info printing unreadable JSON for the batch takes the same per-formula path", async () => {
+    const r = await run({ ...ORPHAN, answers: { ...ORPHAN.answers, "brew info --json=v2 gh other/gone/orph": { rc: 0, out: "{not json" } } });
+    expect(r.calls).toContain("brew upgrade gh");
+    expect(r.brew).toContain("(untapped other/gone) (other/gone/orph 1.0→1.1, review: n/a)");
+  });
+  test("a formula failing on its own while its tap is still tapped keeps the generic unresolved reason", async () => {
+    const r = await run({ ...ORPHAN, answers: { ...ORPHAN.answers, "brew tap": { rc: 0, out: "homebrew/core\nOther/Gone\n" } } });
+    expect(r.calls).toContain("brew upgrade gh");
+    expect(r.brew).toContain("(unresolved tap) (other/gone/orph 1.0→1.1, review: n/a)");
   });
 
   test("brew info exiting non-zero for the casks: a cask is unresolved, even when its tap was printed", async () => {

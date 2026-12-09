@@ -87,7 +87,7 @@ interface Part {
 
 const STUCK_PART_ITEM = new RegExp(`(?:^|\\s)([^\\s=]+)=\\S*${STUCK_SINCE}(?=\\s|$)`, "g");
 const each = (s: string, f: (n: string) => string) => words(s).map((n) => f(one(n)));
-const TAP_ITEM = /^(\(unresolved tap\)|\S+) \((\S+) /;
+const TAP_ITEM = /^(\(unresolved tap\)|\(untapped \S+\)|\S+) \((\S+) /;
 
 const PARTS: Part[] = [
   { re: /^(?:casks )?upgraded:(.*)$/, on: (m, o, lane) => void (o.up[lane] ??= []).push(...each(m[1]!, (n) => n)) },
@@ -152,7 +152,11 @@ const PARTS: Part[] = [
           continue;
         }
         const pkg = one(t[2]!);
-        if (t[1] === "(unresolved tap)") {
+        const untapped = t[1]!.match(/^\(untapped (\S+)\)$/);
+        if (untapped) {
+          o.held.push(`${pkg}: its tap ${one(untapped[1]!)} is no longer tapped: tap it again or uninstall the formula`);
+          o.waiting.push(`${pkg}: run brew tap ${one(untapped[1]!)}, or brew uninstall ${pkg}`);
+        } else if (t[1] === "(unresolved tap)") {
           o.held.push(`${pkg}: its tap could not be resolved`);
           o.waiting.push(`${pkg}: find which tap it comes from; read the run log`);
         } else {
