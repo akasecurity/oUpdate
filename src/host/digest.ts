@@ -368,6 +368,8 @@ export function renderDigest(a: DigestInput): string {
   }
   // The reviewer health line (reviewer-health.ts): the reviewer cannot answer, so every review holds; only the reader can fix its config.
   for (const t of run.reviewer) o.waiting.push(`reviewer: ${one(t)}`);
+  // oUpdate's own config backup cleanup (backups.ts): a note; a delete that failed waits on the reader.
+  for (const b of run.backups) (b.startsWith("WARNING: ") ? o.waiting : o.notes).push(one(b.replace(/^WARNING: /, "")));
   // A line of the block that is no lane line (a hold text that broke across lines): shown, never dropped.
   for (const l of run.other) o.waiting.push(`unrecognized: ${one(l)}`);
 
