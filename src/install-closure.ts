@@ -13009,7 +13009,6 @@ function envIgnore(words: string[]): boolean | undefined {
   }
   return r;
 }
-const SHELL_NAME = /^(?:sh|bash|dash|zsh|ksh)$/;
 // The package runners a stage can run a program through (`npx`, `bunx`, `pnpm dlx`, `yarn exec`, `bun x`); the runner list of dispatchScriptStages and runsProgramAt.
 const PKG_RUNNERS = /^(?:npx|bunx|pnpx|yarn|yarnpkg|pnpm|bun)$/;
 // Whether a line cut off by the nesting depth runs anything but a builtin that runs nothing (echo, printf, true), or a program whose name is unresolved,
@@ -13023,16 +13022,16 @@ function cutRisk(text: string, d = 0): boolean {
     const bin = binName(ws[0]!);
     // Only a shell builtin that runs nothing (echo, printf, true) is safe past the cut: any other program may run a file or a package.
     if (ws[0]!.includes(UNRESOLVED)) return true;
-    // A command string is judged by what it runs (below); a shell with no -c body runs a file.
-    let inner: string | undefined;
-    if (SHELL_NAME.test(bin)) {
-      const c = ws.findIndex((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w));
-      inner = c >= 0 ? ws[c + 1] : undefined;
-      if (inner === undefined) return true;
-    } else if (bin === "eval" || bin === "cross-env-shell") inner = ws.slice(1).join(" ");
-    else if (bin === "xargs") inner = ws.slice(1).filter((w) => !w.startsWith("-")).join(" ");
+    // A command string is judged by what it runs (below), every pick of a shell's body; a shell with no -c body runs a file.
+    let inner: string[] = [];
+    const bodies = shellBodies(ws);
+    if (bodies) {
+      if (!bodies.length) return true;
+      inner = bodies;
+    } else if (bin === "eval" || bin === "cross-env-shell") inner = [ws.slice(1).join(" ")];
+    else if (bin === "xargs") inner = [ws.slice(1).filter((w) => !w.startsWith("-")).join(" ")];
     else if (!CUT_SAFE.has(bin)) return true;
-    if (inner !== undefined && cutRisk(inner, d + 1)) return true;
+    if (inner.some((t) => cutRisk(t, d + 1))) return true;
   }
   return false;
 }
@@ -13230,14 +13229,37 @@ function shellOptValues(w: string): number {
 }
 // The body of a shell's -c, from the words after the -c: past option words (`-x`, `+x`), the values of o and O in a flag group
 // (`-o pipefail`, `-xO extglob`), and a `--` or a lone `-`, after which the next word is the body whatever it starts with.
-function shellCBody(after: string[]): string | undefined {
+function shellCBody(after: string[], values: (w: string) => number = shellOptValues): string | undefined {
   for (let k = 0; k < after.length; k++) {
     const w = after[k]!;
     if (w === "--" || w === "-") return after[k + 1];
-    if (/^[-+]/.test(w)) k += shellOptValues(w);
+    if (/^[-+]/.test(w)) k += values(w);
     else return w;
   }
   return undefined;
+}
+// The bodies a shell stage runs as a line, for every reader of a shell's code (the piped line, the stage dispatch, the depth cut): undefined for
+// a stage that is no shell, none for a shell with no code word (it runs a file or its input). The code word is a -c (alone or in a flag group)
+// and, for fish, `--command <body>` or `--command=<body>`. Every pick is returned, so a reader holds when any of them does: the option-aware
+// one (past option words, the values of o and O, of mksh's and ksh's -T and of --rcfile and --init-file, and a `--` or a lone `-`), the
+// first word after the code word that is no option, and the word right after it (`sh -c -o 'body'` gives -o no value in the first two).
+// `aware` returns the option-aware pick alone, for a reader that runs the body (another pick may be an option's value, which runs nothing).
+function shellBodies(ws: string[], aware = false): string[] | undefined {
+  const bin = foldedBin(ws[0]!);
+  if (!SHELL_RUNNER.test(bin) && bin !== "fish") return undefined;
+  const values = (w: string): number =>
+    /^--(?:rcfile|init-file)$/.test(w) ? 1 : shellOptValues(w) + (/^m?ksh$/.test(bin) && /^[-+][A-Za-z]+$/.test(w) ? (w.match(/T/g)?.length ?? 0) : 0);
+  for (let c = 1; c < ws.length; c++) {
+    const w = ws[c]!;
+    if (bin === "fish" && w.startsWith("--command=")) return [w.slice(10)];
+    if (!/^-[A-Za-z]*c[A-Za-z]*$/.test(w) && !(bin === "fish" && w === "--command")) continue;
+    // The code word's own o, O or T letters take the first words after it as values (`bash -co pipefail 'body'`, `mksh -cT /dev/tty1 'body'`).
+    const after = ws.slice(c + 1);
+    const body = shellCBody(after.slice(values(w)), values);
+    const picks = new Set(aware ? [body] : [body, after.find((x) => !x.startsWith("-") || x === "-"), after[0]]);
+    return [...picks].filter((b): b is string => b !== undefined);
+  }
+  return [];
 }
 function nestedEvalsExpansion(text: string, depth = 0): boolean {
   const { stages, bodies } = shellStages(text);
@@ -13245,14 +13267,8 @@ function nestedEvalsExpansion(text: string, depth = 0): boolean {
     if (wrapperLineTexts(stage).some((line) => bodyEvalsExpansion(line, depth + 1))) return true;
     // The command past the wrappers the top-level check unwraps (xargs, cross-env, setsid, doas, flock, busybox, ...).
     const ws = unwrapEvalStage(stageCommand(stage.map((w) => w.t)), stage);
-    if (!ws.length || !(SHELL_RUNNER.test(foldedBin(ws[0]!)) || foldedBin(ws[0]!) === "fish")) continue;
-    const c = ws.findIndex((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w));
-    if (c < 0) continue;
-    // Both picks are read: the option-aware one, and the first word after -c that is no option (`sh -c -o 'node -e "$x"'` gives -o no value there).
-    // The -c word's own o or O letters take the first words after it as values (`bash -co pipefail 'body'`).
-    const after = ws.slice(c + 1);
-    const picks = new Set([shellCBody(after.slice(shellOptValues(ws[c]!))), after.find((w) => !w.startsWith("-") || w === "-")]);
-    for (const body of picks) if (body !== undefined && bodyEvalsExpansion(body, depth + 1)) return true;
+    if (!ws.length) continue;
+    for (const body of shellBodies(ws) ?? []) if (bodyEvalsExpansion(body, depth + 1)) return true;
   }
   return bodies.some((b) => bodyEvalsExpansion(b, depth + 1));
 }
@@ -13288,11 +13304,12 @@ function dispatchScriptStages(ctx: Ctx, text: string, depth = 0, unsplit = false
       dispatchPlain(ctx, asWritten, ignoring);
       continue;
     }
-    // A shell given a script text runs its commands like a line.
-    if (SHELL_NAME.test(bin)) {
-      const c = ws.findIndex((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w));
-      if (c >= 0 && ws[c + 1] !== undefined) dispatchScriptStages(ctx, ws[c + 1]!, depth + 1, unsplit);
-      else if (unsplit) dispatchPlain(ctx, asWritten, ignoring);
+    // A shell given a script text runs its commands like a line: each pick of the body is read. A stage of a line that did not split is
+    // also read as written, as a bare command is.
+    const bodies = shellBodies(ws);
+    if (bodies) {
+      for (const body of bodies) dispatchScriptStages(ctx, body, depth + 1, unsplit);
+      if (unsplit) dispatchPlain(ctx, asWritten, ignoring);
       continue;
     }
     // `xargs npm run` runs the runner on what is piped in.
@@ -14960,7 +14977,8 @@ function dispatchNode(ctx: Ctx, argv: string[], i: number): void {
   }
 }
 
-function dispatchSh(ctx: Ctx, argv: string[], i: number): void {
+// The body it ran, when it read a -c.
+function dispatchSh(ctx: Ctx, argv: string[], i: number): string | undefined {
   // Options come first. Any option this does not know widens (it may take a value or load a
   // file); the first operand is the script, and arguments after it are the script's own.
   let j = i;
@@ -14977,7 +14995,8 @@ function dispatchSh(ctx: Ctx, argv: string[], i: number): void {
       let n = j + 1 + (t.match(/[oO]/g) ?? []).length;
       while (n < argv.length) {
         const o = argv[n]!;
-        if (o === "--") {
+        // `--` and a lone `-` end the options: the string is the word after them (`sh -c - 'body'`).
+        if (o === "--" || o === "-") {
           n++;
           break;
         }
@@ -15001,7 +15020,7 @@ function dispatchSh(ctx: Ctx, argv: string[], i: number): void {
       // indirect expansion) or evaluates text.
       const readsZero = READS_ZERO.test(body);
       for (let q = n + 1; q < argv.length; q++) if (q > n + 1 || readsZero) noteHookArgCwd(ctx, argv[q]!);
-      return;
+      return body;
     }
     if (/^[-+][A-Za-z]*s[A-Za-z]*$/.test(t) && t.startsWith("-")) sFlag = true;
     if (/^[-+][A-Za-z]+$/.test(t)) {
@@ -17042,10 +17061,18 @@ function dispatchText(ctx: Ctx, cmd: string): void {
     if (i < argv.length) fail(ctx, "unresolved: node-gyp");
     return;
   }
-  if (SHELL_RE.test(bin)) {
-    dispatchSh(ctx, argv, i);
-    return;
+  // A shell's body is also read with the shared option-aware pick, when it is not the one dispatchSh ran: `sh -c - 'body'`, the value of
+  // mksh's -T (`mksh -c -T tty 'body'`, `mksh -T tty -c 'body'`), and fish's -c and --command. fish keeps the reading an unknown command gets below.
+  const ran = SHELL_RE.test(bin) ? dispatchSh(ctx, argv, i) : undefined;
+  if ((SHELL_RE.test(bin) || bin === "fish") && ctx.depth < DEPTH) {
+    const body = shellBodies(argv.slice(i - 1), true)?.[0];
+    if (body !== undefined && body !== ran && !ctx.hold) {
+      ctx.depth++;
+      runBody(ctx, body);
+      ctx.depth--;
+    }
   }
+  if (SHELL_RE.test(bin)) return;
   // `corepack npm exec run-s evil` runs the command after exec as `npm exec run-s evil` does, also past flags (`corepack --opt npm --cache /tmp
   // exec run-s evil`), a bare `--` before exec, and for pnpm and yarn: the line without corepack and its own flags is dispatched, so it gets the
   // reading the plain runner gets. The run goes on to the unknown-runner reading below, as it did, so nothing it held before is released.
