@@ -12,17 +12,17 @@
 // for brew and npm. Only user-scope installs are checked: a project-scope install updates from inside that project.
 //
 // Apply, per user-scope plugin behind: an own plugin is updated with `claude plugin update`. Own goes by the plugin's own
-// source: a plugin kept inside an own marketplace (a directory marketplace, or a github or git one whose owner is in ownOwners),
-// or a plugin whose own github or git repository (host github.com) has its owner in ownOwners. Any other plugin is staged first
-// (the marketplace's copy, or a fetch of the exact commit into <stateDir>/plugin-stage), its files, modes and symlink targets
-// diffed against the installed copy and reviewed (chunkedReview); a symlink out of the plugin holds it unreviewed. Only an
-// APPROVE, or a waiver for that candidate's tree hash (`oupdate waive add --eco claude-plugin`), updates it. The installed
+// source: a plugin kept inside an own marketplace (a directory marketplace whose real path is in ownDirs, or a github or git
+// one whose owner is in ownOwners), or a plugin whose own github or git repository (host github.com) has its owner in
+// ownOwners. Any other plugin is staged first (the marketplace's copy, or a fetch of the exact commit into
+// <stateDir>/plugin-stage), its files, modes, directory modes and symlink targets diffed against the installed copy and
+// reviewed (chunkedReview); a symlink resolving out of the plugin holds it unreviewed. Only an APPROVE, or a waiver for that candidate's tree hash (`oupdate waive add --eco claude-plugin`), updates it. The installed
 // record and tree are kept first; after the update attempt (a failed one too) the installed tree must hash to the reviewed
 // candidate, or the old install is put back (else the plugin is uninstalled) and the part FAILED. A verdict is kept per plugin and
 // candidate hash in <stateDir>/claude-plugin-verdicts.json, so the same candidate is not reviewed again; a changed candidate is.
 // Every part is one "; "-separated piece of the profile's summary row; a reason never carries "; " itself.
 
-import { join, posix } from "node:path";
+import { join } from "node:path";
 import type { Exec } from "./exec.ts";
 import type { FreshSeen } from "./freshness.ts";
 import type { Tree, TreeEntry } from "./tree.ts";
@@ -37,6 +37,8 @@ export interface ClaudePluginsConfig {
   claude?: string;
   /** GitHub owners whose github or git marketplaces count as your own: their plugins update without a review. */
   ownOwners: string[];
+  /** Directory marketplaces that are your own (absolute or ~/...; matched by real path): the plugins kept inside them update without a review. Any other directory marketplace is reviewed. */
+  ownDirs?: string[];
   /** false: report only (no plugin is updated); true (the default): own plugins update, others after a review. */
   review: boolean;
 }
@@ -52,6 +54,8 @@ export interface PluginEnv {
   readText: (path: string) => Promise<string | undefined>;
   writeText: (path: string, text: string) => Promise<void>;
   readTree: (dir: string) => Promise<Tree>;
+  /** The real path (symlinks resolved); undefined when it does not exist or cannot be read. */
+  realpath: (path: string) => Promise<string | undefined>;
   /** One chunked review of a plugin's file diff; approved only on APPROVE of every chunk. */
   review: (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => Promise<{ approved: boolean; reason?: string }>;
   notify: (text: string) => Promise<void>;
@@ -74,6 +78,8 @@ export interface PluginLaneResult {
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const SHA = /^[0-9a-f]{40}$/;
+/** A version directory name under the plugin cache: one plain name, never "." or "..". */
+const CACHE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 const REF = /^(?!-)[A-Za-z0-9._/-]{1,200}$/;
 /** A git url git reads as a url, never as an option or a transport helper (ext::). */
 const URL_OK = /^(?:https:\/\/|ssh:\/\/|git@)[A-Za-z0-9._~:/@%+-]+$/;
@@ -107,6 +113,8 @@ interface Marketplace {
   name: string;
   location?: string;
   own: boolean;
+  /** A directory marketplace's path: own only when its real path is one of ownDirs (decided in the lane). */
+  dir?: string;
 }
 
 /** The installed plugins of a profile, user scope first; undefined when the file is not the expected shape. */
@@ -166,8 +174,9 @@ export function parseMarketplaces(text: string | undefined, ownOwners: string[])
   const owners = new Set(ownOwners.map((o) => o.toLowerCase()));
   for (const [name, m] of Object.entries((j && typeof j === "object" ? j : {}) as Record<string, any>)) {
     if (!m || typeof m !== "object") continue;
-    const own = m.source?.source === "directory" || owners.has(sourceOwner(m.source) ?? "\0");
-    out.set(name, { name, own, ...(typeof m.installLocation === "string" ? { location: m.installLocation } : {}) });
+    const dir = m.source?.source === "directory" && typeof m.source.path === "string" ? (m.source.path as string) : undefined;
+    const own = !dir && owners.has(sourceOwner(m.source) ?? "\0");
+    out.set(name, { name, own, ...(dir ? { dir } : {}), ...(typeof m.installLocation === "string" ? { location: m.installLocation } : {}) });
   }
   return out;
 }
@@ -196,20 +205,46 @@ export function treeHash(files: Map<string, TreeEntry>): string {
   const h = new Bun.CryptoHasher("sha256");
   for (const p of [...files.keys()].sort()) {
     const e = files.get(p)!;
-    const b = e.kind === "file" ? e.bytes : enc.encode(e.target);
-    h.update(`${e.kind === "file" ? `F${e.mode.toString(8)}` : "L"} ${enc.encode(p).length}:${p}\n${b.length}:`);
+    const b = e.kind === "file" ? e.bytes : e.kind === "link" ? enc.encode(e.target) : new Uint8Array();
+    h.update(`${e.kind === "file" ? `F${e.mode.toString(8)}` : e.kind === "dir" ? `D${e.mode.toString(8)}` : "L"} ${enc.encode(p).length}:${p}\n${b.length}:`);
     h.update(b);
     h.update("\n");
   }
   return h.digest("hex");
 }
 
-/** A symlink whose target is absolute or leaves the tree (resolved from the link's own directory). */
-export const linkOutside = (path: string, target: string) => {
-  if (target.startsWith("/")) return true;
-  const r = posix.normalize(posix.join(posix.dirname(path), target));
-  return r === ".." || r.startsWith("../");
-};
+/** Most links one resolution follows; more is a loop or a maze, read as leaving the tree. */
+const MAX_LINK_HOPS = 40;
+/**
+ * A symlink of the tree that resolves outside it: its target is followed component by component from the link's own
+ * directory, through any other link of the tree on the way, so `t -> s/..` with `s -> .` leaves it. An absolute target, a
+ * ".." above the top, or more than MAX_LINK_HOPS links leaves it.
+ */
+export function linkEscapes(files: Map<string, TreeEntry>, path: string): boolean {
+  const e = files.get(path);
+  if (e?.kind !== "link") return false;
+  const at = path.split("/").slice(0, -1);
+  const todo = e.target.split("/");
+  if (e.target.startsWith("/")) return true;
+  let hops = 0;
+  while (todo.length) {
+    const c = todo.shift()!;
+    if (c === "" || c === ".") continue;
+    if (c === "..") {
+      if (!at.length) return true;
+      at.pop();
+      continue;
+    }
+    at.push(c);
+    const x = files.get(at.join("/"));
+    if (x?.kind === "link") {
+      if (++hops > MAX_LINK_HOPS || x.target.startsWith("/")) return true;
+      at.pop();
+      todo.unshift(...x.target.split("/"));
+    }
+  }
+  return false;
+}
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const asText = (b: Uint8Array): string | undefined => {
@@ -221,29 +256,42 @@ const asText = (b: Uint8Array): string | undefined => {
   }
 };
 
-const mode = (e: TreeEntry | undefined) => (e?.kind === "file" ? e.mode.toString(8) : undefined);
+const oct = (m: number) => m.toString(8).padStart(3, "0");
 const sameEntry = (a: TreeEntry, b: TreeEntry) =>
-  a.kind === "link" ? b.kind === "link" && a.target === b.target : b.kind === "file" && a.mode === b.mode && a.bytes.length === b.bytes.length && sha256Hex(a.bytes) === sha256Hex(b.bytes);
+  a.kind === "link" ? b.kind === "link" && a.target === b.target
+  : a.kind === "dir" ? b.kind === "dir" && a.mode === b.mode
+  : b.kind === "file" && a.mode === b.mode && a.bytes.length === b.bytes.length && sha256Hex(a.bytes) === sha256Hex(b.bytes);
 
-/** The review body: one "=== <path> (status: ...) ===" block per added, removed or changed entry; a binary file by size and hash, a symlink by its target, a mode other than 644 or a changed mode in the header. */
+/**
+ * The review body: one "=== <path> (status: ...) ===" block per added, removed or changed entry. A text file by its line
+ * diff, a binary file by size and hash, a symlink by its target (marked when it resolves outside the plugin), a directory by
+ * its mode; a file mode other than 644 or a changed mode is in the header. A directory added or removed at 755 is left to its files.
+ */
 export function treeDiff(old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): string {
   const blocks: string[] = [];
+  const describe = (files: Map<string, TreeEntry>, p: string, e: TreeEntry | undefined) =>
+    !e ? "none"
+    : e.kind === "link" ? `symlink -> ${e.target}${linkEscapes(files, p) ? " (outside the plugin)" : ""}`
+    : e.kind === "dir" ? `directory mode ${oct(e.mode)}`
+    : `file mode ${oct(e.mode)}, ${e.bytes.length} bytes sha256 ${sha256Hex(e.bytes)}`;
   for (const p of [...new Set([...old.keys(), ...now.keys()])].sort()) {
     const ea = old.get(p);
     const eb = now.get(p);
     if (ea && eb && sameEntry(ea, eb)) continue;
     const status = !ea ? "added" : !eb ? "removed" : "modified";
-    if (ea?.kind === "link" || eb?.kind === "link") {
-      const side = (e: TreeEntry | undefined) => (!e ? "none" : e.kind === "link" ? `symlink -> ${e.target}${linkOutside(p, e.target) ? " (outside the plugin)" : ""}` : `file mode ${mode(e)}, ${e.bytes.length} bytes sha256 ${sha256Hex(e.bytes)}`);
-      blocks.push(`=== ${p} (status: ${status}, symlink) ===\nbefore: ${side(ea)}\nafter: ${side(eb)}`);
+    if ((ea && ea.kind !== "file") || (eb && eb.kind !== "file")) {
+      const one = ea ?? eb!;
+      if (!(ea && eb) && one.kind === "dir" && one.mode === 0o755) continue;
+      const what = ea?.kind === "link" || eb?.kind === "link" ? "symlink" : "directory";
+      blocks.push(`=== ${p} (status: ${status}, ${what}) ===\nbefore: ${describe(old, p, ea)}\nafter: ${describe(now, p, eb)}`);
       continue;
     }
-    const ma = mode(ea);
-    const mb = mode(eb);
+    const ma = ea ? oct(ea.mode) : undefined;
+    const mb = eb ? oct(eb.mode) : undefined;
     const modeNote = ma && mb && ma !== mb ? `, mode ${ma} -> ${mb}` : (mb ?? ma) !== "644" ? `, mode ${mb ?? ma}` : "";
     const statusText = `${status}${modeNote}`;
-    const a = ea?.kind === "file" ? ea.bytes : undefined;
-    const b = eb?.kind === "file" ? eb.bytes : undefined;
+    const a = ea?.bytes;
+    const b = eb?.bytes;
     const ta = a && asText(a);
     const tb = b && asText(b);
     if ((a && ta === undefined) || (b && tb === undefined)) {
@@ -307,6 +355,9 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
   };
   const rcText = (rc: number | string) => (typeof rc === "number" ? `rc=${rc}` : rc);
   const owners = new Set(cfg.ownOwners.map((o) => o.toLowerCase()));
+  const expand = (p: string) => (p.startsWith("~/") ? join(env.home, p.slice(2)) : p);
+  const real = async (p: string) => env.realpath(p).catch(() => undefined);
+  const ownDirs = new Set((await Promise.all((cfg.ownDirs ?? []).map((d) => real(expand(d))))).filter((d): d is string => !!d));
   const waivers = await loadWaivers();
   const verdicts = readVerdicts(await env.readText(verdictsPath(env.stateDir)).catch(() => undefined));
   let verdictsDirty = false;
@@ -355,6 +406,11 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
       return;
     }
     const markets = parseMarketplaces(await env.readText(join(dir, "plugins", "known_marketplaces.json")).catch(() => undefined), cfg.ownOwners);
+    for (const m of markets.values()) {
+      if (!m.dir) continue;
+      const r = await real(expand(m.dir));
+      m.own = !!r && ownDirs.has(r);
+    }
     const user = installed.filter((p) => p.scope === "user");
     const otherScope = installed.length - user.length;
     let current = 0;
@@ -522,6 +578,7 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
         }
         if (oldHash) {
           snapshot = `${base}.prev`;
+          await run(["mkdir", "-p", "--", stageRoot(env.stateDir)]);
           await run(["rm", "-rf", "--", snapshot]);
           const c = await run(["cp", "-Rp", "--", p.installPath, snapshot]);
           if (c.rc !== 0) {
@@ -562,9 +619,9 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
 
   /**
    * Puts the pre-update install back after an unreviewed tree landed: the installed record first (so Claude Code loads the old
-   * copy), then the new copy removed when it sits in its own directory under the profile's plugin cache, then the old tree
-   * checked and copied back from the snapshot if it changed. When the old tree cannot be had back, the plugin is uninstalled.
-   * The words for the FAILED part: what is installed now.
+   * copy), then the new copy removed when it is a removable cache dir (cacheVersionDir), then the old tree checked and, if it
+   * changed and is itself a removable cache dir, copied back from the snapshot. When the old tree cannot be had back, the
+   * plugin is uninstalled. The words for the FAILED part: what is installed now.
    */
   async function rollBack(dir: string, p: Installed, prevText: string, newPath: string | undefined, oldHash: string | undefined, snapshot: string | undefined): Promise<string> {
     try {
@@ -573,19 +630,35 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
       log(`${p.id}: could not restore installed_plugins.json (${partText(e instanceof Error ? e.message : String(e))})`);
       return await uninstall(dir, p);
     }
-    const cacheDir = join(dir, "plugins", "cache") + "/";
-    if (newPath && newPath !== p.installPath && newPath.startsWith(cacheDir) && relInside(newPath.slice(cacheDir.length))) await run(["rm", "-rf", "--", newPath]);
+    if (newPath && newPath !== p.installPath) {
+      if (await cacheVersionDir(dir, p.id, newPath)) await run(["rm", "-rf", "--", newPath]);
+      else log(`${p.id}: the new copy ${newPath} is not <cache>/<marketplace>/<plugin>/<version>: left in place, no longer installed`);
+    }
     const isOld = async () => {
       const t = await env.readTree(p.installPath);
       return !!oldHash && t.ok && treeHash(t.files) === oldHash;
     };
     if (await isOld()) return `rolled back to ${p.version}`;
-    if (snapshot) {
+    if (snapshot && p.installPath !== newPath && (await cacheVersionDir(dir, p.id, p.installPath))) {
       await run(["rm", "-rf", "--", p.installPath]);
       const c = await run(["cp", "-Rp", "--", snapshot, p.installPath]);
       if (c.rc === 0 && (await isOld())) return `rolled back to ${p.version}`;
     }
     return await uninstall(dir, p);
+  }
+
+  /**
+   * A path the rollback may remove: exactly <profile>/plugins/cache/<marketplace>/<plugin>/<version> for this plugin id, the
+   * version one plain name, and its real path the cache's real path plus those three names (no symlink on the way, and it exists).
+   */
+  async function cacheVersionDir(dir: string, id: string, path: string): Promise<boolean> {
+    const root = join(dir, "plugins", "cache");
+    if (!path.startsWith(root + "/")) return false;
+    const rel = path.slice(root.length + 1).split("/");
+    const at = id.lastIndexOf("@");
+    if (rel.length !== 3 || rel[0] !== id.slice(at + 1) || rel[1] !== id.slice(0, at) || !CACHE_SEGMENT.test(rel[2]!)) return false;
+    const [rr, rp] = await Promise.all([env.realpath(root).catch(() => undefined), env.realpath(path).catch(() => undefined)]);
+    return !!rr && !!rp && rp === join(rr, ...rel);
   }
 
   async function uninstall(dir: string, p: Installed): Promise<string> {
@@ -601,8 +674,8 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
       return { approved: true };
     }
     // A link out of the plugin points at files no review sees: held before any review, and not stored (it is no reviewer's verdict).
-    const out = [...now].find(([path, e]) => e.kind === "link" && linkOutside(path, e.target));
-    if (out) return { approved: false, reason: `symlink ${out[0]} points outside the plugin` };
+    const out = [...now.keys()].find((path) => linkEscapes(now, path));
+    if (out) return { approved: false, reason: `symlink ${out} points outside the plugin` };
     const stored = verdicts.find((v) => v.id === p.id && v.sha256 === hash);
     if (stored) {
       log(`${label}: ${p.id} ${to}: ${stored.verdict} stored ${stored.at.slice(0, 10)} for sha256 ${hash}`);

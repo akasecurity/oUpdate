@@ -567,7 +567,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     const pw = `${w}.claudePlugins`;
     const c = a.claudePlugins;
     if (!isObj(c)) throw new Error(`${pw} must be an object`);
-    for (const k of Object.keys(c)) if (!["profiles", "claude", "ownOwners", "review"].includes(k)) throw new Error(`${pw}: unknown key ${k}`);
+    for (const k of Object.keys(c)) if (!["profiles", "claude", "ownOwners", "ownDirs", "review"].includes(k)) throw new Error(`${pw}: unknown key ${k}`);
     const profiles = list(c, "profiles", pw, true);
     if (!profiles) throw new Error(`${pw}.profiles is required`);
     profiles.forEach((p, i) => {
@@ -575,10 +575,14 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     });
     const ownOwners = list(c, "ownOwners", pw) ?? [];
     if (ownOwners.some((o) => !/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(o))) throw new Error(`${pw}.ownOwners must be GitHub owner names`);
+    const ownDirs = list(c, "ownDirs", pw);
+    ownDirs?.forEach((p, i) => {
+      if (!isAbsolute(p) && !p.startsWith("~/")) throw new Error(`${pw}.ownDirs[${i}] must be an absolute path or start with ~/`);
+    });
     if (c.review !== undefined && typeof c.review !== "boolean") throw new Error(`${pw}.review must be true or false`);
     const claude = path(c, "claude", pw);
     if (!claude && a.claudeCode === undefined) throw new Error(`${pw}.claude is required when ${w}.claudeCode is not set`);
-    claudePlugins = { profiles, ownOwners, review: c.review !== false, ...(claude ? { claude } : {}) };
+    claudePlugins = { profiles, ownOwners, ...(ownDirs ? { ownDirs } : {}), review: c.review !== false, ...(claude ? { claude } : {}) };
   }
   const staleKegUnlisted = a.staleKegUnlisted === "report" ? "report" : "kickstart";
   if (a.staleKegUnlisted !== undefined && a.staleKegUnlisted !== staleKegUnlisted) throw new Error(`${w}.staleKegUnlisted must be "kickstart" or "report"`);

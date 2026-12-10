@@ -38,6 +38,13 @@ describe("parseApplyConfig", () => {
     expect(bad({ profiles: ["/p"], extra: 1 })).toThrow("apply.claudePlugins: unknown key extra");
   });
 
+  test("claudePlugins.ownDirs: own directory marketplaces, absolute or ~/ paths; absent when not given", () => {
+    // Fails on: the ownDirs read in the claudePlugins block (config.ts): the key was refused as unknown, or a relative path was taken.
+    const ok = (c: unknown) => parseApplyConfig(cfg({ stateDir: "/state.test", claudeCode: "/bin.test/claude", claudePlugins: c }), "hosta").claudePlugins;
+    expect(ok({ profiles: ["/p"], ownDirs: ["~/src/own", "/srv.test/own"] })?.ownDirs).toEqual(["~/src/own", "/srv.test/own"]);
+    expect(() => ok({ profiles: ["/p"], ownDirs: ["src/own"] })).toThrow("apply.claudePlugins.ownDirs[0] must be an absolute path or start with ~/");
+  });
+
   test("containers: absent by default; composeDir required, staleImageDays 21 by default, 0 allowed, an unknown key or a bad value an error", () => {
     expect(parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta").containers).toBeUndefined();
     expect(parseApplyConfig(cfg({ stateDir: "/state.test", containers: { composeDir: "/srv.test/compose" } }), "hosta").containers).toEqual({ composeDir: "/srv.test/compose", staleImageDays: 21 });

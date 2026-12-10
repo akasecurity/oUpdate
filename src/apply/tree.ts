@@ -4,13 +4,12 @@ import { lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { join } from "node:path";
 
 /**
- * One entry of a tree: a regular file with its bytes and mode, or a symlink with its target (never followed).
- * The mode keeps the setuid, setgid and sticky bits and reads the permission bits as 755 when any execute bit is set, else
- * 644, so a copy made under another umask reads the same and an executable bit or a setuid bit does not.
+ * One entry of a tree: a regular file with its bytes and mode, a directory below the top with its mode, or a symlink with its
+ * target (never followed). A mode is the real permission bits with setuid, setgid and sticky (mode & 0o7777).
  */
-export type TreeEntry = { kind: "file"; mode: number; bytes: Uint8Array } | { kind: "link"; target: string };
+export type TreeEntry = { kind: "file"; mode: number; bytes: Uint8Array } | { kind: "dir"; mode: number } | { kind: "link"; target: string };
 
-/** A directory's regular files and symlinks by relative path; top-level .git and .in_use left out. */
+/** A directory's files, subdirectories and symlinks by relative path; top-level .git and .in_use left out. */
 export type Tree = { ok: true; files: Map<string, TreeEntry> } | { ok: false; why: string };
 
 /** Most files and bytes a tree read takes; a bigger plugin is not read (and so held). */
@@ -19,8 +18,8 @@ export const TREE_MAX_BYTES = 64 * 1024 * 1024;
 /** Top-level names that are not the plugin: the git metadata of a staged fetch, Claude Code's in-use marker. */
 const TREE_SKIP = new Set([".git", ".in_use"]);
 
-/** The mode a tree keeps for a file (see TreeEntry). */
-export const fileMode = (mode: number) => (mode & 0o7000) | (mode & 0o111 ? 0o755 : 0o644);
+/** The mode a tree keeps (see TreeEntry). */
+export const fileMode = (mode: number) => mode & 0o7777;
 
 /** The real directory walk: lstat only (a symlink is never followed, kept with its target); a FIFO, device or socket is no tree. */
 export function readTreeAt(dir: string): Tree {
@@ -34,7 +33,11 @@ export function readTreeAt(dir: string): Tree {
         const r = rel ? `${rel}/${name}` : name;
         const full = join(dir, r);
         const st = lstatSync(full);
-        if (st.isDirectory()) walk(r);
+        if (st.isDirectory()) {
+          if (files.size >= TREE_MAX_FILES) throw new Error(`more than ${TREE_MAX_FILES} files or ${TREE_MAX_BYTES} bytes`);
+          files.set(r, { kind: "dir", mode: fileMode(st.mode) });
+          walk(r);
+        }
         else if (st.isSymbolicLink()) {
           if (files.size >= TREE_MAX_FILES) throw new Error(`more than ${TREE_MAX_FILES} files or ${TREE_MAX_BYTES} bytes`);
           files.set(r, { kind: "link", target: readlinkSync(full) });

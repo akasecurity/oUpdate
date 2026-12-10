@@ -22,12 +22,13 @@ interface P {
   version: string;
   scope?: string;
   commit?: string;
+  installPath?: string;
 }
 const installed = (ps: P[]) =>
-  JSON.stringify({ version: 2, plugins: Object.fromEntries(ps.map((p) => [p.id, [{ scope: p.scope ?? "user", version: p.version, installPath: `${PROF}/plugins/cache/${p.id.split("@")[1]}/${p.id.split("@")[0]}/${p.version}`, ...(p.commit ? { gitCommitSha: p.commit } : {}) }]])) });
+  JSON.stringify({ version: 2, plugins: Object.fromEntries(ps.map((p) => [p.id, [{ scope: p.scope ?? "user", version: p.version, installPath: p.installPath ?? `${PROF}/plugins/cache/${p.id.split("@")[1]}/${p.id.split("@")[0]}/${p.version}`, ...(p.commit ? { gitCommitSha: p.commit } : {}) }]])) });
 
 /** A profile: two marketplaces, own-mkt (a directory source) and third-mkt (github, owner example-other). */
-function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Record<string, string>; trees?: Record<string, Map<string, TreeEntry>>; rc?: Record<string, number>; out?: Record<string, string>; ownOwners?: string[]; dryRun?: boolean; review?: boolean; verdict?: { approved: boolean; reason?: string }; afterUpdate?: (id: string) => P | undefined; landed?: Map<string, TreeEntry>; updateRc?: number; readTree?: PluginEnv["readTree"] }) {
+function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Record<string, string>; trees?: Record<string, Map<string, TreeEntry>>; rc?: Record<string, number>; out?: Record<string, string>; ownOwners?: string[]; dryRun?: boolean; review?: boolean; verdict?: { approved: boolean; reason?: string }; afterUpdate?: (id: string) => P | undefined; landed?: Map<string, TreeEntry>; updateRc?: number; readTree?: PluginEnv["readTree"]; ownDirs?: string[]; real?: Record<string, string>; clobberOld?: Map<string, TreeEntry> }) {
   const files = new Map<string, string>(Object.entries({
     [`${PROF}/plugins/installed_plugins.json`]: installed(o.plugins),
     [`${PROF}/plugins/known_marketplaces.json`]: JSON.stringify({
@@ -54,7 +55,9 @@ function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Re
       if (now) {
         const ps = o.plugins.map((p) => (p.id === now.id ? now : p));
         files.set(`${PROF}/plugins/installed_plugins.json`, installed(ps));
-        if (o.landed) trees.set(`${PROF}/plugins/cache/${now.id.split("@")[1]}/${now.id.split("@")[0]}/${now.version}`, o.landed);
+        if (o.landed) trees.set(now.installPath ?? `${PROF}/plugins/cache/${now.id.split("@")[1]}/${now.id.split("@")[0]}/${now.version}`, o.landed);
+        const was = o.plugins.find((p) => p.id === now.id)!;
+        if (o.clobberOld) trees.set(was.installPath ?? `${PROF}/plugins/cache/${was.id.split("@")[1]}/${was.id.split("@")[0]}/${was.version}`, o.clobberOld);
       }
       return { rc: o.updateRc ?? 0, out: "updated\n", err: "" };
     }
@@ -65,12 +68,13 @@ function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Re
   const env: PluginEnv = {
     x, claude: "claude", home: HOME, stateDir: STATE, dryRun: !!o.dryRun, stopping: () => false, host: "hosta", log,
     readText: async (p) => files.get(p),
+    realpath: async (p) => o.real?.[p] ?? p,
     writeText: async (p, t) => void files.set(p, t),
     readTree: async (d) => (trees.has(d) ? { ok: true, files: trees.get(d)! } : o.readTree ? o.readTree(d) : { ok: false, why: "missing" }),
     review: async (a) => (reviews.push(a.diff), o.verdict ?? { approved: true }),
     notify: async (t) => void notices.push(t),
   };
-  const cfg: ClaudePluginsConfig = { profiles: ["~/.claude-example"], ownOwners: o.ownOwners ?? [], review: o.review ?? true };
+  const cfg: ClaudePluginsConfig = { profiles: ["~/.claude-example"], ownOwners: o.ownOwners ?? [], ownDirs: o.ownDirs ?? ["/srv.test/own"], review: o.review ?? true };
   return { cfg, env, calls, envs, reviews, notices, files, log, go: () => claudePluginsLane(cfg, env) };
 }
 const cache = (id: string, v: string) => `${PROF}/plugins/cache/${id.split("@")[1]}/${id.split("@")[0]}/${v}`;
@@ -364,6 +368,83 @@ describe("apply", () => {
     expect(r.failed).toEqual(["plugin:.claude-example:ext@third-mkt"]);
     expect(r.complete).toBe(false);
   });
+
+  test("a directory marketplace is own only when its path is in ownDirs (by realpath); any other is reviewed", async () => {
+    // Fails on: `m.source?.source === "directory"` in parseMarketplaces: any local directory marketplace updated unreviewed.
+    const own = (extra: Partial<Parameters<typeof world>[0]>) =>
+      world({
+        plugins: [{ id: "t@own-mkt", version: "1.0.0" }],
+        entries: { "own-mkt": [{ name: "t", source: "./t", version: "1.1.0" }] },
+        trees: { [`${MK}/own-mkt/t`]: NEW, [cache("t@own-mkt", "1.0.0")]: OLD },
+        afterUpdate: (id) => ({ id, version: "1.1.0" }),
+        landed: NEW,
+        ...extra,
+      });
+    const w = own({ ownDirs: [] });
+    await w.go();
+    expect(w.reviews.length).toBe(1);
+    const v = own({ ownDirs: ["/srv.test/own-link"], real: { "/srv.test/own-link": "/srv.test/own" } });
+    const r = await v.go();
+    expect(v.reviews).toEqual([]);
+    expect(r.updated.length).toBe(1);
+    // The marketplace's path is resolved too: a linked marketplace dir matches the real dir listed.
+    const u = own({ ownDirs: ["/srv.real/own"], real: { "/srv.test/own": "/srv.real/own" } });
+    await u.go();
+    expect(u.reviews).toEqual([]);
+  });
+
+  test("a link chain that leaves the plugin through another link is held", async () => {
+    // Fails on: the text-only normalize in linkOutside: `t -> s/..` with `s -> .` read as inside.
+    const root = mkdtempSync(join(tmpdir(), "oup-plugin-"));
+    try {
+      writeFileSync(join(root, "a.md"), "two\n");
+      symlinkSync(".", join(root, "s"));
+      symlinkSync("s/..", join(root, "t"));
+      const w = thirdWorld({ trees: { [cache("t@third-mkt", "1.0.0")]: OLD }, readTree: async (d) => (d === `${MK}/third-mkt/t` ? readTreeAt(root) : { ok: false, why: "missing" }) });
+      const r = await w.go();
+      expect(r.held).toEqual([".claude-example:t@third-mkt"]);
+      expect(r.rows[0]).toContain("symlink t points outside the plugin");
+      expect(w.calls.some((c) => c.startsWith("claude plugin update"))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a rollback removes the new copy only at <cache>/<marketplace>/<plugin>/<version> with no symlink on the way", async () => {
+    // Fails on: the startsWith(cacheDir) + relInside check before `rm -rf newPath` in rollBack: the whole cache, or a linked dir, was removed.
+    const bad = `${PROF}/plugins/cache/`;
+    const w = thirdWorld({ afterUpdate: (id) => ({ id, version: "1.1.0", installPath: bad }), landed: tree({ "a.md": "three\n" }) });
+    await w.go();
+    expect(w.calls.filter((c) => c.startsWith(`rm -rf -- ${PROF}/plugins/cache`))).toEqual([]);
+    const linked = thirdWorld({ landed: tree({ "a.md": "three\n" }), real: { [cache("t@third-mkt", "1.1.0")]: "/elsewhere.test/x" } });
+    await linked.go();
+    expect(linked.calls.filter((c) => c.startsWith(`rm -rf -- ${PROF}/plugins/cache`))).toEqual([]);
+  });
+
+  test("a rollback never removes an old install path that is not <cache>/<marketplace>/<plugin>/<version>: it uninstalls", async () => {
+    // Fails on: the unbounded `rm -rf p.installPath` in rollBack: a path from installed_plugins.json was removed as given.
+    const old = `${PROF}/plugins/cache/third-mkt`;
+    const w = thirdWorld({
+      plugins: [{ id: "t@third-mkt", version: "1.0.0", installPath: old }],
+      trees: { [`${MK}/third-mkt/t`]: NEW, [old]: OLD },
+      landed: tree({ "a.md": "three\n" }),
+      clobberOld: tree({ "x.md": "x\n" }),
+    });
+    const r = await w.go();
+    expect(w.calls).not.toContain(`rm -rf -- ${old}`);
+    expect(w.calls).toContain("claude plugin uninstall t@third-mkt --scope user");
+    expect(r.rows[0]).toContain("uninstalled");
+  });
+
+  test("the snapshot's parent dir is made first, so a local-source plugin's snapshot works on a fresh state dir", async () => {
+    // Fails on: the missing mkdir before `cp -Rp` in applyOne: plugin-stage existed only after a git fetch.
+    const w = thirdWorld();
+    await w.go();
+    const mk = w.calls.indexOf(`mkdir -p -- ${STATE}/plugin-stage`);
+    const cp = w.calls.findIndex((c) => c.startsWith("cp -Rp -- "));
+    expect(mk).toBeGreaterThan(-1);
+    expect(mk).toBeLessThan(cp);
+  });
 });
 
 describe("helpers", () => {
@@ -418,6 +499,26 @@ describe("helpers", () => {
       expect(treeHash(a!.files)).not.toBe(treeHash(b!.files));
       expect(treeHash(b!.files)).not.toBe(treeHash(c!.files));
       expect(treeDiff(new Map(), a!.files)).toContain("-> x");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("raw file modes and directory modes are hashed: 0777 differs from 0755, a world-writable dir from a 0755 one", () => {
+    // Fails on: fileMode's 755/644 folding in tree.ts and the walk keeping no directory entries.
+    const root = mkdtempSync(join(tmpdir(), "oup-tree-"));
+    try {
+      for (const d of ["a", "b", "c", "d"]) mkdirSync(join(root, d));
+      for (const d of ["a", "b"]) writeFileSync(join(root, d, "f"), "x");
+      chmodSync(join(root, "a", "f"), 0o755);
+      chmodSync(join(root, "b", "f"), 0o777);
+      for (const d of ["c", "d"]) mkdirSync(join(root, d, "hooks"));
+      chmodSync(join(root, "c", "hooks"), 0o755);
+      chmodSync(join(root, "d", "hooks"), 0o777);
+      const [a, b, c, d] = ["a", "b", "c", "d"].map((x) => readTreeAt(join(root, x)));
+      if (!a!.ok || !b!.ok || !c!.ok || !d!.ok) throw new Error("tree not read");
+      expect(treeHash(a!.files)).not.toBe(treeHash(b!.files));
+      expect(treeHash(c!.files)).not.toBe(treeHash(d!.files));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -88,7 +88,7 @@ describe("freshness record", () => {
       [`${PROF}/plugins/known_marketplaces.json`]: JSON.stringify({ "own-mkt": { source: { source: "directory", path: "/srv.test/own" }, installLocation: "/srv.test/own" } }),
       "/srv.test/own/.claude-plugin/marketplace.json": JSON.stringify({ plugins: [{ name: "tool", source: "./tool", version: "1.1.0" }] }),
     };
-    const cfg = { claudeCode: "/bin.test/claude", claudePlugins: { profiles: [PROF], ownOwners: [], review: true } };
+    const cfg = { claudeCode: "/bin.test/claude", claudePlugins: { profiles: [PROF], ownOwners: [], ownDirs: ["/srv.test/own"], review: true } };
     const dry = await run({ files, executables: ["/bin.test/claude"] }, { cfg, dryRun: true });
     expect(dry.summary).toContain("  plugins: profile-a: 0 current; tool@own-mkt 1.0.0 -> 1.1.0 behind (dry run)");
     expect(dry.summary).toContain("  behind: profile-a:tool@own-mkt: 1.0.0 -> 1.1.0, 0 days behind");
