@@ -88,16 +88,25 @@ describe("every directory the loaders search is read", () => {
 });
 
 describe("a long run of spaces after import or from does not stall the reader", () => {
-  // Fails on: LOADER_MODULE, where two whitespace runs around an optional paren backtrack quadratically on a long run of spaces.
+  // Fails on: LOADER_MODULE written with two whitespace runs around an optional paren (`\s*\(?\s*`), which backtracks quadratically on a long
+  // run of spaces. The quoted loader name on the next line gets the text past LOADER_SPEC, so the module test runs on it. The bound is a
+  // multiple of a line as long without the word: the reader is linear in the length, so a slow runner slows both sides alike.
+  const read = (loader: string): number => {
+    const a = release("1.0.0", 2, "requires", loader, "docs/note.txt");
+    const b = release("1.0.1", 2, "requires", loader, "docs/note.txt");
+    const t = performance.now();
+    expect(holds(a, b)).toBe(false);
+    return performance.now() - t;
+  };
+  const spaces = " ".repeat(200_000);
   for (const word of ["import", "from", "require"])
-    test(`${word} then 200000 spaces finishes fast`, () => {
-      const loader = `${word}${" ".repeat(200_000)}x\n`;
-      const a = release("1.0.0", 2, "requires", loader, "docs/note.txt");
-      const b = release("1.0.1", 2, "requires", loader, "docs/note.txt");
-      const t = performance.now();
-      expect(holds(a, b)).toBe(false);
-      expect(performance.now() - t).toBeLessThan(1000);
-    });
+    test(`${word} then 200000 spaces reads in a small multiple of a line as long without the word`, () => {
+      read(`x${spaces}x\n"bindings"\n`);
+      let plain = Infinity;
+      for (let i = 0; i < 3; i++) plain = Math.min(plain, read(`x${spaces}x\n"bindings"\n`));
+      const long = read(`${word}${spaces}x\n"bindings"\n`);
+      expect(long).toBeLessThan(plain * 40 + 400);
+    }, 60_000);
 });
 
 describe("controls that held before still hold", () => {

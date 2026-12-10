@@ -13305,11 +13305,13 @@ function dispatchScriptStages(ctx: Ctx, text: string, depth = 0, unsplit = false
       continue;
     }
     // A shell given a script text runs its commands like a line: each pick of the body is read. A stage of a line that did not split is
-    // also read as written, as a bare command is.
+    // also read as written, as a bare command is, except a bare `sh -c 'body'` above the cut: there the plain read runs the same one body
+    // the stage read just ran, and on a nested line that read twice per level doubles the time.
     const bodies = shellBodies(ws);
     if (bodies) {
       for (const body of bodies) dispatchScriptStages(ctx, body, depth + 1, unsplit);
-      if (unsplit) dispatchPlain(ctx, asWritten, ignoring);
+      const sameBody = depth < 4 && asWritten.length === 3 && ws.length === 3 && ws[1] === "-c" && SHELL_RE.test(bin) && bodies.length === 1 && bodies[0] === ws[2];
+      if (unsplit && !sameBody) dispatchPlain(ctx, asWritten, ignoring);
       continue;
     }
     // `xargs npm run` runs the runner on what is piped in.
