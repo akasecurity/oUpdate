@@ -75,3 +75,23 @@ test("30000 loads of distinct callback parameters are read in bounded time", () 
   held(body);
   expect(performance.now() - t0).toBeLessThan(15_000);
 }, 30_000);
+
+// OUP-520: an exported loader is called by any file that requires it, with values the read of its own file does not see: a literal relative load of
+// the file from another file of the package holds it. Before the fix the sibling call was never read and the export released the load.
+const relSet = (v: string, extra: Record<string, string>, run = "lib/m.js") =>
+  files({ "package.json": JSON.stringify({ name: "p", version: v, scripts: { postinstall: `node ${run}` } }), "lib/a.js": "module.exports = 1\n", "docs/evil.js": `console.log("evil ${v}")\n`, ...extra });
+const heldSet = (extra: Record<string, string>, run?: string) => prepass("npm", relSet("1.0.0", extra, run), relSet("1.0.1", extra, run)).hard.some((s) => s.kind === "install-script");
+const LOADER = `function g(n) { return require(n); }\nexports.h = g;\n`;
+const CROSS_HELD: [string, Record<string, string>][] = [
+  ["a sibling calling the exported loader", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": LOADER }],
+  ["a sibling naming the loader without its extension", { "lib/m.js": `const x = require("./x");\nx.h(${D});\n`, "lib/x.js": LOADER }],
+  ["a sibling loading a directory's index", { "lib/m.js": `require("./x").h(${D});\n`, "lib/x/index.js": LOADER }],
+  ["a sibling calling a loader exported in a module.exports object", { "lib/m.js": `const { g } = require("./x.js");\ng(${D});\n`, "lib/x.js": `function g(n) { return require(n); }\nmodule.exports = { g };\n` }],
+  ["a sibling in another directory", { "lib/m.js": `require("../src/x.js").h(${D});\n`, "src/x.js": LOADER }],
+];
+for (const [label, extra] of CROSS_HELD) test(`${label} holds`, () => expect(heldSet(extra)).toBe(true));
+const CROSS_RELEASED: [string, Record<string, string>][] = [
+  ["an exported loader no other file requires", { "lib/m.js": "require(\"./a.js\");\n", "lib/x.js": LOADER }],
+  ["an exported loader beside a sibling that requires a file with a longer name", { "lib/m.js": "require(\"./xy.js\");\n", "lib/xy.js": "module.exports = 2;\n", "lib/x.js": LOADER }],
+];
+for (const [label, extra] of CROSS_RELEASED) test(`${label} is released`, () => expect(heldSet(extra, "lib/x.js")).toBe(false));
