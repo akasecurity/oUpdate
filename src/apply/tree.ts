@@ -3,19 +3,28 @@
 import { lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { join } from "node:path";
 
-/** A directory's regular files and symlinks by relative path (a symlink as a marker plus its target); top-level .git and .in_use left out. */
-export type Tree = { ok: true; files: Map<string, Uint8Array> } | { ok: false; why: string };
+/**
+ * One entry of a tree: a regular file with its bytes and mode, or a symlink with its target (never followed).
+ * The mode keeps the setuid, setgid and sticky bits and reads the permission bits as 755 when any execute bit is set, else
+ * 644, so a copy made under another umask reads the same and an executable bit or a setuid bit does not.
+ */
+export type TreeEntry = { kind: "file"; mode: number; bytes: Uint8Array } | { kind: "link"; target: string };
+
+/** A directory's regular files and symlinks by relative path; top-level .git and .in_use left out. */
+export type Tree = { ok: true; files: Map<string, TreeEntry> } | { ok: false; why: string };
 
 /** Most files and bytes a tree read takes; a bigger plugin is not read (and so held). */
 export const TREE_MAX_FILES = 5000;
 export const TREE_MAX_BYTES = 64 * 1024 * 1024;
 /** Top-level names that are not the plugin: the git metadata of a staged fetch, Claude Code's in-use marker. */
 const TREE_SKIP = new Set([".git", ".in_use"]);
-const LINK = new TextEncoder().encode("\u0000symlink\u0000");
 
-/** The real directory walk: lstat only (a symlink is never followed, kept as a marker plus its target); a FIFO, device or socket is no tree. */
+/** The mode a tree keeps for a file (see TreeEntry). */
+export const fileMode = (mode: number) => (mode & 0o7000) | (mode & 0o111 ? 0o755 : 0o644);
+
+/** The real directory walk: lstat only (a symlink is never followed, kept with its target); a FIFO, device or socket is no tree. */
 export function readTreeAt(dir: string): Tree {
-  const files = new Map<string, Uint8Array>();
+  const files = new Map<string, TreeEntry>();
   let bytes = 0;
   try {
     if (!lstatSync(dir).isDirectory()) return { ok: false, why: "not a directory" };
@@ -27,15 +36,12 @@ export function readTreeAt(dir: string): Tree {
         const st = lstatSync(full);
         if (st.isDirectory()) walk(r);
         else if (st.isSymbolicLink()) {
-          const t = new TextEncoder().encode(readlinkSync(full));
-          const b = new Uint8Array(LINK.length + t.length);
-          b.set(LINK);
-          b.set(t, LINK.length);
-          files.set(r, b);
+          if (files.size >= TREE_MAX_FILES) throw new Error(`more than ${TREE_MAX_FILES} files or ${TREE_MAX_BYTES} bytes`);
+          files.set(r, { kind: "link", target: readlinkSync(full) });
         } else if (st.isFile()) {
           bytes += st.size;
           if (files.size >= TREE_MAX_FILES || bytes > TREE_MAX_BYTES) throw new Error(`more than ${TREE_MAX_FILES} files or ${TREE_MAX_BYTES} bytes`);
-          files.set(r, new Uint8Array(readFileSync(full)));
+          files.set(r, { kind: "file", mode: fileMode(st.mode), bytes: new Uint8Array(readFileSync(full)) });
         } else throw new Error(`${r} is not a file, directory or symlink`);
       }
     };

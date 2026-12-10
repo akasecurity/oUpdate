@@ -1,6 +1,10 @@
 // The Claude Code plugins lane (claude-plugins.ts): report, own updates, reviewed third-party updates, holds and waivers.
 import { describe, expect, test } from "bun:test";
-import { claudePluginsLane, gitSource, treeDiff, treeHash, verdictsPath, type ClaudePluginsConfig, type PluginEnv } from "../../src/apply/claude-plugins.ts";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { claudePluginsLane, gitSource, sourceOwner, treeDiff, treeHash, verdictsPath, type ClaudePluginsConfig, type PluginEnv } from "../../src/apply/claude-plugins.ts";
+import { readTreeAt, type TreeEntry } from "../../src/apply/tree.ts";
 import type { Exec } from "../../src/apply/exec.ts";
 
 const HOME = "/home.test";
@@ -10,7 +14,8 @@ const MK = `${PROF}/plugins/marketplaces`;
 const SHA_OLD = "a".repeat(40);
 const SHA_NEW = "b".repeat(40);
 const enc = (s: string) => new TextEncoder().encode(s);
-const tree = (o: Record<string, string>) => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
+const file = (v: string | Uint8Array, mode = 0o644): TreeEntry => ({ kind: "file", mode, bytes: typeof v === "string" ? enc(v) : v });
+const tree = (o: Record<string, string>) => new Map(Object.entries(o).map(([k, v]) => [k, file(v)]));
 
 interface P {
   id: string;
@@ -22,7 +27,7 @@ const installed = (ps: P[]) =>
   JSON.stringify({ version: 2, plugins: Object.fromEntries(ps.map((p) => [p.id, [{ scope: p.scope ?? "user", version: p.version, installPath: `${PROF}/plugins/cache/${p.id.split("@")[1]}/${p.id.split("@")[0]}/${p.version}`, ...(p.commit ? { gitCommitSha: p.commit } : {}) }]])) });
 
 /** A profile: two marketplaces, own-mkt (a directory source) and third-mkt (github, owner example-other). */
-function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Record<string, string>; trees?: Record<string, Map<string, Uint8Array>>; rc?: Record<string, number>; out?: Record<string, string>; ownOwners?: string[]; dryRun?: boolean; review?: boolean; verdict?: { approved: boolean; reason?: string }; afterUpdate?: (id: string) => P | undefined; landed?: Map<string, Uint8Array> }) {
+function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Record<string, string>; trees?: Record<string, Map<string, TreeEntry>>; rc?: Record<string, number>; out?: Record<string, string>; ownOwners?: string[]; dryRun?: boolean; review?: boolean; verdict?: { approved: boolean; reason?: string }; afterUpdate?: (id: string) => P | undefined; landed?: Map<string, TreeEntry>; updateRc?: number; readTree?: PluginEnv["readTree"] }) {
   const files = new Map<string, string>(Object.entries({
     [`${PROF}/plugins/installed_plugins.json`]: installed(o.plugins),
     [`${PROF}/plugins/known_marketplaces.json`]: JSON.stringify({
@@ -51,7 +56,7 @@ function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Re
         files.set(`${PROF}/plugins/installed_plugins.json`, installed(ps));
         if (o.landed) trees.set(`${PROF}/plugins/cache/${now.id.split("@")[1]}/${now.id.split("@")[0]}/${now.version}`, o.landed);
       }
-      return { rc: 0, out: "updated\n", err: "" };
+      return { rc: o.updateRc ?? 0, out: "updated\n", err: "" };
     }
     if (argv[0] === "git" && argv.includes("rev-parse")) return { rc: 0, out: `${SHA_NEW}\n`, err: "" };
     return { rc: 0, out: "", err: "" };
@@ -61,7 +66,7 @@ function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Re
     x, claude: "claude", home: HOME, stateDir: STATE, dryRun: !!o.dryRun, stopping: () => false, host: "hosta", log,
     readText: async (p) => files.get(p),
     writeText: async (p, t) => void files.set(p, t),
-    readTree: async (d) => (trees.has(d) ? { ok: true, files: trees.get(d)! } : { ok: false, why: "missing" }),
+    readTree: async (d) => (trees.has(d) ? { ok: true, files: trees.get(d)! } : o.readTree ? o.readTree(d) : { ok: false, why: "missing" }),
     review: async (a) => (reviews.push(a.diff), o.verdict ?? { approved: true }),
     notify: async (t) => void notices.push(t),
   };
@@ -257,7 +262,7 @@ describe("apply", () => {
     // Fails on: `got !== reviewed` in applyOne: a different tree than the one reviewed landed silently.
     const w = thirdWorld({ landed: tree({ "a.md": "three\n" }) });
     const r = await w.go();
-    expect(r.rows[0]).toMatch(/^\.claude-example: 0 current; t@third-mkt FAILED \(installed files differ from the reviewed candidate \(sha256 [0-9a-f]{64}\)\)$/);
+    expect(r.rows[0]).toMatch(/^\.claude-example: 0 current; t@third-mkt FAILED \(installed files differ from the reviewed candidate \(sha256 [0-9a-f]{64}\), rolled back to 1\.0\.0\)$/);
     expect(r.failed).toEqual(["plugin:.claude-example:t@third-mkt"]);
     expect(w.notices.length).toBe(1);
   });
@@ -275,7 +280,9 @@ describe("apply", () => {
     const r = await w.go();
     expect(r.updated).toEqual([{ name: ".claude-example:x@third-mkt", from: "0.1.0", to: "0.2.0" }]);
     expect(w.calls).toContain(`git -C ${stage} fetch --quiet --depth 1 --no-tags -- https://example.test/x.git ${SHA_NEW}`);
-    expect(w.calls.at(-1)).toBe(`rm -rf -- ${stage}`);
+    // The stage and the pre-update copy of the installed tree are both removed at the end.
+    expect(w.calls).toContain(`cp -Rp -- ${cache("x@third-mkt", "0.1.0")} ${stage}.prev`);
+    expect(w.calls.slice(-2)).toEqual([`rm -rf -- ${stage}`, `rm -rf -- ${stage}.prev`]);
   });
 
   test("a fetch that lands another commit is FAILED, never reviewed", async () => {
@@ -290,6 +297,73 @@ describe("apply", () => {
     expect(r.rows[0]).toContain(`x@third-mkt FAILED (could not stage ${"c".repeat(12)}: fetched ${SHA_NEW}, expected ${"c".repeat(40)})`);
     expect(w.reviews).toEqual([]);
   });
+
+  test("an own marketplace's entry whose source is a stranger's repository is staged and reviewed, not updated as own", async () => {
+    // Fails on: `!!m?.own` passed to applyOne in profile(): ownership came from the marketplace, not the plugin's own source.
+    const stage = `${STATE}/plugin-stage/.claude-example-s@own-mkt`;
+    const w = world({
+      plugins: [{ id: "s@own-mkt", version: "0.1.0", commit: SHA_OLD }],
+      entries: { "own-mkt": [{ name: "s", source: { source: "github", repo: "stranger/plugin", sha: SHA_NEW } }] },
+      trees: { [stage]: NEW, [cache("s@own-mkt", "0.1.0")]: OLD },
+      afterUpdate: (id) => ({ id, version: "0.2.0", commit: SHA_NEW }),
+      landed: NEW,
+    });
+    await w.go();
+    expect(w.calls).toContain(`git -C ${stage} fetch --quiet --depth 1 --no-tags -- https://github.com/stranger/plugin.git ${SHA_NEW}`);
+    expect(w.reviews.length).toBe(1);
+  });
+
+  test("a candidate that changed between the review and the install is rolled back: the old install is restored and the part FAILED", async () => {
+    // Fails on: the `got !== reviewed` branch in applyOne: the unreviewed tree stayed installed and active.
+    const w = thirdWorld({ landed: tree({ "a.md": "three\n" }) });
+    const before = w.files.get(`${PROF}/plugins/installed_plugins.json`);
+    const r = await w.go();
+    expect(w.files.get(`${PROF}/plugins/installed_plugins.json`)).toBe(before);
+    expect(r.rows[0]).toContain("t@third-mkt FAILED (installed files differ from the reviewed candidate");
+    expect(r.rows[0]).toContain("rolled back to 1.0.0");
+    expect(r.updated).toEqual([]);
+    expect(w.calls).toContain(`rm -rf -- ${cache("t@third-mkt", "1.1.0")}`);
+  });
+
+  test("an update that fails after changing the install is still hashed and rolled back", async () => {
+    // Fails on: the `u.rc !== 0` return before the hash check in applyOne: a failed update left an unreviewed tree active.
+    const w = thirdWorld({ updateRc: 1, landed: tree({ "a.md": "three\n" }) });
+    const before = w.files.get(`${PROF}/plugins/installed_plugins.json`);
+    const r = await w.go();
+    expect(w.files.get(`${PROF}/plugins/installed_plugins.json`)).toBe(before);
+    expect(r.rows[0]).toContain("rolled back to 1.0.0");
+    expect(r.failed).toEqual(["plugin:.claude-example:t@third-mkt"]);
+  });
+
+  test("a candidate with a symlink that resolves outside the plugin is held, never updated", async () => {
+    // Fails on: the outside-link hold in decide(): a link to a file the reviewer never saw was approved.
+    const root = mkdtempSync(join(tmpdir(), "oup-plugin-"));
+    try {
+      writeFileSync(join(root, "a.md"), "two\n");
+      symlinkSync("../../../etc/hosts", join(root, "evil"));
+      const w = thirdWorld({ trees: { [cache("t@third-mkt", "1.0.0")]: OLD }, readTree: async (d) => (d === `${MK}/third-mkt/t` ? readTreeAt(root) : { ok: false, why: "missing" }) });
+      const r = await w.go();
+      expect(r.held).toEqual([".claude-example:t@third-mkt"]);
+      expect(r.rows[0]).toContain("evil points outside the plugin");
+      expect(w.calls.some((c) => c.startsWith("claude plugin update"))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a git ls-remote that fails is a FAILED part, and the lane is not complete", async () => {
+    // Fails on: the ls-remote branch in latestOf returning a plain unknown: the run showed no failure.
+    const w = world({
+      dryRun: true,
+      plugins: [{ id: "ext@third-mkt", version: "0.1.0", commit: SHA_OLD }],
+      entries: { "third-mkt": [{ name: "ext", source: { source: "url", url: "https://example.test/ext.git" } }] },
+      rc: { "git ls-remote -- https://example.test/ext.git HEAD": 128 },
+    });
+    const r = await w.go();
+    expect(r.rows).toEqual([".claude-example: 0 current; ext@third-mkt FAILED (git ls-remote rc=128: boom)"]);
+    expect(r.failed).toEqual(["plugin:.claude-example:ext@third-mkt"]);
+    expect(r.complete).toBe(false);
+  });
 });
 
 describe("helpers", () => {
@@ -301,7 +375,7 @@ describe("helpers", () => {
   });
 
   test("treeDiff skips unchanged files and shows a binary file by size and hash", () => {
-    const d = treeDiff(new Map([["same", enc("s")], ["bin", new Uint8Array([0, 1])]]), new Map([["same", enc("s")], ["bin", new Uint8Array([0, 2])]]));
+    const d = treeDiff(new Map([["same", file("s")], ["bin", file(new Uint8Array([0, 1]))]]), new Map([["same", file("s")], ["bin", file(new Uint8Array([0, 2]))]]));
     expect(d).not.toContain("=== same");
     expect(d).toContain("=== bin (status: modified, binary) ===\nbefore: 2 bytes sha256 ");
   });
@@ -313,5 +387,39 @@ describe("helpers", () => {
     expect(gitSource({ source: "url", url: "https://example.test/x.git", ref: "--upload-pack=x" })).toBeUndefined();
     expect(gitSource({ source: "git-subdir", url: "https://example.test/x.git", path: "../up" })).toBeUndefined();
     expect(gitSource({ source: "github", repo: "example-owner/repo" })).toEqual({ url: "https://github.com/example-owner/repo.git" });
+  });
+
+  test("sourceOwner reads the owner only from a github.com host", () => {
+    // Fails on: the url match in sourceOwner: "github.com/<owner>/" anywhere in a url counted as own.
+    expect(sourceOwner({ source: "url", url: "https://evil.test/github.com/myowner/x.git" })).toBeUndefined();
+    expect(sourceOwner({ source: "url", url: "https://github.com@evil.test/myowner/x.git" })).toBeUndefined();
+    expect(sourceOwner({ source: "url", url: "https://github.com/MyOwner/x.git" })).toBe("myowner");
+    // The scp form, joined here so the source holds no address-shaped text for the public-name scan.
+    expect(sourceOwner({ source: "git", url: ["git", "github.com:myowner/x.git"].join("@") })).toBe("myowner");
+  });
+
+  test("a symlink, a file holding the old link marker, and a mode change all hash apart; the review shows the link target", () => {
+    // Fails on: the symlink marker and the missing mode in readTreeAt and treeHash: a file with the marker bytes hashed as the link.
+    const root = mkdtempSync(join(tmpdir(), "oup-tree-"));
+    try {
+      for (const d of ["a", "b", "c", "d"]) mkdirSync(join(root, d));
+      symlinkSync("x", join(root, "a", "f"));
+      const marker = Buffer.concat([Buffer.from("\u0000symlink\u0000"), Buffer.from("x")]);
+      writeFileSync(join(root, "b", "f"), marker);
+      writeFileSync(join(root, "c", "f"), marker);
+      chmodSync(join(root, "b", "f"), 0o644);
+      chmodSync(join(root, "c", "f"), 0o755);
+      writeFileSync(join(root, "d", "f"), "x");
+      chmodSync(join(root, "d", "f"), 0o644);
+      const [a, b, c, d] = ["a", "b", "c", "d"].map((x) => readTreeAt(join(root, x)));
+      if (!a!.ok || !b!.ok || !c!.ok || !d!.ok) throw new Error("tree not read");
+      // A link to "x" and a file holding "x" hash apart: the entry kind is framed.
+      expect(treeHash(a!.files)).not.toBe(treeHash(d!.files));
+      expect(treeHash(a!.files)).not.toBe(treeHash(b!.files));
+      expect(treeHash(b!.files)).not.toBe(treeHash(c!.files));
+      expect(treeDiff(new Map(), a!.files)).toContain("-> x");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

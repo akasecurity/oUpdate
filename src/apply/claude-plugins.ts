@@ -11,18 +11,21 @@
 // A plugin behind is a freshness entry (kind "plugin", named "<profile>:<plugin>@<marketplace>"), so the days behind show as
 // for brew and npm. Only user-scope installs are checked: a project-scope install updates from inside that project.
 //
-// Apply, per user-scope plugin behind: a plugin from an own marketplace (a directory source, or a github or git source whose
-// owner is listed in ownOwners) is updated with `claude plugin update`. Any other plugin is staged first (the marketplace's own
-// copy, or a fetch of the exact commit into <stateDir>/plugin-stage), its files diffed against the installed copy and reviewed
-// (chunkedReview); only an APPROVE, or a waiver for that candidate's tree hash (`oupdate waive add --eco claude-plugin`),
-// updates it, and after the update the installed tree must hash to the reviewed candidate. A verdict is kept per plugin and
+// Apply, per user-scope plugin behind: an own plugin is updated with `claude plugin update`. Own goes by the plugin's own
+// source: a plugin kept inside an own marketplace (a directory marketplace, or a github or git one whose owner is in ownOwners),
+// or a plugin whose own github or git repository (host github.com) has its owner in ownOwners. Any other plugin is staged first
+// (the marketplace's copy, or a fetch of the exact commit into <stateDir>/plugin-stage), its files, modes and symlink targets
+// diffed against the installed copy and reviewed (chunkedReview); a symlink out of the plugin holds it unreviewed. Only an
+// APPROVE, or a waiver for that candidate's tree hash (`oupdate waive add --eco claude-plugin`), updates it. The installed
+// record and tree are kept first; after the update attempt (a failed one too) the installed tree must hash to the reviewed
+// candidate, or the old install is put back (else the plugin is uninstalled) and the part FAILED. A verdict is kept per plugin and
 // candidate hash in <stateDir>/claude-plugin-verdicts.json, so the same candidate is not reviewed again; a changed candidate is.
 // Every part is one "; "-separated piece of the profile's summary row; a reason never carries "; " itself.
 
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import type { Exec } from "./exec.ts";
 import type { FreshSeen } from "./freshness.ts";
-import type { Tree } from "./tree.ts";
+import type { Tree, TreeEntry } from "./tree.ts";
 import { renderLineDiff } from "../linediff.ts";
 import { VERDICT_CONTRACT } from "./formula.ts";
 import { findWaiver, parseWaiverList, sha256Hex, type Waiver } from "../waiver.ts";
@@ -94,10 +97,11 @@ interface Installed {
   commit?: string;
 }
 
+/** own: the plugin's own source is yours (kept inside an own marketplace, or its repository's owner is in ownOwners): it updates unreviewed. */
 type Latest =
-  | { kind: "local"; version: string; dir: string }
-  | { kind: "git"; version: string; url: string; ref?: string; commit: string; path?: string; byVersion: boolean }
-  | { kind: "unknown"; why: string };
+  | { kind: "local"; version: string; dir: string; own: boolean }
+  | { kind: "git"; version: string; url: string; ref?: string; commit: string; path?: string; byVersion: boolean; own: boolean }
+  | { kind: "unknown"; why: string; failed?: string };
 
 interface Marketplace {
   name: string;
@@ -127,16 +131,30 @@ export function parseInstalled(text: string): Installed[] | undefined {
   return out;
 }
 
-/** The owner of a github or git source, lowercase; undefined for any other source. */
+const OWNER = /^[A-Za-z0-9_.-]+$/;
+/** The GitHub owner of a github source, or of a git url whose host is exactly github.com, lowercase; undefined for any other source. */
 export function sourceOwner(src: unknown): string | undefined {
   if (!src || typeof src !== "object") return undefined;
   const s = src as Record<string, unknown>;
-  if (s.source === "github" && typeof s.repo === "string") return s.repo.split("/")[0]?.toLowerCase();
-  if (typeof s.url === "string") return s.url.match(/github\.com[:/]([^/]+)\//)?.[1]?.toLowerCase();
-  return undefined;
+  if (s.source === "github" && typeof s.repo === "string") {
+    const [owner, repo, ...more] = s.repo.split("/");
+    return owner && repo && !more.length && OWNER.test(owner) && OWNER.test(repo) ? owner.toLowerCase() : undefined;
+  }
+  if (typeof s.url !== "string") return undefined;
+  const scp = s.url.match(/^git@github\.com:([^/]+)\/[^/]+$/i);
+  if (scp) return OWNER.test(scp[1]!) ? scp[1]!.toLowerCase() : undefined;
+  let u: URL;
+  try {
+    u = new URL(s.url);
+  } catch {
+    return undefined;
+  }
+  if ((u.protocol !== "https:" && u.protocol !== "ssh:") || u.hostname.toLowerCase() !== "github.com") return undefined;
+  const [owner, repo] = u.pathname.split("/").slice(1);
+  return owner && repo && OWNER.test(owner) ? owner.toLowerCase() : undefined;
 }
 
-/** The marketplaces of a profile by name: where each is checked out and whether it is your own. */
+/** The marketplaces of a profile by name: where each is checked out and whether it is your own (which makes the plugins kept inside it own; a plugin with a source of its own is own only by that source's owner). */
 export function parseMarketplaces(text: string | undefined, ownOwners: string[]): Map<string, Marketplace> {
   const out = new Map<string, Marketplace>();
   let j: any;
@@ -172,17 +190,26 @@ export function gitSource(src: Record<string, unknown>): { url: string; ref?: st
   return { url, ...(ref ? { ref } : {}), ...(sha ? { sha } : {}), ...(path ? { path } : {}) };
 }
 
-/** Sorted, length-framed sha256 of a tree: the same files and bytes hash the same, any change does not. */
-export function treeHash(files: Map<string, Uint8Array>): string {
+const enc = new TextEncoder();
+/** Sorted, length-framed sha256 of a tree: each entry framed by its kind, a file with its mode and bytes, a link with its target. The same tree hashes the same; any changed byte, path, mode, target or kind does not. */
+export function treeHash(files: Map<string, TreeEntry>): string {
   const h = new Bun.CryptoHasher("sha256");
   for (const p of [...files.keys()].sort()) {
-    const b = files.get(p)!;
-    h.update(`${p.length}:${p}\n${b.length}:`);
+    const e = files.get(p)!;
+    const b = e.kind === "file" ? e.bytes : enc.encode(e.target);
+    h.update(`${e.kind === "file" ? `F${e.mode.toString(8)}` : "L"} ${enc.encode(p).length}:${p}\n${b.length}:`);
     h.update(b);
     h.update("\n");
   }
   return h.digest("hex");
 }
+
+/** A symlink whose target is absolute or leaves the tree (resolved from the link's own directory). */
+export const linkOutside = (path: string, target: string) => {
+  if (target.startsWith("/")) return true;
+  const r = posix.normalize(posix.join(posix.dirname(path), target));
+  return r === ".." || r.startsWith("../");
+};
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const asText = (b: Uint8Array): string | undefined => {
@@ -194,22 +221,37 @@ const asText = (b: Uint8Array): string | undefined => {
   }
 };
 
-/** The review body: one "=== <path> (status: ...) ===" block per added, removed or changed file; a binary file by size and hash. */
-export function treeDiff(old: Map<string, Uint8Array>, now: Map<string, Uint8Array>): string {
+const mode = (e: TreeEntry | undefined) => (e?.kind === "file" ? e.mode.toString(8) : undefined);
+const sameEntry = (a: TreeEntry, b: TreeEntry) =>
+  a.kind === "link" ? b.kind === "link" && a.target === b.target : b.kind === "file" && a.mode === b.mode && a.bytes.length === b.bytes.length && sha256Hex(a.bytes) === sha256Hex(b.bytes);
+
+/** The review body: one "=== <path> (status: ...) ===" block per added, removed or changed entry; a binary file by size and hash, a symlink by its target, a mode other than 644 or a changed mode in the header. */
+export function treeDiff(old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): string {
   const blocks: string[] = [];
   for (const p of [...new Set([...old.keys(), ...now.keys()])].sort()) {
-    const a = old.get(p);
-    const b = now.get(p);
-    if (a && b && a.length === b.length && sha256Hex(a) === sha256Hex(b)) continue;
-    const status = !a ? "added" : !b ? "removed" : "modified";
+    const ea = old.get(p);
+    const eb = now.get(p);
+    if (ea && eb && sameEntry(ea, eb)) continue;
+    const status = !ea ? "added" : !eb ? "removed" : "modified";
+    if (ea?.kind === "link" || eb?.kind === "link") {
+      const side = (e: TreeEntry | undefined) => (!e ? "none" : e.kind === "link" ? `symlink -> ${e.target}${linkOutside(p, e.target) ? " (outside the plugin)" : ""}` : `file mode ${mode(e)}, ${e.bytes.length} bytes sha256 ${sha256Hex(e.bytes)}`);
+      blocks.push(`=== ${p} (status: ${status}, symlink) ===\nbefore: ${side(ea)}\nafter: ${side(eb)}`);
+      continue;
+    }
+    const ma = mode(ea);
+    const mb = mode(eb);
+    const modeNote = ma && mb && ma !== mb ? `, mode ${ma} -> ${mb}` : (mb ?? ma) !== "644" ? `, mode ${mb ?? ma}` : "";
+    const statusText = `${status}${modeNote}`;
+    const a = ea?.kind === "file" ? ea.bytes : undefined;
+    const b = eb?.kind === "file" ? eb.bytes : undefined;
     const ta = a && asText(a);
     const tb = b && asText(b);
     if ((a && ta === undefined) || (b && tb === undefined)) {
       const side = (x: Uint8Array | undefined) => (x ? `${x.length} bytes sha256 ${sha256Hex(x)}` : "none");
-      blocks.push(`=== ${p} (status: ${status}, binary) ===\nbefore: ${side(a)}\nafter: ${side(b)}`);
+      blocks.push(`=== ${p} (status: ${statusText}, binary) ===\nbefore: ${side(a)}\nafter: ${side(b)}`);
       continue;
     }
-    blocks.push(`=== ${p} (status: ${status}) ===\n${renderLineDiff(ta, tb).replace(/\n$/, "")}`);
+    blocks.push(`=== ${p} (status: ${statusText}) ===\n${renderLineDiff(ta, tb).replace(/\n$/, "")}`);
   }
   return blocks.join("\n");
 }
@@ -264,6 +306,7 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
     }
   };
   const rcText = (rc: number | string) => (typeof rc === "number" ? `rc=${rc}` : rc);
+  const owners = new Set(cfg.ownOwners.map((o) => o.toLowerCase()));
   const waivers = await loadWaivers();
   const verdicts = readVerdicts(await env.readText(verdictsPath(env.stateDir)).catch(() => undefined));
   let verdictsDirty = false;
@@ -349,8 +392,10 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
       const m = markets.get(mk);
       const latest = await latestOf(p, m);
       if (latest.kind === "unknown") {
-        if (latest.why === "git") res.complete = false;
-        unknown.push(`${p.id} unknown (${latest.why === "git" ? "the source could not be read" : latest.why})`);
+        if (latest.failed) {
+          res.complete = false;
+          fail(p.id, `${p.id} FAILED (${latest.failed})`, tail);
+        } else unknown.push(`${p.id} unknown (${latest.why})`);
         continue;
       }
       const behind = latest.kind === "local" || latest.byVersion ? latest.version !== p.version : latest.commit !== p.commit;
@@ -366,7 +411,7 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
         continue;
       }
       // A plugin's own failure stays among the plugin parts, after the count; a marketplace failure comes first.
-      const done = await applyOne(dir, label, p, latest, !!m?.own, tail, (token, text) => fail(token, text, tail));
+      const done = await applyOne(dir, label, p, latest, latest.own, tail, (token, text) => fail(token, text, tail));
       if (done) {
         restart = true;
         res.updated.push({ name, from: p.version, to: done });
@@ -394,7 +439,7 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
     if (typeof src === "string") {
       if (!relInside(src)) return { kind: "unknown", why: "source path outside its marketplace" };
       const dir = join(m.location, src.replace(/^\.\/?/, ""));
-      if (pinned) return { kind: "local", version: pinned, dir };
+      if (pinned) return { kind: "local", version: pinned, dir, own: m.own };
       let v: string | undefined;
       try {
         const pj = await env.readText(join(dir, ".claude-plugin", "plugin.json"));
@@ -407,7 +452,7 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
         if (!SHA.test(sha)) return { kind: "unknown", why: "no version and no marketplace commit" };
         v = sha.slice(0, 12);
       }
-      return { kind: "local", version: v, dir };
+      return { kind: "local", version: v, dir, own: m.own };
     }
     if (!src || typeof src !== "object") return { kind: "unknown", why: "no source" };
     const g = gitSource(src as Record<string, unknown>);
@@ -418,24 +463,29 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
       const line = r.rc === 0 ? r.out.split("\n").find((l) => l.trim()) : undefined;
       commit = line?.split(/\s+/)[0];
       if (!commit || !SHA.test(commit)) {
-        log(`${p.id}: git ls-remote ${g.url} ${g.ref ?? "HEAD"} gave no commit (${rcText(r.rc)})`);
-        return { kind: "unknown", why: "git" };
+        const why = `git ls-remote ${r.rc === 0 ? "gave no commit" : rcText(r.rc)}${r.rc !== 0 && (r.err || r.out).trim() ? `: ${(r.err || r.out).trim().split("\n").at(-1)}` : ""}`;
+        log(`${p.id}: git ls-remote ${g.url} ${g.ref ?? "HEAD"}: ${why}`);
+        return { kind: "unknown", why: "git", failed: partText(why) };
       }
     }
     if (!pinned && !p.commit) return { kind: "unknown", why: "installed commit not recorded" };
-    return { kind: "git", version: pinned ?? short(commit), url: g.url, commit, byVersion: !!pinned, ...(g.ref ? { ref: g.ref } : {}), ...(g.path ? { path: g.path } : {}) };
+    return { kind: "git", version: pinned ?? short(commit), url: g.url, commit, byVersion: !!pinned, own: owners.has(sourceOwner(src) ?? "\0"), ...(g.ref ? { ref: g.ref } : {}), ...(g.path ? { path: g.path } : {}) };
   }
 
   /** Updates one plugin; the new version, or undefined when it was held or failed (its part already pushed). */
   async function applyOne(dir: string, label: string, p: Installed, latest: Exclude<Latest, { kind: "unknown" }>, own: boolean, tail: string[], fail: (token: string, text: string) => void): Promise<string | undefined> {
     const upgrade = `${p.version} -> ${latest.version}`;
     let reviewed: string | undefined; // the candidate tree hash the update must land
+    let oldHash: string | undefined; // the installed tree before the update, when it could be read
     let stage: string | undefined;
+    let snapshot: string | undefined;
+    const base = join(stageRoot(env.stateDir), `${label}-${p.id}`.replace(/[^A-Za-z0-9._@-]/g, "_"));
+    const installedFile = join(dir, "plugins", "installed_plugins.json");
     try {
       if (!own) {
         let cand = latest.kind === "local" ? latest.dir : undefined;
         if (latest.kind === "git") {
-          stage = join(stageRoot(env.stateDir), `${label}-${p.id}`.replace(/[^A-Za-z0-9._@-]/g, "_"));
+          stage = base;
           const why = await fetchCommit(stage, latest);
           if (why) {
             fail(p.id, `${p.id} FAILED (could not stage ${latest.version}: ${why})`);
@@ -449,7 +499,8 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
           return undefined;
         }
         const was = await env.readTree(p.installPath);
-        const old = was.ok ? was.files : new Map<string, Uint8Array>();
+        const old = was.ok ? was.files : new Map<string, TreeEntry>();
+        if (was.ok) oldHash = treeHash(was.files);
         const hash = treeHash(now.files);
         const ok = await decide(label, p, latest.version, upgrade, hash, old, now.files);
         if (!ok.approved) {
@@ -460,40 +511,98 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
         }
         reviewed = hash;
       }
+      // `claude plugin update` fetches again, so what lands may not be what was reviewed: keep the installed record and a copy
+      // of the installed tree first, to put back if it is not.
+      let prevText: string | undefined;
+      if (reviewed) {
+        prevText = await env.readText(installedFile).catch(() => undefined);
+        if (prevText === undefined) {
+          fail(p.id, `${p.id} FAILED (could not keep installed_plugins.json before the update)`);
+          return undefined;
+        }
+        if (oldHash) {
+          snapshot = `${base}.prev`;
+          await run(["rm", "-rf", "--", snapshot]);
+          const c = await run(["cp", "-Rp", "--", p.installPath, snapshot]);
+          if (c.rc !== 0) {
+            fail(p.id, `${p.id} FAILED (could not copy the installed tree before the update: ${rcText(c.rc)})`);
+            return undefined;
+          }
+        }
+      }
       const u = await run([env.claude, "plugin", "update", p.id, "--scope", "user"], { env: cdEnv(dir) });
       for (const l of `${u.out}${u.err}`.split("\n")) if (l.trim()) log(`${p.id}: ${l}`);
-      const after = parseInstalled((await env.readText(join(dir, "plugins", "installed_plugins.json")).catch(() => undefined)) ?? "")?.find((x) => x.id === p.id && x.scope === "user");
-      if (u.rc !== 0 || !after || after.version === p.version) {
-        fail(p.id, `${p.id} FAILED (update ${u.rc !== 0 ? rcText(u.rc) : `left ${p.version}`})`);
-        return undefined;
-      }
+      const after = parseInstalled((await env.readText(installedFile).catch(() => undefined)) ?? "")?.find((x) => x.id === p.id && x.scope === "user");
       if (reviewed) {
-        const landed = await env.readTree(after.installPath);
+        // Hashed after every attempt, a failed or timed-out one too: a changed tree that is not the reviewed one is rolled back.
+        const landed = await env.readTree(after?.installPath ?? p.installPath);
         const got = landed.ok ? treeHash(landed.files) : undefined;
-        if (got !== reviewed) {
-          const why = got ? `installed files differ from the reviewed candidate (sha256 ${got})` : `installed copy not readable: ${partText((landed as { why: string }).why)}`;
-          fail(p.id, `${p.id} FAILED (${why})`);
-          log(`${label}: ${p.id} ${after.version}: ${why}; reviewed sha256 ${reviewed}`);
+        if (got !== reviewed && !(got !== undefined && got === oldHash)) {
+          const why = `${u.rc !== 0 ? `update ${rcText(u.rc)}, ` : ""}${got ? `installed files differ from the reviewed candidate (sha256 ${got})` : `installed copy not readable: ${partText((landed as { why: string }).why)}`}`;
+          const back = await rollBack(dir, p, prevText!, after?.installPath, oldHash, snapshot);
+          fail(p.id, `${p.id} FAILED (${why}, ${back})`);
+          log(`${label}: ${p.id} ${after?.version ?? p.version}: ${why}; reviewed sha256 ${reviewed}; ${back}`);
           try {
-            await env.notify(`⚠️ <b>${env.host} Claude Code plugin ${p.id} (${label})</b>\n${upgrade}: ${why}`);
+            await env.notify(`⚠️ <b>${env.host} Claude Code plugin ${p.id} (${label})</b>\n${upgrade}: ${why}, ${back}`);
           } catch {}
           return undefined;
         }
+      }
+      if (u.rc !== 0 || !after || after.version === p.version) {
+        fail(p.id, `${p.id} FAILED (update ${u.rc !== 0 ? rcText(u.rc) : `left ${p.version}`})`);
+        return undefined;
       }
       tail.push(`${p.id} ${p.version} -> ${after.version} updated`);
       return after.version;
     } finally {
       if (stage) await run(["rm", "-rf", "--", stage]);
+      if (snapshot) await run(["rm", "-rf", "--", snapshot]);
     }
   }
 
+  /**
+   * Puts the pre-update install back after an unreviewed tree landed: the installed record first (so Claude Code loads the old
+   * copy), then the new copy removed when it sits in its own directory under the profile's plugin cache, then the old tree
+   * checked and copied back from the snapshot if it changed. When the old tree cannot be had back, the plugin is uninstalled.
+   * The words for the FAILED part: what is installed now.
+   */
+  async function rollBack(dir: string, p: Installed, prevText: string, newPath: string | undefined, oldHash: string | undefined, snapshot: string | undefined): Promise<string> {
+    try {
+      await env.writeText(join(dir, "plugins", "installed_plugins.json"), prevText);
+    } catch (e) {
+      log(`${p.id}: could not restore installed_plugins.json (${partText(e instanceof Error ? e.message : String(e))})`);
+      return await uninstall(dir, p);
+    }
+    const cacheDir = join(dir, "plugins", "cache") + "/";
+    if (newPath && newPath !== p.installPath && newPath.startsWith(cacheDir) && relInside(newPath.slice(cacheDir.length))) await run(["rm", "-rf", "--", newPath]);
+    const isOld = async () => {
+      const t = await env.readTree(p.installPath);
+      return !!oldHash && t.ok && treeHash(t.files) === oldHash;
+    };
+    if (await isOld()) return `rolled back to ${p.version}`;
+    if (snapshot) {
+      await run(["rm", "-rf", "--", p.installPath]);
+      const c = await run(["cp", "-Rp", "--", snapshot, p.installPath]);
+      if (c.rc === 0 && (await isOld())) return `rolled back to ${p.version}`;
+    }
+    return await uninstall(dir, p);
+  }
+
+  async function uninstall(dir: string, p: Installed): Promise<string> {
+    const r = await run([env.claude, "plugin", "uninstall", p.id, "--scope", "user"], { env: cdEnv(dir) });
+    return r.rc === 0 ? "the old copy could not be restored, uninstalled" : `the old copy could not be restored and uninstall ${rcText(r.rc)}: remove it by hand`;
+  }
+
   /** The verdict for this candidate: a waiver, a stored verdict for the same plugin and tree hash, else a review (stored). */
-  async function decide(label: string, p: Installed, to: string, upgrade: string, hash: string, old: Map<string, Uint8Array>, now: Map<string, Uint8Array>): Promise<{ approved: boolean; reason?: string }> {
+  async function decide(label: string, p: Installed, to: string, upgrade: string, hash: string, old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): Promise<{ approved: boolean; reason?: string }> {
     const w = findWaiver(waivers, { eco: "claude-plugin", name: p.id, version: to, sha256: hash });
     if (w) {
       log(`${label}: ${p.id} ${to}: waived by ${partText(w.who)} (${partText(w.reason)})`);
       return { approved: true };
     }
+    // A link out of the plugin points at files no review sees: held before any review, and not stored (it is no reviewer's verdict).
+    const out = [...now].find(([path, e]) => e.kind === "link" && linkOutside(path, e.target));
+    if (out) return { approved: false, reason: `symlink ${out[0]} points outside the plugin` };
     const stored = verdicts.find((v) => v.id === p.id && v.sha256 === hash);
     if (stored) {
       log(`${label}: ${p.id} ${to}: ${stored.verdict} stored ${stored.at.slice(0, 10)} for sha256 ${hash}`);
