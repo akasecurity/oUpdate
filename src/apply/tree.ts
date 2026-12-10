@@ -9,13 +9,13 @@ import { join } from "node:path";
  */
 export type TreeEntry = { kind: "file"; mode: number; bytes: Uint8Array } | { kind: "dir"; mode: number } | { kind: "link"; target: string };
 
-/** A directory's files, subdirectories and symlinks by relative path; top-level .git and .in_use left out. */
+/** A directory's files, subdirectories and symlinks by relative path, its own top directory as "."; a top-level .git or .in_use that is a plain directory or file left out. */
 export type Tree = { ok: true; files: Map<string, TreeEntry> } | { ok: false; why: string };
 
 /** Most files and bytes a tree read takes; a bigger plugin is not read (and so held). */
 export const TREE_MAX_FILES = 5000;
 export const TREE_MAX_BYTES = 64 * 1024 * 1024;
-/** Top-level names that are not the plugin: the git metadata of a staged fetch, Claude Code's in-use marker. */
+/** Top-level names that are not the plugin: the git metadata of a staged fetch, Claude Code's in-use marker. Skipped only as a plain directory or file: a symlink of that name is read like any other. */
 const TREE_SKIP = new Set([".git", ".in_use"]);
 
 /** The mode a tree keeps (see TreeEntry). */
@@ -26,13 +26,15 @@ export function readTreeAt(dir: string): Tree {
   const files = new Map<string, TreeEntry>();
   let bytes = 0;
   try {
-    if (!lstatSync(dir).isDirectory()) return { ok: false, why: "not a directory" };
+    const top = lstatSync(dir);
+    if (!top.isDirectory()) return { ok: false, why: "not a directory" };
+    files.set(".", { kind: "dir", mode: fileMode(top.mode) });
     const walk = (rel: string) => {
       for (const name of readdirSync(join(dir, rel)).sort()) {
-        if (!rel && TREE_SKIP.has(name)) continue;
         const r = rel ? `${rel}/${name}` : name;
         const full = join(dir, r);
         const st = lstatSync(full);
+        if (!rel && TREE_SKIP.has(name) && (st.isDirectory() || st.isFile())) continue;
         if (st.isDirectory()) {
           if (files.size >= TREE_MAX_FILES) throw new Error(`more than ${TREE_MAX_FILES} files or ${TREE_MAX_BYTES} bytes`);
           files.set(r, { kind: "dir", mode: fileMode(st.mode) });

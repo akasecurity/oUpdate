@@ -215,10 +215,29 @@ export function treeHash(files: Map<string, TreeEntry>): string {
 
 /** Most links one resolution follows; more is a loop or a maze, read as leaving the tree. */
 const MAX_LINK_HOPS = 40;
+/** A path as a case-insensitive file system (APFS, HFS+ by default) matches it: Unicode-normalized, lowercased. */
+const foldKey = (p: string) => p.normalize("NFC").toLowerCase();
+const folds = new WeakMap<Map<string, TreeEntry>, Map<string, TreeEntry[]>>();
+/** The tree's entries by folded path (built once per tree; a tree is never changed after its read). */
+function folded(files: Map<string, TreeEntry>): Map<string, TreeEntry[]> {
+  let f = folds.get(files);
+  if (!f) {
+    f = new Map();
+    for (const [k, e] of files) {
+      const kk = foldKey(k);
+      const list = f.get(kk);
+      if (list) list.push(e);
+      else f.set(kk, [e]);
+    }
+    folds.set(files, f);
+  }
+  return f;
+}
 /**
  * A symlink of the tree that resolves outside it: its target is followed component by component from the link's own
- * directory, through any other link of the tree on the way, so `t -> s/..` with `s -> .` leaves it. An absolute target, a
- * ".." above the top, or more than MAX_LINK_HOPS links leaves it.
+ * directory, through any other link of the tree on the way, so `t -> s/..` with `s -> .` leaves it. Components match the way a
+ * case-insensitive file system does (`S` reaches `s`); two entries that fold alike, one a link, cannot be told apart and count
+ * as leaving. An absolute target, a ".." above the top, or more than MAX_LINK_HOPS links leaves it.
  */
 export function linkEscapes(files: Map<string, TreeEntry>, path: string): boolean {
   const e = files.get(path);
@@ -236,8 +255,10 @@ export function linkEscapes(files: Map<string, TreeEntry>, path: string): boolea
       continue;
     }
     at.push(c);
-    const x = files.get(at.join("/"));
+    const xs = folded(files).get(foldKey(at.join("/")));
+    const x = xs?.find((y) => y.kind === "link");
     if (x?.kind === "link") {
+      if (xs!.length > 1) return true;
       if (++hops > MAX_LINK_HOPS || x.target.startsWith("/")) return true;
       at.pop();
       todo.unshift(...x.target.split("/"));
@@ -630,7 +651,10 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
       log(`${p.id}: could not restore installed_plugins.json (${partText(e instanceof Error ? e.message : String(e))})`);
       return await uninstall(dir, p);
     }
-    if (newPath && newPath !== p.installPath) {
+    // The same directory however the paths are spelled ("1.0.0/" and "1.0.0", a link): compared by real path.
+    const [rNew, rOld] = await Promise.all([newPath, p.installPath].map((x) => (x ? env.realpath(x).catch(() => undefined) : Promise.resolve(undefined))));
+    const sameDir = newPath === p.installPath || (!!rNew && rNew === rOld);
+    if (newPath && !sameDir) {
       if (await cacheVersionDir(dir, p.id, newPath)) await run(["rm", "-rf", "--", newPath]);
       else log(`${p.id}: the new copy ${newPath} is not <cache>/<marketplace>/<plugin>/<version>: left in place, no longer installed`);
     }
@@ -639,7 +663,8 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
       return !!oldHash && t.ok && treeHash(t.files) === oldHash;
     };
     if (await isOld()) return `rolled back to ${p.version}`;
-    if (snapshot && p.installPath !== newPath && (await cacheVersionDir(dir, p.id, p.installPath))) {
+    // The old dir changed (overwritten in place, or touched): copied back from the snapshot when it is a removable cache dir.
+    if (snapshot && (await cacheVersionDir(dir, p.id, p.installPath))) {
       await run(["rm", "-rf", "--", p.installPath]);
       const c = await run(["cp", "-Rp", "--", snapshot, p.installPath]);
       if (c.rc === 0 && (await isOld())) return `rolled back to ${p.version}`;
@@ -657,8 +682,9 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
     const rel = path.slice(root.length + 1).split("/");
     const at = id.lastIndexOf("@");
     if (rel.length !== 3 || rel[0] !== id.slice(at + 1) || rel[1] !== id.slice(0, at) || !CACHE_SEGMENT.test(rel[2]!)) return false;
-    const [rr, rp] = await Promise.all([env.realpath(root).catch(() => undefined), env.realpath(path).catch(() => undefined)]);
-    return !!rr && !!rp && rp === join(rr, ...rel);
+    const [rd, rr, rp] = await Promise.all([join(dir, "plugins"), root, path].map((x) => env.realpath(x).catch(() => undefined)));
+    // The cache dir is itself no symlink (its real path is its parent's real path plus "cache"), and nothing below it is.
+    return !!rd && !!rr && !!rp && rr === join(rd, "cache") && rp === join(rr, ...rel);
   }
 
   async function uninstall(dir: string, p: Installed): Promise<string> {

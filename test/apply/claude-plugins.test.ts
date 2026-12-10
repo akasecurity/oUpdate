@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { claudePluginsLane, gitSource, sourceOwner, treeDiff, treeHash, verdictsPath, type ClaudePluginsConfig, type PluginEnv } from "../../src/apply/claude-plugins.ts";
+import { claudePluginsLane, gitSource, linkEscapes, sourceOwner, treeDiff, treeHash, verdictsPath, type ClaudePluginsConfig, type PluginEnv } from "../../src/apply/claude-plugins.ts";
 import { readTreeAt, type TreeEntry } from "../../src/apply/tree.ts";
 import type { Exec } from "../../src/apply/exec.ts";
 
@@ -445,6 +445,43 @@ describe("apply", () => {
     expect(mk).toBeGreaterThan(-1);
     expect(mk).toBeLessThan(cp);
   });
+
+  test("a top-level .in_use that is a symlink is read and resolved like any other link: a chain through it holds", async () => {
+    // Fails on: the TREE_SKIP check in readTreeAt (tree.ts): any top-level .in_use was dropped, a link one too, unhashed and unresolved.
+    const root = mkdtempSync(join(tmpdir(), "oup-plugin-"));
+    try {
+      mkdirSync(join(root, "hooks"));
+      symlinkSync("..", join(root, ".in_use"));
+      symlinkSync("../.in_use/x", join(root, "hooks", "run"));
+      const t = readTreeAt(root);
+      if (!t.ok) throw new Error(t.why);
+      expect(t.files.get(".in_use")).toEqual({ kind: "link", target: ".." });
+      expect(linkEscapes(t.files, "hooks/run")).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a rollback removes nothing when plugins/cache is itself a symlink", async () => {
+    // Fails on: cacheVersionDir taking realpath(cache) as the root: a linked cache dir passed the no-symlink check.
+    const w = thirdWorld({ landed: tree({ "a.md": "three\n" }), real: { [`${PROF}/plugins/cache`]: "/elsewhere.test/cache", [cache("t@third-mkt", "1.1.0")]: "/elsewhere.test/cache/third-mkt/t/1.1.0" } });
+    await w.go();
+    expect(w.calls.filter((c) => c.startsWith(`rm -rf -- ${PROF}/plugins/cache`))).toEqual([]);
+  });
+
+  test("a rollback compares the old and new install paths by real path: 1.0.0/ and 1.0.0 are the same dir, never removed", async () => {
+    // Fails on: the string compare `newPath !== p.installPath` in rollBack: the old tree was removed as the new copy.
+    const old = `${cache("t@third-mkt", "1.0.0")}/`;
+    const w = thirdWorld({
+      plugins: [{ id: "t@third-mkt", version: "1.0.0", installPath: old }],
+      trees: { [`${MK}/third-mkt/t`]: NEW, [old]: OLD },
+      afterUpdate: (id) => ({ id, version: "1.1.0", installPath: cache("t@third-mkt", "1.0.0") }),
+      landed: tree({ "a.md": "three\n" }),
+      real: { [old]: cache("t@third-mkt", "1.0.0") },
+    });
+    await w.go();
+    expect(w.calls).not.toContain(`rm -rf -- ${cache("t@third-mkt", "1.0.0")}`);
+  });
 });
 
 describe("helpers", () => {
@@ -519,6 +556,31 @@ describe("helpers", () => {
       if (!a!.ok || !b!.ok || !c!.ok || !d!.ok) throw new Error("tree not read");
       expect(treeHash(a!.files)).not.toBe(treeHash(b!.files));
       expect(treeHash(c!.files)).not.toBe(treeHash(d!.files));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("link resolution folds case like the default macOS file system: t -> S/.. with s -> . leaves the plugin", () => {
+    // Fails on: the case-sensitive tree lookup in linkEscapes: "S" missed "s" and was read as a plain dir.
+    const m = new Map<string, TreeEntry>([["s", { kind: "link", target: "." }], ["t", { kind: "link", target: "S/.." }]]);
+    expect(linkEscapes(m, "t")).toBe(true);
+  });
+
+  test("the plugin's own top directory mode is hashed", () => {
+    // Fails on: readTreeAt recording only subdirectories: a world-writable plugin root hashed like a 0755 one.
+    const root = mkdtempSync(join(tmpdir(), "oup-tree-"));
+    try {
+      for (const d of ["a", "b"]) {
+        mkdirSync(join(root, d));
+        writeFileSync(join(root, d, "f"), "x");
+        chmodSync(join(root, d, "f"), 0o644);
+      }
+      chmodSync(join(root, "a"), 0o755);
+      chmodSync(join(root, "b"), 0o777);
+      const [a, b] = ["a", "b"].map((x) => readTreeAt(join(root, x)));
+      if (!a!.ok || !b!.ok) throw new Error("tree not read");
+      expect(treeHash(a!.files)).not.toBe(treeHash(b!.files));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
