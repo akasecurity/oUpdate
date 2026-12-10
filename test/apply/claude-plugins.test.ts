@@ -74,10 +74,20 @@ function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Re
     readTree: async (d, side) => (sides.push(`${side ?? "candidate"} ${d}`), trees.has(d) ? { ok: true, files: trees.get(d)! } : o.readTree ? o.readTree(d) : { ok: false, why: "missing" }),
     review: async (a) => (reviews.push(a.diff), o.verdict ?? { approved: true }),
     notify: async (t) => void notices.push(t),
+    managedSettings: MANAGED,
   };
   const cfg: ClaudePluginsConfig = { profiles: ["~/.claude-example"], ownOwners: o.ownOwners ?? [], ownDirs: o.ownDirs ?? ["/srv.test/own"], review: o.review ?? true };
   return { cfg, env, calls, envs, reviews, notices, files, log, sides, go: () => claudePluginsLane(cfg, env) };
 }
+const MANAGED = "/managed.test/managed-settings.json";
+const KNOWN = `${PROF}/plugins/known_marketplaces.json`;
+const SETTINGS = `${PROF}/settings.json`;
+const known = (extra: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    "own-mkt": { source: { source: "directory", path: "/srv.test/own" }, installLocation: `${MK}/own-mkt` },
+    "third-mkt": { source: { source: "github", repo: "example-other/plugins" }, installLocation: `${MK}/third-mkt` },
+    ...extra,
+  });
 const cache = (id: string, v: string) => `${PROF}/plugins/cache/${id.split("@")[1]}/${id.split("@")[0]}/${v}`;
 
 describe("report", () => {
@@ -685,5 +695,78 @@ describe("helpers", () => {
     expect(linkEscapes(viaTarget, "t")).toBe(true);
     const viaName = new Map<string, TreeEntry>([["\u017f", { kind: "link", target: "." }], ["t", { kind: "link", target: "s/.." }]]);
     expect(linkEscapes(viaName, "t")).toBe(true);
+  });
+});
+
+describe("auto-update", () => {
+  const behind = { plugins: [{ id: "ext@third-mkt", version: "1.0.0" }], entries: { "third-mkt": [{ name: "ext", source: "./ext", version: "1.1.0" }] } };
+  const autoOf = (text: string | undefined, name: string) => JSON.parse(text ?? "{}")[name]?.autoUpdate;
+
+  test("a marketplace with autoUpdate on is turned off before its refresh, so a version landing mid-run waits for the review", async () => {
+    // Fails on: the writeText of known_marketplaces.json in turnOffAutoUpdate: Claude Code would install 1.1.0 unreviewed.
+    const w = world({ ...behind, verdict: { approved: false, reason: "no" }, files: { [KNOWN]: known({ "third-mkt": { source: { source: "github", repo: "example-other/plugins" }, installLocation: `${MK}/third-mkt`, autoUpdate: true } }) } });
+    const atRefresh: (boolean | undefined)[] = [];
+    const x0 = w.env.x;
+    w.env.x = async (argv, eo) => {
+      if (argv.join(" ") === "claude plugin marketplace update third-mkt") atRefresh.push(autoOf(w.files.get(KNOWN), "third-mkt"));
+      return x0(argv, eo);
+    };
+    const r = await w.go();
+    expect(atRefresh).toEqual([false]);
+    expect(autoOf(w.files.get(KNOWN), "third-mkt")).toBe(false);
+    // The rest of the entry is kept.
+    expect(JSON.parse(w.files.get(KNOWN)!)["third-mkt"].installLocation).toBe(`${MK}/third-mkt`);
+    expect(r.rows[0]).toEndWith("; auto-update turned off: third-mkt");
+    // The landed 1.1.0 is not installed: only an approved review updates a third-party plugin.
+    expect(w.calls.filter((c) => c.startsWith("claude plugin update"))).toEqual([]);
+    expect(r.seen).toEqual([{ kind: "plugin", name: ".claude-example:ext@third-mkt", from: "1.0.0", to: "1.1.0" }]);
+  });
+
+  test("a marketplace declared in settings.json is turned off there, where Claude Code reads it first", async () => {
+    // Fails on: the declared-in-settings branch of turnOffAutoUpdate: a false in known_marketplaces.json loses to the settings entry.
+    const w = world({ ...behind, files: { [SETTINGS]: JSON.stringify({ model: "m", extraKnownMarketplaces: { "third-mkt": { source: { source: "github", repo: "example-other/plugins" }, autoUpdate: true } } }) } });
+    const r = await w.go();
+    const s = JSON.parse(w.files.get(SETTINGS)!);
+    expect(s.extraKnownMarketplaces["third-mkt"].autoUpdate).toBe(false);
+    expect(s.model).toBe("m");
+    expect(autoOf(w.files.get(KNOWN), "third-mkt")).toBeUndefined();
+    expect(r.rows[0]).toEndWith("; auto-update turned off: third-mkt");
+  });
+
+  test("an official Anthropic marketplace is on by default: a dry run reports it and writes nothing", async () => {
+    // Fails on: the default in autoUpdateOn: claude-plugins-official read as off, so its updates bypass the review.
+    const w = world({ dryRun: true, plugins: [{ id: "x@claude-plugins-official", version: "1.0.0" }], entries: { "claude-plugins-official": [{ name: "x", source: "./x", version: "1.0.0" }] }, files: { [KNOWN]: known({ "claude-plugins-official": { source: { source: "github", repo: "anthropics/claude-plugins-official" }, installLocation: `${MK}/claude-plugins-official` } }) } });
+    const before = w.files.get(KNOWN);
+    const r = await w.go();
+    expect(r.rows).toEqual([".claude-example: 1 current; auto-update on: claude-plugins-official (dry run)"]);
+    expect(w.files.get(KNOWN)).toBe(before);
+  });
+
+  test("DISABLE_AUTOUPDATER in the profile's settings env turns the whole pass off; FORCE_AUTOUPDATE_PLUGINS turns it back on", async () => {
+    // Fails on: the global-off check in autoUpdateOn: a profile with the pass off still had its marketplaces rewritten.
+    const on = known({ "third-mkt": { source: { source: "github", repo: "example-other/plugins" }, autoUpdate: true } });
+    const off = world({ ...behind, files: { [KNOWN]: on, [SETTINGS]: JSON.stringify({ env: { DISABLE_AUTOUPDATER: "1" } }) } });
+    expect((await off.go()).rows[0]).not.toContain("auto-update");
+    expect(autoOf(off.files.get(KNOWN), "third-mkt")).toBe(true);
+    const forced = world({ ...behind, files: { [KNOWN]: on, [SETTINGS]: JSON.stringify({ env: { DISABLE_AUTOUPDATER: "1", FORCE_AUTOUPDATE_PLUGINS: "1" } }) } });
+    expect((await forced.go()).rows[0]).toEndWith("; auto-update turned off: third-mkt");
+  });
+
+  test("a managed entry that sets autoUpdate on cannot be changed: a FAILED part, and nothing is written", async () => {
+    // Fails on: the managed check in turnOffAutoUpdate: a user-level false would be written that Claude Code ignores, and the row would say off.
+    const w = world({ ...behind, files: { [MANAGED]: JSON.stringify({ extraKnownMarketplaces: { "third-mkt": { source: { source: "github", repo: "example-other/plugins" }, autoUpdate: true } } }) } });
+    const before = w.files.get(KNOWN);
+    const r = await w.go();
+    expect(r.rows[0]).toEndWith("; auto-update on: third-mkt FAILED (set on by managed settings)");
+    expect(r.failed).toContain("plugin:.claude-example:autoupdate:third-mkt");
+    expect(w.files.get(KNOWN)).toBe(before);
+  });
+
+  test("with review off the lane reports only: the marketplace stays on", async () => {
+    // Fails on: the cfg.review check before turnOffAutoUpdate: report-only mode changed a profile.
+    const w = world({ ...behind, review: false, files: { [KNOWN]: known({ "third-mkt": { source: { source: "github", repo: "example-other/plugins" }, autoUpdate: true } }) } });
+    const r = await w.go();
+    expect(r.rows[0]).toEndWith("; auto-update on: third-mkt (report only)");
+    expect(autoOf(w.files.get(KNOWN), "third-mkt")).toBe(true);
   });
 });

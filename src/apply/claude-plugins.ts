@@ -21,6 +21,16 @@
 // record and tree are kept first; after the update attempt (a failed one too) the installed tree must hash to the reviewed
 // candidate, or the old install is put back (else the plugin is uninstalled) and the part FAILED. A verdict is kept per plugin and
 // candidate hash in <stateDir>/claude-plugin-verdicts.json, so the same candidate is not reviewed again; a changed candidate is.
+// Auto-update (OUP-517): Claude Code's own background pass (after a session's first message) refreshes every marketplace with
+// auto-update on and updates its plugins, outside the review, hash and rollback above. Per marketplace of a user-scope plugin,
+// the lane reads the effective setting the way Claude Code does: autoUpdate on a managed, then the profile's settings.json
+// extraKnownMarketplaces entry, then on the known_marketplaces.json entry, else the default (on for Anthropic's official
+// marketplaces, off for any other). DISABLE_UPDATES, DISABLE_AUTOUPDATER or CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC in the
+// managed or profile settings env turns the whole pass off unless FORCE_AUTOUPDATE_PLUGINS is set; then nothing is reported.
+// A marketplace on is turned off before its refresh (in the settings.json entry when the marketplace is declared there, else in
+// known_marketplaces.json; both survive `claude plugin marketplace update`), reported only with review off or in a dry run,
+// and FAILED when managed settings turn it on (a user value cannot override that). A row with no auto-update part means off.
+// A marketplace added from claude.ai (on by default) is not told apart here; an environment variable set outside settings is not seen.
 // Every part is one "; "-separated piece of the profile's summary row; a reason never carries "; " itself.
 
 import { join } from "node:path";
@@ -63,6 +73,8 @@ export interface PluginEnv {
   notify: (text: string) => Promise<void>;
   host: string;
   log: string[];
+  /** Claude Code's managed settings file for this platform; none read when unset. */
+  managedSettings?: string;
 }
 
 export interface PluginLaneResult {
@@ -181,6 +193,41 @@ export function parseMarketplaces(text: string | undefined, ownOwners: string[])
     out.set(name, { name, own, ...(dir ? { dir } : {}), ...(typeof m.installLocation === "string" ? { location: m.installLocation } : {}) });
   }
   return out;
+}
+
+/** Marketplaces Anthropic documents as off by default although they are Anthropic's own. */
+const ANTHROPIC_OFF = new Set(["knowledge-work-plugins", "first-party-plugins"]);
+const GLOBAL_OFF = ["DISABLE_UPDATES", "DISABLE_AUTOUPDATER", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"];
+const envSet = (v: unknown) => v !== undefined && v !== null && !["", "0", "false"].includes(String(v).trim().toLowerCase());
+const obj = (v: unknown): Record<string, any> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, any>) : {});
+
+/** Settings JSON as an object; undefined when the text is there but not a JSON object. */
+export function parseSettings(text: string | undefined): Record<string, any> | undefined {
+  if (text === undefined) return {};
+  try {
+    const j = JSON.parse(text);
+    return j && typeof j === "object" && !Array.isArray(j) ? j : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Claude Code's background plugin pass for a profile: off when settings env turns it off (FORCE_AUTOUPDATE_PLUGINS wins). */
+export function autoUpdatePassOn(managed: Record<string, any>, user: Record<string, any>): boolean {
+  const env = { ...obj(user.env), ...obj(managed.env) };
+  return envSet(env.FORCE_AUTOUPDATE_PLUGINS) || !GLOBAL_OFF.some((k) => envSet(env[k]));
+}
+
+/** The effective autoUpdate of one marketplace and where it comes from (Claude Code's order: managed, settings, known, default). */
+export function autoUpdateOn(name: string, managed: Record<string, any>, user: Record<string, any>, knownEntry: unknown): { on: boolean; by: "managed" | "settings" | "known" | "default" } {
+  const m = obj(obj(managed.extraKnownMarketplaces)[name]).autoUpdate;
+  if (typeof m === "boolean") return { on: m, by: "managed" };
+  const u = obj(obj(user.extraKnownMarketplaces)[name]).autoUpdate;
+  if (typeof u === "boolean") return { on: u, by: "settings" };
+  const k = obj(knownEntry).autoUpdate;
+  if (typeof k === "boolean") return { on: k, by: "known" };
+  const official = name === "claude-plugins-official" || sourceOwner(obj(knownEntry).source) === "anthropics";
+  return { on: official && !ANTHROPIC_OFF.has(name), by: "default" };
 }
 
 /** The git url of a plugin's own repository, from its marketplace entry source; undefined when it is no git source this lane reads. */
@@ -390,6 +437,8 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
   const real = async (p: string) => env.realpath(p).catch(() => undefined);
   const ownDirs = new Set((await Promise.all((cfg.ownDirs ?? []).map((d) => real(expand(d))))).filter((d): d is string => !!d));
   const waivers = await loadWaivers();
+  const managedText = env.managedSettings ? await env.readText(env.managedSettings).catch(() => undefined) : undefined;
+  const managed = parseSettings(managedText);
   const verdicts = readVerdicts(await env.readText(verdictsPath(env.stateDir)).catch(() => undefined));
   let verdictsDirty = false;
 
@@ -423,6 +472,55 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
     }
   }
 
+  /** Claude Code's own auto-update for the marketplaces of the user-scope plugins: turned off where this lane owns updates. */
+  async function autoUpdate(dir: string, user: Installed[], knownText: string | undefined, fail: (token: string, text: string, into?: string[]) => void): Promise<string[]> {
+    const out: string[] = [];
+    const settingsPath = join(dir, "settings.json");
+    const userSettings = parseSettings(await env.readText(settingsPath).catch(() => undefined));
+    if (!managed || !userSettings) {
+      fail("autoupdate", `auto-update unknown (${!managed ? "managed settings" : "settings.json"} not readable)`, out);
+      return out;
+    }
+    if (!autoUpdatePassOn(managed, userSettings)) return out;
+    let known: Record<string, any> = {};
+    try {
+      known = obj(knownText ? JSON.parse(knownText) : {});
+    } catch {}
+    const names = [...new Set(user.filter((p) => ID.test(p.id)).map((p) => p.id.slice(p.id.lastIndexOf("@") + 1)))];
+    const on = names.filter((n) => (n in known || n in obj(userSettings.extraKnownMarketplaces)) && autoUpdateOn(n, managed, userSettings, known[n]).on);
+    if (!on.length) return out;
+    const locked = on.filter((n) => autoUpdateOn(n, managed, userSettings, known[n]).by === "managed");
+    for (const n of locked) fail(`autoupdate:${n}`, `auto-update on: ${n} FAILED (set on by managed settings)`, out);
+    const todo = on.filter((n) => !locked.includes(n));
+    if (!todo.length) return out;
+    if (!cfg.review || env.dryRun || env.stopping()) {
+      out.push(`auto-update on: ${todo.join(", ")} (${!cfg.review ? "report only" : env.dryRun ? "dry run" : "stopping"})`);
+      return out;
+    }
+    const inSettings = todo.filter((n) => n in obj(userSettings.extraKnownMarketplaces));
+    const inKnown = todo.filter((n) => !inSettings.includes(n));
+    const write = async (path: string, names: string[], edit: (n: string) => void, whole: Record<string, any>) => {
+      if (!names.length) return true;
+      names.forEach(edit);
+      try {
+        await env.writeText(path, JSON.stringify(whole, null, 2) + "\n");
+        return true;
+      } catch (e) {
+        log(`auto-update: could not write ${path} (${partText(e instanceof Error ? e.message : String(e))})`);
+        for (const n of names) fail(`autoupdate:${n}`, `auto-update on: ${n} FAILED (could not turn it off)`, out);
+        return false;
+      }
+    };
+    const okS = await write(settingsPath, inSettings, (n) => (userSettings.extraKnownMarketplaces[n] = { ...obj(userSettings.extraKnownMarketplaces[n]), autoUpdate: false }), userSettings);
+    const okK = await write(join(dir, "plugins", "known_marketplaces.json"), inKnown, (n) => (known[n] = { ...obj(known[n]), autoUpdate: false }), known);
+    const done = [...(okS ? inSettings : []), ...(okK ? inKnown : [])];
+    if (done.length) {
+      log(`auto-update turned off: ${done.join(", ")}`);
+      out.push(`auto-update turned off: ${done.join(", ")}`);
+    }
+    return out;
+  }
+
   async function profile(dir: string, label: string, parts: string[], fail: (token: string, text: string, into?: string[]) => void) {
     const text = await env.readText(join(dir, "plugins", "installed_plugins.json")).catch(() => undefined);
     if (text === undefined) {
@@ -436,7 +534,8 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
       fail("installed", "FAILED (installed_plugins.json is not readable)");
       return;
     }
-    const markets = parseMarketplaces(await env.readText(join(dir, "plugins", "known_marketplaces.json")).catch(() => undefined), cfg.ownOwners);
+    const knownText = await env.readText(join(dir, "plugins", "known_marketplaces.json")).catch(() => undefined);
+    const markets = parseMarketplaces(knownText, cfg.ownOwners);
     for (const m of markets.values()) {
       if (!m.dir) continue;
       const r = await real(expand(m.dir));
@@ -448,6 +547,8 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
     const unknown: string[] = [];
     const tail: string[] = [];
     let restart = false;
+
+    const autoParts = await autoUpdate(dir, user, knownText, fail);
 
     // Refresh each marketplace an installed plugin comes from, once.
     const refreshed = new Map<string, string | undefined>(); // name -> failure text
@@ -514,6 +615,7 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
     parts.push(`${current} current`, ...tail, ...unknown);
     if (otherScope) parts.push(`${otherScope} project-scope not checked`);
     if (restart) parts.push("restart sessions to apply");
+    parts.push(...autoParts);
   }
 
   async function latestOf(p: Installed, m: Marketplace | undefined): Promise<Latest> {

@@ -236,6 +236,7 @@ export async function pluginsStep(rt: RunCtx): Promise<PluginLaneResult | undefi
   await step("npm", "claude plugins", async () => {
     out = await claudePluginsLane(pc, {
       x, claude, home: fs.home, stateDir: cfg.stateDir, dryRun, host, log, notify,
+      managedSettings: process.platform === "darwin" ? "/Library/Application Support/ClaudeCode/managed-settings.json" : process.platform === "linux" ? "/etc/claude-code/managed-settings.json" : undefined,
       stopping: () => !!opts.isStopping?.() || execStopping(),
       readText: (p) => fs.readFile(p),
       writeText: (p, t) => fs.writeFile(p, t),
