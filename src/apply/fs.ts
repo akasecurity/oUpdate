@@ -6,7 +6,7 @@ import { dirname } from "node:path";
 import { homedir } from "node:os";
 import { readPinFiles, type PinFile } from "./pins.ts";
 import { mtimeDayOf, realSpawnDetached } from "./waiter.ts";
-import { readTreeAt, type Tree } from "./tree.ts";
+import { readTreeAt, type Tree, type TreeSide } from "./tree.ts";
 
 export interface ApplyFs {
   home: string;
@@ -52,7 +52,7 @@ export interface ApplyFs {
   spawnDetached(argv: string[], stderrFile: string): Promise<number>;
   pinFiles(roots: string[]): PinFile[];
   /** A directory's files for a review (tree.ts); absent: the plugins lane reads no tree. */
-  readTree?(dir: string): Promise<Tree>;
+  readTree?(dir: string, side?: TreeSide): Promise<Tree>;
 }
 
 /** The largest property list handed to plutil. */
@@ -207,5 +207,5 @@ export const realFs: ApplyFs = {
   },
   spawnDetached: realSpawnDetached,
   pinFiles: readPinFiles,
-  readTree: async (dir) => readTreeAt(dir),
+  readTree: async (dir, side) => readTreeAt(dir, side),
 };

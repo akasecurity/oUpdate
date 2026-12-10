@@ -239,7 +239,7 @@ export async function pluginsStep(rt: RunCtx): Promise<PluginLaneResult | undefi
       stopping: () => !!opts.isStopping?.() || execStopping(),
       readText: (p) => fs.readFile(p),
       writeText: (p, t) => fs.writeFile(p, t),
-      readTree: (d) => (fs.readTree ? fs.readTree(d) : Promise.resolve({ ok: false as const, why: "no tree reader" })),
+      readTree: (d, side) => (fs.readTree ? fs.readTree(d, side) : Promise.resolve({ ok: false as const, why: "no tree reader" })),
       realpath: (p) => (fs.realPath ? fs.realPath(p) : Promise.resolve(undefined)),
       review: async (a) => {
         const res = await chunkedReview(r, { title: "Claude Code plugin review", label: `${a.id} (claude plugin)`, upgrade: a.upgrade, head: a.head, tail: a.tail, diff: a.diff, diffLabel: "Plugin file diff (installed -> candidate):", caps: cfg.caps, host, logFile: cfg.logFile, notify });

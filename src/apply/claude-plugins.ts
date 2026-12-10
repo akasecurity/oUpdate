@@ -13,7 +13,8 @@
 //
 // Apply, per user-scope plugin behind: an own plugin is updated with `claude plugin update`. Own goes by the plugin's own
 // source: a plugin kept inside an own marketplace (a directory marketplace whose real path is in ownDirs, or a github or git
-// one whose owner is in ownOwners), or a plugin whose own github or git repository (host github.com) has its owner in
+// one whose owner is in ownOwners; a directory marketplace's plugin runs from the folder itself, so one not in ownDirs is
+// held, never updated), or a plugin whose own github or git repository (host github.com) has its owner in
 // ownOwners. Any other plugin is staged first (the marketplace's copy, or a fetch of the exact commit into
 // <stateDir>/plugin-stage), its files, modes, directory modes and symlink targets diffed against the installed copy and
 // reviewed (chunkedReview); a symlink resolving out of the plugin holds it unreviewed. Only an APPROVE, or a waiver for that candidate's tree hash (`oupdate waive add --eco claude-plugin`), updates it. The installed
@@ -25,7 +26,7 @@
 import { join } from "node:path";
 import type { Exec } from "./exec.ts";
 import type { FreshSeen } from "./freshness.ts";
-import type { Tree, TreeEntry } from "./tree.ts";
+import type { Tree, TreeEntry, TreeSide } from "./tree.ts";
 import { renderLineDiff } from "../linediff.ts";
 import { VERDICT_CONTRACT } from "./formula.ts";
 import { findWaiver, parseWaiverList, sha256Hex, type Waiver } from "../waiver.ts";
@@ -53,7 +54,8 @@ export interface PluginEnv {
   stopping: () => boolean;
   readText: (path: string) => Promise<string | undefined>;
   writeText: (path: string, text: string) => Promise<void>;
-  readTree: (dir: string) => Promise<Tree>;
+  /** A tree read; side says what it may leave out (tree.ts TreeSide). */
+  readTree: (dir: string, side?: TreeSide) => Promise<Tree>;
   /** The real path (symlinks resolved); undefined when it does not exist or cannot be read. */
   realpath: (path: string) => Promise<string | undefined>;
   /** One chunked review of a plugin's file diff; approved only on APPROVE of every chunk. */
@@ -105,7 +107,7 @@ interface Installed {
 
 /** own: the plugin's own source is yours (kept inside an own marketplace, or its repository's owner is in ownOwners): it updates unreviewed. */
 type Latest =
-  | { kind: "local"; version: string; dir: string; own: boolean }
+  | { kind: "local"; version: string; dir: string; own: boolean; root: boolean }
   | { kind: "git"; version: string; url: string; ref?: string; commit: string; path?: string; byVersion: boolean; own: boolean }
   | { kind: "unknown"; why: string; failed?: string };
 
@@ -217,17 +219,23 @@ export function treeHash(files: Map<string, TreeEntry>): string {
 const MAX_LINK_HOPS = 40;
 /** A path as a case-insensitive file system (APFS, HFS+ by default) matches it: Unicode-normalized, lowercased. */
 const foldKey = (p: string) => p.normalize("NFC").toLowerCase();
-const folds = new WeakMap<Map<string, TreeEntry>, Map<string, TreeEntry[]>>();
-/** The tree's entries by folded path (built once per tree; a tree is never changed after its read). */
-function folded(files: Map<string, TreeEntry>): Map<string, TreeEntry[]> {
+const NON_ASCII = /[^\x00-\x7f]/;
+const folds = new WeakMap<Map<string, TreeEntry>, { byKey: Map<string, TreeEntry[]>; nonAscii: boolean }>();
+/**
+ * The tree's entries by folded path, and whether any link has a non-ASCII path or target: lowercasing is not the file
+ * system's full case folding ("\u017f" can reach "s"), so links near non-ASCII names cannot be resolved with confidence.
+ * Built once per tree (a tree is never changed after its read).
+ */
+function folded(files: Map<string, TreeEntry>) {
   let f = folds.get(files);
   if (!f) {
-    f = new Map();
+    f = { byKey: new Map(), nonAscii: false };
     for (const [k, e] of files) {
       const kk = foldKey(k);
-      const list = f.get(kk);
+      const list = f.byKey.get(kk);
       if (list) list.push(e);
-      else f.set(kk, [e]);
+      else f.byKey.set(kk, [e]);
+      if (e.kind === "link" && (NON_ASCII.test(k) || NON_ASCII.test(e.target))) f.nonAscii = true;
     }
     folds.set(files, f);
   }
@@ -237,11 +245,13 @@ function folded(files: Map<string, TreeEntry>): Map<string, TreeEntry[]> {
  * A symlink of the tree that resolves outside it: its target is followed component by component from the link's own
  * directory, through any other link of the tree on the way, so `t -> s/..` with `s -> .` leaves it. Components match the way a
  * case-insensitive file system does (`S` reaches `s`); two entries that fold alike, one a link, cannot be told apart and count
- * as leaving. An absolute target, a ".." above the top, or more than MAX_LINK_HOPS links leaves it.
+ * as leaving, and so does any link of a tree where a link has a non-ASCII path or target. An absolute target, a ".." above the top, or more than MAX_LINK_HOPS links leaves it.
  */
 export function linkEscapes(files: Map<string, TreeEntry>, path: string): boolean {
   const e = files.get(path);
   if (e?.kind !== "link") return false;
+  // Fail closed: with any link near a non-ASCII name, the file system's folding may differ from foldKey.
+  if (folded(files).nonAscii) return true;
   const at = path.split("/").slice(0, -1);
   const todo = e.target.split("/");
   if (e.target.startsWith("/")) return true;
@@ -255,7 +265,7 @@ export function linkEscapes(files: Map<string, TreeEntry>, path: string): boolea
       continue;
     }
     at.push(c);
-    const xs = folded(files).get(foldKey(at.join("/")));
+    const xs = folded(files).byKey.get(foldKey(at.join("/")));
     const x = xs?.find((y) => y.kind === "link");
     if (x?.kind === "link") {
       if (xs!.length > 1) return true;
@@ -467,6 +477,13 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
       const mk = p.id.slice(p.id.lastIndexOf("@") + 1);
       if (refreshed.get(mk) !== undefined) continue; // its marketplace failed: said once, not per plugin
       const m = markets.get(mk);
+      // Claude Code runs a directory marketplace's plugin from the folder itself (claude plugin list: readFromFolder), not from
+      // its cache copy: a review and a cache rollback cover nothing there. Unless the folder is yours, the plugin is held.
+      if (m?.dir && !m.own) {
+        res.held.push(`${label}:${p.id}`);
+        tail.push(`${p.id} held (loads live from a directory marketplace, add it to ownDirs or remove it)`);
+        continue;
+      }
       const latest = await latestOf(p, m);
       if (latest.kind === "unknown") {
         if (latest.failed) {
@@ -515,8 +532,10 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
     const src = entry.source;
     if (typeof src === "string") {
       if (!relInside(src)) return { kind: "unknown", why: "source path outside its marketplace" };
-      const dir = join(m.location, src.replace(/^\.\/?/, ""));
-      if (pinned) return { kind: "local", version: pinned, dir, own: m.own };
+      const rel = src.replace(/^\.\/?/, "").replace(/\/$/, "");
+      const dir = join(m.location, rel);
+      const root = rel === "";
+      if (pinned) return { kind: "local", version: pinned, dir, own: m.own, root };
       let v: string | undefined;
       try {
         const pj = await env.readText(join(dir, ".claude-plugin", "plugin.json"));
@@ -529,7 +548,7 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
         if (!SHA.test(sha)) return { kind: "unknown", why: "no version and no marketplace commit" };
         v = sha.slice(0, 12);
       }
-      return { kind: "local", version: v, dir, own: m.own };
+      return { kind: "local", version: v, dir, own: m.own, root };
     }
     if (!src || typeof src !== "object") return { kind: "unknown", why: "no source" };
     const g = gitSource(src as Record<string, unknown>);
@@ -570,12 +589,12 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
           }
           cand = latest.path ? join(stage, latest.path) : stage;
         }
-        const now = await env.readTree(cand!);
+        const now = await env.readTree(cand!, latest.kind === "local" && latest.root ? "checkout" : "candidate");
         if (!now.ok) {
           fail(p.id, `${p.id} FAILED (could not read the candidate: ${partText(now.why)})`);
           return undefined;
         }
-        const was = await env.readTree(p.installPath);
+        const was = await env.readTree(p.installPath, "installed");
         const old = was.ok ? was.files : new Map<string, TreeEntry>();
         if (was.ok) oldHash = treeHash(was.files);
         const hash = treeHash(now.files);
@@ -613,7 +632,7 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
       const after = parseInstalled((await env.readText(installedFile).catch(() => undefined)) ?? "")?.find((x) => x.id === p.id && x.scope === "user");
       if (reviewed) {
         // Hashed after every attempt, a failed or timed-out one too: a changed tree that is not the reviewed one is rolled back.
-        const landed = await env.readTree(after?.installPath ?? p.installPath);
+        const landed = await env.readTree(after?.installPath ?? p.installPath, "installed");
         const got = landed.ok ? treeHash(landed.files) : undefined;
         if (got !== reviewed && !(got !== undefined && got === oldHash)) {
           const why = `${u.rc !== 0 ? `update ${rcText(u.rc)}, ` : ""}${got ? `installed files differ from the reviewed candidate (sha256 ${got})` : `installed copy not readable: ${partText((landed as { why: string }).why)}`}`;
@@ -633,7 +652,10 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
       tail.push(`${p.id} ${p.version} -> ${after.version} updated`);
       return after.version;
     } finally {
-      if (stage) await run(["rm", "-rf", "--", stage]);
+      if (stage) {
+        await run(["rm", "-rf", "--", stage]);
+        await run(["rm", "-rf", "--", `${stage}.git`]);
+      }
       if (snapshot) await run(["rm", "-rf", "--", snapshot]);
     }
   }
@@ -659,7 +681,7 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
       else log(`${p.id}: the new copy ${newPath} is not <cache>/<marketplace>/<plugin>/<version>: left in place, no longer installed`);
     }
     const isOld = async () => {
-      const t = await env.readTree(p.installPath);
+      const t = await env.readTree(p.installPath, "installed");
       return !!oldHash && t.ok && treeHash(t.files) === oldHash;
     };
     if (await isOld()) return `rolled back to ${p.version}`;
@@ -725,9 +747,12 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
   /** Fetches exactly the commit into `stage` (removed first); a reason when it could not. */
   async function fetchCommit(stage: string, g: { url: string; commit: string }): Promise<string | undefined> {
     const gitEnv = { env: { GIT_TERMINAL_PROMPT: "0" } };
+    // The repository lives beside the stage, so the staged tree is the plugin's files only (the candidate read skips nothing).
+    const gitDir = `${stage}.git`;
     await run(["rm", "-rf", "--", stage]);
+    await run(["rm", "-rf", "--", gitDir]);
     for (const argv of [
-      ["git", "init", "--quiet", stage],
+      ["git", "init", "--quiet", "--separate-git-dir", gitDir, stage],
       ["git", "-C", stage, "fetch", "--quiet", "--depth", "1", "--no-tags", "--", g.url, g.commit],
       ["git", "-C", stage, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", "FETCH_HEAD"],
     ]) {
@@ -736,6 +761,9 @@ export async function claudePluginsLane(cfg: ClaudePluginsConfig, env: PluginEnv
     }
     const h = await run(["git", "-C", stage, "rev-parse", "HEAD"], gitEnv);
     if (h.rc !== 0 || h.out.trim() !== g.commit) return `fetched ${partText(h.out.trim()) || "nothing"}, expected ${g.commit}`;
+    // The worktree's .git is only git's pointer file to gitDir (the fetched tree can hold no .git of its own).
+    const rm = await run(["rm", "-f", "--", join(stage, ".git")]);
+    if (rm.rc !== 0) return `could not remove the stage's .git pointer: ${rcText(rm.rc)}`;
     return undefined;
   }
 }
