@@ -1,0 +1,70 @@
+{
+  "note": "Known scan findings (test fixtures). Key: file, rule, first 16 hex of sha256 of the line text. One entry covers one finding. Add an entry only for a fixture that must hold the value; bun run scan prints the entry for a new finding.",
+  "findings": [
+    {
+      "file": "acceptance/cases.json",
+      "rule": "email",
+      "hash": "9088a29a0eeb37e8"
+    },
+    {
+      "file": "eval/limits/stamp.test.ts",
+      "rule": "email",
+      "hash": "6d1c6fa639cb9d95"
+    },
+    {
+      "file": "test/bunlock.test.ts",
+      "rule": "email",
+      "hash": "824562735ca7c621"
+    },
+    {
+      "file": "test/bunlock.test.ts",
+      "rule": "email",
+      "hash": "d5d92deb4925657e"
+    },
+    {
+      "file": "test/fixtures/locks/package-lock-v3.json",
+      "rule": "email",
+      "hash": "27ec70b45c2d839a"
+    },
+    {
+      "file": "test/fixtures/publisher/packument.json",
+      "rule": "email",
+      "hash": "d1e84e3d2806ea24"
+    },
+    {
+      "file": "test/npmlock.test.ts",
+      "rule": "email",
+      "hash": "c280013b777ac1fa"
+    },
+    {
+      "file": "test/oss-scan.test.ts",
+      "rule": "email",
+      "hash": "802fae75e899336f"
+    },
+    {
+      "file": "test/oss-scan.test.ts",
+      "rule": "tailnet",
+      "hash": "b86ba9d8102dc4c4"
+    },
+    {
+      "file": "test/oss-scan.test.ts",
+      "rule": "tailnet",
+      "hash": "bd28418abafee5e2"
+    },
+    {
+      "file": "test/pylock.test.ts",
+      "rule": "email",
+      "hash": "fc90a145de87972f"
+    },
+    {
+      "file": "test/requirements.test.ts",
+      "rule": "email",
+      "hash": "0c269462a9bdc450"
+    },
+    {
+      "file": "test/reviewer-openai.test.ts",
+      "rule": "private-ip",
+      "hash": "22f3ade10d527c53"
+    }
+  ]
+}

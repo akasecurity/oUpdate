@@ -452,6 +452,8 @@ bun run scan
 
 `bun run scan` (`scripts/scan.ts`) checks tracked files for home paths, tailnet names, private IPs, non-reserved emails and secrets. `scripts/oss-scan.ts` adds hostname and secret rules. Set `OUPDATE_SCAN_DENY` to a file outside the repo (one word per line) for your own deny list, and `OUPDATE_SCAN_HOSTS` (a comma list) or a `.publish-hosts` file (one name per line) for your own host names.
 
+Known findings (test fixtures that must hold such a value) are listed in `scripts/scan-baseline.json` by file, rule and a hash of the line text, never the text itself. A finding in the baseline does not fail the scan; a new one does, and the scan prints the entry that would cover it. An entry that no longer matches anything is reported so it can be pruned.
+
 ## Evaluation
 
 <details>
