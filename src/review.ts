@@ -140,6 +140,8 @@ export interface ReviewResult {
   malicious?: string[];
   prepass?: PrepassResult;
   reviewerText?: string[];
+  /** Parts (1-based) re-asked because their first answer was neither APPROVE nor FLAG on line 1; reviewerText holds the second answer. */
+  reasked?: number[];
 }
 
 const OSV_ECOSYSTEM: Record<Ecosystem, string> = { npm: "npm", pypi: "PyPI" };
@@ -163,6 +165,15 @@ export function untrusted(label: string, text: string): string {
   const body = (text === "" ? ["none"] : text.split("\n")).map((l) => l.replace(/<<</g, "< < <").replace(/>>>/g, "> > >"));
   return [`<<<BEGIN UNTRUSTED DATA: ${label}>>>`, ...body.map((l) => (l === "" ? "|" : `| ${l}`)), `<<<END UNTRUSTED DATA: ${label}>>>`].join("\n");
 }
+
+/** Line 1 of an answer as the contract reads it: "malformed" when it is neither APPROVE nor FLAG (a model format slip, such as an echoed "Line 1:" label or no verdict line at all). */
+export function verdictLine(text: string): "APPROVE" | "FLAG" | "malformed" {
+  const head = (text.split("\n")[0] ?? "").trim().replace(/\.$/, "");
+  return head === "APPROVE" || head === "FLAG" ? head : "malformed";
+}
+
+/** Added to a part's prompt when its first answer was malformed; the second answer goes through the same full parse. */
+export const REASK_NOTE = "Your previous answer to this part did not start with a line that is exactly APPROVE or FLAG, so it could not be read. Answer again, following the output format exactly: line 1 is the single word APPROVE or FLAG, alone; your reasoning starts on line 2.";
 
 export function parseVerdict(text: string): "APPROVE" | "FLAG" {
   const [first = "", ...rest] = text.split("\n");
@@ -2975,10 +2986,19 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
         let lastTry = "";
         // Parts whose answer (a FLAG: nothing else is taken) came from a base without the expected header.
         const unverified = new Set<number>();
+        // Parts (1-based) asked a second time after a malformed first answer: named in the detail, so a re-asked APPROVE stays visible.
+        const reasked: number[] = [];
         for (let i = 0; i < chunks.length; i++) {
           if (budget !== undefined && i > 0 && performance.now() - started >= budget) { outOfTime = true; break; }
           const prompt = reviewPrompt(input, pre, chunks[i]!, i, chunks.length, scope, prepareChangedInert(artifacts.old, artifacts.new, pre) ? PREPARE_NOTE : "");
-          const text = await reviewPart(input.reviewer, prompt, i, chunks.length, () => (budget === undefined ? undefined : budget - (performance.now() - started)));
+          const left = () => (budget === undefined ? undefined : budget - (performance.now() - started));
+          let text = await reviewPart(input.reviewer, prompt, i, chunks.length, left);
+          // A line 1 that is neither APPROVE nor FLAG is a format slip, not a verdict: the part is asked once more (only within the budget).
+          // An exact FLAG is never re-asked, a second malformed answer parses as FLAG, and an error or outage on the re-ask holds as on any part.
+          if (typeof text === "string" && verdictLine(text) === "malformed" && (left() ?? 1) > 0) {
+            reasked.push(i + 1);
+            text = await reviewPart(input.reviewer, `${prompt}\n\n${REASK_NOTE}`, i, chunks.length, left);
+          }
           if (typeof text !== "string") { outOfTime = true; lastTry = text.spent; break; }
           if (input.reviewer.lastUnverified?.()) unverified.add(texts.length);
           texts.push(text);
@@ -2988,6 +3008,7 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
           if (parseVerdict(texts[i]!) === "FLAG") break;
         }
         result.reviewerText = texts;
+        if (reasked.length) result.reasked = reasked;
         const unread = chunks.length - texts.length;
         // The loop stops at the first FLAG, so a FLAG is the last text; finding it by its verdict keeps that true to the texts.
         const flagAt = texts.findIndex((t) => parseVerdict(t) === "FLAG");
@@ -3052,6 +3073,8 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
               ? { layer: "reviewer", verdict: "stop", detail: `${input.reviewer.name} FLAG on part(s) ${parts} of ${chunks.length}${readNote}${note}${flagReason(texts[flagAt]!)}${unverifiedNote(unverified, flagAt)}` }
               : { layer: "reviewer", verdict: "pass", detail: `${input.reviewer.name} APPROVE on ${chunks.length} part(s)${note}` },
           );
+        // At the end: readers match the start of the detail.
+        if (reasked.length) layers[layers.length - 1]!.detail += `; part(s) ${reasked.join(", ")} re-asked: line 1 was neither APPROVE nor FLAG`;
       } catch (e) {
         layers.push({ layer: "reviewer", verdict: "error", detail: String(e) });
       }
