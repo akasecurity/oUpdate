@@ -257,6 +257,37 @@ export interface StaleKegResult {
   reported?: Set<string>;
 }
 
+/**
+ * Processes of other users running from a deleted keg: lsof run as one user lists no other user's maps (a GUI app's
+ * child started in another login, say), so `ps` names them by the keg path in their command line. Read-only: they are
+ * reported, never restarted. Run as root lsof already sees every process, so nothing is asked. A ps that fails is a log line.
+ */
+async function otherUsersStale(env: KegEnv, cellar: string, log: string[]): Promise<Map<string, string[]>> {
+  const found = new Map<string, string[]>();
+  if (env.uid === 0) return found;
+  const r = await env.exec(["ps", "-axww", "-o", "pid=,uid=,command="]);
+  if (r.rc !== 0) {
+    log.push(`  stale-keg: other users' processes not read (ps rc ${r.rc})`);
+    return found;
+  }
+  const prefix = `${cellar}/`;
+  for (const line of r.out.split("\n")) {
+    const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/);
+    if (!m || Number(m[2]) === env.uid) continue;
+    const cmd = m[3]!;
+    for (let i = cmd.indexOf(prefix); i >= 0; i = cmd.indexOf(prefix, i + 1)) {
+      const [pkg, ver] = cmd.slice(i + prefix.length).split(/[\s/]/);
+      if (!pkg || !ver) continue;
+      const keg = `${prefix}${pkg}/${ver}`;
+      if (await env.isDir(keg)) continue;
+      log.push(`  STALE KEG: ${pkg} — pid ${m[1]} (uid ${m[2]}) still running from ${ver}, which no longer exists; another user's process: not restarted here, restart it as that user`);
+      found.set(pkg, [...(found.get(pkg) ?? []), m[1]!]);
+      break;
+    }
+  }
+  return found;
+}
+
 export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKegResult> {
   const log: string[] = o.log ?? [];
   const c = await env.exec([o.brew, "--cellar"]);
@@ -280,6 +311,10 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     return { note, log, scanned: false, unresolved: unresolvedKegs, reported: reportedKegs };
   }
   const held = kegHolders(maps, cellar);
+  const others = await otherUsersStale(env, cellar, log);
+  const othersNote = others.size ? `STALE KEG: ${[...others].map(([p, pids]) => `${p}(another user's pid ${pids.join(" ")})`).join(" ")} still running from a deleted keg` : "";
+  /** Another user's stale process leads the note: the stuck tail (" [ ... ]") stays last. */
+  const fin = (r: StaleKegResult): StaleKegResult => (othersNote ? { ...r, note: r.note ? `${othersNote}; ${r.note}` : othersNote } : r);
   // A row from an earlier run clears only when this run saw everything: lsof answered completely and every keg a process
   // maps is still on disk (checked again here, just before the clear). A run that skipped, could not read or left alone
   // any holder keeps the lane as it was.
@@ -290,7 +325,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   };
   if (!held.length) {
     await clearLane();
-    return { note: "", log, unresolved: unresolvedKegs, reported: reportedKegs };
+    return fin({ note: "", log, unresolved: unresolvedKegs, reported: reportedKegs });
   }
 
   const stale: string[] = [];
@@ -886,10 +921,10 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
 
   if (!stale.length) {
     await clearLane();
-    return { note: "", log, unresolved: unresolvedKegs, reported: reportedKegs };
+    return fin({ note: "", log, unresolved: unresolvedKegs, reported: reportedKegs });
   }
   const handoffNote = handoffNotes.map((n) => n.text).join("; ");
-  if (o.dryRun) return { note: handoffNote, log, unresolved: unresolvedKegs, reported: reportedKegs };
+  if (o.dryRun) return fin({ note: handoffNote, log, unresolved: unresolvedKegs, reported: reportedKegs });
 
   // Verify rather than assume: a kickstart of the wrong label is a silent no-op.
   const again = await lsofMaps(env, o.lsof, log, strict);
@@ -897,7 +932,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     const failed = `STALE-KEG CHECK FAILED: lsof unusable on re-scan (${o.lsof})`;
     log.push(`  ${failed}`);
     // The handoff already happened: it stays in the note.
-    return { note: handoffNote ? `${failed}; ${handoffNote}` : failed, log, unresolved: unresolvedKegs, reported: reportedKegs };
+    return fin({ note: handoffNote ? `${failed}; ${handoffNote}` : failed, log, unresolved: unresolvedKegs, reported: reportedKegs });
   }
   const still: string[] = [];
   for (const h of kegHolders(again, cellar)) {
@@ -929,7 +964,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   const kept = handoffNotes.filter((n) => n.pkg === undefined || !resolved.includes(n.pkg)).map((n) => n.text).join("; ");
   if (kept) note = `${note ? `${note}; ` : ""}${kept}`;
   if (stuck.length) note = `${note} [${stuck.join(" ")} ]`;
-  return { note, log, unresolved: unresolvedKegs, reported: reportedKegs };
+  return fin({ note, log, unresolved: unresolvedKegs, reported: reportedKegs });
 }
 
 /**

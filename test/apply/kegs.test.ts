@@ -28,6 +28,8 @@ interface Fake {
   selfPid?: number;
   /** The pid `launchctl print <domain>/<label>` shows for every plist in plists (default "20"); null: none. */
   plistPid?: string | null;
+  /** The answer of the all-process listing `ps -axww -o pid=,uid=,command=` (default: rc 1). */
+  psAll?: string;
 }
 
 function fakeEnv(f: Fake) {
@@ -55,6 +57,7 @@ function fakeEnv(f: Fake) {
       if (typeof a === "number") return { rc: a, out: "", err: "" };
       return typeof a === "string" ? { rc: 0, out: a, err: "" } : { rc: 0, out: a.out, err: a.err };
     }
+    if (line === "ps -axww -o pid=,uid=,command=") return f.psAll === undefined ? { rc: 1, out: "", err: "" } : { rc: 0, out: f.psAll, err: "" };
     if (argv[0] === "ps") {
       const p = f.ps?.[argv[4]!] ?? {};
       const v = argv[2] === "comm=" ? p.comm : argv[2] === "command=" ? p.command : argv[2] === "uid=" ? (p.uid ?? "501") : p.ppid;
@@ -143,6 +146,36 @@ describe("lsofMaps bound", () => {
 });
 
 describe("staleKegCheck: detection", () => {
+  test("another user's process on a deleted keg (lsof cannot list it) is named in the note, never restarted", async () => {
+    // Fails on: staleKegCheck reading only lsof's maps, which list no process of another user: the note stayed empty.
+    const psAll = [
+      `  30   502 ${CELLAR}/svc/1.0_old/libexec/bin/python3 -m server --binary ${CELLAR}/svc/1.0_old/bin/svc`,
+      `  31   502 ${CELLAR}/svc/1.0_old/bin/svc serve-native /data/model`,
+      `  32   502 ${CELLAR}/kept/2.0/bin/kept`,
+      `  33   501 ${CELLAR}/mine/1.0_old/bin/mine`,
+      `  34   502 /usr/bin/true`,
+    ].join("\n");
+    const { env, calls } = fakeEnv({ lsof: [lsofLine("5", "/usr/lib/libSystem.B.dylib")], dirs: [`${CELLAR}/kept/2.0`], psAll });
+    const v = await staleKegCheck(env, opts().o);
+    expect(v.note).toBe("STALE KEG: svc(another user's pid 30 31) still running from a deleted keg");
+    expect(v.log).toContain("  STALE KEG: svc — pid 30 (uid 502) still running from 1.0_old, which no longer exists; another user's process: not restarted here, restart it as that user");
+    expect(calls.some((c) => c.includes("kickstart"))).toBe(false);
+  });
+  test("another user's stale process comes before the lsof note, so a stuck tail stays last", async () => {
+    const { env } = fakeEnv({
+      lsof: [lsofLine("10", `${CELLAR}/fakepkg/1.0_old/bin/python`)],
+      ps: { "10": { comm: "python", command: "python x" } },
+      psAll: `  30   502 ${CELLAR}/svc/1.0_old/bin/svc`,
+    });
+    const v = await staleKegCheck(env, opts().o);
+    expect(v.note).toMatch(/^STALE KEG: svc\(another user's pid 30\) still running from a deleted keg; STALE KEG: fakepkg/);
+  });
+  test("run as root, lsof already sees every user: no all-process listing", async () => {
+    const { env, calls } = fakeEnv({ lsof: [lsofLine("5", "/usr/lib/libSystem.B.dylib")], psAll: `  30   502 ${CELLAR}/svc/1.0_old/bin/svc` });
+    const v = await staleKegCheck({ ...env, uid: 0 }, opts().o);
+    expect(v.note).toBe("");
+    expect(calls).not.toContain("ps -axww -o pid=,uid=,command=");
+  });
   test("a stale keg is found and logged", async () => {
     const { env } = fakeEnv({ lsof: [lsofLine("10", `${CELLAR}/fakepkg/1.0_old/bin/python`)], ps: { "10": { comm: "python", command: "python x", ppid: "99" } } });
     const v = await staleKegCheck(env, opts().o);
