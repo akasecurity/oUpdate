@@ -101,7 +101,8 @@
   "test/targets/pins-leg.test.ts",
   "test/targets/pins-oci.test.ts",
   "test/targets/summary.test.ts",
-  "test/verdict-store.test.ts"
+  "test/verdict-store.test.ts",
+  "test/review-reask.test.ts"
  ],
  "2": [
   "eval/limits/npm-transitive.test.ts",
