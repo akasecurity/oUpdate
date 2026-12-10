@@ -15,6 +15,10 @@
 //
 // An owner with an argv restart (argv[0] absolute) is restarted by running that argv instead of launchctl
 // (a host where only a narrow root helper may restart it); its FAILED note names the same argv.
+// An owner with a command glob (no launchd label: a process launchd adopted, ppid 1, with no plist) is matched by its command line and
+// restarted by its argv only. Its job is named by the glob, one per stale pid (target command/<pid>/<glob>): idle is waited for on the
+// pid, that pid is read again (ended, changed or off the deleted keg: nothing to restart; ps unreadable: held, never restarted), and
+// health is the pid gone from the deleted keg (ended, or no longer mapping it) and the health URL 200 when set.
 // An owner with restart {bootstrap: plist} is restarted by `launchctl bootout` then `launchctl
 // bootstrap <domain> <plist>` instead (its FAILED note says "bootstrap again"); healthWithinSec
 // replaces the 60 s health window.
@@ -35,8 +39,13 @@ import { LOG_ONLY, stillRunningAfterTimeout, type Exec } from "./exec.ts";
 import { kegHolders } from "./holders.ts";
 
 export interface StaleOwner {
-  /** A launchd label glob: `*` any run of characters, `?` one. */
-  match: string;
+  /** A launchd label glob: `*` any run of characters, `?` one. An entry has this or `command`. */
+  match?: string;
+  /**
+   * A glob of a whole command line (`ps -o command=`), for a process launchd adopted (ppid 1) that has no label or plist:
+   * restarted only by its `restart` argv. An entry has this or `match`.
+   */
+  command?: string;
   /** Exits 0 when the job is idle; argv[0] absolute. */
   probe?: string[];
   /** Must answer 200 after the restart. */
@@ -82,16 +91,24 @@ export const queuedReadable = (q: unknown): q is QueuedOwner => {
   if (typeof q !== "object" || q === null || Array.isArray(q)) return false;
   const o = q as Record<string, unknown>;
   if (!nonEmpty(o.label) || !nonEmpty(o.target) || !nonEmpty(o.pid) || !nonEmpty(o.keg)) return false;
-  const domain = o.target.match(/^(system|gui\/\d+)\//)?.[1];
-  if (domain === undefined || o.target !== `${domain}/${o.label}`) return false;
+  // A command job (an orphan's, by its staleOwners command glob): named by the glob, restarted by an argv only.
+  if (o.command !== undefined) {
+    if (!nonEmpty(o.command) || o.label !== o.command || o.target !== `command/${o.pid}/${o.command}` || !(o.restart === undefined || isRestartArgv(o.restart))) return false;
+  } else {
+    const domain = o.target.match(/^(system|gui\/\d+)\//)?.[1];
+    if (domain === undefined || o.target !== `${domain}/${o.label}`) return false;
+  }
   if (o.probe !== undefined && !(Array.isArray(o.probe) && o.probe.length > 0 && o.probe.every(nonEmpty))) return false;
   return optString(o.health) && optString(o.expect) && restartReadable(o.restart) && optPositive(o.restartTimeoutSec) && optPositive(o.healthWithinSec) && optBool(o.named) && optBool(o.required);
 };
 
 export interface QueuedOwner {
+  /** The launchd label; a command job's: its glob. */
   label: string;
-  /** system/<label> or gui/<uid>/<label>. */
+  /** system/<label> or gui/<uid>/<label>; a command job's: command/<pid>/<glob>. */
   target: string;
+  /** A command job: the staleOwners command glob its stale pid matched (no launchd label). */
+  command?: string;
   /** The stale pid seen by the run. */
   pid: string;
   /** The deleted keg directory it ran from. */
@@ -119,9 +136,14 @@ export interface QueuedOwner {
 
 const globRe = (g: string) => new RegExp(`^${[...g].map((c) => (c === "*" ? ".*" : c === "?" ? "." : c.replace(/[\\^$.|+()[\]{}]/g, "\\$&"))).join("")}$`);
 
-/** The first owner whose glob matches the whole label. */
+/** The first owner whose label glob matches the whole label. */
 export function matchOwner(owners: readonly StaleOwner[] | undefined, label: string): StaleOwner | undefined {
-  return owners?.find((o) => globRe(o.match).test(label));
+  return owners?.find((o) => o.match !== undefined && globRe(o.match).test(label));
+}
+
+/** The first owner whose command glob matches the whole command line. */
+export function matchCommand(owners: readonly StaleOwner[] | undefined, command: string): StaleOwner | undefined {
+  return command === "" ? undefined : owners?.find((o) => o.command !== undefined && globRe(o.command).test(command));
 }
 
 export const ownerDir = (stateDir: string) => join(stateDir, "owner-restarts");
@@ -335,6 +357,8 @@ export interface OwnerWaiterOptions {
   staleOwners?: readonly StaleOwner[];
   /** A release check's inline restart: an owner no entry matches, not named, keeps the job as recorded (never dropped mid-check). */
   keepUnmatched?: boolean;
+  /** The uid a command job's pid must still run as right before its restart (default this process's: the run that queued it runs as the same user). */
+  uid?: number;
 }
 
 const BUSY_BOUND_MS = 2 * 60 * 60_000;
@@ -444,6 +468,7 @@ export interface OwnerJobResult {
  * (which restart their formula's owner inline, so their check runs after it).
  */
 export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
+  const uid = o.uid ?? process.getuid?.() ?? -1;
   /**
    * The job as the config names it now: with o.staleOwners, every owner field (probe, health, restart, healthWithinSec,
    * restartTimeoutSec) comes from the entry matching the label, never from a queue file or an older record; label,
@@ -456,7 +481,8 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
   const derive = (q: QueuedOwner): QueuedOwner | undefined => {
     if (!o.staleOwners) return q;
     const { probe: _p, health: _h, restart: _r, healthWithinSec: _w, restartTimeoutSec: _t, ...base } = q;
-    const owner = matchOwner(o.staleOwners, q.label);
+    // A command job: the entry with the same glob now, else not tried (never a recorded argv).
+    const owner = q.command !== undefined ? o.staleOwners.find((e) => e.command === q.command) : matchOwner(o.staleOwners, q.label);
     // No entry: a named owner is kickstarted; another owner of a release check keeps its recorded launchctl method (as on
     // main), an argv never taken from a record; a queued stale job is not tried.
     if (!owner) {
@@ -528,6 +554,8 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
   };
   /** The restart itself, argv arrays only (sudo -n in the system domain). Returns the reason when it failed. */
   const restartJob = async (q: QueuedOwner): Promise<string | undefined> => {
+    // A command job has no launchd job to kickstart: only its argv restarts it.
+    if (q.command !== undefined && !Array.isArray(q.restart)) return "no restart argv";
     // An argv restart runs as given (its own sudo, if any), in place of launchctl.
     if (Array.isArray(q.restart)) {
       const r = await env.exec(q.restart, { timeoutMs: q.restartTimeoutSec !== undefined ? q.restartTimeoutSec * 1000 : (o.restartTimeoutMs ?? 120_000), ...LOG_ONLY });
@@ -581,6 +609,7 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     if (!q) return { kind: "skipped", line: `not tried: ${shown(queued.label)} (no longer in staleOwners)` };
     // ignoreFailed: a release check restarts its owner even when an earlier restart of it failed.
     if (!hooks.ignoreFailed && failedHas(failedLabels(await env.readFile(f.failed)), q.label)) return { kind: "skipped", line: `not tried: ${shown(q.label)} (an earlier restart of it failed)` };
+    if (q.command !== undefined) return commandJob(q, hooks);
     const first = await print(q.target);
     if (!first?.pid) return { kind: "not-running", line: `held: ${shown(q.label)} not running` };
     if (!q.required && first.pid !== q.pid && (await onDeletedKeg(first.pid, q.keg, false, q.expect)) === false) return { kind: "already", line: `already on the new keg: ${shown(q.label)}` };
@@ -598,7 +627,65 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
       pid = again.pid;
     }
     await hooks.restarting?.(plist);
-    const why = (await restartJob(q)) ?? (await health(q, pid));
+    return finish(q, (await restartJob(q)) ?? (await health(q, pid)), plist);
+  };
+  /**
+   * The stale pid read again: "matches" (its command line still matches the job's glob), "gone" (it ended: ps exits 1 with
+   * nothing, or it now runs something else) or "unknown" (ps failed, timed out or printed nothing on success: never read as gone).
+   */
+  const stillMatches = async (q: QueuedOwner, pid: string): Promise<"matches" | "gone" | "unknown"> => {
+    const r = await env.exec(["ps", "-o", "command=", "-p", pid]);
+    if (r.timedOut || r.truncated) return "unknown";
+    if (r.rc === 1 && r.out.trim() === "") return "gone";
+    const cmd = r.rc === 0 ? (r.out.split("\n")[0] ?? "").trim() : "";
+    if (cmd === "") return "unknown";
+    return matchCommand([{ command: q.command! }], cmd) ? "matches" : "gone";
+  };
+  /** A command job's health: the stale pid off the deleted keg (ended, or no longer mapping it) and the health URL 200 when set. */
+  const commandHealth = async (q: QueuedOwner, pid: string): Promise<string | undefined> => {
+    const start = env.now();
+    let why = `pid ${pid} still maps a deleted keg`;
+    for (;;) {
+      const seen = await stillMatches(q, pid);
+      const off = seen === "gone" || (seen === "matches" && (await onDeletedKeg(pid, q.keg)) === false);
+      if (off) {
+        const url = q.health ? await env.httpStatus(q.health) : 200;
+        if (url === 200) return undefined;
+        why = `health ${shown(q.health ?? "")} answered ${url || "nothing"}`;
+      } else if (seen === "unknown") why = `ps could not read pid ${pid}`;
+      if (env.now() - start >= (q.healthWithinSec ? q.healthWithinSec * 1000 : healthMs)) return why;
+      await env.sleep(pollMs);
+    }
+  };
+  /** A command job: its stale pid (no launchd job) waited on until idle, then its argv run, then health (see commandHealth). */
+  const commandJob = async (q: QueuedOwner, hooks: { restarting?: (plist: string | undefined) => Promise<void> }): Promise<OwnerJobResult> => {
+    const gone = { kind: "not-running" as const, line: `no longer running: ${shown(q.label)} (pid ${q.pid})` };
+    const already = { kind: "already" as const, line: `already on the new keg: ${shown(q.label)} (pid ${q.pid})` };
+    const unread = { kind: "busy" as const, line: `held: ${shown(q.label)} pid ${q.pid} could not be read (ps failed) — not restarted` };
+    const unmapped = { kind: "busy" as const, line: `held: ${shown(q.label)} pid ${q.pid} maps could not be read (lsof failed) — not restarted` };
+    const otherUser = { kind: "not-running" as const, line: `no longer this user's: ${shown(q.label)} (pid ${q.pid} runs as another uid) — not restarted` };
+    // Read again right before the restart: ended, changed, unreadable, another user's or already off the deleted keg is never restarted.
+    const check = async () => {
+      const seen = await stillMatches(q, q.pid);
+      if (seen !== "matches") return seen === "gone" ? gone : unread;
+      const u = await env.exec(["ps", "-o", "uid=", "-p", q.pid]);
+      if (u.rc !== 0 || u.timedOut || u.truncated || u.out.trim() === "") return unread;
+      if (u.out.trim() !== String(uid)) return otherUser;
+      const on = await onDeletedKeg(q.pid, q.keg);
+      if (on === undefined) return unmapped;
+      return on === false ? already : undefined;
+    };
+    const before = await check();
+    if (before) return before;
+    env.log(`${shown(q.label)}: waiting for idle (pid ${q.pid})`);
+    if (!(await waitIdle(q, q.pid))) return { kind: "busy", line: `held: busy ${shown(q.label)} (busy past ${Math.round(bound / 60_000)} min)` };
+    const after = await check();
+    if (after) return after;
+    await hooks.restarting?.(undefined);
+    return finish(q, (await restartJob(q)) ?? (await commandHealth(q, q.pid)), undefined);
+  };
+  /** The job's result from why its restart or health failed (undefined: restarted). A failed job's label is marked failed. */
+  const finish = async (q: QueuedOwner, why: string | undefined, plist: string | undefined): Promise<OwnerJobResult> => {
     if (why === undefined) return { kind: "restarted", line: `restarted ${shown(q.label)}` };
     await markFailed(q.label);
     // A restart that outlived its bound (a root helper that ignored SIGTERM, which oupdate cannot signal) may still finish: held, not a plain failure.

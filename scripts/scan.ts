@@ -2,8 +2,23 @@
 // CGNAT addresses, non-reserved emails, and an operator deny list read from
 // OUPDATE_SCAN_DENY (a file outside the repo, one word per line). It is a
 // floor of known patterns, not proof.
+//
+// Known findings (test fixtures that must hold such a value) sit in
+// scripts/scan-baseline.json, keyed by file, rule and lineHash of the line's
+// text, never the line number, so an edit elsewhere in the file keeps the key.
+// One entry covers one finding. A finding in the baseline does not fail the
+// scan; one that is not fails it and prints the entry that would cover it. An
+// entry that matches nothing is reported for pruning and does not fail.
 
 import { readFileSync, existsSync } from "node:fs";
+
+export interface BaselineEntry {
+  file: string;
+  rule: string;
+  hash: string;
+}
+
+export const BASELINE_FILE = "scripts/scan-baseline.json";
 
 export interface Finding {
   file: string;
@@ -39,6 +54,40 @@ export function scanText(file: string, text: string, deny: string[] = []): Findi
   return out;
 }
 
+// sha256 of the line text, first 16 hex characters: the baseline never holds the text itself.
+export function lineHash(line: string): string {
+  return new Bun.CryptoHasher("sha256").update(line).digest("hex").slice(0, 16);
+}
+
+// Split findings into those an entry covers and new ones; entries left over are stale.
+export function applyBaseline(
+  findings: (Finding & { hash: string })[],
+  baseline: BaselineEntry[],
+): { known: (Finding & { hash: string })[]; fresh: (Finding & { hash: string })[]; stale: BaselineEntry[] } {
+  const keyOf = (e: BaselineEntry) => `${e.file}\0${e.rule}\0${e.hash}`;
+  const left = new Map<string, BaselineEntry[]>();
+  for (const e of baseline) left.set(keyOf(e), [...(left.get(keyOf(e)) ?? []), e]);
+  const known: (Finding & { hash: string })[] = [];
+  const fresh: (Finding & { hash: string })[] = [];
+  for (const f of findings) {
+    const pool = left.get(keyOf(f));
+    if (pool?.length) {
+      pool.pop();
+      known.push(f);
+    } else fresh.push(f);
+  }
+  return { known, fresh, stale: [...left.values()].flat() };
+}
+
+function readBaseline(path: string): BaselineEntry[] {
+  if (!existsSync(path)) return [];
+  const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
+  const list = (raw as { findings?: unknown } | null)?.findings;
+  if (!Array.isArray(list) || !list.every((e) => typeof e?.file === "string" && typeof e?.rule === "string" && typeof e?.hash === "string"))
+    throw new Error(`${path}: expected {"findings": [{"file", "rule", "hash"}, ...]}`);
+  return list.map((e) => ({ file: e.file, rule: e.rule, hash: e.hash }));
+}
+
 if (import.meta.main) {
   const files = new TextDecoder()
     .decode(Bun.spawnSync(["git", "ls-files", "-z"]).stdout)
@@ -50,8 +99,24 @@ if (import.meta.main) {
     console.error(`scan: OUPDATE_SCAN_DENY=${denyFile} is missing or empty`);
     process.exit(2);
   }
-  const findings = files.flatMap((f) => (existsSync(f) ? scanText(f, readFileSync(f, "utf8"), deny) : []));
-  for (const f of findings) console.log(`${f.file}:${f.line} ${f.rule}`);
-  console.log(`scan: ${files.length} files, ${findings.length} findings${deny.length ? `, deny list ${deny.length} words` : ", no deny list"}`);
-  process.exit(findings.length ? 1 : 0);
+  let baseline: BaselineEntry[];
+  try {
+    baseline = readBaseline(BASELINE_FILE);
+  } catch (e) {
+    console.error(`scan: ${e instanceof Error ? e.message : String(e)}`);
+    process.exit(2);
+  }
+  const findings = files.flatMap((f) => {
+    if (!existsSync(f)) return [];
+    const text = readFileSync(f, "utf8");
+    const lines = text.split("\n");
+    return scanText(f, text, deny).map((x) => ({ ...x, hash: lineHash(lines[x.line - 1]!) }));
+  });
+  const { known, fresh, stale } = applyBaseline(findings, baseline);
+  for (const f of fresh) console.log(`${f.file}:${f.line} ${f.rule} ${f.hash} (not in baseline)`);
+  for (const e of stale) console.log(`stale baseline entry: ${e.file} ${e.rule} ${e.hash} (matches nothing; prune it)`);
+  console.log(
+    `scan: ${files.length} files, ${findings.length} findings, ${known.length} in baseline${deny.length ? `, deny list ${deny.length} words` : ", no deny list"}`,
+  );
+  process.exit(fresh.length ? 1 : 0);
 }

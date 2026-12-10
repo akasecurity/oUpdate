@@ -561,7 +561,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     if (b.noBrew) return;
     const l = await linkageCheck(kegEnv, { brew: cfg.brew, host, logFile: cfg.logFile, notify, log });
     // Reinstall what the check names (never a pinned or held formula), then test those names again; the note says what is left.
-    b.linkageNote = await linkageRepair(rt, l.bad, l.note);
+    // A formula that only links a library it does not declare is named after it: a note, never a failure or a reinstall.
+    b.linkageNote = [await linkageRepair(rt, l.bad, l.note), l.undeclared].filter(Boolean).join("; ");
   });
   await step("brew", "runtime restarts", () => runtimeRestartStep(rt));
   await step("brew", "firewall allow", async () => {

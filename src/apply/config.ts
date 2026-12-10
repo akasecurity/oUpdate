@@ -11,6 +11,7 @@ import type { AppBundle } from "./appbundle.ts";
 import { RESTART_ARGV_MAX, type StaleOwner } from "./owner-waiter.ts";
 import { DEFAULT_CANARY_ORDER, DEFAULT_RISKY_KEEP_PREVIOUS, verifyPeers } from "./tailscale-sweep.ts";
 import { DEFAULT_STALE_IMAGE_DAYS, type ContainersConfig } from "./containers.ts";
+import { IMAGE_DIGEST, SERVICE_NAME, type ServiceConfig } from "./compose-local.ts";
 import { DEFAULT_FRESHNESS, type FreshnessConfig } from "./freshness.ts";
 import { parseFirewallAllow, type FirewallAllow } from "./firewall.ts";
 import { validateReviewerSpec, type ReviewerSpec } from "../adapters/reviewer/spec.ts";
@@ -148,7 +149,8 @@ export interface ApplyConfig {
   labelRestart?: LabelRestart;
   /**
    * The containers lane of the summary (containers.ts): a compose project whose images older than staleImageDays are named STALE. Report-only.
-   * An object so a later key (a per-service policy) adds to it; an unknown key is an error today. Absent: no lane.
+   * `services` gives a service a policy (compose-local.ts): auto (pulled, reviewed, started), pinned (never moves), report (the default).
+   * An unknown key is an error. Absent: no lane.
    */
   containers?: ContainersConfig;
   /**
@@ -312,7 +314,7 @@ function appBundle(v: unknown, i: number): AppBundle {
   return { name, app, repo, asset, ...(restart ? { restart } : {}) };
 }
 
-const OWNER_KEYS = ["match", "probe", "health", "restart", "healthWithinSec", "restartTimeoutSec"];
+const OWNER_KEYS = ["match", "command", "probe", "health", "restart", "healthWithinSec", "restartTimeoutSec"];
 
 /** An argv entry the config takes: a non-empty string with no NUL, at most ARG_MAX characters (refused at load, never failed at run). */
 const ARG_MAX = 4096;
@@ -323,7 +325,12 @@ function staleOwner(v: unknown, i: number): StaleOwner {
   if (!isObj(v)) throw new Error(`${where} must be an object`);
   for (const k of Object.keys(v)) if (!OWNER_KEYS.includes(k)) throw new Error(`${where}: unknown key ${k}`);
   const match = str(v, "match", where);
-  if (!match) throw new Error(`${where}.match is required`);
+  const command = str(v, "command", where);
+  if (match !== undefined && command !== undefined) throw new Error(`${where}: match and command cannot both be set (one entry matches a launchd label or a command line)`);
+  if (command === undefined && !match) throw new Error(`${where}.match is required`);
+  if (command !== undefined && !command.trim()) throw new Error(`${where}.command must be a non-empty glob of a command line`);
+  // The glob's first word is the executable's whole literal absolute path (no wildcard in it): "/opt/*" or a bare `*` would match another program's orphan and run this entry's argv for it.
+  if (command !== undefined && !/^\/[^*?[\]\s]*[^/*?[\]\s](\s|$)/.test(command)) throw new Error(`${where}.command must start with the executable's whole absolute path, no wildcard in it (e.g. "/opt/homebrew/bin/x *")`);
   const probe = list(v, "probe", where, true);
   if (probe && !isAbsolute(probe[0]!)) throw new Error(`${where}.probe[0] must be an absolute path`);
   const health = str(v, "health", where);
@@ -334,11 +341,13 @@ function staleOwner(v: unknown, i: number): StaleOwner {
   else if (isObj(r) && Object.keys(r).length === 1 && typeof r.bootstrap === "string" && isAbsolute(r.bootstrap)) restart = { bootstrap: r.bootstrap };
   else if (Array.isArray(r) && r.length > 0 && r.length <= RESTART_ARGV_MAX && r.every(argWord) && isAbsolute(r[0] as string)) restart = [...(r as string[])];
   else if (r !== undefined) throw new Error(`${where}.restart must be "kickstart", {"bootstrap": "<absolute plist path>"} or an argv of at most ${RESTART_ARGV_MAX} entries, non-empty strings (no NUL, at most ${ARG_MAX} characters each) whose first entry is an absolute path`);
+  // A command entry has no launchd job to kickstart or bootstrap: its restart is an argv, always.
+  if (command !== undefined && !Array.isArray(restart)) throw new Error(`${where}.restart is required with command: an argv whose first entry is an absolute path`);
   const healthWithinSec = posInt(v, "healthWithinSec", where);
   // A timer takes at most 2^31-1 ms: a longer bound would fire at once.
   const restartTimeoutSec = posInt(v, "restartTimeoutSec", where, 2147483);
   return {
-    match, ...(probe ? { probe: [...probe] } : {}), ...(health ? { health } : {}), ...(restart ? { restart } : {}), ...(healthWithinSec ? { healthWithinSec } : {}),
+    ...(command !== undefined ? { command } : { match }), ...(probe ? { probe: [...probe] } : {}), ...(health ? { health } : {}), ...(restart ? { restart } : {}), ...(healthWithinSec ? { healthWithinSec } : {}),
     ...(restartTimeoutSec ? { restartTimeoutSec } : {}),
   };
 }
@@ -514,11 +523,29 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     const cw = `${w}.containers`;
     const c = a.containers;
     if (!isObj(c)) throw new Error(`${cw} must be an object`);
-    for (const k of Object.keys(c)) if (k !== "composeDir" && k !== "staleImageDays") throw new Error(`${cw}: unknown key ${k}`);
+    for (const k of Object.keys(c)) if (k !== "composeDir" && k !== "staleImageDays" && k !== "services") throw new Error(`${cw}: unknown key ${k}`);
     const composeDir = path(c, "composeDir", cw);
     if (!composeDir) throw new Error(`${cw}.composeDir is required`);
     if (c.staleImageDays !== undefined && (typeof c.staleImageDays !== "number" || !Number.isInteger(c.staleImageDays) || c.staleImageDays < 0)) throw new Error(`${cw}.staleImageDays must be a non-negative integer (0 turns the lane off)`);
-    containers = { composeDir, staleImageDays: (c.staleImageDays as number | undefined) ?? DEFAULT_STALE_IMAGE_DAYS };
+    let services: Record<string, ServiceConfig> | undefined;
+    if (c.services !== undefined) {
+      const sw = `${cw}.services`;
+      if (!isObj(c.services)) throw new Error(`${sw} must be an object`);
+      services = {};
+      for (const [name, v] of Object.entries(c.services)) {
+        const nw = `${sw}[${JSON.stringify(name)}]`;
+        if (!SERVICE_NAME.test(name)) throw new Error(`${nw}: not a compose service name`);
+        if (!isObj(v)) throw new Error(`${nw} must be an object`);
+        for (const k of Object.keys(v)) if (k !== "policy" && k !== "pin") throw new Error(`${nw}: unknown key ${k}`);
+        if (v.policy !== "auto" && v.policy !== "report" && v.policy !== "pinned") throw new Error(`${nw}.policy must be auto, report or pinned`);
+        if (v.pin !== undefined) {
+          if (v.policy !== "pinned") throw new Error(`${nw}.pin is only for policy pinned`);
+          if (typeof v.pin !== "string" || !IMAGE_DIGEST.test(v.pin)) throw new Error(`${nw}.pin must be an image digest sha256:<64 hex>`);
+        }
+        services[name] = { policy: v.policy, ...(v.pin !== undefined ? { pin: v.pin as string } : {}) };
+      }
+    }
+    containers = { composeDir, staleImageDays: (c.staleImageDays as number | undefined) ?? DEFAULT_STALE_IMAGE_DAYS, ...(services ? { services } : {}) };
   }
   let freshness: FreshnessConfig | undefined;
   if (a.freshness !== undefined) {
