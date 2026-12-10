@@ -32,8 +32,22 @@ describe("parseApplyConfig", () => {
     expect(bad({ composeDir: "rel/dir" })).toThrow("must be an absolute path");
     expect(bad({ composeDir: "/srv.test/c", staleImageDays: -1 })).toThrow("staleImageDays must be a non-negative integer");
     expect(bad({ composeDir: "/srv.test/c", staleImageDays: 1.5 })).toThrow("staleImageDays must be a non-negative integer");
-    expect(bad({ composeDir: "/srv.test/c", services: {} })).toThrow("apply.containers: unknown key services");
+    expect(bad({ composeDir: "/srv.test/c", perService: {} })).toThrow("apply.containers: unknown key perService");
     expect(bad("/srv.test/c")).toThrow("apply.containers must be an object");
+  });
+  test("containers.services: a policy per service (auto, report, pinned), pin only for pinned and only a digest", () => {
+    // Fails on: the services parse in parseApplyConfig (config.ts): on main the key was "apply.containers: unknown key services".
+    const pin = `sha256:${"e".repeat(64)}`;
+    const services = { web: { policy: "auto" }, db: { policy: "pinned", pin }, cache: { policy: "pinned" }, log: { policy: "report" } } as const;
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test", containers: { composeDir: "/srv.test/compose", services } }), "hosta").containers).toEqual({ composeDir: "/srv.test/compose", staleImageDays: 21, services });
+    const bad = (s: unknown) => () => parseApplyConfig(cfg({ stateDir: "/state.test", containers: { composeDir: "/srv.test/c", services: s } }), "hosta");
+    expect(bad([])).toThrow("apply.containers.services must be an object");
+    expect(bad({ web: { policy: "latest" } })).toThrow('apply.containers.services["web"].policy must be auto, report or pinned');
+    expect(bad({ web: {} })).toThrow("policy must be auto, report or pinned");
+    expect(bad({ "-web": { policy: "auto" } })).toThrow("not a compose service name");
+    expect(bad({ web: { policy: "auto", pin } })).toThrow("pin is only for policy pinned");
+    expect(bad({ web: { policy: "pinned", pin: "1.4.0" } })).toThrow("pin must be an image digest");
+    expect(bad({ web: { policy: "auto", restart: true } })).toThrow('apply.containers.services["web"]: unknown key restart');
   });
   test("claudeCode: the native binary's absolute path", () => {
     expect(parseApplyConfig(cfg({ stateDir: "/state.test", claudeCode: "/opt.test/bin/claude" }), "hosta").claudeCode).toBe("/opt.test/bin/claude");

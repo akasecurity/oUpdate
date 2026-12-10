@@ -3,12 +3,15 @@
 // pulled, started, stopped or pruned, and the lane never changes the run's exit code.
 
 import type { Exec } from "./exec.ts";
+import type { ServiceConfig } from "./compose-local.ts";
 
 export interface ContainersConfig {
   /** The directory of the compose project (absolute); the lane reads `docker compose config --images` there. */
   composeDir: string;
   /** An image older than this many days is STALE (default 21; 0 turns the lane off). */
   staleImageDays: number;
+  /** Per-service update policy (compose-local.ts); a service not listed is "report": nothing pulled or started. */
+  services?: Record<string, ServiceConfig>;
 }
 
 export const DEFAULT_STALE_IMAGE_DAYS = 21;

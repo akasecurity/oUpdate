@@ -865,6 +865,59 @@ describe("slice 7 review", () => {
     expect(r.log.some((l) => /phase (brew|npm) FAILED/.test(l))).toBe(false);
     expect(r.brew).not.toContain("FAILED");
   });
+  const composeAnswers = (up: number) => {
+    const ref = "registry.example/team/app-a:1.4.0";
+    const [was, now] = [`sha256:${"a".repeat(64)}`, `sha256:${"b".repeat(64)}`];
+    const hist = (v: string) => ({ rc: 0, out: `${JSON.stringify("/bin/sh -c #(nop) ADD file:base in /")}\n${JSON.stringify(`RUN apk add app=${v}`)}\n` });
+    // Once up has run, the container runs the pulled image (getters, as the fixture reads an answer more than once).
+    let started = false;
+    return {
+      was, now,
+      answers: {
+        "docker compose version": { rc: 0, out: "" },
+        "docker compose config --format json": { rc: 0, out: JSON.stringify({ services: { web: { image: ref }, db: { image: "registry.example/team/app-b:2.0" } } }) },
+        "docker compose ps -q web": { rc: 0, out: "0123456789ab\n" },
+        get "docker inspect --format {{.Image}} 0123456789ab"() {
+          return { rc: 0, out: `${started ? now : was}\n` };
+        },
+        "docker compose pull --quiet web": { rc: 0, out: "" },
+        [`docker image inspect --format {{.Id}} ${ref}`]: { rc: 0, out: `${now}\n` },
+        [`docker image inspect --format {{json .Config.Entrypoint}} ${was}`]: { rc: 0, out: "null\n" },
+        [`docker image inspect --format {{json .Config.Cmd}} ${was}`]: { rc: 0, out: "null\n" },
+        [`docker image inspect --format {{json .Config.Entrypoint}} ${now}`]: { rc: 0, out: "null\n" },
+        [`docker image inspect --format {{json .Config.Cmd}} ${now}`]: { rc: 0, out: "null\n" },
+        [`docker history --no-trunc --format {{json .CreatedBy}} ${was}`]: hist("1.3"),
+        [`docker history --no-trunc --format {{json .CreatedBy}} ${now}`]: hist("1.4"),
+        get "docker compose up -d --no-deps --pull never web"() {
+          started = up === 0;
+          return { rc: up, out: "" };
+        },
+      },
+    };
+  };
+  const composeCfg = { containers: { composeDir: "/srv.test/compose", staleImageDays: 0, services: { web: { policy: "auto" as const } } } };
+  test("compose step: an auto service with a new approved image is pulled and started alone; rc stays 0 (moved control)", async () => {
+    // Fails on: the compose step in finishRun (run-steps.ts): on main the host flow ran no compose leg, so nothing was pulled or started.
+    const { answers } = composeAnswers(0);
+    const r = await run({ answers }, { cfg: composeCfg });
+    expect(r.summary.at(-1)).toBe("  containers: updated service web (registry.example/team/app-a:1.4.0)");
+    expect(r.calls.filter((c) => /^docker compose (pull|up)\b/.test(c))).toEqual(["docker compose pull --quiet web", "docker compose up -d --no-deps --pull never web"]);
+    expect(r.rc).toBe(0);
+  });
+  test("compose step: a failed up -d after a pull is rc 1 and a compose:<service> failed token, naming both image ids", async () => {
+    // Fails on: composeFailed in the rc of finishRun (run-steps.ts): a service left down by a failed start kept rc 0.
+    const { answers, was, now } = composeAnswers(1);
+    const r = await run({ answers }, { cfg: composeCfg });
+    expect(r.summary.at(-1)).toBe(`  containers: FAILED: service web up -d after pull, was ${was}, pulled ${now}`);
+    expect(r.rc).toBe(1);
+    expect(JSON.parse(r.files.get("/state.test/last-run.json")!).failed).toEqual(["compose:web"]);
+  });
+  test("compose step: a dry run pulls and starts nothing", async () => {
+    const { answers } = composeAnswers(0);
+    const r = await run({ answers }, { cfg: composeCfg, dryRun: true });
+    expect(r.summary.at(-1)).toBe("  containers: dry run: would pull service web");
+    expect(r.calls.filter((c) => /^docker compose (pull|up)\b/.test(c))).toEqual([]);
+  });
   test("reviewer health: a reviewer that cannot answer is one loud summary row, the log and the notice; the run still goes on and rc is unchanged", async () => {
     // Fails on: the health check call at the start of runApply (run.ts): the summary had no reviewer row, so a retired model held reviews silently.
     const want = "model example-model unavailable (404): reviews will hold; fix the reviewer config";
