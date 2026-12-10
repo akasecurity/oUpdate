@@ -161,6 +161,7 @@
   "test/install-closure-path-wall.test.ts",
   "test/install-closure-regexquote.test.ts",
   "test/install-closure-scan-cost.test.ts",
+  "test/install-closure-shell-bodies.test.ts",
   "test/install-closure-stages.test.ts",
   "test/install-closure-strict-terminators.test.ts",
   "test/install-closure-template.test.ts",
