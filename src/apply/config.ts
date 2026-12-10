@@ -13,6 +13,7 @@ import { DEFAULT_CANARY_ORDER, DEFAULT_RISKY_KEEP_PREVIOUS, verifyPeers } from "
 import { DEFAULT_STALE_IMAGE_DAYS, type ContainersConfig } from "./containers.ts";
 import { IMAGE_DIGEST, SERVICE_NAME, type ServiceConfig } from "./compose-local.ts";
 import { DEFAULT_FRESHNESS, type FreshnessConfig } from "./freshness.ts";
+import type { ClaudePluginsConfig } from "./claude-plugins.ts";
 import { parseFirewallAllow, type FirewallAllow } from "./firewall.ts";
 import { validateReviewerSpec, type ReviewerSpec } from "../adapters/reviewer/spec.ts";
 
@@ -158,6 +159,11 @@ export interface ApplyConfig {
    * maxDaysSinceRun days old, is a FRESHNESS line at the top of the digest. Defaults 3 and 2. Always present once parsed.
    */
   freshness?: FreshnessConfig;
+  /**
+   * The Claude Code plugins lane (claude-plugins.ts): per profile (a Claude Code config dir), each installed plugin against its
+   * marketplace; own marketplaces update, others after a review of the plugin's file diff. Absent: no lane.
+   */
+  claudePlugins?: ClaudePluginsConfig;
   /** A stale-keg label not in labelRestart: "kickstart" (the default) restarts it, "report" only names it. */
   staleKegUnlisted?: "kickstart" | "report";
   /**
@@ -228,7 +234,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "timeoutMs", "upgradeTimeoutMs", "npmRegistry", "firewallAllow", "caps",
+  "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "claudePlugins", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "timeoutMs", "upgradeTimeoutMs", "npmRegistry", "firewallAllow", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
 
@@ -556,6 +562,24 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     for (const k of ["maxDaysBehind", "maxDaysSinceRun"] as const) if (f[k] !== undefined && (typeof f[k] !== "number" || !Number.isInteger(f[k]) || (f[k] as number) < 0)) throw new Error(`${fw}.${k} must be a non-negative integer`);
     freshness = { maxDaysBehind: (f.maxDaysBehind as number | undefined) ?? DEFAULT_FRESHNESS.maxDaysBehind, maxDaysSinceRun: (f.maxDaysSinceRun as number | undefined) ?? DEFAULT_FRESHNESS.maxDaysSinceRun };
   }
+  let claudePlugins: ClaudePluginsConfig | undefined;
+  if (a.claudePlugins !== undefined) {
+    const pw = `${w}.claudePlugins`;
+    const c = a.claudePlugins;
+    if (!isObj(c)) throw new Error(`${pw} must be an object`);
+    for (const k of Object.keys(c)) if (!["profiles", "claude", "ownOwners", "review"].includes(k)) throw new Error(`${pw}: unknown key ${k}`);
+    const profiles = list(c, "profiles", pw, true);
+    if (!profiles) throw new Error(`${pw}.profiles is required`);
+    profiles.forEach((p, i) => {
+      if (!isAbsolute(p) && !p.startsWith("~/")) throw new Error(`${pw}.profiles[${i}] must be an absolute path or start with ~/`);
+    });
+    const ownOwners = list(c, "ownOwners", pw) ?? [];
+    if (ownOwners.some((o) => !/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(o))) throw new Error(`${pw}.ownOwners must be GitHub owner names`);
+    if (c.review !== undefined && typeof c.review !== "boolean") throw new Error(`${pw}.review must be true or false`);
+    const claude = path(c, "claude", pw);
+    if (!claude && a.claudeCode === undefined) throw new Error(`${pw}.claude is required when ${w}.claudeCode is not set`);
+    claudePlugins = { profiles, ownOwners, review: c.review !== false, ...(claude ? { claude } : {}) };
+  }
   const staleKegUnlisted = a.staleKegUnlisted === "report" ? "report" : "kickstart";
   if (a.staleKegUnlisted !== undefined && a.staleKegUnlisted !== staleKegUnlisted) throw new Error(`${w}.staleKegUnlisted must be "kickstart" or "report"`);
   const jobRunners = list(a, "jobRunners", w);
@@ -605,6 +629,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     staleKegUnlisted,
     ...(containers ? { containers } : {}),
     ...(freshness ? { freshness } : {}),
+    ...(claudePlugins ? { claudePlugins } : {}),
     ...(jobRunners ? { jobRunners } : {}),
     ...(a.staleOwners !== undefined ? { staleOwners: (a.staleOwners as unknown[]).map(staleOwner) } : {}),
     appBundles: ((a.appBundles as unknown[] | undefined) ?? []).map(appBundle),

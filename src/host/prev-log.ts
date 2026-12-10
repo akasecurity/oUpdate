@@ -73,6 +73,8 @@ export interface RunBlock {
   lanes: { lane: "brew" | "npm"; text: string }[];
   /** The text of each containers lane line of the summary block (containers.ts), in order. */
   containers: string[];
+  /** The text of each plugins row of the summary block (claude-plugins.ts): "<profile>: part; part", in order. */
+  plugins: string[];
   /** The text of each reviewer line of the summary block (reviewer-health.ts), in order. */
   reviewer: string[];
   /** The text of each `behind:` row and each FRESHNESS line of the summary block (freshness.ts), in order. */
@@ -111,7 +113,7 @@ const runOwnLine = (l: string, prev: string | undefined) =>
  * then read as this run's. Pass a log that holds only this run (or give `dated`) to bound it.
  */
 export function readRunBlock(lines: string[], at: number, o: { host: string; dated?: RegExp; end: (l: string) => boolean }): RunBlock {
-  const r: RunBlock = { typeB: [], excluded: [], lanes: [], containers: [], reviewer: [], behind: [], freshness: [], backups: [], other: [], aborted: false };
+  const r: RunBlock = { typeB: [], excluded: [], lanes: [], containers: [], plugins: [], reviewer: [], behind: [], freshness: [], backups: [], other: [], aborted: false };
   for (let i = at - 1; i >= 0; i--) {
     const l = lines[i]!;
     const h = o.dated && l.match(o.dated);
@@ -136,12 +138,14 @@ export function readRunBlock(lines: string[], at: number, o: { host: string; dat
     if (o.end(l)) break;
     const m = l.match(/^\s+(brew|npm):\s+(.*)$/);
     const c = l.match(/^\s+containers:\s+(.*)$/);
+    const pl = l.match(/^\s+plugins:\s+(.*)$/);
     const rv = l.match(/^\s+reviewer:\s+(.*)$/);
     const bh = l.match(/^\s+behind:\s+(.*)$/);
     const fr = l.match(/^\s+(FRESHNESS: .*)$/);
     const bk = CONFIG_BACKUP.test(l);
     if (m) r.lanes.push({ lane: m[1] as "brew" | "npm", text: m[2]! });
     else if (c) r.containers.push(c[1]!);
+    else if (pl) r.plugins.push(pl[1]!);
     else if (rv) r.reviewer.push(rv[1]!);
     else if (bh) r.behind.push(bh[1]!);
     else if (fr) r.freshness.push(fr[1]!);

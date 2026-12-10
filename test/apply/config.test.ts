@@ -23,6 +23,21 @@ describe("parseApplyConfig", () => {
     expect(parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta").upgradeTimeoutMs).toBe(1200000);
     expect(parseApplyConfig(cfg({ stateDir: "/state.test", upgradeTimeoutMs: 1234 }), "hosta").upgradeTimeoutMs).toBe(1234);
   });
+  test("claudePlugins: absent by default; profiles required; review true by default; a claude binary required; bad values an error", () => {
+    // Fails on: the claudePlugins block in parseApplyConfig (config.ts): the key was refused as unknown or its defaults were wrong.
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta").claudePlugins).toBeUndefined();
+    const ok = (c: unknown, extra: Record<string, unknown> = { claudeCode: "/bin.test/claude" }) => parseApplyConfig(cfg({ stateDir: "/state.test", ...extra, claudePlugins: c }), "hosta").claudePlugins;
+    expect(ok({ profiles: ["~/.claude", "/srv.test/p"] })).toEqual({ profiles: ["~/.claude", "/srv.test/p"], ownOwners: [], review: true });
+    expect(ok({ profiles: ["/p"], ownOwners: ["example-owner"], review: false, claude: "/bin.test/c" }, {})).toEqual({ profiles: ["/p"], ownOwners: ["example-owner"], review: false, claude: "/bin.test/c" });
+    const bad = (c: unknown, extra: Record<string, unknown> = { claudeCode: "/bin.test/claude" }) => () => ok(c, extra);
+    expect(bad({ profiles: ["/p"] }, {})).toThrow("apply.claudePlugins.claude is required when apply.claudeCode is not set");
+    expect(bad({})).toThrow("apply.claudePlugins.profiles is required");
+    expect(bad({ profiles: ["relative"] })).toThrow("apply.claudePlugins.profiles[0] must be an absolute path or start with ~/");
+    expect(bad({ profiles: ["/p"], ownOwners: ["a/b"] })).toThrow("apply.claudePlugins.ownOwners must be GitHub owner names");
+    expect(bad({ profiles: ["/p"], review: "yes" })).toThrow("apply.claudePlugins.review must be true or false");
+    expect(bad({ profiles: ["/p"], extra: 1 })).toThrow("apply.claudePlugins: unknown key extra");
+  });
+
   test("containers: absent by default; composeDir required, staleImageDays 21 by default, 0 allowed, an unknown key or a bad value an error", () => {
     expect(parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta").containers).toBeUndefined();
     expect(parseApplyConfig(cfg({ stateDir: "/state.test", containers: { composeDir: "/srv.test/compose" } }), "hosta").containers).toEqual({ composeDir: "/srv.test/compose", staleImageDays: 21 });

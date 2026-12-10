@@ -80,6 +80,37 @@ describe("freshness record", () => {
     expect(r.text).toContain("freshness: 1 entry of npm not checked this run: kept with its first-seen day, left out of the FRESHNESS line");
     expect(r.lastRun.freshness.behind).toContainEqual({ name: "tool", days: 21, unchecked: true });
   });
+  test("the plugins lane: a plugin behind is a summary row, a behind row and a plugin freshness entry; a failed update fails the run", async () => {
+    // Fails on: rt.fresh.note in pluginsStep (run-steps.ts): the plugin never reached the freshness record.
+    const PROF = "/prof.test/profile-a";
+    const files = {
+      [`${PROF}/plugins/installed_plugins.json`]: JSON.stringify({ version: 2, plugins: { "tool@own-mkt": [{ scope: "user", version: "1.0.0", installPath: `${PROF}/plugins/cache/own-mkt/tool/1.0.0` }] } }),
+      [`${PROF}/plugins/known_marketplaces.json`]: JSON.stringify({ "own-mkt": { source: { source: "directory", path: "/srv.test/own" }, installLocation: "/srv.test/own" } }),
+      "/srv.test/own/.claude-plugin/marketplace.json": JSON.stringify({ plugins: [{ name: "tool", source: "./tool", version: "1.1.0" }] }),
+    };
+    const cfg = { claudeCode: "/bin.test/claude", claudePlugins: { profiles: [PROF], ownOwners: [], review: true } };
+    const dry = await run({ files, executables: ["/bin.test/claude"] }, { cfg, dryRun: true });
+    expect(dry.summary).toContain("  plugins: profile-a: 0 current; tool@own-mkt 1.0.0 -> 1.1.0 behind (dry run)");
+    expect(dry.summary).toContain("  behind: profile-a:tool@own-mkt: 1.0.0 -> 1.1.0, 0 days behind");
+    expect(dry.fresh?.entries).toContainEqual(entry("profile-a:tool@own-mkt", "2026-10-22", "1.0.0", "1.1.0", "plugin"));
+    expect((dry.fresh as unknown as { checked: Record<string, string> }).checked.plugin).toBe("2026-10-22");
+    // The fake claude reports success but changes nothing: the update left the version.
+    // Fails on: `plugins?.failed.length` in finishRun's rc (run-steps.ts): a failed plugin update exited 0.
+    const answers = { "/bin.test/claude plugin marketplace update own-mkt": { rc: 0, out: "" }, "/bin.test/claude plugin update tool@own-mkt --scope user": { rc: 0, out: "updated\n" } };
+    const real = await run({ files, executables: ["/bin.test/claude"], answers }, { cfg });
+    expect(real.summary.filter((l) => l.startsWith("  plugins:"))).toEqual(["  plugins: profile-a: 0 current; tool@own-mkt FAILED (update left 1.0.0)"]);
+    expect(real.rc).toBe(1);
+    expect(real.lastRun.failed).toContain("plugin:profile-a:tool@own-mkt");
+    expect(real.calls).toContain("/bin.test/claude plugin update tool@own-mkt --scope user");
+  });
+
+  test("the plugins lane with a claude that is not executable is one FAILED row and fails the run", async () => {
+    // Fails on: the isExecutable check in pluginsStep (run-steps.ts): the lane ran a missing binary for every profile.
+    const r = await run({}, { cfg: { claudeCode: "/bin.test/claude", claudePlugins: { profiles: ["/prof.test/p"], ownOwners: [], review: true } } });
+    expect(r.summary).toContain("  plugins: FAILED (the claude binary is not executable)");
+    expect(r.rc).toBe(1);
+  });
+
   test("an entry of a kind not checked for more than 14 days is pruned, logged once; 14 days is kept", async () => {
     // Fails on: the unchecked-age prune in recordFreshness (freshness.ts): a host that dropped npm showed its entries forever.
     const failNpm = { rc: { "npm outdated -g --json": 2 } };
