@@ -100,6 +100,8 @@ const PARTS: Part[] = [
   { re: /^(?:nothing to update|nothing approved for upgrade|not run|dry-run OK|not managed here .*)$/, on: () => {} },
   { re: /^notify: not configured\b/, on: () => {} },
   { re: /^relinked after upgrade: /, on: () => {} },
+  // src/apply/kegs.ts: brew linkage --test exited 1 only for libraries a formula links but does not declare. Nothing is broken.
+  { re: /^linkage: undeclared dependencies, not broken \(.*?\): (.*)$/, on: (m, o) => void o.notes.push(`linkage: ${one(m[1]!)} (undeclared in the formula, nothing broken; no action)`) },
   {
     // src/apply/restarts.ts: "<pkg>(<how>)" per service.
     re: /^restarted: (.*)$/,

@@ -9,14 +9,15 @@
 // `launchctl print gui/<uid>`) and restarted by that label. Only when launchd has no row for it is
 // the label found by a plist name that is exactly the package or process name (or ends in "." and
 // it), once per package, and restarted only when launchd runs that pid under it and the pid's
-// executable is in the keg. An unmatched, unconfirmed or ambiguous label is never guessed at. With staleKegUnlisted "report" only
+// executable is in the keg. A ppid-1 process with neither (an orphan) is queued for the owner waiter when a staleOwners
+// `command` glob matches its command line (once per entry per run, restarted by that entry's argv); any other is reported. An unmatched, unconfirmed or ambiguous label is never guessed at. With staleKegUnlisted "report" only
 // a label in labelRestart is restarted; any other is named in the note. A re-scan then reports what
 // is still stale. lsof failing is a reported failure, never "nothing stale".
 
 import { basename, dirname } from "node:path";
 import { groupAlive, helperTimeoutLine, liveHelperFor, isStopping, LOG_ONLY, LSOF_STREAM_BYTES, stillRunningAfterTimeout, type Exec } from "./exec.ts";
 import { kegHolders, type Holder } from "./holders.ts";
-import { matchOwner, parsePrint, parsePrintCommand, type QueuedOwner, type StaleOwner } from "./owner-waiter.ts";
+import { matchCommand, matchOwner, parsePrint, parsePrintCommand, type QueuedOwner, type StaleOwner } from "./owner-waiter.ts";
 
 export { kegHolders, type Holder };
 
@@ -172,7 +173,7 @@ export interface KegOptions {
   queueOwners?: (items: QueuedOwner[]) => Promise<string>;
   /** Labels whose waiter restart failed: never queued again until the operator clears them. */
   ownerFailed?: ReadonlySet<string>;
-  /** Labels the last waiter held as busy: queued again, counted as held busy. */
+  /** Labels (a command job's: its glob) the last waiter held as busy: queued again, counted as held busy. Per glob, not per pid: every pid of a busy glob counts busy. */
   ownerBusy?: ReadonlySet<string>;
   /**
    * A release check's formula racks, each with the one keg its owners must run (the candidate, or the
@@ -222,13 +223,16 @@ function describeOutcome(c: Category, ids: string[]): string {
     case "busy": return `held busy ${n}`;
     case "failed": return `FAILED ${n}`;
     case "jobs": return `runner jobs on old keg ${n}: ${ids.join(" ")}`;
-    case "orphans": return `orphans ${n}: pid ${ids.join(" ")}`;
+    case "orphans": return `orphans ${n}: pid ${ids.join(" ")}, add a staleOwners command entry`;
     case "left": return `restart left to its owner${n > 1 ? ` ${n}` : ""}`;
     case "reported": return `reported only, not on the restart list${n > 1 ? ` ${n}` : ""}`;
   }
 }
 
 const words = (s: string) => s.split(/\s+/).filter(Boolean);
+
+/** Where an orphan (ppid 1, no launchd label or plist) is reported: the config entry that gives it a restart route. */
+const ORPHAN_CLEAR = '    to restart it at an idle moment: an apply.staleOwners entry {"command": "<glob of its command line>", "restart": ["/abs/argv", ...]}';
 
 async function send(o: KegOptions, log: string[], text: string) {
   try {
@@ -479,6 +483,57 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     }
     return undefined;
   };
+  /** Per command job (one per matched pid): how it is accounted for this run, for a later keg the same pid holds. */
+  const commandQueued = new Map<string, Outcome>();
+  /**
+   * An orphan (ppid 1, no launchd label or proven plist) whose command line a staleOwners `command` glob matches: queued for
+   * the owner waiter, which waits for idle on its pid and runs the entry's restart argv. One job per pid: each instance is
+   * health-checked on its own, and one already off the deleted keg is never restarted again. Only a pid that runs as this
+   * run's user and whose executable is a file of the deleted keg is queued: a command line is the process's own to set
+   * (exec -a), so it alone never runs the argv. False when no entry matches or a check fails (reported as an orphan).
+   */
+  const queueOrphan = async (h: Holder, cmd: string): Promise<boolean> => {
+    const owner = matchCommand(o.staleOwners, cmd);
+    if (owner?.command === undefined || !Array.isArray(owner.restart)) return false;
+    const glob = owner.command;
+    const target = `command/${h.pid}/${glob}`;
+    const earlier = commandQueued.get(target);
+    if (earlier) {
+      log.push(`    pid ${h.pid} matches staleOwners command ${glob}: its job was already ${earlier.said} this run`);
+      earlier.record(h.pkg);
+      return true;
+    }
+    const uid = await ps("uid", h.pid);
+    if (uid !== String(env.uid)) {
+      log.push(`    pid ${h.pid} matches staleOwners command ${glob}, but runs as uid ${uid || "?"}, not this run's uid ${env.uid} — not queued`);
+      return false;
+    }
+    // Its executable a file of a deleted keg (this holder's, or the keg of the package it runs, when this one is a library it maps).
+    const exe = exePath(maps, h.pid);
+    const parts = cellar && exe?.startsWith(`${cellar}/`) ? exe.slice(cellar.length + 1).split("/") : [];
+    const kegOfExe = parts.length >= 3 && parts.every((x) => x !== "" && x !== "." && x !== "..") ? `${cellar}/${parts[0]}/${parts[1]}` : undefined;
+    if (!kegOfExe || (kegOfExe !== h.keg && !isRetired(kegOfExe) && (await env.isDir(kegOfExe)))) {
+      log.push(`    pid ${h.pid} matches staleOwners command ${glob}, but its executable ${exe ?? "?"} is not a file of a deleted keg — not queued`);
+      return false;
+    }
+    let out: Outcome;
+    if (o.ownerFailed?.has(glob)) {
+      log.push(`    ${h.pkg}: staleOwners command ${glob} restart FAILED earlier — not retried`);
+      out = { said: "failed earlier", record: (p) => mark(p, "failed", target) };
+    } else if (o.dryRun) {
+      log.push(`    dry-run: would queue pid ${h.pid} (staleOwners command ${glob}) for an idle restart`);
+      out = nothing("said it would queue");
+    } else {
+      ownerQueue.push({ label: glob, target, command: glob, pid: h.pid, keg: h.keg, restart: owner.restart, ...(owner.probe ? { probe: owner.probe } : {}),
+        ...(owner.health ? { health: owner.health } : {}), ...(owner.healthWithinSec ? { healthWithinSec: owner.healthWithinSec } : {}) });
+      log.push(`    ${h.pkg}: pid ${h.pid} matches staleOwners command ${glob} — queued for an idle restart`);
+      const c: Category = o.ownerBusy?.has(glob) ? "busy" : "waiting";
+      out = { said: "queued for an idle restart", record: (p) => mark(p, c, target) };
+    }
+    commandQueued.set(target, out);
+    out.record(h.pkg);
+    return true;
+  };
   /** Makes the restart; returns how a package on this target is accounted for. */
   const restartOnce = async (pkg: string, label: string, target: string, system: boolean, helper: boolean, pid: string, keg: string): Promise<Outcome> => {
     // A helper from step 2 still running as root: no second helper, kickstart or owner restart races it.
@@ -603,7 +658,8 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
         }
       }
       if (kicked) return o.dryRun ? nothing("said it would kickstart") : restartedOutcome(target);
-      if (!helperRunning) log.push(`    cannot restart unattended — run: sudo launchctl kickstart -k ${target}`);
+      // The manual line, and the config that restarts it unattended from the next run: a staleOwners argv through the host's root helper.
+      if (!helperRunning) log.push(`    cannot restart unattended — run: sudo launchctl kickstart -k ${target}`, `    to restart it unattended: an apply.staleOwners entry {"match": "${label}", "restart": ["/usr/bin/sudo", "-n", "<root restart helper>", ...]} (a helper sudo lets this user run without a password)`);
       return { said: "failed to restart", record: (p) => add(unresolved, helperRunning ? `${p}(restart helper pid ${helperPid} still running)` : `${p}(${target})`) };
     }
     if (o.dryRun) {
@@ -771,11 +827,12 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     const candidates = await byName(h.pkg, comm);
     add(stale, h.pkg);
     if (candidates.length === 0) {
-      // An orphan: no job, no plist. Named with its pid, never restarted.
+      // An orphan: no job, no plist. Queued when a staleOwners command glob matches it, else named with its pid, never restarted.
+      if (await queueOrphan(h, cmd)) return;
       mark(h.pkg, "orphans", h.pid);
       if (nameDone.has(h.pkg)) return;
       nameDone.add(h.pkg);
-      log.push("    launchd-owned (ppid 1) but no matching plist — label needs a look");
+      log.push("    launchd-owned (ppid 1) but no matching plist — label needs a look", ORPHAN_CLEAR);
       add(unresolved, `${h.pkg}(no label found)`);
       return;
     }
@@ -794,7 +851,8 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     const system = plist.startsWith("/Library/LaunchDaemons/");
     const why = await unproven(label, system ? `system/${label}` : `gui/${env.uid}/${label}`, h.pid, h.keg);
     if (why) {
-      log.push(`    ${label} matched by plist name, but ${why} — reported as an orphan`);
+      if (await queueOrphan(h, cmd)) return;
+      log.push(`    ${label} matched by plist name, but ${why} — reported as an orphan`, ORPHAN_CLEAR);
       mark(h.pkg, "orphans", h.pid);
       return;
     }
@@ -874,56 +932,121 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   return { note, log, unresolved: unresolvedKegs, reported: reportedKegs };
 }
 
-/** The formulae a `brew linkage --test` output names as having missing libraries or broken dependencies. */
-export function linkageBroken(out: string): string[] {
-  const bad = new Set<string>();
-  let f = "";
-  for (const line of out.split("\n")) {
+/**
+ * What a `brew linkage --test` output names, per formula: `broken` (Missing libraries or Broken dependencies: a reinstall
+ * relinks them) and `undeclared` (Undeclared dependencies with linkage: the formula links a library its formula does not
+ * declare, which a reinstall does not change) and `other` (any other section with items: brew failed the test for it). brew prints "==> Checking <formula> linkage" before each formula only when it
+ * tests more than one; `only` is the formula of a test of one. Each section is its label line and then one "  <item>" per line.
+ * `unparsed`: the non-blank lines that are none of those (an Error or Warning line, an item under no section): brew said
+ * something this reader cannot place, so the output is never read as undeclared-only.
+ */
+export function linkageFindings(out: string, only = ""): { broken: string[]; undeclared: Map<string, string[]>; other: string[]; unparsed: string[] } {
+  const broken = new Set<string>();
+  const other = new Set<string>();
+  const undeclared = new Map<string, string[]>();
+  const unparsed: string[] = [];
+  let f = only;
+  let section = "";
+  for (const raw of out.split("\n")) {
+    const line = raw.trimEnd();
     const m = line.match(/^==> Checking (\S+).* linkage/);
     if (m) {
       f = m[1]!;
+      section = "";
       continue;
     }
-    if (/^(Missing libraries|Broken dependencies):/.test(line) && f) bad.add(f);
+    const head = line.match(/^(\S[^:]*):$/)?.[1];
+    if (head !== undefined) {
+      // A section before any "==> Checking" line in a test of several formulae names no formula: never read as clean.
+      if (!f) unparsed.push(line);
+      section = head;
+      if ((head === "Missing libraries" || head === "Broken dependencies") && f) broken.add(f);
+      continue;
+    }
+    const item = line.match(/^ {2}(\S.*)$/)?.[1]?.trim();
+    if (!item) {
+      if (line.trim() !== "") unparsed.push(line);
+      section = "";
+    } else if (!section) unparsed.push(line);
+    else if (section === "Undeclared dependencies with linkage" && f) {
+      const libs = undeclared.get(f) ?? [];
+      if (!libs.includes(item)) libs.push(item);
+      undeclared.set(f, libs);
+    } else if (section && section !== "Missing libraries" && section !== "Broken dependencies") other.add(section);
   }
-  return [...bad].sort();
+  return { broken: [...broken].sort(), undeclared: new Map([...undeclared].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))), other: [...other].sort(), unparsed };
 }
 
-/** `brew linkage --test` over every installed formula: a dependent left linking a removed dylib is named and alerted. */
-export async function linkageCheck(env: KegEnv, o: Pick<KegOptions, "brew" | "host" | "logFile" | "notify" | "log">): Promise<{ note: string; log: string[]; bad: string[] }> {
+/**
+ * Only undeclared dependencies: a `brew linkage --test` that exited 1 (not a timeout, a signal or a cut output) and named undeclared
+ * dependencies and nothing else (no broken or other section, no line it cannot place). Anything else is a failure.
+ */
+export function undeclaredOnly(found: ReturnType<typeof linkageFindings>, r: { rc: number; timedOut?: boolean; truncated?: boolean }): boolean {
+  return r.rc === 1 && !r.timedOut && !r.truncated && found.undeclared.size > 0 && !found.broken.length && !found.other.length && !found.unparsed.length;
+}
+
+/** The formulae a `brew linkage --test` output names as having missing libraries or broken dependencies. */
+export function linkageBroken(out: string, only = ""): string[] {
+  return linkageFindings(out, only).broken;
+}
+
+/**
+ * The note for formulae that link a library they do not declare: named, not a failure (brew linkage --test exits 1 for them,
+ * but nothing is broken and a reinstall does not change it; the formula's own dependency list does). "" for none.
+ */
+export function undeclaredNote(undeclared: Map<string, string[]>): string {
+  if (!undeclared.size) return "";
+  const named = [...undeclared].map(([f, libs]) => `${f} links ${libs.join(" ")}`).join(", ");
+  return `linkage: undeclared dependencies, not broken (formula metadata, a reinstall does not change it): ${named}`;
+}
+
+/**
+ * `brew linkage --test` over every installed formula: a dependent left linking a removed dylib is named and alerted (`note`,
+ * `bad`). A formula that only links a library it does not declare is named in `undeclared`, never a failure: no notice, no reinstall.
+ */
+export async function linkageCheck(env: KegEnv, o: Pick<KegOptions, "brew" | "host" | "logFile" | "notify" | "log">): Promise<{ note: string; log: string[]; bad: string[]; undeclared: string }> {
   const log: string[] = o.log ?? [];
   const list = await env.exec([o.brew, "list", "--formula"]);
-  if (list.rc === 127) return { note: "", log, bad: [] }; // no brew on this host: nothing to check
+  if (list.rc === 127) return { note: "", log, bad: [], undeclared: "" }; // no brew on this host: nothing to check
   if (list.rc !== 0) {
     const note = "LINKAGE CHECK FAILED: brew list --formula failed, linkage not checked";
     log.push(`  ${note}`);
-    return { note, log, bad: [] };
+    return { note, log, bad: [], undeclared: "" };
   }
   const formulae = words(list.out);
-  if (!formulae.length) return { note: "", log, bad: [] };
+  if (!formulae.length) return { note: "", log, bad: [], undeclared: "" };
   // `linkage` is a Homebrew developer command: run as is, brew turns its developer mode on for good (homebrew.devcmdrun
   // in its git config) and `brew update` then follows its main branch, not stable releases. HOMEBREW_DEV_CMD_RUN for this
   // call only is the flag brew itself sets once that mode is on: brew writes nothing, and none of HOMEBREW_DEVELOPER's
   // stricter behavior (a Mach-O it cannot parse, a deprecation, raising instead of warning) applies.
   const r = await env.exec([o.brew, "linkage", "--test", ...formulae], { env: { HOMEBREW_DEV_CMD_RUN: "1" } });
-  if (r.rc === 0) return { note: "", log, bad: [] };
+  if (r.rc === 0) return { note: "", log, bad: [], undeclared: "" };
   const out = `${r.out}${r.err}`;
-  const bad = new Set(linkageBroken(out));
-  const names = [...bad].sort().join(" ");
-  const note = `LINKAGE FAILED: ${names || "brew linkage --test (unparsed, see log)"}; fix: brew reinstall --build-from-source <formula>`;
-  log.push(`  ${note}`);
+  const found = linkageFindings(out, formulae.length === 1 ? formulae[0] : "");
+  const bad = found.broken;
+  const undeclared = undeclaredNote(found.undeclared);
   const lines = out.split("\n");
   const excerpt: string[] = [];
   lines.forEach((l, i) => {
-    if (/^(==> Checking|Missing libraries|Broken dependencies)/.test(l)) for (const x of lines.slice(i, i + 5)) if (!/^==> Checking .* linkage$/.test(x)) excerpt.push(`    ${x}`);
+    if (/^(==> Checking|Missing libraries|Broken dependencies|Undeclared dependencies with linkage)/.test(l)) for (const x of lines.slice(i, i + 5)) if (!/^==> Checking .* linkage$/.test(x)) excerpt.push(`    ${x}`);
   });
+  for (const l of found.unparsed.slice(0, 10)) excerpt.push(`    ${l}`);
+  if (undeclared) log.push(`  ${undeclared}`);
+  // Only undeclared dependencies: brew's exit 1 is about formula metadata, nothing is broken and nothing is reinstalled.
+  if (undeclaredOnly(found, r)) {
+    log.push(...excerpt.slice(0, 40));
+    return { note: "", log, bad: [], undeclared };
+  }
+  const names = bad.join(" ");
+  const note = `LINKAGE FAILED: ${names || "brew linkage --test (unparsed, see log)"}; fix: brew reinstall --build-from-source <formula>`;
+  log.push(`  ${note}`);
   log.push(...excerpt.slice(0, 40));
   try {
     await o.notify(`⚠️ <b>${o.host} brew: broken linkage</b>\n${names || "see log"}: a library they link was upgraded away. Fix: brew reinstall --build-from-source <formula>\nLog: ${o.logFile ?? ""}`);
   } catch {
     log.push("  the notice could not be sent");
   }
-  return { note, log, bad: [...bad].sort() };
+  return { note, log, bad, undeclared };
 }
 
 /**
