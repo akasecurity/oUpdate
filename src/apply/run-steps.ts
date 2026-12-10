@@ -5,6 +5,8 @@ import { basename, dirname, join } from "node:path";
 import { groupAlive, isStopping as execStopping, LOG_ONLY } from "./exec.ts";
 import { containersLane } from "./containers.ts";
 import { composeStep } from "./compose-local.ts";
+import { claudePluginsLane, type PluginLaneResult } from "./claude-plugins.ts";
+import { chunkedReview } from "./chunked.ts";
 import { staleKegCheck } from "./kegs.ts";
 import { MAS_NOT_CHECKED } from "./summary-text.ts";
 import { DEFAULT_FRESHNESS, behindList, daysBetween, freshnessRows, isDay, recordFreshness, type Behind, type FreshKind } from "./freshness.ts";
@@ -217,6 +219,42 @@ export async function claudeCodeStep(rt: RunCtx): Promise<string | undefined> {
 }
 
 /**
+ * The Claude Code plugins lane (claude-plugins.ts), after the native update so a freshly updated claude does the work.
+ * undefined when apply.claudePlugins is not set. A claude that is not executable is one FAILED row, never an abort.
+ */
+export async function pluginsStep(rt: RunCtx): Promise<PluginLaneResult | undefined> {
+  const { cfg, opts, dryRun, log, x, step, fs, host, notify, r } = rt;
+  const pc = cfg.claudePlugins;
+  if (!pc) return undefined;
+  const claude = (pc.claude ?? cfg.claudeCode)!;
+  const empty: PluginLaneResult = { rows: [], failed: [], held: [], updated: [], seen: [], complete: false };
+  if (!(await fs.isExecutable(claude))) {
+    log.push("", "--- claude code plugins ---", `  not run: ${claude} is not executable`);
+    return { ...empty, rows: ["FAILED (the claude binary is not executable)"], failed: ["plugin:claude"] };
+  }
+  let out: PluginLaneResult | undefined;
+  await step("npm", "claude plugins", async () => {
+    out = await claudePluginsLane(pc, {
+      x, claude, home: fs.home, stateDir: cfg.stateDir, dryRun, host, log, notify,
+      stopping: () => !!opts.isStopping?.() || execStopping(),
+      readText: (p) => fs.readFile(p),
+      writeText: (p, t) => fs.writeFile(p, t),
+      readTree: (d, side) => (fs.readTree ? fs.readTree(d, side) : Promise.resolve({ ok: false as const, why: "no tree reader" })),
+      realpath: (p) => (fs.realPath ? fs.realPath(p) : Promise.resolve(undefined)),
+      review: async (a) => {
+        const res = await chunkedReview(r, { title: "Claude Code plugin review", label: `${a.id} (claude plugin)`, upgrade: a.upgrade, head: a.head, tail: a.tail, diff: a.diff, diffLabel: "Plugin file diff (installed -> candidate):", caps: cfg.caps, host, logFile: cfg.logFile, notify });
+        log.push(...res.log.map((l) => `  ${l}`));
+        return res;
+      },
+    });
+    rt.fresh.note(out.complete ? ["plugin"] : [], out.seen);
+    if (out.updated.length && !dryRun) await rt.record.add(out.updated.map((u) => ({ manager: "claude-plugin" as const, ...u })));
+  });
+  // A step that threw is FAILED in the npm line (error:claude-plugins); the row says it did not complete.
+  return out ?? { ...empty, rows: ["not completed"] };
+}
+
+/**
  * Each package upgraded this run that has a configured argv is run once; a failure is logged,
  * notified and counted (check:<name> in the brew line's FAILED list, so rc 1), never an abort.
  */
@@ -258,7 +296,7 @@ export async function postUpgradeChecks(rt: RunCtx, npmRun: NpmRun): Promise<voi
  * The summary block's lines. A status can carry free text (a reviewer's reason) with line breaks;
  * each lane stays one line, so a reader never meets a continuation line of its own.
  */
-export function summaryLines(host: string, dryRun: boolean, brewStatus: string, npmLine: string, mas: string, containers?: string, reviewer?: string, freshness?: { behind: string[]; loud: string[] }): string[] {
+export function summaryLines(host: string, dryRun: boolean, brewStatus: string, npmLine: string, mas: string, containers?: string, reviewer?: string, freshness?: { behind: string[]; loud: string[] }, plugins?: string[]): string[] {
   const flat = (t: string) => t.replace(/\s*[\r\n\u2028\u2029]+\s*/g, " ");
   return [
     "",
@@ -267,6 +305,7 @@ export function summaryLines(host: string, dryRun: boolean, brewStatus: string, 
     `  npm:  ${flat(npmLine)}`,
     `  mas:  ${flat(mas)}`,
     ...(containers === undefined ? [] : [`  containers: ${flat(containers)}`]),
+    ...(plugins ?? []).map((t) => `  plugins: ${flat(t)}`),
     ...(reviewer === undefined ? [] : [`  reviewer: ${flat(reviewer)}`]),
     ...(freshness?.loud ?? []).map((t) => `  ${flat(t)}`),
     ...(freshness?.behind ?? []).map((t) => `  behind: ${flat(t)}`),
@@ -293,9 +332,9 @@ async function freshnessOf(rt: RunCtx, today: string, upgraded: { kind: FreshKin
 }
 
 /** The summary block, the done notice and the result. */
-export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: string; ccPart: string | undefined; prevName: string }): Promise<ApplyResult> {
+export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: string; ccPart: string | undefined; prevName: string; plugins?: PluginLaneResult }): Promise<ApplyResult> {
   const { opts, dryRun, host, log, b, notify, npmFailed, cfg, now } = rt;
-  const { npmRun, npmStatus, ccPart, prevName } = a;
+  const { npmRun, npmStatus, ccPart, prevName, plugins } = a;
   const sink = opts.onLine;
   const brewStatus = assembleBrew(rt);
   // A failure is "FAILED — <name>", the form the shadow parser reads; a step that never finished
@@ -316,21 +355,21 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   const compose = cfg.containers && !opts.isStopping?.() ? await composeStep(cfg.containers, rt.x, rt.r, { dryRun, now }) : undefined;
   if (compose) log.push(...compose.lines.map((l) => `  ${l}`));
   const composeFailed = compose?.failed ?? [];
-  const rc: 0 | 1 = b.failed.length || npmFailed.length || npmRun.failed.length || npmRun.errored || ccFailed || composeFailed.length ? 1 : 0;
+  const rc: 0 | 1 = b.failed.length || npmFailed.length || npmRun.failed.length || npmRun.errored || ccFailed || composeFailed.length || plugins?.failed.length ? 1 : 0;
   // The age lane is read-only and report-only: it never changes rc, and a stop leaves it out.
   const age = cfg.containers && !opts.isStopping?.() ? await containersLane(cfg.containers, rt.x, now) : undefined;
   const containerParts = [...(compose?.parts ?? []), ...(age === undefined ? [] : [age])];
   const containers = containerParts.length ? containerParts.join("; ") : undefined;
   // The freshness record (freshness.ts): read-only evidence, never a change of rc; a stop leaves it out.
   const today = dayOf(now);
-  const fresh = opts.isStopping?.() ? undefined : await freshnessOf(rt, today, [...b.upgraded.map((n) => ({ kind: "formula" as const, name: last(n) })), ...b.casksUp.map((n) => ({ kind: "cask" as const, name: last(n) })), ...npmRun.upgraded.map((n) => ({ kind: "npm" as const, name: n }))], rc !== 0);
-  const summary = summaryLines(host, dryRun, brewStatus, npmLine, mas, containers, rt.reviewerLine, fresh && freshnessRows(fresh.behind, fresh.sinceRun, cfg.freshness ?? DEFAULT_FRESHNESS));
+  const fresh = opts.isStopping?.() ? undefined : await freshnessOf(rt, today, [...b.upgraded.map((n) => ({ kind: "formula" as const, name: last(n) })), ...b.casksUp.map((n) => ({ kind: "cask" as const, name: last(n) })), ...npmRun.upgraded.map((n) => ({ kind: "npm" as const, name: n })), ...(plugins?.updated ?? []).map((u) => ({ kind: "plugin" as const, name: u.name }))], rc !== 0);
+  const summary = summaryLines(host, dryRun, brewStatus, npmLine, mas, containers, rt.reviewerLine, fresh && freshnessRows(fresh.behind, fresh.sinceRun, cfg.freshness ?? DEFAULT_FRESHNESS), plugins?.rows);
   for (const l of summary) sink?.(l);
   // A run being stopped by a signal sends no done notice: its ABORTED line is the last word.
   // A notice that cannot be sent never ends the run: a warning, and the result file is still written.
   if (!dryRun && !opts.isStopping?.()) {
     try {
-      await notify(`📋 <b>${host} ${prevName} done (oupdate)</b>\nbrew: ${brewStatus}\nnpm:  ${npmLine}\nmas:  ${mas}${containers === undefined ? "" : `\ncontainers: ${containers}`}${rt.reviewerLine ? `\nreviewer: ${rt.reviewerLine}` : ""}`);
+      await notify(`📋 <b>${host} ${prevName} done (oupdate)</b>\nbrew: ${brewStatus}\nnpm:  ${npmLine}\nmas:  ${mas}${containers === undefined ? "" : `\ncontainers: ${containers}`}${(plugins?.rows ?? []).map((t) => `\nplugins: ${t}`).join("")}${rt.reviewerLine ? `\nreviewer: ${rt.reviewerLine}` : ""}`);
     } catch (e) {
       log.push(`  WARNING: the done notice failed (${e instanceof Error ? e.message : String(e)})`);
     }
@@ -347,9 +386,9 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
     fs: rt.fs, stateDir: rt.cfg.stateDir, dryRun, log,
     run: {
       host, pid: process.pid, started: isoZone(rt.now), ended: isoZone(new Date()), rc: opts.cliRc?.() ?? rc, stopped: stoppedRun,
-      failed: uniq([...b.failed.map((t, i) => b.timeoutAt.brew.get(i) ?? t), ...npmTokens, ...(ccFailed ? ["claude-code"] : []), ...composeFailed.map((n) => `compose:${n}`)]),
-      upgraded: [...b.upgraded, ...b.casksUp, ...b.appUpgraded, ...npmRun.upgraded],
-      held: uniq(heldNames),
+      failed: uniq([...b.failed.map((t, i) => b.timeoutAt.brew.get(i) ?? t), ...npmTokens, ...(ccFailed ? ["claude-code"] : []), ...composeFailed.map((n) => `compose:${n}`), ...(plugins?.failed ?? [])]),
+      upgraded: [...b.upgraded, ...b.casksUp, ...b.appUpgraded, ...npmRun.upgraded, ...(plugins?.updated ?? []).map((u) => u.name)],
+      held: uniq([...heldNames, ...(plugins?.held ?? [])]),
       linkage: b.linkageNote, log: rt.cfg.logFile ?? "",
       ...(fresh ? { freshness: { behind: fresh.behind.map((x) => ({ name: x.name, days: x.days, ...(x.unchecked ? { unchecked: true as const } : {}) })), daysSinceRun: fresh.sinceRun ?? null } } : {}),
     },

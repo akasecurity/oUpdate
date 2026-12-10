@@ -6168,13 +6168,17 @@ export function holdsWriteSpawn(fromKey: string, source: string): boolean {
 }
 function widenJsScan(ctx: Ctx, key: string, text: string): void {
   writeSpawn = false;
-  const tier = classifyJs(key, text);
+  const tier0 = classifyJs(key, text);
+  // An exported loader (a parameter load released because nothing in its own file calls the export) is called by any file that requires this one,
+  // with values this read does not see: held whole when another file of the package names this file in a literal relative load.
+  const expHeld = !tier0.all && tier0.exp === true && requiredElsewhere(ctx, key);
+  const tier = expHeld ? { ...tier0, all: true } : tier0;
   // A whole-package tier that only the index read added leaves the write-and-spawn record as it was: main's files still come out.
   // The replay of an unresolved line reads with noWiden: widenEvery adds nothing there, so the writer's own record is all it leaves, and it stays whatever holds the package.
   // Both are taken before any recursive read: a literal this file names is classified by the same entry, which resets the flags of the last read.
   const ws = writeSpawn && (!tier.all || indexOnlyAll || heldAll || inLoose);
   // A file held whole by a hold of this change keeps both records whatever the early exits of that hold left unread: the self-run comparison must not depend on what a later hold overwrote.
-  const looseAll = tier.all && (inLoose || heldAll);
+  const looseAll = tier.all && (inLoose || heldAll || expHeld);
   if (tier.all) widenEvery(ctx);
   else {
     if (tier.pkg) widenPackage(ctx, tier.tests, tier.flows);
@@ -6192,6 +6196,38 @@ function widenJsScan(ctx: Ctx, key: string, text: string): void {
   // widenEvery and noteWriteSpawn touch separate state (noteWriteSpawn reads no ctx.files), so their order does not matter.
   if (ws || looseAll || (tier.late && !tier.all)) (ctx.wsWriters ??= new Set<string>()).add(key);
   if (ws) noteWriteSpawn(ctx);
+}
+
+// Every file of the package a literal relative load names, read from every .js/.cjs/.mjs file's text (comments dropped), with the files that name it.
+// Built once per context, only when an exported loader asks. A name is matched as Node resolves it: the file itself, with an extension added, or a
+// directory's index. A load the read cannot decode names nothing here (that file holds on its own).
+const reqIndex = new WeakMap<Ctx, Map<string, Set<string>>>();
+function requiredElsewhere(ctx: Ctx, key: string): boolean {
+  let idx = reqIndex.get(ctx);
+  if (!idx) {
+    idx = new Map();
+    reqIndex.set(ctx, idx);
+    const load = new RegExp(LITERAL_LOAD.source, "g");
+    for (const k of ctx.logical.values()) {
+      if (!/\.(?:js|cjs|mjs)$/i.test(k)) continue;
+      const bytes = ctx.bytes.get(k);
+      if (!bytes) continue;
+      const src = dec.decode(bytes);
+      for (const m of (codeOnly(src, [], true) ?? src).matchAll(load)) {
+        let spec = m[2] || m[4] || m[6] || "";
+        if (spec.includes("\\")) spec = decodeJsString(spec) ?? "";
+        const target = spec.startsWith(".") ? relFrom(k, spec) : undefined;
+        if (!target) continue;
+        const at = idx.get(target);
+        if (at) at.add(k);
+        else idx.set(target, new Set([k]));
+      }
+    }
+  }
+  const bare = key.replace(/\.(?:js|cjs|mjs)$/i, "");
+  const dir = /(?:^|\/)index\.(?:js|cjs|mjs)$/i.test(key) ? key.slice(0, Math.max(0, key.lastIndexOf("/"))) : undefined;
+  for (const name of [key, bare, ...(dir !== undefined ? [dir] : [])]) for (const from of idx.get(name) ?? []) if (from !== key) return true;
+  return false;
 }
 
 // A file that writes a loader surface and starts a process or loads code can change what any later file does, so every file of the package but the manifests and
@@ -6215,7 +6251,7 @@ type JsEffect =
 // `late`: the file widens to every file only after the literals of the files already scanned are read (the read of the written names found it): the
 // widening there would take every file in first, and a literal then finds its file already taken in and raises no stop (script depth) that the scan
 // without the widening raises.
-export type JsTier = { all: boolean; pkg: boolean; tests: boolean; flows: boolean; same: boolean; dirs: string[]; lits: string[]; late?: boolean };
+export type JsTier = { all: boolean; pkg: boolean; tests: boolean; flows: boolean; same: boolean; dirs: string[]; lits: string[]; late?: boolean; exp?: boolean };
 
 // eval/Function/vm of a value we cannot see can load any file, docs included.
 // A string literal or a read of a literal path is not that shape.
@@ -7281,7 +7317,7 @@ function classifyJsScan(fromKey: string, source: string): JsTier {
   const tier: JsTier = { all: false, pkg: false, tests: false, flows: false, same: false, dirs: [], lits: [] };
   const text = codeOnly(source, [], true) ?? source;
   if (hasUnbounded(text, source)) tier.all = true;
-  const late = { all: false, wr: false };
+  const late: { all: boolean; wr: boolean; exp?: boolean } = { all: false, wr: false };
   cls = { text, raw: source, ...pathNames(text), bind: new Map(), memo: new Map(), visiting: new Set(), steps: 0, defSteps: 0, fold: new Map(), foldSteps: 0 };
   try {
     const unbounded = tier.all;
@@ -7321,6 +7357,8 @@ function classifyJsScan(fromKey: string, source: string): JsTier {
     if (!tier.all) heldAll = true;
     tier.all = true;
   } else if (late.wr) tier.late = true;
+  // A parameter load released only because the function is exported, with no call of the export in this file: the files that require this one are read in widenJsScan.
+  if (late.exp && !tier.all) tier.exp = true;
   if (!tier.all && indexKeyUse(source)) {
     tier.all = true;
     indexOnlyAll = true;
@@ -7925,7 +7963,7 @@ function memberValueText(text: string, from: number, reads: { left: number }, st
 }
 // `late.all` is set by a widening that main does not reach: the caller applies it once every later scan has run, so a scan that stops there (the
 // budget) stops as it does on main, and the file is held as a fault instead of released.
-function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boolean {
+function constPartsWiden(text: string, late: { all: boolean; wr: boolean; exp?: boolean }): boolean {
   const c = cls!;
   const budget = 8 * text.length + 100000;
   let spent = 0;
@@ -8452,6 +8490,371 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
     }
     return "?";
   };
+  // A load of a bare name that a parameter list, an arrow or a catch clause binds takes its value from the caller, so it is read through the calls of
+  // that function in this file, one level: held when any call passes, at the parameter's position, a value a load of it would hold here (`function g(n)
+  // { require(n) } g(<dynamic>)`, an arrow called the same way, a `throw <dynamic>` in the try of the catch). With no call in the file (an exported
+  // helper, a callback something else calls) or only values a load would release, it is released as before. What the read cannot see holds (fail
+  // closed): the function name used anywhere else in the raw text, a function with no name that is not a call argument, a constructor. The read is on
+  // the text with literals blanked; its work is counted in `xs4`, never in `spent`, and past the budget the load is held.
+  let xs4 = 0;
+  let blank4: string | undefined;
+  // Built once per file, never per name (a scan per binder or per loaded name over the whole text was quadratic): every name in the blanked text by
+  // its start offsets, every name in the raw text (literals and comments included, Unicode names whole) by its start offsets, every parameter list by
+  // the names it binds, and the object literals assigned to module.exports.
+  let names4: Map<string, number[]> | undefined;
+  let raw4: Map<string, number[]> | undefined;
+  type Binder4 = { k: number; close: number; i: number; rest: boolean; dflt: string | undefined; method: boolean };
+  let binders4: Map<string, Binder4[]> | undefined;
+  let expObj4: [number, number][] | undefined;
+  let leak4: boolean | undefined;
+  let obj4: boolean | undefined;
+  const paramMemo = new Map<string, boolean>();
+  const KW = /^(?:if|for|while|switch|catch|with|function|return|typeof|await|yield|new|delete|void|in|of|do|else|case)$/;
+  // Names as JavaScript reads them (Unicode letters included), in every index and binder-name read here, so `éa` is never read as `a`.
+  const NB4 = String.raw`(?<![\p{ID_Continue}$\u200c\u200d])`;
+  const NAME4 = new RegExp(`${NB4}${NAME}`, "gu");
+  const FN4 = new RegExp(String.raw`${NB4}function\s*\*?\s*(${NAME})?\s*$`, "u");
+  const MM4 = new RegExp(String.raw`${NB4}(${NAME})\s*$`, "u");
+  const ST4 = new RegExp(String.raw`${NB4}(${NAME})\s*(:|=(?![=>]))\s*$`, "u");
+  const PM4 = new RegExp(String.raw`^(\.\.\.)?\s*(${NAME})\s*(?:=([\s\S]*))?$`, "u");
+  const EXP4 = new RegExp(String.raw`${NB4}(?<![.])((?:module\s*\.\s*)?exports)(?:\s*\.\s*(${NAME}))?\s*=\s*$`, "u");
+  const KEY4 = new RegExp(String.raw`[{,]\s*(?:(${NAME})\s*:\s*)?$`, "u");
+  const heldArg = (x: string | undefined): boolean => {
+    if (x === undefined) return false;
+    if (/^[A-Za-z_$][\w$]*$/.test(x) && !lostPattern && !inits.has(x) && !bound.has(x)) return false;
+    const s0 = spent;
+    const r = !ok(x, 0);
+    xs4 += spent - s0;
+    spent = s0;
+    return r;
+  };
+  const paramHeld = (n: string): boolean => {
+    const memo = paramMemo.get(n);
+    if (memo !== undefined) return memo;
+    paramMemo.set(n, false);
+    const r = paramRead(n);
+    paramMemo.set(n, r);
+    return r;
+  };
+  const paramRead = (n: string): boolean => {
+    if (blank4 === undefined) {
+      xs4 += text.length;
+      blank4 = blankLiterals(text);
+    }
+    const B = blank4;
+    const over = (): boolean => xs4 > budget;
+    const openBack = (close: number): number => {
+      let d = 0;
+      for (let k = close; k >= 0 && close - k < 2000; k--) {
+        xs4++;
+        const ch = B[k]!;
+        if (ch === ")" || ch === "]" || ch === "}") d++;
+        else if ((ch === "(" || ch === "[" || ch === "{") && --d === 0) return k;
+      }
+      return -1;
+    };
+    const skipBack = (i: number): number => {
+      while (i > 0 && B[i - 1]! <= " ") i--;
+      return i;
+    };
+    // The value passed at position `pos` (a rest parameter: that one and every later one) of each call of a binder; `dflt` is its default.
+    const callHeld = (open: number, pos: number, rest: boolean, dflt: string | undefined, shift: number, spread: boolean): boolean => {
+      const close = closeAt(B, open);
+      if (close < 0) return true;
+      xs4 += close - open;
+      let a = list(text.slice(open + 1, close)).filter((x, i, all) => x !== "" || i < all.length - 1);
+      if (spread) {
+        if (!/^\[/.test(a[1] ?? "")) return heldArg(a[1]);
+        a = elems(a[1]);
+      }
+      else a = a.slice(shift);
+      for (let i = 0; i <= pos && i < a.length; i++) if (a[i]!.startsWith("...")) return true;
+      if (rest) return a.slice(pos).some((x) => heldArg(x));
+      return pos < a.length ? heldArg(a[pos]) : heldArg(dflt);
+    };
+    const index = (src: string, re: RegExp): Map<string, number[]> => {
+      xs4 += src.length;
+      const out = new Map<string, number[]>();
+      for (const t of src.matchAll(re)) {
+        const at = out.get(t[0]);
+        if (at) at.push(t.index ?? 0);
+        else out.set(t[0], [t.index ?? 0]);
+      }
+      return out;
+    };
+    const N4 = (names4 ??= index(B, NAME4));
+    // Every call of a function named `name` in the file, a member call `o.name(...)` and `name.call(...)` / `name.apply(...)` included; a definition
+    // (`name(...) {`) is not a call. The offset of each call read goes into `seen`.
+    const callsOf = (name: string, pos: number, rest: boolean, dflt: string | undefined, seen: Set<number>): boolean => {
+      const tail = /\s*(?:\?\.\s*)?(?:\.\s*(call|apply)\s*)?\(/y;
+      for (const at of N4.get(name) ?? []) {
+        tail.lastIndex = at + name.length;
+        const m = tail.exec(B);
+        if (!m) continue;
+        if ((xs4 += name.length + m[0].length + 20) > budget) return true;
+        const open = tail.lastIndex - 1;
+        if (/\bfunction\s*\*?\s*$/.test(B.slice(Math.max(0, at - 12), at))) continue;
+        const close = closeAt(B, open);
+        if (close >= 0 && !m[1] && /^\s*(?:\{|=>)/.test(B.slice(close + 1, close + 4))) continue;
+        seen.add(at);
+        if (callHeld(open, pos, rest, dflt, m[1] ? 1 : 0, m[1] === "apply")) return true;
+      }
+      return false;
+    };
+    // A name the calls above cannot account for: any place in the raw text (a template substitution or a comment the blanking hid, `(0, g)(x)`,
+    // `g.bind(...)`, `g.call?.(...)`, a setter assigned) other than its definition, a call read, or an export (`exports.g = g`, `module.exports = g`,
+    // a value in a module.exports object). A plain variable's name after a dot, or as an object key, is another name.
+    // An export target used again in the file: `module.exports` itself (undefined) or its property `key`, read anywhere but as an assignment target
+    // or a plain property read (`exports.h(x)`, `module.exports(x)`, `module.exports.h.call(...)`, `const f = exports.h`). A call through the export
+    // is a call of the function that is not read here: held. `exports = g` (null) exports nothing.
+    const exportUsed = (key: string | undefined | null): boolean => {
+      if (key === null) return false;
+      const at = key === undefined ? (N4.get("module") ?? []) : (N4.get(key) ?? []);
+      const head = key === undefined ? /(?<![\w$.])module\s*\.\s*exports$/ : /(?<![\w$.])(?:module\s*\.\s*)?exports\s*\.\s*$/;
+      for (const a of at) {
+        if ((xs4 += 40) > budget) return true;
+        let end = a + (key ?? "module").length;
+        if (key === undefined) {
+          const m = /^\s*\.\s*exports(?![\w$])/.exec(B.slice(end, end + 40));
+          if (!m) continue;
+          end += m[0].length;
+        } else if (!head.test(B.slice(Math.max(0, a - 40), a))) continue;
+        if (key === undefined && /[\w$.]/.test(B[a - 1] ?? "")) continue;
+        const rest = B.slice(end, end + 40);
+        if (/^\s*=(?![=>])/.test(rest)) continue;
+        const p = /^\s*(?:\?\.|\.)\s*([\w$]+)/.exec(rest);
+        if (p && !/^(?:call|apply|bind)$/.test(p[1]!)) continue;
+        return true;
+      }
+      return false;
+    };
+    // The export object reached another way than `X = \u2026`, `X.name = \u2026` or an uncalled `X.name` read, where X is a bare `exports`, `module.exports` or a
+    // module-top `this` (outside every function and class body): an alias, destructuring, a computed key, a call, the object passed as a value. A
+    // call through the export cannot then be ruled out: held. Read once per file.
+    const exportLeak = (): boolean => {
+      if (leak4 !== undefined) return leak4;
+      xs4 += B.length;
+      const top: number[] = [];
+      const body: boolean[] = []; // per open brace: a function or class body
+      const parens: number[] = [];
+      let fnDepth = 0;
+      let lastClose = -1;
+      let lastOpen = -1;
+      let prev = -1;
+      for (let i = 0; i < B.length; i++) {
+        const c = B[i]!;
+        if (c <= " ") continue;
+        if (c === "(") parens.push(i);
+        else if (c === ")") {
+          lastClose = i;
+          lastOpen = parens.pop() ?? -1;
+        } else if (c === "{") {
+          let fn = false;
+          if (prev > 0 && B[prev] === ">" && B[prev - 1] === "=") fn = true;
+          else if (prev === lastClose && lastOpen >= 0) fn = !/(?<![\w$])(?:if|for|while|switch|catch|with)\s*$/.test(B.slice(Math.max(0, lastOpen - 12), lastOpen));
+          else fn = /(?<![\w$.])class(?![\w$])(?!\s*:)[^{};]*$/.test(B.slice(Math.max(0, i - 200), i));
+          body.push(fn);
+          if (fn) fnDepth++;
+        } else if (c === "}") {
+          if (body.pop()) fnDepth--;
+        } else if (c === "t" && fnDepth === 0 && B.startsWith("this", i) && !/[\p{ID_Continue}$]/u.test(B[i - 1] ?? "") && !/[\p{ID_Continue}$]/u.test(B[i + 4] ?? "")) top.push(i);
+        prev = i;
+      }
+      const occ: [number, number][] = [];
+      for (const a of N4.get("exports") ?? []) if (B[skipBack(a) - 1] !== ".") occ.push([a, a + 7]);
+      for (const a of N4.get("module") ?? []) {
+        if (B[skipBack(a) - 1] === ".") continue;
+        const m = /^\s*\.\s*exports(?![\p{ID_Continue}$])/u.exec(B.slice(a + 6, a + 46));
+        if (m) occ.push([a, a + 6 + m[0].length]);
+      }
+      for (const a of top) occ.push([a, a + 4]);
+      leak4 = false;
+      for (const [a, end] of occ) {
+        if ((xs4 += 40) > budget) return (leak4 = true);
+        // The TypeScript and Babel CommonJS marker, read on the raw text: Object.defineProperty(exports, "__esModule", { value: true }).
+        if (end === a + 7 && globalObject() && /(?<![\w$.])Object\s*\.\s*defineProperty\s*\(\s*$/.test(text.slice(Math.max(0, a - 40), a)) && /^\s*,\s*(["'])__esModule\1\s*,\s*\{\s*value\s*:\s*true\s*,?\s*\}\s*\)/.test(text.slice(end, end + 60))) continue;
+        const p = B[skipBack(a) - 1];
+        const rest = B.slice(end, end + 80);
+        if (/^\s*:/.test(rest) && (p === "{" || p === ",")) continue;
+        if (/^\s*=(?![=>])/.test(rest)) continue;
+        const m = /^\s*\.\s*[\p{ID_Start}_$][\p{ID_Continue}$\u200C\u200D]*/u.exec(rest);
+        if (!m) return (leak4 = true);
+        const after = rest.slice(m[0].length);
+        if (/^\s*=(?![=>])/.test(after)) continue;
+        if (/^\s*(?:\?\.\s*)?[(`]/.test(after) || /^\s*(?:\?\.|\.)\s*(?:call|apply|bind)(?![\w$])/.test(after)) return (leak4 = true);
+      }
+      return leak4;
+    };
+    // The global Object, untouched, for the __esModule marker above: on the blanked text every `Object` is a member read `Object.x` with no dot before it
+    // (a declaration, parameter, destructuring, assignment, computed key or argument use of Object fails), no `defineProperty` is assigned (`=`, `+=`,
+    // `??=`, ...), and the file has no `with (` block. Read once per file.
+    const globalObject = (): boolean => {
+      if (obj4 !== undefined) return obj4;
+      xs4 += B.length;
+      if (/(?<![\w$.])with\s*\(/.test(B) || /(?<![\p{ID_Continue}$\u200c\u200d])defineProperty\s*(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*/%&|^])?=(?![=>])/u.test(B)) return (obj4 = false);
+      for (const a of N4.get("Object") ?? []) if (B[skipBack(a) - 1] === "." || !/^\s*\.\s*[\p{ID_Start}_$]/u.test(B.slice(a + 6, a + 46))) return (obj4 = false);
+      return (obj4 = true);
+    };
+    // An export key the raw text has more often than the blanked text (in a string, so a computed key such as exports["h"], or a comment): held.
+    const keyMismatch = (key: string | undefined): boolean => key !== undefined && (raw4?.get(key)?.length ?? 0) !== (N4.get(key)?.length ?? 0);
+    const strayUse = (name: string, prop: boolean, seen: Set<number>): boolean => {
+      raw4 ??= index(text, NAME4);
+      if (expObj4 === undefined) {
+        xs4 += B.length;
+        expObj4 = [];
+        for (const m of B.matchAll(/(?<![\w$.])module\s*\.\s*exports\s*=\s*\{/g)) {
+          const o = (m.index ?? 0) + m[0].length - 1;
+          const c = closeAt(B, o);
+          if (c > o) expObj4.push([o, c]);
+        }
+      }
+      for (const at of raw4.get(name) ?? []) {
+        if ((xs4 += 20) > budget) return true;
+        if (seen.has(at)) continue;
+        const pre = text.slice(Math.max(0, at - 60), at);
+        const post = text.slice(at + name.length, at + name.length + 8);
+        if (!prop && /(?<!\.)\.\s*$/.test(pre) && !/\.\.\.\s*$/.test(pre)) continue;
+        if (!prop && /[{,]\s*$/.test(pre) && /^\s*:/.test(post)) continue;
+        const ex = EXP4.exec(pre);
+        if (ex && /^\s*(?:[;,)}\n]|$)/.test(post)) {
+          const k = ex[1]!.startsWith("module") && !ex[2] ? undefined : ex[2] ?? null;
+          if (k !== null && (exportUsed(k) || exportLeak() || keyMismatch(k))) return true;
+          if (k !== null) late.exp = true;
+          continue;
+        }
+        const key = expObj4.some(([o, c]) => at > o && at < c) && /^\s*[,}]/.test(post) ? KEY4.exec(pre) : null;
+        if (key) {
+          const k = key[1] ?? name;
+          if (exportUsed(k) || exportLeak() || keyMismatch(k)) return true;
+          late.exp = true;
+          continue;
+        }
+        return true;
+      }
+      return false;
+    };
+    // The function a binder whose list starts at `start` belongs to: the name it is declared or stored under, or an immediate call around it.
+    const binderHeld = (start: number, end: number, pos: number, rest: boolean, dflt: string | undefined, method: boolean): boolean => {
+      let s = skipBack(start);
+      const asy = /(?<![\w$])async\s*$/.exec(B.slice(Math.max(0, s - 8), s));
+      if (asy) s = skipBack(s - asy[0].length);
+      const t = B.slice(Math.max(0, s - 200), s);
+      const t0 = s - t.length;
+      // Each name with the offset of its definition and whether it is a property name (a method, `o.g = function`, `g: function`).
+      const names: { name: string; at: number; prop: boolean }[] = [];
+      let exprStart = s;
+      const fn = FN4.exec(t);
+      if (fn) {
+        if (fn[1]) names.push({ name: fn[1], at: t0 + fn.index + fn[0].indexOf(fn[1], 8), prop: false });
+        exprStart = skipBack(s - fn[0].length);
+      } else if (method) {
+        const mm = MM4.exec(t);
+        // A constructor's calls are `new C(...)` and `super(...)`, which are not read: held.
+        if (mm?.[1] === "constructor") return true;
+        if (mm && !KW.test(mm[1]!)) names.push({ name: mm[1]!, at: t0 + mm.index, prop: true });
+        if (!names.length) return true;
+        return names.some((x) => { const seen = new Set([x.at]); return callsOf(x.name, pos, rest, dflt, seen) || strayUse(x.name, true, seen); });
+      }
+      const before = B.slice(Math.max(0, exprStart - 200), exprStart);
+      const st = ST4.exec(before);
+      if (st && !KW.test(st[1]!)) {
+        const at = exprStart - before.length + st.index;
+        names.push({ name: st[1]!, at, prop: st[2] === ":" || /\.\s*$/.test(B.slice(Math.max(0, at - 20), at)) });
+      }
+      if (names.some((x) => { const seen = new Set([x.at]); return callsOf(x.name, pos, rest, dflt, seen) || strayUse(x.name, x.prop, seen); })) return true;
+      if (names.length) return false;
+      // An immediate call: `(function (n) {...})(x)`, `(n => require(n))(x)`; the paren around it is no call's own paren.
+      const p = skipBack(exprStart) - 1;
+      if (B[p] === "(" && !/[\w$)\]]/.test(B[skipBack(p) - 1] ?? "")) {
+        const c2 = closeAt(B, p);
+        if (c2 >= 0) {
+          const q = c2 + 1 + (/^\s*/.exec(B.slice(c2 + 1, c2 + 41))?.[0].length ?? 0);
+          return B[q] === "(" ? callHeld(q, pos, rest, dflt, 0, false) : true;
+        }
+      }
+      // A function with no name is released only as an argument of a call (a callback something else calls); anywhere else (`0 || function`, a
+      // name the reader does not take, such as a non-ASCII one) it is held.
+      let o = p;
+      if (B[p] === ",") {
+        let d = 0;
+        o = -1;
+        for (let k = p - 1; k >= 0 && p - k < 2000; k--) {
+          xs4++;
+          const ch = B[k]!;
+          if (ch === ")" || ch === "]" || ch === "}") d++;
+          else if (ch === "(" || ch === "[" || ch === "{") {
+            if (d === 0) { o = k; break; }
+            d--;
+          }
+        }
+      }
+      void end;
+      return !(o >= 0 && B[o] === "(" && /[\w$)\]]/.test(B[skipBack(o) - 1] ?? ""));
+    };
+    // Parameter lists: the (...) before an arrow or a body, by the names they bind.
+    if (binders4 === undefined) {
+      xs4 += B.length;
+      const table = new Map<string, Binder4[]>();
+      for (const m of B.matchAll(/\)\s*(=>|\{)/g)) {
+        if (over()) return true;
+        const close = m.index ?? 0;
+        const k = openBack(close);
+        if (k < 0) continue;
+        if (/(?<![\w$])(?:if|while|for|switch|with|catch)\s*$/.test(B.slice(Math.max(0, k - 12), k))) continue;
+        const ps = list(text.slice(k + 1, close));
+        for (let i = 0; i < ps.length; i++) {
+          const pm = PM4.exec(ps[i]!);
+          if (!pm) continue;
+          const b = { k, close, i, rest: !!pm[1], dflt: pm[3]?.trim(), method: m[1] === "{" };
+          const at = table.get(pm[2]!);
+          if (at) at.push(b);
+          else table.set(pm[2]!, [b]);
+        }
+      }
+      binders4 = table;
+    }
+    for (const b of binders4.get(n) ?? []) {
+      if (over()) return true;
+      if (binderHeld(b.k, b.close, b.i, b.rest, b.dflt, b.method)) return true;
+    }
+    const uses = N4.get(n) ?? [];
+    // A single-name arrow: `n => ...`.
+    const arrow = /\s*=>/y;
+    for (const at of uses) {
+      if (over()) return true;
+      arrow.lastIndex = at + n.length;
+      if (B[at - 1] === "." || !arrow.test(B)) continue;
+      if (binderHeld(at, at + n.length, 0, false, undefined, false)) return true;
+    }
+    // A catch binding: every `throw` in the try block before it.
+    const shut = /\s*\)/y;
+    for (const at of uses) {
+      if (over()) return true;
+      shut.lastIndex = at + n.length;
+      const cm = /\bcatch\s*\(\s*$/.exec(B.slice(Math.max(0, at - 40), at));
+      if (!cm || !shut.test(B)) continue;
+      const c0 = skipBack(at - cm[0].length) - 1;
+      if (B[c0] !== "}") continue;
+      const o = openBack(c0);
+      if (o < 0 || !/(?<![\w$])try\s*$/.test(B.slice(Math.max(0, o - 8), o))) continue;
+      for (const th of B.slice(o, c0).matchAll(/(?<![\w$.])throw(?![\w$])\s*/g)) {
+        let i = o + (th.index ?? 0) + th[0].length;
+        const s = i;
+        let d = 0;
+        for (; i < c0; i++) {
+          xs4++;
+          const ch = B[i]!;
+          if (ch === "(" || ch === "[" || ch === "{") d++;
+          else if (ch === ")" || ch === "]" || ch === "}") {
+            if (d === 0) break;
+            d--;
+          } else if (d === 0 && (ch === ";" || ch === "\n")) break;
+        }
+        if (heldArg(text.slice(s, i).trim())) return true;
+      }
+    }
+    return over();
+  };
   const notFn = new Map<string, boolean>(); // per callee name: bound to a parameter or to something that is not a function
   // One call: a load, a run, or (in a file that names child_process) a callee the scan cannot resolve. Returns true to widen.
   const visitCore = (segs: string[], dotted: boolean, paren: number): boolean => {
@@ -8477,7 +8880,8 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
     // no scope, so `var n = <dynamic>; function g(n, q = 1) {} require(n)` read the load outside g as g's parameter and released it. A name with a
     // value here is read as a value (a parameter of the same name is also in `other`, so ok() does not take it as a constant).
     if (load && viaCall) a = last === "apply" ? elems(a[1]).map((x) => x.trim()) : a.slice(1);
-    if (load) return !(/^[A-Za-z_$][\w$]*$/.test(a[0] ?? "") && !lostPattern && !inits.has(a[0]!) && !bound.has(a[0]!)) && !ok(a[0] ?? "", 0);
+    if (load && /^[A-Za-z_$][\w$]*$/.test(a[0] ?? "") && !lostPattern && !inits.has(a[0]!) && !bound.has(a[0]!)) return (params.has(a[0]!) || otherNew.has(a[0]!)) && paramHeld(a[0]!);
+    if (load) return !ok(a[0] ?? "", 0);
     let fn = name;
     if (reflect) {
       fn = /([\w$]+)["'`\]\s]*$/.exec((a[0] ?? "").slice(-80))?.[1] ?? "";
@@ -13305,11 +13709,13 @@ function dispatchScriptStages(ctx: Ctx, text: string, depth = 0, unsplit = false
       continue;
     }
     // A shell given a script text runs its commands like a line: each pick of the body is read. A stage of a line that did not split is
-    // also read as written, as a bare command is.
+    // also read as written, as a bare command is, except a bare `sh -c 'body'` above the cut: there the plain read runs the same one body
+    // the stage read just ran, and on a nested line that read twice per level doubles the time.
     const bodies = shellBodies(ws);
     if (bodies) {
       for (const body of bodies) dispatchScriptStages(ctx, body, depth + 1, unsplit);
-      if (unsplit) dispatchPlain(ctx, asWritten, ignoring);
+      const sameBody = depth < 4 && asWritten.length === 3 && ws.length === 3 && ws[1] === "-c" && SHELL_RE.test(bin) && bodies.length === 1 && bodies[0] === ws[2];
+      if (unsplit && !sameBody) dispatchPlain(ctx, asWritten, ignoring);
       continue;
     }
     // `xargs npm run` runs the runner on what is piped in.

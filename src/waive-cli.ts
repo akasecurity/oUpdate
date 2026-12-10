@@ -3,12 +3,12 @@
 import { readFileSync } from "node:fs";
 import { addWaiver, listWaivers, removeWaiver, sha256Hex } from "./waiver.ts";
 
-const USAGE = "usage: oupdate waive add --state-dir DIR --eco npm|pypi --name N --version V (--file BINARY | --sha256 HEX) --reason TEXT --who NAME\n       oupdate waive list --state-dir DIR\n       oupdate waive remove --state-dir DIR --eco npm|pypi --name N --version V (--file BINARY | --sha256 HEX)\n       A gate reviews a pull request again when the waivers have changed since its verdict.";
+const USAGE = "usage: oupdate waive add --state-dir DIR --eco npm|pypi|claude-plugin --name N --version V (--file BINARY | --sha256 HEX) --reason TEXT --who NAME\n       oupdate waive list --state-dir DIR\n       oupdate waive remove --state-dir DIR --eco npm|pypi|claude-plugin --name N --version V (--file BINARY | --sha256 HEX)\n       A gate reviews a pull request again when the waivers have changed since its verdict.";
 
 export interface WaiveCommand {
   verb: "add" | "list" | "remove";
   stateDir: string;
-  eco?: "npm" | "pypi";
+  eco?: "npm" | "pypi" | "claude-plugin";
   name?: string;
   version?: string;
   file?: string;
@@ -34,7 +34,7 @@ export function parseWaiveArgs(argv: string[]): WaiveCommand {
   if (verb === "list") return c;
   need("--eco", "--name", "--version");
   const eco = f.get("--eco");
-  if (eco !== "npm" && eco !== "pypi") throw new Error("--eco must be npm or pypi");
+  if (eco !== "npm" && eco !== "pypi" && eco !== "claude-plugin") throw new Error("--eco must be npm, pypi or claude-plugin");
   if (!f.get("--file") && !f.get("--sha256")) throw new Error("waive needs --file or --sha256");
   if (f.get("--file") && f.get("--sha256")) throw new Error("waive takes --file or --sha256, not both");
   if (verb === "add") need("--reason", "--who");

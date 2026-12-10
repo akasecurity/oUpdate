@@ -77,3 +77,18 @@ describe("past the depth limit a replayed shell line is judged by its body", () 
     (inner) => expect(cut(inner)).toBe(true),
   );
 });
+
+describe("a piped line of sh -c nested past the stage reader's cut still holds", () => {
+  const nest = (inner: string, n: number): string => {
+    let s = inner;
+    for (let i = 0; i < n; i++) s = `sh -c "${s.replace(/[\\"]/g, "\\$&")}"`;
+    return s;
+  };
+  // Fails on: the shell branch of dispatchScriptStages when it skips the as-written read of a bare `sh -c 'body'` at the cut too (depth < 4
+  // there): the stage reader stops at that depth, and only the as-written read takes the line on to the depth limit, which holds.
+  test.each([
+    `${nest("node .", 5)} | cat`,
+    `${nest("node .", 6)} > /dev/null`,
+    `true && ${nest("node .", 6)} | cat`,
+  ])("%s", (line) => expect(moved({ postinstall: line })).toBe(true));
+});
