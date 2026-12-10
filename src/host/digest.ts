@@ -29,6 +29,8 @@ const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)
  * One line, terminal controls dropped, cut by code points. Backticks become quotes: no text from the
  * log opens a code span; "<" and "](" are escaped, so it opens no tag or link either.
  */
+/** A part the compose step (compose-local.ts) wrote into the containers lane; the rest is the age lane (containers.ts). */
+const COMPOSE_PART = /^(FAILED: service |flag: (PINNED |HELD )?service |flag: compose services |updated service |dry run: would pull service |service \S+ up to date$)/;
 const one = (s: string) => {
   const t = stripTerminal(s.replace(ANSI, "").replace(/\s+/g, " ")).replace(/`/g, "'").trim();
   const cps = [...t];
@@ -362,9 +364,17 @@ export function renderDigest(a: DigestInput): string {
   // Every lane line, a repeated one too: a hold is never hidden by a later line.
   for (const { lane, text } of run.lanes) readLine(text, lane, o);
   for (const n of new Set(o.unreadable)) if (!heldNames.has(n) && !heldNames.has(n.split("/").at(-1)!)) o.held.push(`${n}: held, the reviewer cannot read the formula; it needs a manual look`);
-  // The containers lane (containers.ts): a stale image or a skipped read waits on the reader; "age unknown" is a note; fresh images need nothing.
+  // The containers lane (containers.ts, compose-local.ts), read part by part: a failed up -d is an error that needs a person; a stale image,
+  // a held, pinned or skipped service waits on the reader; an update and "age unknown" are notes; the rest needs nothing.
   for (const c of run.containers) {
-    const text = one(c);
+    const parts = c.split("; ").map(one);
+    for (const part of parts.filter((p) => COMPOSE_PART.test(p))) {
+      const f = part.match(/^FAILED: (.*)$/);
+      if (f) o.waiting.push(`containers: ERROR ${f[1]!}; the service may be down, re-point it by hand`);
+      else if (/^flag: /.test(part)) o.waiting.push(`containers: ${part}`);
+      else if (/^updated service /.test(part)) o.notes.push(`containers: ${part}`);
+    }
+    const text = parts.filter((p) => !COMPOSE_PART.test(p)).join("; ");
     if (/^STALE |^flag: /.test(text)) o.waiting.push(`containers: ${text}`);
     else if (/age unknown/.test(text)) o.notes.push(`containers: ${text}`);
   }
