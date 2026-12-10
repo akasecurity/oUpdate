@@ -2,7 +2,7 @@
 // model server, a proxy, or a hosted API). Base URLs are tried in order.
 
 import { hasDuplicateKey } from "./json-keys.ts";
-import { checkBaseUrl, checkExpectHeaders, checkReviewerName, checkServedByHeader, loopbackHost } from "./config-rules.ts";
+import { checkBaseUrl, checkExpectHeaders, checkReviewerName, checkServedByHeader, loopbackHost, loopbackName, type HostLookup } from "./config-rules.ts";
 import { parseVerdict, ReviewerError, type Reviewer } from "../../review.ts";
 
 export interface OpenAIReviewerConfig {
@@ -55,6 +55,12 @@ export function keySafeUrl(url: string): boolean {
   return u.protocol !== "http:" || loopbackHost(u.hostname);
 }
 
+/** keySafeUrl, and a .localhost name every address of which is loopback (loopbackName). */
+export async function keySafeUrlResolved(url: string, lookup?: HostLookup): Promise<boolean> {
+  const u = new URL(url);
+  return u.protocol !== "http:" || loopbackName(u.hostname, lookup);
+}
+
 // One tiny request per base, with the review's own cold-load retries. Only an outage holds a review: a refused connection, a
 // timeout, or a 502/503/504 that outlasts the retries. Anything that answers (a 2xx, a 4xx, a wrong server, a base the key or
 // headers may not be sent to) counts as reachable here, so review() runs and reports its own trouble.
@@ -66,7 +72,7 @@ async function probeOutage(cfg: OpenAIReviewerConfig): Promise<string | undefine
     let url: string;
     try {
       url = chatUrl(base);
-      if ((key || hasHeaders) && !keySafeUrl(url)) return undefined;
+      if ((key || hasHeaders) && !(await keySafeUrlResolved(url))) return undefined;
     } catch {
       return undefined;
     }
@@ -121,7 +127,7 @@ export async function probeHealth(cfg: OpenAIReviewerConfig): Promise<{ model: s
     let status = "unreachable";
     try {
       const url = chatUrl(base);
-      if (!/^https?:$/.test(new URL(url).protocol) || ((key || hasHeaders) && !keySafeUrl(url))) {
+      if (!/^https?:$/.test(new URL(url).protocol) || ((key || hasHeaders) && !(await keySafeUrlResolved(url)))) {
         seen.push("base skipped");
         continue;
       }
@@ -300,12 +306,13 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig): Reviewer {
           fail(base, "skipped, the call's time is spent", true);
           continue;
         }
-        if (key && !keySafeUrl(url)) {
+        const safe = key || (cfg.headers && Object.keys(cfg.headers).length) ? await keySafeUrlResolved(url) : true;
+        if (key && !safe) {
           fail(base, `skipped, the ${cfg.apiKeyEnv} key is not sent over plain http to a non-loopback host (use https)`);
           continue;
         }
         // Configured headers often carry a credential too (an api-key header), so they follow the same rule.
-        if (cfg.headers && Object.keys(cfg.headers).length && !keySafeUrl(url)) {
+        if (cfg.headers && Object.keys(cfg.headers).length && !safe) {
           fail(base, "skipped, the configured headers are not sent over plain http to a non-loopback host (use https)");
           continue;
         }
