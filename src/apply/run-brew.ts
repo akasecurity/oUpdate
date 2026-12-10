@@ -378,17 +378,45 @@ export async function brewSection(rt: RunCtx) {
   const typeBPairs: { pkg: string; tap: string }[] = [];
   const unknownF: { pkg: string; tap: string }[] = [];
   const unresolvedF: string[] = [];
+  // A pending formula whose own tap is no longer tapped (an orphan keg): pkg -> that tap.
+  const untappedF = new Map<string, string>();
   if (formulas.length) {
-    const info = await x([cfg.brew, "info", "--json=v2", ...formulas]);
     const tapOf = new Map<string, string>();
-    if (info.rc !== 0) log.push(`  WARNING: brew info exited ${info.rc} — treating all pending formulae as unverified`);
-    else try {
-      for (const e of (JSON.parse(info.out) as { formulae?: { name?: unknown; full_name?: unknown; tap?: unknown }[] }).formulae ?? []) {
+    /** One brew info call; false when brew failed or printed nothing readable (the map is left as it was). */
+    const readTaps = async (names: string[]): Promise<boolean> => {
+      const info = await x([cfg.brew, "info", "--json=v2", ...names]);
+      if (info.rc !== 0) return false;
+      let es: { name?: unknown; full_name?: unknown; tap?: unknown }[];
+      try {
+        es = (JSON.parse(info.out) as { formulae?: { name?: unknown; full_name?: unknown; tap?: unknown }[] }).formulae ?? [];
+        if (!Array.isArray(es)) return false;
+      } catch {
+        return false;
+      }
+      for (const e of es) {
         const tap = typeof e?.tap === "string" && e.tap ? e.tap : "unknown";
         for (const n of [e?.name, e?.full_name]) if (typeof n === "string" && n) tapOf.set(n, tap);
       }
-    } catch {
-      log.push("  WARNING: could not read formula tap data from brew — treating all pending formulae as unverified");
+      return true;
+    };
+    // brew fails the whole batch when one name cannot be loaded (an installed formula whose tap was
+    // removed): ask per name then, so only the names that fail on their own stay unresolved.
+    if (!(await readTaps(formulas))) {
+      log.push("  WARNING: brew info failed for the pending formulae as a batch — asking per formula");
+      const failed: string[] = [];
+      for (const pkg of formulas) if (!(await readTaps([pkg]))) failed.push(pkg);
+      if (failed.length) log.push(`  WARNING: could not read formula tap data from brew for: ${failed.join(" ")} — treating them as unverified`);
+      const owner = (pkg: string) => pkg.split("/").length === 3 ? pkg.split("/").slice(0, 2).join("/") : undefined;
+      if (failed.some((pkg) => owner(pkg))) {
+        const t = await x([cfg.brew, "tap"]);
+        if (t.rc === 0) {
+          const tapped = new Set(words(t.out).map((w) => w.toLowerCase()));
+          for (const pkg of failed) {
+            const tap = owner(pkg);
+            if (tap && !tapped.has(tap.toLowerCase())) untappedF.set(pkg, tap);
+          }
+        }
+      }
     }
     for (const pkg of formulas) {
       const tap = tapOf.get(pkg);
@@ -423,7 +451,7 @@ export async function brewSection(rt: RunCtx) {
     }
   }
   const show = (xs: string[]) => (xs.length ? xs.join(" ") : "(none)");
-  const unknownShown = [...unknownF.map((u) => `${u.pkg}(${u.tap})`), ...unresolvedF.map((u) => `${u}(tap-unresolved)`), ...unknownC.map((u) => `${u.pkg}(${u.tap})`)];
+  const unknownShown = [...unknownF.map((u) => `${u.pkg}(${u.tap})`), ...unresolvedF.map((u) => `${u}(${untappedF.has(u) ? `untapped:${untappedF.get(u)}` : "tap-unresolved"})`), ...unknownC.map((u) => `${u.pkg}(${u.tap})`)];
   log.push("Tier split:", `  Type A (first-party): ${show([...typeA, ...keptCasks])}`, `  Type B (third-party trusted): ${show(typeBPairs.map((p) => p.pkg))}`);
   log.push(`  Unknown tap: ${show(unknownShown)}`);
   if (typeBCasks.length) log.push(`  Trusted tap, no cask review path (skipped): ${typeBCasks.join(" ")}`);
@@ -440,7 +468,7 @@ export async function brewSection(rt: RunCtx) {
       log.push(...a.log);
       if (a.items) items.push(a.items);
     }
-    for (const pkg of unresolvedF) items.push(`(unresolved tap) (${pkg} ${outdatedVersions(pkg, verbose, "<")}, review: n/a)`);
+    for (const pkg of unresolvedF) items.push(`${untappedF.has(pkg) ? `(untapped ${untappedF.get(pkg)})` : "(unresolved tap)"} (${pkg} ${outdatedVersions(pkg, verbose, "<")}, review: n/a)`);
     const where = cfg.approvedTapsFile ?? "the approved-taps file (apply.approvedTapsFile)";
     if (items.length) {
       const list = items.join("; ");
