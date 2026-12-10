@@ -192,7 +192,7 @@ export interface ApplyConfig {
    * entry, except tailscale, which has a built-in verify (tailscale-verify.ts) and a one-host-at-a-time turn (tailscale-sweep.ts).
    */
   riskyKeepPrevious: string[];
-  /** The hosts in the order tailscale is upgraded, first the canary (default host-a, host-b, host-c, host-d, host-e, host-f, host-g). A host not in it never upgrades tailscale. */
+  /** The hosts in the order tailscale is upgraded, first the canary (no default: unset, no host upgrades tailscale). A host not in it never upgrades tailscale. */
   tailscaleCanaryOrder: string[];
   /** argv that prints the verified hosts for a version (the version is appended); absent: only the first host of the order may upgrade tailscale. */
   tailscaleSweepRead?: string[];

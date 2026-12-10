@@ -16,14 +16,17 @@ import { fakeHost, fakeTypeB, testConfig } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
 
 const cfg = (apply: Record<string, unknown>) => JSON.stringify({ apply });
-const ORDER = DEFAULT_CANARY_ORDER;
+/** Canary first; host-h and host-i are not in it. */
+const ORDER = ["host-a", "host-b", "host-c", "host-d", "host-e", "host-f", "host-g"];
 const ok = (...hosts: string[]) => new Map(hosts.map((h) => [h, "verified" as const]));
 
 describe("config keys", () => {
-  test("defaults: tailscale is risky, the order is the canary order, and tailscale gets the built-in verify", () => {
-    const c = parseApplyConfig(cfg({ stateDir: "/state.test", host: "host-b" }), "host-b");
+  test("defaults: tailscale is risky, no order is built in, and tailscale gets the built-in verify", () => {
+    expect(DEFAULT_CANARY_ORDER).toEqual([]);
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test", host: "host-b" }), "host-b").tailscaleCanaryOrder).toEqual([]);
+    const c = parseApplyConfig(cfg({ stateDir: "/state.test", host: "host-b", tailscaleCanaryOrder: ORDER }), "host-b");
     expect(c.riskyKeepPrevious).toEqual(["tailscale"]);
-    expect(c.tailscaleCanaryOrder).toEqual(["host-a", "host-b", "host-c", "host-d", "host-e", "host-f", "host-g"]);
+    expect(c.tailscaleCanaryOrder).toEqual(ORDER);
     const check = c.releaseChecks!.find((r) => r.formula === "tailscale")!;
     expect(check.command.slice(2)).toEqual(["--host", "host-b", "--state", "/state.test", "--peers", "host-c,host-d"]);
     expect(check.command[1]!.endsWith("/tailscale-verify.ts")).toBe(true);
@@ -349,7 +352,7 @@ describe("the verify and its record", () => {
 });
 
 describe("the apply run holds tailscale until it is this host's turn", () => {
-  async function run(o: { stopping?: boolean; reviewed?: string; host: string; read?: string[]; reader?: string; candidate?: string; candidates?: string[]; dry?: boolean; casks?: string; formulas?: string; lock?: boolean | "throws"; lockSeq?: boolean[]; stopAfterTake?: boolean; onTake?: (files: Map<string, string>) => void; onRelease?: (files: Map<string, string>) => void; noCheck?: boolean; owners?: boolean; two?: boolean; ownersStray?: boolean; infoFails?: boolean; builtin?: boolean; files?: Record<string, string>; installedList?: string; installed?: string; moveAfterCellar?: string; upgradeRc?: number; risky?: string[]; deps?: Record<string, string>; daemon?: "none" | "stopped" | "old"; startUpgraded?: boolean; waiter?: boolean; noOpt?: boolean; optAfter?: "gone" | "unread"; optAfterUpgrade?: boolean; unreadOpt?: boolean; linkedDir?: boolean; currentAfterCellar?: string; failRead?: string[]; failRemove?: string[]; stoppedLabel?: string; statusRc?: number; failWrite?: string[]; lsof?: string[]; ps?: Record<string, { comm?: string; command?: string; ppid?: string }> }) {
+  async function run(o: { order?: string[]; stopping?: boolean; reviewed?: string; host: string; read?: string[]; reader?: string; candidate?: string; candidates?: string[]; dry?: boolean; casks?: string; formulas?: string; lock?: boolean | "throws"; lockSeq?: boolean[]; stopAfterTake?: boolean; onTake?: (files: Map<string, string>) => void; onRelease?: (files: Map<string, string>) => void; noCheck?: boolean; owners?: boolean; two?: boolean; ownersStray?: boolean; infoFails?: boolean; builtin?: boolean; files?: Record<string, string>; installedList?: string; installed?: string; moveAfterCellar?: string; upgradeRc?: number; risky?: string[]; deps?: Record<string, string>; daemon?: "none" | "stopped" | "old"; startUpgraded?: boolean; waiter?: boolean; noOpt?: boolean; optAfter?: "gone" | "unread"; optAfterUpgrade?: boolean; unreadOpt?: boolean; linkedDir?: boolean; currentAfterCellar?: string; failRead?: string[]; failRemove?: string[]; stoppedLabel?: string; statusRc?: number; failWrite?: string[]; lsof?: string[]; ps?: Record<string, { comm?: string; command?: string; ppid?: string }> }) {
     const h = fakeHost({ formulas: o.formulas ?? "tailscale", verbose: `tailscale (1.78.0) < ${o.reviewed ?? "1.80.2"}\ngood-a (1.0) < 1.1`, formulaTaps: { tailscale: "homebrew/core", "good-a": "homebrew/core" }, dirs: ["/brew/Cellar", "/brew/Cellar/tailscale/1.78.0", ...(o.linkedDir ? ["/brew/var/homebrew/linked"] : [])], ...(o.daemon === "none" ? { ...(o.files ? { files: o.files } : {}) } : { files: { "/Library/LaunchDaemons/sh.brew.tailscale.plist": "", ...o.files } }), ...(o.upgradeRc ? { upgradeRc: { tailscale: o.upgradeRc } } : {}), ...(o.lsof ? { lsof: o.lsof, ps: o.ps } : {}), ...(o.failWrite ? { failWrite: o.failWrite } : {}), ...(o.failRemove ? { failRemove: o.failRemove } : {}), ...(o.failRead ? { failRead: o.failRead } : {}), ...(o.deps ? { deps: o.deps } : {}), ...(o.installedList ? { answers: { "brew list --formula --full-name": { rc: 0, out: o.installedList } } } : {}), ...(o.casks ? { casks: o.casks, caskTaps: { [o.casks]: "homebrew/cask" } } : {}) });
     const listDir = h.fs.listDir;
     h.fs.listDir = async (d) => (d.startsWith("/state.test/release-checks") || d === "/state.test/tailscale-sweep" || d.startsWith("/state.test/owner") ? [...h.files.keys()].filter((k) => k.startsWith(`${d}/`)).map((k) => k.slice(d.length + 1)) : listDir(d));
@@ -398,7 +401,7 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       return h.exec(argv, opt);
     };
     const res = await applyHost(
-      testConfig({ host: o.host, logFile: "/log.test/h.log", riskyKeepPrevious: o.risky ?? ["tailscale"], tailscaleCanaryOrder: DEFAULT_CANARY_ORDER, ...(o.read ? { tailscaleSweepRead: o.read } : {}), ...(o.owners ? { staleOwners: [{ match: o.ownersStray ? "org.example.other" : "org.example.tailscale", probe: ["/opt/svc.test/idle"] }] } : {}), releaseChecks: o.risky?.length === 0 || o.noCheck ? [] : [{ formula: "tailscale", command: ["/opt/x/verify"], retries: 1, timeoutSec: 60, ...(o.builtin ?? true ? { builtin: true } : {}) }] }),
+      testConfig({ host: o.host, logFile: "/log.test/h.log", riskyKeepPrevious: o.risky ?? ["tailscale"], tailscaleCanaryOrder: o.order ?? ORDER, ...(o.read ? { tailscaleSweepRead: o.read } : {}), ...(o.owners ? { staleOwners: [{ match: o.ownersStray ? "org.example.other" : "org.example.tailscale", probe: ["/opt/svc.test/idle"] }] } : {}), releaseChecks: o.risky?.length === 0 || o.noCheck ? [] : [{ formula: "tailscale", command: ["/opt/x/verify"], retries: 1, timeoutSec: 60, ...(o.builtin ?? true ? { builtin: true } : {}) }] }),
       exec, h.fs, { dryRun: o.dry ?? true, ...(o.waiter ? { ownerWaiterArgv: ["/bin/waiter"] } : {}), ...(o.stopping ? { isStopping: () => true } : o.stopAfterTake ? { isStopping: () => locks.some((l) => l.startsWith("take ")) } : {}), ownerLock: { take: async (p) => { locks.push(`take ${p}`); takeAt.push(h.calls.length); o.onTake?.(h.files); if (o.lock === "throws") throw new Error("EROFS: read-only file system"); return o.lockSeq ? (o.lockSeq.shift() ?? true) : (o.lock ?? true); }, release: async (p) => { o.onRelease?.(h.files); locks.push(`release ${p}`); } }, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB },
     );
     return { ...res, files: h.files, filesAtUpgrade: () => filesAtUpgrade, optsOf: (prefix: string) => h.callOpts.filter((c) => c.line.startsWith(prefix)).map((c) => c.opts), calls, locks, takeAt, spawned: h.spawned, envOf: (prefix: string) => h.callOpts.filter((c) => c.line.startsWith(prefix)).map((c) => c.opts?.env), text: [...res.log, ...res.summary].join("\n"), brew: h.calls };
@@ -407,6 +410,14 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     const r = await run({ host: "host-b" });
     expect(r.text).toContain("holding tailscale (tailscale sweep: waiting for host-a: tailscaleSweepRead not set)");
     expect(r.text).not.toContain("release check tailscale:");
+  });
+  test("with no tailscaleCanaryOrder in the config every host is refused, the log says no order is set, and no reader runs", async () => {
+    for (const host of ["host-a", "host-b"]) {
+      const r = await run({ host, order: [], read: ["/x/read"], reader: "host-a 1.80.2\n" });
+      expect(r.text).toContain("holding tailscale (tailscale sweep: no tailscaleCanaryOrder is set: no host upgrades tailscale until the config lists the hosts, canary first)");
+      expect(r.calls).toEqual([]);
+      expect(r.text).not.toContain("release check tailscale:");
+    }
   });
   test("host-h is refused, and so is a host that is not named", async () => {
     expect((await run({ host: "host-h", read: ["/x/read"], reader: "host-a 1.80.2\nhost-b 1.80.2\nhost-c 1.80.2\nhost-d 1.80.2\nhost-e 1.80.2\nhost-f 1.80.2\nhost-g 1.80.2\n" })).text).toContain("host host-h is not in tailscaleCanaryOrder (refused)");
@@ -1471,7 +1482,7 @@ describe("the check the config makes, run as the release check runs it, against 
         resolve({ rc: code, out: String(out), err: String(err) });
       });
     });
-  const built = (state: string) => parseApplyConfig(cfg({ stateDir: state, host: "host-b" }), "host-b").releaseChecks!.find((r) => r.formula === "tailscale")!;
+  const built = (state: string) => parseApplyConfig(cfg({ stateDir: state, host: "host-b", tailscaleCanaryOrder: ORDER }), "host-b").releaseChecks!.find((r) => r.formula === "tailscale")!;
   const lines: string[] = [];
   const env = (e: ReleaseEnv["exec"]) => ({ exec: e, log: lines }) as unknown as ReleaseEnv;
   test("the new daemon answering: the runner's verdict is pass and the record says verified, in a file named for the version", async () => {
@@ -1564,7 +1575,7 @@ describe("a bad link with no keg to blame", () => {
       if (line.startsWith("brew trust ")) return { rc: 0, out: JSON.stringify({ formulae: [] }), err: "" };
       return h.exec(argv, opt);
     };
-    const res = await applyHost(testConfig({ host: "host-a", logFile: "/log.test/h.log", riskyKeepPrevious: ["tailscale"], tailscaleCanaryOrder: DEFAULT_CANARY_ORDER, releaseChecks: [{ formula: "tailscale", command: ["/opt/x/verify"], retries: 1, timeoutSec: 60, builtin: true }] }), exec, h.fs, { dryRun: false, ownerLock: { take: async () => true, release: async () => {} }, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB });
+    const res = await applyHost(testConfig({ host: "host-a", logFile: "/log.test/h.log", riskyKeepPrevious: ["tailscale"], tailscaleCanaryOrder: ORDER, releaseChecks: [{ formula: "tailscale", command: ["/opt/x/verify"], retries: 1, timeoutSec: 60, builtin: true }] }), exec, h.fs, { dryRun: false, ownerLock: { take: async () => true, release: async () => {} }, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB });
     const text = [...res.log, ...res.summary].join("\n");
     // The rack holds 1.84.0 (kept by hand), not the authorized 1.80.2: nothing is blamed, nothing is held or removed for 1.84.0.
     expect(text).toContain("the opt link is missing or names no keg and no installed keg can be named — the check stays pending, nothing is rolled back");
@@ -1594,7 +1605,7 @@ describe("a bad link with no keg to blame", () => {
       if (line.startsWith("brew trust ")) return { rc: 0, out: JSON.stringify({ formulae: [] }), err: "" };
       return h.exec(argv, opt);
     };
-    const res = await applyHost(testConfig({ host: "host-a", logFile: "/log.test/h.log", riskyKeepPrevious: ["tailscale"], tailscaleCanaryOrder: DEFAULT_CANARY_ORDER, releaseChecks: [{ formula: "tailscale", command: ["/opt/x/verify"], retries: 1, timeoutSec: 60, builtin: true }] }), exec, h.fs, { dryRun: false, ownerLock: { take: async () => true, release: async () => {} }, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB });
+    const res = await applyHost(testConfig({ host: "host-a", logFile: "/log.test/h.log", riskyKeepPrevious: ["tailscale"], tailscaleCanaryOrder: ORDER, releaseChecks: [{ formula: "tailscale", command: ["/opt/x/verify"], retries: 1, timeoutSec: 60, builtin: true }] }), exec, h.fs, { dryRun: false, ownerLock: { take: async () => true, release: async () => {} }, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB });
     const text = [...res.log, ...res.summary].join("\n");
     expect(text).toContain("the opt link is missing or names no keg and no installed keg can be named");
     expect(JSON.parse(h.files.get(PENDING_TS)!).verdict).toBeUndefined();
@@ -1649,7 +1660,7 @@ describe("an interrupted install (upgradeStarted, no version on the record)", ()
       if (line.startsWith("brew trust ")) return { rc: 0, out: JSON.stringify({ formulae: [] }), err: "" };
       return h.exec(argv, opt);
     };
-    const res = await applyHost(testConfig({ host: "host-a", logFile: "/log.test/h.log", riskyKeepPrevious: ["tailscale"], tailscaleCanaryOrder: DEFAULT_CANARY_ORDER, releaseChecks: [{ formula: "tailscale", command: ["/opt/x/verify"], retries: 1, timeoutSec: 60, builtin: true }] }), exec, h.fs, { dryRun: false, ownerLock: { take: async () => true, release: async () => {} }, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB });
+    const res = await applyHost(testConfig({ host: "host-a", logFile: "/log.test/h.log", riskyKeepPrevious: ["tailscale"], tailscaleCanaryOrder: ORDER, releaseChecks: [{ formula: "tailscale", command: ["/opt/x/verify"], retries: 1, timeoutSec: 60, builtin: true }] }), exec, h.fs, { dryRun: false, ownerLock: { take: async () => true, release: async () => {} }, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB });
     const text = [...res.log, ...res.summary].join("\n");
     expect(text).toContain("the opt link names no keg of the Cellar (1.80.2 is named only by brew's other links), so 1.80.2 is not verified");
     expect([...h.files.keys()].some((k) => k.includes("release-checks/holds/tailscale"))).toBe(true);
