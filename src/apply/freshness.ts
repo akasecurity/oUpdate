@@ -10,7 +10,7 @@
 
 import type { ApplyFs } from "./fs.ts";
 
-export type FreshKind = "formula" | "cask" | "npm";
+export type FreshKind = "formula" | "cask" | "npm" | "plugin";
 
 export interface FreshSeen {
   kind: FreshKind;
@@ -93,7 +93,7 @@ export function freshnessRows(behind: Behind[], sinceRun: number | undefined, cf
   return { behind: behind.map(behindText), loud };
 }
 
-const KINDS: readonly string[] = ["formula", "cask", "npm"];
+const KINDS: readonly string[] = ["formula", "cask", "npm", "plugin"];
 /** Most entries read from or written to the record; more are cut (the merge compares each seen package with each entry). */
 export const MAX_ENTRIES = 2000;
 /** An entry of a kind not checked for more than this many days is pruned (a host that dropped a manager for good). */
@@ -151,8 +151,9 @@ export async function recordFreshness(o: { fs: ApplyFs; stateDir: string; c: Pic
     o.log.push(`  WARNING: could not read the freshness record ${path} (${oneLine(e)}); not updated this run`);
     return undefined;
   }
-  for (const k of KINDS as FreshKind[]) if (o.c.queried.has(k) || !checked[k]) checked[k] = o.today;
-  const stale = (k: FreshKind) => !o.c.queried.has(k) && daysBetween(checked[k]!, o.today) > UNCHECKED_DAYS;
+  // A plugin day is kept only on a host that has checked plugins (apply.claudePlugins): a host without the lane writes none.
+  for (const k of KINDS as FreshKind[]) if (o.c.queried.has(k) || (!checked[k] && k !== "plugin")) checked[k] = o.today;
+  const stale = (k: FreshKind) => !o.c.queried.has(k) && checked[k] !== undefined && daysBetween(checked[k]!, o.today) > UNCHECKED_DAYS;
   const merged = mergeFreshness(prev, o.c, o.today);
   const pruned = merged.filter((e) => stale(e.kind));
   if (pruned.length) {

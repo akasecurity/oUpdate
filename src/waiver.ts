@@ -7,7 +7,8 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, 
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export interface Waiver {
-  eco: "npm" | "pypi";
+  /** claude-plugin: a held Claude Code plugin update (host apply), named name@marketplace, its sha256 the candidate's tree hash. */
+  eco: "npm" | "pypi" | "claude-plugin";
   name: string;
   version: string;
   /** Lowercase hex sha256 of the binary file's bytes (the hash the review prints for it). */
@@ -48,7 +49,7 @@ export function waiverFingerprint(list: Waiver[]): string {
 function check(w: unknown, where: string): Waiver {
   const o = (w ?? {}) as Record<string, unknown>;
   const s = (k: string) => (typeof o[k] === "string" ? (o[k] as string) : "");
-  if (o.eco !== "npm" && o.eco !== "pypi") throw new Error(`${where}: eco must be npm or pypi`);
+  if (o.eco !== "npm" && o.eco !== "pypi" && o.eco !== "claude-plugin") throw new Error(`${where}: eco must be npm, pypi or claude-plugin`);
   if (!/^[0-9a-f]{64}$/.test(s("sha256"))) throw new Error(`${where}: sha256 must be 64 lowercase hex digits`);
   for (const k of ["name", "version", "reason", "who", "at"]) if (!s(k).trim()) throw new Error(`${where}: ${k} is required`);
   return { eco: o.eco, name: s("name").trim(), version: s("version").trim(), sha256: s("sha256"), reason: s("reason").trim(), who: s("who").trim(), at: s("at") };
@@ -58,12 +59,17 @@ function check(w: unknown, where: string): Waiver {
 export function listWaivers(stateDir: string): Waiver[] {
   const p = waiversPath(stateDir);
   if (!existsSync(p)) return [];
+  return parseWaiverList(readFileSync(p, "utf8"), p);
+}
+
+/** The records of a waivers.json text; throws (naming `where`) when it is not a list of valid records. */
+export function parseWaiverList(text: string, where: string): Waiver[] {
   try {
-    const v = JSON.parse(readFileSync(p, "utf8"));
+    const v = JSON.parse(text);
     if (!Array.isArray(v)) throw new Error("not a list");
     return v.map((w, i) => check(w, `record ${i + 1}`));
   } catch (e) {
-    throw new Error(`${p}: ${e instanceof Error ? e.message : String(e)}`);
+    throw new Error(`${where}: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
 

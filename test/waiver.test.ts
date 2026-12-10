@@ -116,6 +116,16 @@ describe("oupdate waive", () => {
     expect(listWaivers(d)).toEqual([]);
     expect(run(["remove", "--state-dir", d, "--eco", "npm", "--name", "p", "--version", "2.0.0", "--sha256", sha256Hex(wasm(2))])).toBe(1);
   });
+  test("a claude-plugin waiver round-trips through the cli; another eco is still refused", () => {
+    // Fails on: the eco checks in parseWaiveArgs (waive-cli.ts) and check (waiver.ts): a held plugin could not be waived.
+    const dir = tmp();
+    const h = "e".repeat(64);
+    const out: string[] = [];
+    expect(waiveMain(parseWaiveArgs(["add", "--state-dir", dir, "--eco", "claude-plugin", "--name", "tool@example-mkt", "--version", "1.1.0", "--sha256", h, "--reason", "read the diff", "--who", "someone"]), { out: (l) => out.push(l), now: new Date("2026-12-09T00:00:00Z") })).toBe(0);
+    expect(listWaivers(dir)).toMatchObject([{ eco: "claude-plugin", name: "tool@example-mkt", version: "1.1.0", sha256: h }]);
+    expect(() => parseWaiveArgs(["add", "--state-dir", dir, "--eco", "cargo", "--name", "p", "--version", "1", "--sha256", h, "--reason", "r", "--who", "w"])).toThrow("--eco must be npm, pypi or claude-plugin");
+  });
+
   test("a usage error throws", () => {
     expect(() => parseWaiveArgs(["add", "--state-dir", "x"])).toThrow();
     expect(() => parseWaiveArgs(["nope"])).toThrow(/usage/);
