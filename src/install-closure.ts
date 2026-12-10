@@ -6168,13 +6168,17 @@ export function holdsWriteSpawn(fromKey: string, source: string): boolean {
 }
 function widenJsScan(ctx: Ctx, key: string, text: string): void {
   writeSpawn = false;
-  const tier = classifyJs(key, text);
+  const tier0 = classifyJs(key, text);
+  // An exported loader (a parameter load released because nothing in its own file calls the export) is called by any file that requires this one,
+  // with values this read does not see: held whole when another file of the package names this file in a literal relative load.
+  const expHeld = !tier0.all && tier0.exp === true && requiredElsewhere(ctx, key);
+  const tier = expHeld ? { ...tier0, all: true } : tier0;
   // A whole-package tier that only the index read added leaves the write-and-spawn record as it was: main's files still come out.
   // The replay of an unresolved line reads with noWiden: widenEvery adds nothing there, so the writer's own record is all it leaves, and it stays whatever holds the package.
   // Both are taken before any recursive read: a literal this file names is classified by the same entry, which resets the flags of the last read.
   const ws = writeSpawn && (!tier.all || indexOnlyAll || heldAll || inLoose);
   // A file held whole by a hold of this change keeps both records whatever the early exits of that hold left unread: the self-run comparison must not depend on what a later hold overwrote.
-  const looseAll = tier.all && (inLoose || heldAll);
+  const looseAll = tier.all && (inLoose || heldAll || expHeld);
   if (tier.all) widenEvery(ctx);
   else {
     if (tier.pkg) widenPackage(ctx, tier.tests, tier.flows);
@@ -6192,6 +6196,38 @@ function widenJsScan(ctx: Ctx, key: string, text: string): void {
   // widenEvery and noteWriteSpawn touch separate state (noteWriteSpawn reads no ctx.files), so their order does not matter.
   if (ws || looseAll || (tier.late && !tier.all)) (ctx.wsWriters ??= new Set<string>()).add(key);
   if (ws) noteWriteSpawn(ctx);
+}
+
+// Every file of the package a literal relative load names, read from every .js/.cjs/.mjs file's text (comments dropped), with the files that name it.
+// Built once per context, only when an exported loader asks. A name is matched as Node resolves it: the file itself, with an extension added, or a
+// directory's index. A load the read cannot decode names nothing here (that file holds on its own).
+const reqIndex = new WeakMap<Ctx, Map<string, Set<string>>>();
+function requiredElsewhere(ctx: Ctx, key: string): boolean {
+  let idx = reqIndex.get(ctx);
+  if (!idx) {
+    idx = new Map();
+    reqIndex.set(ctx, idx);
+    const load = new RegExp(LITERAL_LOAD.source, "g");
+    for (const k of ctx.logical.values()) {
+      if (!/\.(?:js|cjs|mjs)$/i.test(k)) continue;
+      const bytes = ctx.bytes.get(k);
+      if (!bytes) continue;
+      const src = dec.decode(bytes);
+      for (const m of (codeOnly(src, [], true) ?? src).matchAll(load)) {
+        let spec = m[2] || m[4] || m[6] || "";
+        if (spec.includes("\\")) spec = decodeJsString(spec) ?? "";
+        const target = spec.startsWith(".") ? relFrom(k, spec) : undefined;
+        if (!target) continue;
+        const at = idx.get(target);
+        if (at) at.add(k);
+        else idx.set(target, new Set([k]));
+      }
+    }
+  }
+  const bare = key.replace(/\.(?:js|cjs|mjs)$/i, "");
+  const dir = /(?:^|\/)index\.(?:js|cjs|mjs)$/i.test(key) ? key.slice(0, Math.max(0, key.lastIndexOf("/"))) : undefined;
+  for (const name of [key, bare, ...(dir !== undefined ? [dir] : [])]) for (const from of idx.get(name) ?? []) if (from !== key) return true;
+  return false;
 }
 
 // A file that writes a loader surface and starts a process or loads code can change what any later file does, so every file of the package but the manifests and
@@ -6215,7 +6251,7 @@ type JsEffect =
 // `late`: the file widens to every file only after the literals of the files already scanned are read (the read of the written names found it): the
 // widening there would take every file in first, and a literal then finds its file already taken in and raises no stop (script depth) that the scan
 // without the widening raises.
-export type JsTier = { all: boolean; pkg: boolean; tests: boolean; flows: boolean; same: boolean; dirs: string[]; lits: string[]; late?: boolean };
+export type JsTier = { all: boolean; pkg: boolean; tests: boolean; flows: boolean; same: boolean; dirs: string[]; lits: string[]; late?: boolean; exp?: boolean };
 
 // eval/Function/vm of a value we cannot see can load any file, docs included.
 // A string literal or a read of a literal path is not that shape.
@@ -7281,7 +7317,7 @@ function classifyJsScan(fromKey: string, source: string): JsTier {
   const tier: JsTier = { all: false, pkg: false, tests: false, flows: false, same: false, dirs: [], lits: [] };
   const text = codeOnly(source, [], true) ?? source;
   if (hasUnbounded(text, source)) tier.all = true;
-  const late = { all: false, wr: false };
+  const late: { all: boolean; wr: boolean; exp?: boolean } = { all: false, wr: false };
   cls = { text, raw: source, ...pathNames(text), bind: new Map(), memo: new Map(), visiting: new Set(), steps: 0, defSteps: 0, fold: new Map(), foldSteps: 0 };
   try {
     const unbounded = tier.all;
@@ -7321,6 +7357,8 @@ function classifyJsScan(fromKey: string, source: string): JsTier {
     if (!tier.all) heldAll = true;
     tier.all = true;
   } else if (late.wr) tier.late = true;
+  // A parameter load released only because the function is exported, with no call of the export in this file: the files that require this one are read in widenJsScan.
+  if (late.exp && !tier.all) tier.exp = true;
   if (!tier.all && indexKeyUse(source)) {
     tier.all = true;
     indexOnlyAll = true;
@@ -7925,7 +7963,7 @@ function memberValueText(text: string, from: number, reads: { left: number }, st
 }
 // `late.all` is set by a widening that main does not reach: the caller applies it once every later scan has run, so a scan that stops there (the
 // budget) stops as it does on main, and the file is held as a fault instead of released.
-function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boolean {
+function constPartsWiden(text: string, late: { all: boolean; wr: boolean; exp?: boolean }): boolean {
   const c = cls!;
   const budget = 8 * text.length + 100000;
   let spent = 0;
@@ -8681,12 +8719,14 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean }): boo
         if (ex && /^\s*(?:[;,)}\n]|$)/.test(post)) {
           const k = ex[1]!.startsWith("module") && !ex[2] ? undefined : ex[2] ?? null;
           if (k !== null && (exportUsed(k) || exportLeak() || keyMismatch(k))) return true;
+          if (k !== null) late.exp = true;
           continue;
         }
         const key = expObj4.some(([o, c]) => at > o && at < c) && /^\s*[,}]/.test(post) ? KEY4.exec(pre) : null;
         if (key) {
           const k = key[1] ?? name;
           if (exportUsed(k) || exportLeak() || keyMismatch(k)) return true;
+          late.exp = true;
           continue;
         }
         return true;
