@@ -442,10 +442,10 @@ describe("renderDigest: summary parts", () => {
 
   test("the run's config backup lines after the summary are notes, a failed delete waits on you", () => {
     // Fails on: readRunBlock (prev-log.ts) sent "config backup: ..." lines to run.other, shown as unrecognized under Waiting on you.
-    const text = digest(`${QUIET}[notify] 📋 studio host-update done (oupdate)\nconfig backup: deleted /home/u/.config/oupdate/config.json.bak-1\nconfig backup: would delete /home/u/.config/oupdate/config.json.pre-2\nconfig backup: cleanup skipped — config.json changed during the run\nWARNING: config backup: could not delete /home/u/.config/oupdate/config.json.bak-3 (EACCES)\n`);
-    expect(section(text, "Waiting on you")).toBe("- config backup: could not delete /home/u/.config/oupdate/config.json.bak-3 (EACCES)");
+    const text = digest(`${QUIET}[notify] 📋 studio host-update done (oupdate)\nconfig backup: deleted /srv/oupdate/config.json.bak-1\nconfig backup: would delete /srv/oupdate/config.json.pre-2\nconfig backup: cleanup skipped — config.json changed during the run\nWARNING: config backup: could not delete /srv/oupdate/config.json.bak-3 (EACCES)\n`);
+    expect(section(text, "Waiting on you")).toBe("- config backup: could not delete /srv/oupdate/config.json.bak-3 (EACCES)");
     expect(section(text, "Notes")).toBe(
-      "- config backup: deleted /home/u/.config/oupdate/config.json.bak-1\n- config backup: would delete /home/u/.config/oupdate/config.json.pre-2\n- config backup: cleanup skipped — config.json changed during the run",
+      "- config backup: deleted /srv/oupdate/config.json.bak-1\n- config backup: would delete /srv/oupdate/config.json.pre-2\n- config backup: cleanup skipped — config.json changed during the run",
     );
   });
 
