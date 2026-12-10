@@ -311,6 +311,7 @@
   "test/targets/pins-npm.test.ts",
   "test/targets/pins-propose.test.ts",
   "test/targets/reach.test.ts",
-  "test/targets/run.test.ts"
+  "test/targets/run.test.ts",
+  "test/install-closure-param.test.ts"
  ]
 }
