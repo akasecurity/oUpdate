@@ -220,6 +220,8 @@ export interface ApplyConfig {
   /** macOS only: apps kept allowed through the application firewall after each upgrade (firewall.ts). [] (the default) is off. */
   firewallAllow: FirewallAllow[];
   caps?: Caps;
+  /** A time budget, in ms, for one update's whole review (every chunk and retry): a reviewer upstream that stalls costs at most this, and the update holds. Unset (the default): no budget, each call is bounded by the reviewer's own timeout only. */
+  reviewBudgetMs?: number;
 }
 
 export const DEFAULTS = {
@@ -237,7 +239,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "bun", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "claudePlugins", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "timeoutMs", "upgradeTimeoutMs", "npmRegistry", "firewallAllow", "caps",
+  "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "claudePlugins", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
 
@@ -652,6 +654,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     ...reviewerFields(a, w),
     timeoutMs: posInt(a, "timeoutMs", w) ?? DEFAULTS.timeoutMs,
     upgradeTimeoutMs: posInt(a, "upgradeTimeoutMs", w, 2147483647) ?? DEFAULTS.upgradeTimeoutMs,
+    ...(a.reviewBudgetMs !== undefined ? { reviewBudgetMs: posInt(a, "reviewBudgetMs", w, 2147483647) } : {}),
     npmRegistry: str(a, "npmRegistry", w) ?? DEFAULTS.npmRegistry,
     firewallAllow: parseFirewallAllow(a.firewallAllow, `${w}.firewallAllow`),
     caps,

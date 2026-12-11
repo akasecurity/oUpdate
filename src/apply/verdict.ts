@@ -71,14 +71,17 @@ export function reviewBox(title: string, answer: string): string[] {
   return [`┌─ ${title}`, ...answer.replace(/\r\n?/g, "\n").split("\n").map((l) => `│ ${l}`), "└─"];
 }
 
-export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: Grounding; box?: string; chunk?: number }): Promise<ChunkVerdict> {
+export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: Grounding; box?: string; chunk?: number; left?: () => number }): Promise<ChunkVerdict> {
   const log: string[] = [];
   const again = `re-reviewing ${opts.chunk === undefined ? "" : `chunk ${opts.chunk} `}once`;
   let ask = prompt;
   for (let calls = 1; ; calls++) {
     let text: unknown;
+    // Under a budget each call gets only what is left of it; none left, no call (the update holds).
+    const left = opts.left?.();
     try {
-      text = await r.review(ask);
+      if (left !== undefined && left <= 0) throw new Error("review time budget spent");
+      text = await r.review(ask, left === undefined ? undefined : { timeoutMs: left });
     } catch {
       text = undefined;
     }

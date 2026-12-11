@@ -48,7 +48,7 @@ export async function composeStep(
   c: { composeDir: string; services?: Record<string, ServiceConfig> },
   exec: Exec,
   r: Reviewer,
-  o: { dryRun: boolean; now: Date },
+  o: { dryRun: boolean; now: Date; reviewBudgetMs?: number },
 ): Promise<ComposeStepResult | undefined> {
   const listed = Object.entries(c.services ?? {}).filter(([, s]) => s.policy !== "report");
   if (!listed.length) return undefined;
@@ -138,7 +138,7 @@ export async function composeStep(
       lines.push(`compose: ${name} ${ref}: running image -> pulled`, ...diff.split("\n").map((l) => `    ${l}`));
       let answer = "";
       try {
-        answer = await r.review(composePrompt(o.now.toISOString().slice(0, 10), [ref], diffs));
+        answer = await r.review(composePrompt(o.now.toISOString().slice(0, 10), [ref], diffs), o.reviewBudgetMs ? { timeoutMs: o.reviewBudgetMs } : undefined);
       } catch (e) {
         lines.push(`compose: ${name} review failed: ${e instanceof Error ? e.message : String(e)}`);
       }

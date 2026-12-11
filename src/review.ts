@@ -125,7 +125,7 @@ export interface ReviewInput {
   maxStages?: number;
   /** Recorded acceptances of a shipped binary by hash (waiver.ts). A hold whose only cause is binaries every one of which is waived for this release lands. */
   waivers?: Waiver[];
-  /** A time budget, in ms, for the whole read, checked between parts: one slow call is not cut short. Once it has run out no further part is asked: the parts not yet read are held as unread and the review stops for a human. Unset (the default), or not a positive number, there is no time limit. At least one part is always read. */
+  /** A time budget, in ms, for the whole read: each part's call gets only what is left of it, so a stalled call ends at the budget. Once it has run out no further part is asked: the parts not yet read are held as unread and the review stops for a human. Unset (the default), or not a positive number, there is no time limit. At least one part is always read. */
   maxReadMs?: number;
 }
 

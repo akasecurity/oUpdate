@@ -29,6 +29,11 @@ describe("parseApplyConfig", () => {
     expect(parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta").upgradeTimeoutMs).toBe(1200000);
     expect(parseApplyConfig(cfg({ stateDir: "/state.test", upgradeTimeoutMs: 1234 }), "hosta").upgradeTimeoutMs).toBe(1234);
   });
+  test("reviewBudgetMs: unset by default, set from the file, a zero an error", () => {
+    expect("reviewBudgetMs" in parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta")).toBe(false);
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test", reviewBudgetMs: 4321 }), "hosta").reviewBudgetMs).toBe(4321);
+    expect(() => parseApplyConfig(cfg({ stateDir: "/state.test", reviewBudgetMs: 0 }), "hosta")).toThrow(/reviewBudgetMs must be a positive integer/);
+  });
   test("claudePlugins: absent by default; profiles required; review true by default; a claude binary required; bad values an error", () => {
     // Fails on: the claudePlugins block in parseApplyConfig (config.ts): the key was refused as unknown or its defaults were wrong.
     expect(parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta").claudePlugins).toBeUndefined();

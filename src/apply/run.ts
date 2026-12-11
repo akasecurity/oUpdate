@@ -314,7 +314,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     git: gitVia(x),
     ruby: portableRuby(x, cfg.brew, (p) => fs.isExecutable(p)),
   };
-  const tbOpts: TypeBOptions = { officialTaps: cfg.officialTaps, host, logFile: cfg.logFile, notify, caps: cfg.caps, upstreamTaps: cfg.upstreamTaps, allowPrerelease: cfg.allowPrerelease };
+  const tbOpts: TypeBOptions = { officialTaps: cfg.officialTaps, host, logFile: cfg.logFile, notify, caps: cfg.caps, reviewBudgetMs: cfg.reviewBudgetMs, upstreamTaps: cfg.upstreamTaps, allowPrerelease: cfg.allowPrerelease };
 
   const brewFailed = async (name: string) => {
     b.failed.push(name);

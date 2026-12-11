@@ -71,6 +71,7 @@ export interface AppOptions {
   stateDir: string;
   notify: (text: string) => void | Promise<void>;
   caps?: Caps;
+  reviewBudgetMs?: number;
   /** The detached restart's stderr file. */
   detachedLog: string;
 }
@@ -211,6 +212,7 @@ Artifact: the project's own signed, notarized app bundle from its GitHub release
     diff: body,
     diffLabel: "Release supply-chain surface:",
     caps: o.caps,
+    budgetMs: o.reviewBudgetMs,
     host: o.host,
     logFile: o.logFile,
     notify: o.notify,

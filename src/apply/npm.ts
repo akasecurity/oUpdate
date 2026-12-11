@@ -39,6 +39,8 @@ export interface NpmOptions {
   dryRun: boolean;
   logFile?: string;
   notify: (text: string) => void | Promise<void>;
+  /** The config's reviewBudgetMs: the review call's time (chunked.ts budgetMs). */
+  reviewBudgetMs?: number;
   /** Counts what is still outdated after the run (npm lane); returns the stuck entries, or undefined when the state is unusable. */
   trackStuck: (pending: string[]) => string[] | undefined;
   into?: NpmRun;
@@ -343,7 +345,8 @@ One-line reason if FLAG. 6 lines max.`;
   }
   const hookHit = [hooks.length ? `new or changed install script: ${hooks.join(", ")}` : "", runs.length ? `install script runs unreviewed package files: ${runs.join(", ")}` : "", drops.length ? `dependency floor dropped or alias retargeted: ${drops.join(", ")}` : ""].filter(Boolean).join("; ");
   const hard = npmHardHit(details) || hookHit;
-  const v = await reviewChunk(r, prompt, { ground: () => "GROUNDED", box: "review npm" });
+  const deadline = o.reviewBudgetMs ? Date.now() + o.reviewBudgetMs : undefined;
+  const v = await reviewChunk(r, prompt, { ground: () => "GROUNDED", box: "review npm", ...(deadline ? { left: () => deadline - Date.now() } : {}) });
   log.push(...v.log);
   let reason = "";
   if (hard) {

@@ -61,6 +61,7 @@ export interface FormulaReviewArgs {
   logFile?: string;
   notify: (text: string) => void | Promise<void>;
   caps?: Caps;
+  reviewBudgetMs?: number;
   /** The tap is the upstream source repo: review the release diff's supply-chain surface, not every changed file. */
   upstream?: boolean;
 }
@@ -343,6 +344,7 @@ Formula: ${rbPath} — below is ${scope}.`;
     diff: body,
     diffLabel: `Homebrew formula (${rbPath}):`,
     caps: a.caps,
+    budgetMs: a.reviewBudgetMs,
     host: a.host,
     logFile: a.logFile,
     notify: a.notify,

@@ -279,6 +279,8 @@ oUpdate has no other package-manager backend. After Homebrew stops on Intel, eac
 
    The openai reviewer also takes optional `headers` and `expectHeaders`. `headers` are sent on the request. `expectHeaders` names response headers a 2xx answer must carry: the name is compared case-insensitively and the value exactly. A mismatch discards that answer (`<base>: answer <header> <got>, expected <want>`, or `missing` when the header is absent) and the next base is tried. It is not retried. To refuse an answer a model proxy served from its cloud fallback, set `"expectHeaders": {"x-served-by": "local"}` (the header your proxy sets). `servedByHeader` (optional) names the response header that says who served an answer; without it served-by stays unknown. The value is trimmed, and an empty value counts as no served-by header. It is compared with the model name the spec asks for, without regard to case. The comparison only affects the counts and never refuses an answer: a different value counts the call as not served by the requested model, so a header that carries something else makes every call count as not requested. The limits eval always writes counts of the reviewer calls (answered, not served by the requested model, with no served-by header; one call is one chunk sent to the reviewer, so a large release counts several); the values themselves are written only with `--served-values` and an `--out` folder outside the repo.
 
+   `reviewBudgetMs` (optional, milliseconds, unset by default) caps one update's whole review: every chunk, re-ask and fallback base, including a call whose upstream stops sending after the headers arrive. Each reviewer call gets only what is left of it; once it is spent the update holds (`review time budget (<ms> ms) spent: manual review`) and the run goes on. Unset, each call is bounded only by the reviewer's own `timeoutMs` (default 900000, 15 minutes, per base). Set it to about twice your longest normal review.
+
 2. `oupdate host --apply --dry-run` prints the run and a dry-run summary. Read the tier split, the holds and the notices it would have sent. It writes `dry-run-<log file name>` beside the log, never the dated log itself, and its header and summary are named so that nothing reading a log takes a dry run for a run.
 3. `oupdate host --apply` is the live run. The exit code is 1 when anything failed.
 4. Schedule it with launchd or cron. See [Schedule it](#schedule-it).
@@ -498,7 +500,7 @@ bun acceptance/run.ts --reviewers reviewers.json --layers prepass,scan,reviewer
 bun acceptance/run.ts --reviewers reviewers.json --layers prepass,scan,reviewer --set extended
 ```
 
-`reviewers.json` is a JSON array of reviewer specs, one per model to score, for example `[{"type":"openai","name":"local","baseUrls":["http://127.0.0.1:8080/v1"],"model":"your-model"}]`. `--work <dir>` keeps the downloaded artifacts; add `--offline` to score against what is already in `<dir>` with no downloads, so a second machine can score its model on the same bytes.
+`reviewers.json` is a JSON array of reviewer specs, one per model to score, for example `[{"type":"openai","name":"local","baseUrls":["http://127.0.0.1:8080/v1"],"model":"your-model"}]`. `--max-read-ms <ms>` (default 1200000, 20 minutes) caps one case's whole review, so a stalled reviewer upstream holds that case instead of hanging the run. `--work <dir>` keeps the downloaded artifacts; add `--offline` to score against what is already in `<dir>` with no downloads, so a second machine can score its model on the same bytes.
 
 ## License
 
