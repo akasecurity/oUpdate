@@ -88,8 +88,9 @@ const reviewers: (ReviewerSpec | undefined)[] = rspec
   ? (JSON.parse(rspec.trimStart().startsWith("[") ? rspec : readFileSync(rspec, "utf8")) as unknown[]).map(validateReviewerSpec)
   : [undefined];
 // One case's whole review time (reviewUpdate's maxReadMs): a reviewer upstream that stalls costs at most this, and the case holds.
-const maxReadMs = Number(flag("--max-read-ms") ?? 1_200_000);
-if (!Number.isInteger(maxReadMs) || maxReadMs < 1) throw new Error("--max-read-ms must be a positive integer (ms)");
+// Given, it needs a value (an empty one is not the default), and at most 2147483647: a longer timer overflows setTimeout.
+const maxReadMs = argv.includes("--max-read-ms") ? Number(flag("--max-read-ms") || NaN) : 1_200_000;
+if (!Number.isInteger(maxReadMs) || maxReadMs < 1 || maxReadMs > 2147483647) throw new Error("--max-read-ms must be a positive integer (ms), at most 2147483647");
 const sspec = flag("--scanner");
 const scanner = sspec ? makeScanner(parseScannerSpec(sspec)) : undefined;
 

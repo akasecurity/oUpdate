@@ -137,12 +137,18 @@ export async function composeStep(
       const hits = structuralHits(diffs);
       lines.push(`compose: ${name} ${ref}: running image -> pulled`, ...diff.split("\n").map((l) => `    ${l}`));
       let answer = "";
+      const asked = Date.now();
       try {
         answer = await r.review(composePrompt(o.now.toISOString().slice(0, 10), [ref], diffs), o.reviewBudgetMs ? { timeoutMs: o.reviewBudgetMs } : undefined);
       } catch (e) {
         lines.push(`compose: ${name} review failed: ${e instanceof Error ? e.message : String(e)}`);
       }
       lines.push(`compose: ${name} review: ${answer.split("\n")[0] ?? ""}`);
+      // An APPROVE that came in after the budget ran out cannot land: the service holds on the budget.
+      if (o.reviewBudgetMs && Date.now() - asked >= o.reviewBudgetMs && approvedAnswer(answer) && !hits.length) {
+        flags.push(`flag: HELD service ${name}, review time budget (${o.reviewBudgetMs} ms) spent, pulled, not started`);
+        continue;
+      }
       if (hits.length || !approvedAnswer(answer)) {
         if (hits.length) lines.push("STRUCTURAL PRE-GATE: layer lines matched high-signal patterns —", ...hits.map((h) => `    ${h}`));
         flags.push(`flag: HELD service ${name}, ${hits.length ? `pre-gate: ${hits.length} hit${hits.length === 1 ? "" : "s"}` : answer ? "review did not approve" : "review unavailable"}, pulled, not started`);

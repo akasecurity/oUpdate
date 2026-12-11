@@ -20,6 +20,28 @@ function stalled(): string {
 }
 
 describe("chunkedReview budgetMs", () => {
+  test("an APPROVE that comes back after the budget ran out holds on the budget", async () => {
+    // Fails on: the late-APPROVE check in reviewChunk (verdict.ts): without it the late APPROVE lands.
+    // A reviewer that overruns the timeout it is given (an adapter that starts its timer late).
+    const r = { name: "late", review: async () => (await Bun.sleep(300), "APPROVE\nno attack indicators found") };
+    const res = await chunkedReview(r, {
+      title: "Type B review", label: "pkgx", upgrade: "1.0 → 1.1", head: "HEAD", tail: "TAIL",
+      diff: genFile("a.py", 20), host: "fixture", notify: () => {}, budgetMs: 100,
+    });
+    expect(res.approved).toBe(false);
+    expect(res.reason).toBe("review time budget (100 ms) spent: manual review");
+    expect(res.log).toContain("APPROVE came in after the review time budget ran out: held");
+  }, 8000);
+
+  test("an APPROVE inside the budget still lands", async () => {
+    const r = { name: "quick", review: async () => "APPROVE\nno attack indicators found" };
+    const res = await chunkedReview(r, {
+      title: "Type B review", label: "pkgx", upgrade: "1.0 → 1.1", head: "HEAD", tail: "TAIL",
+      diff: genFile("a.py", 20), host: "fixture", notify: () => {}, budgetMs: 5000,
+    });
+    expect(res.approved).toBe(true);
+  });
+
   test("a stream that stops after the headers ends at the budget and holds", async () => {
     const r = openaiReviewer({ name: "router", baseUrls: [stalled()], model: "m" });
     const t0 = Date.now();
