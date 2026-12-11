@@ -28,8 +28,8 @@ test("a nested .localhost name and a trailing dot are read the same way", async 
 });
 
 test("a .localhost name with any address off the machine is not safe", async () => {
-  expect(await keySafeUrlResolved("http://models.localhost:8080/", answers("127.0.0.1", "10.0.0.5").lookup)).toBe(false);
-  expect(await keySafeUrlResolved("http://models.localhost:8080/", answers("192.168.1.9").lookup)).toBe(false);
+  expect(await keySafeUrlResolved("http://models.localhost:8080/", answers("127.0.0.1", "203.0.113.5").lookup)).toBe(false);
+  expect(await keySafeUrlResolved("http://models.localhost:8080/", answers("198.51.100.9").lookup)).toBe(false);
 });
 
 test("a .localhost name the resolver fails on or gives nothing for is not safe", async () => {
@@ -46,7 +46,7 @@ test("a name that only contains localhost is never looked up", async () => {
 });
 
 test("https and the literal loopback names need no lookup", async () => {
-  const r = answers("10.0.0.5");
+  const r = answers("203.0.113.5");
   expect(await keySafeUrlResolved("https://models.example.com/", r.lookup)).toBe(true);
   expect(await keySafeUrlResolved("http://127.0.0.1:8080/", r.lookup)).toBe(true);
   expect(await keySafeUrlResolved("http://localhost:8080/", r.lookup)).toBe(true);
