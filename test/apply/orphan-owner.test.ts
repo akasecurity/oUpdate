@@ -86,6 +86,8 @@ describe("owner waiter: a command job", () => {
     stale?: [boolean, boolean];
     argvRc?: number;
     busy?: boolean;
+    /** Successive ESTABLISHED answers (true = a connection; the last repeats), in place of busy. */
+    busySeq?: boolean[];
     /** ps of pid 20 fails (rc 2, or timed out) from this ps call on (1-based); undefined: never. */
     psFailsFrom?: number;
     psTimesOut?: boolean;
@@ -114,6 +116,7 @@ describe("owner waiter: a command job", () => {
     let psCalls = 0;
     let mapsCalls = 0;
     let uidCalls = 0;
+    const busySeq = [...(s.busySeq ?? [])];
     const exec: Exec = async (argv) => {
       const line = argv.join(" ");
       calls.push(line);
@@ -134,6 +137,7 @@ describe("owner waiter: a command job", () => {
         const st = mapsCalls >= 2 && s.staleAfterIdle !== undefined ? s.staleAfterIdle : staleBefore;
         return { rc: 0, out: `vmctl 20 u txt REG 1,4 1 2 ${st ? (s.old ?? OLD) : `${CELLAR}/vm/1.1`}/bin/vmctl\n`, err: "" };
       }
+      if (argv[0] === "/usr/sbin/lsof" && argv.includes("-iTCP") && busySeq.length) return (busySeq.length > 1 ? busySeq.shift()! : busySeq[0]) ? { rc: 0, out: "COMMAND PID\nvmctl 20 u IPv4 TCP (ESTABLISHED)\n", err: "" } : { rc: 1, out: "", err: "" };
       if (argv[0] === "/usr/sbin/lsof" && argv.includes("-iTCP")) return s.busy ? { rc: 0, out: "COMMAND PID\nvmctl 20 u IPv4 TCP (ESTABLISHED)\n", err: "" } : { rc: 1, out: "", err: "" };
       if (argv[0] === "/usr/sbin/lsof") return { rc: 0, out: `vmctl 20 u txt REG 1,4 1 2 ${(restarted ? staleAfter : staleBefore) ? (s.old ?? OLD) : `${CELLAR}/vm/1.1`}/bin/vmctl\n`, err: "" };
       if (argv[0] === "/x/busy") return { rc: s.busyRc ?? 1, out: (s.busyRc ?? 1) ? "1 job\n" : "", err: "" };
@@ -186,6 +190,17 @@ describe("owner waiter: a command job", () => {
     expect(w.calls).toContain("/x/busy");
     expect(w.calls).not.toContain(ARGV.join(" "));
     expect(w.outcome()).toEqual([`no longer running: ${GLOB} (pid 20)`]);
+  });
+  test("a command job that took a connection while the busy check ran is waited on again before its argv", async () => {
+    // Fails on owner-waiter.ts commandJob() (no idle sample after an asked gate): an orphan of the tailscale keg that went active during the check had its argv run.
+    const TS = `${CELLAR}/tailscale/1.0`;
+    const w = env({ old: TS, busyRc: 0, busySeq: [false, true, false, false] });
+    w.queue(job({ keg: TS }));
+    expect(await runOwnerWaiter(w.env, { ...opts, staleOwners: [{ command: GLOB, restart: ARGV }], busyGate: ["/x/busy"] })).toBe(0);
+    const run = w.calls.indexOf(ARGV.join(" "));
+    expect(run).toBeGreaterThan(-1);
+    expect(w.calls.filter((c) => c === "/x/busy").length).toBe(2);
+    expect(w.calls.slice(0, run).filter((c) => c.includes("-iTCP")).length).toBe(4);
   });
   test("idle, then the entry's argv runs (never launchctl), and the stale pid ending is healthy", async () => {
     const w = env();

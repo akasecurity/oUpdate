@@ -332,6 +332,23 @@ describe("staleKegCheck: restart", () => {
     expect(calls.some((c) => c.includes("launchctl kickstart"))).toBe(false);
     expect(v.log.some((l) => l.includes("host busy") && l.includes("after the failed helper"))).toBe(true);
   });
+  test("an incomplete lsof scan counts as a pid running Tailscale: a custom-label daemon is held on a busy host; the same daemon on a complete scan is not asked", async () => {
+    // Fails at src/apply/kegs.ts runsTailscale (`!scan.clean` dropped): a daemon whose tailscale map the cut scan missed was kickstarted on a busy host.
+    const head = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n";
+    const run = async (first: string | { out: string; err: string }) => {
+      const f = fakeEnv(base("redis", { "/Library/LaunchDaemons": ["sh.brew.redis.plist"] }, { lsof: [first, `${head}${fresh("redis")}\n`] }));
+      const inner = f.env.exec;
+      f.env.exec = async (argv, eo) => (argv[0] === "/x/busy" ? (f.calls.push("/x/busy"), { rc: 1, out: "1 job\n", err: "" }) : inner(argv, eo));
+      await staleKegCheck(f.env, opts({ busyGate: ["/x/busy"] }).o);
+      return f.calls;
+    };
+    const dirty = await run({ out: `${head}${stale("redis")}\n`, err: "lsof: WARNING: can't stat() nfs file system\n" });
+    expect(dirty).toContain("/x/busy");
+    expect(dirty.some((c) => c.includes("launchctl kickstart"))).toBe(false);
+    const clean = await run(`${head}${stale("redis")}\n`);
+    expect(clean).not.toContain("/x/busy");
+    expect(clean).toContain("sudo -n launchctl kickstart -k system/sh.brew.redis");
+  });
   test("the restart helper call is bounded by restartHelper.timeoutSec; unset, it carries no bound of its own (the run limit applies)", async () => {
     const mk = () => fakeEnv({ ...base("redis", { "/Library/LaunchDaemons": ["sh.brew.redis.plist"] }), files: ["/usr/local/sbin/restart-helper"] });
     const a = mk();

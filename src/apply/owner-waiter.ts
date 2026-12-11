@@ -367,6 +367,8 @@ export interface OwnerWaiterOptions {
 const BUSY_BOUND_MS = 2 * 60 * 60_000;
 /** How often a job launchd keeps replacing during the wait is checked again before it is held. */
 const REPLACED_MAX = 5;
+/** How long the lsof that reads whether a job's pid runs Tailscale may take (past it: counts as Tailscale). */
+export const TAILSCALE_MAPS_TIMEOUT_MS = 30_000;
 
 /** `launchctl print <target>`: its pid, state and plist path. */
 export function parsePrint(out: string): { pid?: string; state?: string; path?: string } {
@@ -528,7 +530,7 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
   const runsTailscale = async (q: QueuedOwner, pid: string) => {
     const cellar = dirname(dirname(q.keg));
     if (inTailscaleRack(cellar, q.keg)) return true;
-    const r = await env.exec([o.lsof, "-nP", "-w", "-a", "-p", pid, "-d", "txt,mem"]);
+    const r = await env.exec([o.lsof, "-nP", "-w", "-a", "-p", pid, "-d", "txt,mem"], { timeoutMs: TAILSCALE_MAPS_TIMEOUT_MS });
     if (r.rc !== 0 || r.timedOut) return true;
     return r.out.split("\n").some((line) => { const f = line.trim().split(/\s+/); return f[1] === pid && inTailscaleRack(cellar, f.at(-1) ?? ""); });
   };
@@ -543,18 +545,24 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     for (const h of kegHolders(r.out, cellar)) if (h.pid === pid && (h.keg === keg || other(h.keg) || !(await env.isDir(h.keg)))) return true;
     return false;
   };
+  /** One idle sample: the probe exits 0, else no ESTABLISHED TCP on the pid (lsof exits 1 with nothing to list; anything else counts as busy). */
+  const idleNow = async (q: QueuedOwner, pid: string) => {
+    if (q.probe) {
+      const r = await env.exec(q.probe, { timeoutMs: o.probeTimeoutMs ?? 30_000, ...LOG_ONLY });
+      return r.rc === 0 && !r.timedOut;
+    }
+    const r = await env.exec([o.lsof, "-nP", "-w", "-a", "-p", pid, "-iTCP", "-sTCP:ESTABLISHED"]);
+    return r.rc === 1 && !r.out.trim();
+  };
   /** Idle: the probe exits 0, else no ESTABLISHED TCP on the pid for idleMs straight. False once busy past the bound. */
   const waitIdle = async (q: QueuedOwner, pid: string) => {
     const start = env.now();
     let since: number | undefined;
     for (;;) {
       if (q.probe) {
-        const r = await env.exec(q.probe, { timeoutMs: o.probeTimeoutMs ?? 30_000, ...LOG_ONLY });
-        if (r.rc === 0 && !r.timedOut) return true;
+        if (await idleNow(q, pid)) return true;
       } else {
-        const r = await env.exec([o.lsof, "-nP", "-w", "-a", "-p", pid, "-iTCP", "-sTCP:ESTABLISHED"]);
-        // lsof exits 1 with nothing to list: no connection. Anything else counts as busy.
-        const idle = r.rc === 1 && !r.out.trim();
+        const idle = await idleNow(q, pid);
         if (!idle) since = undefined;
         else {
           since ??= env.now();
@@ -635,14 +643,20 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
       if (!again?.pid) return { kind: "not-running", line: `held: ${shown(q.label)} not running` };
       plist = again.path ?? plist;
       if (again.pid === pid) {
-        // The busy gate right before the restart; when it was asked, the pid is read once more (the check may take a while: a pid launchd replaced meanwhile is waited on again).
+        // The busy gate right before the restart; when it was asked, the pid is read once more (the check may take a while: a pid launchd replaced meanwhile is waited on again),
+        // and so is its idle condition (a connection taken meanwhile is waited on again, as a replaced pid is).
         const busy = await gate(q, pid);
         if (busy) return { kind: "busy", line: `held: busy ${shown(q.label)} (host busy: ${busy})` };
         if (busy === undefined) break;
         again = await print(q.target);
         if (!again?.pid) return { kind: "not-running", line: `held: ${shown(q.label)} not running` };
         plist = again.path ?? plist;
-        if (again.pid === pid) break;
+        if (again.pid === pid) {
+          if (await idleNow(q, pid)) break;
+          if (tries >= REPLACED_MAX) return { kind: "busy", line: `held: busy ${shown(q.label)} (went busy again during the busy check ${REPLACED_MAX + 1} times)` };
+          env.log(`${shown(q.label)}: busy again after the busy check (pid ${pid})`);
+          continue;
+        }
       }
       if (!q.required && (await onDeletedKeg(again.pid, q.keg, false, q.expect)) === false) return { kind: "already", line: `already on the new keg: ${shown(q.label)}` };
       if (tries >= REPLACED_MAX) return { kind: "busy", line: `held: ${shown(q.label)} keeps being replaced (pid ${again.pid})` };
@@ -699,15 +713,21 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     };
     const before = await check();
     if (before) return before;
-    env.log(`${shown(q.label)}: waiting for idle (pid ${q.pid})`);
-    if (!(await waitIdle(q, q.pid))) return { kind: "busy", line: `held: busy ${shown(q.label)} (busy past ${Math.round(bound / 60_000)} min)` };
-    const after = await check();
-    if (after) return after;
-    const busy = await gate(q, q.pid);
-    if (busy) return { kind: "busy", line: `held: busy ${shown(q.label)} (host busy: ${busy})` };
-    // Read again after an asked gate (the check may take a while): ended, changed or already off the keg is not restarted.
-    const last = busy === undefined ? undefined : await check();
-    if (last) return last;
+    for (let tries = 0; ; tries++) {
+      env.log(`${shown(q.label)}: waiting for idle (pid ${q.pid})`);
+      if (!(await waitIdle(q, q.pid))) return { kind: "busy", line: `held: busy ${shown(q.label)} (busy past ${Math.round(bound / 60_000)} min)` };
+      const after = await check();
+      if (after) return after;
+      const busy = await gate(q, q.pid);
+      if (busy) return { kind: "busy", line: `held: busy ${shown(q.label)} (host busy: ${busy})` };
+      if (busy === undefined) break;
+      // Read again after an asked gate (the check may take a while): ended, changed or already off the keg is not restarted; a connection taken meanwhile is waited on again.
+      const last = await check();
+      if (last) return last;
+      if (await idleNow(q, q.pid)) break;
+      if (tries >= REPLACED_MAX) return { kind: "busy", line: `held: busy ${shown(q.label)} (went busy again during the busy check ${REPLACED_MAX + 1} times)` };
+      env.log(`${shown(q.label)}: busy again after the busy check (pid ${q.pid})`);
+    }
     await hooks.restarting?.(undefined);
     return finish(q, (await restartJob(q)) ?? (await commandHealth(q, q.pid)), undefined);
   };

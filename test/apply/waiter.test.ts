@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { killLive, realExec, resetStopping, type Exec } from "../../src/apply/exec.ts";
 import { staleKegCheck, type KegEnv } from "../../src/apply/kegs.ts";
-import { matchOwner, parsePrintCommand, ownerOps, ownerWaiterReport, queueOwners, makeFlockLock, realTakeLock, runOwnerWaiter, type OwnerWaiterEnv, type QueuedOwner } from "../../src/apply/owner-waiter.ts";
+import { matchOwner, parsePrintCommand, ownerOps, ownerWaiterReport, queueOwners, makeFlockLock, realTakeLock, runOwnerWaiter, TAILSCALE_MAPS_TIMEOUT_MS, type OwnerWaiterEnv, type QueuedOwner } from "../../src/apply/owner-waiter.ts";
 import { handoff, mtimeDayOf, realSpawnDetached, waiterReport, type DeferredService, type WaiterEnv } from "../../src/apply/waiter.ts";
 
 const root = mkdtempSync(join(tmpdir(), "oupdate-waiter-"));
@@ -476,6 +476,53 @@ describe("owner waiter", () => {
     expect(idle31).toBeGreaterThan(-1);
     expect(idle31).toBeLessThan(kick);
     expect(w.calls.filter((c) => c === "/x/busy").length).toBe(2);
+  });
+  test("a custom-label job whose maps cannot be read (lsof fails or times out) counts as running Tailscale: held on a busy host; the read is bounded", async () => {
+    // Fails on owner-waiter.ts runsTailscale `if (r.rc !== 0 || r.timedOut) return true;` (flipped to false): a supervisor whose maps could not be read was kickstarted on a busy host.
+    for (const answer of [{ rc: 1, out: "", err: "lsof: failed" }, { rc: 0, out: "", err: "", timedOut: true }]) {
+      const w = owEnv({});
+      const inner = w.env.exec;
+      const bounds: (number | undefined)[] = [];
+      w.env.exec = async (argv, eo) => {
+        if (argv[0] === "/usr/sbin/lsof" && argv.includes("txt,mem")) return (w.calls.push(argv.join(" ")), bounds.push(eo?.timeoutMs), answer);
+        return inner(argv, eo);
+      };
+      gated(w, () => 1);
+      w.queue(item());
+      await runOwnerWaiter(w.env, { dir: Q, lsof: "/usr/sbin/lsof", idleMs: 0, busyGate: ["/x/busy"] });
+      expect(w.calls).toContain("/x/busy");
+      expect(w.calls.some((c) => c.includes("kickstart"))).toBe(false);
+      expect(w.outcome()).toEqual(["held: busy org.example.svc (host busy: the busy check exited 1: 1 job)"]);
+      // Fails on owner-waiter.ts runsTailscale (no timeoutMs): a hung lsof held the waiter with no bound.
+      expect(bounds).toEqual([TAILSCALE_MAPS_TIMEOUT_MS]);
+    }
+  });
+  test("a job that took a connection while the busy check ran is waited on again before the restart, and held once it keeps doing so", async () => {
+    // Fails on owner-waiter.ts job() (no idle sample after an asked gate): the up-to-60 s check ran after the idle wait, and an active tailscaled was kickstarted.
+    const w = owEnv({ busy: [false, true, false, false] });
+    gated(w, () => 0);
+    w.queue(item({ label: "sh.brew.tailscale", target: "system/sh.brew.tailscale" }));
+    await runOwnerWaiter(w.env, { dir: Q, lsof: "/usr/sbin/lsof", idleMs: 0, busyGate: ["/x/busy"] });
+    const kick = w.calls.findIndex((c) => c.includes("kickstart"));
+    expect(kick).toBeGreaterThan(-1);
+    expect(w.calls.filter((c) => c === "/x/busy").length).toBe(2);
+    expect(w.calls.slice(0, kick).filter((c) => c.includes("-iTCP")).length).toBe(4);
+    expect(w.logs).toContain("sh.brew.tailscale: busy again after the busy check (pid 20)");
+    // Busy after every check: held after REPLACED_MAX + 1 rounds, never restarted.
+    const always = owEnv({ busy: [false, true] });
+    let n = 0;
+    const inner = always.env.exec;
+    always.env.exec = async (argv, eo) => {
+      if (argv[0] === "/x/busy") return (always.calls.push("/x/busy"), { rc: 0, out: "", err: "" });
+      // Every sample alternates: idle for the wait, busy right after the gate.
+      if (argv.includes("-iTCP")) return (always.calls.push(argv.join(" ")), n++ % 2 ? { rc: 0, out: "COMMAND PID\ntailscaled 20 u IPv4 TCP (ESTABLISHED)\n", err: "" } : { rc: 1, out: "", err: "" });
+      return inner(argv, eo);
+    };
+    always.queue(item({ label: "sh.brew.tailscale", target: "system/sh.brew.tailscale" }));
+    await runOwnerWaiter(always.env, { dir: Q, lsof: "/usr/sbin/lsof", idleMs: 0, busyGate: ["/x/busy"] });
+    expect(always.calls.some((c) => c.includes("kickstart"))).toBe(false);
+    expect(always.calls.filter((c) => c === "/x/busy").length).toBe(6);
+    expect(always.outcome()).toEqual(["held: busy sh.brew.tailscale (went busy again during the busy check 6 times)"]);
   });
   /** An outcome file as the waiter writes one. */
   const outcomeFile = (n: number, text: string): [string, string] => [`${Q}/outcomes/${String(n).padStart(15, "0")}-1-${n}.txt`, `${text}\n`];

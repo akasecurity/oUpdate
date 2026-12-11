@@ -573,9 +573,9 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     return true;
   };
   /** Makes the restart; returns how a package on this target is accounted for. */
-  /** Whether this pid runs Tailscale: the keg it was met on, or any file it maps (its executable included), is in the tailscale rack. */
+  /** Whether this pid runs Tailscale: the keg it was met on, or any file it maps (its executable included), is in the tailscale rack. An incomplete scan counts as yes (fail closed). */
   const runsTailscale = (pid: string, keg: string) =>
-    inTailscaleRack(cellar, keg) || maps.split("\n").some((line) => { const f = line.trim().split(/\s+/); return f[1] === pid && inTailscaleRack(cellar, f.at(-1) ?? ""); });
+    inTailscaleRack(cellar, keg) || !scan.clean || maps.split("\n").some((line) => { const f = line.trim().split(/\s+/); return f[1] === pid && inTailscaleRack(cellar, f.at(-1) ?? ""); });
   const restartOnce = async (pkg: string, label: string, target: string, system: boolean, helper: boolean, pid: string, keg: string): Promise<Outcome> => {
     // A helper from step 2 still running as root: no second helper, kickstart or owner restart races it.
     // Held by the daemon's own package (and the package its brew service label names, below) when its executable is a keg file in the cellar: a dependency keg sorting before the helper's keg must not
