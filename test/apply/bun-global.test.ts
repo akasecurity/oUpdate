@@ -12,7 +12,7 @@ const DIR = "/home.test/.bun/install/global";
 const PKG = JSON.stringify({ dependencies: { "@example/cli": "^0.166.0", plain: "^1.0.0" } });
 const LS = (cli = "0.166.0", plain = "1.0.0") => `${DIR} node_modules (5 installed)\n├── @example/cli@${cli}\n└── plain@${plain}\n`;
 
-function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; latest?: Record<string, string | undefined>; addRc?: number; lands?: Record<string, string>; scripts?: string; review?: string; lockIntegrity?: string } = {}) {
+function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; latest?: Record<string, string | undefined>; addRc?: number; lands?: Record<string, string>; scripts?: string; review?: string; lockIntegrity?: string; budgetMs?: number } = {}) {
   const calls: string[] = [];
   const ls = [...(o.ls ?? [LS(), LS("0.174.0", "1.0.0")])];
   // bun.lock follows the tree bun last printed: one top-level entry per package with its integrity.
@@ -46,8 +46,12 @@ function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; lat
     notify: (t) => void notices.push(t),
     trackStuck: () => [],
     record: async (e) => void records.push(...e),
+    ...(o.budgetMs !== undefined ? { reviewBudgetMs: o.budgetMs } : {}),
   });
-  const r = { name: "test", review: async () => o.review ?? APPROVE };
+  // Under a budget the reviewer runs out whatever time the call is given, then fails, as a stalled upstream does.
+  const r = o.budgetMs === undefined
+    ? { name: "test", review: async () => o.review ?? APPROVE }
+    : { name: "test", review: async (_p: string, c?: { timeoutMs?: number }) => { await Bun.sleep((c?.timeoutMs ?? 0) + 5); throw new Error("capped"); } };
   return { calls, notices, records, go: (dryRun = false) => bunGlobalSection(exec, r, opts(dryRun)) };
 }
 
@@ -154,6 +158,16 @@ describe("bunGlobalSection", () => {
     const h = host({ ls: [LS("0.175.0-alpha.1")] });
     expect((await h.go(true)).status).toBe("nothing to update");
   });
+});
+
+describe("bunGlobalSection review budget", () => {
+  test("the config's review budget caps the bun lane's review, and a spent budget holds with its reason", async () => {
+    // Fails on: reviewBudgetMs not passed from bunGlobalSection to npmSection (bun-global.ts): the review runs uncapped.
+    const h = host({ budgetMs: 50 });
+    const s = await h.go();
+    expect(s.status).toBe("FLAGGED — review time budget (50 ms) spent: manual review");
+    expect(h.calls.filter((c) => c.startsWith("bun add"))).toEqual([]);
+  }, 8000);
 });
 
 describe("bunStep in a run", () => {

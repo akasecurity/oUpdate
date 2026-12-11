@@ -29,6 +29,8 @@ export interface BunGlobalOptions {
   trackStuck: (pending: string[]) => string[] | undefined;
   record?: (entries: { manager: "npm" | "bun"; name: string; from: string; to: string }[]) => Promise<void>;
   logFile?: string;
+  /** The config's reviewBudgetMs: the review call's time, as in the npm lane. */
+  reviewBudgetMs?: number;
   into?: NpmRun;
 }
 
@@ -71,7 +73,7 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
   };
   const run: NpmRun = o.into ?? { log: [], pending: [], upgraded: [], failed: [], held: [], errored: false };
   const res = await npmSection(exec, r, {
-    npm: o.npm, host: o.host, registry: o.registry, dryRun: o.dryRun, logFile: o.logFile, notify: o.notify, trackStuck: o.trackStuck, record: o.record, into: run,
+    npm: o.npm, host: o.host, registry: o.registry, dryRun: o.dryRun, logFile: o.logFile, notify: o.notify, trackStuck: o.trackStuck, record: o.record, reviewBudgetMs: o.reviewBudgetMs, into: run,
     globals: {
       label: "bun",
       async outdated() {
