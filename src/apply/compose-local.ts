@@ -138,7 +138,7 @@ export async function composeStep(
       lines.push(`compose: ${name} ${ref}: running image -> pulled`, ...diff.split("\n").map((l) => `    ${l}`));
       let answer = "";
       let capped = false;
-      const asked = Date.now();
+      const asked = performance.now(); // monotonic: a wall-clock step must not stretch or cut the budget
       try {
         answer = await r.review(composePrompt(o.now.toISOString().slice(0, 10), [ref], diffs), o.reviewBudgetMs ? { timeoutMs: o.reviewBudgetMs } : undefined);
       } catch (e) {
@@ -147,8 +147,11 @@ export async function composeStep(
         lines.push(`compose: ${name} review failed: ${e instanceof Error ? e.message : String(e)}`);
       }
       lines.push(`compose: ${name} review: ${answer.split("\n")[0] ?? ""}`);
-      // An APPROVE that came in after the budget ran out cannot land: the service holds on the budget (a pre-gate hit is said first).
-      if (o.reviewBudgetMs && (capped || (Date.now() - asked >= o.reviewBudgetMs && approvedAnswer(answer))) && !hits.length) {
+      // An APPROVE that came in after the budget ran out cannot land, and a review that failed once the budget was spent
+      // (capped or not: one base refused, the next stalled to the cap) is the budget hold, not "review unavailable". A pre-gate
+      // hit, and an answer that did not approve, are said first.
+      const late = o.reviewBudgetMs !== undefined && performance.now() - asked >= o.reviewBudgetMs;
+      if (o.reviewBudgetMs && !hits.length && (capped || (late && (approvedAnswer(answer) || answer === "")))) {
         flags.push(`flag: HELD service ${name}, review time budget (${o.reviewBudgetMs} ms) spent, pulled, not started`);
         continue;
       }

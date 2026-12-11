@@ -1,5 +1,5 @@
 // The compose step of the host flow: per-service policy over a local docker (compose-local.ts).
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { composeStep, type ServiceConfig } from "../../src/apply/compose-local.ts";
 import type { Exec } from "../../src/apply/exec.ts";
 import { ReviewerError, type Reviewer } from "../../src/review.ts";
@@ -93,6 +93,9 @@ const step = (f: ReturnType<typeof fake>, services: Record<string, ServiceConfig
 };
 const changes = (calls: string[]) => calls.filter((c) => /^docker compose (pull|up)\b/.test(c));
 
+const spies: { mockRestore(): void }[] = [];
+afterEach(() => spies.splice(0).forEach((s) => s.mockRestore()));
+
 describe("composeStep", () => {
   test("auto: a pulled image that differs is reviewed and, approved, only that service is started; a service not listed is never pulled", async () => {
     // Fails on: the policy loop in composeStep (compose-local.ts): on main nothing pulls or starts a compose service on the host.
@@ -116,6 +119,27 @@ describe("composeStep", () => {
     // Fails on: the late-APPROVE check after r.review in composeStep (compose-local.ts): without it the late APPROVE starts the service.
     const f = fake();
     const r: Reviewer = { name: "late", review: async () => (await Bun.sleep(300), "APPROVE\nno attack indicators found") };
+    const res = await composeStep({ composeDir: DIR, services: { web: { policy: "auto" } } }, f.x, r, { dryRun: false, now: NOW, reviewBudgetMs: 100 });
+    expect(res?.parts).toEqual(["flag: HELD service web, review time budget (100 ms) spent, pulled, not started"]);
+    expect(changes(f.calls)).toEqual(["docker compose pull --quiet web"]);
+  });
+  test("a review that fails once the budget is spent, not capped, holds on the budget; an explicit FLAG is said first", async () => {
+    // Fails on: the elapsed-time check on a failed review in composeStep (compose-local.ts): it said "review unavailable".
+    // One base refused (401), the fallback stalled to the cap: the adapter's error is not capped.
+    const failed: Reviewer = { name: "mixed", review: async () => { await Bun.sleep(300); throw new ReviewerError("reviewer mixed failed: 401; timed out"); } };
+    const f = fake();
+    const res = await composeStep({ composeDir: DIR, services: { web: { policy: "auto" } } }, f.x, failed, { dryRun: false, now: NOW, reviewBudgetMs: 100 });
+    expect(res?.parts).toEqual(["flag: HELD service web, review time budget (100 ms) spent, pulled, not started"]);
+    const flag: Reviewer = { name: "late-flag", review: async () => (await Bun.sleep(300), "FLAG: new layer fetches a script") };
+    const g = fake();
+    const held = await composeStep({ composeDir: DIR, services: { web: { policy: "auto" } } }, g.x, flag, { dryRun: false, now: NOW, reviewBudgetMs: 100 });
+    expect(held?.parts).toEqual(["flag: HELD service web, review did not approve, pulled, not started"]);
+  });
+  test("a wall clock that steps back during the review does not stretch the budget: the late APPROVE holds", async () => {
+    // Fails on: the elapsed time in composeStep measured on Date.now: the step back reads as no time spent.
+    const real = Date.now.bind(Date);
+    const r: Reviewer = { name: "late", review: async () => (spies.push(spyOn(Date, "now").mockImplementation(() => real() - 3_600_000)), await Bun.sleep(300), "APPROVE\nno attack indicators found") };
+    const f = fake();
     const res = await composeStep({ composeDir: DIR, services: { web: { policy: "auto" } } }, f.x, r, { dryRun: false, now: NOW, reviewBudgetMs: 100 });
     expect(res?.parts).toEqual(["flag: HELD service web, review time budget (100 ms) spent, pulled, not started"]);
     expect(changes(f.calls)).toEqual(["docker compose pull --quiet web"]);

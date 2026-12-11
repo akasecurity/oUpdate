@@ -345,14 +345,15 @@ One-line reason if FLAG. 6 lines max.`;
   }
   const hookHit = [hooks.length ? `new or changed install script: ${hooks.join(", ")}` : "", runs.length ? `install script runs unreviewed package files: ${runs.join(", ")}` : "", drops.length ? `dependency floor dropped or alias retargeted: ${drops.join(", ")}` : ""].filter(Boolean).join("; ");
   const hard = npmHardHit(details) || hookHit;
-  const deadline = o.reviewBudgetMs ? Date.now() + o.reviewBudgetMs : undefined;
-  const v = await reviewChunk(r, prompt, { ground: () => "GROUNDED", box: "review npm", ...(deadline ? { left: () => deadline - Date.now() } : {}) });
+  // A monotonic clock, as in reviewUpdate: a wall-clock step must not stretch or cut the budget.
+  const deadline = o.reviewBudgetMs ? performance.now() + o.reviewBudgetMs : undefined;
+  const v = await reviewChunk(r, prompt, { ground: () => "GROUNDED", box: "review npm", ...(deadline !== undefined ? { left: () => deadline - performance.now() } : {}) });
   log.push(...v.log);
   let reason = "";
   if (hard) {
     log.push(`${label}: STRUCTURAL FLAG (pre-gate) — ${hard}`);
     reason = `FLAG: ${hard} (structural pre-gate)`;
-  } else if (v.verdict === "UNAVAILABLE") reason = deadline !== undefined && deadline - Date.now() <= 0 ? `review time budget (${o.reviewBudgetMs} ms) spent: manual review` : "reviewer unavailable";
+  } else if (v.verdict === "UNAVAILABLE") reason = v.spent ? `review time budget (${o.reviewBudgetMs} ms) spent: manual review` : "reviewer unavailable";
   else if (v.verdict === "FLAG") reason = v.reason ?? "FLAG";
   if (reason) {
     await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(reason)}\nPackages: ${esc(names.join(" "))}\nLog: ${o.logFile ?? "-"}`);

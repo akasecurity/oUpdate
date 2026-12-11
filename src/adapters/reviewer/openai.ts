@@ -252,7 +252,9 @@ function readServedBy(headers: Headers, name: string | undefined): string | unde
  * call throws ReviewerError, transient only when every base tried failed with a 5xx or 408, a network error or a timeout
  * before a 2xx answer.
  */
-export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostLookup } = {}): Reviewer {
+/** Test seams: the .localhost name lookup, and the clock the caller's cap is measured on (monotonic by default). */
+export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostLookup; now?: () => number } = {}): Reviewer {
+  const now = deps.now ?? (() => performance.now());
   checkReviewerName(cfg.name);
   cfg.baseUrls.forEach((b, i) => checkBaseUrl(b, i));
   checkExpectHeaders(cfg.expectHeaders);
@@ -287,7 +289,7 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
         if (!again) transient = false;
       };
       // The caller's cap covers every base and every try in this call.
-      const deadline = opts?.timeoutMs !== undefined ? Date.now() + opts.timeoutMs : undefined;
+      const deadline = opts?.timeoutMs !== undefined ? now() + opts.timeoutMs : undefined;
       for (const [i, base] of cfg.baseUrls.entries()) {
         at = i;
         let url: string;
@@ -311,7 +313,7 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
           fail(base, "skipped, a configured header is not valid");
           continue;
         }
-        let left = deadline === undefined ? undefined : deadline - Date.now();
+        let left = deadline === undefined ? undefined : deadline - now();
         if (left !== undefined && left <= 0) {
           capped = true;
           fail(base, "skipped, the call's time is spent", true);
@@ -319,7 +321,7 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
         }
         // The name lookup counts against the caller's cap too: a lookup that outlasts it ends the base as the cap would.
         const safe = key || (cfg.headers && Object.keys(cfg.headers).length) ? await withinCap(keySafeUrlResolved(url, deps.lookup), left) : true;
-        left = deadline === undefined ? undefined : deadline - Date.now();
+        left = deadline === undefined ? undefined : deadline - now();
         if (safe === "spent" || (left !== undefined && left <= 0)) {
           capped = true;
           fail(base, "skipped, the call's time is spent", true);

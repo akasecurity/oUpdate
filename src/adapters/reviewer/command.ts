@@ -56,12 +56,12 @@ export function commandReviewer(cfg: CommandReviewerConfig): Reviewer {
   return {
     name: cfg.name,
     review(prompt, opts) {
-      const deadline = opts?.timeoutMs !== undefined ? Date.now() + opts.timeoutMs : undefined;
+      const deadline = opts?.timeoutMs !== undefined ? performance.now() + opts.timeoutMs : undefined; // monotonic, as in reviewUpdate
       const spent = () => new ReviewerError(`reviewer ${cfg.name}: time cap (${opts?.timeoutMs} ms) spent`, true, true);
       let gaveUp = false;
       const run = turn.then(async () => {
         if (isStopping()) throw new Error(`reviewer ${cfg.name} not started: oupdate is stopping`);
-        const left = deadline === undefined ? undefined : deadline - Date.now();
+        const left = deadline === undefined ? undefined : deadline - performance.now();
         if (gaveUp || (left !== undefined && left <= 0)) throw spent();
         const own = cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS;
         const capped = left !== undefined && left < own;
@@ -87,7 +87,7 @@ export function commandReviewer(cfg: CommandReviewerConfig): Reviewer {
         timer = setTimeout(() => {
           gaveUp = true;
           reject(spent());
-        }, Math.max(0, deadline - Date.now()));
+        }, Math.max(0, deadline - performance.now()));
       });
       return Promise.race([run, cap]).finally(() => clearTimeout(timer));
     },

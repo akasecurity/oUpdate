@@ -197,8 +197,9 @@ export async function chunkedReview(r: Reviewer, a: ChunkedReviewInput): Promise
     if (n === 0) return "no review chunks: manual review";
     if (n > 1) log.push(`reviewing in ${n} chunks (≤ ${caps.lines} lines / ${caps.bytes} bytes each)`);
     const budget = a.budgetMs !== undefined && Number.isFinite(a.budgetMs) && a.budgetMs > 0 ? a.budgetMs : undefined;
-    const deadline = budget === undefined ? undefined : Date.now() + budget;
-    const left = deadline === undefined ? undefined : () => deadline - Date.now();
+    // A monotonic clock, as in reviewUpdate: a wall-clock step must not stretch or cut the budget.
+    const deadline = budget === undefined ? undefined : performance.now() + budget;
+    const left = deadline === undefined ? undefined : () => deadline - performance.now();
     for (const [k, c] of split.chunks.entries()) {
       const i = k + 1;
       const prompt = `${a.head}\nChunk ${i} of ${n}\n\n${a.diffLabel ?? "GitHub compare API source diff:"}\n${c.text}\n\n${a.tail}`;
@@ -212,7 +213,7 @@ export async function chunkedReview(r: Reviewer, a: ChunkedReviewInput): Promise
       }
       log.push(`review chunk ${i}/${n}: FLAG (lines ${c.from}-${c.to})`);
       let reason = v.reason ?? "FLAG";
-      if (v.verdict === "UNAVAILABLE" && left && left() <= 0) reason = `review time budget (${budget} ms) spent: manual review`;
+      if (v.verdict === "UNAVAILABLE" && v.spent) reason = `review time budget (${budget} ms) spent: manual review`;
       if (n > 1) reason += ` (chunk ${i}/${n}, lines ${c.from}-${c.to})`;
       return reason;
     }
