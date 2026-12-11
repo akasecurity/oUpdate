@@ -144,6 +144,13 @@ describe("composeStep", () => {
     expect(res?.parts).toEqual(["flag: HELD service web, review time budget (100 ms) spent, pulled, not started"]);
     expect(changes(f.calls)).toEqual(["docker compose pull --quiet web"]);
   });
+  test("a real outage with budget time left is still \"review unavailable\"", async () => {
+    // Guards the elapsed-time check on a failed review in composeStep (compose-local.ts): an empty answer alone is not the budget.
+    const down: Reviewer = { name: "down", review: async () => { throw new Error("down"); } };
+    const f = fake();
+    const res = await composeStep({ composeDir: DIR, services: { web: { policy: "auto" } } }, f.x, down, { dryRun: false, now: NOW, reviewBudgetMs: 5000 });
+    expect(res?.parts).toEqual(["flag: HELD service web, review unavailable, pulled, not started"]);
+  });
   test("an APPROVE inside the review budget still starts the service", async () => {
     // Fails on: the elapsed-time check after r.review in composeStep: read the other way, a quick APPROVE would hold.
     const f = fake();

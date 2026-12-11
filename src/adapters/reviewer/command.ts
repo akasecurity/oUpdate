@@ -61,12 +61,14 @@ export function commandReviewer(cfg: CommandReviewerConfig): Reviewer {
       let gaveUp = false;
       const run = turn.then(async () => {
         if (isStopping()) throw new Error(`reviewer ${cfg.name} not started: oupdate is stopping`);
+        if (gaveUp || (deadline !== undefined && deadline - performance.now() <= 0)) throw spent();
+        const dir = reviewDir(cfg.workRoot ?? tmpdir());
+        empty(dir);
+        // The setup above is synchronous and can use up the cap: what is left is read after it, and none left, no spawn.
         const left = deadline === undefined ? undefined : deadline - performance.now();
         if (gaveUp || (left !== undefined && left <= 0)) throw spent();
         const own = cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS;
         const capped = left !== undefined && left < own;
-        const dir = reviewDir(cfg.workRoot ?? tmpdir());
-        empty(dir);
         try {
           const r = await realExec(cfg.argv, { cwd: dir, stdin: prompt, timeoutMs: capped ? left : own });
           if (r.timedOut) throw capped ? spent() : new Error(`reviewer ${cfg.name} timed out`);

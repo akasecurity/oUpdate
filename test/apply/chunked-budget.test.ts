@@ -5,6 +5,10 @@ import { commandReviewer } from "../../src/adapters/reviewer/command.ts";
 import { openaiReviewer } from "../../src/adapters/reviewer/openai.ts";
 import { ReviewerError } from "../../src/review.ts";
 import { chunkedReview } from "../../src/apply/chunked.ts";
+import { reviewChunk } from "../../src/apply/verdict.ts";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { genFile } from "./helpers.ts";
 
 const servers: ReturnType<typeof Bun.serve>[] = [];
@@ -16,7 +20,11 @@ function wallClockStepsBack(): void {
   const real = Date.now.bind(Date);
   spies.push(spyOn(Date, "now").mockImplementation(() => real() - 3_600_000));
 }
-afterAll(() => servers.forEach((s) => s.stop(true)));
+const roots: string[] = [];
+afterAll(() => {
+  servers.forEach((s) => s.stop(true));
+  roots.forEach((d) => rmSync(d, { recursive: true, force: true }));
+});
 
 // Answers 200 with the start of a JSON body, then never sends another byte.
 function stalled(): string {
@@ -42,6 +50,21 @@ describe("openaiReviewer caller's cap", () => {
     expect((e as ReviewerError).message).toContain("skipped, the call's time is spent");
   }, 8000);
 
+  test("a cap that fires while a 503's body is canceled ends the base, not after the retry backoff", async () => {
+    // Fails on: the `signal.aborted` check before the retry wait in openaiReviewer's review (openai.ts): the abort
+    // listener comes after the abort, so the whole 5 s backoff is waited out.
+    const body = () => new ReadableStream({ cancel: () => Bun.sleep(300) });
+    const fetches = spyOn(globalThis, "fetch").mockImplementation((async () => new Response(body(), { status: 503 })) as unknown as typeof fetch);
+    spies.push(fetches);
+    const r = openaiReviewer({ name: "router", baseUrls: ["http://127.0.0.1:9/"], model: "m", retryDelaysMs: [5000] });
+    const t0 = performance.now();
+    const e = await r.review("p", { timeoutMs: 100 }).then(() => undefined, (x: unknown) => x);
+    const took = performance.now() - t0;
+    expect(fetches).toHaveBeenCalledTimes(1);
+    expect((e as ReviewerError).capped).toBe(true);
+    expect(took).toBeLessThan(2000);
+  }, 10000);
+
   test("a name lookup that outlasts the cap ends the call at the cap, capped", async () => {
     // Fails on: the lookup in openaiReviewer's review (openai.ts) awaited with no cap, and left read before it.
     // A plain-http .localhost base with headers is looked up first; this lookup takes 3 s, then says loopback.
@@ -57,6 +80,56 @@ describe("openaiReviewer caller's cap", () => {
     expect((e as ReviewerError).message).toContain("skipped, the call's time is spent");
     expect(took).toBeLessThan(1500);
   }, 8000);
+});
+
+describe("commandReviewer caller's cap", () => {
+  test("a setup that uses up the cap never starts the command", async () => {
+    // Fails on: the time left read after reviewDir()/empty() in commandReviewer's review (command.ts): read before the
+    // synchronous setup, the command spawned with the stale allowance.
+    const root = mkdtempSync(join(tmpdir(), "oup-cap-setup-"));
+    roots.push(root);
+    const marker = join(root, "started");
+    const r = commandReviewer({ name: "marker", argv: ["/bin/sh", "-c", `: > '${marker}'; echo APPROVE`], workRoot: root });
+    expect(await r.review("p")).toContain("APPROVE");
+    rmSync(marker);
+    // The review dir now exists: fill it so that emptying it takes far longer than the cap.
+    const dir = join(root, readdirSync(root).find((d) => d.startsWith("oupdate-review-"))!);
+    for (let i = 0; i < 6000; i++) writeFileSync(join(dir, `f${i}`), "");
+    const e = await r.review("p", { timeoutMs: 50 }).then(() => undefined, (x: unknown) => x);
+    expect((e as ReviewerError).capped).toBe(true);
+    await Bun.sleep(1000);
+    expect(existsSync(marker)).toBe(false);
+  }, 20000);
+});
+
+describe("reviewChunk under a budget", () => {
+  test("a chunk with no time left makes no call and counts none", async () => {
+    // Fails on: the no-time-left return in reviewChunk (verdict.ts): it counted the call it skipped.
+    let made = 0;
+    const r = { name: "count", review: async () => (made++, "APPROVE") };
+    const v = await reviewChunk(r, "p", { ground: () => "GROUNDED", left: () => 0 });
+    expect(made).toBe(0);
+    expect(v.calls).toBe(0);
+    expect(v.spent).toBe(true);
+  });
+  test("a capped reviewer error with time still left holds on the budget", async () => {
+    // Guards the `capped ||` in reviewChunk's spent (verdict.ts): the clock alone says time is left.
+    const r = { name: "capped", review: async () => { throw new ReviewerError("x", true, true); } };
+    const res = await chunkedReview(r, {
+      title: "Type B review", label: "pkgx", upgrade: "1.0 → 1.1", head: "HEAD", tail: "TAIL",
+      diff: genFile("a.py", 20), host: "fixture", notify: () => {}, budgetMs: 5000,
+    });
+    expect(res.reason).toBe("review time budget (5000 ms) spent: manual review");
+  });
+  test("a real outage with time left is \"reviewer unavailable\", not the budget", async () => {
+    // Guards `left !== undefined &&` in reviewChunk's spent and the clock check beside it.
+    const r = { name: "down", review: async () => { throw new Error("down"); } };
+    const res = await chunkedReview(r, {
+      title: "Type B review", label: "pkgx", upgrade: "1.0 → 1.1", head: "HEAD", tail: "TAIL",
+      diff: genFile("a.py", 20), host: "fixture", notify: () => {}, budgetMs: 5000,
+    });
+    expect(res.reason).toBe("[no review output: reviewer unavailable]");
+  });
 });
 
 describe("chunkedReview budgetMs", () => {

@@ -190,6 +190,11 @@ describe("npmSection", () => {
     const s = await npmSection(host().exec, scripted([new Error("down")]).r, opts().o);
     expect(s.status).toBe("FLAGGED — reviewer unavailable");
   });
+  test("a real outage with budget time left is still \"reviewer unavailable\"", async () => {
+    // Guards the spent flag in npmSection (npm.ts): only a spent budget is the budget reason.
+    const s = await npmSection(host().exec, scripted([new Error("down")]).r, opts({ reviewBudgetMs: 5000 }).o);
+    expect(s.status).toBe("FLAGGED — reviewer unavailable");
+  });
   test("a reviewer that runs out the review budget holds the batch with the budget reason", async () => {
     const slow = { name: "slow", review: async (_p: string, o?: { timeoutMs?: number }) => { await Bun.sleep((o?.timeoutMs ?? 0) + 5); throw new Error("capped"); } };
     const s = await npmSection(host().exec, slow, opts({ reviewBudgetMs: 50 }).o);

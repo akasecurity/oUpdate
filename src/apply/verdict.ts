@@ -82,8 +82,12 @@ export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: G
     // Under a budget each call gets only what is left of it; none left, no call (the update holds).
     const left = opts.left?.();
     let capped = false;
+    // No time left, no call: it is not counted.
+    if (left !== undefined && left <= 0) {
+      log.push(...reviewBox(opts.box ?? "review", "[reviewer unavailable]"));
+      return { verdict: "UNAVAILABLE", calls: calls - 1, log, reason: "[no review output: reviewer unavailable]", spent: true };
+    }
     try {
-      if (left !== undefined && left <= 0) throw new ReviewerError("review time budget spent", true, true);
       text = await r.review(ask, left === undefined ? undefined : { timeoutMs: left });
     } catch (e) {
       // The adapter says when its cap ended the call: a timer can fire a fraction of a ms before the clock reads the deadline.

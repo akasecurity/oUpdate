@@ -368,6 +368,8 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
               if (!refused(e) || wait === undefined) throw e;
             }
             if (wait === undefined) break;
+            // A deadline that fired while the 503's body was being canceled ends the base now, not after the backoff.
+            if (signal.aborted) throw signal.reason;
             await new Promise<void>((res, rej) => {
               const t = setTimeout(res, wait);
               signal.addEventListener("abort", () => (clearTimeout(t), rej(signal.reason)), { once: true });
