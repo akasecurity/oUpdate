@@ -3,6 +3,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { commandReviewer } from "../../src/adapters/reviewer/command.ts";
 import { openaiReviewer } from "../../src/adapters/reviewer/openai.ts";
+import { ReviewerError } from "../../src/review.ts";
 import { chunkedReview } from "../../src/apply/chunked.ts";
 import { genFile } from "./helpers.ts";
 
@@ -18,6 +19,24 @@ function stalled(): string {
   servers.push(s);
   return `http://127.0.0.1:${s.port}`;
 }
+
+describe("openaiReviewer caller's cap", () => {
+  test("a name lookup that outlasts the cap ends the call at the cap, capped", async () => {
+    // Fails on: the lookup in openaiReviewer's review (openai.ts) awaited with no cap, and left read before it.
+    // A plain-http .localhost base with headers is looked up first; this lookup takes 3 s, then says loopback.
+    let looked = 0;
+    const lookup = async () => (looked++, await Bun.sleep(3000), [{ address: "127.0.0.1" }]);
+    const r = openaiReviewer({ name: "router", baseUrls: ["http://slow-lookup.localhost:9/"], model: "m", headers: { "x-team": "t" }, retryDelaysMs: [] }, { lookup });
+    const t0 = Date.now();
+    const e = await r.review("p", { timeoutMs: 200 }).then(() => undefined, (x: unknown) => x);
+    const took = Date.now() - t0;
+    expect(looked).toBe(1);
+    expect(e).toBeInstanceOf(ReviewerError);
+    expect((e as ReviewerError).capped).toBe(true);
+    expect((e as ReviewerError).message).toContain("skipped, the call's time is spent");
+    expect(took).toBeLessThan(1500);
+  }, 8000);
+});
 
 describe("chunkedReview budgetMs", () => {
   test("an APPROVE that comes back after the budget ran out holds on the budget", async () => {

@@ -13,7 +13,7 @@ import type { Exec } from "./exec.ts";
 import type { ImageEvidence } from "../targets/broker/answer.ts";
 import { approvedAnswer, layerDiffs, reviewDiff, structuralHits } from "../targets/compose/evidence.ts";
 import { composePrompt } from "../targets/compose/prompt.ts";
-import type { Reviewer } from "../review.ts";
+import { ReviewerError, type Reviewer } from "../review.ts";
 
 export type ServicePolicy = "auto" | "report" | "pinned";
 export interface ServiceConfig {
@@ -137,15 +137,18 @@ export async function composeStep(
       const hits = structuralHits(diffs);
       lines.push(`compose: ${name} ${ref}: running image -> pulled`, ...diff.split("\n").map((l) => `    ${l}`));
       let answer = "";
+      let capped = false;
       const asked = Date.now();
       try {
         answer = await r.review(composePrompt(o.now.toISOString().slice(0, 10), [ref], diffs), o.reviewBudgetMs ? { timeoutMs: o.reviewBudgetMs } : undefined);
       } catch (e) {
+        // A call the budget's cap ended (a capped ReviewerError) is the budget hold, not "review unavailable".
+        capped = e instanceof ReviewerError && e.capped;
         lines.push(`compose: ${name} review failed: ${e instanceof Error ? e.message : String(e)}`);
       }
       lines.push(`compose: ${name} review: ${answer.split("\n")[0] ?? ""}`);
-      // An APPROVE that came in after the budget ran out cannot land: the service holds on the budget.
-      if (o.reviewBudgetMs && Date.now() - asked >= o.reviewBudgetMs && approvedAnswer(answer) && !hits.length) {
+      // An APPROVE that came in after the budget ran out cannot land: the service holds on the budget (a pre-gate hit is said first).
+      if (o.reviewBudgetMs && (capped || (Date.now() - asked >= o.reviewBudgetMs && approvedAnswer(answer))) && !hits.length) {
         flags.push(`flag: HELD service ${name}, review time budget (${o.reviewBudgetMs} ms) spent, pulled, not started`);
         continue;
       }

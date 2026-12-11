@@ -61,6 +61,17 @@ export async function keySafeUrlResolved(url: string, lookup?: HostLookup): Prom
   return u.protocol !== "http:" || loopbackName(u.hostname, lookup);
 }
 
+/** A promise, or "spent" once `ms` has passed first (no cap when ms is undefined). */
+async function withinCap<T>(p: Promise<T>, ms: number | undefined): Promise<T | "spent"> {
+  if (ms === undefined) return p;
+  let t: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([p, new Promise<"spent">((res) => (t = setTimeout(() => res("spent"), ms)))]);
+  } finally {
+    clearTimeout(t);
+  }
+}
+
 // One tiny request per base, with the review's own cold-load retries. Only an outage holds a review: a refused connection, a
 // timeout, or a 502/503/504 that outlasts the retries. Anything that answers (a 2xx, a 4xx, a wrong server, a base the key or
 // headers may not be sent to) counts as reachable here, so review() runs and reports its own trouble.
@@ -241,7 +252,7 @@ function readServedBy(headers: Headers, name: string | undefined): string | unde
  * call throws ReviewerError, transient only when every base tried failed with a 5xx or 408, a network error or a timeout
  * before a 2xx answer.
  */
-export function openaiReviewer(cfg: OpenAIReviewerConfig): Reviewer {
+export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostLookup } = {}): Reviewer {
   checkReviewerName(cfg.name);
   cfg.baseUrls.forEach((b, i) => checkBaseUrl(b, i));
   checkExpectHeaders(cfg.expectHeaders);
@@ -300,13 +311,20 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig): Reviewer {
           fail(base, "skipped, a configured header is not valid");
           continue;
         }
-        const left = deadline === undefined ? undefined : deadline - Date.now();
+        let left = deadline === undefined ? undefined : deadline - Date.now();
         if (left !== undefined && left <= 0) {
           capped = true;
           fail(base, "skipped, the call's time is spent", true);
           continue;
         }
-        const safe = key || (cfg.headers && Object.keys(cfg.headers).length) ? await keySafeUrlResolved(url) : true;
+        // The name lookup counts against the caller's cap too: a lookup that outlasts it ends the base as the cap would.
+        const safe = key || (cfg.headers && Object.keys(cfg.headers).length) ? await withinCap(keySafeUrlResolved(url, deps.lookup), left) : true;
+        left = deadline === undefined ? undefined : deadline - Date.now();
+        if (safe === "spent" || (left !== undefined && left <= 0)) {
+          capped = true;
+          fail(base, "skipped, the call's time is spent", true);
+          continue;
+        }
         if (key && !safe) {
           fail(base, `skipped, the ${cfg.apiKeyEnv} key is not sent over plain http to a non-loopback host (use https)`);
           continue;
