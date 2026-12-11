@@ -101,6 +101,11 @@ describe("tap approval in the brew phase (port 03)", () => {
     });
   }
 
+  test("the config's reviewBudgetMs reaches the Type B review", async () => {
+    const r = await run({ ...BREW, files: { [APPROVED]: `example/wm${T}*${T}2026-09-28${T}fixture\n` } }, { cfg: { approvedTapsFile: APPROVED, reviewBudgetMs: 45_678 } });
+    expect(r.tb.budgets).toEqual([45_678]);
+  });
+
   test("approved tap → the Type B path, upgraded on APPROVE, no awaiting-approval note for it", async () => {
     const r = await run({ ...BREW, files: { [APPROVED]: `example/wm${T}*${T}2026-09-28${T}fixture\n` } }, { cfg: { approvedTapsFile: APPROVED } });
     expect(r.tb.seen).toContain("TBREVIEW wm example/wm suppress=0");

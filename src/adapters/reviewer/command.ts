@@ -7,12 +7,15 @@
 // each run its own prompt prefix and its own cache entry. The directory is never
 // cleaned between runs (reviews can overlap) and is removed when the process exits.
 // It runs through realExec: its own process group, which a stop (killLive) kills
-// with everything else, and nothing starts once oupdate is stopping.
+// with everything else, and nothing starts once oupdate is stopping. Reviews run one
+// at a time; a caller's time cap (opts.timeoutMs, a review budget) starts when review()
+// is called, so time spent waiting behind another review counts against it, and a call
+// whose cap runs out while it waits never starts its command.
 
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import type { Reviewer } from "../../review.ts";
+import { ReviewerError, type Reviewer } from "../../review.ts";
 import { checkReviewerName } from "./config-rules.ts";
 import { isStopping, realExec } from "../../apply/exec.ts";
 
@@ -52,14 +55,21 @@ export function commandReviewer(cfg: CommandReviewerConfig): Reviewer {
   checkReviewerName(cfg.name);
   return {
     name: cfg.name,
-    review(prompt) {
+    review(prompt, opts) {
+      const deadline = opts?.timeoutMs !== undefined ? Date.now() + opts.timeoutMs : undefined;
+      const spent = () => new ReviewerError(`reviewer ${cfg.name}: time cap (${opts?.timeoutMs} ms) spent`, true, true);
+      let gaveUp = false;
       const run = turn.then(async () => {
         if (isStopping()) throw new Error(`reviewer ${cfg.name} not started: oupdate is stopping`);
+        const left = deadline === undefined ? undefined : deadline - Date.now();
+        if (gaveUp || (left !== undefined && left <= 0)) throw spent();
+        const own = cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+        const capped = left !== undefined && left < own;
         const dir = reviewDir(cfg.workRoot ?? tmpdir());
         empty(dir);
         try {
-          const r = await realExec(cfg.argv, { cwd: dir, stdin: prompt, timeoutMs: cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS });
-          if (r.timedOut) throw new Error(`reviewer ${cfg.name} timed out`);
+          const r = await realExec(cfg.argv, { cwd: dir, stdin: prompt, timeoutMs: capped ? left : own });
+          if (r.timedOut) throw capped ? spent() : new Error(`reviewer ${cfg.name} timed out`);
           if (r.rc !== 0) throw new Error(`reviewer ${cfg.name} exit ${r.rc}: ${r.err.trim().slice(0, 300)}`);
           return r.out;
         } finally {
@@ -70,7 +80,16 @@ export function commandReviewer(cfg: CommandReviewerConfig): Reviewer {
         }
       });
       turn = run.catch(() => {});
-      return run;
+      if (deadline === undefined) return run;
+      // The cap also bounds the wait in the queue: when it fires first the caller gets the capped error now.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cap = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          gaveUp = true;
+          reject(spent());
+        }, Math.max(0, deadline - Date.now()));
+      });
+      return Promise.race([run, cap]).finally(() => clearTimeout(timer));
     },
   };
 }

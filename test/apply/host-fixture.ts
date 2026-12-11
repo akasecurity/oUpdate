@@ -263,7 +263,10 @@ export function testConfig(over: Partial<ApplyConfig> = {}): ApplyConfig {
  */
 export function fakeTypeB(rc: 0 | 1 | 2 = 0, kind = "formula-only, prebuilt", unreadable = false) {
   const seen: string[] = [];
+  /** The reviewBudgetMs each upgrades() call was given, in call order. */
+  const budgets: (number | undefined)[] = [];
   const upgrades: typeof typeBUpgrades = async (_env, _r, pairs, o) => {
+    budgets.push(o.reviewBudgetMs);
     const run: TypeBRun = o.into ?? { upgraded: [], upgradedFull: [], failed: [], flagged: false, log: [] };
     for (const { pkg, tap } of pairs) {
       // As typeb.ts: the stop counter is read before anything else, the dry-run branch included.
@@ -304,5 +307,5 @@ export function fakeTypeB(rc: 0 | 1 | 2 = 0, kind = "formula-only, prebuilt", un
     for (const { pkg, tap } of casks) items.push(`${tap === "tap-unresolved" ? "(unresolved tap)" : tap} (${pkg} ${outdatedVersions(pkg, verbose, "!=")}, review: n/a (cask))`);
     return { items: items.join("; "), log };
   };
-  return { seen, typeB: { upgrades, awaiting } };
+  return { seen, budgets, typeB: { upgrades, awaiting } };
 }

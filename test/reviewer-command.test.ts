@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { commandReviewer, DEFAULT_TIMEOUT_MS } from "../src/adapters/reviewer/command.ts";
 import { killLive, liveGroups, resetStopping } from "../src/apply/exec.ts";
+import { ReviewerError } from "../src/review.ts";
 
 describe("commandReviewer", () => {
   test("sends the prompt on stdin and returns stdout", async () => {
@@ -78,4 +79,31 @@ describe("commandReviewer", () => {
       resetStopping();
     }
   }, 10_000);
+
+  // The caller's time cap (a review budget) bounds the call: a command that hangs ends at the cap, not at the reviewer's own timeout.
+  test("a hanging command ends at the caller's timeoutMs, as a capped error", async () => {
+    const r = commandReviewer({ name: "hang", argv: [process.execPath, "-e", "await Bun.sleep(60_000)"] });
+    const t0 = Date.now();
+    const err = await r.review("x", { timeoutMs: 300 }).then(() => undefined, (e) => e);
+    const took = Date.now() - t0;
+    expect(err).toBeInstanceOf(ReviewerError);
+    expect((err as ReviewerError).capped).toBe(true);
+    expect(took).toBeGreaterThanOrEqual(300);
+    expect(took).toBeLessThan(3000);
+  }, 8000);
+
+  // Reviews run one at a time; the time a call waits behind another counts against its cap, and a call whose cap runs
+  // out while it waits never starts its command.
+  test("time queued behind another review counts against the cap", async () => {
+    const slow = commandReviewer({ name: "slow", argv: [process.execPath, "-e", "await Bun.sleep(2000); process.stdout.write('done')"] });
+    const quick = commandReviewer({ name: "quick", argv: [process.execPath, "-e", "process.stdout.write('ran')"] });
+    const first = slow.review("a");
+    const t0 = Date.now();
+    const err = await quick.review("b", { timeoutMs: 300 }).then((out) => out, (e) => e);
+    const took = Date.now() - t0;
+    expect(err).toBeInstanceOf(ReviewerError);
+    expect((err as ReviewerError).capped).toBe(true);
+    expect(took).toBeLessThan(1500);
+    expect(await first).toBe("done");
+  }, 8000);
 });

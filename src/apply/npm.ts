@@ -352,7 +352,7 @@ One-line reason if FLAG. 6 lines max.`;
   if (hard) {
     log.push(`${label}: STRUCTURAL FLAG (pre-gate) — ${hard}`);
     reason = `FLAG: ${hard} (structural pre-gate)`;
-  } else if (v.verdict === "UNAVAILABLE") reason = "reviewer unavailable";
+  } else if (v.verdict === "UNAVAILABLE") reason = deadline !== undefined && deadline - Date.now() <= 0 ? `review time budget (${o.reviewBudgetMs} ms) spent: manual review` : "reviewer unavailable";
   else if (v.verdict === "FLAG") reason = v.reason ?? "FLAG";
   if (reason) {
     await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(reason)}\nPackages: ${esc(names.join(" "))}\nLog: ${o.logFile ?? "-"}`);

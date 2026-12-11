@@ -1,6 +1,7 @@
 // A review time budget per update: a reviewer upstream that stalls (headers sent, then no more bytes) must cost at most the
 // budget, not the reviewer's own per-base deadline (15 min a base by default), and the update holds.
 import { afterAll, describe, expect, test } from "bun:test";
+import { commandReviewer } from "../../src/adapters/reviewer/command.ts";
 import { openaiReviewer } from "../../src/adapters/reviewer/openai.ts";
 import { chunkedReview } from "../../src/apply/chunked.ts";
 import { genFile } from "./helpers.ts";
@@ -30,6 +31,19 @@ describe("chunkedReview budgetMs", () => {
     expect(res.approved).toBe(false);
     expect(res.reason).toBe("review time budget (400 ms) spent: manual review");
     expect(took).toBeGreaterThanOrEqual(400);
+    expect(took).toBeLessThan(3000);
+  }, 8000);
+
+  test("a command reviewer that hangs ends at the budget and holds", async () => {
+    const r = commandReviewer({ name: "hang", argv: [process.execPath, "-e", "await Bun.sleep(60_000)"] });
+    const t0 = Date.now();
+    const res = await chunkedReview(r, {
+      title: "Type B review", label: "pkgx", upgrade: "1.0 → 1.1", head: "HEAD", tail: "TAIL",
+      diff: genFile("a.py", 200), host: "fixture", notify: () => {}, budgetMs: 400,
+    });
+    const took = Date.now() - t0;
+    expect(res.approved).toBe(false);
+    expect(res.reason).toBe("review time budget (400 ms) spent: manual review");
     expect(took).toBeLessThan(3000);
   }, 8000);
 });
