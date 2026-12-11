@@ -11,6 +11,7 @@ import { execFile } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
+import { ownerGate } from "../../src/apply/run-release.ts";
 import { brewView, failOptLink, installedAbove, invalidateRecord, loadPending, pruneOlderKegs, rollback, runCheck, staleSweepRecords, type ReleaseEnv } from "../../src/apply/release-checks.ts";
 import { fakeHost, fakeTypeB, testConfig } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
@@ -1114,8 +1115,8 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
   });
   test("a busy check that exits 0 lets the turn go on; it is not run when the turn is not this host's, nor in a dry run", async () => {
     const go = await run({ host: "host-a", dry: false, busy: 0 });
-    // Asked right before the install, again before the run's restart of upgraded daemons, and again before the release check's owner restart.
-    expect(go.calls).toEqual(["/x/busy --local", "/x/busy --local", "/x/busy --local"]);
+    // Asked first right before the install (then before each restart of the daemon).
+    expect(go.calls[0]).toBe("/x/busy --local");
     expect(go.brew).toContain("brew upgrade tailscale");
     expect(go.text).not.toContain("busy");
     expect(go.text).not.toContain("the check waits for a later run");
@@ -1134,28 +1135,16 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     expect(r.summary.join("\n")).toContain("tailscale: host-a busy, held; retry next run");
     expect([...r.files.keys()].filter((k) => (k.includes("tailscale-sweep/") && !k.endsWith("/lock")) || k.includes("release-checks/pending"))).toEqual([]);
   });
-  test("a resumed owner restart on a busy host waits (no restart, the check pending), and goes on the next run once the host is not busy; a host busy only after the install keeps its daemon too", async () => {
-    // Fails at src/apply/run-release.ts (restartOwner, phase "new"): the restart owed from an earlier run was made without asking the busy check.
-    const held = await run({ host: "host-a", dry: false, formulas: "good-a", startUpgraded: true, busy: 1, files: { [PENDING_TS]: JSON.stringify(seeded) } });
-    expect(held.calls).toEqual(["/x/busy --local"]);
-    expect(held.brew.filter((l) => l.includes("kickstart") || l === "launchctl print system/sh.brew.tailscale" || l === "brew link tailscale")).toEqual([]);
-    expect(held.text).toContain("the check waits for a later run");
-    expect(held.text).toContain("busy");
-    expect(held.files.has(PENDING_TS)).toBe(true);
-    // Not busy on the next run: the owner restart goes exactly as it would with no busy check set.
-    const next = await run({ host: "host-a", dry: false, formulas: "good-a", startUpgraded: true, busy: 0, files: { [PENDING_TS]: held.files.get(PENDING_TS)! } });
-    const plain = await run({ host: "host-a", dry: false, formulas: "good-a", startUpgraded: true, files: { [PENDING_TS]: held.files.get(PENDING_TS)! } });
-    expect(next.calls).toEqual(["/x/busy --local"]);
-    expect(next.brew).toContain("launchctl print system/sh.brew.tailscale");
-    expect(next.brew).toEqual(plain.brew);
-    expect(next.text).not.toContain("busy (");
-    // Not busy before the install, busy after it (other formulae upgrade before the restarts): upgraded and relinked, the restart waits.
-    // Fails at src/apply/run.ts (the "relink and restart" step): it restarted the new tailscale right after the upgrades without asking.
-    const late = await run({ host: "host-a", dry: false, busy: [0, 1, 1] });
-    expect(late.calls.length).toBe(3);
+  test("a host busy only after the install keeps its daemon: upgraded and relinked, not restarted", async () => {
+    const late = await run({ host: "host-a", dry: false, busy: [0, 1, 1, 1, 1, 1] });
     expect(late.brew).toContain("brew upgrade tailscale");
     expect(late.brew.some((l) => l.includes("kickstart"))).toBe(false);
-    expect(late.text).toContain("the check waits for a later run");
+  });
+  test("the owner restart asks the busy gate onto the new version, and never for the rollback (phase restored)", () => {
+    // Fails if the restored phase loses its ungated decision (run-release.ts ownerGate): the rollback's owner restart would wait on a busy host, left on a failed keg.
+    expect(ownerGate({ tailscaleBusyCheck: ["/x/busy", "--local"] }, "new")).toEqual({ busyGate: ["/x/busy", "--local"] });
+    expect(ownerGate({ tailscaleBusyCheck: ["/x/busy", "--local"] }, "restored")).toEqual({});
+    expect(ownerGate({}, "new")).toEqual({});
   });
   test("a detached tailscale restart carries the busy check into its deferred script, asked after the delay (a host that turns busy after the run's ask is not restarted)", async () => {
     // Fails at src/apply/run.ts (the relink-and-restart call of restartUpgraded): the deferred script got no busy check and restarted the daemon after its delay whatever the host was doing by then.
@@ -1173,7 +1162,15 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     expect(r.brew).toContain("brew upgrade tailscale");
     expect(r.brew.filter((l) => l.includes("kickstart"))).toEqual([]);
     expect(r.text).toContain("tailscale: host busy");
-    expect(r.text).toContain("the check waits for a later run");
+  });
+  test("a tailscaled holder that also maps a removed dependency keg (sorted before tailscale) is not restarted while busy: the gate is keyed by the daemon's label", async () => {
+    // Fails at src/apply/kegs.ts (restart in the stale-keg check keyed by the mapped package): the holder met first under the dependency's name was kickstarted with no ask.
+    const lsof = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\ntailscaled 77 root txt REG 1,4 1 2 /brew/Cellar/aaa-dep/1.0/lib/libdep.dylib\ntailscaled 77 root txt REG 1,4 1 2 /brew/Cellar/tailscale/1.78.0/bin/tailscaled\n";
+    const ps = { "77": { comm: "tailscaled", command: "/brew/Cellar/tailscale/1.78.0/bin/tailscaled", ppid: "1" } };
+    const services = "system = {\n\tservices = {\n\t\t      77      - \tsh.brew.tailscale\n\t}\n}\n";
+    const r = await run({ host: "host-a", dry: false, busy: [0, 1, 1, 1, 1, 1], lsof: [lsof], ps, systemServices: services });
+    expect(r.brew).toContain("brew upgrade tailscale");
+    expect(r.brew.filter((l) => l.includes("kickstart"))).toEqual([]);
   });
   test("a busy hold is waiting, not stuck: never counted toward stuckAfter", async () => {
     // Fails at src/apply/run.ts (the brew lane's stuck tracking): the busy plan hold was tracked like a failing upgrade and could be reported STUCK.

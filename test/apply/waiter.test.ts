@@ -429,6 +429,19 @@ describe("owner waiter", () => {
     const outcome = () => [...files.keys()].filter((k) => k.startsWith(`${Q}/outcomes/`)).sort().map((k) => files.get(k)!.trim());
     return { env, calls, logs, files, queue, outcome, released: () => released, clock: () => t };
   }
+  test("a job that restarts tailscaled asks the busy gate right before its restart, after the idle wait: busy is held busy and nothing restarts; other labels are not asked", async () => {
+    // Fails on owner-waiter.ts job() (no gate before hooks.restarting): the waiter, after an idle wait of up to its busy bound, restarted tailscaled on a busy host.
+    const w = owEnv({});
+    const inner = w.env.exec;
+    w.env.exec = async (argv, eo) => (argv[0] === "/x/busy" ? (w.calls.push(argv.join(" ")), { rc: 1, out: "1 job\n", err: "" }) : inner(argv, eo));
+    w.queue(item(), item({ label: "sh.brew.tailscale", target: "system/sh.brew.tailscale" }));
+    await runOwnerWaiter(w.env, { dir: Q, lsof: "/usr/sbin/lsof", idleMs: 0, busyGate: ["/x/busy", "--local"] });
+    expect(w.calls.filter((c) => c.includes("kickstart"))).toEqual(["launchctl kickstart -k gui/501/org.example.svc"]);
+    expect(w.calls.filter((c) => c.startsWith("/x/busy"))).toEqual(["/x/busy --local"]);
+    expect(w.calls.lastIndexOf("/x/busy --local")).toBeGreaterThan(w.calls.findLastIndex((c) => c.includes("-iTCP")));
+    expect(w.outcome()).toContain("held: busy sh.brew.tailscale (host busy: the busy check exited 1: 1 job)");
+    expect(w.files.has(`${Q}/inprogress`)).toBe(false);
+  });
   /** An outcome file as the waiter writes one. */
   const outcomeFile = (n: number, text: string): [string, string] => [`${Q}/outcomes/${String(n).padStart(15, "0")}-1-${n}.txt`, `${text}\n`];
   const opts = { dir: Q, lsof: "/usr/sbin/lsof" };

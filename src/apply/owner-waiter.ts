@@ -36,6 +36,7 @@ import { closeSync, mkdirSync, openSync, writeFileSync } from "node:fs";
 import { dlopen, FFIType } from "bun:ffi";
 import { dirname, join } from "node:path";
 import { LOG_ONLY, stillRunningAfterTimeout, type Exec } from "./exec.ts";
+import { restartGate } from "./restart-gate.ts";
 import { kegHolders } from "./holders.ts";
 
 export interface StaleOwner {
@@ -357,6 +358,8 @@ export interface OwnerWaiterOptions {
   staleOwners?: readonly StaleOwner[];
   /** A release check's inline restart: an owner no entry matches, not named, keeps the job as recorded (never dropped mid-check). */
   keepUnmatched?: boolean;
+  /** The busy gate (restart-gate.ts), asked right before a Tailscale-owned job's restart (after the idle wait). Absent, or ungated (the rollback): not asked. */
+  busyGate?: readonly string[];
   /** The uid a command job's pid must still run as right before its restart (default this process's: the run that queued it runs as the same user). */
   uid?: number;
 }
@@ -626,6 +629,8 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
       if (tries >= REPLACED_MAX) return { kind: "busy", line: `held: ${shown(q.label)} keeps being replaced (pid ${again.pid})` };
       pid = again.pid;
     }
+    const busy = await restartGate(env.exec, o.busyGate, q.label, q.keg);
+    if (busy) return { kind: "busy", line: `held: busy ${shown(q.label)} (host busy: ${busy})` };
     await hooks.restarting?.(plist);
     return finish(q, (await restartJob(q)) ?? (await health(q, pid)), plist);
   };
@@ -681,6 +686,8 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     if (!(await waitIdle(q, q.pid))) return { kind: "busy", line: `held: busy ${shown(q.label)} (busy past ${Math.round(bound / 60_000)} min)` };
     const after = await check();
     if (after) return after;
+    const busy = await restartGate(env.exec, o.busyGate, q.label, q.keg);
+    if (busy) return { kind: "busy", line: `held: busy ${shown(q.label)} (host busy: ${busy})` };
     await hooks.restarting?.(undefined);
     return finish(q, (await restartJob(q)) ?? (await commandHealth(q, q.pid)), undefined);
   };

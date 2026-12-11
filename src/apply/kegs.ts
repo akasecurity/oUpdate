@@ -18,7 +18,7 @@ import { basename, dirname } from "node:path";
 import { groupAlive, helperTimeoutLine, liveHelperFor, isStopping, LOG_ONLY, LSOF_STREAM_BYTES, stillRunningAfterTimeout, type Exec } from "./exec.ts";
 import { kegHolders, type Holder } from "./holders.ts";
 import { matchCommand, matchOwner, parsePrint, parsePrintCommand, type QueuedOwner, type StaleOwner } from "./owner-waiter.ts";
-import { busyCheck } from "./tailscale-sweep.ts";
+import { restartGate } from "./restart-gate.ts";
 
 export { kegHolders, type Holder };
 
@@ -176,8 +176,8 @@ export interface KegOptions {
   ownerFailed?: ReadonlySet<string>;
   /** Labels (a command job's: its glob) the last waiter held as busy: queued again, counted as held busy. Per glob, not per pid: every pid of a busy glob counts busy. */
   ownerBusy?: ReadonlySet<string>;
-  /** A busy check per package (its last path segment): a holder of that package is not restarted while it says busy (held busy, left to its release check's owner restart). */
-  busyCheck?: Record<string, readonly string[]>;
+  /** The busy gate (restart-gate.ts): a Tailscale daemon (by its label) is not restarted while it says busy (held busy, left to its release check's owner restart). */
+  busyGate?: readonly string[];
   /**
    * A release check's formula racks, each with the one keg its owners must run (the candidate, or the
    * restored version after a rollback): every other keg of the rack counts as stale though it is on
@@ -469,10 +469,9 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
       done.record(pkg);
       return;
     }
-    // The host is busy (config busy check for this package): no restart now, held busy; the release check's owner restart asks again.
-    const busyArgv = o.busyCheck?.[pkg.split("/").at(-1)!];
-    if (busyArgv?.length && !o.dryRun) {
-      const why = await busyCheck(env.exec, busyArgv);
+    // The busy gate, keyed by the label restarted (whatever package this holder was met under): busy is no restart now, held busy; the release check's owner restart asks again.
+    if (!o.dryRun) {
+      const why = await restartGate(env.exec, o.busyGate, label, keg);
       if (why) {
         log.push(`    ${pkg}: host busy (${why}) — ${target} not restarted, left to its release check's owner restart`);
         const held: Outcome = { said: "held busy", record: (p) => mark(p, "busy", target) };

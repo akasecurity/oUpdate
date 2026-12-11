@@ -460,6 +460,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const restartOpts = {
     deferred: cfg.deferred, helper: cfg.restartHelper, labelRestart: cfg.labelRestart, staleKegUnlisted: cfg.staleKegUnlisted, detachedLog: join(cfg.stateDir, "restart.log"), ownerHanded, helperRunning,
     staleOwners: cfg.staleOwners, log,
+    // The busy gate (restart-gate.ts): every restart of a Tailscale daemon made through these options asks it; the rollback passes ungated.
+    ...(cfg.tailscaleBusyCheck ? { busyGate: cfg.tailscaleBusyCheck } : {}),
   };
 
   const record = makeRunRecord({ fs, stateDir: cfg.stateDir, host, now, stamp, dryRun, log });
@@ -551,9 +553,6 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     await restartUpgraded({ exec: x, restartExec: waiterEnv.exec, exists: fs.exists, spawnDetached: fs.spawnDetached, home: fs.home, uid: fs.uid }, b.upgraded.filter((n) => !rcUnchecked.has(last(n)) && !skipped.has(n)), {
       ...restartOpts,
       into: b.restarted,
-      // The built-in tailscale check's formula asks the busy check again right before its own restart (other formulae upgraded and restarted since the install), or,
-      // detached, after its delay: busy is relinked but not restarted, and its release check's owner restart asks again.
-      ...(cfg.tailscaleBusyCheck && b.upgraded.some((n) => last(n) === "tailscale" && findCheck(cfg.releaseChecks, n)?.builtin) ? { busyCheck: { tailscale: cfg.tailscaleBusyCheck } } : {}),
     });
     if (b.restarted.length) log.push(`restarted: ${b.restarted.join(" ")}`);
   });

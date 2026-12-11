@@ -97,6 +97,8 @@ describe("owner waiter: a command job", () => {
     uid?: [string | null, (string | null)?];
     /** The lsof -d txt,mem read of pid 20 fails (rc 1, nothing) from this read on (1-based), before the restart. */
     mapsFailFrom?: number;
+    /** The deleted keg pid 20 maps (default OLD). */
+    old?: string;
   }
   function env(s: Script = {}) {
     const calls: string[] = [];
@@ -126,10 +128,11 @@ describe("owner waiter: a command job", () => {
         mapsCalls++;
         if (s.mapsFailFrom !== undefined && mapsCalls >= s.mapsFailFrom) return { rc: 1, out: "", err: "lsof: failed" };
         const st = mapsCalls >= 2 && s.staleAfterIdle !== undefined ? s.staleAfterIdle : staleBefore;
-        return { rc: 0, out: `vmctl 20 u txt REG 1,4 1 2 ${st ? OLD : `${CELLAR}/vm/1.1`}/bin/vmctl\n`, err: "" };
+        return { rc: 0, out: `vmctl 20 u txt REG 1,4 1 2 ${st ? (s.old ?? OLD) : `${CELLAR}/vm/1.1`}/bin/vmctl\n`, err: "" };
       }
       if (argv[0] === "/usr/sbin/lsof" && argv.includes("-iTCP")) return s.busy ? { rc: 0, out: "COMMAND PID\nvmctl 20 u IPv4 TCP (ESTABLISHED)\n", err: "" } : { rc: 1, out: "", err: "" };
-      if (argv[0] === "/usr/sbin/lsof") return { rc: 0, out: `vmctl 20 u txt REG 1,4 1 2 ${(restarted ? staleAfter : staleBefore) ? OLD : `${CELLAR}/vm/1.1`}/bin/vmctl\n`, err: "" };
+      if (argv[0] === "/usr/sbin/lsof") return { rc: 0, out: `vmctl 20 u txt REG 1,4 1 2 ${(restarted ? staleAfter : staleBefore) ? (s.old ?? OLD) : `${CELLAR}/vm/1.1`}/bin/vmctl\n`, err: "" };
+      if (argv[0] === "/x/busy") return { rc: 1, out: "1 job\n", err: "" };
       if (line === ARGV.join(" ")) {
         if ((s.argvRc ?? 0) === 0) restarted = true;
         return { rc: s.argvRc ?? 0, out: "", err: "" };
@@ -156,6 +159,20 @@ describe("owner waiter: a command job", () => {
   }
   const opts = { dir: Q, lsof: "/usr/sbin/lsof", idleMs: 0, healthMs: 10_000, uid: 501 };
 
+  test("a command job off a tailscale keg asks the busy gate right before its argv: busy is held busy, the argv never runs; a job off another keg is not asked", async () => {
+    // Fails on owner-waiter.ts commandJob() (no gate before hooks.restarting): an orphan of the tailscale keg was restarted by its argv on a busy host.
+    const TS = `${CELLAR}/tailscale/1.0`;
+    const w = env({ old: TS });
+    w.queue(job({ keg: TS }));
+    expect(await runOwnerWaiter(w.env, { ...opts, staleOwners: [{ command: GLOB, restart: ARGV }], busyGate: ["/x/busy"] })).toBe(0);
+    expect(w.calls).not.toContain(ARGV.join(" "));
+    expect(w.outcome()).toEqual([`held: busy ${GLOB} (host busy: the busy check exited 1: 1 job)`]);
+    const other = env();
+    other.queue(job());
+    expect(await runOwnerWaiter(other.env, { ...opts, staleOwners: [{ command: GLOB, restart: ARGV }], busyGate: ["/x/busy"] })).toBe(0);
+    expect(other.calls).toContain(ARGV.join(" "));
+    expect(other.calls).not.toContain("/x/busy");
+  });
   test("idle, then the entry's argv runs (never launchctl), and the stale pid ending is healthy", async () => {
     const w = env();
     w.queue(job());

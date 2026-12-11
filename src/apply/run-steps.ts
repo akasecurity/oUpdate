@@ -93,7 +93,7 @@ export async function staleKegStep(rt: RunCtx): Promise<void> {
     ownerFailed: st.owners.failed,
     ownerBusy: st.owners.busy,
     // The tailscale sweep's busy check: the old daemon is not restarted off its keg while the host is busy.
-    ...(cfg.tailscaleBusyCheck && cfg.riskyKeepPrevious.some((q) => q.split("/").at(-1) === "tailscale") ? { busyCheck: { tailscale: cfg.tailscaleBusyCheck } } : {}),
+    ...(cfg.tailscaleBusyCheck ? { busyGate: cfg.tailscaleBusyCheck } : {}),
     // A release check's owner restarts inline (its check runs after it), never through the waiter.
     queueOwners: async (items) => {
       // A check no longer configured is never checked: its holders go as main sends them (a retired keg inline, where nothing checks it; any other to the waiter), except those held below.
