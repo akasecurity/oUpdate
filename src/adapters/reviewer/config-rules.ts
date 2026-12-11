@@ -27,6 +27,26 @@ export function loopbackHost(hostname: string): boolean {
   return LOOPBACK.has(hostname) || /^127\.\d+\.\d+\.\d+$/.test(hostname);
 }
 
+export type HostLookup = (hostname: string) => Promise<{ address: string }[]>;
+const systemLookup: HostLookup = async (hostname) => (await import("node:dns/promises")).lookup(hostname, { all: true });
+const LOOPBACK_ADDRESS = /^(?:127\.\d+\.\d+\.\d+|::1|::ffff:127\.\d+\.\d+\.\d+)$/i;
+
+/**
+ * A name under .localhost (RFC 6761: a local model server at http://models.localhost:8080) is loopback only when the
+ * resolver says so: every address it gives is a loopback address. A resolver that sends the name on to DNS, gives no
+ * address or fails leaves it off the machine.
+ */
+export async function loopbackName(hostname: string, lookup: HostLookup = systemLookup): Promise<boolean> {
+  if (loopbackHost(hostname)) return true;
+  if (!/^(?:[a-z0-9-]+\.)+localhost\.?$/i.test(hostname)) return false;
+  try {
+    const got = await lookup(hostname);
+    return got.length > 0 && got.every((a) => LOOPBACK_ADDRESS.test(a.address));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * A base URL whose credentials could be read two ways is refused: an @ the parser did not take as the end of a userinfo
  * (user alice with the password 123?ss parses as host alice, port 123, and a query holding the rest), so whatever prints

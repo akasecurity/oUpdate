@@ -88,6 +88,7 @@
   "test/reviewer-openai-retry.test.ts",
   "test/reviewer-openai.test.ts",
   "test/reviewer-health.test.ts",
+  "test/reviewer-localhost.test.ts",
   "test/reviewer-served-by.test.ts",
   "test/run-s-shapes.test.ts",
   "test/scorecard.test.ts",
