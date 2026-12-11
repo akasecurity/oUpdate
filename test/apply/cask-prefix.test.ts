@@ -14,6 +14,11 @@ describe("prefixedCompare", () => {
     expect(prefixedCompare("158.1.100.62", "1.101.63.0")).toBe(-1);
     expect(prefixedCompare("158.1.101.63", "1.101.63.0")).toBe(0);
     expect(prefixedCompare("158.1.102.1", "1.101.63.0")).toBe(1);
+    // A bundle version with a trailing zero still reads.
+    expect(prefixedCompare("158.1.101.0", "1.101.63.0")).toBe(-1);
+    // Fails on: the three-part floor taken before trailing zeros are dropped: a cask "1.86.0.0" counted as two parts and was skipped.
+    expect(prefixedCompare("143.1.86.0", "1.86.0.0")).toBe(0);
+    expect(prefixedCompare("143.1.85.9", "1.86.0.0")).toBe(-1);
   });
   test("no prefix is read into an ordinary newer version, an older one or a non-numeric one", () => {
     // Fails on: the whole-order guard (only a bundle that sorts above the cask is looked at), the three-part floor and the anchor on the first part.
@@ -29,6 +34,9 @@ describe("prefixedCompare", () => {
     // first ("1.1.0.0" against "1.0.5.0") was read as a "1" prefix plus "1.0.0", so behind.
     expect(prefixedCompare("1.1.0.0", "1.0.5.0")).toBeUndefined();
     expect(prefixedCompare("2.2.0.0", "2.1.9.0")).toBeUndefined();
+    // Fails on: the Chromium-major check in prefixedCompare: an app a major ahead of a lagging cask ("2.1.5.2" against
+    // "1.5.3.0") read its major as a prefix and "1.5.2" as behind.
+    expect(prefixedCompare("2.1.5.2", "1.5.3.0")).toBeUndefined();
   });
 });
 

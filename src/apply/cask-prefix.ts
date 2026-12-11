@@ -3,9 +3,9 @@
 // reads the prefix as a newer version, so `brew outdated --greedy-auto-updates` never lists the cask and `brew upgrade`
 // refuses it ("no newer app version was detected"). This reads brew's own JSON (`brew info --installed --cask --json=v2`:
 // bundle_short_version, version, auto_updates, outdated) and compares again with the prefix dropped: report only, since brew
-// will not upgrade it. Only a bundle version that sorts above the cask version and has more parts than it (trailing zeros
-// dropped, at least three) is looked at, and only when what follows the extra leading parts starts with the cask version's
-// first part and the bundle's own first part differs from it, so an ordinary newer or older version is never read as prefixed.
+// will not upgrade it. Only a bundle version that sorts above the cask version is looked at, and only when it starts with one
+// Chromium-style major (100 or more) ahead of a cask version of at least three parts whose first part is below 100, followed
+// by that first part, so an ordinary newer or older version is never read as prefixed.
 
 export interface PrefixedCask {
   /** The cask token. */
@@ -37,13 +37,13 @@ export function prefixedCompare(bundle: string, caskVersion: string): -1 | 0 | 1
   const short = caskVersion.split(",")[0]!;
   if (!PLAIN.test(bundle) || !PLAIN.test(short) || order(bundle, short) <= 0) return undefined;
   const parts = bundle.split(".");
-  const want = short.replace(/(?:\.0)+$/, "").split(".");
-  // The prefix is what the bundle has beyond the cask version's own parts (trailing zeros dropped). A cask version of fewer
-  // than three parts is too short to tell a prefix from an app that moved to a new major ("3.2.1" against "2.9").
-  const k = parts.length - want.length;
-  // A bundle that starts with the cask's own first part is the same scheme, just newer ("1.1.0.0" against "1.0.5.0"), not a prefix.
-  if (want.length < 3 || k < 1 || parts[k] !== want[0] || Number(parts[0]) === Number(want[0])) return undefined;
-  return order(parts.slice(k).join("."), short);
+  const want = short.split(".");
+  // The prefix is one Chromium-style major (100 or more) ahead of a cask version whose own first part is below 100, and what
+  // follows it starts with that first part. One matching part alone is no signal: an app a major ahead of a lagging cask
+  // ("2.1.5.2" against "1.5.3.0") is not prefixed. A cask version of fewer than three parts (counted before trailing zeros
+  // are dropped) is too short to tell.
+  if (want.length < 3 || parts.length < 2 || Number(parts[0]) < 100 || Number(want[0]) >= 100 || Number(parts[1]) !== Number(want[0])) return undefined;
+  return order(parts.slice(1).join("."), short);
 }
 
 /** The installed auto-updating casks brew calls current whose prefixed bundle version is behind, or at, the cask version; undefined when the text is not brew's info JSON. */
