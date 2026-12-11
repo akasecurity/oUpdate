@@ -331,3 +331,32 @@ describe("freshness in the digest", () => {
     expect(digest([])).toBe(["# hosta: 2026-10-22", "", "## Updated", "Nothing updated.", "", "## Held", "Nothing is held.", "", "## Waiting on you", "Nothing waits on you.", ""].join("\n"));
   });
 });
+
+describe("an auto-updating cask with a prefixed bundle version", () => {
+  const INFO = "brew info --installed --cask --json=v2";
+  const answer = (short: string) => ({ rc: 0, out: JSON.stringify({ formulae: [], casks: [{ token: "browser-x", version: "1.101.63.0,201.63", installed: "1.100.62.0,200.62", bundle_short_version: short, bundle_version: "200.62", auto_updates: true, outdated: false }] }) });
+  test("brew calls it current: the run shows it behind with both versions, and does not ask brew to upgrade it", async () => {
+    // Fails on: the prefixedCasks note in run-brew.ts: the cask never reached the freshness record.
+    const r = await run({ formulas: "", casks: "", answers: { [INFO]: answer("158.1.100.62") } });
+    expect(r.summary).toContain("  behind: browser-x: 158.1.100.62 -> 1.101.63.0,201.63, 0 days behind");
+    expect(r.text).toContain("browser-x: bundle 158.1.100.62 is behind the cask's 1.101.63.0,201.63 (a version prefix hides it from brew outdated, and brew will not upgrade it)");
+    expect(r.calls.filter((c) => c.startsWith("brew upgrade") && c.includes("browser-x"))).toEqual([]);
+  });
+  test("at the cask version it is current, and the log shows both versions", async () => {
+    const r = await run({ formulas: "", casks: "", answers: { [INFO]: answer("158.1.101.63") } });
+    expect(r.summary.some((l) => l.includes("browser-x"))).toBe(false);
+    expect(r.text).toContain("browser-x: bundle 158.1.101.63 is at the cask's 1.101.63.0,201.63 (prefixed version read past brew)");
+  });
+  test("a failed brew info read with both outdated queries working keeps the prefixed cask's entry and first-seen day", async () => {
+    // Fails on: the keep for a failed prefixed read in run-brew.ts: the cask list marked casks checked, and the entry only that read finds was pruned.
+    const browser = entry("browser-x", "2026-10-10", "158.1.100.62", "1.101.63.0,201.63", "cask");
+    const r = await run({ formulas: "", casks: "", answers: { [INFO]: { rc: 1, out: "" } }, files: { [FILE]: seed(browser, entry("plain-cask", "2026-10-10", "4.0", "4.1", "cask")) } });
+    expect(r.fresh?.entries).toEqual([browser]);
+  });
+  test("a failed formula query: the prefixed cask is recorded, and no other cask entry loses its first-seen day", async () => {
+    // Fails on: the kinds passed with the prefixed rows in run-brew.ts: ["cask"] marked casks checked though no cask list was recorded, so every other cask entry was pruned.
+    const r = await run({ rc: { "brew outdated --fetch-HEAD --formula": 1, "brew outdated --formula": 1 }, formulas: "", casks: "", answers: { [INFO]: answer("158.1.100.62") }, files: { [FILE]: seed(entry("other-cask", "2026-10-10", "4.0", "4.1", "cask")) } });
+    expect(r.fresh?.entries).toContainEqual(entry("other-cask", "2026-10-10", "4.0", "4.1", "cask"));
+    expect(r.fresh?.entries).toContainEqual(entry("browser-x", "2026-10-22", "158.1.100.62", "1.101.63.0,201.63", "cask"));
+  });
+});

@@ -38,9 +38,11 @@ export interface FreshCollector {
   queried: Set<FreshKind>;
   /** A completed query of these kinds that found `found` (possibly none). */
   note(kinds: FreshKind[], found: FreshSeen[]): void;
+  /** Earlier entries a failed read alone could have found: kept as they were, though their kind was queried. */
+  kept: ((e: FreshEntry) => boolean)[];
 }
 export function makeFreshCollector(): FreshCollector {
-  const c: FreshCollector = { seen: [], queried: new Set(), note: (kinds, found) => (kinds.forEach((k) => c.queried.add(k)), c.seen.push(...found)) };
+  const c: FreshCollector = { seen: [], queried: new Set(), kept: [], note: (kinds, found) => (kinds.forEach((k) => c.queried.add(k)), c.seen.push(...found)) };
   return c;
 }
 
@@ -57,15 +59,15 @@ export function daysBetween(a: string, b: string): number {
 /** One package: kind and name, never the version (a new release must not restart the count). */
 const same = (a: { kind: FreshKind; name: string }, b: { kind: FreshKind; name: string }) => a.kind === b.kind && a.name === b.name;
 
-/** The new file's entries: seen ones keep their first-seen day and take the versions seen now, new ones get `today`, an entry of a kind this run queried but did not see is pruned, and one of a kind it did not query is kept as it was. */
-export function mergeFreshness(prev: FreshEntry[], c: Pick<FreshCollector, "seen" | "queried">, today: string): FreshEntry[] {
+/** The new file's entries: seen ones keep their first-seen day and take the versions seen now, new ones get `today`, an entry of a kind this run queried but did not see is pruned, and one of a kind it did not query, or one a failed read alone could have found (`kept`), is kept as it was. */
+export function mergeFreshness(prev: FreshEntry[], c: Pick<FreshCollector, "seen" | "queried"> & { kept?: FreshCollector["kept"] }, today: string): FreshEntry[] {
   const out: FreshEntry[] = [];
   for (const s of c.seen) {
     const e = { kind: s.kind, name: clean(s.name), from: clean(s.from) || "?", to: clean(s.to) || "?" };
     if (!e.name || !e.to || out.some((o) => same(o, e))) continue;
     out.push({ ...e, first: prev.find((p) => same(p, e))?.first ?? today });
   }
-  for (const p of prev) if (!c.queried.has(p.kind) && !out.some((e) => same(e, p))) out.push(p);
+  for (const p of prev) if ((!c.queried.has(p.kind) || c.kept?.some((k) => k(p))) && !out.some((e) => same(e, p))) out.push(p);
   return out;
 }
 
@@ -129,7 +131,7 @@ export function readEntry(e: unknown, today: string): FreshEntry | undefined {
 }
 
 /** Merges the run's findings into the state file; returns the entries now on record, or undefined when the file could not be read (nothing is written then). */
-export async function recordFreshness(o: { fs: ApplyFs; stateDir: string; c: Pick<FreshCollector, "seen" | "queried">; today: string; log: string[] }): Promise<FreshEntry[] | undefined> {
+export async function recordFreshness(o: { fs: ApplyFs; stateDir: string; c: Pick<FreshCollector, "seen" | "queried"> & { kept?: FreshCollector["kept"] }; today: string; log: string[] }): Promise<FreshEntry[] | undefined> {
   const path = freshnessPath(o.stateDir);
   let prev: FreshEntry[] = [];
   // The last day each kind was checked; a kind missing here (a record written before these days existed) starts its clock today.

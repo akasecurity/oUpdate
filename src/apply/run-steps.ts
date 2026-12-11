@@ -345,7 +345,7 @@ const dayOf = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padSta
 
 /** Merges this run's findings into the freshness record, less what this run upgraded; what is behind now and the days since the last successful run (undefined: none is known, or its day is not a real day up to today). */
 async function freshnessOf(rt: RunCtx, today: string, upgraded: { kind: FreshKind; name: string }[], failed: boolean): Promise<{ behind: Behind[]; sinceRun: number | undefined } | undefined> {
-  const entries = await recordFreshness({ fs: rt.fs, stateDir: rt.cfg.stateDir, c: { seen: rt.fresh.seen.filter((x) => !upgraded.some((u) => u.kind === x.kind && u.name === x.name)), queried: rt.fresh.queried }, today, log: rt.log });
+  const entries = await recordFreshness({ fs: rt.fs, stateDir: rt.cfg.stateDir, c: { seen: rt.fresh.seen.filter((x) => !upgraded.some((u) => u.kind === x.kind && u.name === x.name)), queried: rt.fresh.queried, kept: rt.fresh.kept }, today, log: rt.log });
   if (!entries) return undefined;
   let sinceRun: number | undefined;
   try {

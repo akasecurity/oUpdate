@@ -1,6 +1,7 @@
 // The brew phase's steps of the host apply run (run.ts drives them): the section itself, cleanup, the cask and
 // app-bundle steps, and the brew status line.
 
+import { prefixedCasks, prefixedCompare } from "./cask-prefix.ts";
 import { isTailscaleCask, recordPath, sameVersion, sweepTurn, type Turn } from "./tailscale-sweep.ts";
 import { TAILSCALE } from "./tailscale-verify.ts";
 import { join } from "node:path";
@@ -153,6 +154,24 @@ export async function brewSection(rt: RunCtx) {
   if (c.rc !== 0) await brewFailed("cask-outdated-query");
   else casks = words(c.out);
   const caskAll = [...casks]; // before the exclusions: a package that is only held or excluded is still behind
+  // An auto-updating cask whose bundle version carries a prefix ahead of the cask version (cask-prefix.ts): brew calls it
+  // current and will not upgrade it, so it is only reported (a behind row with both versions). A failed read keeps the entries only it finds.
+  if (c.rc === 0) {
+    const pi = await x([cfg.brew, "info", "--installed", "--cask", "--json=v2"]);
+    const pc = pi.rc === 0 ? prefixedCasks(pi.out) : undefined;
+    if (!pc) {
+      log.push(`  WARNING: brew info --installed --cask failed (rc ${pi.rc}) or printed no readable data — prefixed cask versions not checked`);
+      // Only this read finds a prefixed cask: its entry keeps its first-seen day though the cask list marks casks checked.
+      rt.fresh.kept.push((e) => e.kind === "cask" && prefixedCompare(e.from, e.to) !== undefined);
+    }
+    else {
+      for (const p of pc.behind) log.push(`  ${p.name}: bundle ${p.bundle} is behind the cask's ${p.version} (a version prefix hides it from brew outdated, and brew will not upgrade it)`);
+      for (const p of pc.current) log.push(`  ${p.name}: bundle ${p.bundle} is at the cask's ${p.version} (prefixed version read past brew)`);
+      // Rows only, no kind: casks count as checked only where the cask list itself is recorded (below), so a run that did not
+      // record it prunes no other cask entry.
+      if (pc.behind.length) rt.fresh.note([], pc.behind.map((p) => ({ kind: "cask" as const, name: p.name, from: p.bundle, to: p.version })));
+    }
+  }
 
   // Casks never auto-managed here.
   casks = casks.filter((k) => {
