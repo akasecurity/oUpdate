@@ -88,6 +88,8 @@ export interface ApplyConfig {
   brew: string;
   /** npm's path, or null to skip the npm phase. */
   npm: string | null;
+  /** bun's path, or null to skip the bun globals lane (packages from `bun add -g`; a host with no bun skips it too). */
+  bun: string | null;
   /**
    * The native Claude Code binary (absolute). When set and executable, the npm phase runs
    * `<claudeCode> update`, then `<claudeCode> --version`; when absent the npm line says "not configured".
@@ -223,6 +225,7 @@ export interface ApplyConfig {
 export const DEFAULTS = {
   brew: "brew",
   npm: "npm",
+  bun: "bun",
   lsof: "/usr/sbin/lsof",
   officialTaps: ["homebrew/core", "homebrew/cask", "homebrew/cask-fonts", "homebrew/cask-versions", "homebrew/cask-drivers"],
   stuckAfter: 3,
@@ -233,7 +236,7 @@ export const DEFAULTS = {
 };
 
 const KEYS = new Set([
-  "host", "stateDir", "logFile", "brew", "npm", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
+  "host", "stateDir", "logFile", "brew", "npm", "bun", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
   "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "claudePlugins", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "timeoutMs", "upgradeTimeoutMs", "npmRegistry", "firewallAllow", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
@@ -465,6 +468,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
   let npm: string | null = DEFAULTS.npm;
   if (a.npm === null) npm = null;
   else if (a.npm !== undefined) npm = str(a, "npm", w)!;
+  const bun: string | null = a.bun === null ? null : (str(a, "bun", w) ?? DEFAULTS.bun);
   let restartHelper: RestartHelper | undefined;
   if (a.restartHelper !== undefined) {
     const h = a.restartHelper;
@@ -607,6 +611,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     logFile: path(a, "logFile", w),
     brew: str(a, "brew", w) ?? DEFAULTS.brew,
     npm,
+    bun,
     claudeCode: path(a, "claudeCode", w),
     lsof: path(a, "lsof", w) ?? DEFAULTS.lsof,
     officialTaps: (list(a, "officialTaps", w, true) ?? DEFAULTS.officialTaps).map((t) => t.toLowerCase()),

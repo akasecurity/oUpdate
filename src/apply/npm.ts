@@ -43,10 +43,22 @@ export interface NpmOptions {
   trackStuck: (pending: string[]) => string[] | undefined;
   into?: NpmRun;
   /** Gets the from/to versions of what is outdated, before any review or upgrade (the per-run record). */
-  record?: (entries: { manager: "npm"; name: string; from: string; to: string }[]) => Promise<void>;
+  record?: (entries: { manager: "npm" | "bun"; name: string; from: string; to: string }[]) => Promise<void>;
+  /** Another manager's globals (bun): its own list, install and installed read; the registry reads and the review stay npm's. */
+  globals?: GlobalsBackend;
 }
 
-interface Outdated {
+/** A globals manager other than npm whose packages come from the npm registry. */
+export interface GlobalsBackend {
+  /** The lane's name in the log, notices and record ("bun"). */
+  label: "bun";
+  /** What is outdated; missing: the manager is not on this host (not managed here); why: the query failed. */
+  outdated: () => Promise<{ map: Map<string, Outdated> } | { missing: true } | { why: string }>;
+  install: (pkg: string, version: string) => Promise<{ rc: number }>;
+  installed: (pkg: string) => Promise<string | undefined>;
+}
+
+export interface Outdated {
   current: string;
   next: string;
 }
@@ -196,7 +208,9 @@ export async function npmInstalled(exec: Exec, npm: string, pkg: string): Promis
 export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promise<{ status: string; log: string[] }> {
   const run: NpmRun = o.into ?? { log: [], pending: [], upgraded: [], failed: [], held: [], errored: false };
   const log = run.log;
-  log.push("", "--- npm globals ---");
+  const g = o.globals;
+  const label = g?.label ?? "npm";
+  log.push("", `--- ${label} globals ---`);
   const send = async (text: string) => {
     try {
       await o.notify(text);
@@ -204,26 +218,40 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
       log.push("  the notice could not be sent");
     }
   };
+  let outdated: Map<string, Outdated> | undefined;
+  if (g) {
+    const a = await g.outdated();
+    if ("missing" in a) {
+      log.push(`${label}: not found — not managed here`);
+      return { status: `not managed here (${label} not found)`, log };
+    }
+    if ("why" in a) {
+      log.push(`${label}: globals query failed (${a.why}) — nothing upgraded`);
+      run.errored = true;
+      return { status: `ERROR — ${label} globals query failed (${a.why})`, log };
+    }
+    outdated = a.map;
+  }
   // `npm outdated` exits 1 when something is outdated: the answer decides, not the exit code.
-  const q = await exec([o.npm, "outdated", "-g", "--json"]);
+  const q = g ? { rc: 0, out: "" } : await exec([o.npm, "outdated", "-g", "--json"]);
   if (q.rc === 127) {
     // An ERROR, so the run exits non-zero and a status reader sees it: npm globals went unchecked.
     log.push(`npm: ${o.npm} not found — not checked`);
     run.errored = true;
     return { status: `ERROR — ${o.npm} not found, npm globals not checked`, log };
   }
-  const outdated = q.rc === 0 || q.rc === 1 ? parseNpmOutdated(q.out) : undefined;
+  if (!g) outdated = q.rc === 0 || q.rc === 1 ? parseNpmOutdated(q.out) : undefined;
   if (!outdated) {
     log.push(`npm: outdated query failed (rc ${q.rc}) — nothing upgraded`);
     run.errored = true;
     return { status: `ERROR — npm outdated query failed (rc ${q.rc})`, log };
   }
   if (!outdated.size) {
-    log.push("npm: nothing to update");
+    log.push(`${label}: nothing to update`);
     await o.record?.([]);
     return { status: "nothing to update", log };
   }
-  await o.record?.([...outdated].map(([name, v]) => ({ manager: "npm" as const, name, from: v.current, to: v.next })));
+  await o.record?.([...outdated].map(([name, v]) => ({ manager: label, name, from: v.current, to: v.next })));
 
   const names = [...outdated.keys()];
   run.pending.push(...names);
@@ -308,9 +336,9 @@ One-line reason if FLAG. 6 lines max.`;
 
   if (unread.length) {
     const reason = `could not read ${unread.join(", ")} — not reviewed`;
-    log.push(`npm: ${reason}; skipping upgrade`);
+    log.push(`${label}: ${reason}; skipping upgrade`);
     run.held.push(...names);
-    await send(`⚠️ <b>${o.host} npm FLAGGED</b>\n${esc(reason)}\nPackages: ${esc(names.join(" "))}\nLog: ${o.logFile ?? "-"}`);
+    await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(reason)}\nPackages: ${esc(names.join(" "))}\nLog: ${o.logFile ?? "-"}`);
     return { status: `FLAGGED — ${reason}`, log };
   }
   const hookHit = [hooks.length ? `new or changed install script: ${hooks.join(", ")}` : "", runs.length ? `install script runs unreviewed package files: ${runs.join(", ")}` : "", drops.length ? `dependency floor dropped or alias retargeted: ${drops.join(", ")}` : ""].filter(Boolean).join("; ");
@@ -319,13 +347,13 @@ One-line reason if FLAG. 6 lines max.`;
   log.push(...v.log);
   let reason = "";
   if (hard) {
-    log.push(`npm: STRUCTURAL FLAG (pre-gate) — ${hard}`);
+    log.push(`${label}: STRUCTURAL FLAG (pre-gate) — ${hard}`);
     reason = `FLAG: ${hard} (structural pre-gate)`;
   } else if (v.verdict === "UNAVAILABLE") reason = "reviewer unavailable";
   else if (v.verdict === "FLAG") reason = v.reason ?? "FLAG";
   if (reason) {
-    await send(`⚠️ <b>${o.host} npm FLAGGED</b>\n${esc(reason)}\nPackages: ${esc(names.join(" "))}\nLog: ${o.logFile ?? "-"}`);
-    log.push("npm: flagged — skipping upgrade");
+    await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(reason)}\nPackages: ${esc(names.join(" "))}\nLog: ${o.logFile ?? "-"}`);
+    log.push(`${label}: flagged — skipping upgrade`);
     run.held.push(...names);
     return { status: `FLAGGED — ${reason}`, log };
   }
@@ -339,32 +367,38 @@ One-line reason if FLAG. 6 lines max.`;
   for (const [pkg, v] of outdated) {
     // Exactly the reviewed version: `npm update` would take whatever is newest by now.
     log.push(`  upgrading ${pkg} to ${v.next}...`);
-    const u = await exec([o.npm, "install", "-g", `${pkg}@${v.next}`], { ...LOG_ONLY });
+    const u = g ? await g.install(pkg, v.next) : await exec([o.npm, "install", "-g", `${pkg}@${v.next}`], { ...LOG_ONLY });
     if (u.rc !== 0) {
       status = `FAILED — ${pkg}`;
       run.failed.push(pkg);
-      log.push(`npm: upgrade failed for ${pkg} — continuing`);
-      await send(`⚠️ <b>${o.host} npm FAILED — ${esc(pkg)}</b>\nLog: ${o.logFile ?? "-"}`);
+      log.push(`${label}: upgrade failed for ${pkg} — continuing`);
+      await send(`⚠️ <b>${o.host} ${label} FAILED — ${esc(pkg)}</b>\nLog: ${o.logFile ?? "-"}`);
       continue;
     }
     // Verified, not assumed: a version that cannot be read is no match.
-    const got = await npmInstalled(exec, o.npm, pkg);
+    const got = g ? await g.installed(pkg) : await npmInstalled(exec, o.npm, pkg);
     if (got !== v.next) {
       const what = `${pkg} installed ${got ?? "unknown"}, reviewed ${v.next}`;
       off.push(what);
       run.failed.push(pkg);
-      log.push(`npm: ${what} — FLAGGED`);
-      await send(`⚠️ <b>${o.host} npm FLAGGED</b>\n${esc(what)}\nLog: ${o.logFile ?? "-"}`);
+      log.push(`${label}: ${what} — FLAGGED`);
+      await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(what)}\nLog: ${o.logFile ?? "-"}`);
     } else run.upgraded.push(pkg);
   }
   if (off.length) status = [status, `FLAGGED — ${off.join(", ")}`].filter(Boolean).join("; ");
   if (!status) status = `upgraded: ${names.join(" ")}`;
 
   // What is still outdated: re-queried, not inferred.
-  const left = await exec([o.npm, "outdated", "-g", "--json"]);
-  const leftMap = left.rc === 0 || left.rc === 1 ? parseNpmOutdated(left.out) : undefined;
+  let leftMap: Map<string, Outdated> | undefined;
+  if (g) {
+    const a = await g.outdated();
+    leftMap = "map" in a ? a.map : undefined;
+  } else {
+    const left = await exec([o.npm, "outdated", "-g", "--json"]);
+    leftMap = left.rc === 0 || left.rc === 1 ? parseNpmOutdated(left.out) : undefined;
+  }
   if (!leftMap) {
-    log.push("npm: the pending query failed — stuck state kept");
+    log.push(`${label}: the pending query failed — stuck state kept`);
     run.errored = true;
     return { status: `${status}; ERROR — pending query failed`, log };
   }

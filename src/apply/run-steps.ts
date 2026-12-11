@@ -12,6 +12,8 @@ import { MAS_NOT_CHECKED } from "./summary-text.ts";
 import { DEFAULT_FRESHNESS, behindList, daysBetween, freshnessRows, isDay, recordFreshness, type Behind, type FreshKind } from "./freshness.ts";
 import { isoZone, lastOkOf, lastRunPath, writeLastRun } from "./last-run.ts";
 import { npmSection, type NpmRun } from "./npm.ts";
+import { bunGlobalSection } from "./bun-global.ts";
+import { npmRegistry } from "../adapters/ecosystem/npm.ts";
 import { ownerDir, queueOwners } from "./owner-waiter.ts";
 import { findCheck, loadPending, ownerPendingOf, pendingText, savePending } from "./release-checks.ts";
 import { handoff } from "./waiter.ts";
@@ -169,6 +171,32 @@ export async function npmStep(rt: RunCtx, npmRun: NpmRun): Promise<string> {
 }
 
 /**
+ * The bun globals lane (bun-global.ts); its status, or undefined when the lane is off or bun is not on this host (no row).
+ * The review reads the npm registry with npm, so a host with apply.npm null skips it too.
+ */
+export async function bunStep(rt: RunCtx, bunRun: NpmRun): Promise<string | undefined> {
+  const { cfg, host, dryRun, notify, step, x, r, track, fs } = rt;
+  if (cfg.bun === null || cfg.npm === null) return undefined;
+  const bun = cfg.bun;
+  const npm = cfg.npm;
+  let status: string | undefined = "not completed";
+  await step("npm", "bun", async () => {
+    const reg = npmRegistry({ base: cfg.npmRegistry.replace(/\/+$/, "") });
+    const n = await bunGlobalSection(x, r, {
+      bun, npm, host, registry: cfg.npmRegistry, dryRun, logFile: cfg.logFile, notify,
+      globalDir: join(process.env.BUN_INSTALL || join(fs.home, ".bun"), "install", "global"),
+      readText: (p) => fs.readFile(p),
+      latest: (name) => reg.latest(name),
+      trackStuck: (pending) => track("bun", pending),
+      into: bunRun,
+      record: (e) => (rt.fresh.note(["bun"], e.map((x) => ({ kind: "bun" as const, name: x.name, from: x.from, to: x.to }))), rt.record.add(e.map((x) => ({ ...x, manager: "bun" as const })))),
+    });
+    status = n.status.startsWith("not managed here (") ? undefined : n.status;
+  });
+  return status;
+}
+
+/**
  * The native build updates itself in place; with its background updater off, this
  * explicit call is the only update path. Not executable: skipped with no word, as the bash did.
  * Returns the claude-code part of the npm line.
@@ -297,7 +325,7 @@ export async function postUpgradeChecks(rt: RunCtx, npmRun: NpmRun): Promise<voi
  * The summary block's lines. A status can carry free text (a reviewer's reason) with line breaks;
  * each lane stays one line, so a reader never meets a continuation line of its own.
  */
-export function summaryLines(host: string, dryRun: boolean, brewStatus: string, npmLine: string, mas: string, containers?: string, reviewer?: string, freshness?: { behind: string[]; loud: string[] }, plugins?: string[]): string[] {
+export function summaryLines(host: string, dryRun: boolean, brewStatus: string, npmLine: string, mas: string, containers?: string, reviewer?: string, freshness?: { behind: string[]; loud: string[] }, plugins?: string[], bun?: string): string[] {
   const flat = (t: string) => t.replace(/\s*[\r\n\u2028\u2029]+\s*/g, " ");
   return [
     "",
@@ -307,6 +335,7 @@ export function summaryLines(host: string, dryRun: boolean, brewStatus: string, 
     `  mas:  ${flat(mas)}`,
     ...(containers === undefined ? [] : [`  containers: ${flat(containers)}`]),
     ...(plugins ?? []).map((t) => `  plugins: ${flat(t)}`),
+    ...(bun === undefined ? [] : [`  bun:  ${flat(bun)}`]),
     ...(reviewer === undefined ? [] : [`  reviewer: ${flat(reviewer)}`]),
     ...(freshness?.loud ?? []).map((t) => `  ${flat(t)}`),
     ...(freshness?.behind ?? []).map((t) => `  behind: ${flat(t)}`),
@@ -333,9 +362,11 @@ async function freshnessOf(rt: RunCtx, today: string, upgraded: { kind: FreshKin
 }
 
 /** The summary block, the done notice and the result. */
-export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: string; ccPart: string | undefined; prevName: string; plugins?: PluginLaneResult }): Promise<ApplyResult> {
+export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: string; ccPart: string | undefined; prevName: string; plugins?: PluginLaneResult; bun?: { run: NpmRun; status: string | undefined } }): Promise<ApplyResult> {
   const { opts, dryRun, host, log, b, notify, npmFailed, cfg, now } = rt;
   const { npmRun, npmStatus, ccPart, prevName, plugins } = a;
+  const bunRun = a.bun?.run;
+  const bunStatus = a.bun?.status;
   const sink = opts.onLine;
   const brewStatus = assembleBrew(rt);
   // A failure is "FAILED — <name>", the form the shadow parser reads; a step that never finished
@@ -356,21 +387,21 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   const compose = cfg.containers && !opts.isStopping?.() ? await composeStep(cfg.containers, rt.x, rt.r, { dryRun, now }) : undefined;
   if (compose) log.push(...compose.lines.map((l) => `  ${l}`));
   const composeFailed = compose?.failed ?? [];
-  const rc: 0 | 1 = b.failed.length || npmFailed.length || npmRun.failed.length || npmRun.errored || ccFailed || composeFailed.length || plugins?.failed.length ? 1 : 0;
+  const rc: 0 | 1 = b.failed.length || npmFailed.length || npmRun.failed.length || npmRun.errored || bunRun?.failed.length || bunRun?.errored || ccFailed || composeFailed.length || plugins?.failed.length ? 1 : 0;
   // The age lane is read-only and report-only: it never changes rc, and a stop leaves it out.
   const age = cfg.containers && !opts.isStopping?.() ? await containersLane(cfg.containers, rt.x, now) : undefined;
   const containerParts = [...(compose?.parts ?? []), ...(age === undefined ? [] : [age])];
   const containers = containerParts.length ? containerParts.join("; ") : undefined;
   // The freshness record (freshness.ts): read-only evidence, never a change of rc; a stop leaves it out.
   const today = dayOf(now);
-  const fresh = opts.isStopping?.() ? undefined : await freshnessOf(rt, today, [...b.upgraded.map((n) => ({ kind: "formula" as const, name: last(n) })), ...b.casksUp.map((n) => ({ kind: "cask" as const, name: last(n) })), ...npmRun.upgraded.map((n) => ({ kind: "npm" as const, name: n })), ...(plugins?.updated ?? []).map((u) => ({ kind: "plugin" as const, name: u.name }))], rc !== 0);
-  const summary = summaryLines(host, dryRun, brewStatus, npmLine, mas, containers, rt.reviewerLine, fresh && freshnessRows(fresh.behind, fresh.sinceRun, cfg.freshness ?? DEFAULT_FRESHNESS), plugins?.rows);
+  const fresh = opts.isStopping?.() ? undefined : await freshnessOf(rt, today, [...b.upgraded.map((n) => ({ kind: "formula" as const, name: last(n) })), ...b.casksUp.map((n) => ({ kind: "cask" as const, name: last(n) })), ...npmRun.upgraded.map((n) => ({ kind: "npm" as const, name: n })), ...(bunRun?.upgraded ?? []).map((n) => ({ kind: "bun" as const, name: n })), ...(plugins?.updated ?? []).map((u) => ({ kind: "plugin" as const, name: u.name }))], rc !== 0);
+  const summary = summaryLines(host, dryRun, brewStatus, npmLine, mas, containers, rt.reviewerLine, fresh && freshnessRows(fresh.behind, fresh.sinceRun, cfg.freshness ?? DEFAULT_FRESHNESS), plugins?.rows, bunStatus);
   for (const l of summary) sink?.(l);
   // A run being stopped by a signal sends no done notice: its ABORTED line is the last word.
   // A notice that cannot be sent never ends the run: a warning, and the result file is still written.
   if (!dryRun && !opts.isStopping?.()) {
     try {
-      await notify(`📋 <b>${host} ${prevName} done (oupdate)</b>\nbrew: ${brewStatus}\nnpm:  ${npmLine}\nmas:  ${mas}${containers === undefined ? "" : `\ncontainers: ${containers}`}${(plugins?.rows ?? []).map((t) => `\nplugins: ${t}`).join("")}${rt.reviewerLine ? `\nreviewer: ${rt.reviewerLine}` : ""}`);
+      await notify(`📋 <b>${host} ${prevName} done (oupdate)</b>\nbrew: ${brewStatus}\nnpm:  ${npmLine}\nmas:  ${mas}${containers === undefined ? "" : `\ncontainers: ${containers}`}${(plugins?.rows ?? []).map((t) => `\nplugins: ${t}`).join("")}${bunStatus === undefined ? "" : `\nbun:  ${bunStatus}`}${rt.reviewerLine ? `\nreviewer: ${rt.reviewerLine}` : ""}`);
     } catch (e) {
       log.push(`  WARNING: the done notice failed (${e instanceof Error ? e.message : String(e)})`);
     }
@@ -380,15 +411,15 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   const stoppedRun = !!opts.isStopping?.();
   // failed[]: the brew tokens, one "npm:<package>" per package whose install failed, the npm lane's own timeout or step tokens
   // (every timeout token as the program only: a configured argument is never written), "npm" when the npm lane errored, and claude-code.
-  const npmTokens = [...npmFailed.map((t, i) => b.timeoutAt.npm.get(i) ?? `npm:${t}`), ...npmRun.failed.map((n) => `npm:${n}`), ...(npmRun.errored ? ["npm"] : [])];
+  const npmTokens = [...npmFailed.map((t, i) => b.timeoutAt.npm.get(i) ?? `npm:${t}`), ...npmRun.failed.map((n) => `npm:${n}`), ...(npmRun.errored ? ["npm"] : []), ...(bunRun?.failed ?? []).map((n) => `bun:${n}`), ...(bunRun?.errored ? ["bun"] : [])];
   // Brew names are bare (a tap prefix stripped); an npm name stays whole (@a/tool and @b/tool are two packages).
-  const heldNames = [...[...b.pinned.map((p) => p.replace(/\([\s\S]*$/, "")), ...[...b.plan.typeAHeld].map((k) => k.slice(k.indexOf(":") + 1)), ...b.selfBun, ...b.rcHeldNames, ...b.casksRunning, ...b.unreadable].map(last), ...b.appHeld, ...npmRun.held];
+  const heldNames = [...[...b.pinned.map((p) => p.replace(/\([\s\S]*$/, "")), ...[...b.plan.typeAHeld].map((k) => k.slice(k.indexOf(":") + 1)), ...b.selfBun, ...b.rcHeldNames, ...b.casksRunning, ...b.unreadable].map(last), ...b.appHeld, ...npmRun.held, ...(bunRun?.held ?? [])];
   await writeLastRun({
     fs: rt.fs, stateDir: rt.cfg.stateDir, dryRun, log,
     run: {
       host, pid: process.pid, started: isoZone(rt.now), ended: isoZone(new Date()), rc: opts.cliRc?.() ?? rc, stopped: stoppedRun,
       failed: uniq([...b.failed.map((t, i) => b.timeoutAt.brew.get(i) ?? t), ...npmTokens, ...(ccFailed ? ["claude-code"] : []), ...composeFailed.map((n) => `compose:${n}`), ...(plugins?.failed ?? [])]),
-      upgraded: [...b.upgraded, ...b.casksUp, ...b.appUpgraded, ...npmRun.upgraded, ...(plugins?.updated ?? []).map((u) => u.name)],
+      upgraded: [...b.upgraded, ...b.casksUp, ...b.appUpgraded, ...npmRun.upgraded, ...(bunRun?.upgraded ?? []), ...(plugins?.updated ?? []).map((u) => u.name)],
       held: uniq([...heldNames, ...(plugins?.held ?? [])]),
       linkage: b.linkageNote, log: rt.cfg.logFile ?? "",
       ...(fresh ? { freshness: { behind: fresh.behind.map((x) => ({ name: x.name, days: x.days, ...(x.unchecked ? { unchecked: true as const } : {}) })), daysSinceRun: fresh.sinceRun ?? null } } : {}),

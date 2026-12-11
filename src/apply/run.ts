@@ -60,7 +60,7 @@ import { handoff, waiterReport, type DeferredService, type WaiterEnv } from "./w
 import { brewSection, casksSection, appBundlesSection, cleanup, gkEnv, runtimeRestartStep } from "./run-brew.ts";
 import { releaseChecksSection } from "./run-release.ts";
 import { sweepLockPath } from "./tailscale-sweep.ts";
-import { claudeCodeStep, finishRun, npmStep, pluginsStep, postUpgradeChecks, staleKegStep } from "./run-steps.ts";
+import { bunStep, claudeCodeStep, finishRun, npmStep, pluginsStep, postUpgradeChecks, staleKegStep } from "./run-steps.ts";
 import { isOwnerArgvKey, loadHelperSeeds, saveHelperSeeds, type SeedWithheld } from "./helper-seeds.ts";
 import { PhaseTimeout, last, liveRestartPid, makeNotify, ownerArgvs, newBrewState, PKG_NAME, helperStartTime, seedHelpers, type ApplyOptions, type ApplyResult, type RunCtx, type RunState } from "./run-ctx.ts";
 export { runsUnderBrewBun, holdRunningBun, named, makeNotify } from "./run-ctx.ts";
@@ -606,6 +606,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   // The phase's record is ours and its lines are the run's: a stop part-way keeps both.
   const npmRun: NpmRun = { log, pending: [], upgraded: [], failed: [], held: [], errored: false };
   const npmStatus = await npmStep(rt, npmRun);
+  const bunRun: NpmRun = { log, pending: [], upgraded: [], failed: [], held: [], errored: false };
+  const bunStatus = await bunStep(rt, bunRun);
   const ccPart = await claudeCodeStep(rt);
   const plugins = await pluginsStep(rt);
   await postUpgradeChecks(rt, npmRun);
@@ -622,5 +624,5 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
 
   await keepHelpers();
   seedStopOff?.();
-  return finishRun(rt, { npmRun, npmStatus, ccPart, prevName, plugins });
+  return finishRun(rt, { npmRun, npmStatus, ccPart, prevName, plugins, bun: { run: bunRun, status: bunStatus } });
 }

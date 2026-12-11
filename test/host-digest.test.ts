@@ -511,6 +511,19 @@ describe("renderDigest: summary parts", () => {
     );
     expect(section(d, "Notes")).toBe("- plugins (profile-a): three@example-mkt unknown (npm source not handled)\n- plugins (profile-a): restart Claude Code sessions to load the updated plugins");
   });
+  test("summaryLines: a bun row after the plugins rows, only when given", () => {
+    // Fails on: the bun row in summaryLines (run-steps.ts): the bun lane's status was dropped.
+    expect(summaryLines("studio", false, "b", "n", "m", undefined, undefined, undefined, ["p1: 1 current"], "upgraded: @example/cli").slice(-2)).toEqual(["  plugins: p1: 1 current", "  bun:  upgraded: @example/cli"]);
+    expect(summaryLines("studio", false, "b", "n", "m")).toHaveLength(5);
+  });
+  test("a bun row reads like the npm lane: updates under bun, a batch hold names bun, no unrecognized line", () => {
+    // Fails on: the bun lane in readRunBlock (prev-log.ts) and readLine/partFor (digest.ts): the row was unrecognized.
+    const up = digest(`${QUIET}  bun:  upgraded: @example/cli\n`);
+    expect(up).not.toContain("unrecognized");
+    expect(section(up, "Updated")).toBe("- bun: @example/cli");
+    const held = digest(`${QUIET}  bun:  FLAGGED — FLAG: postinstall runs curl; ERROR — x\n`);
+    expect(section(held, "Held")).toBe("- bun (whole batch): postinstall runs curl; ERROR — x");
+  });
   test("summaryLines: a plugins row per profile, after containers", () => {
     // Fails on: the plugins rows in summaryLines (run-steps.ts): the rows were dropped.
     expect(summaryLines("studio", false, "b", "n", "m", "images within 21d", undefined, undefined, ["p1: 1 current", "p2: 0 current"]).slice(-3)).toEqual(["  containers: images within 21d", "  plugins: p1: 1 current", "  plugins: p2: 0 current"]);

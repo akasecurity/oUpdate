@@ -16,6 +16,12 @@ describe("parseApplyConfig", () => {
     expect(c.notify).toBeUndefined();
     expect(c.claudeCode).toBeUndefined();
   });
+  test("bun: \"bun\" by default, a path from the file, null to skip the bun globals lane", () => {
+    // Fails on: the bun key in parseApplyConfig (config.ts): the key was refused as unknown or its default was wrong.
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta").bun).toBe("bun");
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test", bun: "/opt.test/bin/bun" }), "hosta").bun).toBe("/opt.test/bin/bun");
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test", bun: null }), "hosta").bun).toBeNull();
+  });
   test("heldByDesign is read from the file", () => {
     expect(parseApplyConfig(cfg({ stateDir: "/state.test", heldByDesign: ["example/tap/head-tool"] }), "hosta").heldByDesign).toEqual(["example/tap/head-tool"]);
   });

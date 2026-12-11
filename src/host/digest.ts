@@ -250,7 +250,7 @@ const PARTS: Part[] = [
   { re: /^outdated --fetch-HEAD FAILED\b/, on: (m, o) => void o.waiting.push(one(m.input!)) },
   { re: /^WARNING: /, on: (m, o) => void o.waiting.push(one(m.input!)) },
   { re: /^ERROR — (.*)$/, on: (m, o, lane) => void o.waiting.push(`${lane}: ${one(m[1]!)}; read the run log`) },
-  { re: /^not completed(?: — still pending: (.*))?$/, lane: "npm", on: (m, o) => void o.waiting.push(`npm: the step did not finish${m[1] ? `; still pending: ${one(m[1])}` : ""}`) },
+  { re: /^not completed(?: — still pending: (.*))?$/, lane: "npm", on: (m, o, lane) => void o.waiting.push(`${lane}: the step did not finish${m[1] ? `; still pending: ${one(m[1])}` : ""}`) },
   // An app bundle: "<name> held: <why>", "<name> FAILED: <why>", "<name> <old> → <new> (<restart>)".
   // Its reason can carry "; " between release surface findings, each "<path>: <why>".
   { re: /^(\S+) held: (.*)$/, open: /^[^\s:;]+: /, on: (m, o) => void (o.apps.has(m[1]!) || o.held.push(`${one(m[1]!)}: ${one(m[2]!)}`)) },
@@ -266,10 +266,10 @@ const PARTS: Part[] = [
     re: /^(?:FLAGGED|STRUCTURAL FLAG)\b(?: — )?(.*)$/s,
     lane: "npm",
     open: true,
-    on: (m, o) => {
+    on: (m, o, lane) => {
       const why = one(m[1]!.replace(/^FLAG:\s*/, "")) || "the review held it (see the run log)";
-      o.held.push(`npm (whole batch): ${why}`);
-      o.waiting.push("npm: read the reason, then update the globals yourself or wait for a newer release");
+      o.held.push(`${lane} (whole batch): ${why}`);
+      o.waiting.push(`${lane}: read the reason, then update the globals yourself or wait for a newer release`);
     },
   },
 ];
@@ -302,7 +302,8 @@ function rcNotes(text: string): string[] {
 }
 
 const UNRECOGNIZED: Part = { re: /^/, on: (m, o) => void o.waiting.push(`unrecognized: ${one(m.input!)}`) };
-const partFor = (frag: string, lane: string) => PARTS.find((p) => (!p.lane || p.lane === lane) && p.re.test(frag));
+// The bun globals lane writes the npm lane's parts (npmSection with a bun backend).
+const partFor = (frag: string, lane: string) => PARTS.find((p) => (!p.lane || p.lane === (lane === "bun" ? "npm" : lane)) && p.re.test(frag));
 
 const STUCK_ITEM = new RegExp(`([^\\s(\\]]+)${STUCK_SINCE} `, "g");
 const STUCK_TAIL = new RegExp(`^(?:(.*?) )?\\[((?:[^\\s(\\]]+${STUCK_SINCE} )+)\\]$`);
@@ -311,7 +312,7 @@ const STUCK_TAIL = new RegExp(`^(?:(.*?) )?\\[((?:[^\\s(\\]]+${STUCK_SINCE} )+)\
 function readLine(text: string, lane: string, o: Out) {
   const groups: { part: Part; text: string }[] = [];
   // The npm lane's parts come from the one reader the shadow report uses too (a hold's reason stays whole).
-  for (const raw of lane === "npm" ? npmParts(text) : text.split("; ")) {
+  for (const raw of lane === "npm" || lane === "bun" ? npmParts(text) : text.split("; ")) {
     let frag = raw.trim();
     // kegs.ts ends its note with " [<pkg>(N runs, since D) ... ]": the packages stale run after run.
     const st = frag.match(STUCK_TAIL);
@@ -418,7 +419,7 @@ export function renderDigest(a: DigestInput): string {
 
   // A Type B flag or tap-approval item already says what the review held: no second, generic line.
   if (o.plainFlag && !heldNames.size && !o.flagExplained) o.waiting.push("brew: the review held something this run; read the notifications and the run log");
-  for (const lane of ["npm", "brew"]) if (o.up[lane]?.length) o.updated.unshift(`${lane}: ${o.up[lane]!.join(", ")}`);
+  for (const lane of ["bun", "npm", "brew"]) if (o.up[lane]?.length) o.updated.unshift(`${lane}: ${o.up[lane]!.join(", ")}`);
   const list = (title: string, items: string[], none: string) => out.push(`## ${title}`, ...(items.length ? items.map((i) => `- ${i}`) : [none]), "");
   if (dry) out.push("Dry run: nothing was applied.", "");
   list("Updated", dry ? [] : o.updated, "Nothing updated.");
