@@ -70,7 +70,7 @@ export interface RunBlock {
   typeB: TypeBFlag[];
   excluded: string[];
   /** Every lane line of the summary block, in order (a repeated lane is kept, never overwritten). */
-  lanes: { lane: "brew" | "npm"; text: string }[];
+  lanes: { lane: "brew" | "npm" | "bun"; text: string }[];
   /** The text of each containers lane line of the summary block (containers.ts), in order. */
   containers: string[];
   /** The text of each plugins row of the summary block (claude-plugins.ts): "<profile>: part; part", in order. */
@@ -136,14 +136,14 @@ export function readRunBlock(lines: string[], at: number, o: { host: string; dat
       continue;
     }
     if (o.end(l)) break;
-    const m = l.match(/^\s+(brew|npm):\s+(.*)$/);
+    const m = l.match(/^\s+(brew|npm|bun):\s+(.*)$/);
     const c = l.match(/^\s+containers:\s+(.*)$/);
     const pl = l.match(/^\s+plugins:\s+(.*)$/);
     const rv = l.match(/^\s+reviewer:\s+(.*)$/);
     const bh = l.match(/^\s+behind:\s+(.*)$/);
     const fr = l.match(/^\s+(FRESHNESS: .*)$/);
     const bk = CONFIG_BACKUP.test(l);
-    if (m) r.lanes.push({ lane: m[1] as "brew" | "npm", text: m[2]! });
+    if (m) r.lanes.push({ lane: m[1] as "brew" | "npm" | "bun", text: m[2]! });
     else if (c) r.containers.push(c[1]!);
     else if (pl) r.plugins.push(pl[1]!);
     else if (rv) r.reviewer.push(rv[1]!);

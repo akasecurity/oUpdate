@@ -223,6 +223,8 @@ export function testConfig(over: Partial<ApplyConfig> = {}): ApplyConfig {
     host: "hosta",
     stateDir: "/state.test",
     brew: "brew",
+    // The bun globals lane is off in the fixture: its own tests are test/apply/bun-global.test.ts.
+    bun: null,
     npm: "npm",
     lsof: "/usr/sbin/lsof",
     officialTaps: ["homebrew/core", "homebrew/cask"],
