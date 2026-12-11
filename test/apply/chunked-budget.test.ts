@@ -168,15 +168,16 @@ describe("chunkedReview budgetMs", () => {
 
   test("a stream that stops after the headers ends at the budget and holds", async () => {
     const r = openaiReviewer({ name: "router", baseUrls: [stalled()], model: "m" });
-    const t0 = Date.now();
+    const t0 = performance.now();
     const res = await chunkedReview(r, {
       title: "Type B review", label: "pkgx", upgrade: "1.0 → 1.1", head: "HEAD", tail: "TAIL",
       diff: genFile("a.py", 200), host: "fixture", notify: () => {}, budgetMs: 400,
     });
-    const took = Date.now() - t0;
+    const took = performance.now() - t0;
     expect(res.approved).toBe(false);
     expect(res.reason).toBe("review time budget (400 ms) spent: manual review");
-    expect(took).toBeGreaterThanOrEqual(400);
+    // A monotonic clock, with 2 ms for a timer that fires a fraction early.
+    expect(took).toBeGreaterThanOrEqual(398);
     expect(took).toBeLessThan(3000);
   }, 8000);
 

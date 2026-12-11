@@ -89,7 +89,7 @@ export function commandReviewer(cfg: CommandReviewerConfig): Reviewer {
         timer = setTimeout(() => {
           gaveUp = true;
           reject(spent());
-        }, Math.max(0, deadline - performance.now()));
+        }, Math.ceil(Math.max(0, deadline - performance.now()))); // rounded up: the timer truncates a fraction
       });
       return Promise.race([run, cap]).finally(() => clearTimeout(timer));
     },

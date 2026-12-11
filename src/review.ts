@@ -3002,8 +3002,10 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
           if (typeof text !== "string") { outOfTime = true; lastTry = text.spent; break; }
           if (input.reviewer.lastUnverified?.()) unverified.add(texts.length);
           texts.push(text);
-          // An APPROVE that came in after the budget ran out is read but cannot land: the budget holds the update (a late FLAG stops it anyway).
-          if (budget !== undefined && performance.now() - started > budget && parseVerdict(text) !== "FLAG") { outOfTime = true; break; }
+          // An APPROVE that came in after the budget ran out is read but cannot land: the budget holds the update. A late FLAG
+          // stands (it stops the update anyway: an exact FLAG line, or an APPROVE line whose reasoning contradicts it); a late
+          // malformed line 1, not re-asked, is no verdict and holds on the budget too.
+          if (budget !== undefined && performance.now() - started > budget && (verdictLine(text) === "malformed" || parseVerdict(text) !== "FLAG")) { outOfTime = true; break; }
           // The first FLAG ends the review: the stop is certain and only the first FLAG gives the reason, so the later parts are not paid for.
           if (parseVerdict(texts[i]!) === "FLAG") break;
         }

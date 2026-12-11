@@ -83,12 +83,13 @@ describe("commandReviewer", () => {
   // The caller's time cap (a review budget) bounds the call: a command that hangs ends at the cap, not at the reviewer's own timeout.
   test("a hanging command ends at the caller's timeoutMs, as a capped error", async () => {
     const r = commandReviewer({ name: "hang", argv: [process.execPath, "-e", "await Bun.sleep(60_000)"] });
-    const t0 = Date.now();
+    const t0 = performance.now();
     const err = await r.review("x", { timeoutMs: 300 }).then(() => undefined, (e) => e);
-    const took = Date.now() - t0;
+    const took = performance.now() - t0;
     expect(err).toBeInstanceOf(ReviewerError);
     expect((err as ReviewerError).capped).toBe(true);
-    expect(took).toBeGreaterThanOrEqual(300);
+    // A monotonic clock, with 2 ms for a timer that fires a fraction early.
+    expect(took).toBeGreaterThanOrEqual(298);
     expect(took).toBeLessThan(3000);
   }, 8000);
 

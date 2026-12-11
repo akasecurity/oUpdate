@@ -340,7 +340,8 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
         let r: Response | undefined;
         // One deadline for this base, retries included; a fallback base gets its own. The caller's cap, when it is the shorter.
         const own = cfg.timeoutMs ?? 900_000;
-        const signal = AbortSignal.timeout(Math.min(own, left ?? Infinity));
+        // Rounded up: the timer truncates a fraction and could fire before the deadline.
+        const signal = AbortSignal.timeout(Math.ceil(Math.min(own, left ?? Infinity)));
         try {
           const send = () => fetch(url, {
             method: "POST",

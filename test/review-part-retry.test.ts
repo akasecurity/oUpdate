@@ -270,6 +270,18 @@ describe("the read budget covers the first try too", () => {
     expect(reviewerLayer(r).detail).toBe("5 of 5 part(s) read, the read time budget of 150 ms ran out; needs a human");
     expect(r.decision).not.toBe("land");
   });
+  test("a malformed answer that comes in after the budget is a budget hold, not a FLAG; a late exact FLAG still stops", async () => {
+    // Fails on: the late-verdict check in reviewUpdate (review.ts): parseVerdict read the late malformed line as a FLAG that stood.
+    const slip = { name: "late", review: (p: string) => Bun.sleep(p.includes("part 5 of 5") ? 300 : 0).then(() => (p.includes("part 5 of 5") ? "Looks fine to me" : "APPROVE\nno attack indicators found")) };
+    const r = await run({}, { reviewer: slip, maxReadMs: 150 });
+    expect(reviewerLayer(r).verdict).toBe("stop");
+    expect(reviewerLayer(r).detail).toBe("5 of 5 part(s) read, the read time budget of 150 ms ran out; needs a human");
+    const flag = { name: "late", review: (p: string) => Bun.sleep(p.includes("part 5 of 5") ? 300 : 0).then(() => (p.includes("part 5 of 5") ? "FLAG\na new install script fetches code" : "APPROVE\nno attack indicators found")) };
+    const f = await run({}, { reviewer: flag, maxReadMs: 150 });
+    expect(reviewerLayer(f).verdict).toBe("stop");
+    expect(reviewerLayer(f).detail).not.toContain("read time budget");
+    expect(reviewerLayer(f).detail).toContain("FLAG");
+  });
   test("the limits stats count a budget cut, a timed-out part among them, as a partial read", async () => {
     const cutMid = await run({ 3: "slow" }, { maxReadMs: 150 });
     expect(reviewerLayer(cutMid).verdict).toBe("stop");
