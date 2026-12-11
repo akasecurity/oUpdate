@@ -917,6 +917,17 @@ describe("slice 7 review", () => {
     expect(r.rc).toBe(1);
     expect(JSON.parse(r.files.get("/state.test/last-run.json")!).failed).toEqual(["compose:web"]);
   });
+  test("compose step: a checked update is in last-run.json with both image ids and the check's result", async () => {
+    // Fails on: the compose field of the writeLastRun call in finishRun (run-steps.ts): a check's result was only in the log.
+    const { answers, was, now } = composeAnswers(0);
+    const cfg = { containers: { ...composeCfg.containers, services: { web: { policy: "auto" as const, check: { kind: "exec" as const, argv: ["/bin/app", "selftest"], timeoutMs: 1000 }, rollback: true } } } };
+    // Added in place: a spread would read the getters once and freeze the started state.
+    answers["docker compose exec -T web /bin/app selftest"] = { rc: 0, out: "" };
+    const r = await run({ answers }, { cfg });
+    expect(r.summary.at(-1)).toBe("  containers: updated service web (registry.example/team/app-a:1.4.0), check passed");
+    expect(JSON.parse(r.files.get("/state.test/last-run.json")!).compose).toEqual([{ service: "web", was, pulled: now, check: "passed" }]);
+    expect(r.rc).toBe(0);
+  });
   test("compose step: a dry run pulls and starts nothing", async () => {
     const { answers } = composeAnswers(0);
     const r = await run({ answers }, { cfg: composeCfg, dryRun: true });

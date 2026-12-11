@@ -82,6 +82,34 @@ describe("parseApplyConfig", () => {
     expect(bad({ web: { policy: "pinned", pin: "1.4.0" } })).toThrow("pin must be an image digest");
     expect(bad({ web: { policy: "auto", restart: true } })).toThrow('apply.containers.services["web"]: unknown key restart');
   });
+  test("containers.services check and rollback: one check kind with a timeout, rollback on by default with a check", () => {
+    // Fails on: the services key list in parseApplyConfig (config.ts): on main "check" was an unknown key.
+    const parse = (s: unknown) => parseApplyConfig(cfg({ stateDir: "/state.test", containers: { composeDir: "/srv.test/c", services: s } }), "hosta").containers?.services;
+    expect(parse({ app: { policy: "auto", check: { http: { url: "http://localhost:8080/health" } } } })).toEqual({
+      app: { policy: "auto", check: { kind: "http", url: "http://localhost:8080/health", status: 200, timeoutMs: 60_000 }, rollback: true },
+    });
+    expect(parse({ app: { policy: "auto", check: { http: { url: "https://localhost:8443/ready", status: 204 }, timeoutMs: 5000 }, rollback: false } })).toEqual({
+      app: { policy: "auto", check: { kind: "http", url: "https://localhost:8443/ready", status: 204, timeoutMs: 5000 }, rollback: false },
+    });
+    expect(parse({ app: { policy: "auto", check: { exec: ["/bin/app", "selftest"] } } })?.app?.check).toEqual({ kind: "exec", argv: ["/bin/app", "selftest"], timeoutMs: 60_000 });
+    expect(parse({ app: { policy: "auto", check: { healthy: true } } })?.app?.check).toEqual({ kind: "healthy", timeoutMs: 60_000 });
+    const bad = (s: unknown) => () => parse(s);
+    const w = 'apply.containers.services["app"]';
+    expect(bad({ app: { policy: "auto", check: {} } })).toThrow(`${w}.check must have exactly one of http, exec, healthy`);
+    expect(bad({ app: { policy: "auto", check: { healthy: true, exec: ["x"] } } })).toThrow("exactly one of http, exec, healthy");
+    expect(bad({ app: { policy: "auto", check: { http: { url: "file:///etc/passwd" } } } })).toThrow(`${w}.check.http.url must be an http:// or https:// URL`);
+    expect(bad({ app: { policy: "auto", check: { http: { url: "-K/etc/x" } } } })).toThrow("must be an http:// or https:// URL");
+    expect(bad({ app: { policy: "auto", check: { http: { url: "http://localhost/", status: 99 } } } })).toThrow(`${w}.check.http.status must be an HTTP status 100-599`);
+    expect(bad({ app: { policy: "auto", check: { http: { url: "http://localhost/", extra: 1 } } } })).toThrow(`${w}.check.http: unknown key extra`);
+    expect(bad({ app: { policy: "auto", check: { exec: [] } } })).toThrow(`${w}.check.exec must be a non-empty array of non-empty strings`);
+    expect(bad({ app: { policy: "auto", check: { exec: "/bin/app selftest" } } })).toThrow("check.exec must be a non-empty array");
+    expect(bad({ app: { policy: "auto", check: { healthy: false } } })).toThrow(`${w}.check.healthy must be true`);
+    expect(bad({ app: { policy: "auto", check: { healthy: true, timeoutMs: 0 } } })).toThrow(`${w}.check.timeoutMs must be an integer 1000-600000`);
+    expect(bad({ app: { policy: "auto", check: { healthy: true, after: 1 } } })).toThrow(`${w}.check: unknown key after`);
+    expect(bad({ app: { policy: "auto", rollback: true } })).toThrow(`${w}.rollback needs a check`);
+    expect(bad({ app: { policy: "auto", check: { healthy: true }, rollback: "yes" } })).toThrow(`${w}.rollback must be true or false`);
+    expect(bad({ app: { policy: "pinned", check: { healthy: true } } })).toThrow(`${w}.check is only for policy auto`);
+  });
   test("claudeCode: the native binary's absolute path", () => {
     expect(parseApplyConfig(cfg({ stateDir: "/state.test", claudeCode: "/opt.test/bin/claude" }), "hosta").claudeCode).toBe("/opt.test/bin/claude");
   });

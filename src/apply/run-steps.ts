@@ -423,6 +423,7 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
       upgraded: [...b.upgraded, ...b.casksUp, ...b.appUpgraded, ...npmRun.upgraded, ...(bunRun?.upgraded ?? []), ...(plugins?.updated ?? []).map((u) => u.name)],
       held: uniq([...heldNames, ...(plugins?.held ?? [])]),
       linkage: b.linkageNote, log: rt.cfg.logFile ?? "",
+      ...(compose?.checks.length ? { compose: compose.checks } : {}),
       ...(fresh ? { freshness: { behind: fresh.behind.map((x) => ({ name: x.name, days: x.days, ...(x.unchecked ? { unchecked: true as const } : {}) })), daysSinceRun: fresh.sinceRun ?? null } } : {}),
     },
   });

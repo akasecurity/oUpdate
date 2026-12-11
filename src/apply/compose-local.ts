@@ -8,6 +8,14 @@
 // holds the service (pulled, not started), as does a run that is stopping by the time of the up. A dry run pulls and starts
 // nothing. A failure (rc 1) is a failed `up -d` after a pull, or a service whose containers after the up do not all run the
 // reviewed image: the service may be down or unreviewed, so the lane names the image it ran and the one pulled.
+//
+// An auto service may have a check (`check`), run after its update: an http status, an argv run in the service
+// (`docker compose exec -T`), or every container healthy. It is tried every 2 s until it passes or its timeout is spent;
+// a probe that cannot run counts as failed. On a failed check, with `rollback` (on by default with a check), the image id
+// the service ran before the pull is tagged back onto its image reference and the service is started again with no pull,
+// then checked again: back on the old image with a passing check is a ROLLED BACK flag; anything short of that (rollback
+// off, a re-tag or up that fails, a container on another image, a failed re-check) is a failure. Each checked update is
+// recorded with both image ids and the check's result (`checks`, written to last-run.json). No check: no change.
 
 import type { Exec } from "./exec.ts";
 import type { ImageEvidence } from "../targets/broker/answer.ts";
@@ -16,10 +24,31 @@ import { composePrompt } from "../targets/compose/prompt.ts";
 import { ReviewerError, type Reviewer } from "../review.ts";
 
 export type ServicePolicy = "auto" | "report" | "pinned";
+export type ServiceCheck =
+  | { kind: "http"; url: string; status: number; timeoutMs: number }
+  | { kind: "exec"; argv: string[]; timeoutMs: number }
+  | { kind: "healthy"; timeoutMs: number };
 export interface ServiceConfig {
   policy: ServicePolicy;
   /** pinned only: the image digest (sha256:<64 hex>) the service must run. */
   pin?: string;
+  /** auto only: the check run after an update. */
+  check?: ServiceCheck;
+  /** With a check: put the previous image back when it fails (the config default is true). */
+  rollback?: boolean;
+}
+export const DEFAULT_CHECK_TIMEOUT_MS = 60_000;
+const CHECK_INTERVAL_MS = 2000;
+/** One probe's own limit, inside the check's timeout. */
+const PROBE_TIMEOUT_MS = 10_000;
+
+/** One checked update: the image ids before and after the pull, the check ("passed" or "failed: <why>") and, after a failed check, the rollback ("off", or the re-check's result, or "failed: <step>"). Names and ids only, nothing from the config. */
+export interface ComposeCheck {
+  service: string;
+  was: string;
+  pulled: string;
+  check: string;
+  rollback?: string;
 }
 
 /** A compose service name a docker argv can take (no leading "-"). */
@@ -40,6 +69,8 @@ export interface ComposeStepResult {
   failed: string[];
   /** The step's log lines. */
   lines: string[];
+  /** Updates of services with a check, in order. */
+  checks: ComposeCheck[];
 }
 
 class Skip extends Error {}
@@ -48,7 +79,7 @@ export async function composeStep(
   c: { composeDir: string; services?: Record<string, ServiceConfig> },
   exec: Exec,
   r: Reviewer,
-  o: { dryRun: boolean; now: Date; reviewBudgetMs?: number },
+  o: { dryRun: boolean; now: Date; reviewBudgetMs?: number; sleep?: (ms: number) => Promise<void> },
 ): Promise<ComposeStepResult | undefined> {
   const listed = Object.entries(c.services ?? {}).filter(([, s]) => s.policy !== "report");
   if (!listed.length) return undefined;
@@ -57,6 +88,8 @@ export async function composeStep(
   const failures: string[] = [];
   const notes: string[] = [];
   const failed: string[] = [];
+  const checks: ComposeCheck[] = [];
+  const sleep = o.sleep ?? ((ms: number) => Bun.sleep(ms));
   // soft: a hung docker is returned as a timeout for this step to report, never a failed phase of the run.
   const x = async (argv: string[], timeoutMs = READ_TIMEOUT_MS) => {
     const res = await exec(argv, { cwd: c.composeDir, soft: true, timeoutMs });
@@ -68,7 +101,21 @@ export async function composeStep(
     if (res.rc !== 0) throw new Skip(`${what} could not be read`);
     return res.out;
   };
-  const done = (): ComposeStepResult => ({ parts: [...failures, ...flags, ...notes], failed, lines });
+  const done = (): ComposeStepResult => ({ parts: [...failures, ...flags, ...notes], failed, lines, checks });
+  // The image ids a service's containers run; a read that fails names itself in place of an id.
+  const imagesOf = async (name: string): Promise<string[]> => {
+    try {
+      const ids = (await read(["docker", "compose", "ps", "-q", name], `service ${name}`)).split("\n").map((l) => l.trim()).filter(Boolean);
+      const out: string[] = [];
+      for (const id of ids) out.push(CONTAINER_ID.test(id) ? (await read(["docker", "inspect", "--format", "{{.Image}}", id], `container of ${name}`)).trim() : "an unexpected container id");
+      return out;
+    } catch (e) {
+      if (!(e instanceof Skip)) throw e;
+      return [e.message];
+    }
+  };
+  const up = (name: string) => exec(["docker", "compose", "up", "-d", "--no-deps", "--pull", "never", name], { cwd: c.composeDir, soft: true, timeoutMs: UP_TIMEOUT_MS });
+  const check = (name: string, chk: ServiceCheck) => runCheck(chk, name, (argv, timeoutMs) => exec(argv, { cwd: c.composeDir, soft: true, timeoutMs }), sleep);
   try {
     if ((await x(["docker", "compose", "version"])).rc !== 0) throw new Skip("no compose");
     const cfgOut = await read(["docker", "compose", "config", "--format", "json"], "compose config");
@@ -160,36 +207,75 @@ export async function composeStep(
         flags.push(`flag: HELD service ${name}, ${hits.length ? `pre-gate: ${hits.length} hit${hits.length === 1 ? "" : "s"}` : answer ? "review did not approve" : "review unavailable"}, pulled, not started`);
         continue;
       }
-      const up = await exec(["docker", "compose", "up", "-d", "--no-deps", "--pull", "never", name], { cwd: c.composeDir, soft: true, timeoutMs: UP_TIMEOUT_MS });
-      if (up.rc === 143 && !up.timedOut && up.err.includes("not started")) {
+      const started = await up(name);
+      if (started.rc === 143 && !started.timedOut && started.err.includes("not started")) {
         // The run is stopping: exec started nothing, so the service still runs its old image.
         flags.push(`flag: HELD service ${name}, approved, not started (stopping)`);
         continue;
       }
-      if (up.rc !== 0 || up.timedOut) {
+      if (started.rc !== 0 || started.timedOut) {
         failed.push(name);
         // No " — " and no parentheses: the fleet digest's short line drops both, and a person needs the two ids to re-point it.
         failures.push(`FAILED: service ${name} up -d after pull, was ${old}, pulled ${pulled}`);
-        lines.push(`compose: up ${name} ${up.timedOut ? "timed out" : `rc ${up.rc}`}: ${up.err.trim().split("\n")[0] ?? ""}`);
+        lines.push(`compose: up ${name} ${started.timedOut ? "timed out" : `rc ${started.rc}`}: ${started.err.trim().split("\n")[0] ?? ""}`);
         continue;
       }
       // What runs now must be the reviewed image; anything else (or an unreadable answer) is not a reviewed update.
-      let after: string[];
-      try {
-        const ids = (await read(["docker", "compose", "ps", "-q", name], `service ${name}`)).split("\n").map((l) => l.trim()).filter(Boolean);
-        after = [];
-        for (const id of ids) after.push(CONTAINER_ID.test(id) ? (await read(["docker", "inspect", "--format", "{{.Image}}", id], `container of ${name}`)).trim() : "an unexpected container id");
-      } catch (e) {
-        if (!(e instanceof Skip)) throw e;
-        after = [e.message];
-      }
+      const after = await imagesOf(name);
       if (!after.length || after.some((img) => img !== pulled)) {
         failed.push(name);
         failures.push(`FAILED: service ${name} after up -d runs ${after.length ? [...new Set(after)].join(", ") : "no container"}, not the reviewed ${pulled}, was ${old}`);
         lines.push(`compose: ${name} after up does not run the reviewed image`);
         continue;
       }
-      notes.push(`updated service ${name} (${ref})`);
+      if (!s.check) {
+        notes.push(`updated service ${name} (${ref})`);
+        continue;
+      }
+      const result = await check(name, s.check);
+      const rec: ComposeCheck = { service: name, was: old!, pulled, check: result };
+      checks.push(rec);
+      lines.push(`compose: ${name} check ${result}`);
+      if (result === "passed") {
+        notes.push(`updated service ${name} (${ref}), check passed`);
+        continue;
+      }
+      const why = result.slice("failed: ".length);
+      if (s.rollback === false) {
+        rec.rollback = "off";
+        failed.push(name);
+        failures.push(`FAILED: service ${name} check failed: ${why}, runs ${pulled}, was ${old}, rollback off`);
+        continue;
+      }
+      // Rollback: the old image id back under the reference, started with no pull, then checked again.
+      const fail = (step: string) => {
+        rec.rollback = `failed: ${step}`;
+        failed.push(name);
+        failures.push(`FAILED: service ${name} check failed: ${why}, rollback ${step}, was ${old}, pulled ${pulled}`);
+        lines.push(`compose: ${name} rollback ${step}`);
+      };
+      const tag = await exec(["docker", "tag", old!, ref], { cwd: c.composeDir, soft: true, timeoutMs: READ_TIMEOUT_MS });
+      if (tag.rc !== 0 || tag.timedOut) {
+        fail(`re-tag ${tag.timedOut ? "timed out" : `rc ${tag.rc}`}`);
+        continue;
+      }
+      const again = await up(name);
+      if (again.rc !== 0 || again.timedOut) {
+        fail(`up -d ${again.timedOut ? "timed out" : `rc ${again.rc}`}`);
+        continue;
+      }
+      const back = await imagesOf(name);
+      if (!back.length || back.some((img) => img !== old)) {
+        fail(`runs ${back.length ? [...new Set(back)].join(", ") : "no container"}`);
+        continue;
+      }
+      rec.rollback = await check(name, s.check);
+      lines.push(`compose: ${name} check after rollback ${rec.rollback}`);
+      if (rec.rollback === "passed") flags.push(`flag: ROLLED BACK service ${name}, check failed: ${why}, runs ${old} again, pulled ${pulled}`);
+      else {
+        failed.push(name);
+        failures.push(`FAILED: service ${name} check failed: ${why}, rolled back to ${old}, check after rollback ${rec.rollback}, pulled ${pulled}`);
+      }
     }
     return done();
   } catch (e) {
@@ -212,4 +298,50 @@ async function evidence(read: (argv: string[], what: string) => Promise<string>,
     if (e instanceof Skip) throw e;
     return undefined;
   }
+}
+
+type Probe = { ok: true } | { ok: false; why: string; final?: boolean };
+
+/** A service's check, tried every CHECK_INTERVAL_MS until it passes or its timeout is spent: "passed", or "failed: <why>" from the last try. */
+async function runCheck(chk: ServiceCheck, name: string, run: (argv: string[], timeoutMs: number) => ReturnType<Exec>, sleep: (ms: number) => Promise<void>): Promise<string> {
+  const tries = Math.max(1, Math.ceil(chk.timeoutMs / CHECK_INTERVAL_MS));
+  const probeMs = Math.min(chk.timeoutMs, PROBE_TIMEOUT_MS);
+  let why = "";
+  for (let i = 0; i < tries; i++) {
+    if (i) await sleep(CHECK_INTERVAL_MS);
+    const r = await probe(chk, name, run, probeMs);
+    if (r.ok) return "passed";
+    why = r.why;
+    if (r.final) break;
+  }
+  return `failed: ${why}`;
+}
+
+async function probe(chk: ServiceCheck, name: string, run: (argv: string[], timeoutMs: number) => ReturnType<Exec>, probeMs: number): Promise<Probe> {
+  if (chk.kind === "http") {
+    const r = await run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--proto", "=http,https", "--max-time", String(Math.ceil(probeMs / 1000)), chk.url], probeMs + 5000);
+    const code = r.out.trim();
+    if (r.timedOut || r.rc === 28) return { ok: false, why: "timed out" };
+    if (/^[1-5]\d\d$/.test(code)) return code === String(chk.status) ? { ok: true } : { ok: false, why: `http status ${code}` };
+    return { ok: false, why: r.rc === 0 ? "no answer" : `curl exit ${r.rc}` };
+  }
+  if (chk.kind === "exec") {
+    const r = await run(["docker", "compose", "exec", "-T", name, ...chk.argv], probeMs);
+    if (r.timedOut) return { ok: false, why: "timed out" };
+    return r.rc === 0 ? { ok: true } : { ok: false, why: `exit ${r.rc}` };
+  }
+  const ps = await run(["docker", "compose", "ps", "-q", name], probeMs);
+  if (ps.rc !== 0 || ps.timedOut) return { ok: false, why: "containers could not be read" };
+  const ids = ps.out.split("\n").map((l) => l.trim()).filter(Boolean);
+  if (!ids.length) return { ok: false, why: "no running container" };
+  const states: string[] = [];
+  for (const id of ids) {
+    if (!CONTAINER_ID.test(id)) return { ok: false, why: "an unexpected container id", final: true };
+    const r = await run(["docker", "inspect", "--format", "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}", id], probeMs);
+    if (r.rc !== 0 || r.timedOut) return { ok: false, why: "health could not be read" };
+    states.push(r.out.trim());
+  }
+  if (states.includes("unhealthy")) return { ok: false, why: "unhealthy", final: true };
+  if (states.includes("none")) return { ok: false, why: "no healthcheck", final: true };
+  return states.every((st) => st === "healthy") ? { ok: true } : { ok: false, why: `not healthy: ${[...new Set(states)].join(", ")}` };
 }
