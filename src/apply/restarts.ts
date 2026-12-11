@@ -18,6 +18,7 @@ import type { RestartHelper } from "./config.ts";
 import type { LabelRestart } from "./kegs.ts";
 import type { DeferredService } from "./waiter.ts";
 import { matchOwner, type StaleOwner } from "./owner-waiter.ts";
+import { BUSY_TIMEOUT_MS, busyCheck } from "./tailscale-sweep.ts";
 
 export interface RestartEnv {
   exec: Exec;
@@ -42,6 +43,8 @@ export async function restartUpgraded(
      * makes no restart when it exits nonzero or cannot run (the restart is left to whatever asks again: for tailscale, its release check's owner restart).
      */
     busyCheck?: Record<string, readonly string[]>;
+    /** The bound on a detached restart's busy check (default the busy check's own, 60 s): one still running then is busy. */
+    busyTimeoutSec?: number;
     /** Filled with each label handed to its owner command (label → command name), for the stale-keg check. */
     ownerHanded?: Map<string, string>;
     /** Packages whose helper is still running as root after its bound (last path segment of the package → pid): filled here, read by the stale-keg step and the restored phase. */
@@ -74,6 +77,16 @@ export async function restartUpgraded(
     if (hasPlist && matchOwner(o.staleOwners, label)) {
       out.push(`${pkg}(waiting for idle restart)`);
       continue;
+    }
+    // A restart made now (not detached) asks the busy check right before this package's own restart, after every earlier package's: busy is no restart, left to what asks again.
+    const busyArgv = o.busyCheck?.[pkg.split("/").at(-1)!];
+    if (busyArgv?.length && !o.helper?.detached?.includes(pkg)) {
+      const why = await busyCheck(env.exec, busyArgv);
+      if (why) {
+        o.log?.push(`  ${pkg}: host busy (${why}) — not restarted, left to its release check's owner restart`);
+        out.push(`${pkg}(busy, not restarted)`);
+        continue;
+      }
     }
     const policy = hasPlist && Object.hasOwn(o.labelRestart ?? {}, label) ? o.labelRestart![label] : undefined;
     if (policy === "skip") {
@@ -116,10 +129,12 @@ export async function restartUpgraded(
         try {
           // Fixed script; the helper and package are positional arguments, never spliced in.
           const busy = o.busyCheck?.[hkey];
+          const bound = Math.max(1, Math.round(o.busyTimeoutSec ?? BUSY_TIMEOUT_MS / 1000));
           await env.spawnDetached(
             busy?.length
-              ? // The check is positional too ($2...), asked after the delay: busy or not runnable is no restart (exit 75), said in the detached log.
-                ["/bin/sh", "-c", `sleep ${h.delaySec ?? 60}; p="$1"; shift; "$@" </dev/null || { echo "${pkg}: busy, deferred restart not made"; exit 75; }; exec sudo -n "$0" "$p"`, h.path, pkg, ...busy]
+              ? // The check is positional too (after the package), asked after the delay under a watchdog: a nonzero exit, a check that cannot run, or one still running at
+                // the bound (stopped, so nonzero) is no restart (exit 75), said in the detached log. Nothing of the package or the check is spliced into the script.
+                ["/bin/sh", "-c", `sleep ${h.delaySec ?? 60}; p="$1"; shift; "$@" </dev/null & c=$!; (sleep ${bound}; kill -TERM $c 2>/dev/null) & w=$!; wait $c; r=$?; kill $w 2>/dev/null; [ "$r" -eq 0 ] || { echo "$p: busy, deferred restart not made"; exit 75; }; exec sudo -n "$0" "$p"`, h.path, pkg, ...busy]
               : ["/bin/sh", "-c", `sleep ${h.delaySec ?? 60}; exec sudo -n "$0" "$1"`, h.path, pkg],
             o.detachedLog,
           );

@@ -115,7 +115,7 @@ export function turnFor(host: string, order: readonly string[], records: Readonl
 }
 
 /** The longest a busy check may run, and the most of its output kept for the log. */
-const BUSY_TIMEOUT_MS = 60_000;
+export const BUSY_TIMEOUT_MS = 60_000;
 const BUSY_MAX_BYTES = 16 * 1024;
 
 /** Runs the busy check: "" when it exits 0 (not busy), else why the host counts as busy. A check that fails, times out or cannot run is busy (fails closed); never a throw. */

@@ -91,12 +91,15 @@ describe("restartUpgraded", () => {
         rmSync(join(dir, "ran"), { force: true });
         rmSync(join(dir, "busy"), { force: true });
         if (rc !== "missing") (wf(join(dir, "busy"), `#!/bin/sh\n[ "$1" = --local ] || exit 9\nexit ${rc}\n`), chmodSync(join(dir, "busy"), 0o755));
-        const p = Bun.spawnSync(spawned[0]!, { env: { PATH: `${dir}:/usr/bin:/bin` }, stdout: "pipe", stderr: "pipe" });
+        const p = Bun.spawnSync(spawned[0]!, { env: { PATH: `${dir}:/usr/bin:/bin` }, stdout: "ignore", stderr: "ignore" });
         return { code: p.exitCode, ran: existsSync(join(dir, "ran")) ? rf(join(dir, "ran"), "utf8").trim() : undefined };
       };
       expect(runIt(1).ran).toBeUndefined();
       expect(runIt("missing").ran).toBeUndefined();
       expect(runIt(0).ran).toBe(`-n ${HELPER} a`);
+      // The package goes in as an argument, never spliced into the script text.
+      expect(spawned[0]![2]).not.toContain("a: busy");
+      expect(spawned[0]![2]).not.toMatch(/\ba\b/);
       // A package with no busy check keeps the plain deferred restart.
       const plain = await restartUpgraded(e, ["a"], { ...o, busyCheck: {} });
       expect(plain).toEqual(["a(sys,deferred)"]);
@@ -104,6 +107,47 @@ describe("restartUpgraded", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+  test("the detached busy check is bounded: one still running at the bound is busy, and no restart is made though it would exit 0 later", async () => {
+    // Fails on: the detached script running the check with no bound (restarts.ts), so a check that answers 0 after the bound still restarted.
+    const { mkdtempSync, writeFileSync: wf, chmodSync, existsSync, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const dir = mkdtempSync(join(tmpdir(), "oup-busy-"));
+    try {
+      wf(join(dir, "sudo"), `#!/bin/sh\necho "$@" > "${dir}/ran"\n`);
+      chmodSync(join(dir, "sudo"), 0o755);
+      wf(join(dir, "busy"), "#!/bin/sh\nsleep 4\nexit 0\n");
+      chmodSync(join(dir, "busy"), 0o755);
+      const { e, spawned } = env(["/Library/LaunchDaemons/sh.brew.a.plist", HELPER]);
+      await restartUpgraded(e, ["a"], { deferred: [], helper: { path: HELPER, packages: [], detached: ["a"], delaySec: 0 }, detachedLog: "/log.test", busyCheck: { a: [join(dir, "busy")] }, busyTimeoutSec: 1 });
+      const t0 = Date.now();
+      Bun.spawnSync(spawned[0]!, { env: { PATH: `${dir}:/usr/bin:/bin` }, stdout: "ignore", stderr: "ignore" });
+      expect(Date.now() - t0).toBeLessThan(3500);
+      expect(existsSync(join(dir, "ran"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  test("a restart made now asks the busy check right before that package's own restart: busy is not restarted, the others are", async () => {
+    // Fails on: restartUpgraded (restarts.ts) asking nothing before a synchronous restart, so an answer taken earlier in the run stood.
+    const calls: string[] = [];
+    let busyRc = 0;
+    const e: RestartEnv = {
+      exec: async (argv) => {
+        calls.push(argv.join(" "));
+        // The host turns busy once b has been restarted.
+        if (argv[0] === "/x/busy") return { rc: busyRc, out: busyRc ? "1 job\n" : "", err: "" };
+        if (argv.join(" ").endsWith("sh.brew.b")) busyRc = 1;
+        return { rc: 0, out: "", err: "" };
+      },
+      home: "/home.test", uid: 501,
+      exists: async (p) => ["/Library/LaunchDaemons/sh.brew.b.plist", "/Library/LaunchDaemons/sh.brew.tailscale.plist"].includes(p),
+      spawnDetached: async () => 4242,
+    };
+    const out = await restartUpgraded(e, ["b", "tailscale"], { deferred: [], detachedLog: "/log.test", busyCheck: { tailscale: ["/x/busy"] } });
+    expect(out).toEqual(["b(sys)", "tailscale(busy, not restarted)"]);
+    expect(calls).toEqual(["sudo -n launchctl kickstart -k system/sh.brew.b", "/x/busy"]);
   });
   test("a detached restart is not scheduled beside a helper of the same package still running as root", async () => {
     // Fails on: the helperRunning check in the detached branch of restartUpgraded (restarts.ts); without it the deferred helper is spawned and runs beside the hung one.
