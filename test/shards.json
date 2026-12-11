@@ -5,6 +5,7 @@
   "test/acceptance-samples.test.ts",
   "test/apply/apply-cli.test.ts",
   "test/apply/bun-global.test.ts",
+  "test/apply/cask-prefix.test.ts",
   "test/apply/claude-plugins.test.ts",
   "test/apply/compose-local.test.ts",
   "test/apply/config-backups.test.ts",

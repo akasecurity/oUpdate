@@ -331,3 +331,20 @@ describe("freshness in the digest", () => {
     expect(digest([])).toBe(["# hosta: 2026-10-22", "", "## Updated", "Nothing updated.", "", "## Held", "Nothing is held.", "", "## Waiting on you", "Nothing waits on you.", ""].join("\n"));
   });
 });
+
+describe("an auto-updating cask with a prefixed bundle version", () => {
+  const INFO = "brew info --installed --cask --json=v2";
+  const answer = (short: string) => ({ rc: 0, out: JSON.stringify({ formulae: [], casks: [{ token: "browser-x", version: "1.101.63.0,201.63", installed: "1.100.62.0,200.62", bundle_short_version: short, bundle_version: "200.62", auto_updates: true, outdated: false }] }) });
+  test("brew calls it current: the run shows it behind with both versions, and does not ask brew to upgrade it", async () => {
+    // Fails on: the prefixedCasks note in run-brew.ts: the cask never reached the freshness record.
+    const r = await run({ formulas: "", casks: "", answers: { [INFO]: answer("158.1.100.62") } });
+    expect(r.summary).toContain("  behind: browser-x: 158.1.100.62 -> 1.101.63.0,201.63, 0 days behind");
+    expect(r.text).toContain("browser-x: bundle 158.1.100.62 is behind the cask's 1.101.63.0,201.63 (a version prefix hides it from brew outdated, and brew will not upgrade it)");
+    expect(r.calls.filter((c) => c.startsWith("brew upgrade") && c.includes("browser-x"))).toEqual([]);
+  });
+  test("at the cask version it is current, and the log shows both versions", async () => {
+    const r = await run({ formulas: "", casks: "", answers: { [INFO]: answer("158.1.101.63") } });
+    expect(r.summary.some((l) => l.includes("browser-x"))).toBe(false);
+    expect(r.text).toContain("browser-x: bundle 158.1.101.63 is at the cask's 1.101.63.0,201.63 (prefixed version read past brew)");
+  });
+});
