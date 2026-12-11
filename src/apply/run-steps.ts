@@ -184,7 +184,6 @@ export async function bunStep(rt: RunCtx, bunRun: NpmRun): Promise<string | unde
     const reg = npmRegistry({ base: cfg.npmRegistry.replace(/\/+$/, "") });
     const n = await bunGlobalSection(x, r, {
       bun, npm, host, registry: cfg.npmRegistry, dryRun, logFile: cfg.logFile, notify,
-      globalDir: join(process.env.BUN_INSTALL || join(fs.home, ".bun"), "install", "global"),
       readText: (p) => fs.readFile(p),
       latest: (name) => reg.latest(name),
       trackStuck: (pending) => track("bun", pending),
