@@ -1016,7 +1016,7 @@ export async function appBundlesSection(rt: RunCtx) {
   const env = { ...net, exec: x, git: tbEnv.git, spawnDetached: fs.spawnDetached };
   for (const app of cfg.appBundles) {
     const res = await appBundleUpgrade(env, r, app, {
-      dryRun, host, logFile: cfg.logFile, stateDir: cfg.stateDir, notify, caps: cfg.caps, detachedLog: join(cfg.stateDir, "restart.log"),
+      dryRun, host, logFile: cfg.logFile, stateDir: cfg.stateDir, notify, caps: cfg.caps, reviewBudgetMs: cfg.reviewBudgetMs, detachedLog: join(cfg.stateDir, "restart.log"),
     });
     log.push(...res.log);
     if (res.status === "upgraded") b.appUpgraded.push(app.name);

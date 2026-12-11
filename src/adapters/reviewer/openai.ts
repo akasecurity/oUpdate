@@ -61,6 +61,17 @@ export async function keySafeUrlResolved(url: string, lookup?: HostLookup): Prom
   return u.protocol !== "http:" || loopbackName(u.hostname, lookup);
 }
 
+/** A promise, or "spent" once `ms` has passed first (no cap when ms is undefined). */
+async function withinCap<T>(p: Promise<T>, ms: number | undefined): Promise<T | "spent"> {
+  if (ms === undefined) return p;
+  let t: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([p, new Promise<"spent">((res) => (t = setTimeout(() => res("spent"), ms)))]);
+  } finally {
+    clearTimeout(t);
+  }
+}
+
 // One tiny request per base, with the review's own cold-load retries. Only an outage holds a review: a refused connection, a
 // timeout, or a 502/503/504 that outlasts the retries. Anything that answers (a 2xx, a 4xx, a wrong server, a base the key or
 // headers may not be sent to) counts as reachable here, so review() runs and reports its own trouble.
@@ -241,7 +252,9 @@ function readServedBy(headers: Headers, name: string | undefined): string | unde
  * call throws ReviewerError, transient only when every base tried failed with a 5xx or 408, a network error or a timeout
  * before a 2xx answer.
  */
-export function openaiReviewer(cfg: OpenAIReviewerConfig): Reviewer {
+/** Test seams: the .localhost name lookup, and the clock the caller's cap is measured on (monotonic by default). */
+export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostLookup; now?: () => number } = {}): Reviewer {
+  const now = deps.now ?? (() => performance.now());
   checkReviewerName(cfg.name);
   cfg.baseUrls.forEach((b, i) => checkBaseUrl(b, i));
   checkExpectHeaders(cfg.expectHeaders);
@@ -276,7 +289,7 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig): Reviewer {
         if (!again) transient = false;
       };
       // The caller's cap covers every base and every try in this call.
-      const deadline = opts?.timeoutMs !== undefined ? Date.now() + opts.timeoutMs : undefined;
+      const deadline = opts?.timeoutMs !== undefined ? now() + opts.timeoutMs : undefined;
       for (const [i, base] of cfg.baseUrls.entries()) {
         at = i;
         let url: string;
@@ -300,13 +313,20 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig): Reviewer {
           fail(base, "skipped, a configured header is not valid");
           continue;
         }
-        const left = deadline === undefined ? undefined : deadline - Date.now();
+        let left = deadline === undefined ? undefined : deadline - now();
         if (left !== undefined && left <= 0) {
           capped = true;
           fail(base, "skipped, the call's time is spent", true);
           continue;
         }
-        const safe = key || (cfg.headers && Object.keys(cfg.headers).length) ? await keySafeUrlResolved(url) : true;
+        // The name lookup counts against the caller's cap too: a lookup that outlasts it ends the base as the cap would.
+        const safe = key || (cfg.headers && Object.keys(cfg.headers).length) ? await withinCap(keySafeUrlResolved(url, deps.lookup), left) : true;
+        left = deadline === undefined ? undefined : deadline - now();
+        if (safe === "spent" || (left !== undefined && left <= 0)) {
+          capped = true;
+          fail(base, "skipped, the call's time is spent", true);
+          continue;
+        }
         if (key && !safe) {
           fail(base, `skipped, the ${cfg.apiKeyEnv} key is not sent over plain http to a non-loopback host (use https)`);
           continue;
@@ -320,7 +340,8 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig): Reviewer {
         let r: Response | undefined;
         // One deadline for this base, retries included; a fallback base gets its own. The caller's cap, when it is the shorter.
         const own = cfg.timeoutMs ?? 900_000;
-        const signal = AbortSignal.timeout(Math.min(own, left ?? Infinity));
+        // Rounded up: the timer truncates a fraction and could fire before the deadline.
+        const signal = AbortSignal.timeout(Math.ceil(Math.min(own, left ?? Infinity)));
         try {
           const send = () => fetch(url, {
             method: "POST",
@@ -348,6 +369,8 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig): Reviewer {
               if (!refused(e) || wait === undefined) throw e;
             }
             if (wait === undefined) break;
+            // A deadline that fired while the 503's body was being canceled ends the base now, not after the backoff.
+            if (signal.aborted) throw signal.reason;
             await new Promise<void>((res, rej) => {
               const t = setTimeout(res, wait);
               signal.addEventListener("abort", () => (clearTimeout(t), rej(signal.reason)), { once: true });

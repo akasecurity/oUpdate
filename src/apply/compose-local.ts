@@ -13,7 +13,7 @@ import type { Exec } from "./exec.ts";
 import type { ImageEvidence } from "../targets/broker/answer.ts";
 import { approvedAnswer, layerDiffs, reviewDiff, structuralHits } from "../targets/compose/evidence.ts";
 import { composePrompt } from "../targets/compose/prompt.ts";
-import type { Reviewer } from "../review.ts";
+import { ReviewerError, type Reviewer } from "../review.ts";
 
 export type ServicePolicy = "auto" | "report" | "pinned";
 export interface ServiceConfig {
@@ -48,7 +48,7 @@ export async function composeStep(
   c: { composeDir: string; services?: Record<string, ServiceConfig> },
   exec: Exec,
   r: Reviewer,
-  o: { dryRun: boolean; now: Date },
+  o: { dryRun: boolean; now: Date; reviewBudgetMs?: number },
 ): Promise<ComposeStepResult | undefined> {
   const listed = Object.entries(c.services ?? {}).filter(([, s]) => s.policy !== "report");
   if (!listed.length) return undefined;
@@ -137,12 +137,24 @@ export async function composeStep(
       const hits = structuralHits(diffs);
       lines.push(`compose: ${name} ${ref}: running image -> pulled`, ...diff.split("\n").map((l) => `    ${l}`));
       let answer = "";
+      let capped = false;
+      const asked = performance.now(); // monotonic: a wall-clock step must not stretch or cut the budget
       try {
-        answer = await r.review(composePrompt(o.now.toISOString().slice(0, 10), [ref], diffs));
+        answer = await r.review(composePrompt(o.now.toISOString().slice(0, 10), [ref], diffs), o.reviewBudgetMs ? { timeoutMs: o.reviewBudgetMs } : undefined);
       } catch (e) {
+        // A call the budget's cap ended (a capped ReviewerError) is the budget hold, not "review unavailable".
+        capped = e instanceof ReviewerError && e.capped;
         lines.push(`compose: ${name} review failed: ${e instanceof Error ? e.message : String(e)}`);
       }
       lines.push(`compose: ${name} review: ${answer.split("\n")[0] ?? ""}`);
+      // An APPROVE that came in after the budget ran out cannot land, and a review that failed once the budget was spent
+      // (capped or not: one base refused, the next stalled to the cap) is the budget hold, not "review unavailable". A pre-gate
+      // hit, and an answer that did not approve, are said first.
+      const late = o.reviewBudgetMs !== undefined && performance.now() - asked >= o.reviewBudgetMs;
+      if (o.reviewBudgetMs && !hits.length && (capped || (late && (approvedAnswer(answer) || answer === "")))) {
+        flags.push(`flag: HELD service ${name}, review time budget (${o.reviewBudgetMs} ms) spent, pulled, not started`);
+        continue;
+      }
       if (hits.length || !approvedAnswer(answer)) {
         if (hits.length) lines.push("STRUCTURAL PRE-GATE: layer lines matched high-signal patterns —", ...hits.map((h) => `    ${h}`));
         flags.push(`flag: HELD service ${name}, ${hits.length ? `pre-gate: ${hits.length} hit${hits.length === 1 ? "" : "s"}` : answer ? "review did not approve" : "review unavailable"}, pulled, not started`);

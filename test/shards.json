@@ -116,6 +116,7 @@
   "eval/limits/stats.test.ts",
   "test/acceptance-http.test.ts",
   "test/acceptance-summary.test.ts",
+  "test/apply/chunked-budget.test.ts",
   "test/apply/chunked.test.ts",
   "test/apply/exec.test.ts",
   "test/apply/gatekeeper.test.ts",
@@ -216,6 +217,7 @@
  "3": [
   "eval/limits/coverage.test.ts",
   "eval/limits/heldout-cases.test.ts",
+  "test/acceptance-max-read.test.ts",
   "test/apply/appbundle.test.ts",
   "test/apply/dependents-unit.test.ts",
   "test/apply/firewall.test.ts",

@@ -25,6 +25,8 @@ export interface TypeBOptions {
   /** In a dry run the caller passes a notify that only logs: the bash sent no notices then. */
   notify: (text: string) => void | Promise<void>;
   caps?: Caps;
+  /** The config's reviewBudgetMs: one update's whole review time (chunked.ts budgetMs). */
+  reviewBudgetMs?: number;
   /** Taps that are the upstream source repo: their release diff is reviewed by its supply-chain surface. */
   upstreamTaps?: string[];
   /** True: a formula version with a prerelease tag may install (default: it is held). */
@@ -94,7 +96,7 @@ export async function typeBReview(env: TypeBEnv, r: Reviewer, pkg: string, tap: 
   log.push(`  review: ${artifact === "prebuilt" ? "formula-only (prebuilt)" : kind}`);
   const f = await formulaReview(env, r, {
     pkg, tap, oldVer, newVer, artifact, tapDir, head, newUrl: stableUrl,
-    officialTaps: o.officialTaps, host: o.host, logFile: o.logFile, notify: o.notify, caps: o.caps, upstream,
+    officialTaps: o.officialTaps, host: o.host, logFile: o.logFile, notify: o.notify, caps: o.caps, reviewBudgetMs: o.reviewBudgetMs, upstream,
   });
   log.push(...f.log);
   // The kind is reported only with a verdict: an rc 2 "no review" must not read as reviewed.

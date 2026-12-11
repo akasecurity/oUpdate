@@ -159,7 +159,7 @@ export async function npmStep(rt: RunCtx, npmRun: NpmRun): Promise<string> {
     const npm = cfg.npm;
     await step("npm", "npm", async () => {
       const n = await npmSection(x, r, {
-        npm, host, registry: cfg.npmRegistry, dryRun, logFile: cfg.logFile, notify,
+        npm, host, registry: cfg.npmRegistry, dryRun, logFile: cfg.logFile, notify, reviewBudgetMs: cfg.reviewBudgetMs,
         trackStuck: (pending) => track("npm", pending),
         into: npmRun,
         record: (e) => (rt.fresh.note(["npm"], e.map((x) => ({ kind: "npm" as const, name: x.name, from: x.from, to: x.to }))), rt.record.add(e)),
@@ -183,7 +183,7 @@ export async function bunStep(rt: RunCtx, bunRun: NpmRun): Promise<string | unde
   await step("npm", "bun", async () => {
     const reg = npmRegistry({ base: cfg.npmRegistry.replace(/\/+$/, "") });
     const n = await bunGlobalSection(x, r, {
-      bun, npm, host, registry: cfg.npmRegistry, dryRun, logFile: cfg.logFile, notify,
+      bun, npm, host, registry: cfg.npmRegistry, dryRun, logFile: cfg.logFile, notify, reviewBudgetMs: cfg.reviewBudgetMs,
       readText: (p) => fs.readFile(p),
       latest: (name) => reg.latest(name),
       trackStuck: (pending) => track("bun", pending),
@@ -270,7 +270,7 @@ export async function pluginsStep(rt: RunCtx): Promise<PluginLaneResult | undefi
       readTree: (d, side) => (fs.readTree ? fs.readTree(d, side) : Promise.resolve({ ok: false as const, why: "no tree reader" })),
       realpath: (p) => (fs.realPath ? fs.realPath(p) : Promise.resolve(undefined)),
       review: async (a) => {
-        const res = await chunkedReview(r, { title: "Claude Code plugin review", label: `${a.id} (claude plugin)`, upgrade: a.upgrade, head: a.head, tail: a.tail, diff: a.diff, diffLabel: "Plugin file diff (installed -> candidate):", caps: cfg.caps, host, logFile: cfg.logFile, notify });
+        const res = await chunkedReview(r, { title: "Claude Code plugin review", label: `${a.id} (claude plugin)`, upgrade: a.upgrade, head: a.head, tail: a.tail, diff: a.diff, diffLabel: "Plugin file diff (installed -> candidate):", caps: cfg.caps, budgetMs: cfg.reviewBudgetMs, host, logFile: cfg.logFile, notify });
         log.push(...res.log.map((l) => `  ${l}`));
         return res;
       },
@@ -383,7 +383,7 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   const ccFailed = !!ccPart?.startsWith("claude-code: FAILED");
   // The compose step (compose-local.ts), before the age lane so the lane reads the images it left: only a failed up -d after a pull
   // changes rc; a stop leaves it out.
-  const compose = cfg.containers && !opts.isStopping?.() ? await composeStep(cfg.containers, rt.x, rt.r, { dryRun, now }) : undefined;
+  const compose = cfg.containers && !opts.isStopping?.() ? await composeStep(cfg.containers, rt.x, rt.r, { dryRun, now, reviewBudgetMs: cfg.reviewBudgetMs }) : undefined;
   if (compose) log.push(...compose.lines.map((l) => `  ${l}`));
   const composeFailed = compose?.failed ?? [];
   const rc: 0 | 1 = b.failed.length || npmFailed.length || npmRun.failed.length || npmRun.errored || bunRun?.failed.length || bunRun?.errored || ccFailed || composeFailed.length || plugins?.failed.length ? 1 : 0;

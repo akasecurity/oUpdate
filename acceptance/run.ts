@@ -5,7 +5,7 @@
 // STATIC ONLY: nothing downloaded is installed, imported or run. The gate layer
 // is never run here, because running a package's tests would run the payload.
 //
-// usage: bun acceptance/run.ts [--reviewers <file | JSON array>] [--only <id,...>] [--layers <layer,...>]
+// usage: bun acceptance/run.ts [--reviewers <file | JSON array>] [--only <id,...>] [--layers <layer,...>] [--max-read-ms <ms>]
 // --layers prepass,scan,reviewer,gate runs with no outside knowledge (no advisory, no cooldown).
 //          [--scanner <JSON>] [--work <dir>] [--offline] [--cache <dir>] [--prefetch] [--set core|extended|all]
 //   --set picks the cases (acceptance/sets.ts): core (default) is the published set scored
@@ -87,6 +87,10 @@ const rspec = flag("--reviewers");
 const reviewers: (ReviewerSpec | undefined)[] = rspec
   ? (JSON.parse(rspec.trimStart().startsWith("[") ? rspec : readFileSync(rspec, "utf8")) as unknown[]).map(validateReviewerSpec)
   : [undefined];
+// One case's whole review time (reviewUpdate's maxReadMs): a reviewer upstream that stalls costs at most this, and the case holds.
+// Given, it needs a value (an empty one is not the default), and at most 2147483647: a longer timer overflows setTimeout.
+const maxReadMs = argv.includes("--max-read-ms") ? Number(flag("--max-read-ms") || NaN) : 1_200_000;
+if (!Number.isInteger(maxReadMs) || maxReadMs < 1 || maxReadMs > 2147483647) throw new Error("--max-read-ms must be a positive integer (ms), at most 2147483647");
 const sspec = flag("--scanner");
 const scanner = sspec ? makeScanner(parseScannerSpec(sspec)) : undefined;
 
@@ -190,6 +194,7 @@ for (const { c, malicious } of all) {
       cooldownDays: 7,
       now,
       only: layers,
+      maxReadMs,
       loadArtifacts: async () => {
         if (!pair) throw loadErr instanceof Error ? loadErr : new Error(String(loadErr));
         return pair;

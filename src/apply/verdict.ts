@@ -17,7 +17,7 @@
 // second verdict unless it is exactly "Verdict: APPROVE". Otherwise the contradiction list,
 // CLARIFY and the second-verdict rule are the previous updater's, word for word.
 
-import type { Reviewer } from "../review.ts";
+import { ReviewerError, type Reviewer } from "../review.ts";
 import { foldConfusables } from "./ground.ts";
 
 export const CLARIFY =
@@ -64,6 +64,8 @@ export interface ChunkVerdict {
   log: string[];
   /** For a FLAG: the answer's first line and why it stood, for the notice. */
   reason?: string;
+  /** UNAVAILABLE because the budget ran out: none left, the call's cap ended it (a capped ReviewerError), or an APPROVE came in late. */
+  spent?: boolean;
 }
 
 /** Every answer goes into the log in a box, as the previous updater printed it, so a held update shows what the reviewer said. */
@@ -71,20 +73,31 @@ export function reviewBox(title: string, answer: string): string[] {
   return [`┌─ ${title}`, ...answer.replace(/\r\n?/g, "\n").split("\n").map((l) => `│ ${l}`), "└─"];
 }
 
-export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: Grounding; box?: string; chunk?: number }): Promise<ChunkVerdict> {
+export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: Grounding; box?: string; chunk?: number; left?: () => number }): Promise<ChunkVerdict> {
   const log: string[] = [];
   const again = `re-reviewing ${opts.chunk === undefined ? "" : `chunk ${opts.chunk} `}once`;
   let ask = prompt;
   for (let calls = 1; ; calls++) {
     let text: unknown;
+    // Under a budget each call gets only what is left of it; none left, no call (the update holds).
+    const left = opts.left?.();
+    let capped = false;
+    // No time left, no call: it is not counted.
+    if (left !== undefined && left <= 0) {
+      log.push(...reviewBox(opts.box ?? "review", "[reviewer unavailable]"));
+      return { verdict: "UNAVAILABLE", calls: calls - 1, log, reason: "[no review output: reviewer unavailable]", spent: true };
+    }
     try {
-      text = await r.review(ask);
-    } catch {
+      text = await r.review(ask, left === undefined ? undefined : { timeoutMs: left });
+    } catch (e) {
+      // The adapter says when its cap ended the call: a timer can fire a fraction of a ms before the clock reads the deadline.
+      capped = e instanceof ReviewerError && e.capped;
       text = undefined;
     }
     if (typeof text !== "string") {
       log.push(...reviewBox(opts.box ?? "review", "[reviewer unavailable]"));
-      return { verdict: "UNAVAILABLE", calls, log, reason: "[no review output: reviewer unavailable]" };
+      const spent = left !== undefined && (capped || opts.left!() <= 0);
+      return { verdict: "UNAVAILABLE", calls, log, reason: "[no review output: reviewer unavailable]", ...(spent ? { spent } : {}) };
     }
     // A chain of reviewers says which one answered, so a held update shows who read it.
     const by = r.answeredBy?.();
@@ -93,6 +106,11 @@ export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: G
     const reason = (why = "") => (first ? first + why : "[no review output]");
     const v = firstVerdict(text);
     const retry = calls === 1;
+    // An APPROVE that came in after the budget ran out cannot land (as in reviewUpdate): the update holds on the budget.
+    if (v.first === "APPROVE" && left !== undefined && opts.left!() <= 0) {
+      log.push("APPROVE came in after the review time budget ran out: held");
+      return { verdict: "UNAVAILABLE", calls, log, reason: "[APPROVE after the review time budget ran out]", spent: true };
+    }
     if (v.first === "APPROVE" && !v.contradictory) return { verdict: "APPROVE", calls, log };
     if (v.first === "APPROVE") {
       if (!retry) return { verdict: "FLAG", calls, log, reason: reason(" (contradictory APPROVE)") };

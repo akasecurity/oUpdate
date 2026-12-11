@@ -141,6 +141,12 @@ export interface ChunkedReviewInput {
   diff: string;
   diffLabel?: string;
   caps?: Caps;
+  /**
+   * A time budget, in ms, for this update's whole review, every chunk and retry included: each reviewer call gets only
+   * what is left, so an upstream that stalls (before or after its headers) costs at most the budget, and the update holds.
+   * Unset or not a positive number: no budget (each call is bounded by the reviewer's own timeout only).
+   */
+  budgetMs?: number;
   host: string;
   logFile?: string;
   notify: (text: string) => void | Promise<void>;
@@ -190,11 +196,15 @@ export async function chunkedReview(r: Reviewer, a: ChunkedReviewInput): Promise
     const n = split.chunks.length;
     if (n === 0) return "no review chunks: manual review";
     if (n > 1) log.push(`reviewing in ${n} chunks (≤ ${caps.lines} lines / ${caps.bytes} bytes each)`);
+    const budget = a.budgetMs !== undefined && Number.isFinite(a.budgetMs) && a.budgetMs > 0 ? a.budgetMs : undefined;
+    // A monotonic clock, as in reviewUpdate: a wall-clock step must not stretch or cut the budget.
+    const deadline = budget === undefined ? undefined : performance.now() + budget;
+    const left = deadline === undefined ? undefined : () => deadline - performance.now();
     for (const [k, c] of split.chunks.entries()) {
       const i = k + 1;
       const prompt = `${a.head}\nChunk ${i} of ${n}\n\n${a.diffLabel ?? "GitHub compare API source diff:"}\n${c.text}\n\n${a.tail}`;
       const box = `${a.title}: ${a.label}${n > 1 ? ` [chunk ${i}/${n}]` : ""}`;
-      const v = await reviewChunk(r, prompt, { ground: (t) => ground(t, c.text), box, chunk: i });
+      const v = await reviewChunk(r, prompt, { ground: (t) => ground(t, c.text), box, chunk: i, left });
       calls += v.calls;
       log.push(...v.log);
       if (v.verdict === "APPROVE") {
@@ -203,6 +213,7 @@ export async function chunkedReview(r: Reviewer, a: ChunkedReviewInput): Promise
       }
       log.push(`review chunk ${i}/${n}: FLAG (lines ${c.from}-${c.to})`);
       let reason = v.reason ?? "FLAG";
+      if (v.verdict === "UNAVAILABLE" && v.spent) reason = `review time budget (${budget} ms) spent: manual review`;
       if (n > 1) reason += ` (chunk ${i}/${n}, lines ${c.from}-${c.to})`;
       return reason;
     }

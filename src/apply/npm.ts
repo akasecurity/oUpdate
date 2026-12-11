@@ -39,6 +39,8 @@ export interface NpmOptions {
   dryRun: boolean;
   logFile?: string;
   notify: (text: string) => void | Promise<void>;
+  /** The config's reviewBudgetMs: the review call's time (chunked.ts budgetMs). */
+  reviewBudgetMs?: number;
   /** Counts what is still outdated after the run (npm lane); returns the stuck entries, or undefined when the state is unusable. */
   trackStuck: (pending: string[]) => string[] | undefined;
   into?: NpmRun;
@@ -343,13 +345,15 @@ One-line reason if FLAG. 6 lines max.`;
   }
   const hookHit = [hooks.length ? `new or changed install script: ${hooks.join(", ")}` : "", runs.length ? `install script runs unreviewed package files: ${runs.join(", ")}` : "", drops.length ? `dependency floor dropped or alias retargeted: ${drops.join(", ")}` : ""].filter(Boolean).join("; ");
   const hard = npmHardHit(details) || hookHit;
-  const v = await reviewChunk(r, prompt, { ground: () => "GROUNDED", box: "review npm" });
+  // A monotonic clock, as in reviewUpdate: a wall-clock step must not stretch or cut the budget.
+  const deadline = o.reviewBudgetMs ? performance.now() + o.reviewBudgetMs : undefined;
+  const v = await reviewChunk(r, prompt, { ground: () => "GROUNDED", box: "review npm", ...(deadline !== undefined ? { left: () => deadline - performance.now() } : {}) });
   log.push(...v.log);
   let reason = "";
   if (hard) {
     log.push(`${label}: STRUCTURAL FLAG (pre-gate) — ${hard}`);
     reason = `FLAG: ${hard} (structural pre-gate)`;
-  } else if (v.verdict === "UNAVAILABLE") reason = "reviewer unavailable";
+  } else if (v.verdict === "UNAVAILABLE") reason = v.spent ? `review time budget (${o.reviewBudgetMs} ms) spent: manual review` : "reviewer unavailable";
   else if (v.verdict === "FLAG") reason = v.reason ?? "FLAG";
   if (reason) {
     await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(reason)}\nPackages: ${esc(names.join(" "))}\nLog: ${o.logFile ?? "-"}`);
