@@ -811,6 +811,17 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
   // The version this upgrade is authorized to install: the one the sweep decided on; a builtin check that no sweep decided (none in a real config) authorizes the candidate read now.
   const authorized = gated ?? (rc.builtin ? view.candidate : undefined);
   const p: PendingCheck = { formula: f, full, rack, from: view.current, trusted, beforeRan: false, at: stamp, ...(authorized !== undefined ? { gated: authorized } : {}) };
+  // The config's busy check, right before this formula's own attempt (not at planning: a job can start while earlier formulae upgrade) and before any sweep record or
+  // pending write: busy is a plain hold, nothing written, and the next run asks again. The owner restart asks again too (run-release.ts).
+  if (gated !== undefined && cfg.tailscaleBusyCheck) {
+    const busy = await busyCheck(x, cfg.tailscaleBusyCheck);
+    if (busy) {
+      log.push(`  holding ${f} (tailscale sweep: ${cfg.host} busy (${busy}), held; retry next run)`);
+      holdOf(b, "formula", full, `tailscale sweep: ${cfg.host} busy (${busy})`);
+      b.sweepNotes.push(`tailscale: ${cfg.host} busy, held; retry next run`);
+      return "held";
+    }
+  }
   // The host's own older record of the version is removed at the start of an attempt, before anything is written for it, so an older verified or failed one never stands for this attempt. A
   // record that names another host, no host or cannot be read is not removed and holds the attempt (below); one that cannot be removed (a directory at its path, no access) holds the attempt: nothing is installed, and the pending record is written with the marker in its first save (ended, the version in
   // its invalidate list), so every later run asks again and a later candidate is held until the file is gone. A marker that cannot be saved holds the attempt without leaving a plain record.
@@ -959,14 +970,6 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
       // This host's turn is stuck and every host after it waits: flagged in the result, with the way out in docs/tailscale-upgrades.md ("A host that holds the sweep").
       b.flagged = true;
       b.rcNotes.push(`tailscale held at this host's turn: ${notReady} (later hosts wait; docs/tailscale-upgrades.md)`);
-      continue;
-    }
-    // This host's turn, the daemon ready: the config's busy check last, just before the install and the daemon restart. Busy is a plain hold (not a fault): the next run asks again.
-    const busy = turn.go && !rt.dryRun && cfg.tailscaleBusyCheck ? await busyCheck(x, cfg.tailscaleBusyCheck) : "";
-    if (busy) {
-      log.push(`  holding ${last(n)} (tailscale sweep: ${cfg.host} busy (${busy}), held; retry next run)`);
-      holdOf(b, "formula", n, `tailscale sweep: ${cfg.host} busy (${busy})`);
-      b.sweepNotes.push(`tailscale: ${cfg.host} busy, held; retry next run`);
       continue;
     }
     if (turn.go) {

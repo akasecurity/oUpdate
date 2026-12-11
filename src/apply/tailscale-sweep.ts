@@ -9,8 +9,9 @@
 // ignored, never taken for this one. With no reader only the first host of the order may upgrade. A reader that fails, times out or prints garbage is "not
 // our turn": the formula is held, the run goes on.
 //
-// Busy check: an optional argv (config tailscaleBusyCheck) run on this host once its turn has come, before anything is installed and so before tailscaled is
-// restarted. Exit 0 is "not busy". Any other exit, a timeout, or a check that cannot run is "busy": the formula is held for this run and the next run asks again.
+// Busy check: an optional argv (config tailscaleBusyCheck) run on this host's turn right before tailscale's own install, and again right before its daemon is
+// restarted onto the new keg (in that run or a later one). Exit 0 is "not busy". Any other exit, a timeout, or a check that cannot run is "busy": the install is held,
+// or the restart waits, for this run, and the next run asks again. The rollback's restart is not held.
 
 import { join } from "node:path";
 import type { Exec } from "./exec.ts";
@@ -121,7 +122,8 @@ const BUSY_MAX_BYTES = 16 * 1024;
 export async function busyCheck(exec: Exec, argv: readonly string[]): Promise<string> {
   let r;
   try {
-    r = await exec([...argv], { timeoutMs: BUSY_TIMEOUT_MS, maxBytes: BUSY_MAX_BYTES, soft: true });
+    // tail: a verbose check is cut to its last bytes, never stopped, so its own exit status stands.
+    r = await exec([...argv], { timeoutMs: BUSY_TIMEOUT_MS, maxBytes: BUSY_MAX_BYTES, tail: true, soft: true });
   } catch (e) {
     return `the busy check could not run: ${e instanceof Error ? e.message : String(e)}`;
   }

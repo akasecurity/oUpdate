@@ -53,6 +53,7 @@ import { heldFromPinned } from "./pins.ts";
 import { preflight } from "./preflight.ts";
 import { makeRunRecord } from "./run-record.ts";
 import { restartUpgraded } from "./restarts.ts";
+import { busyCheck } from "./tailscale-sweep.ts";
 import { firewallAllow } from "./firewall.ts";
 import { pendingFromOutdated, trackStuck } from "./stuck.ts";
 import { awaitingTapApproval, typeBUpgrades, type TypeBEnv, type TypeBOptions } from "./typeb.ts";
@@ -525,6 +526,9 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     // failing while the opt link cannot be read at once leaves the prefix links missing until the check decides (docs/tailscale-upgrades.md).
     const relinkable: string[] = [];
     const skipped = new Set<string>();
+    // The built-in tailscale check's formula on a busy host (config tailscaleBusyCheck, asked again here: other formulae upgraded since the install) is relinked but not restarted:
+    // its release check's owner restart asks again, and waits while the host is busy.
+    const restartHeld = new Set<string>();
     for (const n of b.upgraded) {
       if (findCheck(cfg.releaseChecks, n)?.builtin && (await brewView(rcEnv.exec, cfg.brew, n, kegDirFor(rcEnv)))?.optState !== "ok") {
         log.push(`  ${last(n)}: the opt link is not read as on a keg — not relinked or restarted here, left to its release check`);
@@ -542,12 +546,19 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
         skipped.add(n);
         continue;
       }
+      if (cfg.tailscaleBusyCheck && last(n) === "tailscale" && findCheck(cfg.releaseChecks, n)?.builtin) {
+        const busy = await busyCheck(x, cfg.tailscaleBusyCheck);
+        if (busy) {
+          log.push(`  ${last(n)}: ${host} busy (${busy}) — not restarted here, left to its release check's owner restart (asked again there)`);
+          restartHeld.add(n);
+        }
+      }
       relinkable.push(n);
     }
     const rl = await relinkUpgraded(kegEnv, relinkable, { brew: cfg.brew, log });
     b.relinkNote = rl.note;
     // A formula upgraded unchecked (its owner unloaded on purpose) is never restarted: no kickstart, helper or owner command.
-    await restartUpgraded({ exec: x, restartExec: waiterEnv.exec, exists: fs.exists, spawnDetached: fs.spawnDetached, home: fs.home, uid: fs.uid }, b.upgraded.filter((n) => !rcUnchecked.has(last(n)) && !skipped.has(n)), { ...restartOpts, into: b.restarted });
+    await restartUpgraded({ exec: x, restartExec: waiterEnv.exec, exists: fs.exists, spawnDetached: fs.spawnDetached, home: fs.home, uid: fs.uid }, b.upgraded.filter((n) => !rcUnchecked.has(last(n)) && !skipped.has(n) && !restartHeld.has(n)), { ...restartOpts, into: b.restarted });
     if (b.restarted.length) log.push(`restarted: ${b.restarted.join(" ")}`);
   });
   await step("brew", "cleanup", async () => {

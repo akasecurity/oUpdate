@@ -7,7 +7,7 @@ import { kegHolders, lsofMaps, type Holder, type KegEnv } from "./kegs.ts";
 import { matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, writeQueue, type OwnerWaiterEnv, type QueuedOwner } from "./owner-waiter.ts";
 import { ownerPendingOf, adoptInstalled, asUser, brewView, installedAbove, kegDirFor, failOptLink, failUnauthorized, invalidateRecord, pendingText, resume, findCheck, holdFailed, loadPending, pendingPath, readHold, runHook, savePending, type PendingCheck } from "./release-checks.ts";
 import { restartUpgraded } from "./restarts.ts";
-import { recordPath, recordText } from "./tailscale-sweep.ts";
+import { busyCheck, recordPath, recordText } from "./tailscale-sweep.ts";
 import { seedWithheld } from "./helper-seeds.ts";
 import { type RunCtx, last, helperStartTime, liveRestartPid, named, noteHelper, ownerArgvKey, ownerArgvs, waiterHolders } from "./run-ctx.ts";
 
@@ -395,6 +395,12 @@ export async function releaseChecksSection(rt: RunCtx) {
         save: async () => savePending(rcEnv, p),
         stopping: stoppingNow,
         restartOwner: async (phase) => {
+          // The config's busy check before the risky tailscale's daemon is restarted onto the new keg, in the run that installed it or any later one: busy waits (the
+          // check stays pending, asked again next run). The rollback's restart is never held: a busy host is not kept on a failed keg.
+          if (phase === "new" && f === "tailscale" && cfg.tailscaleBusyCheck && cfg.riskyKeepPrevious.some((q) => q.split("/").at(-1) === "tailscale")) {
+            const busy = await busyCheck(x, cfg.tailscaleBusyCheck);
+            if (busy) return { kind: "busy" as const, note: `${host} busy (${busy}); retry next run` };
+          }
           const keg = join(p.rack, phase === "new" ? p.from : to);
           const into: string[] = [];
           if (phase === "restored") {
