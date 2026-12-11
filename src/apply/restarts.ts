@@ -37,6 +37,11 @@ export async function restartUpgraded(
   o: {
     deferred: DeferredService[]; helper?: RestartHelper; labelRestart?: LabelRestart; staleKegUnlisted?: "kickstart" | "report"; detachedLog: string; into?: string[];
     staleOwners?: StaleOwner[];
+    /**
+     * A busy check per package (keyed by the last path segment): a detached restart of that package runs it after its delay, right before the helper, and
+     * makes no restart when it exits nonzero or cannot run (the restart is left to whatever asks again: for tailscale, its release check's owner restart).
+     */
+    busyCheck?: Record<string, readonly string[]>;
     /** Filled with each label handed to its owner command (label → command name), for the stale-keg check. */
     ownerHanded?: Map<string, string>;
     /** Packages whose helper is still running as root after its bound (last path segment of the package → pid): filled here, read by the stale-keg step and the restored phase. */
@@ -110,7 +115,14 @@ export async function restartUpgraded(
       } else {
         try {
           // Fixed script; the helper and package are positional arguments, never spliced in.
-          await env.spawnDetached(["/bin/sh", "-c", `sleep ${h.delaySec ?? 60}; exec sudo -n "$0" "$1"`, h.path, pkg], o.detachedLog);
+          const busy = o.busyCheck?.[hkey];
+          await env.spawnDetached(
+            busy?.length
+              ? // The check is positional too ($2...), asked after the delay: busy or not runnable is no restart (exit 75), said in the detached log.
+                ["/bin/sh", "-c", `sleep ${h.delaySec ?? 60}; p="$1"; shift; "$@" </dev/null || { echo "${pkg}: busy, deferred restart not made"; exit 75; }; exec sudo -n "$0" "$p"`, h.path, pkg, ...busy]
+              : ["/bin/sh", "-c", `sleep ${h.delaySec ?? 60}; exec sudo -n "$0" "$1"`, h.path, pkg],
+            o.detachedLog,
+          );
           out.push(`${pkg}(sys,deferred)`);
         } catch {
           out.push(`${pkg}(FAILED to restart)`);

@@ -281,6 +281,8 @@ export function newBrewState(dryRun: boolean) {
     rcNotes: [] as string[],
     /** Tailscale sweep holds that are not faults (a busy host), one summary line each. */
     sweepNotes: [] as string[],
+    /** Formulae held because the host is busy (both the name as listed and its last segment): waiting, never counted as stuck. */
+    busyHeld: [] as string[],
     rcHeld: [] as string[],
     rcHeldNames: [] as string[],
     /** Formulae named bun held because this process is that Homebrew binary. */

@@ -558,7 +558,12 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     const rl = await relinkUpgraded(kegEnv, relinkable, { brew: cfg.brew, log });
     b.relinkNote = rl.note;
     // A formula upgraded unchecked (its owner unloaded on purpose) is never restarted: no kickstart, helper or owner command.
-    await restartUpgraded({ exec: x, restartExec: waiterEnv.exec, exists: fs.exists, spawnDetached: fs.spawnDetached, home: fs.home, uid: fs.uid }, b.upgraded.filter((n) => !rcUnchecked.has(last(n)) && !skipped.has(n) && !restartHeld.has(n)), { ...restartOpts, into: b.restarted });
+    await restartUpgraded({ exec: x, restartExec: waiterEnv.exec, exists: fs.exists, spawnDetached: fs.spawnDetached, home: fs.home, uid: fs.uid }, b.upgraded.filter((n) => !rcUnchecked.has(last(n)) && !skipped.has(n) && !restartHeld.has(n)), {
+      ...restartOpts,
+      into: b.restarted,
+      // A detached (deferred) restart of the built-in tailscale check's formula asks the busy check again after its delay.
+      ...(cfg.tailscaleBusyCheck && b.upgraded.some((n) => last(n) === "tailscale" && findCheck(cfg.releaseChecks, n)?.builtin) ? { busyCheck: { tailscale: cfg.tailscaleBusyCheck } } : {}),
+    });
     if (b.restarted.length) log.push(`restarted: ${b.restarted.join(" ")}`);
   });
   await step("brew", "cleanup", async () => {
@@ -611,7 +616,11 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     const waitingCask = (item: string) => b.casksRunning.includes(nameOf(item));
     const waiting = [...formulae.filter((i) => !byDesign(i) && waitingFormula(i)), ...casks.filter((i) => !byDesign(i) && waitingCask(i))];
     if (waiting.length) log.push(`  waiting, not stuck (a process is running from it, or the reviewer cannot read the formula): ${waiting.join(" ")}`);
-    const s = track("brew", [...formulae.filter((i) => !byDesign(i) && !waitingFormula(i)), ...casks.filter((i) => !byDesign(i) && !waitingCask(i))]);
+    // Held because the host is busy (config tailscaleBusyCheck): waiting on the host, not failing.
+    const busyHeld = (item: string) => b.busyHeld.includes(nameOf(item));
+    const busyWaiting = formulae.filter((i) => !byDesign(i) && !waitingFormula(i) && busyHeld(i));
+    if (busyWaiting.length) log.push(`  waiting, not stuck (this host is busy): ${busyWaiting.join(" ")}`);
+    const s = track("brew", [...formulae.filter((i) => !byDesign(i) && !waitingFormula(i) && !busyHeld(i)), ...casks.filter((i) => !byDesign(i) && !waitingCask(i))]);
     if (s !== undefined) b.stuck = s;
   });
 

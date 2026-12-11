@@ -74,6 +74,37 @@ describe("restartUpgraded", () => {
       await child.exited;
     }
   });
+  test("a detached restart with a busy check asks it after its delay, right before the helper: busy (or a check that cannot run) makes no restart", async () => {
+    // Fails on: the detached branch of restartUpgraded (restarts.ts) running `sleep; exec sudo -n` with no busy check, so a host that turned busy during the delay was restarted.
+    const { mkdtempSync, writeFileSync: wf, chmodSync, readFileSync: rf, existsSync, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const dir = mkdtempSync(join(tmpdir(), "oup-busy-"));
+    try {
+      // A stand-in sudo on PATH records what it would have run.
+      wf(join(dir, "sudo"), `#!/bin/sh\necho "$@" > "${dir}/ran"\n`);
+      chmodSync(join(dir, "sudo"), 0o755);
+      const { e, spawned } = env(["/Library/LaunchDaemons/sh.brew.a.plist", HELPER]);
+      const o = { deferred: [], helper: { path: HELPER, packages: [], detached: ["a"], delaySec: 0 }, detachedLog: "/log.test", busyCheck: { a: [join(dir, "busy"), "--local"] } };
+      expect(await restartUpgraded(e, ["a"], o)).toEqual(["a(sys,deferred)"]);
+      const runIt = (rc: number | "missing") => {
+        rmSync(join(dir, "ran"), { force: true });
+        rmSync(join(dir, "busy"), { force: true });
+        if (rc !== "missing") (wf(join(dir, "busy"), `#!/bin/sh\n[ "$1" = --local ] || exit 9\nexit ${rc}\n`), chmodSync(join(dir, "busy"), 0o755));
+        const p = Bun.spawnSync(spawned[0]!, { env: { PATH: `${dir}:/usr/bin:/bin` }, stdout: "pipe", stderr: "pipe" });
+        return { code: p.exitCode, ran: existsSync(join(dir, "ran")) ? rf(join(dir, "ran"), "utf8").trim() : undefined };
+      };
+      expect(runIt(1).ran).toBeUndefined();
+      expect(runIt("missing").ran).toBeUndefined();
+      expect(runIt(0).ran).toBe(`-n ${HELPER} a`);
+      // A package with no busy check keeps the plain deferred restart.
+      const plain = await restartUpgraded(e, ["a"], { ...o, busyCheck: {} });
+      expect(plain).toEqual(["a(sys,deferred)"]);
+      expect(spawned[1]).toEqual(["/bin/sh", "-c", `sleep 0; exec sudo -n "$0" "$1"`, HELPER, "a"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   test("a detached restart is not scheduled beside a helper of the same package still running as root", async () => {
     // Fails on: the helperRunning check in the detached branch of restartUpgraded (restarts.ts); without it the deferred helper is spawned and runs beside the hung one.
     const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });

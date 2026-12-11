@@ -819,6 +819,7 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
       log.push(`  holding ${f} (tailscale sweep: ${cfg.host} busy (${busy}), held; retry next run)`);
       holdOf(b, "formula", full, `tailscale sweep: ${cfg.host} busy (${busy})`);
       b.sweepNotes.push(`tailscale: ${cfg.host} busy, held; retry next run`);
+      b.busyHeld.push(full, f);
       return "held";
     }
   }

@@ -420,6 +420,7 @@ function tailscaleKeys(a: Obj, w: string, host: string, stateDir: string, checks
   const read = absArgv(a, "tailscaleSweepRead", w);
   const verify = absArgv(a, "tailscaleVerify", w);
   const busy = absArgv(a, "tailscaleBusyCheck", w);
+  if (busy && !risky.some((q) => q.split("/").at(-1) === "tailscale")) throw new Error(`${w}.tailscaleBusyCheck is set but tailscale is not in riskyKeepPrevious: the busy check gates only the tailscale sweep, so tailscale would upgrade and restart unchecked`);
   const out = checks ? [...checks] : [];
   const have = new Set(out.map((c) => c.formula.split("/").at(-1)!));
   for (const pkg of risky) {
