@@ -1678,3 +1678,77 @@ describe("a failed brew update ends the brew phase (OUP-326)", () => {
     expect(r.brew).toContain("STUCK: update=");
   });
 });
+
+describe("an auto-updating cask with a prefixed bundle version brew will not upgrade (OUP-489)", () => {
+  const INFO = "brew info --installed --cask --json=v2";
+  const RUN = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nbrowser 66 u txt REG 1,4 1 2 /Applications/X.app/Contents/MacOS/X\n";
+  const info = { rc: 0, out: JSON.stringify({ formulae: [], casks: [{ token: "browser-x", version: "1.101.63.0,201.63", installed: "1.100.62.0,200.62", bundle_short_version: "158.1.100.62", auto_updates: true, outdated: false }] }) };
+  const base: HostScript = { casks: "", caskTaps: { "browser-x": "homebrew/cask" }, answers: { [INFO]: info }, lsof: [LSOF_NONE], installedVersion: { "browser-x": "1.101.63.0,201.63" }, bundleAfter: { "browser-x": "158.1.101.63" } };
+
+  test("not running: it is reinstalled (brew upgrade refuses it) and read back at the cask version", async () => {
+    // Fails on: the reinstall argv for a b.prefixed cask in casksSection: `brew upgrade` would print "no newer app version" and change nothing.
+    const r = await run(base);
+    expect(r.calls).toContain("brew reinstall --cask browser-x");
+    expect(r.calls).not.toContain("brew upgrade --cask --greedy browser-x");
+    expect(r.brew).toContain("casks upgraded: browser-x");
+  });
+  test("running: held, even when inPlaceCasks lists it", async () => {
+    // Fails on: `listed` ignoring inPlaceCasks for a prefixed cask: a reinstall would replace a running app.
+    const r = await run({ ...base, lsof: [RUN, LSOF_NONE] }, { cfg: { inPlaceCasks: ["browser-x"] } });
+    expect(r.calls.some((c) => c.startsWith("brew reinstall --cask"))).toBe(false);
+    expect(r.brew).toContain("casks held (running): browser-x");
+  });
+  test("a reinstall that exits 0 but leaves the bundle behind is FAILED, not upgraded", async () => {
+    // Fails on: the bundle read-back after the reinstall: brew's exit alone was taken as the update.
+    const r = await run({ ...base, bundleAfter: { "browser-x": "158.1.100.62" } });
+    expect(r.brew).toContain("cask-reinstall:browser-x");
+    expect(r.brew).not.toContain("casks upgraded: browser-x");
+  });
+  test("a dry run says it would reinstall, with both versions, and runs nothing", async () => {
+    // Fails on: the dry-run line for b.prefixed casks.
+    const r = await run(base, { dryRun: true });
+    expect(r.text).toContain("dry-run: would reinstall browser-x (bundle 158.1.100.62 behind the cask's 1.101.63.0,201.63; brew upgrade will not take it)");
+    expect(r.calls.some((c) => c.startsWith("brew reinstall"))).toBe(false);
+  });
+  test("caskExclude keeps it out", async () => {
+    // Fails on: the prefixed casks joining the list before the exclusions.
+    const r = await run(base, { cfg: { caskExclude: ["browser-x"] } });
+    expect(r.calls.some((c) => c.startsWith("brew reinstall"))).toBe(false);
+    expect(r.text).toContain("excluding browser-x");
+  });
+  const LIST = "brew list --cask --versions browser-x";
+  const REMOVED = "/state.test/removed-casks.json";
+  test("a reinstall that fails after brew uninstalled the cask is REMOVED: a FAILED token, the fix in the log and a record for later runs", async () => {
+    // Fails on: the brew list check after a failed prefixed reinstall in casksSection: brew reinstall --cask has no rollback, and the cask vanished from every later read.
+    const r = await run({ ...base, upgradeRc: { "reinstall --cask browser-x": 1 }, answers: { [INFO]: info, [LIST]: { rc: 1, out: "" } } });
+    expect(r.brew).toContain("cask-removed:browser-x");
+    expect(r.text).toContain("browser-x: REMOVED, not reinstalled — brew install --cask browser-x");
+    expect(JSON.parse(r.files.get(REMOVED) ?? "{}")).toEqual({ casks: ["browser-x"] });
+  });
+  test("a reinstall that fails while brew still lists the cask is a plain failure, not REMOVED", async () => {
+    // Fails on: the listed check: a failed download (nothing uninstalled) would be reported as removed.
+    const r = await run({ ...base, upgradeRc: { "reinstall --cask browser-x": 1 }, answers: { [INFO]: info, [LIST]: { rc: 0, out: "browser-x 1.100.62.0,200.62\n" } } });
+    expect(r.brew).not.toContain("cask-removed:browser-x");
+    expect(r.files.get(REMOVED)).toBeUndefined();
+  });
+  test("a recorded REMOVED cask fails every later run until brew lists it again, then the record is cleared", async () => {
+    // Fails on: the removed-casks check at the start of brewSection: the next run no longer saw the cask at all.
+    const files = { [REMOVED]: JSON.stringify({ casks: ["browser-x"] }) };
+    const still = await run({ casks: "", files, answers: { [INFO]: { rc: 0, out: JSON.stringify({ casks: [] }) }, [LIST]: { rc: 1, out: "" } } });
+    expect(still.brew).toContain("cask-removed:browser-x");
+    expect(still.text).toContain("browser-x: REMOVED, not reinstalled — brew install --cask browser-x");
+    const back = await run({ casks: "", files, answers: { [INFO]: { rc: 0, out: JSON.stringify({ casks: [] }) }, [LIST]: { rc: 0, out: "browser-x 1.101.63.0,201.63\n" } } });
+    expect(back.brew).not.toContain("cask-removed:browser-x");
+    expect(JSON.parse(back.files.get(REMOVED) ?? "{}")).toEqual({ casks: [] });
+  });
+  test("a vendor that drops the prefix: a plain bundle at the cask version reads back as upgraded", async () => {
+    // Fails on: the read-back accepting only a prefixed bundle at the cask version.
+    const r = await run({ ...base, bundleAfter: { "browser-x": "1.101.63" } });
+    expect(r.brew).toContain("casks upgraded: browser-x");
+  });
+  test("a reinstall that keeps failing counts toward stuck (brew's own pending query never lists it)", async () => {
+    // Fails on: the prefixed casks in the pending items of the stuck tracking.
+    const r = await run({ ...base, upgradeRc: { "reinstall --cask browser-x": 1 } }, { cfg: { stuckAfter: 1 } });
+    expect(r.files.get("/state.test/pending-state.tsv") ?? "").toContain("browser-x=1.101.63.0,201.63");
+  });
+});

@@ -580,7 +580,9 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     }
     const q = await x([cfg.brew, "outdated", "--json=v2", "--greedy-auto-updates", ...(b.fetchHead ? ["--fetch-HEAD"] : [])]);
     const formulae = q.rc === 0 ? pendingFromOutdated(q.out, brewHeldBase(), "formulae") : undefined;
-    const casks = q.rc === 0 ? pendingFromOutdated(q.out, brewHeld(), "casks") : undefined;
+    // A prefixed cask (cask-prefix.ts) is never in brew's pending answer: it is added while it is still behind.
+    const prefixedLeft = [...b.prefixed.values()].filter((p) => !b.casksUp.includes(p.name) && !brewHeld().some((h) => h === p.name || h.split("/").at(-1) === p.name)).map((p) => `${p.name}=${p.version}`);
+    const casks = q.rc === 0 ? pendingFromOutdated(q.out, brewHeld(), "casks")?.concat(prefixedLeft) : undefined;
     if (formulae === undefined || casks === undefined) {
       await brewFailed("pending-query");
       return;

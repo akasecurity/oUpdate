@@ -17,6 +17,7 @@ import type { PendingCheck, ReleaseEnv } from "./release-checks.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { awaitingTapApproval, typeBUpgrades, type TypeBEnv, type TypeBOptions } from "./typeb.ts";
 import type { DeferredService, WaiterEnv } from "./waiter.ts";
+import type { PrefixedCask } from "./cask-prefix.ts";
 
 /** The Gatekeeper steps of the cask phase; the real ones read the Caskroom. */
 export interface GkOps {
@@ -246,6 +247,8 @@ export function newBrewState(dryRun: boolean) {
     pinned: [] as string[],
     pinWarn: "",
     deferredCasks: [] as string[],
+    /** Auto-updating casks behind the cask version that brew calls current (a prefixed bundle version, cask-prefix.ts): reinstalled, not upgraded. */
+    prefixed: new Map<string, PrefixedCask>(),
     caskTried: new Set<string>(),
     casksUp: [] as string[],
     casksFailed: [] as string[],
