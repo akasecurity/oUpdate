@@ -25,6 +25,10 @@ describe("prefixedCompare", () => {
     expect(prefixedCompare("3.2.0", "2.9")).toBeUndefined();
     expect(prefixedCompare("3.2.10.4", "3.2.9")).toBeUndefined();
     expect(prefixedCompare("158.1.100.62", "latest")).toBeUndefined();
+    // Fails on: the leading-part check in prefixedCompare: an app ahead of a lagging cask whose second part equals the cask's
+    // first ("1.1.0.0" against "1.0.5.0") was read as a "1" prefix plus "1.0.0", so behind.
+    expect(prefixedCompare("1.1.0.0", "1.0.5.0")).toBeUndefined();
+    expect(prefixedCompare("2.2.0.0", "2.1.9.0")).toBeUndefined();
   });
 });
 

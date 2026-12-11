@@ -347,4 +347,10 @@ describe("an auto-updating cask with a prefixed bundle version", () => {
     expect(r.summary.some((l) => l.includes("browser-x"))).toBe(false);
     expect(r.text).toContain("browser-x: bundle 158.1.101.63 is at the cask's 1.101.63.0,201.63 (prefixed version read past brew)");
   });
+  test("a failed formula query: the prefixed cask is recorded, and no other cask entry loses its first-seen day", async () => {
+    // Fails on: the kinds passed with the prefixed rows in run-brew.ts: ["cask"] marked casks checked though no cask list was recorded, so every other cask entry was pruned.
+    const r = await run({ rc: { "brew outdated --fetch-HEAD --formula": 1, "brew outdated --formula": 1 }, formulas: "", casks: "", answers: { [INFO]: answer("158.1.100.62") }, files: { [FILE]: seed(entry("other-cask", "2026-10-10", "4.0", "4.1", "cask")) } });
+    expect(r.fresh?.entries).toContainEqual(entry("other-cask", "2026-10-10", "4.0", "4.1", "cask"));
+    expect(r.fresh?.entries).toContainEqual(entry("browser-x", "2026-10-22", "158.1.100.62", "1.101.63.0,201.63", "cask"));
+  });
 });

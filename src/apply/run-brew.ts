@@ -163,7 +163,9 @@ export async function brewSection(rt: RunCtx) {
     else {
       for (const p of pc.behind) log.push(`  ${p.name}: bundle ${p.bundle} is behind the cask's ${p.version} (a version prefix hides it from brew outdated, and brew will not upgrade it)`);
       for (const p of pc.current) log.push(`  ${p.name}: bundle ${p.bundle} is at the cask's ${p.version} (prefixed version read past brew)`);
-      if (pc.behind.length) rt.fresh.note(["cask"], pc.behind.map((p) => ({ kind: "cask" as const, name: p.name, from: p.bundle, to: p.version })));
+      // Rows only, no kind: casks count as checked only where the cask list itself is recorded (below), so a run that did not
+      // record it prunes no other cask entry.
+      if (pc.behind.length) rt.fresh.note([], pc.behind.map((p) => ({ kind: "cask" as const, name: p.name, from: p.bundle, to: p.version })));
     }
   }
 

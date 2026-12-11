@@ -5,7 +5,7 @@
 // bundle_short_version, version, auto_updates, outdated) and compares again with the prefix dropped: report only, since brew
 // will not upgrade it. Only a bundle version that sorts above the cask version and has more parts than it (trailing zeros
 // dropped, at least three) is looked at, and only when what follows the extra leading parts starts with the cask version's
-// first part, so an ordinary newer or older version is never read as prefixed.
+// first part and the bundle's own first part differs from it, so an ordinary newer or older version is never read as prefixed.
 
 export interface PrefixedCask {
   /** The cask token. */
@@ -41,7 +41,8 @@ export function prefixedCompare(bundle: string, caskVersion: string): -1 | 0 | 1
   // The prefix is what the bundle has beyond the cask version's own parts (trailing zeros dropped). A cask version of fewer
   // than three parts is too short to tell a prefix from an app that moved to a new major ("3.2.1" against "2.9").
   const k = parts.length - want.length;
-  if (want.length < 3 || k < 1 || parts[k] !== want[0]) return undefined;
+  // A bundle that starts with the cask's own first part is the same scheme, just newer ("1.1.0.0" against "1.0.5.0"), not a prefix.
+  if (want.length < 3 || k < 1 || parts[k] !== want[0] || Number(parts[0]) === Number(want[0])) return undefined;
   return order(parts.slice(k).join("."), short);
 }
 
