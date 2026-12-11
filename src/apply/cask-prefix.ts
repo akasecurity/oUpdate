@@ -46,6 +46,12 @@ export function prefixedCompare(bundle: string, caskVersion: string): -1 | 0 | 1
   return order(parts.slice(1).join("."), short);
 }
 
+/** The app's bundle version is at the cask version: with the prefix dropped, or with none (a vendor that drops it). */
+export function atCaskVersion(bundle: string, caskVersion: string): boolean {
+  const short = caskVersion.split(",")[0]!;
+  return prefixedCompare(bundle, caskVersion) === 0 || (PLAIN.test(bundle) && PLAIN.test(short) && order(bundle, short) === 0);
+}
+
 /** The installed auto-updating casks brew calls current whose prefixed bundle version is behind, or at, the cask version; undefined when the text is not brew's info JSON. */
 export function prefixedCasks(text: string): { behind: PrefixedCask[]; current: PrefixedCask[] } | undefined {
   let casks: unknown;

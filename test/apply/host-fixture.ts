@@ -24,7 +24,9 @@ export interface HostScript {
   /** Casks whose artifacts include a pkg. */
   sudoCasks?: string[];
   pinned?: string;
-  /** rc of `brew upgrade <args>` keyed by the args after "upgrade". */
+  /** A cask's app bundle short version once this run installed it (`brew info --json=v2 --cask`), by name. */
+  bundleAfter?: Record<string, string>;
+  /** rc of `brew upgrade <args>` keyed by the args after "upgrade"; `brew reinstall --cask <cask>` reads the key "reinstall --cask <cask>". */
   upgradeRc?: Record<string, number>;
   /** Names brew installs although `brew upgrade <args>` exits nonzero (a set that partly succeeded), keyed like upgradeRc. */
   upgradePartial?: Record<string, string[]>;
@@ -109,6 +111,11 @@ export function fakeHost(s: HostScript = {}) {
       if (rest === "list --pinned" || rest === "list --pinned --formula") return ok(s.pinned ?? "");
       if (rest === "list --formula") return ok("good-a\n");
       if (rest.startsWith("linkage")) return ok();
+      if (a[0] === "reinstall" && a[1] === "--cask") {
+        const rc = s.upgradeRc?.[rest] ?? 0;
+        if (rc === 0) upgraded.add(a.at(-1)!);
+        return { rc, out: `ATTEMPT ${line}\n`, err: "" };
+      }
       if (rest.startsWith("reinstall ")) return ok();
       if (rest.startsWith("uses ")) return ok(s.uses?.[a.at(-1)!] ?? "");
       if (rest.startsWith("deps ")) {
@@ -129,7 +136,7 @@ export function fakeHost(s: HostScript = {}) {
       if (rest.startsWith("info --json=v2 --cask ")) {
         const ks = a.slice(3);
         if (ks.length === 1 && (s.sudoCasks ?? []).includes(ks[0]!)) return ok(JSON.stringify({ casks: [{ token: ks[0], artifacts: [{ pkg: ["x.pkg"] }] }] }));
-        return ok(JSON.stringify({ casks: ks.filter((k) => s.caskTaps?.[k]).map((k) => ({ token: k, tap: s.caskTaps![k], artifacts: [{ app: s.caskApps?.[k] ?? ["X.app"] }], ...(upgraded.has(k) ? { installed: installedOf(k) } : {}) })) }));
+        return ok(JSON.stringify({ casks: ks.filter((k) => s.caskTaps?.[k]).map((k) => ({ token: k, tap: s.caskTaps![k], artifacts: [{ app: s.caskApps?.[k] ?? ["X.app"] }], ...(upgraded.has(k) ? { installed: installedOf(k), ...(s.bundleAfter?.[k] ? { bundle_short_version: s.bundleAfter[k] } : {}) } : {}) })) }));
       }
       if (rest.startsWith("info --json=v2 --formula ")) {
         const nm = a.at(-1)!;

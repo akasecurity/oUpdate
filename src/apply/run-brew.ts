@@ -1,7 +1,8 @@
 // The brew phase's steps of the host apply run (run.ts drives them): the section itself, cleanup, the cask and
 // app-bundle steps, and the brew status line.
 
-import { prefixedCasks, prefixedCompare } from "./cask-prefix.ts";
+import { atCaskVersion, prefixedCasks, prefixedCompare } from "./cask-prefix.ts";
+import { checkRecordedRemoved, checkRemovedAfterReinstall } from "./removed-casks.ts";
 import { isTailscaleCask, recordPath, sameVersion, sweepTurn, type Turn } from "./tailscale-sweep.ts";
 import { TAILSCALE } from "./tailscale-verify.ts";
 import { join } from "node:path";
@@ -155,7 +156,11 @@ export async function brewSection(rt: RunCtx) {
   else casks = words(c.out);
   const caskAll = [...casks]; // before the exclusions: a package that is only held or excluded is still behind
   // An auto-updating cask whose bundle version carries a prefix ahead of the cask version (cask-prefix.ts): brew calls it
-  // current and will not upgrade it, so it is only reported (a behind row with both versions). A failed read keeps the entries only it finds.
+  // current and `brew upgrade` refuses it. One that is behind joins the cask list with a brew-shaped row (so exclusions, holds,
+  // the review, freshness and stuck tracking treat it like any outdated cask) and is reinstalled, not upgraded (casksSection).
+  // A failed read keeps the entries only it finds. A cask an earlier failed reinstall left uninstalled fails until it is back.
+  await checkRecordedRemoved(rt);
+  let prefixedRows = "";
   if (c.rc === 0) {
     const pi = await x([cfg.brew, "info", "--installed", "--cask", "--json=v2"]);
     const pc = pi.rc === 0 ? prefixedCasks(pi.out) : undefined;
@@ -167,9 +172,12 @@ export async function brewSection(rt: RunCtx) {
     else {
       for (const p of pc.behind) log.push(`  ${p.name}: bundle ${p.bundle} is behind the cask's ${p.version} (a version prefix hides it from brew outdated, and brew will not upgrade it)`);
       for (const p of pc.current) log.push(`  ${p.name}: bundle ${p.bundle} is at the cask's ${p.version} (prefixed version read past brew)`);
-      // Rows only, no kind: casks count as checked only where the cask list itself is recorded (below), so a run that did not
-      // record it prunes no other cask entry.
-      if (pc.behind.length) rt.fresh.note([], pc.behind.map((p) => ({ kind: "cask" as const, name: p.name, from: p.bundle, to: p.version })));
+      for (const p of pc.behind) {
+        b.prefixed.set(p.name, p);
+        if (!casks.includes(p.name)) casks.push(p.name);
+        if (!caskAll.includes(p.name)) caskAll.push(p.name);
+      }
+      prefixedRows = pc.behind.map((p) => `${p.name} (${p.bundle}) != ${p.version}`).join("\n");
     }
   }
 
@@ -345,7 +353,7 @@ export async function brewSection(rt: RunCtx) {
     else if (brewOk) {
       // Everything outdated is held or excluded: read the rows for their versions; a failed read notes nothing, so no entry is pruned.
       const hq = await x([cfg.brew, "outdated", "--verbose", "--greedy-auto-updates", ...(b.fetchHead ? ["--fetch-HEAD"] : [])]);
-      if (hq.rc === 0) noteRows(`${hq.out}${hq.err}`);
+      if (hq.rc === 0) noteRows(`${hq.out}${hq.err}\n${prefixedRows}`);
     }
     log.push("brew: nothing to update");
     if (!b.failed.length) b.nothing = true;
@@ -358,11 +366,11 @@ export async function brewSection(rt: RunCtx) {
     await brewFailed("outdated-query");
     return;
   }
-  if (brewOk) noteRows(`${vq.out}${vq.err}`);
+  if (brewOk) noteRows(`${vq.out}${vq.err}\n${prefixedRows}`);
   // Excluded and held names stay out of the review table too (literal, by last segment). A cask exclusion hides a cask row only:
   // a formula that shares the name stays in the table (and so in the version record) unless a pin or hold names it.
   const hold = brewHeldBase();
-  const verbose = `${vq.out}${vq.err}`.split("\n").filter((l) => {
+  const verbose = `${vq.out}${vq.err}${prefixedRows ? `\n${prefixedRows}` : ""}`.split("\n").filter((l) => {
     const n = l.trim().split(/\s+/)[0] ?? "";
     return !(named(hold, n) || (named(cfg.caskExclude, n) && !outdatedAll.some((f) => last(f) === last(n))));
   }).join("\n");
@@ -531,6 +539,10 @@ export async function brewSection(rt: RunCtx) {
     if (!typeA.length && !keptCasks.length) log.push("Type A: nothing left to upgrade after holds");
     else if (dryRun) {
       log.push(`dry-run: would upgrade Type A formulas=[${typeA.join(" ")}] casks=[${keptCasks.join(" ")}]`);
+      for (const k of keptCasks) {
+        const p = b.prefixed.get(k);
+        if (p) log.push(`dry-run: would reinstall ${k} (bundle ${p.bundle} behind the cask's ${p.version}; brew upgrade will not take it)`);
+      }
       for (const unit of (await upgradeUnits(rt, typeA, outdatedAll)).filter((u) => u.length > 1)) log.push(`dry-run: would upgrade as one unit: ${unit.join(" ")}`);
       for (const n of typeA) b.plan.typeAUp.add(planKey("formula", n));
       for (const n of keptCasks) b.plan.typeAUp.add(planKey("cask", n));
@@ -1074,7 +1086,9 @@ export async function casksSection(rt: RunCtx) {
       const read = room.startsWith("/") ? await lsofMaps({ exec: x } as KegEnv, cfg.lsof, log, true, lsofRead) : undefined;
       const maps = lsofRead.clean ? read : undefined;
       // inPlaceCasks matches brew's short cask name exactly (case-sensitive); a tap-qualified entry never matches.
-      const listed = cfg.inPlaceCasks.includes(cask);
+      // A prefixed cask is reinstalled only when nothing runs from it: inPlaceCasks does not apply.
+      const prefixed = b.prefixed.get(cask);
+      const listed = cfg.inPlaceCasks.includes(cask) && !prefixed;
       // lsof failing or printing less than a complete scan, or `brew --caskroom` failing, is never "none running" (fail
       // closed): not upgraded, FAILED, retried next run.
       // A listed cask upgrades with processes running anyway, so it goes on, said in the log.
@@ -1094,17 +1108,32 @@ export async function casksSection(rt: RunCtx) {
         b.casksRunning.push(cask);
         continue;
       }
-      log.push(`  upgrading ${cask}...`);
+      log.push(`  ${prefixed ? "reinstalling" : "upgrading"} ${cask}...`);
       // The snapshot is taken before the upgrade replaces what it reads.
       const prior = await gk.snapshot(cask);
-      if ((await x([cfg.brew, "upgrade", "--cask", "--greedy", cask], { env: installEnv, timeoutMs: cfg.upgradeTimeoutMs, soft: true, ...LOG_ONLY })).rc === 0) {
+      // brew upgrade refuses a prefixed cask ("no newer app version was detected"); a reinstall installs the cask's version.
+      const argv = prefixed ? [cfg.brew, "reinstall", "--cask", cask] : [cfg.brew, "upgrade", "--cask", "--greedy", cask];
+      if ((await x(argv, { env: installEnv, timeoutMs: cfg.upgradeTimeoutMs, soft: true, ...LOG_ONLY })).rc === 0) {
         let got: unknown;
+        let bundle: unknown;
         try {
-          got = (JSON.parse((await x([cfg.brew, "info", "--json=v2", "--cask", cask])).out) as { casks?: { installed?: unknown }[] }).casks?.[0]?.installed;
+          const k = (JSON.parse((await x([cfg.brew, "info", "--json=v2", "--cask", cask])).out) as { casks?: { installed?: unknown; bundle_short_version?: unknown }[] }).casks?.[0];
+          got = k?.installed;
+          bundle = k?.bundle_short_version;
         } catch {
           got = undefined;
         }
-        const ok = await versionHeld(rt, cask, reviewedVersion(cask, b.verbose, "!="), typeof got === "string" ? got : undefined);
+        let ok = await versionHeld(rt, cask, reviewedVersion(cask, b.verbose, "!="), typeof got === "string" ? got : undefined);
+        // A reinstall is verified by the app itself: its bundle version, prefix dropped (or none, if the vendor dropped it),
+        // must be at the cask version.
+        if (ok && prefixed && !(typeof bundle === "string" && atCaskVersion(bundle, prefixed.version))) {
+          ok = false;
+          const why = `${cask}: reinstalled, but its bundle version reads ${typeof bundle === "string" ? bundle : "unknown"}, not the cask's ${prefixed.version}`;
+          log.push(`  ${why} — FAILED`);
+          b.failed.push(`cask-reinstall:${cask}`);
+          b.flagged = true;
+          await notify(`⚠️ <b>${host} cask reinstall FAILED</b>\n${why}\nLog: ${cfg.logFile ?? "-"}`);
+        }
         if (ok) {
           b.casksUp.push(cask);
           if (inPlace) log.push(`  ${cask}: pids ${pids.join(" ")} keep running the old build (inPlaceCasks) until restarted`);
@@ -1117,6 +1146,8 @@ export async function casksSection(rt: RunCtx) {
         log.push(`  ${cask}: upgrade FAILED`);
         b.casksFailed.push(cask);
         await brewFailed(cask);
+        // brew reinstall --cask uninstalls before it installs and has no rollback: a failure may leave no app at all.
+        if (prefixed) await checkRemovedAfterReinstall(rt, cask);
       }
     }
   } finally {

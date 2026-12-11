@@ -353,10 +353,11 @@ describe("an auto-updating cask with a prefixed bundle version", () => {
     const r = await run({ formulas: "", casks: "", answers: { [INFO]: { rc: 1, out: "" } }, files: { [FILE]: seed(browser, entry("plain-cask", "2026-10-10", "4.0", "4.1", "cask")) } });
     expect(r.fresh?.entries).toEqual([browser]);
   });
-  test("a failed formula query: the prefixed cask is recorded, and no other cask entry loses its first-seen day", async () => {
+  test("a failed formula query: no cask entry loses its first-seen day", async () => {
     // Fails on: the kinds passed with the prefixed rows in run-brew.ts: ["cask"] marked casks checked though no cask list was recorded, so every other cask entry was pruned.
     const r = await run({ rc: { "brew outdated --fetch-HEAD --formula": 1, "brew outdated --formula": 1 }, formulas: "", casks: "", answers: { [INFO]: answer("158.1.100.62") }, files: { [FILE]: seed(entry("other-cask", "2026-10-10", "4.0", "4.1", "cask")) } });
     expect(r.fresh?.entries).toContainEqual(entry("other-cask", "2026-10-10", "4.0", "4.1", "cask"));
-    expect(r.fresh?.entries).toContainEqual(entry("browser-x", "2026-10-22", "158.1.100.62", "1.101.63.0,201.63", "cask"));
+    // The prefixed cask joins the cask list, which is recorded only when both queries worked: like any cask, it is not noted.
+    expect(r.fresh?.entries).toEqual([entry("other-cask", "2026-10-10", "4.0", "4.1", "cask")]);
   });
 });
