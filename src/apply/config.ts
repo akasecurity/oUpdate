@@ -208,6 +208,8 @@ export interface ApplyConfig {
   tailscaleSweepRead?: string[];
   /** argv that replaces the built-in local verify (exit 0 pass, 1 fail, other: could not run), e.g. one that pings from a peer. */
   tailscaleVerify?: string[];
+  /** argv run before tailscale is upgraded (and its daemon restarted) on this host's turn: exit 0 = not busy, go on; anything else, a timeout or a check that cannot run = held this run, asked again next run. Absent: no check. */
+  tailscaleBusyCheck?: string[];
   /** Per command; a command past it is killed and its phase marked failed. */
   timeoutMs: number;
   /**
@@ -239,7 +241,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "bun", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "claudePlugins", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "caps",
+  "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "claudePlugins", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
 
@@ -417,6 +419,7 @@ function tailscaleKeys(a: Obj, w: string, host: string, stateDir: string, checks
   for (const h of order) if (!HOST_NAME.test(h)) throw new Error(`${w}.tailscaleCanaryOrder: ${JSON.stringify(h)} is not a host name`);
   const read = absArgv(a, "tailscaleSweepRead", w);
   const verify = absArgv(a, "tailscaleVerify", w);
+  const busy = absArgv(a, "tailscaleBusyCheck", w);
   const out = checks ? [...checks] : [];
   const have = new Set(out.map((c) => c.formula.split("/").at(-1)!));
   for (const pkg of risky) {
@@ -434,7 +437,7 @@ function tailscaleKeys(a: Obj, w: string, host: string, stateDir: string, checks
       builtin: true,
     });
   }
-  return { risky, order, ...(read ? { read } : {}), ...(verify ? { verify } : {}), ...(out.length ? { releaseChecks: out } : {}) };
+  return { risky, order, ...(read ? { read } : {}), ...(verify ? { verify } : {}), ...(busy ? { busy } : {}), ...(out.length ? { releaseChecks: out } : {}) };
 }
 
 /** `reviewer` (one object) or `reviewers` (a non-empty list, first healthy one is used), never both; the names in a list are distinct, since a verdict names its reviewer. */
@@ -651,6 +654,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     tailscaleCanaryOrder: sweep.order,
     ...(sweep.read ? { tailscaleSweepRead: sweep.read } : {}),
     ...(sweep.verify ? { tailscaleVerify: sweep.verify } : {}),
+    ...(sweep.busy ? { tailscaleBusyCheck: sweep.busy } : {}),
     ...reviewerFields(a, w),
     timeoutMs: posInt(a, "timeoutMs", w) ?? DEFAULTS.timeoutMs,
     upgradeTimeoutMs: posInt(a, "upgradeTimeoutMs", w, 2147483647) ?? DEFAULTS.upgradeTimeoutMs,

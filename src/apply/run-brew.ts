@@ -3,7 +3,7 @@
 
 import { atCaskVersion, prefixedCasks, prefixedCompare } from "./cask-prefix.ts";
 import { checkRecordedRemoved, checkRemovedAfterReinstall } from "./removed-casks.ts";
-import { isTailscaleCask, recordPath, sameVersion, sweepTurn, type Turn } from "./tailscale-sweep.ts";
+import { busyCheck, isTailscaleCask, recordPath, sameVersion, sweepTurn, type Turn } from "./tailscale-sweep.ts";
 import { TAILSCALE } from "./tailscale-verify.ts";
 import { join } from "node:path";
 import { appBundleUpgrade, realAppNet } from "./appbundle.ts";
@@ -99,6 +99,7 @@ export function assembleBrew(rt: RunCtx): string {
     b.runtimeNotes.length ? `RESTART PENDING: ${b.runtimeNotes.join(", ")}` : "",
     b.rcHeld.length ? `HELD by release check: ${b.rcHeld.join(" ")}` : "",
     b.rcNotes.length ? `release check: ${b.rcNotes.join(", ")}` : "",
+    ...b.sweepNotes,
     b.pinWarn, stale, b.linkageNote, b.waiterNote, notifyNote,
   ].filter(Boolean).join("; ");
 }
@@ -958,6 +959,14 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
       // This host's turn is stuck and every host after it waits: flagged in the result, with the way out in docs/tailscale-upgrades.md ("A host that holds the sweep").
       b.flagged = true;
       b.rcNotes.push(`tailscale held at this host's turn: ${notReady} (later hosts wait; docs/tailscale-upgrades.md)`);
+      continue;
+    }
+    // This host's turn, the daemon ready: the config's busy check last, just before the install and the daemon restart. Busy is a plain hold (not a fault): the next run asks again.
+    const busy = turn.go && !rt.dryRun && cfg.tailscaleBusyCheck ? await busyCheck(x, cfg.tailscaleBusyCheck) : "";
+    if (busy) {
+      log.push(`  holding ${last(n)} (tailscale sweep: ${cfg.host} busy (${busy}), held; retry next run)`);
+      holdOf(b, "formula", n, `tailscale sweep: ${cfg.host} busy (${busy})`);
+      b.sweepNotes.push(`tailscale: ${cfg.host} busy, held; retry next run`);
       continue;
     }
     if (turn.go) {

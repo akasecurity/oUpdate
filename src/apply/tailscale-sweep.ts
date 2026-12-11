@@ -8,6 +8,9 @@
 // and `<host> <version> failed` for a failed one). A line counts only when its version is the target version: a line for another version (a stale record) is
 // ignored, never taken for this one. With no reader only the first host of the order may upgrade. A reader that fails, times out or prints garbage is "not
 // our turn": the formula is held, the run goes on.
+//
+// Busy check: an optional argv (config tailscaleBusyCheck) run on this host once its turn has come, before anything is installed and so before tailscaled is
+// restarted. Exit 0 is "not busy". Any other exit, a timeout, or a check that cannot run is "busy": the formula is held for this run and the next run asks again.
 
 import { join } from "node:path";
 import type { Exec } from "./exec.ts";
@@ -108,6 +111,24 @@ export function turnFor(host: string, order: readonly string[], records: Readonl
   const missing = before.find((h) => records.get(h) !== "verified");
   if (missing) return { go: false, why: `waiting for ${missing}` };
   return { go: true };
+}
+
+/** The longest a busy check may run, and the most of its output kept for the log. */
+const BUSY_TIMEOUT_MS = 60_000;
+const BUSY_MAX_BYTES = 16 * 1024;
+
+/** Runs the busy check: "" when it exits 0 (not busy), else why the host counts as busy. A check that fails, times out or cannot run is busy (fails closed); never a throw. */
+export async function busyCheck(exec: Exec, argv: readonly string[]): Promise<string> {
+  let r;
+  try {
+    r = await exec([...argv], { timeoutMs: BUSY_TIMEOUT_MS, maxBytes: BUSY_MAX_BYTES, soft: true });
+  } catch (e) {
+    return `the busy check could not run: ${e instanceof Error ? e.message : String(e)}`;
+  }
+  if (r.timedOut) return "the busy check timed out";
+  if (r.rc === 0) return "";
+  const said = (r.out.trim() || r.err.trim()).split("\n")[0]!.slice(0, 200);
+  return `the busy check exited ${r.rc}${said ? `: ${said}` : ""}`;
 }
 
 /** Runs the reader for a version; undefined when it fails, times out, prints too much or prints garbage. */

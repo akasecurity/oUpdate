@@ -279,6 +279,8 @@ export function newBrewState(dryRun: boolean) {
     appNotes: [] as string[],
     /** Release checks: one note per formula decided, and the held releases ("<formula> <version>") with their names as listed. */
     rcNotes: [] as string[],
+    /** Tailscale sweep holds that are not faults (a busy host), one summary line each. */
+    sweepNotes: [] as string[],
     rcHeld: [] as string[],
     rcHeldNames: [] as string[],
     /** Formulae named bun held because this process is that Homebrew binary. */
