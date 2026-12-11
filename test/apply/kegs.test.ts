@@ -320,6 +320,18 @@ describe("staleKegCheck: restart", () => {
     expect(calls.some((c) => c.includes("launchctl kickstart"))).toBe(false);
     expect(v.log).toContain("    restarted system/sh.brew.redis (via restart-helper)");
   });
+  test("a helper that fails is not followed by the fallback kickstart on a host that turned busy meanwhile: the busy gate is asked again right before it", async () => {
+    // Fails at src/apply/kegs.ts (restartOnce's fallback kickstart after a failed helper): it used the answer read before the helper ran.
+    const { env, calls } = fakeEnv({ ...base("tailscale", { "/Library/LaunchDaemons": ["sh.brew.tailscale.plist"] }), files: ["/usr/local/sbin/restart-helper"], rc: { "sudo -n /usr/local/sbin/restart-helper tailscale": 1 } });
+    const inner = env.exec;
+    let asked = 0;
+    env.exec = async (argv, eo) => (argv[0] === "/x/busy" ? (calls.push("/x/busy"), { rc: asked++ === 0 ? 0 : 1, out: "", err: "" }) : inner(argv, eo));
+    const v = await staleKegCheck(env, opts({ restartHelper: { path: "/usr/local/sbin/restart-helper", packages: ["tailscale"] }, busyGate: ["/x/busy"] }).o);
+    expect(calls).toContain("sudo -n /usr/local/sbin/restart-helper tailscale");
+    expect(calls.filter((c) => c === "/x/busy").length).toBe(2);
+    expect(calls.some((c) => c.includes("launchctl kickstart"))).toBe(false);
+    expect(v.log.some((l) => l.includes("host busy") && l.includes("after the failed helper"))).toBe(true);
+  });
   test("the restart helper call is bounded by restartHelper.timeoutSec; unset, it carries no bound of its own (the run limit applies)", async () => {
     const mk = () => fakeEnv({ ...base("redis", { "/Library/LaunchDaemons": ["sh.brew.redis.plist"] }), files: ["/usr/local/sbin/restart-helper"] });
     const a = mk();

@@ -400,7 +400,7 @@ export async function releaseChecksSection(rt: RunCtx) {
           const keg = join(p.rack, phase === "new" ? p.from : to);
           const into: string[] = [];
           if (phase === "restored") {
-            await restartUpgraded({ exec: x, restartExec: waiterEnv.exec, exists: fs.exists, spawnDetached: fs.spawnDetached, home: fs.home, uid: fs.uid }, [p.formula], { ...restartOpts, into, ungated: true });
+            await restartUpgraded({ exec: x, restartExec: waiterEnv.exec, exists: fs.exists, spawnDetached: fs.spawnDetached, home: fs.home, uid: fs.uid }, [p.formula], rollbackRestartOpts(restartOpts, into));
             // A helper this restart left running as root is kept on the record too, whether or not an after is wanted.
             if (noteHelper(p, restartOpts.helperRunning ?? new Map(), helperStartTime)) await savePending(rcEnv, p);
           }
@@ -594,6 +594,11 @@ async function startDeferredWaiter(rt: RunCtx) {
 }
 
 /** A release check's owner jobs, inline, as the waiter does them: failed, busy, or ok. */
+/** The rollback's restart options: the run's, never held by the busy gate. */
+export function rollbackRestartOpts<T extends object>(o: T, into: string[]): T & { into: string[]; ungated: true } {
+  return { ...o, into, ungated: true };
+}
+
 /** The busy gate of an owner restart: asked before the restart onto the new version, never before the rollback's (phase "restored"). */
 export function ownerGate(cfg: { tailscaleBusyCheck?: string[] }, phase: "new" | "restored"): { busyGate?: readonly string[] } {
   return phase === "new" && cfg.tailscaleBusyCheck ? { busyGate: cfg.tailscaleBusyCheck } : {};

@@ -99,6 +99,10 @@ describe("owner waiter: a command job", () => {
     mapsFailFrom?: number;
     /** The deleted keg pid 20 maps (default OLD). */
     old?: string;
+    /** What ps prints for pid 20 from its third read on (after the busy gate). */
+    cmdAfterGate?: string;
+    /** The busy check's exit (default 1). */
+    busyRc?: number;
   }
   function env(s: Script = {}) {
     const calls: string[] = [];
@@ -121,7 +125,7 @@ describe("owner waiter: a command job", () => {
       if (argv[0] === "ps") {
         psCalls++;
         if (s.psFailsFrom !== undefined && psCalls >= s.psFailsFrom) return s.psTimesOut ? { rc: 1, out: "", err: "", timedOut: true } : { rc: 2, out: "", err: "ps: failed" };
-        const c = restarted ? cmdAfter : psCalls >= 2 && s.cmdAfterIdle !== undefined ? s.cmdAfterIdle : cmdBefore;
+        const c = restarted ? cmdAfter : psCalls >= 3 && s.cmdAfterGate !== undefined ? s.cmdAfterGate : psCalls >= 2 && s.cmdAfterIdle !== undefined ? s.cmdAfterIdle : cmdBefore;
         return c === undefined ? { rc: 1, out: "", err: "" } : { rc: 0, out: `${c}\n`, err: "" };
       }
       if (argv[0] === "/usr/sbin/lsof" && !argv.includes("-iTCP") && !restarted) {
@@ -132,7 +136,7 @@ describe("owner waiter: a command job", () => {
       }
       if (argv[0] === "/usr/sbin/lsof" && argv.includes("-iTCP")) return s.busy ? { rc: 0, out: "COMMAND PID\nvmctl 20 u IPv4 TCP (ESTABLISHED)\n", err: "" } : { rc: 1, out: "", err: "" };
       if (argv[0] === "/usr/sbin/lsof") return { rc: 0, out: `vmctl 20 u txt REG 1,4 1 2 ${(restarted ? staleAfter : staleBefore) ? (s.old ?? OLD) : `${CELLAR}/vm/1.1`}/bin/vmctl\n`, err: "" };
-      if (argv[0] === "/x/busy") return { rc: 1, out: "1 job\n", err: "" };
+      if (argv[0] === "/x/busy") return { rc: s.busyRc ?? 1, out: (s.busyRc ?? 1) ? "1 job\n" : "", err: "" };
       if (line === ARGV.join(" ")) {
         if ((s.argvRc ?? 0) === 0) restarted = true;
         return { rc: s.argvRc ?? 0, out: "", err: "" };
@@ -172,6 +176,16 @@ describe("owner waiter: a command job", () => {
     expect(await runOwnerWaiter(other.env, { ...opts, staleOwners: [{ command: GLOB, restart: ARGV }], busyGate: ["/x/busy"] })).toBe(0);
     expect(other.calls).toContain(ARGV.join(" "));
     expect(other.calls).not.toContain("/x/busy");
+  });
+  test("a command job is read again after a passing busy gate: a pid that changed while the check ran is not restarted", async () => {
+    // Fails on owner-waiter.ts commandJob() (no check() after the gate): the up-to-60 s check ran after the last read, and a reused pid's argv would run.
+    const TS = `${CELLAR}/tailscale/1.0`;
+    const w = env({ old: TS, busyRc: 0, cmdAfterGate: "/usr/bin/other --flag" });
+    w.queue(job({ keg: TS }));
+    expect(await runOwnerWaiter(w.env, { ...opts, staleOwners: [{ command: GLOB, restart: ARGV }], busyGate: ["/x/busy"] })).toBe(0);
+    expect(w.calls).toContain("/x/busy");
+    expect(w.calls).not.toContain(ARGV.join(" "));
+    expect(w.outcome()).toEqual([`no longer running: ${GLOB} (pid 20)`]);
   });
   test("idle, then the entry's argv runs (never launchctl), and the stale pid ending is healthy", async () => {
     const w = env();

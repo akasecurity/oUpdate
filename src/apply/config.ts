@@ -611,6 +611,10 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
   const host = str(a, "host", w) ?? fallbackHost;
   const releaseChecks = a.releaseChecks !== undefined ? (a.releaseChecks as unknown[]).map((v, i) => releaseCheck(v, i, seenChecks)) : undefined;
   const sweep = tailscaleKeys(a, w, host, stateDir, releaseChecks);
+  const deferred = ((a.deferred as unknown[] | undefined) ?? []).map(service);
+  // A deferred service is handed to its own waiter, which the busy check never reaches: one that would match tailscaled (by name, or inside its process name) is refused.
+  const tsDeferred = sweep.busy ? deferred.find((d) => d.name !== "" && "tailscaled".includes(d.name)) : undefined;
+  if (tsDeferred) throw new Error(`${w}.deferred service ${tsDeferred.name} would match tailscaled, whose restarts tailscaleBusyCheck gates: the deferred waiter never asks it`);
   return {
     host,
     stateDir,
@@ -637,7 +641,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     heldByDesign: list(a, "heldByDesign", w) ?? [],
     stuckAfter: posInt(a, "stuckAfter", w) ?? DEFAULTS.stuckAfter,
     sensitive: list(a, "sensitive", w) ?? DEFAULTS.sensitive,
-    deferred: ((a.deferred as unknown[] | undefined) ?? []).map(service),
+    deferred,
     restartHelper,
     ...(restart ? { restart } : {}),
     labelRestart,
