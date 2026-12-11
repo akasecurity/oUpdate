@@ -4,7 +4,7 @@
 import { basename, dirname, join } from "node:path";
 import { groupAlive, isStopping as execStopping, LOG_ONLY } from "./exec.ts";
 import { containersLane } from "./containers.ts";
-import { composeStep } from "./compose-local.ts";
+import { composeChecksStore, composeStep } from "./compose-local.ts";
 import { claudePluginsLane, type PluginLaneResult } from "./claude-plugins.ts";
 import { chunkedReview } from "./chunked.ts";
 import { staleKegCheck } from "./kegs.ts";
@@ -385,7 +385,7 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   const ccFailed = !!ccPart?.startsWith("claude-code: FAILED");
   // The compose step (compose-local.ts), before the age lane so the lane reads the images it left: only a failed up -d after a pull
   // changes rc; a stop leaves it out.
-  const compose = cfg.containers && !opts.isStopping?.() ? await composeStep(cfg.containers, rt.x, rt.r, { dryRun, now, reviewBudgetMs: cfg.reviewBudgetMs }) : undefined;
+  const compose = cfg.containers && !opts.isStopping?.() ? await composeStep(cfg.containers, rt.x, rt.r, { dryRun, now, reviewBudgetMs: cfg.reviewBudgetMs, isStopping: () => !!opts.isStopping?.() || execStopping(), failedChecks: composeChecksStore(rt.fs, rt.cfg.stateDir) }) : undefined;
   if (compose) log.push(...compose.lines.map((l) => `  ${l}`));
   const composeFailed = compose?.failed ?? [];
   const rc: 0 | 1 = b.failed.length || npmFailed.length || npmRun.failed.length || npmRun.errored || bunRun?.failed.length || bunRun?.errored || ccFailed || composeFailed.length || plugins?.failed.length ? 1 : 0;

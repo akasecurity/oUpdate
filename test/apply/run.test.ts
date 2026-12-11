@@ -928,6 +928,24 @@ describe("slice 7 review", () => {
     expect(JSON.parse(r.files.get("/state.test/last-run.json")!).compose).toEqual([{ service: "web", was, pulled: now, check: "passed" }]);
     expect(r.rc).toBe(0);
   });
+  test("compose step: a failed check is kept in <stateDir>/compose-checks.json, and a later run on that image stays FAILED with no pull", async () => {
+    // Fails on: the failedChecks store passed to composeStep in finishRun (run-steps.ts): without it the failure was gone next run.
+    const svc = { policy: "auto" as const, check: { kind: "exec" as const, argv: ["/bin/app", "selftest"], timeoutMs: 1000 }, rollback: false };
+    const cfg = { containers: { ...composeCfg.containers, services: { web: svc } } };
+    const { answers, was, now } = composeAnswers(0);
+    answers["docker compose exec -T web /bin/app selftest"] = { rc: 1, out: "" };
+    const r = await run({ answers }, { cfg });
+    expect(r.rc).toBe(1);
+    expect(JSON.parse(r.files.get("/state.test/compose-checks.json")!)).toEqual({ web: { was, pulled: now, check: "failed: exit 1" } });
+    // The next run: the service runs the image that failed (here `was`, as composeAnswers starts there).
+    const next = composeAnswers(0);
+    next.answers["docker compose exec -T web /bin/app selftest"] = { rc: 1, out: "" };
+    const before = JSON.stringify({ web: { was: now, pulled: next.was, check: "failed: exit 1" } });
+    const r2 = await run({ answers: next.answers, files: { "/state.test/compose-checks.json": before } }, { cfg });
+    expect(r2.summary.at(-1)).toBe(`  containers: FAILED: service web still runs ${next.was}, which failed its check: exit 1, was ${now}`);
+    expect(r2.calls.filter((c) => /^docker compose (pull|up)\b/.test(c))).toEqual([]);
+    expect(r2.rc).toBe(1);
+  });
   test("compose step: a dry run pulls and starts nothing", async () => {
     const { answers } = composeAnswers(0);
     const r = await run({ answers }, { cfg: composeCfg, dryRun: true });
