@@ -81,7 +81,7 @@ describe("restartUpgraded", () => {
     const { tmpdir } = await import("node:os");
     const dir = mkdtempSync(join(tmpdir(), "oup-busy-"));
     // A stand-in sudo on PATH records what it would have run.
-    wf(join(dir, "sudo"), `#!/bin/sh\necho "$@" > "${dir}/ran"\n`);
+    wf(join(dir, "sudo"), `#!/bin/sh\nprintf "%s\\n" "$*" > "${dir}/ran"\n`);
     chmodSync(join(dir, "sudo"), 0o755);
     const check = (body: string) => (wf(join(dir, "busy"), `#!/bin/sh\n${body}\n`), chmodSync(join(dir, "busy"), 0o755));
     return { dir, busy: join(dir, "busy"), check };
