@@ -375,6 +375,8 @@ const BUSY_BOUND_MS = 2 * 60 * 60_000;
 const REPLACED_MAX = 5;
 /** How long the lsof that reads whether a job's pid runs Tailscale may take (past it: counts as Tailscale). */
 export const TAILSCALE_MAPS_TIMEOUT_MS = 30_000;
+/** The bound on reading a rollback job's opt link (restoredLinked): a read that does not answer in it is gated as usual. */
+export const LINK_READ_TIMEOUT_MS = 10_000;
 
 /** `launchctl print <target>`: its pid, state and plist path. */
 export function parsePrint(out: string): { pid?: string; state?: string; path?: string } {
@@ -552,7 +554,7 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     if (!q.expect) return false;
     const cellar = dirname(dirname(q.expect));
     const opt = join(dirname(cellar), "opt");
-    const r = await env.exec(["/usr/bin/readlink", join(opt, basename(dirname(q.expect)))]);
+    const r = await env.exec(["/usr/bin/readlink", join(opt, basename(dirname(q.expect)))], { timeoutMs: LINK_READ_TIMEOUT_MS });
     const target = r.out.trim();
     return r.rc === 0 && !r.timedOut && target !== "" && resolve(opt, target) === q.expect;
   };
