@@ -34,6 +34,8 @@ const GRACE_SEC = 5;
 /**
  * The deferred restart's script, gated: after the delay it runs the check (its argv after the package, positional, never spliced) under a watchdog, and
  * execs the helper only when the check exited 0 within the bound. The bound is kept on its own clock: a check that ignores TERM and exits 0 late is still busy.
+ * The check runs in its own process group, and the watchdog signals the group: nothing the check started outlives a timeout (as exec.ts does inline),
+ * where the shell has job control; without it only the check's own pid is signalled.
  * The watchdog is stopped and its sleep killed as soon as the check answers. Busy is exit 75 with a line on stderr (the detached log). Positional: $0 the
  * helper, $1 the package, then the check's argv.
  */
@@ -43,8 +45,10 @@ export function gatedDeferredScript(delaySec: number, boundSec: number): string 
     `p="$1"`,
     "shift",
     "s=$(date +%s)",
-    '"$@" </dev/null & c=$!',
-    `(sleep ${boundSec}; kill -TERM $c; sleep ${GRACE_SEC}; kill -KILL $c) 2>/dev/null & w=$!`,
+    // The check in its own process group (job control on for its launch only), so the watchdog stops it with everything it started. A shell without job
+    // control here (dash without a tty) leaves it in the script's group: the group kill fails and the check's own pid is signalled, so the bound holds.
+    'set -m 2>/dev/null; "$@" </dev/null & c=$!; set +m 2>/dev/null',
+    `(sleep ${boundSec}; kill -TERM -$c || kill -TERM $c; sleep ${GRACE_SEC}; kill -KILL -$c || kill -KILL $c) 2>/dev/null & w=$!`,
     "wait $c",
     "r=$?",
     "kill -STOP $w 2>/dev/null",

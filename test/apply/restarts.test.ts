@@ -1,5 +1,6 @@
 // Step 7 of the previous updater's brew phase: restart the services of upgraded packages (slice 7).
 import { describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { killLive, LOG_ONLY, resetStopping, type Exec } from "../../src/apply/exec.ts";
 import { restartUpgraded, type RestartEnv } from "../../src/apply/restarts.ts";
 
@@ -137,6 +138,55 @@ describe("restartUpgraded", () => {
     } finally {
       rmSync(g.dir, { recursive: true, force: true });
     }
+  });
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  /** The gated script under `shell`, its check past a 1 s bound: the check records its pid and process group, and starts a child that outlives it unless stopped. */
+  const pastBound = async (shell: string) => {
+    const g = await gateDir();
+    const { rmSync, readFileSync: rf } = await import("node:fs");
+    const pids: number[] = [];
+    try {
+      g.check(`echo $$ $(ps -o pgid= -p $$) > "${g.dir}/self"\nsleep 23 &\necho $! > "${g.dir}/child"\nwait`);
+      const { e, spawned } = env([TS_PLIST, HELPER]);
+      await restartUpgraded(e, ["tailscale"], { deferred: [], helper: { path: HELPER, packages: [], detached: ["tailscale"], delaySec: 0 }, detachedLog: "/log.test", busyGate: [g.busy], busyTimeoutSec: 1 });
+      const r = await runScript(g.dir, [shell, ...spawned[0]!.slice(1)]);
+      const [self, pgid] = rf(`${g.dir}/self`, "utf8").trim().split(/\s+/).map(Number);
+      const child = Number(rf(`${g.dir}/child`, "utf8").trim());
+      pids.push(self!, child);
+      for (let i = 0; i < 20 && (alive(self!) || (self === pgid && alive(child))); i++) await Bun.sleep(100);
+      return { ran: r.ran, ms: r.ms, ownGroup: self === pgid, selfAlive: alive(self!), childAlive: alive(child) };
+    } finally {
+      for (const pid of pids) if (pid > 1 && alive(pid)) process.kill(pid, "SIGKILL");
+      rmSync(g.dir, { recursive: true, force: true });
+    }
+  };
+  test("a detached busy check that runs past the bound is stopped with everything it started: no process of the check outlives the script", async () => {
+    // Fails on: the watchdog signalling only the check's own pid (its children were left running as orphans).
+    const r = await pastBound("/bin/sh");
+    expect(r.ran).toBeUndefined();
+    // Stopped by the TERM at the bound, well before the KILL after the grace.
+    expect(r.ms).toBeLessThan(5000);
+    expect(r.selfAlive).toBe(false);
+    // The orphan part only where the shell gave the check its own process group (job control; dash without a tty does not).
+    if (r.ownGroup) expect(r.childAlive).toBe(false);
+  });
+  const DASH = "/bin/dash";
+  // Skipped where there is no dash (then the /bin/sh test above is the only cover); macOS ships /bin/dash, Ubuntu's /bin/sh is dash.
+  test.skipIf(!existsSync(DASH))("under dash (no job control without a tty) the detached busy check is still bounded: stopped at the bound, no restart", async () => {
+    // Fails on: the watchdog signalling only the check's process group (dash leaves the check in the script's group, so the kill fails and nothing is stopped),
+    // and on the TERM with no fallback to the pid (then only the KILL after the grace stops it).
+    const r = await pastBound(DASH);
+    expect(r.ran).toBeUndefined();
+    // Stopped by the TERM at the bound, well before the KILL after the grace.
+    expect(r.ms).toBeLessThan(5000);
+    expect(r.selfAlive).toBe(false);
   });
   test("a quick answer leaves no watchdog behind: the script ends with the check, its sleep killed", async () => {
     // Fails on: the watchdog's sleep left running after the check answered (it held the script's output open until the bound).
