@@ -203,6 +203,23 @@ describe("owner waiter: a command job", () => {
     expect(w.calls.filter((c) => c === "/x/busy").length).toBe(2);
     expect(w.calls.slice(0, run).filter((c) => c.includes("-iTCP")).length).toBe(4);
   });
+  test("a command job the gate is set for but not asked about still takes the idle sample and the pid read after the ownership lookup", async () => {
+    // Fails on owner-waiter.ts commandJob() (`if (busy === undefined) break;` and the idle sample only after an asked gate): the ownership lsof ran after the last read, and an
+    // active job, or a pid that changed meanwhile, had its argv run.
+    const w = env({ busySeq: [false, true, false, false] });
+    w.queue(job());
+    expect(await runOwnerWaiter(w.env, { ...opts, staleOwners: [{ command: GLOB, restart: ARGV }], busyGate: ["/x/busy"] })).toBe(0);
+    const run = w.calls.indexOf(ARGV.join(" "));
+    expect(run).toBeGreaterThan(-1);
+    expect(w.calls).not.toContain("/x/busy");
+    expect(w.calls.slice(0, run).filter((c) => c.includes("-iTCP")).length).toBe(4);
+    const c = env({ cmdAfterGate: "/usr/bin/other --flag" });
+    c.queue(job());
+    expect(await runOwnerWaiter(c.env, { ...opts, staleOwners: [{ command: GLOB, restart: ARGV }], busyGate: ["/x/busy"] })).toBe(0);
+    expect(c.calls).not.toContain(ARGV.join(" "));
+    expect(c.calls).not.toContain("/x/busy");
+    expect(c.outcome()).toEqual([`no longer running: ${GLOB} (pid 20)`]);
+  });
   test("a command job that goes busy again after every busy check is held after REPLACED_MAX + 1 rounds, its argv never run", async () => {
     // Fails on owner-waiter.ts commandJob() `if (tries >= REPLACED_MAX)` (flipped to false): the job kept looping past the round limit (here until its busy bound).
     const TS = `${CELLAR}/tailscale/1.0`;

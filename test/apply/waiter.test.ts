@@ -527,6 +527,24 @@ describe("owner waiter", () => {
     expect(always.calls.filter((c) => c === "/x/busy").length).toBe(6);
     expect(always.outcome()).toEqual(["held: busy sh.brew.tailscale (went busy again during the busy check 6 times)"]);
   });
+  test("a job the gate is set for but not asked about (its maps read, no tailscale) still takes the idle sample after that read, and waits again on a connection taken during it", async () => {
+    // Fails on owner-waiter.ts job() (the last idle sample only after an asked gate): the ownership lsof ran after the idle wait and a job that went active during it was kickstarted.
+    const w = owEnv({ kegOf: { "20": KEG }, busy: [false, true, false, false] });
+    gated(w, () => 1);
+    w.queue(item());
+    await runOwnerWaiter(w.env, { dir: Q, lsof: "/usr/sbin/lsof", idleMs: 0, busyGate: ["/x/busy"] });
+    const kick = w.calls.findIndex((c) => c.includes("kickstart"));
+    expect(kick).toBeGreaterThan(-1);
+    expect(w.calls).not.toContain("/x/busy");
+    expect(w.calls.slice(0, kick).filter((c) => c.includes("-iTCP")).length).toBe(4);
+    expect(w.logs).toContain("org.example.svc: busy again after the busy check (pid 20)");
+    // No gate set: no ownership read, so no extra sample.
+    const plain = owEnv({ kegOf: { "20": KEG } });
+    plain.queue(item());
+    await runOwnerWaiter(plain.env, { dir: Q, lsof: "/usr/sbin/lsof", idleMs: 0 });
+    const k2 = plain.calls.findIndex((c) => c.includes("kickstart"));
+    expect(plain.calls.slice(0, k2).filter((c) => c.includes("-iTCP")).length).toBe(1);
+  });
   test("a pid launchd replaced while the last idle sample ran is waited on again: the pid is read after the gate and the idle sample, right before the restart", async () => {
     // Fails on owner-waiter.ts job() (the pid read before the gate and the idle sample): the replacement made during the idle sample was kickstarted unchecked.
     const w = owEnv({ kegOf: { "20": KEG, "31": KEG } });
