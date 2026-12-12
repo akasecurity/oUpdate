@@ -20,7 +20,8 @@
 // recorded with both image ids and the check's result (`checks`, written to last-run.json). A service left on an image that
 // failed its check (the new one, or the old one whose re-check failed) is kept in the failed-check state (`failedChecks`,
 // <stateDir>/compose-checks.json) with the replica count it had: before anything else, each run checks it again while it
-// still runs that image, and stays FAILED until it passes; one that now runs no container or mixed images stays FAILED too.
+// still runs that image, and stays FAILED until it passes; one that now runs no container or mixed images stays FAILED too, pinned
+// or not. With rollback off, the image the service is seen running after the update is the one kept.
 // A new container that is not running after the up is a failed check. A state that cannot be read or written is a FAILED
 // part (stateFailed), and an unread state is never written over. No check: no change.
 
@@ -47,7 +48,7 @@ export interface ServiceConfig {
 }
 export const DEFAULT_CHECK_TIMEOUT_MS = 60_000;
 const CHECK_INTERVAL_MS = 2000;
-/** One probe's own limit, inside the check's timeout. */
+/** A docker read's or an http probe's own limit, inside the check's timeout (an exec probe gets all that is left of it). */
 const PROBE_TIMEOUT_MS = 10_000;
 
 /** A service left on an image that failed its check: kept between runs until it runs another image or passes. */
@@ -232,9 +233,10 @@ export async function composeStep(
       }
       if (s.policy === "pinned") {
         const k = keptOf(name, s);
-        if (k && onKept(k, running)) {
+        // As for auto: the entry clears only when the service runs one image and it is neither kept id; none or mixed stays FAILED.
+        if (k && (running.size !== 1 || onKept(k, running))) {
           failed.push(name);
-          failures.push(`FAILED: service ${name} failed its check on ${k.image} and is pinned to an image it failed on`);
+          failures.push(`FAILED: service ${name} failed its check on ${k.image} and is pinned${running.size === 1 ? " to an image it failed on" : `, now runs ${running.size ? [...running].join(", ") : "no container"}`}`);
           continue;
         }
         if (k) keep(name, undefined);
@@ -378,20 +380,25 @@ export async function composeStep(
         failures.push(`FAILED: service ${name} check not finished, run stopping, runs ${pulled}, was ${old}`);
         continue;
       }
+      // What runs now is kept, so the next run checks it again instead of taking it as up to date. An answer that names no one
+      // image keeps the image the service ran before: with the pulled one, both images a failed update can leave are checked.
+      const keepRuns = async (check: string, seen?: { imgs: string[]; err?: string }) => {
+        const now = seen ?? (await imagesOf(name));
+        const runs = !now.err && new Set(now.imgs).size === 1 && IMAGE_DIGEST.test(now.imgs[0]!) ? now.imgs[0]! : old!;
+        keep(name, { was: old!, pulled, image: runs, replicas: ps.length, check });
+        return now;
+      };
       if (s.rollback === false) {
-        keep(name, { was: old!, pulled, image: pulled, replicas: ps.length, check: result });
+        // up -d may have failed before it replaced anything, or started another image: what runs is read, never assumed.
+        const now = await keepRuns(result, upFailed || after.err ? undefined : after);
         rec.rollback = "off";
         failed.push(name);
-        failures.push(`FAILED: service ${name} check failed: ${why}, runs ${pulled}, was ${old}, rollback off`);
+        failures.push(`FAILED: service ${name} check failed: ${why}, runs ${shown(now)}, was ${old}, rollback off`);
         continue;
       }
       // Rollback: the old image id back under the reference, started with no pull, then checked again.
       const fail = async (step: string, seen?: { imgs: string[]; err?: string }) => {
-        // What runs now is kept, so the next run checks it again instead of taking it as up to date. An answer that names no one
-        // image keeps the image the service ran before: with the pulled one, both images a failed rollback can leave are checked.
-        const now = seen ?? (await imagesOf(name));
-        const runs = !now.err && new Set(now.imgs).size === 1 && IMAGE_DIGEST.test(now.imgs[0]!) ? now.imgs[0]! : old!;
-        keep(name, { was: old!, pulled, image: runs, replicas: ps.length, check: result });
+        await keepRuns(result, seen);
         rec.rollback = `failed: ${step}`;
         failed.push(name);
         failures.push(`FAILED: service ${name} check failed: ${why}, rollback ${step}, was ${old}, pulled ${pulled}`);
@@ -470,9 +477,9 @@ async function runCheck(chk: ServiceCheck, name: string, replicas: number, d: { 
   const cap = Math.ceil(chk.timeoutMs / CHECK_INTERVAL_MS) + 1;
   for (let i = 0; i < cap; i++) {
     if (d.stopping()) return STOPPED;
-    // Each docker or curl call of a probe gets what is left of the one deadline, never more than PROBE_TIMEOUT_MS.
+    // Each docker or curl call of a probe gets what is left of the one deadline, never more than PROBE_TIMEOUT_MS; an exec probe gets all that is left.
     const left = () => Math.min(PROBE_TIMEOUT_MS, Math.ceil(end - d.clock()));
-    const r = await probe(chk, name, replicas, d.run, left);
+    const r = await probe(chk, name, replicas, d.run, left, () => Math.ceil(end - d.clock()));
     // A stop that came during the probe: an interrupted check, never a pass.
     if (d.stopping()) return STOPPED;
     // An answer that came after the deadline is not taken.
@@ -485,17 +492,26 @@ async function runCheck(chk: ServiceCheck, name: string, replicas: number, d: { 
   return `failed: ${why}`;
 }
 
-async function probe(chk: ServiceCheck, name: string, replicas: number, run: Run, left: () => number): Promise<Probe> {
+async function probe(chk: ServiceCheck, name: string, replicas: number, run: Run, left: () => number, rest: () => number): Promise<Probe> {
   const late: Probe = { ok: false, why: "timed out" };
   if (left() <= 0) return late;
-  if (chk.kind !== "healthy") {
-    // The replica floor: at least as many running containers as ran before the update, so one survivor's answer is not a pass.
+  if (chk.kind === "healthy") return healthy(name, replicas, run, left, late);
+  // The replica floor: at least as many running containers as ran before the update, so one survivor's answer is not a pass. It is
+  // read before the probe and again after a passing one, so a replica that exits during a slow probe does not pass with one left.
+  const floor = async (): Promise<Probe> => {
     const ps = await run(["docker", "compose", "ps", "-q", name], left());
     if (ps.rc !== 0 || ps.timedOut) return { ok: false, why: "containers could not be read" };
     const n = ps.out.split("\n").filter((l) => l.trim()).length;
     if (n < Math.max(1, replicas)) return { ok: false, why: n ? `${n} of ${replicas} containers` : "no container" };
-    if (left() <= 0) return late;
-  }
+    return left() <= 0 ? late : { ok: true };
+  };
+  const before = await floor();
+  if (!before.ok) return before;
+  const r = await answer(chk, name, run, left, rest);
+  return r.ok ? floor() : r;
+}
+
+async function answer(chk: Exclude<ServiceCheck, { kind: "healthy" }>, name: string, run: Run, left: () => number, rest: () => number): Promise<Probe> {
   if (chk.kind === "http") {
     const probeMs = left();
     // -q: no .curlrc; -g: the URL is literal; --noproxy *: the service itself, never a proxy's answer.
@@ -507,11 +523,13 @@ async function probe(chk: ServiceCheck, name: string, replicas: number, run: Run
     if (/^[1-5]\d\d$/.test(code)) return code === String(chk.status) ? { ok: true } : { ok: false, why: `http status ${code}` };
     return { ok: false, why: "no answer" };
   }
-  if (chk.kind === "exec") {
-    const r = await run(["docker", "compose", "exec", "-T", name, ...chk.argv], left());
-    if (r.timedOut) return { ok: false, why: "timed out" };
-    return r.rc === 0 ? { ok: true } : { ok: false, why: `exit ${r.rc}` };
-  }
+  // A self-test may take longer than one read: it gets all that is left of the deadline.
+  const r = await run(["docker", "compose", "exec", "-T", name, ...chk.argv], rest());
+  if (r.timedOut) return { ok: false, why: "timed out" };
+  return r.rc === 0 ? { ok: true } : { ok: false, why: `exit ${r.rc}` };
+}
+
+async function healthy(name: string, replicas: number, run: Run, left: () => number, late: Probe): Promise<Probe> {
   // Every container of the service, stopped ones too, and at least as many as ran before the update; a one-off (`docker compose
   // run`, label com.docker.compose.oneoff=True) is not one of them.
   const ps = await run(["docker", "compose", "ps", "-a", "-q", name], left());
@@ -531,9 +549,10 @@ async function probe(chk: ServiceCheck, name: string, replicas: number, run: Run
     status.push(st);
     health.push(h);
   }
+  // An unhealthy replica is final, whatever the others are doing.
+  if (health.includes("unhealthy")) return { ok: false, why: "unhealthy", final: true };
   if (status.length < Math.max(1, replicas)) return few(status.length);
   if (status.some((st) => st !== "running")) return { ok: false, why: `not running: ${[...new Set(status.filter((st) => st !== "running"))].join(", ")}` };
-  if (health.includes("unhealthy")) return { ok: false, why: "unhealthy", final: true };
   if (health.includes("none")) return { ok: false, why: "no healthcheck", final: true };
   return health.every((h) => h === "healthy") ? { ok: true } : { ok: false, why: `not healthy: ${[...new Set(health)].join(", ")}` };
 }
