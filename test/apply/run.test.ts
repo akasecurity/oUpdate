@@ -936,15 +936,26 @@ describe("slice 7 review", () => {
     answers["docker compose exec -T web /bin/app selftest"] = { rc: 1, out: "" };
     const r = await run({ answers }, { cfg });
     expect(r.rc).toBe(1);
-    expect(JSON.parse(r.files.get("/state.test/compose-checks.json")!)).toEqual({ web: { was, pulled: now, check: "failed: exit 1" } });
+    expect(JSON.parse(r.files.get("/state.test/compose-checks.json")!)).toEqual({ web: { was, pulled: now, image: now, replicas: 1, check: "failed: exit 1" } });
     // The next run: the service runs the image that failed (here `was`, as composeAnswers starts there).
     const next = composeAnswers(0);
     next.answers["docker compose exec -T web /bin/app selftest"] = { rc: 1, out: "" };
-    const before = JSON.stringify({ web: { was: now, pulled: next.was, check: "failed: exit 1" } });
+    const before = JSON.stringify({ web: { was: now, pulled: next.was, image: next.was, replicas: 1, check: "failed: exit 1" } });
     const r2 = await run({ answers: next.answers, files: { "/state.test/compose-checks.json": before } }, { cfg });
-    expect(r2.summary.at(-1)).toBe(`  containers: FAILED: service web still runs ${next.was}, which failed its check: exit 1, was ${now}`);
+    expect(r2.summary.at(-1)).toBe(`  containers: FAILED: service web still runs ${next.was}, which failed its check: exit 1`);
     expect(r2.calls.filter((c) => /^docker compose (pull|up)\b/.test(c))).toEqual([]);
     expect(r2.rc).toBe(1);
+  });
+  test("compose step: a corrupt compose-checks.json is rc 1 and a compose-state failed token, and is left as it was", async () => {
+    // Fails on: stateFailed in the rc and failed tokens of finishRun (run-steps.ts): an unread state read as none, rc 0.
+    const svc = { policy: "auto" as const, check: { kind: "exec" as const, argv: ["/bin/app", "selftest"], timeoutMs: 1000 }, rollback: false };
+    const cfg = { containers: { ...composeCfg.containers, services: { web: svc } } };
+    const { answers } = composeAnswers(0);
+    answers["docker compose exec -T web /bin/app selftest"] = { rc: 0, out: "" };
+    const r = await run({ answers, files: { "/state.test/compose-checks.json": "{not json" } }, { cfg });
+    expect(r.rc).toBe(1);
+    expect(JSON.parse(r.files.get("/state.test/last-run.json")!).failed).toEqual(["compose-state"]);
+    expect(r.files.get("/state.test/compose-checks.json")).toBe("{not json");
   });
   test("compose step: a dry run pulls and starts nothing", async () => {
     const { answers } = composeAnswers(0);

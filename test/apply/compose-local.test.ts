@@ -1,6 +1,7 @@
 // The compose step of the host flow: per-service policy over a local docker (compose-local.ts).
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { composeStep, type FailedCheck, type ServiceConfig } from "../../src/apply/compose-local.ts";
+import { composeChecksStore, composeStep, type FailedCheck, type FailedCheckStore, type ServiceConfig } from "../../src/apply/compose-local.ts";
+import type { ApplyFs } from "../../src/apply/fs.ts";
 import type { Exec } from "../../src/apply/exec.ts";
 import { ReviewerError, type Reviewer } from "../../src/review.ts";
 
@@ -29,9 +30,10 @@ const IMAGES: Record<string, Img> = {
  * checks: the answer to a check probe (curl, compose exec, a health read), given the image the probed container runs (a health
  * read: that container; else the service's first) and that container's id. probeMs: how long each probe takes on the fake clock.
  * exited: how many of the service's last containers exit after the first up (`ps -q` no longer lists them; `ps -a -q` does).
- * rollbackRuns: what a second up (the rollback) starts instead of the re-tagged image.
+ * rollbackRuns: what a second up (the rollback) starts instead of the re-tagged image; a second up also restarts exited containers.
+ * removed: how many of the service's last containers the first up removes (not listed by `ps -a -q` either).
  */
-function fake(o: { compose?: number; running?: Record<string, string[]>; pulled?: string; pull?: number; up?: number; upTimeout?: boolean; stopping?: boolean; upRuns?: string; timeout?: string; images?: Record<string, Img>; checks?: (line: string, runs: string | undefined, cid: string) => { rc: number; out: string; timedOut?: boolean }; tag?: number; rollbackUp?: number; rollbackRuns?: string; probeMs?: number; exited?: number } = {}) {
+function fake(o: { compose?: number; running?: Record<string, string[]>; pulled?: string; pull?: number; up?: number; upTimeout?: boolean; stopping?: boolean; upRuns?: string; timeout?: string; images?: Record<string, Img>; checks?: (line: string, runs: string | undefined, cid: string) => { rc: number; out: string; timedOut?: boolean }; tag?: number; rollbackUp?: number; rollbackRuns?: string; probeMs?: number; exited?: number; removed?: number } = {}) {
   const time = { t: 0 };
   const exited = new Set<string>();
   const calls: string[] = [];
@@ -92,6 +94,8 @@ function fake(o: { compose?: number; running?: Record<string, string[]>; pulled?
       // A started service runs what up chose: the pulled image, or (upRuns) another one fetched at up time.
       for (const cid of bySvc.get(m[1]!) ?? []) containers.set(cid, (ups > 1 ? o.rollbackRuns : undefined) ?? o.upRuns ?? tagged ?? o.pulled ?? NEW);
       if (ups === 1 && o.exited) for (const cid of (bySvc.get(m[1]!) ?? []).slice(-o.exited)) exited.add(cid);
+      if (ups === 1 && o.removed) bySvc.set(m[1]!, (bySvc.get(m[1]!) ?? []).slice(0, -o.removed));
+      if (ups > 1) exited.clear();
       return ok("");
     }
     return { rc: 127, out: "", err: "unexpected" };
@@ -117,13 +121,13 @@ const memStore = (data: Record<string, FailedCheck> = {}) => ({ data, load: asyn
   for (const k of Object.keys(data)) delete data[k];
   Object.assign(data, m);
 } });
-const step = (f: ReturnType<typeof fake>, services: Record<string, ServiceConfig> | undefined, o: { answer?: string | Error; dryRun?: boolean; isStopping?: () => boolean; store?: ReturnType<typeof memStore> } = {}) => {
+const step = (f: ReturnType<typeof fake>, services: Record<string, ServiceConfig> | undefined, o: { answer?: string | Error; dryRun?: boolean; isStopping?: () => boolean; store?: FailedCheckStore & { data?: Record<string, FailedCheck> }; frozen?: boolean } = {}) => {
   const rv = reviewer(o.answer ?? "APPROVE\nno attack indicators found");
   const sleeps: number[] = [];
   // The fake clock: a sleep moves it, as does each probe (fake's probeMs).
   const sleep = async (ms: number) => {
     sleeps.push(ms);
-    f.time.t += ms;
+    if (!o.frozen) f.time.t += ms;
   };
   return composeStep({ composeDir: DIR, ...(services ? { services } : {}) }, f.x, rv.r, { dryRun: o.dryRun ?? false, now: NOW, sleep, clock: () => f.time.t, failedChecks: o.store ?? memStore(), ...(o.isStopping ? { isStopping: o.isStopping } : {}) }).then((res) => ({ res, prompts: rv.prompts, sleeps }));
 };
@@ -375,11 +379,11 @@ describe("composeStep", () => {
       const store = memStore();
       const first = await step(fake({ checks: oldOnly }), http({ rollback: false }), { store });
       expect(first.res?.failed).toEqual(["web"]);
-      expect(store.data).toEqual({ web: { was: OLD, pulled: NEW, check: "failed: http status 503" } });
+      expect(store.data).toEqual({ web: { was: OLD, pulled: NEW, image: NEW, replicas: 1, check: "failed: http status 503" } });
       const f = fake({ running: { web: [NEW], db: [OLD] }, checks: oldOnly });
       const { res } = await step(f, http({ rollback: false }), { store });
       expect(res?.failed).toEqual(["web"]);
-      expect(res?.parts).toEqual([`FAILED: service web still runs ${NEW}, which failed its check: http status 503, was ${OLD}`]);
+      expect(res?.parts).toEqual([`FAILED: service web still runs ${NEW}, which failed its check: http status 503`]);
       expect(res?.checks).toEqual([{ service: "web", was: OLD, pulled: NEW, check: "failed: http status 503" }]);
       expect(changes(f.calls)).toEqual([]);
       // Once it passes, the record goes and the service is handled as usual.
@@ -418,7 +422,7 @@ describe("composeStep", () => {
       expect(f.calls.some((c) => c.startsWith("docker tag "))).toBe(false);
       expect(res?.failed).toEqual(["web"]);
       expect(res?.parts).toEqual([`FAILED: service web check not finished, run stopping, runs ${NEW}, was ${OLD}`]);
-      expect(store.data.web).toEqual({ was: OLD, pulled: NEW, check: "failed: run stopping" });
+      expect(store.data.web).toEqual({ was: OLD, pulled: NEW, image: NEW, replicas: 1, check: "failed: run stopping" });
     });
     test("a rollback whose up starts an image other than the old one is a failure", async () => {
       // Fails on: the after-rollback image check in composeStep (compose-local.ts): flip `img !== old` and this goes green-on-wrong.
@@ -426,6 +430,108 @@ describe("composeStep", () => {
       const { res } = await step(f, http({ timeoutMs: 2000 }));
       expect(res?.failed).toEqual(["web"]);
       expect(res?.parts).toEqual([`FAILED: service web check failed: http status 503, rollback runs ${OTHER}, was ${OLD}, pulled ${NEW}`]);
+    });
+  });
+  describe("post-update check: review round 2", () => {
+    const HEALTH = "http://localhost:8080/health";
+    const http = (o: { rollback?: boolean; timeoutMs?: number } = {}): Record<string, ServiceConfig> => ({
+      web: { policy: "auto", check: { kind: "http", url: HEALTH, status: 200, timeoutMs: o.timeoutMs ?? 2000 }, rollback: o.rollback ?? true },
+    });
+    const oldOnly = (_l: string, runs: string | undefined) => ({ rc: 0, out: runs === OLD ? "200" : "503" });
+    const kept = (image: string, o: Partial<FailedCheck> = {}): FailedCheck => ({ was: OLD, pulled: NEW, image, replicas: 1, check: "failed: http status 503", ...o });
+    test("a failed-check state that cannot be read is a FAILED part, and the state is not written over", async () => {
+      // Fails on: the load catch in composeStep (compose-local.ts): it logged and went on with no state, rc 0.
+      let saved = 0;
+      const store: FailedCheckStore = { load: async () => { throw new Error("not JSON"); }, save: async () => void saved++ };
+      const { res } = await step(fake({ checks: oldOnly }), http({ rollback: false }), { store });
+      expect(res?.stateFailed).toBe(true);
+      expect(res?.parts[0]).toBe("FAILED: compose failed-check state could not be read: not JSON");
+      expect(saved).toBe(0);
+    });
+    test("a failed-check state that cannot be written is a FAILED part", async () => {
+      // Fails on: the save catch in composeStep (compose-local.ts): it was a WARNING log line only.
+      const store: FailedCheckStore = { load: async () => ({}), save: async () => { throw new Error("disk full"); } };
+      const { res } = await step(fake({ checks: oldOnly }), http({ rollback: false }), { store });
+      expect(res?.stateFailed).toBe(true);
+      expect(res?.parts).toContain("FAILED: compose failed-check state could not be written: disk full");
+    });
+    test("composeChecksStore: a missing file is no state; a corrupt or unreadable one, or a bad entry, throws", async () => {
+      // Fails on: readFile in composeChecksStore (compose-local.ts): an unreadable file read as undefined, so as no state.
+      const fsOf = (read: (p: string) => Promise<string | undefined>) => ({ readFile: async () => undefined, readState: read, writeFile: async () => {} }) as unknown as ApplyFs;
+      expect(await composeChecksStore(fsOf(async () => undefined), "/state.test").load()).toEqual({});
+      await expect(composeChecksStore(fsOf(async () => "{not json"), "/state.test").load()).rejects.toThrow();
+      await expect(composeChecksStore(fsOf(async () => { throw new Error("EACCES"); }), "/state.test").load()).rejects.toThrow("EACCES");
+      await expect(composeChecksStore(fsOf(async () => JSON.stringify({ web: { was: OLD } })), "/state.test").load()).rejects.toThrow("web");
+      const ok = JSON.stringify({ web: kept(NEW) });
+      expect(await composeChecksStore(fsOf(async () => ok), "/state.test").load()).toEqual({ web: kept(NEW) });
+    });
+    test("a new container that exits before the image read is a failed checked update: rolled back", async () => {
+      // Fails on: the after-up image check in composeStep (compose-local.ts): no running container skipped the check and the rollback.
+      const f = fake({ checks: oldOnly, exited: 1 });
+      const { res } = await step(f, http());
+      expect(res?.checks).toEqual([{ service: "web", was: OLD, pulled: NEW, check: "failed: not running after up -d", rollback: "passed" }]);
+      expect(res?.parts).toEqual([`flag: ROLLED BACK service web, check failed: not running after up -d, runs ${OLD} again, pulled ${NEW}`]);
+    });
+    test("a kept failure is consulted before the HELD checks: a failed service that then stopped stays FAILED", async () => {
+      // Fails on: the running.size test in composeStep (compose-local.ts): it held the service before reading the kept failure, rc 0.
+      const store = memStore({ web: kept(NEW) });
+      const f = fake({ running: { web: [], db: [OLD] }, checks: oldOnly });
+      const { res } = await step(f, http(), { store });
+      expect(res?.failed).toEqual(["web"]);
+      expect(res?.parts).toEqual([`FAILED: service web failed its check on ${NEW} and now runs no container`]);
+      expect(store.data.web).toEqual(kept(NEW));
+      expect(changes(f.calls)).toEqual([]);
+    });
+    test("a rollback whose re-check fails keeps the restored image as failed", async () => {
+      // Fails on: the failed re-check branch in composeStep (compose-local.ts): nothing was kept, so the next run read up to date.
+      const store = memStore();
+      await step(fake({ checks: () => ({ rc: 0, out: "503" }) }), http(), { store });
+      expect(store.data.web).toEqual(kept(OLD));
+      const g = fake({ checks: () => ({ rc: 0, out: "503" }), pulled: OLD });
+      const { res } = await step(g, http(), { store });
+      expect(res?.parts).toEqual([`FAILED: service web still runs ${OLD}, which failed its check: http status 503`]);
+    });
+    test("a rollback that fails keeps what runs: the pulled image after a failed re-tag", async () => {
+      // Fails on: the keep in fail() in composeStep (compose-local.ts).
+      const store = memStore();
+      await step(fake({ checks: oldOnly, tag: 1 }), http(), { store });
+      expect(store.data.web).toEqual(kept(NEW));
+    });
+    test("the kept replica count stands until recovery: one of two replicas left does not clear the failure", async () => {
+      // Fails on: the replica count of the re-check in composeStep (compose-local.ts): it took the containers running now.
+      const healthy = () => ({ rc: 0, out: "running healthy" });
+      const store = memStore({ web: kept(NEW, { replicas: 2, check: "failed: unhealthy" }) });
+      const f = fake({ running: { web: [NEW], db: [OLD] }, checks: healthy });
+      const { res } = await step(f, { web: { policy: "auto", check: { kind: "healthy", timeoutMs: 2000 }, rollback: true } }, { store });
+      expect(res?.checks?.[0]?.check).toBe("failed: 1 of 2 containers");
+      expect(store.data.web?.replicas).toBe(2);
+    });
+    test("the replica floor: an update that leaves fewer containers than ran before fails a healthy check", async () => {
+      const f = fake({ running: { web: [OLD, OLD], db: [OLD] }, removed: 1, checks: () => ({ rc: 0, out: "running healthy" }) });
+      const { res } = await step(f, { web: { policy: "auto", check: { kind: "healthy", timeoutMs: 2000 }, rollback: false } });
+      expect(res?.checks?.[0]?.check).toBe("failed: 1 of 2 containers");
+    });
+    test("a kept failure for an image the service no longer runs is cleared, and the service is handled as usual", async () => {
+      const store = memStore({ web: kept(OTHER) });
+      const { res } = await step(fake({ checks: () => ({ rc: 0, out: "200" }) }), http(), { store });
+      expect(res?.parts).toEqual([`updated service web (${A}), check passed`]);
+      expect(store.data).toEqual({});
+    });
+    test("the try cap holds when the clock does not move", async () => {
+      // Fails on: `cap` in runCheck (compose-local.ts): with a clock that never moves, only the cap ends the tries.
+      const f = fake({ checks: () => ({ rc: 0, out: "503" }) });
+      await step(f, http({ timeoutMs: 6000, rollback: false }), { frozen: true });
+      expect(f.calls.filter((c) => c.startsWith("curl "))).toHaveLength(4);
+    });
+    test("a probe that ends past the deadline does not pass, and a health read shares one deadline", async () => {
+      // Fails on: the deadline test after a probe in runCheck (compose-local.ts): a late answer was taken as passed.
+      const f = fake({ checks: () => ({ rc: 0, out: "200" }), probeMs: 3000 });
+      const { res } = await step(f, http({ timeoutMs: 2000, rollback: false }));
+      expect(res?.checks?.[0]?.check).toBe("failed: timed out");
+      // Health: ps, then one inspect per container, each given what is left of the same deadline (the fake's inspects take 1.1 s each).
+      const g = fake({ running: { web: [OLD, OLD], db: [OLD] }, checks: () => ({ rc: 0, out: "running healthy" }), probeMs: 1100 });
+      const r2 = await step(g, { web: { policy: "auto", check: { kind: "healthy", timeoutMs: 2000 }, rollback: false } });
+      expect(r2.res?.checks?.[0]?.check).toBe("failed: timed out");
     });
   });
   test("no compose, or a read that times out: one flagged skip, nothing changed", async () => {
