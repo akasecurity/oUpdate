@@ -769,7 +769,18 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     }
     return { kind: "failed", line: `FAILED: ${shown(q.label)} not healthy after restart (${why}) — ${rollback(q, plist)}` };
   };
-  return { job, markFailed, derive };
+  /**
+   * A job another step restarted this run (the restart step's kickstart onto the upgraded keg): not restarted again, but held to the same check as after
+   * the waiter's own restart (health: a pid other than the job's queued one, running, the health URL, no keg but `expect` mapped). Not healthy is a
+   * failed job, marked failed, as after its own restart.
+   */
+  const restarted = async (queued: QueuedOwner): Promise<OwnerJobResult> => {
+    const q = derive(queued);
+    if (!q) return { kind: "skipped", line: `not tried: ${shown(queued.label)} (no longer in staleOwners)` };
+    const r = await finish(q, await health(q, q.pid), (await print(q.target))?.path);
+    return r.kind === "restarted" ? { ...r, line: `${shown(q.label)} restarted this run after the upgrade, healthy — not restarted again` } : r;
+  };
+  return { job, markFailed, derive, restarted };
 }
 
 async function workQueue(env: OwnerWaiterEnv, o: OwnerWaiterOptions): Promise<number> {
