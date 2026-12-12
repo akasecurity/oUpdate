@@ -419,11 +419,16 @@ export async function releaseChecksSection(rt: RunCtx) {
             p.owners = all;
             await savePending(rcEnv, p);
           }
+          // A daemon this run's restart step already restarted after the upgrade (not busy then: restart-gate.ts) runs the new keg: it is not restarted, or
+          // the busy gate asked, a second time onto the same version. Whether a process is left on a keg it must leave is still the pre-check gate's to see.
+          const again = phase === "new" ? jobs.filter((q) => restartOpts.restartedTargets?.has(q.target)) : [];
+          const fresh = jobs.filter((q) => !again.includes(q));
+          for (const q of again) log.push(`  release check owner: ${q.label} restarted this run after the upgrade — not restarted again`);
           // The formula's helper (step 2's, or the restored phase's own) is still running as root: an owner restart now would race it.
           const running = helperHeld();
           const o = running !== undefined
             ? { kind: "failed" as const, note: `owner restarts not made: a root restart process (pid ${running}) is still running` }
-            : await ownerJobs(rt, jobs, phase);
+            : await ownerJobs(rt, fresh, phase);
           if ("running" in o && o.running !== undefined && o.argv) {
             // Kept for the run: no `after`, no other restart of the owners this argv covers, and no owner waiter beside it (the key is no package name).
             restartOpts.helperRunning?.set(ownerArgvKey(o.argv), o.running);
