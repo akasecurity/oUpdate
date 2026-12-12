@@ -11,7 +11,7 @@ import type { AppBundle } from "./appbundle.ts";
 import { RESTART_ARGV_MAX, type StaleOwner } from "./owner-waiter.ts";
 import { DEFAULT_CANARY_ORDER, DEFAULT_RISKY_KEEP_PREVIOUS, verifyPeers } from "./tailscale-sweep.ts";
 import { DEFAULT_STALE_IMAGE_DAYS, type ContainersConfig } from "./containers.ts";
-import { IMAGE_DIGEST, SERVICE_NAME, type ServiceConfig } from "./compose-local.ts";
+import { DEFAULT_CHECK_TIMEOUT_MS, IMAGE_DIGEST, SERVICE_NAME, type ServiceCheck, type ServiceConfig } from "./compose-local.ts";
 import { DEFAULT_FRESHNESS, type FreshnessConfig } from "./freshness.ts";
 import type { ClaudePluginsConfig } from "./claude-plugins.ts";
 import { parseFirewallAllow, type FirewallAllow } from "./firewall.ts";
@@ -153,6 +153,7 @@ export interface ApplyConfig {
   /**
    * The containers lane of the summary (containers.ts): a compose project whose images older than staleImageDays are named STALE. Report-only.
    * `services` gives a service a policy (compose-local.ts): auto (pulled, reviewed, started), pinned (never moves), report (the default).
+   * An auto service may have a `check` run after its update, and `rollback` (on by default with a check) to the image it ran before when the check fails.
    * An unknown key is an error. Absent: no lane.
    */
   containers?: ContainersConfig;
@@ -552,13 +553,17 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
         const nw = `${sw}[${JSON.stringify(name)}]`;
         if (!SERVICE_NAME.test(name)) throw new Error(`${nw}: not a compose service name`);
         if (!isObj(v)) throw new Error(`${nw} must be an object`);
-        for (const k of Object.keys(v)) if (k !== "policy" && k !== "pin") throw new Error(`${nw}: unknown key ${k}`);
+        for (const k of Object.keys(v)) if (!["policy", "pin", "check", "rollback"].includes(k)) throw new Error(`${nw}: unknown key ${k}`);
         if (v.policy !== "auto" && v.policy !== "report" && v.policy !== "pinned") throw new Error(`${nw}.policy must be auto, report or pinned`);
         if (v.pin !== undefined) {
           if (v.policy !== "pinned") throw new Error(`${nw}.pin is only for policy pinned`);
           if (typeof v.pin !== "string" || !IMAGE_DIGEST.test(v.pin)) throw new Error(`${nw}.pin must be an image digest sha256:<64 hex>`);
         }
-        services[name] = { policy: v.policy, ...(v.pin !== undefined ? { pin: v.pin as string } : {}) };
+        const check = v.check === undefined ? undefined : serviceCheck(v.check, `${nw}.check`);
+        if (check && v.policy !== "auto") throw new Error(`${nw}.check is only for policy auto`);
+        if (v.rollback !== undefined && typeof v.rollback !== "boolean") throw new Error(`${nw}.rollback must be true or false`);
+        if (v.rollback !== undefined && !check) throw new Error(`${nw}.rollback needs a check`);
+        services[name] = { policy: v.policy, ...(v.pin !== undefined ? { pin: v.pin as string } : {}), ...(check ? { check, rollback: (v.rollback as boolean | undefined) ?? true } : {}) };
       }
     }
     containers = { composeDir, staleImageDays: (c.staleImageDays as number | undefined) ?? DEFAULT_STALE_IMAGE_DAYS, ...(services ? { services } : {}) };
@@ -668,4 +673,30 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     firewallAllow: parseFirewallAllow(a.firewallAllow, `${w}.firewallAllow`),
     caps,
   };
+}
+
+/** containers.services.<name>.check: exactly one of http ({url, status?}), exec (an argv run in the service) or healthy (true), and timeoutMs. */
+function serviceCheck(v: unknown, w: string): ServiceCheck {
+  if (!isObj(v)) throw new Error(`${w} must be an object`);
+  for (const k of Object.keys(v)) if (!["http", "exec", "healthy", "timeoutMs"].includes(k)) throw new Error(`${w}: unknown key ${k}`);
+  const kinds = (["http", "exec", "healthy"] as const).filter((k) => v[k] !== undefined);
+  if (kinds.length !== 1) throw new Error(`${w} must have exactly one of http, exec, healthy`);
+  const t = v.timeoutMs;
+  if (t !== undefined && (typeof t !== "number" || !Number.isInteger(t) || t < 1000 || t > 600_000)) throw new Error(`${w}.timeoutMs must be an integer 1000-600000`);
+  const timeoutMs = (t as number | undefined) ?? DEFAULT_CHECK_TIMEOUT_MS;
+  if (v.http !== undefined) {
+    const h = v.http;
+    if (!isObj(h)) throw new Error(`${w}.http must be an object`);
+    for (const k of Object.keys(h)) if (k !== "url" && k !== "status") throw new Error(`${w}.http: unknown key ${k}`);
+    if (typeof h.url !== "string" || !/^https?:\/\/[^\s]+$/.test(h.url)) throw new Error(`${w}.http.url must be an http:// or https:// URL`);
+    if (h.status !== undefined && (typeof h.status !== "number" || !Number.isInteger(h.status) || h.status < 100 || h.status > 599)) throw new Error(`${w}.http.status must be an HTTP status 100-599`);
+    return { kind: "http", url: h.url, status: (h.status as number | undefined) ?? 200, timeoutMs };
+  }
+  if (v.exec !== undefined) {
+    const e = v.exec;
+    if (!Array.isArray(e) || !e.length || !e.every((x) => typeof x === "string" && x !== "")) throw new Error(`${w}.exec must be a non-empty array of non-empty strings`);
+    return { kind: "exec", argv: [...(e as string[])], timeoutMs };
+  }
+  if (v.healthy !== true) throw new Error(`${w}.healthy must be true`);
+  return { kind: "healthy", timeoutMs };
 }

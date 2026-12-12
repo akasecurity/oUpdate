@@ -4,7 +4,7 @@
 import { basename, dirname, join } from "node:path";
 import { groupAlive, isStopping as execStopping, LOG_ONLY } from "./exec.ts";
 import { containersLane } from "./containers.ts";
-import { composeStep } from "./compose-local.ts";
+import { composeChecksStore, composeStep } from "./compose-local.ts";
 import { claudePluginsLane, type PluginLaneResult } from "./claude-plugins.ts";
 import { chunkedReview } from "./chunked.ts";
 import { staleKegCheck } from "./kegs.ts";
@@ -19,6 +19,9 @@ import { findCheck, loadPending, ownerPendingOf, pendingText, savePending } from
 import { handoff } from "./waiter.ts";
 import { assembleBrew } from "./run-brew.ts";
 import { PhaseTimeout, last, uniq, type ApplyResult, type RunCtx } from "./run-ctx.ts";
+
+/** The failed token of a compose failed-check state that could not be read or written; a service token is compose:<name>. */
+const STATE_TOKEN = "compose-state";
 
 /** An owner restart still ahead of a record: the one predicate of the early take, the removed-record lock term and the held owners. */
 const aheadOf = (p: Parameters<typeof ownerPendingOf>[0]) => ownerPendingOf(p) && !p.restoredOwnerRestarted;
@@ -383,11 +386,12 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   const mas = MAS_NOT_CHECKED;
   // From the structured failures, never from the status text: a hold reason quoted there may contain the word FAILED or ERROR.
   const ccFailed = !!ccPart?.startsWith("claude-code: FAILED");
-  // The compose step (compose-local.ts), before the age lane so the lane reads the images it left: only a failed up -d after a pull
-  // changes rc; a stop leaves it out.
-  const compose = cfg.containers && !opts.isStopping?.() ? await composeStep(cfg.containers, rt.x, rt.r, { dryRun, now, reviewBudgetMs: cfg.reviewBudgetMs }) : undefined;
+  // The compose step (compose-local.ts), before the age lane so the lane reads the images it left: a FAILED part (a failed or
+  // unchecked update, a failed check, the failed-check state) changes rc; a stop leaves it out.
+  const compose = cfg.containers && !opts.isStopping?.() ? await composeStep(cfg.containers, rt.x, rt.r, { dryRun, now, reviewBudgetMs: cfg.reviewBudgetMs, isStopping: () => !!opts.isStopping?.() || execStopping(), failedChecks: composeChecksStore(rt.fs, rt.cfg.stateDir) }) : undefined;
   if (compose) log.push(...compose.lines.map((l) => `  ${l}`));
-  const composeFailed = compose?.failed ?? [];
+  // A failed-check state that could not be read or written fails the step too (compose-state).
+  const composeFailed = [...(compose?.failed ?? []), ...(compose?.stateFailed ? [STATE_TOKEN] : [])];
   const rc: 0 | 1 = b.failed.length || npmFailed.length || npmRun.failed.length || npmRun.errored || bunRun?.failed.length || bunRun?.errored || ccFailed || composeFailed.length || plugins?.failed.length ? 1 : 0;
   // The age lane is read-only and report-only: it never changes rc, and a stop leaves it out.
   const age = cfg.containers && !opts.isStopping?.() ? await containersLane(cfg.containers, rt.x, now) : undefined;
@@ -419,10 +423,11 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
     fs: rt.fs, stateDir: rt.cfg.stateDir, dryRun, log,
     run: {
       host, pid: process.pid, started: isoZone(rt.now), ended: isoZone(new Date()), rc: opts.cliRc?.() ?? rc, stopped: stoppedRun,
-      failed: uniq([...b.failed.map((t, i) => b.timeoutAt.brew.get(i) ?? t), ...npmTokens, ...(ccFailed ? ["claude-code"] : []), ...composeFailed.map((n) => `compose:${n}`), ...(plugins?.failed ?? [])]),
+      failed: uniq([...b.failed.map((t, i) => b.timeoutAt.brew.get(i) ?? t), ...npmTokens, ...(ccFailed ? ["claude-code"] : []), ...composeFailed.map((n) => (n === STATE_TOKEN ? n : `compose:${n}`)), ...(plugins?.failed ?? [])]),
       upgraded: [...b.upgraded, ...b.casksUp, ...b.appUpgraded, ...npmRun.upgraded, ...(bunRun?.upgraded ?? []), ...(plugins?.updated ?? []).map((u) => u.name)],
       held: uniq([...heldNames, ...(plugins?.held ?? [])]),
       linkage: b.linkageNote, log: rt.cfg.logFile ?? "",
+      ...(compose?.checks.length ? { compose: compose.checks } : {}),
       ...(fresh ? { freshness: { behind: fresh.behind.map((x) => ({ name: x.name, days: x.days, ...(x.unchecked ? { unchecked: true as const } : {}) })), daysSinceRun: fresh.sinceRun ?? null } } : {}),
     },
   });
