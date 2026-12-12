@@ -6,8 +6,9 @@
 // APPROVE with no pre-gate hit runs `docker compose up -d --no-deps --pull never <service>` (never a second pull: a
 // `pull_policy: always` in the compose file would otherwise fetch a tag pushed after the review). Anything short of that
 // holds the service (pulled, not started), as does a run that is stopping by the time of the up. A dry run pulls and starts
-// nothing. A failure (rc 1) is a failed `up -d` after a pull, or a service whose containers after the up do not all run the
-// reviewed image: the service may be down or unreviewed, so the lane names the image it ran and the one pulled.
+// nothing. With no check, a failure (rc 1) is a failed `up -d` after a pull, or a service whose containers after the up do not all
+// run the reviewed image: the service may be down or unreviewed, so the lane names the image it ran and the one pulled. With a
+// check, either is a failed check (below): ROLLED BACK at rc 0 when the rollback's re-check passes, else a failure.
 //
 // An auto service may have a check (`check`), run after its update: an http status, an argv run in the service
 // (`docker compose exec -T`), or every container (stopped ones too, at least as many as ran before) running and healthy.
@@ -111,7 +112,7 @@ const UP_TIMEOUT_MS = 5 * 60_000;
 export interface ComposeStepResult {
   /** The lane's parts, flags and failures first. */
   parts: string[];
-  /** Services whose `up -d` failed after a pull, or that do not run the reviewed image after it. */
+  /** Services that failed: an unchecked update whose `up -d` failed or that does not run the reviewed image after it, a failed check not rolled back to a passing re-check, or a service kept as failed. */
   failed: string[];
   /** The step's log lines. */
   lines: string[];
@@ -195,6 +196,10 @@ export async function composeStep(
   };
   const shown = (r: { imgs: string[]; err?: string }) => r.err ?? (r.imgs.length ? [...new Set(r.imgs)].join(", ") : "no container");
   const up = (name: string) => exec(["docker", "compose", "up", "-d", "--no-deps", "--pull", "never", name], { cwd: c.composeDir, soft: true, timeoutMs: UP_TIMEOUT_MS });
+  // A service's kept failure, unless it is an auto service with no check (that clears it).
+  const keptOf = (name: string, s: ServiceConfig) => (s.policy === "auto" && !s.check ? undefined : kept[name]);
+  // A kept failure no longer applies once the service runs neither the image that failed nor the pulled one.
+  const onKept = (prior: FailedCheck, running: Set<string>) => running.has(prior.image) || running.has(prior.pulled);
   const check = (name: string, chk: ServiceCheck, replicas: number) => runCheck(chk, name, replicas, { run: (argv, timeoutMs) => exec(argv, { cwd: c.composeDir, soft: true, timeoutMs }), sleep, clock, stopping });
   try {
     if ((await x(["docker", "compose", "version"])).rc !== 0) throw new Skip("no compose");
@@ -209,7 +214,11 @@ export async function composeStep(
     for (const [name, s] of listed.sort(([a], [b]) => a.localeCompare(b))) {
       const svc = services[name];
       if (!svc) {
-        flags.push(`flag: service ${name} is not in the compose project`);
+        const k = keptOf(name, s);
+        if (k) {
+          failed.push(name);
+          failures.push(`FAILED: service ${name} failed its check on ${k.image} and is not in the compose project`);
+        } else flags.push(`flag: service ${name} is not in the compose project`);
         continue;
       }
       // The image ids of the service's running containers.
@@ -222,6 +231,13 @@ export async function composeStep(
         running.add(img);
       }
       if (s.policy === "pinned") {
+        const k = keptOf(name, s);
+        if (k && onKept(k, running)) {
+          failed.push(name);
+          failures.push(`FAILED: service ${name} failed its check on ${k.image} and is pinned to an image it failed on`);
+          continue;
+        }
+        if (k) keep(name, undefined);
         const [img] = running;
         if (!s.pin || !img) flags.push(`flag: PINNED service ${name}, will not update`);
         else {
@@ -239,10 +255,10 @@ export async function composeStep(
         failed.push(name);
         failures.push(`FAILED: service ${name} failed its check on ${prior.image} and now runs ${running.size ? [...running].join(", ") : "no container"}`);
         continue;
-      } else if (prior && !running.has(prior.image)) keep(name, undefined);
+      } else if (prior && !onKept(prior, running)) keep(name, undefined);
       else if (prior && s.check) {
         if (o.dryRun) {
-          notes.push(`dry run: service ${name} still runs ${prior.image}, which failed its check`);
+          notes.push(`dry run: service ${name} still runs ${[...running][0]}, which failed its check`);
           continue;
         }
         const result = await check(name, s.check, Math.max(prior.replicas, ps.length));
@@ -251,7 +267,7 @@ export async function composeStep(
         if (result !== "passed") {
           keep(name, { ...prior, check: result });
           failed.push(name);
-          failures.push(`FAILED: service ${name} still runs ${prior.image}, which failed its check: ${result.slice("failed: ".length)}`);
+          failures.push(`FAILED: service ${name} still runs ${[...running][0]}, which failed its check: ${result.slice("failed: ".length)}`);
           continue;
         }
         keep(name, undefined);
@@ -370,8 +386,11 @@ export async function composeStep(
         continue;
       }
       // Rollback: the old image id back under the reference, started with no pull, then checked again.
-      const fail = (step: string, runs: string = pulled) => {
-        // The service may still run the image that failed: kept, so the next run does not take it as up to date.
+      const fail = async (step: string, seen?: { imgs: string[]; err?: string }) => {
+        // What runs now is kept, so the next run checks it again instead of taking it as up to date. An answer that names no one
+        // image keeps the image the service ran before: with the pulled one, both images a failed rollback can leave are checked.
+        const now = seen ?? (await imagesOf(name));
+        const runs = !now.err && new Set(now.imgs).size === 1 && IMAGE_DIGEST.test(now.imgs[0]!) ? now.imgs[0]! : old!;
         keep(name, { was: old!, pulled, image: runs, replicas: ps.length, check: result });
         rec.rollback = `failed: ${step}`;
         failed.push(name);
@@ -380,18 +399,17 @@ export async function composeStep(
       };
       const tag = await exec(["docker", "tag", old!, ref], { cwd: c.composeDir, soft: true, timeoutMs: READ_TIMEOUT_MS });
       if (tag.rc !== 0 || tag.timedOut) {
-        fail(`re-tag ${tag.timedOut ? "timed out" : `rc ${tag.rc}`}`);
+        await fail(`re-tag ${tag.timedOut ? "timed out" : `rc ${tag.rc}`}`);
         continue;
       }
       const again = await up(name);
       if (again.rc !== 0 || again.timedOut) {
-        fail(`up -d ${again.timedOut ? "timed out" : `rc ${again.rc}`}`);
+        await fail(`up -d ${again.timedOut ? "timed out" : `rc ${again.rc}`}`);
         continue;
       }
       const back = await imagesOf(name);
       if (back.err || !back.imgs.length || back.imgs.some((img) => img !== old)) {
-        const one = !back.err && new Set(back.imgs).size === 1 && IMAGE_DIGEST.test(back.imgs[0]!) ? back.imgs[0]! : pulled;
-        fail(`runs ${shown(back)}`, one);
+        await fail(`runs ${shown(back)}`, back.err ? undefined : back);
         continue;
       }
       rec.rollback = await check(name, s.check, ps.length);
@@ -410,9 +428,10 @@ export async function composeStep(
     if (!(e instanceof Skip)) throw e;
     // A service kept as failed that this run did not reach is still failed: never a flag at rc 0.
     for (const [name, s] of listed) {
-      if (!s.check || !kept[name] || failed.includes(name)) continue;
+      const k = keptOf(name, s);
+      if (!k || failed.includes(name)) continue;
       failed.push(name);
-      failures.push(`FAILED: service ${name} failed its check on ${kept[name].image} and was not checked again: ${e.message}`);
+      failures.push(`FAILED: service ${name} failed its check on ${k.image} and was not checked again: ${e.message}`);
     }
     flags.push(`flag: compose services not checked, ${e.message}`);
     await save();
@@ -493,22 +512,26 @@ async function probe(chk: ServiceCheck, name: string, replicas: number, run: Run
     if (r.timedOut) return { ok: false, why: "timed out" };
     return r.rc === 0 ? { ok: true } : { ok: false, why: `exit ${r.rc}` };
   }
-  // Every container of the service, stopped ones too, and at least as many as ran before the update.
+  // Every container of the service, stopped ones too, and at least as many as ran before the update; a one-off (`docker compose
+  // run`, label com.docker.compose.oneoff=True) is not one of them.
   const ps = await run(["docker", "compose", "ps", "-a", "-q", name], left());
   if (ps.rc !== 0 || ps.timedOut) return { ok: false, why: "containers could not be read" };
   const ids = ps.out.split("\n").map((l) => l.trim()).filter(Boolean);
-  if (ids.length < Math.max(1, replicas)) return { ok: false, why: ids.length ? `${ids.length} of ${replicas} containers` : "no container" };
+  const few = (n: number): Probe => ({ ok: false, why: n ? `${n} of ${replicas} containers` : "no container" });
+  if (!ids.length) return few(0);
   const status: string[] = [];
   const health: string[] = [];
   for (const id of ids) {
     if (!CONTAINER_ID.test(id)) return { ok: false, why: "an unexpected container id", final: true };
     if (left() <= 0) return late;
-    const r = await run(["docker", "inspect", "--format", "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}", id], left());
+    const r = await run(["docker", "inspect", "--format", '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{index .Config.Labels "com.docker.compose.oneoff"}}', id], left());
     if (r.rc !== 0 || r.timedOut) return { ok: false, why: "health could not be read" };
-    const [st = "", h = ""] = r.out.trim().split(/\s+/);
+    const [st = "", h = "", oneoff = ""] = r.out.trim().split(/\s+/);
+    if (oneoff === "True") continue;
     status.push(st);
     health.push(h);
   }
+  if (status.length < Math.max(1, replicas)) return few(status.length);
   if (status.some((st) => st !== "running")) return { ok: false, why: `not running: ${[...new Set(status.filter((st) => st !== "running"))].join(", ")}` };
   if (health.includes("unhealthy")) return { ok: false, why: "unhealthy", final: true };
   if (health.includes("none")) return { ok: false, why: "no healthcheck", final: true };
