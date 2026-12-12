@@ -423,12 +423,11 @@ export async function releaseChecksSection(rt: RunCtx) {
           // the busy gate asked, a second time onto the same version. Whether a process is left on a keg it must leave is still the pre-check gate's to see.
           const again = phase === "new" ? jobs.filter((q) => restartOpts.restartedTargets?.has(q.target)) : [];
           const fresh = jobs.filter((q) => !again.includes(q));
-          for (const q of again) log.push(`  release check owner: ${q.label} restarted this run after the upgrade — not restarted again`);
           // The formula's helper (step 2's, or the restored phase's own) is still running as root: an owner restart now would race it.
           const running = helperHeld();
           const o = running !== undefined
             ? { kind: "failed" as const, note: `owner restarts not made: a root restart process (pid ${running}) is still running` }
-            : await ownerJobs(rt, fresh, phase);
+            : await ownerJobs(rt, fresh, phase, again);
           if ("running" in o && o.running !== undefined && o.argv) {
             // Kept for the run: no `after`, no other restart of the owners this argv covers, and no owner waiter beside it (the key is no package name).
             restartOpts.helperRunning?.set(ownerArgvKey(o.argv), o.running);
@@ -601,9 +600,10 @@ async function startDeferredWaiter(rt: RunCtx) {
 }
 
 /** A release check's owner jobs, inline, as the waiter does them: failed, busy, or ok. */
-/** The rollback's restart options: the run's, never held by the busy gate. */
-export function rollbackRestartOpts<T extends object>(o: T, into: string[]): T & { into: string[]; ungated: true } {
-  return { ...o, into, ungated: true };
+/** The rollback's restart options: the run's, never held by the busy gate, and recording none of its restarts as onto the new version. */
+export function rollbackRestartOpts<T extends object>(o: T, into: string[]): Omit<T, "restartedTargets"> & { into: string[]; ungated: true; restartedTargets: undefined } {
+  // Its restarts go back to the restored keg: none is recorded as a restart onto the new version (the owner restart's skip).
+  return { ...o, into, ungated: true, restartedTargets: undefined };
 }
 
 /** The busy gate of an owner restart: asked before the restart onto the new version, never before the rollback's (phase "restored"). */
@@ -611,9 +611,9 @@ export function ownerGate(cfg: { tailscaleBusyCheck?: string[] }, phase: "new" |
   return phase === "new" && cfg.tailscaleBusyCheck ? { busyGate: cfg.tailscaleBusyCheck } : {};
 }
 
-async function ownerJobs(rt: RunCtx, jobs: QueuedOwner[], phase: "new" | "restored"): Promise<{ kind: "ok" | "busy" | "failed"; note: string; running?: number; argv?: string[] }> {
+async function ownerJobs(rt: RunCtx, jobs: QueuedOwner[], phase: "new" | "restored", restartedNow: QueuedOwner[] = []): Promise<{ kind: "ok" | "busy" | "failed"; note: string; running?: number; argv?: string[] }> {
   const { now, r, log, clock, waiterEnv, cfg, fs, exec } = rt;
-  if (!jobs.length) return { kind: "ok", note: "" };
+  if (!jobs.length && !restartedNow.length) return { kind: "ok", note: "" };
   const env: OwnerWaiterEnv = {
     exec: waiterEnv.exec, readFile: fs.readFile, writeFile: fs.writeFile, remove: fs.remove, listDir: fs.listDir, isDir: fs.isDir,
     ...(fs.appendFile ? { appendFile: fs.appendFile } : {}),
@@ -625,6 +625,14 @@ async function ownerJobs(rt: RunCtx, jobs: QueuedOwner[], phase: "new" | "restor
   let running: number | undefined;
   let runningArgv: string[] | undefined;
   const lines: string[] = [];
+  // Restarted by this run's restart step: not restarted again, but checked as after a restart here (a daemon dead after its kickstart fails the step).
+  for (const q of restartedNow) {
+    const r = await ops.restarted(q);
+    const line = r.line ?? `${q.label} not checked`;
+    log.push(`  release check owner: ${line}`);
+    lines.push(line);
+    if (r.kind !== "restarted") kind = "failed";
+  }
   for (const q of jobs) {
     // Restarted even when an earlier run's restart of it failed: the check needs it restarted.
     const r = await ops.job(q, { ignoreFailed: true });
