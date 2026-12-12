@@ -103,7 +103,9 @@ export async function releaseChecksSection(rt: RunCtx) {
                 // Nothing is queued unless an owner restart is still ahead of the record (restartAhead, and not already restored): an ended, unchanged, restart-done or no-`to` record is
                 // dropped as main drops it, whatever the scan found. The keg of the record's holders is the live path's (`to` once rolled back, else `from`), and the version they
                 // must run is the one the restart goes to (expectedKeg: `from` once rolled back, else `to`).
-                const jobs = !restartAhead || p.restoredOwnerRestarted ? [] : cfg.staleOwners?.length && p.from && p.rack ? await requiredJobs(rt, f, join(p.rack, p.rolledBack && p.to ? p.to : p.from), expectedKeg(p), held) : held;
+                const found = !restartAhead || p.restoredOwnerRestarted ? [] : cfg.staleOwners?.length && p.from && p.rack ? await requiredJobs(rt, f, join(p.rack, p.rolledBack && p.to ? p.to : p.from), expectedKeg(p), held) : held;
+                // A rolled-back record's owners are the rollback's restart: marked, so the waiter restarts them ungated as the rollback's own restarts are.
+                const jobs = p.rolledBack ? found.map((q) => ({ ...q, rollback: true })) : found;
                 const queueFailed = jobs.length ? await writeQueue(fs, ownerDir(cfg.stateDir), jobs) : undefined;
                 // The queue is written before the pending file goes: a run that ends between the two, or a removal that fails, leaves the record (the next run writes the same entries again), and a waiter that takes an entry at once restarts the owner onto the installed keg, as this run would have done after the removal.
                 if (queueFailed !== undefined) why = `its owner restart could not be queued (${queueFailed})`;
