@@ -341,6 +341,8 @@ describe("owner waiter", () => {
     extraMaps?: Record<string, string>;
     /** Called the first time the waiter finds the queue empty (an apply run queuing right then). */
     onEmptyQueue?: () => void;
+    /** `/usr/bin/readlink <path>` answers: the link's target (a path not listed: rc 1, as for a missing link). */
+    links?: Record<string, string>;
   }
   function owEnv(s: Script = {}) {
     const calls: string[] = [];
@@ -401,6 +403,7 @@ describe("owner waiter", () => {
         if (argv.includes("-a")) return { rc: 0, out: `${LSOF_HEAD}${mine}`, err: "" };
         return { rc: 0, out: mine + Object.entries(s.others ?? {}).map(([p, k]) => maps(p, k)).join(""), err: "" };
       }
+      if (argv[0] === "/usr/bin/readlink") return s.links?.[argv[1]!] !== undefined ? { rc: 0, out: `${s.links[argv[1]!]}\n`, err: "" } : { rc: 1, out: "", err: "" };
       if (argv[0] === "/opt/svc.test/idle") return { rc: probe.length > 1 ? probe.shift()! : (probe[0] ?? 0), out: "", err: "" };
       return { rc: 99, out: "", err: `UNEXPECTED ${line}` };
     };
@@ -454,7 +457,7 @@ describe("owner waiter", () => {
     const failed = `${CELLAR}/tailscale/1.80.2`;
     const restored = `${CELLAR}/tailscale/1.78.0`;
     const job = item({ label: "sh.brew.tailscale", target: "system/sh.brew.tailscale", keg: failed, expect: restored, required: true, named: true });
-    const script = { pids: { "system/sh.brew.tailscale": ["20", "21"] as [string, string] }, kegOf: { "20": failed, "21": restored } };
+    const script = { pids: { "system/sh.brew.tailscale": ["20", "21"] as [string, string] }, kegOf: { "20": failed, "21": restored }, links: { "/brew/opt/tailscale": "../Cellar/tailscale/1.78.0" } };
     const w = owEnv(script);
     gated(w, () => 1);
     w.queue({ ...job, rollback: true });
@@ -468,6 +471,53 @@ describe("owner waiter", () => {
     await runOwnerWaiter(plain.env, { dir: Q, lsof: "/usr/sbin/lsof", idleMs: 0, busyGate: ["/x/busy"] });
     expect(plain.calls).toContain("/x/busy");
     expect(plain.outcome()).toEqual(["held: busy sh.brew.tailscale (host busy: the busy check exited 1: 1 job)"]);
+  });
+  const rollbackJob = () => {
+    const failed = `${CELLAR}/tailscale/1.80.2`;
+    const restored = `${CELLAR}/tailscale/1.78.0`;
+    const job = item({ label: "sh.brew.tailscale", target: "system/sh.brew.tailscale", keg: failed, expect: restored, rollback: true });
+    const script = { pids: { "system/sh.brew.tailscale": ["20", "21"] as [string, string] }, kegOf: { "20": failed, "21": restored } };
+    return { job, script };
+  };
+  test("a rollback's owner whose formula is no longer linked to the restored keg (a newer one installed meanwhile, or the link unreadable) is gated as usual: held on a busy host", async () => {
+    // Fails on owner-waiter.ts gate() (the rollback skip taken on the mark alone): the job was restarted ungated onto whatever keg the formula links now, not the rollback's.
+    const { job, script } = rollbackJob();
+    const cases: Record<string, string>[] = [{ "/brew/opt/tailscale": "../Cellar/tailscale/1.82.0" }, {}];
+    for (const links of cases) {
+      const w = owEnv({ ...script, links });
+      gated(w, () => 1);
+      w.queue(job);
+      await runOwnerWaiter(w.env, { dir: Q, lsof: "/usr/sbin/lsof", idleMs: 0, busyGate: ["/x/busy"] });
+      expect(w.calls).toContain("/usr/bin/readlink /brew/opt/tailscale");
+      expect(w.calls).toContain("/x/busy");
+      expect(w.calls.some((c) => c.includes("kickstart"))).toBe(false);
+      expect(w.outcome()).toEqual(["held: busy sh.brew.tailscale (host busy: the busy check exited 1: 1 job)"]);
+    }
+  });
+  test("a rollback's owner restarted ungated runs nothing slow at the gate: no extra idle sample after it (the same samples as an unmarked job with no gate set)", async () => {
+    // Fails on owner-waiter.ts gate() (`slow` of the rollback skip): an ungated rollback job took one more idle sample after a gate that ran nothing slow.
+    const { job, script } = rollbackJob();
+    const { rollback: _, ...unmarked } = job;
+    const runs: number[] = [];
+    for (const busyGate of [["/x/busy"], undefined]) {
+      const w = owEnv({ ...script, links: { "/brew/opt/tailscale": "../Cellar/tailscale/1.78.0" } });
+      gated(w, () => 1);
+      w.queue(busyGate ? job : unmarked);
+      await runOwnerWaiter(w.env, { dir: Q, lsof: "/usr/sbin/lsof", idleMs: 0, ...(busyGate ? { busyGate } : {}) });
+      expect(w.calls.filter((c) => c.includes("kickstart"))).toEqual(["sudo -n launchctl kickstart -k system/sh.brew.tailscale"]);
+      runs.push(w.calls.filter((c) => c.includes("-iTCP")).length);
+    }
+    expect(runs[0]).toBeGreaterThan(0);
+    expect(runs[0]).toBe(runs[1]!);
+  });
+  test("a queue entry whose rollback mark is not a boolean is unreadable: dropped and said, never restarted", async () => {
+    // Fails on owner-waiter.ts queuedReadable (the optBool(o.rollback) term): a damaged mark ("yes") was read as a rollback's job.
+    const { job, script } = rollbackJob();
+    const w = owEnv({ ...script, links: { "/brew/opt/tailscale": "../Cellar/tailscale/1.78.0" } });
+    w.files.set(`${Q}/queue/${encodeURIComponent(job.target)}.json`, JSON.stringify({ ...job, rollback: "yes" }));
+    await runOwnerWaiter(w.env, { dir: Q, lsof: "/usr/sbin/lsof", idleMs: 0, busyGate: ["/x/busy"] });
+    expect(w.calls.some((c) => c.includes("kickstart"))).toBe(false);
+    expect(w.outcome()).toEqual([`FAILED: unreadable queue entry ${encodeURIComponent(job.target)}.json`]);
   });
   test("a job under a custom label whose pid also runs from a tailscale keg asks the busy gate, though its queued keg is another package's", async () => {
     // Fails on owner-waiter.ts (ownership taken from q.keg alone): a supervisor queued for a dependency keg, running tailscaled, was restarted on a busy host.
