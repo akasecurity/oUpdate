@@ -39,7 +39,7 @@ const IMAGES: Record<string, Img> = {
  * second up fails. oneoffs: stopped one-off containers (compose run) of web that `ps -a -q` lists, ids starting with f.
  * probeExits: how many of the service's last containers exit during its first check probe. tms: each call's timeoutMs.
  */
-function fake(o: { compose?: number; running?: Record<string, string[]>; pulled?: string; pull?: number; up?: number; upTimeout?: boolean; stopping?: boolean; upRuns?: string; timeout?: string; images?: Record<string, Img>; checks?: (line: string, runs: string | undefined, cid: string) => { rc: number; out: string; timedOut?: boolean }; tag?: number; rollbackUp?: number; rollbackRuns?: string; probeMs?: number; exited?: number; removed?: number; afterUp?: "fail" | "timeout"; stale?: number; upRecreates?: boolean; config?: Record<string, unknown>; rollbackUpStarts?: boolean; afterRollbackUp?: boolean; oneoffs?: number; probeExits?: number } = {}) {
+function fake(o: { compose?: number; running?: Record<string, string[]>; pulled?: string; pull?: number; up?: number; upTimeout?: boolean; stopping?: boolean; upRuns?: string; timeout?: string; images?: Record<string, Img>; checks?: (line: string, runs: string | undefined, cid: string) => { rc: number; out: string; timedOut?: boolean }; tag?: number; rollbackUp?: number; rollbackRuns?: string; probeMs?: number; probeSwaps?: string; exited?: number; removed?: number; afterUp?: "fail" | "timeout"; stale?: number; upRecreates?: boolean; config?: Record<string, unknown>; rollbackUpStarts?: boolean; afterRollbackUp?: boolean; oneoffs?: number; probeExits?: number } = {}) {
   const time = { t: 0 };
   const exited = new Set<string>();
   const calls: string[] = [];
@@ -100,6 +100,8 @@ function fake(o: { compose?: number; running?: Record<string, string[]>; pulled?
       const cid = line.startsWith("docker inspect") ? line.slice(line.lastIndexOf(" ") + 1) : bySvc.get(svc)?.[0] ?? "";
       const r = o.checks?.(line, containers.get(cid), cid) ?? { rc: 127, out: "" };
       if (probes++ === 0 && o.probeExits) for (const c of (bySvc.get(svc) ?? []).slice(-o.probeExits)) exited.add(c);
+      // probeSwaps: during the first probe, the service's last container is replaced by one running that image.
+      if (probes === 1 && o.probeSwaps) { const last = (bySvc.get(svc) ?? []).at(-1); if (last) containers.set(last, o.probeSwaps); }
       return { ...r, err: "" };
     }
     if ((m = /^docker compose up -d --no-deps --pull never (\S+)$/.exec(line))) {
@@ -778,6 +780,26 @@ describe("composeStep", () => {
       const f = fake({ running: { web: [OLD, OLD], db: [OLD] }, probeExits: 1, checks: () => ({ rc: 0, out: "200" }) });
       const { res } = await step(f, http({ rollback: false }));
       expect(res?.checks?.[0]?.check).toBe("failed: 1 of 2 containers");
+    });
+    test("the replicas' images are read again after a passing probe: a replica replaced by another image during it fails the check", async () => {
+      // Fails on: the image read after the probe in probe's floor (compose-local.ts): a replica on another image passed on its count alone.
+      const f = fake({ running: { web: [OLD, OLD], db: [OLD] }, probeSwaps: OTHER, checks: () => ({ rc: 0, out: "200" }) });
+      const { res } = await step(f, http({ rollback: false }));
+      expect(res?.checks?.[0]?.check).toBe(`failed: a container runs ${OTHER}, not ${NEW}`);
+    });
+    test("an image read that fails after a passing probe fails the check", async () => {
+      // Fails on: the read error branch of the image read in probe's floor (compose-local.ts): an unread image passed.
+      const f = fake({ checks: () => ({ rc: 0, out: "200" }) });
+      let afterProbe = false;
+      const x: typeof f.x = async (argv, eo) => {
+        const line = argv.join(" ");
+        if (line.startsWith("curl ")) afterProbe = true;
+        else if (afterProbe && line.startsWith("docker inspect --format {{.Image}}")) return { rc: 1, out: "", err: "no such container" };
+        return f.x(argv, eo);
+      };
+      const rv = reviewer("APPROVE\nno attack indicators found");
+      const res = await composeStep({ composeDir: DIR, services: http({ rollback: false }) }, x, rv.r, { dryRun: false, now: NOW, sleep: async (ms) => void (f.time.t += ms), clock: () => f.time.t, failedChecks: memStore() });
+      expect(res?.checks?.[0]?.check).toBe("failed: container images could not be read");
     });
     test("an exec probe gets what is left of the check's timeout, not a fixed 10 s", async () => {
       // Fails on: the exec probe's limit in probe (compose-local.ts): left() capped it at PROBE_TIMEOUT_MS.
