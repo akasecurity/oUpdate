@@ -470,6 +470,44 @@ describe("composeStep", () => {
       expect(res?.parts[0]).toBe("FAILED: compose failed-check state could not be read: not JSON");
       expect(saved).toBe(0);
     });
+    test("a failure kept for one service is saved before the next service runs: a throw in a later service does not lose it", async () => {
+      // Fails on: keep() in composeStep (compose-local.ts): kept failures were saved only after the whole service loop, so a throw in a later service lost them.
+      const two = (): Record<string, ServiceConfig> => ({
+        a1: { policy: "auto", check: { kind: "http", url: HEALTH, status: 200, timeoutMs: 2000 }, rollback: false },
+        a2: { policy: "auto", check: { kind: "http", url: HEALTH, status: 200, timeoutMs: 2000 }, rollback: false },
+      });
+      const f = fake({ config: { a1: { image: A }, a2: { image: A } }, running: { a1: [OLD], a2: [OLD] }, checks: oldOnly });
+      const store = memStore();
+      const saves: string[][] = [];
+      const save = store.save;
+      store.save = async (m) => { saves.push(Object.keys(m)); await save(m); };
+      const thrower = (argv: string[], eo?: Parameters<typeof f.x>[1]) => {
+        if (argv.join(" ") === "docker compose pull --quiet a2") throw new Error("process died in a2");
+        return f.x(argv, eo);
+      };
+      const rv = reviewer("APPROVE\nno attack indicators found");
+      const run = composeStep({ composeDir: DIR, services: two() }, thrower, rv.r, { dryRun: false, now: NOW, sleep: async (ms) => void (f.time.t += ms), clock: () => f.time.t, failedChecks: store });
+      await expect(run).rejects.toThrow("process died in a2");
+      expect(Object.keys(store.data)).toEqual(["a1"]);
+      expect(store.data.a1).toEqual({ was: OLD, pulled: NEW, image: NEW, replicas: 1, check: "failed: http status 503" });
+      expect(saves).toEqual([["a1"]]);
+    });
+    test("an unread state is never written, however many failures this run keeps, and a failing write is reported once", async () => {
+      // Fails on: save() in composeStep (compose-local.ts): drop `unread` and the unreadable file is overwritten at the first kept failure; drop `writeReported` and the write failure is listed once per kept failure.
+      const two: Record<string, ServiceConfig> = {
+        a1: { policy: "auto", check: { kind: "http", url: HEALTH, status: 200, timeoutMs: 2000 }, rollback: false },
+        a2: { policy: "auto", check: { kind: "http", url: HEALTH, status: 200, timeoutMs: 2000 }, rollback: false },
+      };
+      const mk = () => fake({ config: { a1: { image: A }, a2: { image: A } }, running: { a1: [OLD], a2: [OLD] }, checks: oldOnly });
+      let saved = 0;
+      const unreadStore: FailedCheckStore = { load: async () => { throw new Error("not JSON"); }, save: async () => void saved++ };
+      const u = await step(mk(), two, { store: unreadStore });
+      expect(u.res?.failed).toEqual(["a1", "a2"]);
+      expect(saved).toBe(0);
+      const full: FailedCheckStore = { load: async () => ({}), save: async () => { throw new Error("disk full"); } };
+      const w = await step(mk(), two, { store: full });
+      expect(w.res?.parts.filter((p) => p.includes("could not be written"))).toEqual(["FAILED: compose failed-check state could not be written: disk full"]);
+    });
     test("a failed-check state that cannot be written is a FAILED part", async () => {
       // Fails on: the save catch in composeStep (compose-local.ts): it was a WARNING log line only.
       const store: FailedCheckStore = { load: async () => ({}), save: async () => { throw new Error("disk full"); } };

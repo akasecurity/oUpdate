@@ -153,20 +153,25 @@ export async function composeStep(
     failures.push(`FAILED: compose failed-check state could not be read: ${e instanceof Error ? e.message : String(e)}`);
   }
   let keptChanged = false;
-  const keep = (name: string, v: FailedCheck | undefined) => {
-    if (v) kept[name] = v;
-    else if (!(name in kept)) return;
-    else delete kept[name];
-    keptChanged = true;
-  };
+  let writeReported = false;
   const save = async () => {
     if (!keptChanged || o.dryRun || !o.failedChecks || unread) return;
     try {
       await o.failedChecks.save(kept);
+      keptChanged = false;
     } catch (e) {
       stateFailed = true;
-      failures.push(`FAILED: compose failed-check state could not be written: ${e instanceof Error ? e.message : String(e)}`);
+      if (!writeReported) failures.push(`FAILED: compose failed-check state could not be written: ${e instanceof Error ? e.message : String(e)}`);
+      writeReported = true;
     }
+  };
+  // Saved as it is recorded, before the next service runs: a throw or a death later in the loop never loses it. Still never written while the state is unread.
+  const keep = async (name: string, v: FailedCheck | undefined) => {
+    if (v) kept[name] = v;
+    else if (!(name in kept)) return;
+    else delete kept[name];
+    keptChanged = true;
+    await save();
   };
   // soft: a hung docker is returned as a timeout for this step to report, never a failed phase of the run.
   const x = async (argv: string[], timeoutMs = READ_TIMEOUT_MS) => {
@@ -239,7 +244,7 @@ export async function composeStep(
           failures.push(`FAILED: service ${name} failed its check on ${k.image} and is pinned${running.size === 1 ? " to an image it failed on" : `, now runs ${running.size ? [...running].join(", ") : "no container"}`}`);
           continue;
         }
-        if (k) keep(name, undefined);
+        if (k) await keep(name, undefined);
         const [img] = running;
         if (!s.pin || !img) flags.push(`flag: PINNED service ${name}, will not update`);
         else {
@@ -252,12 +257,12 @@ export async function composeStep(
       // auto
       // A service kept as failed: read before anything else, FAILED until it runs that image alone and passes, or runs another image.
       const prior = kept[name];
-      if (prior && !s.check) keep(name, undefined);
+      if (prior && !s.check) await keep(name, undefined);
       else if (prior && running.size !== 1) {
         failed.push(name);
         failures.push(`FAILED: service ${name} failed its check on ${prior.image} and now runs ${running.size ? [...running].join(", ") : "no container"}`);
         continue;
-      } else if (prior && !onKept(prior, running)) keep(name, undefined);
+      } else if (prior && !onKept(prior, running)) await keep(name, undefined);
       else if (prior && s.check) {
         if (o.dryRun) {
           notes.push(`dry run: service ${name} still runs ${[...running][0]}, which failed its check`);
@@ -267,12 +272,12 @@ export async function composeStep(
         checks.push({ service: name, was: prior.was, pulled: prior.pulled, check: result });
         lines.push(`compose: ${name} still on the image that failed its check, check ${result}`);
         if (result !== "passed") {
-          keep(name, { ...prior, check: result });
+          await keep(name, { ...prior, check: result });
           failed.push(name);
           failures.push(`FAILED: service ${name} still runs ${[...running][0]}, which failed its check: ${result.slice("failed: ".length)}`);
           continue;
         }
-        keep(name, undefined);
+        await keep(name, undefined);
       }
       const ref = typeof svc.image === "string" ? svc.image : undefined;
       if (!ref || !IMAGE_REF.test(ref)) {
@@ -375,7 +380,7 @@ export async function composeStep(
       }
       const why = result.slice("failed: ".length);
       if (result === STOPPED) {
-        keep(name, { was: old!, pulled, image: pulled, replicas: ps.length, check: result });
+        await keep(name, { was: old!, pulled, image: pulled, replicas: ps.length, check: result });
         failed.push(name);
         failures.push(`FAILED: service ${name} check not finished, run stopping, runs ${pulled}, was ${old}`);
         continue;
@@ -385,7 +390,7 @@ export async function composeStep(
       const keepRuns = async (check: string, seen?: { imgs: string[]; err?: string }) => {
         const now = seen ?? (await imagesOf(name));
         const runs = !now.err && new Set(now.imgs).size === 1 && IMAGE_DIGEST.test(now.imgs[0]!) ? now.imgs[0]! : old!;
-        keep(name, { was: old!, pulled, image: runs, replicas: ps.length, check });
+        await keep(name, { was: old!, pulled, image: runs, replicas: ps.length, check });
         return now;
       };
       if (s.rollback === false) {
@@ -424,7 +429,7 @@ export async function composeStep(
       if (rec.rollback === "passed") flags.push(`flag: ROLLED BACK service ${name}, check failed: ${why}, runs ${old} again, pulled ${pulled}`);
       else {
         // Back on the old image, and it fails too: kept, so the next run checks it again instead of reading up to date.
-        keep(name, { was: old!, pulled, image: old!, replicas: ps.length, check: rec.rollback });
+        await keep(name, { was: old!, pulled, image: old!, replicas: ps.length, check: rec.rollback });
         failed.push(name);
         failures.push(`FAILED: service ${name} check failed: ${why}, rolled back to ${old}, check after rollback ${rec.rollback}, pulled ${pulled}`);
       }
