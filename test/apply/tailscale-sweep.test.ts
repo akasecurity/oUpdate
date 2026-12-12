@@ -906,6 +906,17 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       expect(entry.keg).toBe("/brew/Cellar/tailscale/1.80.2");
       expect(entry.expect).toBe("/brew/Cellar/tailscale/1.78.0");
     });
+    test("a rolled-back record's queued owners are marked as the rollback's (the waiter restarts them ungated); an owner of a record not rolled back is not", async () => {
+      // Fails at src/apply/run-release.ts (the rollback mark on the jobs of the removed branch): the entry carried no phase, so the waiter asked the busy gate and a busy host stayed on the failed keg.
+      const named = { label: "org.example.tailscale", target: "gui/501/org.example.tailscale", pid: "77", keg: "/brew/Cellar/tailscale/1.78.0" };
+      const record = { ...JSON.parse(killed), invalidate: undefined, to: "1.80.2", rolledBack: true, owners: [named] };
+      const r = await run({ ...own, owners: true, lsof: ["COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n"], files: { [PENDING_TS]: JSON.stringify(record), [rec]: text } });
+      const [path] = queued(r.files);
+      expect(JSON.parse(r.files.get(path!)!).rollback).toBe(true);
+      const plain = await run({ ...own, owners: true, lsof: [lsofOld], ps: psOld, files: { [PENDING_TS]: killed, [rec]: text } });
+      const [p2] = queued(plain.files);
+      expect(JSON.parse(plain.files.get(p2!)!).rollback).toBeUndefined();
+    });
     test("a holder of a deleted keg of an ended or unchanged record of a removed check (no retired rack: such a record is no release record) is queued once by the scan, as on main, and the record is dropped with nothing more queued", async () => {
       // Fails at src/apply/run-steps.ts (the `removed` term of queueOwners): every holder of a removed check's rack was held for the release phase, and an ended or unchanged record is dropped with no queue, so the holder was never queued.
       const base2 = { ...JSON.parse(killed), invalidate: undefined };

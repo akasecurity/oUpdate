@@ -449,6 +449,26 @@ describe("owner waiter", () => {
     const inner = w.env.exec;
     w.env.exec = async (argv, eo) => (argv[0] === "/x/busy" ? (w.calls.push(argv.join(" ")), { rc: rc(), out: rc() ? "1 job\n" : "", err: "" }) : inner(argv, eo));
   };
+  test("a rollback's owner (queued marked as the rollback's) is restarted without the busy gate on a busy host; the same job unmarked is held", async () => {
+    // Fails on owner-waiter.ts gate() (no exemption for the rollback's jobs): a rolled-back owner handed to the waiter was held busy, so the host stayed on the failed keg.
+    const failed = `${CELLAR}/tailscale/1.80.2`;
+    const restored = `${CELLAR}/tailscale/1.78.0`;
+    const job = item({ label: "sh.brew.tailscale", target: "system/sh.brew.tailscale", keg: failed, expect: restored, required: true, named: true });
+    const script = { pids: { "system/sh.brew.tailscale": ["20", "21"] as [string, string] }, kegOf: { "20": failed, "21": restored } };
+    const w = owEnv(script);
+    gated(w, () => 1);
+    w.queue({ ...job, rollback: true });
+    await runOwnerWaiter(w.env, { dir: Q, lsof: "/usr/sbin/lsof", idleMs: 0, busyGate: ["/x/busy"] });
+    expect(w.calls).not.toContain("/x/busy");
+    expect(w.calls.filter((c) => c.includes("kickstart"))).toEqual(["sudo -n launchctl kickstart -k system/sh.brew.tailscale"]);
+    expect(w.outcome().join("\n")).not.toContain("held: busy");
+    const plain = owEnv(script);
+    gated(plain, () => 1);
+    plain.queue(job);
+    await runOwnerWaiter(plain.env, { dir: Q, lsof: "/usr/sbin/lsof", idleMs: 0, busyGate: ["/x/busy"] });
+    expect(plain.calls).toContain("/x/busy");
+    expect(plain.outcome()).toEqual(["held: busy sh.brew.tailscale (host busy: the busy check exited 1: 1 job)"]);
+  });
   test("a job under a custom label whose pid also runs from a tailscale keg asks the busy gate, though its queued keg is another package's", async () => {
     // Fails on owner-waiter.ts (ownership taken from q.keg alone): a supervisor queued for a dependency keg, running tailscaled, was restarted on a busy host.
     const w = owEnv({ kegOf: { "20": KEG }, extraMaps: { "20": `tailscaled 20 u txt REG 1,4 1 2 ${CELLAR}/tailscale/1.80.2/bin/tailscaled\n` } });

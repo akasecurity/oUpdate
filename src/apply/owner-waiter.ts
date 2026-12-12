@@ -100,7 +100,7 @@ export const queuedReadable = (q: unknown): q is QueuedOwner => {
     if (domain === undefined || o.target !== `${domain}/${o.label}`) return false;
   }
   if (o.probe !== undefined && !(Array.isArray(o.probe) && o.probe.length > 0 && o.probe.every(nonEmpty))) return false;
-  return optString(o.health) && optString(o.expect) && restartReadable(o.restart) && optPositive(o.restartTimeoutSec) && optPositive(o.healthWithinSec) && optBool(o.named) && optBool(o.required);
+  return optString(o.health) && optString(o.expect) && restartReadable(o.restart) && optPositive(o.restartTimeoutSec) && optPositive(o.healthWithinSec) && optBool(o.named) && optBool(o.required) && optBool(o.rollback);
 };
 
 export interface QueuedOwner {
@@ -133,6 +133,11 @@ export interface QueuedOwner {
    * keg as much as `keg`, so "off the previous keg" is never taken for "on the expected version".
    */
   expect?: string;
+  /**
+   * A release check's rollback hands this job over (its record rolled back, the restart onto the restored version still ahead): restarted without the busy
+   * gate, as the rollback's own restarts are, so a busy host never stays on the failed keg.
+   */
+  rollback?: boolean;
 }
 
 const globRe = (g: string) => new RegExp(`^${[...g].map((c) => (c === "*" ? ".*" : c === "?" ? "." : c.replace(/[\\^$.|+()[\]{}]/g, "\\$&"))).join("")}$`);
@@ -539,6 +544,8 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
    * while (the check, or the ownership lookup alone when the job turned out not to run Tailscale): then the job's last idle sample and pid read follow it.
    */
   const gate = async (q: QueuedOwner, pid: string) => {
+    // The rollback's jobs pass ungated (restart-gate.ts): not asked, nothing slow ran.
+    if (q.rollback) return { why: undefined, slow: false };
     let looked = false;
     const why = await restartGate(env.exec, o.busyGate, q.label, () => ((looked = true), runsTailscale(q, pid)));
     return { why, slow: why !== undefined || looked };
