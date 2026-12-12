@@ -6,6 +6,7 @@ import { parseApplyConfig } from "../../src/apply/config.ts";
 import { matchCommand, matchOwner, queuedReadable, runOwnerWaiter, type OwnerWaiterEnv, type QueuedOwner } from "../../src/apply/owner-waiter.ts";
 
 const cfg = (staleOwners: unknown[]) => JSON.stringify({ apply: { stateDir: "/state.test", staleOwners } });
+const LSOF_HEAD = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n";
 const GLOB = "/brew/bin/vmctl hostagent *";
 const ARGV = ["/brew/bin/vm", "restart"];
 
@@ -135,11 +136,11 @@ describe("owner waiter: a command job", () => {
         mapsCalls++;
         if (s.mapsFailFrom !== undefined && mapsCalls >= s.mapsFailFrom) return { rc: 1, out: "", err: "lsof: failed" };
         const st = mapsCalls >= 2 && s.staleAfterIdle !== undefined ? s.staleAfterIdle : staleBefore;
-        return { rc: 0, out: `vmctl 20 u txt REG 1,4 1 2 ${st ? (s.old ?? OLD) : `${CELLAR}/vm/1.1`}/bin/vmctl\n`, err: "" };
+        return { rc: 0, out: `${LSOF_HEAD}vmctl 20 u txt REG 1,4 1 2 ${st ? (s.old ?? OLD) : `${CELLAR}/vm/1.1`}/bin/vmctl\n`, err: "" };
       }
       if (argv[0] === "/usr/sbin/lsof" && argv.includes("-iTCP") && busySeq.length) return (busySeq.length > 1 ? busySeq.shift()! : busySeq[0]) ? { rc: 0, out: "COMMAND PID\nvmctl 20 u IPv4 TCP (ESTABLISHED)\n", err: "" } : { rc: 1, out: "", err: "" };
       if (argv[0] === "/usr/sbin/lsof" && argv.includes("-iTCP")) return s.busy ? { rc: 0, out: "COMMAND PID\nvmctl 20 u IPv4 TCP (ESTABLISHED)\n", err: "" } : { rc: 1, out: "", err: "" };
-      if (argv[0] === "/usr/sbin/lsof") return { rc: 0, out: `vmctl 20 u txt REG 1,4 1 2 ${(restarted ? staleAfter : staleBefore) ? (s.old ?? OLD) : `${CELLAR}/vm/1.1`}/bin/vmctl\n`, err: "" };
+      if (argv[0] === "/usr/sbin/lsof") return { rc: 0, out: `${LSOF_HEAD}vmctl 20 u txt REG 1,4 1 2 ${(restarted ? staleAfter : staleBefore) ? (s.old ?? OLD) : `${CELLAR}/vm/1.1`}/bin/vmctl\n`, err: "" };
       if (argv[0] === "/x/busy") return { rc: s.busyRc ?? 1, out: (s.busyRc ?? 1) ? "1 job\n" : "", err: "" };
       if (line === ARGV.join(" ")) {
         if ((s.argvRc ?? 0) === 0) restarted = true;
@@ -201,6 +202,16 @@ describe("owner waiter: a command job", () => {
     expect(run).toBeGreaterThan(-1);
     expect(w.calls.filter((c) => c === "/x/busy").length).toBe(2);
     expect(w.calls.slice(0, run).filter((c) => c.includes("-iTCP")).length).toBe(4);
+  });
+  test("a command job that goes busy again after every busy check is held after REPLACED_MAX + 1 rounds, its argv never run", async () => {
+    // Fails on owner-waiter.ts commandJob() `if (tries >= REPLACED_MAX)` (flipped to false): the job kept looping past the round limit (here until its busy bound).
+    const TS = `${CELLAR}/tailscale/1.0`;
+    const w = env({ old: TS, busyRc: 0, busySeq: [...Array.from({ length: 6 }, () => [false, true]).flat(), false, true] });
+    w.queue(job({ keg: TS }));
+    expect(await runOwnerWaiter(w.env, { ...opts, staleOwners: [{ command: GLOB, restart: ARGV }], busyGate: ["/x/busy"] })).toBe(0);
+    expect(w.calls).not.toContain(ARGV.join(" "));
+    expect(w.calls.filter((c) => c === "/x/busy").length).toBe(6);
+    expect(w.outcome()).toEqual([`held: busy ${GLOB} (went busy again during the busy check 6 times)`]);
   });
   test("idle, then the entry's argv runs (never launchctl), and the stale pid ending is healthy", async () => {
     const w = env();

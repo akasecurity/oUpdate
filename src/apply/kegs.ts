@@ -16,7 +16,7 @@
 
 import { basename, dirname } from "node:path";
 import { groupAlive, helperTimeoutLine, liveHelperFor, isStopping, LOG_ONLY, LSOF_STREAM_BYTES, stillRunningAfterTimeout, type Exec } from "./exec.ts";
-import { kegHolders, type Holder } from "./holders.ts";
+import { kegHolders, lsofIncomplete, type Holder } from "./holders.ts";
 import { matchCommand, matchOwner, parsePrint, parsePrintCommand, type QueuedOwner, type StaleOwner } from "./owner-waiter.ts";
 import { inTailscaleRack, restartGate } from "./restart-gate.ts";
 
@@ -88,10 +88,7 @@ export async function lsofMaps(env: KegEnv, bin: string, log: string[], strict =
   // A complete answer: exit 0, nothing on stderr, the COMMAND header, at least one row past it, every row with lsof's
   // nine fields and a numeric pid, and the last line ended (a cut-off answer is not a scan). dirty: what is not.
   if (scan) {
-    const rows = r.out.split("\n").filter((l) => l.trim() !== "" && !l.startsWith("COMMAND"));
-    const whole = (l: string) => { const f = l.trim().split(/\s+/); return f.length >= 9 && /^\d+$/.test(f[1]!); };
-    scan.dirty = r.rc !== 0 ? "exited non-zero" : r.err.trim() ? "printed something on stderr" : !r.out.endsWith("\n") ? "printed a cut-off last line"
-      : !r.out.split("\n").some((l) => l.startsWith("COMMAND")) ? "printed no COMMAND header" : !rows.length ? "listed no process" : !rows.every(whole) ? "printed a row that is not lsof's" : undefined;
+    scan.dirty = lsofIncomplete(r);
     scan.clean = scan.dirty === undefined;
   }
   const why = r.rc === 127 ? "is not executable" : r.rc !== 0 ? "exited non-zero" : !r.out.trim() ? "returned nothing" : strict && !r.out.split("\n").some((l) => l.startsWith("COMMAND")) ? "printed no COMMAND header" : "";

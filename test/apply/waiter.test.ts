@@ -296,6 +296,7 @@ describe("owner waiter", () => {
   const Q = "/state.test/owner-restarts";
   const CELLAR = "/brew/Cellar";
   const KEG = `${CELLAR}/bun/1.0_old`;
+  const LSOF_HEAD = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n";
   const maps = (pid: string, keg: string) => `bun ${pid} u txt REG 1,4 1 2 ${keg}/bin/bun\n`;
   const printOut = (pid: string | undefined, state = "running", path = "/home.test/Library/LaunchAgents/org.example.svc.plist") =>
     `gui/501/org.example.svc = {\n\tactive count = 1\n\tpath = ${path}\n\tstate = ${state}\n${pid ? `\tpid = ${pid}\n` : ""}\tendpoints = {\n\t\tpid = 1\n\t}\n}\n`;
@@ -397,7 +398,7 @@ describe("owner waiter", () => {
         // As real lsof: without -a the -p and -d selections are ORed, so every process's maps come back.
         const pid = argv[argv.indexOf("-p") + 1]!;
         const mine = maps(pid, s.kegOf?.[pid] ?? `${CELLAR}/bun/1.1`) + (s.extraMaps?.[pid] ?? "");
-        if (argv.includes("-a")) return { rc: 0, out: mine, err: "" };
+        if (argv.includes("-a")) return { rc: 0, out: `${LSOF_HEAD}${mine}`, err: "" };
         return { rc: 0, out: mine + Object.entries(s.others ?? {}).map(([p, k]) => maps(p, k)).join(""), err: "" };
       }
       if (argv[0] === "/opt/svc.test/idle") return { rc: probe.length > 1 ? probe.shift()! : (probe[0] ?? 0), out: "", err: "" };
@@ -466,7 +467,7 @@ describe("owner waiter", () => {
   });
   test("a pid launchd replaced while the busy check ran is waited on again before the restart: the restart never goes on a pid whose idle was not checked", async () => {
     // Fails on owner-waiter.ts job() (no re-read after the gate): the up-to-60 s check ran after the last pid read, and the replacement was kickstarted with no idle wait.
-    const w = owEnv({ printSeq: { "system/sh.brew.tailscale": ["20", "20", "31"] }, kegOf: { "20": KEG, "31": KEG } });
+    const w = owEnv({ printSeq: { "system/sh.brew.tailscale": ["20", "31"] }, kegOf: { "20": KEG, "31": KEG } });
     gated(w, () => 0);
     w.queue(item({ label: "sh.brew.tailscale", target: "system/sh.brew.tailscale" }));
     await runOwnerWaiter(w.env, { dir: Q, lsof: "/usr/sbin/lsof", idleMs: 0, busyGate: ["/x/busy"] });
@@ -477,9 +478,11 @@ describe("owner waiter", () => {
     expect(idle31).toBeLessThan(kick);
     expect(w.calls.filter((c) => c === "/x/busy").length).toBe(2);
   });
-  test("a custom-label job whose maps cannot be read (lsof fails or times out) counts as running Tailscale: held on a busy host; the read is bounded", async () => {
-    // Fails on owner-waiter.ts runsTailscale `if (r.rc !== 0 || r.timedOut) return true;` (flipped to false): a supervisor whose maps could not be read was kickstarted on a busy host.
-    for (const answer of [{ rc: 1, out: "", err: "lsof: failed" }, { rc: 0, out: "", err: "", timedOut: true }]) {
+  test("a custom-label job whose maps cannot be read (lsof fails, times out, or answers rc 0 with an empty, headerless, cut-off or bounded scan) counts as running Tailscale: held on a busy host; the read is bounded", async () => {
+    // Fails on owner-waiter.ts runsTailscale `if (lsofIncomplete(r) !== undefined) return true;` (flipped to false, or back to rc/timedOut only): a supervisor whose maps could not be read was kickstarted on a busy host.
+    const row = `bun 20 u txt REG 1,4 1 2 ${KEG}/bin/bun`;
+    for (const answer of [{ rc: 1, out: "", err: "lsof: failed" }, { rc: 0, out: "", err: "", timedOut: true }, { rc: 0, out: "", err: "" }, { rc: 0, out: `${row}\n`, err: "" },
+      { rc: 0, out: `${LSOF_HEAD}${row}`, err: "" }, { rc: 0, out: `${LSOF_HEAD}${row}\n`, err: "", truncated: true as const }, { rc: 0, out: `${LSOF_HEAD}${row}\n`, err: "lsof: WARNING\n" }]) {
       const w = owEnv({});
       const inner = w.env.exec;
       const bounds: (number | undefined)[] = [];
@@ -523,6 +526,30 @@ describe("owner waiter", () => {
     expect(always.calls.some((c) => c.includes("kickstart"))).toBe(false);
     expect(always.calls.filter((c) => c === "/x/busy").length).toBe(6);
     expect(always.outcome()).toEqual(["held: busy sh.brew.tailscale (went busy again during the busy check 6 times)"]);
+  });
+  test("a pid launchd replaced while the last idle sample ran is waited on again: the pid is read after the gate and the idle sample, right before the restart", async () => {
+    // Fails on owner-waiter.ts job() (the pid read before the gate and the idle sample): the replacement made during the idle sample was kickstarted unchecked.
+    const w = owEnv({ kegOf: { "20": KEG, "31": KEG } });
+    gated(w, () => 0);
+    const inner = w.env.exec;
+    let samples = 0;
+    let kicked = false;
+    w.env.exec = async (argv, eo) => {
+      if (argv.includes("-iTCP")) samples++;
+      if (argv.includes("kickstart")) kicked = true;
+      // launchd replaces pid 20 with 31 during the second idle sample (the one after the gate).
+      if (!kicked && argv[0] === "launchctl" && argv[1] === "print") return (w.calls.push(argv.join(" ")), { rc: 0, out: printOut(samples >= 2 ? "31" : "20"), err: "" });
+      return inner(argv, eo);
+    };
+    w.queue(item({ label: "sh.brew.tailscale", target: "system/sh.brew.tailscale" }));
+    await runOwnerWaiter(w.env, { dir: Q, lsof: "/usr/sbin/lsof", idleMs: 0, busyGate: ["/x/busy"] });
+    const kick = w.calls.findIndex((c) => c.includes("kickstart"));
+    expect(kick).toBeGreaterThan(-1);
+    const idle31 = w.calls.findIndex((c) => c.includes("-iTCP") && c.includes("-p 31"));
+    expect(idle31).toBeGreaterThan(-1);
+    expect(idle31).toBeLessThan(kick);
+    expect(w.calls.slice(0, kick).filter((c) => c === "/x/busy").length).toBe(2);
+    expect(w.calls.slice(idle31, kick)).toContain("/x/busy");
   });
   /** An outcome file as the waiter writes one. */
   const outcomeFile = (n: number, text: string): [string, string] => [`${Q}/outcomes/${String(n).padStart(15, "0")}-1-${n}.txt`, `${text}\n`];

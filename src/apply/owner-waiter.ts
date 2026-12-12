@@ -37,7 +37,7 @@ import { dlopen, FFIType } from "bun:ffi";
 import { dirname, join } from "node:path";
 import { LOG_ONLY, stillRunningAfterTimeout, type Exec } from "./exec.ts";
 import { inTailscaleRack, restartGate } from "./restart-gate.ts";
-import { kegHolders } from "./holders.ts";
+import { kegHolders, lsofIncomplete } from "./holders.ts";
 
 export interface StaleOwner {
   /** A launchd label glob: `*` any run of characters, `?` one. An entry has this or `command`. */
@@ -526,12 +526,12 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
    * or of any keg directory that no longer exists (-a: only this pid's maps). `strict` (a release check's owner, whose check relies on it): output
    * without lsof's COMMAND header is a failed scan, never "no keg mapped" (as lsofMaps).
    */
-  /** Whether the job runs Tailscale beyond its label: its keg, or any file its pid maps, in the tailscale rack (a map that cannot be read counts as yes). */
+  /** Whether the job runs Tailscale beyond its label: its keg, or any file its pid maps, in the tailscale rack (a map that cannot be read, or an incomplete answer, counts as yes). */
   const runsTailscale = async (q: QueuedOwner, pid: string) => {
     const cellar = dirname(dirname(q.keg));
     if (inTailscaleRack(cellar, q.keg)) return true;
     const r = await env.exec([o.lsof, "-nP", "-w", "-a", "-p", pid, "-d", "txt,mem"], { timeoutMs: TAILSCALE_MAPS_TIMEOUT_MS });
-    if (r.rc !== 0 || r.timedOut) return true;
+    if (lsofIncomplete(r) !== undefined) return true;
     return r.out.split("\n").some((line) => { const f = line.trim().split(/\s+/); return f[1] === pid && inTailscaleRack(cellar, f.at(-1) ?? ""); });
   };
   /** The busy gate for this job's pid (restart-gate.ts): "" to go. */
@@ -639,25 +639,19 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     for (let tries = 0; ; tries++) {
       env.log(`${shown(q.label)}: waiting for idle (pid ${pid})`);
       if (!(await waitIdle(q, pid))) return { kind: "busy", line: `held: busy ${shown(q.label)} (busy past ${Math.round(bound / 60_000)} min)` };
-      let again = await print(q.target);
+      // Right before the restart, in one order: the busy gate, then (when it was asked: the check may take a while) one more idle sample, then the pid read
+      // last. A connection taken meanwhile, or a pid launchd replaced meanwhile, is waited on again; nothing slow runs after the last pid read.
+      const busy = await gate(q, pid);
+      if (busy) return { kind: "busy", line: `held: busy ${shown(q.label)} (host busy: ${busy})` };
+      if (busy !== undefined && !(await idleNow(q, pid))) {
+        if (tries >= REPLACED_MAX) return { kind: "busy", line: `held: busy ${shown(q.label)} (went busy again during the busy check ${REPLACED_MAX + 1} times)` };
+        env.log(`${shown(q.label)}: busy again after the busy check (pid ${pid})`);
+        continue;
+      }
+      const again = await print(q.target);
       if (!again?.pid) return { kind: "not-running", line: `held: ${shown(q.label)} not running` };
       plist = again.path ?? plist;
-      if (again.pid === pid) {
-        // The busy gate right before the restart; when it was asked, the pid is read once more (the check may take a while: a pid launchd replaced meanwhile is waited on again),
-        // and so is its idle condition (a connection taken meanwhile is waited on again, as a replaced pid is).
-        const busy = await gate(q, pid);
-        if (busy) return { kind: "busy", line: `held: busy ${shown(q.label)} (host busy: ${busy})` };
-        if (busy === undefined) break;
-        again = await print(q.target);
-        if (!again?.pid) return { kind: "not-running", line: `held: ${shown(q.label)} not running` };
-        plist = again.path ?? plist;
-        if (again.pid === pid) {
-          if (await idleNow(q, pid)) break;
-          if (tries >= REPLACED_MAX) return { kind: "busy", line: `held: busy ${shown(q.label)} (went busy again during the busy check ${REPLACED_MAX + 1} times)` };
-          env.log(`${shown(q.label)}: busy again after the busy check (pid ${pid})`);
-          continue;
-        }
-      }
+      if (again.pid === pid) break;
       if (!q.required && (await onDeletedKeg(again.pid, q.keg, false, q.expect)) === false) return { kind: "already", line: `already on the new keg: ${shown(q.label)}` };
       if (tries >= REPLACED_MAX) return { kind: "busy", line: `held: ${shown(q.label)} keeps being replaced (pid ${again.pid})` };
       pid = again.pid;
@@ -720,13 +714,17 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
       if (after) return after;
       const busy = await gate(q, q.pid);
       if (busy) return { kind: "busy", line: `held: busy ${shown(q.label)} (host busy: ${busy})` };
+      // After an asked gate (the check may take a while), in one order: one more idle sample (a connection taken meanwhile is waited on again), then the pid
+      // read last (ended, changed or already off the keg is not restarted); nothing slow runs after it.
+      if (busy !== undefined && !(await idleNow(q, q.pid))) {
+        if (tries >= REPLACED_MAX) return { kind: "busy", line: `held: busy ${shown(q.label)} (went busy again during the busy check ${REPLACED_MAX + 1} times)` };
+        env.log(`${shown(q.label)}: busy again after the busy check (pid ${q.pid})`);
+        continue;
+      }
       if (busy === undefined) break;
-      // Read again after an asked gate (the check may take a while): ended, changed or already off the keg is not restarted; a connection taken meanwhile is waited on again.
       const last = await check();
       if (last) return last;
-      if (await idleNow(q, q.pid)) break;
-      if (tries >= REPLACED_MAX) return { kind: "busy", line: `held: busy ${shown(q.label)} (went busy again during the busy check ${REPLACED_MAX + 1} times)` };
-      env.log(`${shown(q.label)}: busy again after the busy check (pid ${q.pid})`);
+      break;
     }
     await hooks.restarting?.(undefined);
     return finish(q, (await restartJob(q)) ?? (await commandHealth(q, q.pid)), undefined);
