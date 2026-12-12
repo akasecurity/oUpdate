@@ -386,8 +386,8 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   const mas = MAS_NOT_CHECKED;
   // From the structured failures, never from the status text: a hold reason quoted there may contain the word FAILED or ERROR.
   const ccFailed = !!ccPart?.startsWith("claude-code: FAILED");
-  // The compose step (compose-local.ts), before the age lane so the lane reads the images it left: only a failed up -d after a pull
-  // changes rc; a stop leaves it out.
+  // The compose step (compose-local.ts), before the age lane so the lane reads the images it left: a FAILED part (a failed or
+  // unchecked update, a failed check, the failed-check state) changes rc; a stop leaves it out.
   const compose = cfg.containers && !opts.isStopping?.() ? await composeStep(cfg.containers, rt.x, rt.r, { dryRun, now, reviewBudgetMs: cfg.reviewBudgetMs, isStopping: () => !!opts.isStopping?.() || execStopping(), failedChecks: composeChecksStore(rt.fs, rt.cfg.stateDir) }) : undefined;
   if (compose) log.push(...compose.lines.map((l) => `  ${l}`));
   // A failed-check state that could not be read or written fails the step too (compose-state).

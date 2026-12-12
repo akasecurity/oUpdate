@@ -32,8 +32,11 @@ const IMAGES: Record<string, Img> = {
  * exited: how many of the service's last containers exit after the first up (`ps -q` no longer lists them; `ps -a -q` does).
  * rollbackRuns: what a second up (the rollback) starts instead of the re-tagged image; a second up also restarts exited containers.
  * removed: how many of the service's last containers the first up removes (not listed by `ps -a -q` either).
+ * afterUp: a `ps -q` of the service between the first up and the next fails (rc 1) or times out. stale: how many of the service's
+ * last containers the first up leaves on their old image. upRecreates: a first up that fails (up, upTimeout) has started the new
+ * image all the same. config: the compose project's services, in place of web, db and tool.
  */
-function fake(o: { compose?: number; running?: Record<string, string[]>; pulled?: string; pull?: number; up?: number; upTimeout?: boolean; stopping?: boolean; upRuns?: string; timeout?: string; images?: Record<string, Img>; checks?: (line: string, runs: string | undefined, cid: string) => { rc: number; out: string; timedOut?: boolean }; tag?: number; rollbackUp?: number; rollbackRuns?: string; probeMs?: number; exited?: number; removed?: number } = {}) {
+function fake(o: { compose?: number; running?: Record<string, string[]>; pulled?: string; pull?: number; up?: number; upTimeout?: boolean; stopping?: boolean; upRuns?: string; timeout?: string; images?: Record<string, Img>; checks?: (line: string, runs: string | undefined, cid: string) => { rc: number; out: string; timedOut?: boolean }; tag?: number; rollbackUp?: number; rollbackRuns?: string; probeMs?: number; exited?: number; removed?: number; afterUp?: "fail" | "timeout"; stale?: number; upRecreates?: boolean; config?: Record<string, unknown> } = {}) {
   const time = { t: 0 };
   const exited = new Set<string>();
   const calls: string[] = [];
@@ -51,13 +54,15 @@ function fake(o: { compose?: number; running?: Record<string, string[]>; pulled?
   const ok = (out: string) => ({ rc: 0, out, err: "" });
   let tagged: string | undefined;
   let ups = 0;
+  let between = false;
   const x: Exec = async (argv, eo) => {
     const line = argv.join(" ");
     calls.push(line);
     cwds.push(eo?.cwd);
     if (o.timeout && line.startsWith(o.timeout)) return { rc: 124, out: "", err: "", timedOut: true };
     if (line === "docker compose version") return { rc: o.compose ?? 0, out: "", err: "" };
-    if (line === "docker compose config --format json") return ok(JSON.stringify({ services: { web: { image: A }, db: { image: B }, tool: { build: { context: "." } } } }));
+    if (line === "docker compose config --format json") return ok(JSON.stringify({ services: o.config ?? { web: { image: A }, db: { image: B }, tool: { build: { context: "." } } } }));
+    if (between && o.afterUp && /^docker compose ps -q /.test(line)) return o.afterUp === "fail" ? { rc: 1, out: "", err: "daemon error" } : { rc: 124, out: "", err: "", timedOut: true };
     let m = /^docker compose ps (-a )?-q (\S+)$/.exec(line);
     if (m) return ok((bySvc.get(m[2]!) ?? []).filter((cid) => m![1] || !exited.has(cid)).join("\n") + "\n");
     if ((m = /^docker inspect --format \{\{\.Image\}\} (\S+)$/.exec(line))) return containers.has(m[1]!) ? ok(`${containers.get(m[1]!)}\n`) : { rc: 1, out: "", err: "no such container" };
@@ -89,10 +94,13 @@ function fake(o: { compose?: number; running?: Record<string, string[]>; pulled?
       ups++;
       if (ups > 1 && o.rollbackUp) return { rc: o.rollbackUp, out: "", err: "port is already allocated" };
       if (o.stopping) return { rc: 143, out: "", err: "oupdate is stopping: not started" };
-      if (o.upTimeout) return { rc: 124, out: "", err: "", timedOut: true };
-      if (o.up) return { rc: o.up, out: "", err: "port is already allocated" };
+      const failUp = ups === 1 && (o.upTimeout || o.up);
+      if (failUp && !o.upRecreates) return o.upTimeout ? { rc: 124, out: "", err: "", timedOut: true } : { rc: o.up!, out: "", err: "port is already allocated" };
       // A started service runs what up chose: the pulled image, or (upRuns) another one fetched at up time.
-      for (const cid of bySvc.get(m[1]!) ?? []) containers.set(cid, (ups > 1 ? o.rollbackRuns : undefined) ?? o.upRuns ?? tagged ?? o.pulled ?? NEW);
+      const cids = bySvc.get(m[1]!) ?? [];
+      for (const cid of ups === 1 && o.stale ? cids.slice(0, -o.stale) : cids) containers.set(cid, (ups > 1 ? o.rollbackRuns : undefined) ?? o.upRuns ?? tagged ?? o.pulled ?? NEW);
+      between = ups === 1;
+      if (failUp) return o.upTimeout ? { rc: 124, out: "", err: "", timedOut: true } : { rc: o.up!, out: "", err: "port is already allocated" };
       if (ups === 1 && o.exited) for (const cid of (bySvc.get(m[1]!) ?? []).slice(-o.exited)) exited.add(cid);
       if (ups === 1 && o.removed) bySvc.set(m[1]!, (bySvc.get(m[1]!) ?? []).slice(0, -o.removed));
       if (ups > 1) exited.clear();
@@ -507,11 +515,13 @@ describe("composeStep", () => {
       expect(store.data.web?.replicas).toBe(2);
     });
     test("the replica floor: an update that leaves fewer containers than ran before fails a healthy check", async () => {
+      // Fails on: `Math.max(1, replicas)` in probe's healthy branch (compose-local.ts): with 1, one container of two passed.
       const f = fake({ running: { web: [OLD, OLD], db: [OLD] }, removed: 1, checks: () => ({ rc: 0, out: "running healthy" }) });
       const { res } = await step(f, { web: { policy: "auto", check: { kind: "healthy", timeoutMs: 2000 }, rollback: false } });
       expect(res?.checks?.[0]?.check).toBe("failed: 1 of 2 containers");
     });
     test("a kept failure for an image the service no longer runs is cleared, and the service is handled as usual", async () => {
+      // Fails on: the `!running.has(prior.image)` clear in composeStep (compose-local.ts): without it the kept entry stays and the run is FAILED.
       const store = memStore({ web: kept(OTHER) });
       const { res } = await step(fake({ checks: () => ({ rc: 0, out: "200" }) }), http(), { store });
       expect(res?.parts).toEqual([`updated service web (${A}), check passed`]);
@@ -532,6 +542,88 @@ describe("composeStep", () => {
       const g = fake({ running: { web: [OLD, OLD], db: [OLD] }, checks: () => ({ rc: 0, out: "running healthy" }), probeMs: 1100 });
       const r2 = await step(g, { web: { policy: "auto", check: { kind: "healthy", timeoutMs: 2000 }, rollback: false } });
       expect(r2.res?.checks?.[0]?.check).toBe("failed: timed out");
+    });
+  });
+  describe("post-update check: review round 3", () => {
+    const HEALTH = "http://localhost:8080/health";
+    const http = (o: { rollback?: boolean; timeoutMs?: number } = {}): Record<string, ServiceConfig> => ({
+      web: { policy: "auto", check: { kind: "http", url: HEALTH, status: 200, timeoutMs: o.timeoutMs ?? 2000 }, rollback: o.rollback ?? true },
+    });
+    const oldOnly = (_l: string, runs: string | undefined) => ({ rc: 0, out: runs === OLD ? "200" : "503" });
+    const kept = (image: string, o: Partial<FailedCheck> = {}): FailedCheck => ({ was: OLD, pulled: NEW, image, replicas: 1, check: "failed: http status 503", ...o });
+    test("a container read that fails after up -d is a failed checked update: rolled back", async () => {
+      // Fails on: the after-up image check in composeStep (compose-local.ts): an unread answer was a FAILED part with nothing kept and no rollback.
+      const { res } = await step(fake({ checks: oldOnly, afterUp: "fail" }), http());
+      expect(res?.checks).toEqual([{ service: "web", was: OLD, pulled: NEW, check: "failed: after up -d, service web could not be read", rollback: "passed" }]);
+      expect(res?.parts).toEqual([`flag: ROLLED BACK service web, check failed: after up -d, service web could not be read, runs ${OLD} again, pulled ${NEW}`]);
+    });
+    test("a container read that times out after up -d, rollback off: the pulled image is kept as failed", async () => {
+      // Fails on: the after-up image check in composeStep (compose-local.ts): nothing was kept, so the next run read up to date.
+      const store = memStore();
+      const { res } = await step(fake({ checks: oldOnly, afterUp: "timeout" }), http({ rollback: false }), { store });
+      expect(res?.failed).toEqual(["web"]);
+      expect(store.data.web).toEqual(kept(NEW, { check: "failed: after up -d, docker compose ps timed out" }));
+    });
+    test("an up -d that fails after it started the new image is a failed checked update: rolled back", async () => {
+      // Fails on: the failed up -d branch in composeStep (compose-local.ts): FAILED with nothing kept and no rollback.
+      const f = fake({ checks: oldOnly, up: 1, upRecreates: true });
+      const { res } = await step(f, http());
+      expect(res?.checks).toEqual([{ service: "web", was: OLD, pulled: NEW, check: "failed: up -d rc 1", rollback: "passed" }]);
+      expect(f.calls).toContain(`docker tag ${OLD} ${A}`);
+      const store = memStore();
+      await step(fake({ checks: oldOnly, upTimeout: true, upRecreates: true }), http({ rollback: false }), { store });
+      expect(store.data.web).toEqual(kept(NEW, { check: "failed: up -d timed out" }));
+    });
+    test("replicas on mixed images after up -d: a failed checked update, the pulled image kept", async () => {
+      // Fails on: the after-up image check in composeStep (compose-local.ts): FAILED with nothing kept, then HELD at rc 0.
+      const store = memStore();
+      const f = fake({ running: { web: [OLD, OLD], db: [OLD] }, stale: 1, checks: oldOnly });
+      const { res } = await step(f, http({ rollback: false }), { store });
+      expect(res?.failed).toEqual(["web"]);
+      expect(store.data.web).toEqual(kept(NEW, { replicas: 2, check: `failed: after up -d, runs ${NEW}, ${OLD}` }));
+    });
+    test("a skip of the whole step is FAILED for every kept service it did not reach", async () => {
+      // Fails on: the Skip catch in composeStep (compose-local.ts): it only flagged, so failed was [] and rc 0.
+      const services = { db: { policy: "auto" as const }, ...http() };
+      const store = memStore({ web: kept(NEW) });
+      const { res } = await step(fake({ timeout: "docker compose ps -q db", running: { web: [NEW], db: [OLD] } }), services, { store });
+      expect(res?.failed).toEqual(["web"]);
+      expect(res?.parts).toEqual([`FAILED: service web failed its check on ${NEW} and was not checked again: docker compose ps timed out`, "flag: compose services not checked, docker compose ps timed out"]);
+      const r2 = await step(fake({ compose: 1 }), http(), { store });
+      expect(r2.res?.failed).toEqual(["web"]);
+      expect(store.data.web).toEqual(kept(NEW));
+    });
+    test("the replica floor holds for an http check: one of two replicas answering does not clear the failure", async () => {
+      // Fails on: the floor in probe (compose-local.ts): only the healthy branch counted containers, so one 200 cleared it.
+      const store = memStore({ web: kept(NEW, { replicas: 2 }) });
+      const f = fake({ running: { web: [NEW], db: [OLD] }, checks: () => ({ rc: 0, out: "200" }) });
+      const { res } = await step(f, http(), { store });
+      expect(res?.checks?.[0]?.check).toBe("failed: 1 of 2 containers");
+      expect(res?.failed).toEqual(["web"]);
+      expect(store.data.web?.replicas).toBe(2);
+    });
+    test("a stop that comes during a probe is seen after it: a kept failure is not cleared", async () => {
+      // Fails on: the stopping test after the probe in runCheck (compose-local.ts): the passing probe cleared the kept failure.
+      let stop = false;
+      const store = memStore({ web: kept(NEW) });
+      const f = fake({ running: { web: [NEW], db: [OLD] }, checks: () => { stop = true; return { rc: 0, out: "200" }; } });
+      const { res } = await step(f, http(), { store, isStopping: () => stop });
+      expect(res?.failed).toEqual(["web"]);
+      expect(store.data.web).toEqual(kept(NEW, { check: "failed: run stopping" }));
+    });
+    test("a kept failure is read before the image-reference HELD: a kept service now built locally stays FAILED", async () => {
+      // Fails on: the order in composeStep (compose-local.ts): the ref test held the service before the kept read, rc 0.
+      const store = memStore({ web: kept(NEW) });
+      const f = fake({ running: { web: [NEW], db: [OLD] }, config: { web: { build: { context: "." } } }, checks: () => ({ rc: 0, out: "503" }) });
+      const { res } = await step(f, http(), { store });
+      expect(res?.failed).toEqual(["web"]);
+      expect(res?.parts).toEqual([`FAILED: service web still runs ${NEW}, which failed its check: http status 503`]);
+    });
+    test("curl gets the time left in fractional seconds", async () => {
+      // Fails on: --max-time in probe (compose-local.ts): it floored 1.9 s to 1.
+      const f = fake({ checks: () => ({ rc: 0, out: "200" }) });
+      await step(f, http({ timeoutMs: 1900 }));
+      expect(f.calls.find((c) => c.startsWith("curl "))).toContain("--max-time 1.9 ");
     });
   });
   test("no compose, or a read that times out: one flagged skip, nothing changed", async () => {
