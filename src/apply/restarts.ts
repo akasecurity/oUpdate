@@ -51,6 +51,8 @@ export async function restartUpgraded(
     helperRunning?: Map<string, number>;
     /** The run's log: a helper that passed its bound is named there. */
     log?: string[];
+    /** Filled with the launchd target (domain/label) of each daemon restarted now and ok (a kickstart, or the helper, that answered 0), for the release check's owner restart. */
+    restartedTargets?: Set<string>;
   },
 ): Promise<string[]> {
   // `into`: the caller's list, filled as each restart is made, so a stop part-way keeps them.
@@ -170,9 +172,11 @@ export async function restartUpgraded(
           }
         }
       } else ok = (await env.exec(["sudo", "-n", "launchctl", "kickstart", "-k", `system/${label}`])).rc === 0;
+      if (ok) o.restartedTargets?.add(`system/${label}`);
       out.push(`${pkg}(${ok ? "sys" : "FAILED to restart"})`);
     } else if (await env.exists(`${agents}/${label}.plist`)) {
       const ok = (await env.exec(["launchctl", "kickstart", "-k", `gui/${env.uid}/${label}`])).rc === 0;
+      if (ok) o.restartedTargets?.add(`gui/${env.uid}/${label}`);
       out.push(`${pkg}(${ok ? "user" : "FAILED to restart"})`);
     }
   }

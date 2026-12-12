@@ -383,7 +383,7 @@ describe("the verify and its record", () => {
 });
 
 describe("the apply run holds tailscale until it is this host's turn", () => {
-  async function run(o: { order?: string[]; stopping?: boolean; reviewed?: string; host: string; read?: string[]; reader?: string; candidate?: string; candidates?: string[]; dry?: boolean; casks?: string; formulas?: string; lock?: boolean | "throws"; lockSeq?: boolean[]; stopAfterTake?: boolean; onTake?: (files: Map<string, string>) => void; onRelease?: (files: Map<string, string>) => void; noCheck?: boolean; owners?: boolean; two?: boolean; ownersStray?: boolean; infoFails?: boolean; builtin?: boolean; files?: Record<string, string>; installedList?: string; installed?: string; moveAfterCellar?: string; upgradeRc?: number; risky?: string[]; deps?: Record<string, string>; daemon?: "none" | "stopped" | "old"; detached?: boolean; systemServices?: string; helperRc?: number; probeIdle?: boolean; fakeClock?: boolean; busy?: number | "throw" | number[]; busyAfter?: string; startUpgraded?: boolean; waiter?: boolean; noOpt?: boolean; optAfter?: "gone" | "unread"; optAfterUpgrade?: boolean; unreadOpt?: boolean; linkedDir?: boolean; currentAfterCellar?: string; failRead?: string[]; failRemove?: string[]; stoppedLabel?: string; statusRc?: number; failWrite?: string[]; lsof?: string[]; ps?: Record<string, { comm?: string; command?: string; ppid?: string }> }) {
+  async function run(o: { order?: string[]; stopping?: boolean; reviewed?: string; host: string; read?: string[]; reader?: string; candidate?: string; candidates?: string[]; dry?: boolean; casks?: string; formulas?: string; lock?: boolean | "throws"; lockSeq?: boolean[]; stopAfterTake?: boolean; onTake?: (files: Map<string, string>) => void; onRelease?: (files: Map<string, string>) => void; noCheck?: boolean; owners?: boolean; two?: boolean; ownersStray?: boolean; infoFails?: boolean; builtin?: boolean; files?: Record<string, string>; installedList?: string; installed?: string; moveAfterCellar?: string; upgradeRc?: number; risky?: string[]; deps?: Record<string, string>; daemon?: "none" | "stopped" | "old"; detached?: boolean; systemServices?: string; helperRc?: number; probeIdle?: boolean; fakeClock?: boolean; busy?: number | "throw" | number[]; busyAfter?: string; startUpgraded?: boolean; waiter?: boolean; noOpt?: boolean; optAfter?: "gone" | "unread"; optAfterUpgrade?: boolean; unreadOpt?: boolean; linkedDir?: boolean; currentAfterCellar?: string; failRead?: string[]; failRemove?: string[]; stoppedLabel?: string; statusRc?: number; failWrite?: string[]; lsof?: string[]; ps?: Record<string, { comm?: string; command?: string; ppid?: string }>; daemonAfterPid?: string }) {
     const h = fakeHost({ formulas: o.formulas ?? "tailscale", verbose: `tailscale (1.78.0) < ${o.reviewed ?? "1.80.2"}\ngood-a (1.0) < 1.1`, formulaTaps: { tailscale: "homebrew/core", "good-a": "homebrew/core" }, dirs: ["/brew/Cellar", "/brew/Cellar/tailscale/1.78.0", ...(o.linkedDir ? ["/brew/var/homebrew/linked"] : [])], ...(o.daemon === "none" ? { ...(o.files ? { files: o.files } : {}) } : { files: { "/Library/LaunchDaemons/sh.brew.tailscale.plist": "", ...o.files } }), ...(o.upgradeRc ? { upgradeRc: { tailscale: o.upgradeRc } } : {}), ...(o.lsof ? { lsof: o.lsof, ps: o.ps } : {}), ...(o.failWrite ? { failWrite: o.failWrite } : {}), ...(o.failRemove ? { failRemove: o.failRemove } : {}), ...(o.failRead ? { failRead: o.failRead } : {}), ...(o.deps ? { deps: o.deps } : {}), ...(o.installedList ? { answers: { "brew list --formula --full-name": { rc: 0, out: o.installedList } } } : {}), ...(o.casks ? { casks: o.casks, caskTaps: { [o.casks]: "homebrew/cask" } } : {}) });
     const listDir = h.fs.listDir;
     h.fs.listDir = async (d) => (d.startsWith("/state.test/release-checks") || d === "/state.test/tailscale-sweep" || d.startsWith("/state.test/owner") ? [...h.files.keys()].filter((k) => k.startsWith(`${d}/`)).map((k) => k.slice(d.length + 1)) : listDir(d));
@@ -402,6 +402,9 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       const line = argv.join(" ");
       // The daemon of the host (real runs ask before anything is installed): running and on the version in use, unless a test says otherwise.
       if (!upgraded && /^launchctl print system\/(sh\.brew|homebrew\.mxcl|com\.tailscale)/.test(line) && o.daemon !== "none") return o.daemon === "stopped" || (o.stoppedLabel && line.endsWith(o.stoppedLabel)) ? { rc: 113, out: "", err: "not found" } : { rc: 0, out: "\tstate = running\n\tpid = 99\n", err: "" };
+      // The daemon after the upgrade (a test that follows it past the restart): running on a new pid, with no connection open (idle).
+      if (upgraded && o.daemonAfterPid && argv[0]?.endsWith("lsof") && argv.includes("-iTCP")) return { rc: 1, out: "", err: "" };
+      if (upgraded && o.daemonAfterPid && line === "launchctl print system/sh.brew.tailscale") return { rc: 0, out: `\tstate = running\n\tpid = ${o.daemonAfterPid}\n\tpath = /Library/LaunchDaemons/sh.brew.tailscale.plist\n`, err: "" };
       if (o.owners && line === "launchctl print gui/501") return { rc: 0, out: `gui/501 = {\n\tservices = {\n\t\t      77      - \torg.example.tailscale\n${o.two ? "\t\t      78      - \torg.example.tailscale.two\n" : ""}\t}\n}\n`, err: "" };
       if (o.owners && o.two && line === "launchctl print gui/501/org.example.tailscale.two") return { rc: 0, out: "\tstate = running\n\tpid = 78\n\tpath = /home.test/Library/LaunchAgents/org.example.tailscale.two.plist\n", err: "" };
       if (o.owners && line === "launchctl print gui/501/org.example.tailscale") return { rc: 0, out: "\tstate = running\n\tpid = 77\n\tpath = /home.test/Library/LaunchAgents/org.example.tailscale.plist\n", err: "" };
@@ -1130,8 +1133,13 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       expect(r.text).not.toContain("release check tailscale:");
     }
   });
+  /** The daemon after the restart step: pid 100 on the new keg, idle (so the pre-check scan finds nothing left on the previous one). */
+  const daemonOnNew = {
+    daemonAfterPid: "100", fakeClock: true, lsof: ["COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\ntailscaled 100 root txt REG 1,4 1 2 /brew/Cellar/tailscale/1.80.2/bin/tailscaled\n"],
+    ps: { "100": { comm: "tailscaled", command: "/brew/Cellar/tailscale/1.80.2/bin/tailscaled", ppid: "1" } },
+  };
   test("a busy check that exits 0 lets the turn go on; it is not run when the turn is not this host's, nor in a dry run", async () => {
-    const go = await run({ host: "host-a", dry: false, busy: 0 });
+    const go = await run({ host: "host-a", dry: false, busy: 0, ...daemonOnNew });
     // Asked first right before the install (then before each restart of the daemon).
     expect(go.calls[0]).toBe("/x/busy --local");
     expect(go.brew).toContain("brew upgrade tailscale");
@@ -1156,6 +1164,17 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     const late = await run({ host: "host-a", dry: false, busy: [0, 1, 1, 1, 1, 1] });
     expect(late.brew).toContain("brew upgrade tailscale");
     expect(late.brew.some((l) => l.includes("kickstart"))).toBe(false);
+  });
+  test("a daemon the restart step restarted onto the new keg this run (host not busy then) is not restarted again by its release check's owner restart: no second ask, no second kickstart, the check does not wait on a host busy since", async () => {
+    // Fails at src/apply/run-release.ts (restartOwner's phase "new" jobs): the owner restart restarted the daemon the restart step had just moved onto the new keg, asking the gate again, so a host busy since kept the check waiting (and a host still free got a second kickstart).
+    const after = daemonOnNew;
+    const late = await run({ host: "host-a", dry: false, busy: [0, 0, 1, 1, 1, 1], ...after });
+    expect(late.calls.filter((c) => c.startsWith("/x/busy"))).toEqual(["/x/busy --local", "/x/busy --local"]);
+    expect(late.brew.filter((l) => l.includes("kickstart"))).toEqual(["sudo -n launchctl kickstart -k system/sh.brew.tailscale"]);
+    expect(late.text).not.toContain("check waits for its owner");
+    expect(late.text).toContain("release check tailscale 1.80.2: attempt 1/2 PASS");
+    const free = await run({ host: "host-a", dry: false, busy: [0, 0, 0, 0, 0, 0], ...after });
+    expect(free.brew.filter((l) => l.includes("kickstart"))).toEqual(["sudo -n launchctl kickstart -k system/sh.brew.tailscale"]);
   });
   test("the owner restart asks the busy gate onto the new version, and never for the rollback (phase restored)", () => {
     // Fails if the restored phase loses its ungated decision (run-release.ts ownerGate): the rollback's owner restart would wait on a busy host, left on a failed keg.
@@ -1294,9 +1313,11 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     expect(stale.text).toContain("tailscale held at this host's turn");
   });
   test("one label with a system plist and a user plist is one target, the system one, in the pre-check as in the restart", async () => {
-    const r = await run({ host: "host-a", dry: false, files: { "/home.test/Library/LaunchAgents/sh.brew.tailscale.plist": "" } });
-    expect(r.brew).toContain("launchctl print system/sh.brew.tailscale");
-    expect(r.brew.some((l) => l.startsWith("launchctl print gui/"))).toBe(false);
+    const r = await run({ host: "host-a", dry: false, files: { "/home.test/Library/LaunchAgents/sh.brew.tailscale.plist": "" }, ...daemonOnNew });
+    // The restart step restarts the system target, and the owner restart names the same one (so it is seen as restarted this run, not asked about again).
+    expect(r.brew).toContain("sudo -n launchctl kickstart -k system/sh.brew.tailscale");
+    expect(r.text).toContain("release check owner: sh.brew.tailscale restarted this run after the upgrade");
+    expect(r.brew.some((l) => l.includes(" gui/"))).toBe(false);
     expect(r.brew).toContain("brew upgrade tailscale");
   });
   test("a saved FAIL is rolled back and held even when its sweep record can never be written; the pending record stays until the failed record lands, then it goes", async () => {

@@ -460,6 +460,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const restartOpts = {
     deferred: cfg.deferred, helper: cfg.restartHelper, labelRestart: cfg.labelRestart, staleKegUnlisted: cfg.staleKegUnlisted, detachedLog: join(cfg.stateDir, "restart.log"), ownerHanded, helperRunning,
     staleOwners: cfg.staleOwners, log,
+    // The daemons this run's restart step restarted onto their upgraded keg: the release check's owner restart onto the new version does not restart them again.
+    restartedTargets: new Set<string>(),
     // The busy gate (restart-gate.ts): every restart of a Tailscale daemon made through these options asks it; the rollback passes ungated.
     ...(cfg.tailscaleBusyCheck ? { busyGate: cfg.tailscaleBusyCheck } : {}),
   };
