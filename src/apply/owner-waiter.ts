@@ -34,7 +34,7 @@
 
 import { closeSync, mkdirSync, openSync, writeFileSync } from "node:fs";
 import { dlopen, FFIType } from "bun:ffi";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { LOG_ONLY, stillRunningAfterTimeout, type Exec } from "./exec.ts";
 import { inTailscaleRack, restartGate } from "./restart-gate.ts";
 import { kegHolders, lsofIncomplete } from "./holders.ts";
@@ -135,7 +135,8 @@ export interface QueuedOwner {
   expect?: string;
   /**
    * A release check's rollback hands this job over (its record rolled back, the restart onto the restored version still ahead): restarted without the busy
-   * gate, as the rollback's own restarts are, so a busy host never stays on the failed keg.
+   * gate, as the rollback's own restarts are, so a busy host never stays on the failed keg; only while its formula is still linked to `expect` (the restored
+   * keg): a newer keg linked meanwhile is restarted gated, as any other job.
    */
   rollback?: boolean;
 }
@@ -543,9 +544,21 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
    * The busy gate for this job's pid (restart-gate.ts): why it is busy ("" to go, undefined when not asked), and `slow` when it ran anything that takes a
    * while (the check, or the ownership lookup alone when the job turned out not to run Tailscale): then the job's last idle sample and pid read follow it.
    */
+  /**
+   * Whether a rollback's job would still restart onto the restored keg: the formula's opt link (`<prefix>/opt/<formula>`, what its service runs) resolves to
+   * `expect`. A newer keg linked while the entry stayed queued, no `expect`, or a link that cannot be read: no (the job is gated as usual).
+   */
+  const restoredLinked = async (q: QueuedOwner) => {
+    if (!q.expect) return false;
+    const cellar = dirname(dirname(q.expect));
+    const opt = join(dirname(cellar), "opt");
+    const r = await env.exec(["/usr/bin/readlink", join(opt, basename(dirname(q.expect)))]);
+    const target = r.out.trim();
+    return r.rc === 0 && !r.timedOut && target !== "" && resolve(opt, target) === q.expect;
+  };
   const gate = async (q: QueuedOwner, pid: string) => {
-    // The rollback's jobs pass ungated (restart-gate.ts): not asked, nothing slow ran.
-    if (q.rollback) return { why: undefined, slow: false };
+    // The rollback's jobs pass ungated (restart-gate.ts) while the formula is still linked to the restored keg the entry expects: not asked, nothing slow ran.
+    if (q.rollback && (await restoredLinked(q))) return { why: undefined, slow: false };
     let looked = false;
     const why = await restartGate(env.exec, o.busyGate, q.label, () => ((looked = true), runsTailscale(q, pid)));
     return { why, slow: why !== undefined || looked };

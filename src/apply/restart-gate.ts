@@ -4,8 +4,9 @@
 // package a single holder row names: the label, or anything the restarted pid maps (its executable or a library) in the tailscale rack. Exit 0 of the check is
 // "not busy"; anything else, a timeout, or a check that cannot run is busy: no restart, and whoever asks again (the release check's owner restart, the next
 // run) decides later. The rollback's own restarts pass ungated, and so do the owners a rollback hands to the owner waiter (queued marked `rollback`, by a
-// rolled-back record of a removed check). Residual: a rollback whose restored restart failed ends its record, and a later run's stale-keg scan queues the
-// owner unmarked (it has no record to tell it a rollback), so on a busy host that owner waits, and the host can stay on the failed keg's daemon.
+// rolled-back record of a removed check) while their formula is still linked to the restored keg; a newer keg linked meanwhile is gated. Residual: a
+// rollback whose restored restart failed ends its record, and a later run's stale-keg scan queues the owner unmarked (it has no record to tell it a
+// rollback), so on a busy host that owner waits, and the host can stay on the failed keg's daemon.
 
 import type { Exec } from "./exec.ts";
 import { busyCheck } from "./tailscale-sweep.ts";
