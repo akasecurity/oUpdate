@@ -92,9 +92,13 @@ describe("commandReviewer caller's cap", () => {
     const r = commandReviewer({ name: "marker", argv: ["/bin/sh", "-c", `: > '${marker}'; echo APPROVE`], workRoot: root });
     expect(await r.review("p")).toContain("APPROVE");
     rmSync(marker);
-    // The review dir now exists: fill it so that emptying it takes far longer than the cap.
+    // The review dir now exists: leave a file in it, and let the monotonic clock jump past the cap the moment the setup has emptied it. A setup
+    // that "takes long" by its real speed raced the cap (6000 files emptied in under 50 ms on a fast disk: the command was spawned).
     const dir = join(root, readdirSync(root).find((d) => d.startsWith("oupdate-review-"))!);
-    for (let i = 0; i < 6000; i++) writeFileSync(join(dir, `f${i}`), "");
+    const left = join(dir, "left-over");
+    writeFileSync(left, "");
+    const realNow = performance.now.bind(performance);
+    spies.push(spyOn(performance, "now").mockImplementation(() => realNow() + (existsSync(left) ? 0 : 60_000)));
     const e = await r.review("p", { timeoutMs: 50 }).then(() => undefined, (x: unknown) => x);
     expect((e as ReviewerError).capped).toBe(true);
     await Bun.sleep(1000);
