@@ -510,6 +510,31 @@ describe("composeStep", () => {
       const w = await step(mk(), two, { store: full });
       expect(w.res?.parts.filter((p) => p.includes("could not be written"))).toEqual(["FAILED: compose failed-check state could not be written: disk full"]);
     });
+    test("a kept failure of a service that is now report-only or no longer listed is still FAILED, and is not checked or rolled back", async () => {
+      // Fails on: the `listed` filter and the early return in composeStep (compose-local.ts): a kept entry of a report-only or removed service was never visited, so the run was rc 0 with its failed image unreported.
+      const msg = (name: string, why: string) => `FAILED (kept): service ${name} failed its check on ${NEW}; no longer checked (${why}); clear it by deleting its entry from compose-checks.json in the state dir, or list the service again`;
+      for (const services of [{ web: { policy: "report" } }, { db: { policy: "auto" } }] as Record<string, ServiceConfig>[]) {
+        const store = memStore({ web: kept(NEW) });
+        const f = fake({ checks: oldOnly });
+        const { res } = await step(f, services, { store });
+        expect(res?.failed).toContain("web");
+        expect(res?.parts).toContain(msg("web", services.web ? "policy report" : "removed"));
+        expect(changes(f.calls).filter((c) => c.endsWith(" web"))).toEqual([]);
+        expect(f.calls.some((c) => c.startsWith("docker tag "))).toBe(false);
+        expect(store.data.web).toEqual(kept(NEW));
+      }
+    });
+    test("no service to check and a failed-check state that cannot be read is a FAILED part, not a silent skip", async () => {
+      // Fails on: the `!unread` in the early return of composeStep (compose-local.ts): an unreadable state hid every kept failure behind an undefined result.
+      const store: FailedCheckStore = { load: async () => { throw new Error("not JSON"); }, save: async () => { throw new Error("must not write"); } };
+      const { res } = await step(fake({}), { web: { policy: "report" } }, { store });
+      expect(res?.stateFailed).toBe(true);
+      expect(res?.parts).toEqual(["FAILED: compose failed-check state could not be read: not JSON"]);
+    });
+    test("no service to check and no kept failure is no compose step", async () => {
+      // Fails on: the early return in composeStep (compose-local.ts): an empty state gave a result with nothing in it.
+      expect((await step(fake({}), { web: { policy: "report" } })).res).toBeUndefined();
+    });
     test("a failed-check state that cannot be written is a FAILED part", async () => {
       // Fails on: the save catch in composeStep (compose-local.ts): it was a WARNING log line only.
       const store: FailedCheckStore = { load: async () => ({}), save: async () => { throw new Error("disk full"); } };

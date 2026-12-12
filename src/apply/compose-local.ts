@@ -132,7 +132,8 @@ export async function composeStep(
   o: { dryRun: boolean; now: Date; reviewBudgetMs?: number; sleep?: (ms: number) => Promise<void>; clock?: () => number; isStopping?: () => boolean; failedChecks?: FailedCheckStore },
 ): Promise<ComposeStepResult | undefined> {
   const listed = Object.entries(c.services ?? {}).filter(([, s]) => s.policy !== "report");
-  if (!listed.length) return undefined;
+  // Nothing listed to check: only a kept failure (read below) or an unreadable state keeps the step from ending here.
+  if (!listed.length && !o.failedChecks) return undefined;
   const lines: string[] = [];
   const flags: string[] = [];
   const failures: string[] = [];
@@ -152,6 +153,15 @@ export async function composeStep(
     stateFailed = unread = true;
     failures.push(`FAILED: compose failed-check state could not be read: ${e instanceof Error ? e.message : String(e)}`);
   }
+  // A kept failure of a service that is report-only now or no longer listed is never visited by the loop below: still FAILED (rc 1) until the entry is cleared.
+  // Not re-checked, not rolled back, not changed.
+  for (const [name, k] of Object.entries(kept).sort(([x], [y]) => x.localeCompare(y))) {
+    if (listed.some(([l]) => l === name)) continue;
+    failed.push(name);
+    failures.push(`FAILED (kept): service ${name} failed its check on ${k.image}; no longer checked (${c.services?.[name] ? "policy report" : "removed"}); clear it by deleting its entry from compose-checks.json in the state dir, or list the service again`);
+  }
+  if (!listed.length && !failed.length && !unread) return undefined;
+  if (!listed.length) return { parts: failures, failed, lines, checks, ...(stateFailed ? { stateFailed: true as const } : {}) };
   let keptChanged = false;
   let writeReported = false;
   const save = async () => {
