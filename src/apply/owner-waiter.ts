@@ -534,8 +534,15 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     if (lsofIncomplete(r) !== undefined) return true;
     return r.out.split("\n").some((line) => { const f = line.trim().split(/\s+/); return f[1] === pid && inTailscaleRack(cellar, f.at(-1) ?? ""); });
   };
-  /** The busy gate for this job's pid (restart-gate.ts): "" to go. */
-  const gate = (q: QueuedOwner, pid: string) => restartGate(env.exec, o.busyGate, q.label, () => runsTailscale(q, pid));
+  /**
+   * The busy gate for this job's pid (restart-gate.ts): why it is busy ("" to go, undefined when not asked), and `slow` when it ran anything that takes a
+   * while (the check, or the ownership lookup alone when the job turned out not to run Tailscale): then the job's last idle sample and pid read follow it.
+   */
+  const gate = async (q: QueuedOwner, pid: string) => {
+    let looked = false;
+    const why = await restartGate(env.exec, o.busyGate, q.label, () => ((looked = true), runsTailscale(q, pid)));
+    return { why, slow: why !== undefined || looked };
+  };
   const onDeletedKeg = async (pid: string, keg: string, strict = false, expect?: string) => {
     const r = await env.exec([o.lsof, "-nP", "-w", "-a", "-p", pid, "-d", "txt,mem"]);
     if (r.rc !== 0) return undefined;
@@ -639,11 +646,11 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     for (let tries = 0; ; tries++) {
       env.log(`${shown(q.label)}: waiting for idle (pid ${pid})`);
       if (!(await waitIdle(q, pid))) return { kind: "busy", line: `held: busy ${shown(q.label)} (busy past ${Math.round(bound / 60_000)} min)` };
-      // Right before the restart, in one order: the busy gate, then (when it was asked: the check may take a while) one more idle sample, then the pid read
-      // last. A connection taken meanwhile, or a pid launchd replaced meanwhile, is waited on again; nothing slow runs after the last pid read.
-      const busy = await gate(q, pid);
+      // Right before the restart, in one order: the busy gate, then (when it ran anything slow: the check, or the ownership lookup) one more idle sample,
+      // then the pid read last. A connection taken meanwhile, or a pid launchd replaced meanwhile, is waited on again; nothing slow runs after the last pid read.
+      const { why: busy, slow } = await gate(q, pid);
       if (busy) return { kind: "busy", line: `held: busy ${shown(q.label)} (host busy: ${busy})` };
-      if (busy !== undefined && !(await idleNow(q, pid))) {
+      if (slow && !(await idleNow(q, pid))) {
         if (tries >= REPLACED_MAX) return { kind: "busy", line: `held: busy ${shown(q.label)} (went busy again during the busy check ${REPLACED_MAX + 1} times)` };
         env.log(`${shown(q.label)}: busy again after the busy check (pid ${pid})`);
         continue;
@@ -712,16 +719,16 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
       if (!(await waitIdle(q, q.pid))) return { kind: "busy", line: `held: busy ${shown(q.label)} (busy past ${Math.round(bound / 60_000)} min)` };
       const after = await check();
       if (after) return after;
-      const busy = await gate(q, q.pid);
+      const { why: busy, slow } = await gate(q, q.pid);
       if (busy) return { kind: "busy", line: `held: busy ${shown(q.label)} (host busy: ${busy})` };
-      // After an asked gate (the check may take a while), in one order: one more idle sample (a connection taken meanwhile is waited on again), then the pid
-      // read last (ended, changed or already off the keg is not restarted); nothing slow runs after it.
-      if (busy !== undefined && !(await idleNow(q, q.pid))) {
+      // After a gate that ran anything slow (the check, or the ownership lookup), in one order: one more idle sample (a connection taken meanwhile is waited
+      // on again), then the pid read last (ended, changed or already off the keg is not restarted); nothing slow runs after it.
+      if (slow && !(await idleNow(q, q.pid))) {
         if (tries >= REPLACED_MAX) return { kind: "busy", line: `held: busy ${shown(q.label)} (went busy again during the busy check ${REPLACED_MAX + 1} times)` };
         env.log(`${shown(q.label)}: busy again after the busy check (pid ${q.pid})`);
         continue;
       }
-      if (busy === undefined) break;
+      if (!slow) break;
       const last = await check();
       if (last) return last;
       break;
