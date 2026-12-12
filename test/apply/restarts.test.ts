@@ -74,6 +74,130 @@ describe("restartUpgraded", () => {
       await child.exited;
     }
   });
+  // The busy gate: asked only for a restart of a tailscale daemon label; detached, by the deferred script under a bound.
+  const gateDir = async () => {
+    const { mkdtempSync, writeFileSync: wf, chmodSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const dir = mkdtempSync(join(tmpdir(), "oup-busy-"));
+    // A stand-in sudo on PATH records what it would have run.
+    wf(join(dir, "sudo"), `#!/bin/sh\nprintf "%s\\n" "$*" > "${dir}/ran"\n`);
+    chmodSync(join(dir, "sudo"), 0o755);
+    const check = (body: string) => (wf(join(dir, "busy"), `#!/bin/sh\n${body}\n`), chmodSync(join(dir, "busy"), 0o755));
+    return { dir, busy: join(dir, "busy"), check };
+  };
+  const TS_PLIST = "/Library/LaunchDaemons/sh.brew.tailscale.plist";
+  const runScript = async (dir: string, argv: string[], pipe = false) => {
+    const { existsSync, readFileSync: rf, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    rmSync(join(dir, "ran"), { force: true });
+    const t0 = Date.now();
+    const p = Bun.spawnSync(argv, { env: { PATH: `${dir}:/usr/bin:/bin` }, stdout: pipe ? "pipe" : "ignore", stderr: pipe ? "pipe" : "ignore" });
+    return { ms: Date.now() - t0, code: p.exitCode, out: pipe ? (p.stdout?.toString() ?? "") : "", err: pipe ? (p.stderr?.toString() ?? "") : "", ran: existsSync(join(dir, "ran")) ? rf(join(dir, "ran"), "utf8").trim() : undefined };
+  };
+  test("a detached tailscale restart asks the busy gate after its delay, right before the helper: busy, or a check that cannot run, makes no restart, said on stderr", async () => {
+    // Fails on: the detached script's busy notice on stdout (realSpawnDetached drops stdout), and the package spliced into its text.
+    const g = await gateDir();
+    const { rmSync } = await import("node:fs");
+    try {
+      const { e, spawned } = env([TS_PLIST, HELPER]);
+      const o = { deferred: [], helper: { path: HELPER, packages: [], detached: ["tailscale"], delaySec: 0 }, detachedLog: "/log.test", busyGate: [g.busy, "--local"] };
+      expect(await restartUpgraded(e, ["tailscale"], o)).toEqual(["tailscale(sys,deferred)"]);
+      g.check('[ "$1" = --local ] || exit 9\nexit 1');
+      const busy = await runScript(g.dir, spawned[0]!, true);
+      expect(busy.ran).toBeUndefined();
+      expect(busy.err).toContain("tailscale: busy, deferred restart not made");
+      expect(busy.out).toBe("");
+      rmSync(g.busy);
+      expect((await runScript(g.dir, spawned[0]!)).ran).toBeUndefined();
+      g.check('[ "$1" = --local ] || exit 9\nexit 0');
+      expect((await runScript(g.dir, spawned[0]!)).ran).toBe(`-n ${HELPER} tailscale`);
+      // Nothing of the package or the check is spliced into the script text.
+      expect(spawned[0]![2]).not.toContain("tailscale");
+      expect(spawned[0]![2]).not.toContain(g.busy);
+      // Another package's detached restart is not gated: the plain script.
+      const a = env(["/Library/LaunchDaemons/sh.brew.a.plist", HELPER]);
+      await restartUpgraded(a.e, ["a"], { ...o, helper: { ...o.helper, detached: ["a"] } });
+      expect(a.spawned[0]).toEqual(["/bin/sh", "-c", `sleep 0; exec sudo -n "$0" "$1"`, HELPER, "a"]);
+    } finally {
+      rmSync(g.dir, { recursive: true, force: true });
+    }
+  });
+  test("the detached busy check is bounded on its own clock: one that ignores TERM and exits 0 after the bound is busy, and no restart is made", async () => {
+    // Fails on: the watchdog only sending TERM and the script trusting the exit status (a check that traps TERM and exits 0 late restarted).
+    const g = await gateDir();
+    const { rmSync } = await import("node:fs");
+    try {
+      g.check("trap '' TERM\nsleep 3\nexit 0");
+      const { e, spawned } = env([TS_PLIST, HELPER]);
+      await restartUpgraded(e, ["tailscale"], { deferred: [], helper: { path: HELPER, packages: [], detached: ["tailscale"], delaySec: 0 }, detachedLog: "/log.test", busyGate: [g.busy], busyTimeoutSec: 1 });
+      const r = await runScript(g.dir, spawned[0]!);
+      expect(r.ran).toBeUndefined();
+      expect(r.ms).toBeLessThan(9000);
+    } finally {
+      rmSync(g.dir, { recursive: true, force: true });
+    }
+  });
+  test("a quick answer leaves no watchdog behind: the script ends with the check, its sleep killed", async () => {
+    // Fails on: the watchdog's sleep left running after the check answered (it held the script's output open until the bound).
+    const g = await gateDir();
+    const { rmSync } = await import("node:fs");
+    try {
+      g.check(`touch "${g.dir}/asked"\nexit 0`);
+      const { e, spawned } = env([TS_PLIST, HELPER]);
+      // An odd bound, so its watchdog sleep can be found by its command line.
+      await restartUpgraded(e, ["tailscale"], { deferred: [], helper: { path: HELPER, packages: [], detached: ["tailscale"], delaySec: 0 }, detachedLog: "/log.test", busyGate: [g.busy], busyTimeoutSec: 13 });
+      const sleeps = () => Bun.spawnSync(["/bin/ps", "-axo", "command="]).stdout.toString().split("\n").filter((l) => l.trim() === "sleep 13").length;
+      const before = sleeps();
+      const r = await runScript(g.dir, spawned[0]!);
+      expect(r.ran).toBe(`-n ${HELPER} tailscale`);
+      // The check ran under the watchdog, and the watchdog's sleep is gone with it.
+      expect((await import("node:fs")).existsSync(`${g.dir}/asked`)).toBe(true);
+      expect(sleeps()).toBe(before);
+    } finally {
+      rmSync(g.dir, { recursive: true, force: true });
+    }
+  });
+  const gatedEnv = (plists: string[]) => {
+    const calls: string[] = [];
+    const spawned: string[][] = [];
+    let busyRc = 0;
+    const e: RestartEnv = {
+      exec: async (argv) => {
+        calls.push(argv.join(" "));
+        if (argv[0] === "/x/busy") return { rc: busyRc, out: busyRc ? "1 job\n" : "", err: "" };
+        // The host turns busy once b has been restarted.
+        if (argv.join(" ").endsWith("sh.brew.b")) busyRc = 1;
+        return { rc: 0, out: "", err: "" };
+      },
+      home: "/home.test", uid: 501,
+      exists: async (p) => plists.includes(p),
+      spawnDetached: async (argv) => (spawned.push(argv), 4242),
+    };
+    return { e, calls, spawned, setBusy: (rc: number) => void (busyRc = rc) };
+  };
+  test("a restart made now asks the busy gate right before the tailscale daemon's own restart: busy is not restarted, the others are not asked", async () => {
+    // Fails on: restartUpgraded asking nothing before a synchronous restart of a tailscale label.
+    const g = gatedEnv(["/Library/LaunchDaemons/sh.brew.b.plist", TS_PLIST]);
+    const out = await restartUpgraded(g.e, ["b", "tailscale"], { deferred: [], detachedLog: "/log.test", busyGate: ["/x/busy"] });
+    expect(out).toEqual(["b(sys)", "tailscale(busy, not restarted)"]);
+    expect(g.calls).toEqual(["sudo -n launchctl kickstart -k system/sh.brew.b", "/x/busy"]);
+    // ungated (the rollback's restart): restarted whatever the host is doing, nothing asked.
+    const u = gatedEnv([TS_PLIST]);
+    u.setBusy(1);
+    expect(await restartUpgraded(u.e, ["tailscale"], { deferred: [], detachedLog: "/log.test", busyGate: ["/x/busy"], ungated: true })).toEqual(["tailscale(sys)"]);
+    expect(u.calls).toEqual(["sudo -n launchctl kickstart -k system/sh.brew.tailscale"]);
+  });
+  test("a tailscale label handed to its owner command (labelRestart), detached or not, asks the busy gate first: busy spawns nothing", async () => {
+    // Fails on: the labelRestart branch of restartUpgraded spawning the owner command at once, before any busy ask (detached included).
+    for (const detached of [["tailscale"], []]) {
+      const g = gatedEnv([TS_PLIST]);
+      g.setBusy(1);
+      const out = await restartUpgraded(g.e, ["tailscale"], { deferred: [], detachedLog: "/log.test", helper: { path: HELPER, packages: [], detached }, labelRestart: { "sh.brew.tailscale": ["/opt/owner.test/restart"] }, busyGate: ["/x/busy"] });
+      expect(out).toEqual(["tailscale(busy, not restarted)"]);
+      expect(g.spawned).toEqual([]);
+    }
+  });
   test("a detached restart is not scheduled beside a helper of the same package still running as root", async () => {
     // Fails on: the helperRunning check in the detached branch of restartUpgraded (restarts.ts); without it the deferred helper is spawned and runs beside the hung one.
     const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });

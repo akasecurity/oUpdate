@@ -395,10 +395,12 @@ export async function releaseChecksSection(rt: RunCtx) {
         save: async () => savePending(rcEnv, p),
         stopping: stoppingNow,
         restartOwner: async (phase) => {
+          // The busy gate is asked by each restart right before it runs (restart-gate.ts): a busy owner restart comes back busy and the check waits. The
+          // rollback's restarts (phase "restored") pass ungated: a busy host is never kept on a failed keg.
           const keg = join(p.rack, phase === "new" ? p.from : to);
           const into: string[] = [];
           if (phase === "restored") {
-            await restartUpgraded({ exec: x, restartExec: waiterEnv.exec, exists: fs.exists, spawnDetached: fs.spawnDetached, home: fs.home, uid: fs.uid }, [p.formula], { ...restartOpts, into });
+            await restartUpgraded({ exec: x, restartExec: waiterEnv.exec, exists: fs.exists, spawnDetached: fs.spawnDetached, home: fs.home, uid: fs.uid }, [p.formula], rollbackRestartOpts(restartOpts, into));
             // A helper this restart left running as root is kept on the record too, whether or not an after is wanted.
             if (noteHelper(p, restartOpts.helperRunning ?? new Map(), helperStartTime)) await savePending(rcEnv, p);
           }
@@ -419,7 +421,7 @@ export async function releaseChecksSection(rt: RunCtx) {
           const running = helperHeld();
           const o = running !== undefined
             ? { kind: "failed" as const, note: `owner restarts not made: a root restart process (pid ${running}) is still running` }
-            : await ownerJobs(rt, jobs);
+            : await ownerJobs(rt, jobs, phase);
           if ("running" in o && o.running !== undefined && o.argv) {
             // Kept for the run: no `after`, no other restart of the owners this argv covers, and no owner waiter beside it (the key is no package name).
             restartOpts.helperRunning?.set(ownerArgvKey(o.argv), o.running);
@@ -592,7 +594,17 @@ async function startDeferredWaiter(rt: RunCtx) {
 }
 
 /** A release check's owner jobs, inline, as the waiter does them: failed, busy, or ok. */
-async function ownerJobs(rt: RunCtx, jobs: QueuedOwner[]): Promise<{ kind: "ok" | "busy" | "failed"; note: string; running?: number; argv?: string[] }> {
+/** The rollback's restart options: the run's, never held by the busy gate. */
+export function rollbackRestartOpts<T extends object>(o: T, into: string[]): T & { into: string[]; ungated: true } {
+  return { ...o, into, ungated: true };
+}
+
+/** The busy gate of an owner restart: asked before the restart onto the new version, never before the rollback's (phase "restored"). */
+export function ownerGate(cfg: { tailscaleBusyCheck?: string[] }, phase: "new" | "restored"): { busyGate?: readonly string[] } {
+  return phase === "new" && cfg.tailscaleBusyCheck ? { busyGate: cfg.tailscaleBusyCheck } : {};
+}
+
+async function ownerJobs(rt: RunCtx, jobs: QueuedOwner[], phase: "new" | "restored"): Promise<{ kind: "ok" | "busy" | "failed"; note: string; running?: number; argv?: string[] }> {
   const { now, r, log, clock, waiterEnv, cfg, fs, exec } = rt;
   if (!jobs.length) return { kind: "ok", note: "" };
   const env: OwnerWaiterEnv = {
@@ -601,7 +613,7 @@ async function ownerJobs(rt: RunCtx, jobs: QueuedOwner[]): Promise<{ kind: "ok" 
     now: clock.now, sleep: clock.sleep, httpStatus: clock.httpStatus, takeLock: async () => true, releaseLock: async () => {},
     log: (l) => log.push(`    owner: ${l}`),
   };
-  const ops = ownerOps(env, { dir: ownerDir(cfg.stateDir), lsof: cfg.lsof, staleOwners: cfg.staleOwners ?? [], keepUnmatched: true });
+  const ops = ownerOps(env, { dir: ownerDir(cfg.stateDir), lsof: cfg.lsof, staleOwners: cfg.staleOwners ?? [], keepUnmatched: true, ...ownerGate(cfg, phase) });
   let kind: "ok" | "busy" | "failed" = "ok";
   let running: number | undefined;
   let runningArgv: string[] | undefined;

@@ -16,8 +16,9 @@
 
 import { basename, dirname } from "node:path";
 import { groupAlive, helperTimeoutLine, liveHelperFor, isStopping, LOG_ONLY, LSOF_STREAM_BYTES, stillRunningAfterTimeout, type Exec } from "./exec.ts";
-import { kegHolders, type Holder } from "./holders.ts";
+import { kegHolders, lsofIncomplete, type Holder } from "./holders.ts";
 import { matchCommand, matchOwner, parsePrint, parsePrintCommand, type QueuedOwner, type StaleOwner } from "./owner-waiter.ts";
+import { inTailscaleRack, restartGate } from "./restart-gate.ts";
 
 export { kegHolders, type Holder };
 
@@ -87,10 +88,7 @@ export async function lsofMaps(env: KegEnv, bin: string, log: string[], strict =
   // A complete answer: exit 0, nothing on stderr, the COMMAND header, at least one row past it, every row with lsof's
   // nine fields and a numeric pid, and the last line ended (a cut-off answer is not a scan). dirty: what is not.
   if (scan) {
-    const rows = r.out.split("\n").filter((l) => l.trim() !== "" && !l.startsWith("COMMAND"));
-    const whole = (l: string) => { const f = l.trim().split(/\s+/); return f.length >= 9 && /^\d+$/.test(f[1]!); };
-    scan.dirty = r.rc !== 0 ? "exited non-zero" : r.err.trim() ? "printed something on stderr" : !r.out.endsWith("\n") ? "printed a cut-off last line"
-      : !r.out.split("\n").some((l) => l.startsWith("COMMAND")) ? "printed no COMMAND header" : !rows.length ? "listed no process" : !rows.every(whole) ? "printed a row that is not lsof's" : undefined;
+    scan.dirty = lsofIncomplete(r);
     scan.clean = scan.dirty === undefined;
   }
   const why = r.rc === 127 ? "is not executable" : r.rc !== 0 ? "exited non-zero" : !r.out.trim() ? "returned nothing" : strict && !r.out.split("\n").some((l) => l.startsWith("COMMAND")) ? "printed no COMMAND header" : "";
@@ -175,6 +173,8 @@ export interface KegOptions {
   ownerFailed?: ReadonlySet<string>;
   /** Labels (a command job's: its glob) the last waiter held as busy: queued again, counted as held busy. Per glob, not per pid: every pid of a busy glob counts busy. */
   ownerBusy?: ReadonlySet<string>;
+  /** The busy gate (restart-gate.ts): a Tailscale daemon (by its label) is not restarted while it says busy (held busy, left to its release check's owner restart). */
+  busyGate?: readonly string[];
   /**
    * A release check's formula racks, each with the one keg its owners must run (the candidate, or the
    * restored version after a rollback): every other keg of the rack counts as stale though it is on
@@ -570,6 +570,9 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     return true;
   };
   /** Makes the restart; returns how a package on this target is accounted for. */
+  /** Whether this pid runs Tailscale: the keg it was met on, or any file it maps (its executable included), is in the tailscale rack. An incomplete scan counts as yes (fail closed). */
+  const runsTailscale = (pid: string, keg: string) =>
+    inTailscaleRack(cellar, keg) || !scan.clean || maps.split("\n").some((line) => { const f = line.trim().split(/\s+/); return f[1] === pid && inTailscaleRack(cellar, f.at(-1) ?? ""); });
   const restartOnce = async (pkg: string, label: string, target: string, system: boolean, helper: boolean, pid: string, keg: string): Promise<Outcome> => {
     // A helper from step 2 still running as root: no second helper, kickstart or owner restart races it.
     // Held by the daemon's own package (and the package its brew service label names, below) when its executable is a keg file in the cellar: a dependency keg sorting before the helper's keg must not
@@ -632,6 +635,15 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
       log.push(o.dryRun ? `    dry-run: would report ${target} only (not on the restart list)` : `    ${pkg}: ${label} not on the restart list — reported only`);
       return { said: "reported only", record: (p) => mark(p, "reported", target) };
     }
+    // The busy gate, right before anything below restarts the job now (an owner command, the helper, a kickstart), keyed by what is restarted (its label, or
+    // anything its pid maps in the tailscale rack) whatever package this holder was met under. An owner queued above is not restarted here: its restart asks.
+    if (!o.dryRun) {
+      const why = await restartGate(env.exec, o.busyGate, label, () => runsTailscale(pid, keg));
+      if (why) {
+        log.push(`    ${pkg}: host busy (${why}) — ${target} not restarted, left to its release check's owner restart`);
+        return { said: "held busy", record: (p) => mark(p, "busy", target) };
+      }
+    }
     if (policy !== undefined && policy !== "kickstart") {
       const by = basename(policy[0] ?? "");
       // Step 2 already handed this label to its owner this run: never a second spawn.
@@ -664,11 +676,13 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
       let kicked = false;
       let helperRunning = false;
       let helperPid = 0;
+      let helperTried = false;
       if (o.dryRun) {
         log.push(`    dry-run: would kickstart ${target}`);
         kicked = true;
       } else {
         if (helper && o.restartHelper?.packages.includes(pkg) && (await env.exists(o.restartHelper.path))) {
+          helperTried = true;
           const argv = ["sudo", "-n", o.restartHelper.path, pkg];
           const hr = await (env.restartExec ?? env.exec)(argv, { ...(o.restartHelper.timeoutSec !== undefined ? { timeoutMs: o.restartHelper.timeoutSec * 1000 } : {}), ...LOG_ONLY });
           if (hr.timedOut || hr.truncated) log.push(helperTimeoutLine(argv, o.restartHelper.timeoutSec));
@@ -685,6 +699,14 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
               o.helperRunning?.set(pkg, alive);
               log.push(`    ${basename(o.restartHelper.path)} still running after its time bound (pid ${alive}) — oupdate cannot signal a root process, so ${target} is not restarted again; once \`ps -g ${alive}\` shows it gone, check ${target}`);
             }
+          }
+        }
+        // The helper ran and failed: the busy gate is asked again right before the fallback kickstart (the helper took time).
+        if (!kicked && !helperRunning && helperTried) {
+          const why = await restartGate(env.exec, o.busyGate, label, () => runsTailscale(pid, keg));
+          if (why) {
+            log.push(`    ${pkg}: host busy (${why}) — ${target} not restarted after the failed helper, left to its release check's owner restart`);
+            return { said: "held busy", record: (p) => mark(p, "busy", target) };
           }
         }
         if (!kicked && !helperRunning && (await env.exec(["sudo", "-n", "launchctl", "kickstart", "-k", target])).rc === 0) {

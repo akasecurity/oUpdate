@@ -18,6 +18,8 @@ import type { RestartHelper } from "./config.ts";
 import type { LabelRestart } from "./kegs.ts";
 import type { DeferredService } from "./waiter.ts";
 import { matchOwner, type StaleOwner } from "./owner-waiter.ts";
+import { gatedDeferredScript, restartGate, tailscaleOwned } from "./restart-gate.ts";
+import { BUSY_TIMEOUT_MS } from "./tailscale-sweep.ts";
 
 export interface RestartEnv {
   exec: Exec;
@@ -37,6 +39,12 @@ export async function restartUpgraded(
   o: {
     deferred: DeferredService[]; helper?: RestartHelper; labelRestart?: LabelRestart; staleKegUnlisted?: "kickstart" | "report"; detachedLog: string; into?: string[];
     staleOwners?: StaleOwner[];
+    /** The busy gate (restart-gate.ts): asked right before a Tailscale daemon's restart, or by the deferred script after its delay. */
+    busyGate?: readonly string[];
+    /** The rollback's restart: never held by the busy gate. */
+    ungated?: boolean;
+    /** The bound on a deferred restart's busy check (default the busy check's own, 60 s). */
+    busyTimeoutSec?: number;
     /** Filled with each label handed to its owner command (label → command name), for the stale-keg check. */
     ownerHanded?: Map<string, string>;
     /** Packages whose helper is still running as root after its bound (last path segment of the package → pid): filled here, read by the stale-keg step and the restored phase. */
@@ -80,7 +88,18 @@ export async function restartUpgraded(
       out.push(`${pkg}(reported only, not on the restart list)`);
       continue;
     }
-    if (policy !== undefined && policy !== "kickstart") {
+    // The busy gate, right before anything below restarts the daemon now (an owner command, the helper, a kickstart); a deferred restart asks in its script instead.
+    const gate = o.ungated ? undefined : o.busyGate;
+    const ownerCommand = policy !== undefined && policy !== "kickstart";
+    if (hasPlist && (ownerCommand || !o.helper?.detached?.includes(pkg))) {
+      const why = await restartGate(env.exec, gate, label);
+      if (why) {
+        o.log?.push(`  ${pkg}: host busy (${why}) — ${label} not restarted, left to its release check's owner restart`);
+        out.push(`${pkg}(busy, not restarted)`);
+        continue;
+      }
+    }
+    if (ownerCommand) {
       const by = basename(policy[0] ?? "");
       try {
         // Not waited for, with the label as its last argument.
@@ -110,7 +129,13 @@ export async function restartUpgraded(
       } else {
         try {
           // Fixed script; the helper and package are positional arguments, never spliced in.
-          await env.spawnDetached(["/bin/sh", "-c", `sleep ${h.delaySec ?? 60}; exec sudo -n "$0" "$1"`, h.path, pkg], o.detachedLog);
+          const bound = Math.max(1, Math.round(o.busyTimeoutSec ?? BUSY_TIMEOUT_MS / 1000));
+          await env.spawnDetached(
+            gate?.length && tailscaleOwned(label)
+              ? ["/bin/sh", "-c", gatedDeferredScript(h.delaySec ?? 60, bound), h.path, pkg, ...gate]
+              : ["/bin/sh", "-c", `sleep ${h.delaySec ?? 60}; exec sudo -n "$0" "$1"`, h.path, pkg],
+            o.detachedLog,
+          );
           out.push(`${pkg}(sys,deferred)`);
         } catch {
           out.push(`${pkg}(FAILED to restart)`);

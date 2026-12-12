@@ -36,7 +36,8 @@ import { closeSync, mkdirSync, openSync, writeFileSync } from "node:fs";
 import { dlopen, FFIType } from "bun:ffi";
 import { dirname, join } from "node:path";
 import { LOG_ONLY, stillRunningAfterTimeout, type Exec } from "./exec.ts";
-import { kegHolders } from "./holders.ts";
+import { inTailscaleRack, restartGate } from "./restart-gate.ts";
+import { kegHolders, lsofIncomplete } from "./holders.ts";
 
 export interface StaleOwner {
   /** A launchd label glob: `*` any run of characters, `?` one. An entry has this or `command`. */
@@ -357,6 +358,8 @@ export interface OwnerWaiterOptions {
   staleOwners?: readonly StaleOwner[];
   /** A release check's inline restart: an owner no entry matches, not named, keeps the job as recorded (never dropped mid-check). */
   keepUnmatched?: boolean;
+  /** The busy gate (restart-gate.ts), asked right before a Tailscale-owned job's restart (after the idle wait). Absent, or ungated (the rollback): not asked. */
+  busyGate?: readonly string[];
   /** The uid a command job's pid must still run as right before its restart (default this process's: the run that queued it runs as the same user). */
   uid?: number;
 }
@@ -364,6 +367,8 @@ export interface OwnerWaiterOptions {
 const BUSY_BOUND_MS = 2 * 60 * 60_000;
 /** How often a job launchd keeps replacing during the wait is checked again before it is held. */
 const REPLACED_MAX = 5;
+/** How long the lsof that reads whether a job's pid runs Tailscale may take (past it: counts as Tailscale). */
+export const TAILSCALE_MAPS_TIMEOUT_MS = 30_000;
 
 /** `launchctl print <target>`: its pid, state and plist path. */
 export function parsePrint(out: string): { pid?: string; state?: string; path?: string } {
@@ -521,6 +526,16 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
    * or of any keg directory that no longer exists (-a: only this pid's maps). `strict` (a release check's owner, whose check relies on it): output
    * without lsof's COMMAND header is a failed scan, never "no keg mapped" (as lsofMaps).
    */
+  /** Whether the job runs Tailscale beyond its label: its keg, or any file its pid maps, in the tailscale rack (a map that cannot be read, or an incomplete answer, counts as yes). */
+  const runsTailscale = async (q: QueuedOwner, pid: string) => {
+    const cellar = dirname(dirname(q.keg));
+    if (inTailscaleRack(cellar, q.keg)) return true;
+    const r = await env.exec([o.lsof, "-nP", "-w", "-a", "-p", pid, "-d", "txt,mem"], { timeoutMs: TAILSCALE_MAPS_TIMEOUT_MS });
+    if (lsofIncomplete(r) !== undefined) return true;
+    return r.out.split("\n").some((line) => { const f = line.trim().split(/\s+/); return f[1] === pid && inTailscaleRack(cellar, f.at(-1) ?? ""); });
+  };
+  /** The busy gate for this job's pid (restart-gate.ts): "" to go. */
+  const gate = (q: QueuedOwner, pid: string) => restartGate(env.exec, o.busyGate, q.label, () => runsTailscale(q, pid));
   const onDeletedKeg = async (pid: string, keg: string, strict = false, expect?: string) => {
     const r = await env.exec([o.lsof, "-nP", "-w", "-a", "-p", pid, "-d", "txt,mem"]);
     if (r.rc !== 0) return undefined;
@@ -530,18 +545,24 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     for (const h of kegHolders(r.out, cellar)) if (h.pid === pid && (h.keg === keg || other(h.keg) || !(await env.isDir(h.keg)))) return true;
     return false;
   };
+  /** One idle sample: the probe exits 0, else no ESTABLISHED TCP on the pid (lsof exits 1 with nothing to list; anything else counts as busy). */
+  const idleNow = async (q: QueuedOwner, pid: string) => {
+    if (q.probe) {
+      const r = await env.exec(q.probe, { timeoutMs: o.probeTimeoutMs ?? 30_000, ...LOG_ONLY });
+      return r.rc === 0 && !r.timedOut;
+    }
+    const r = await env.exec([o.lsof, "-nP", "-w", "-a", "-p", pid, "-iTCP", "-sTCP:ESTABLISHED"]);
+    return r.rc === 1 && !r.out.trim();
+  };
   /** Idle: the probe exits 0, else no ESTABLISHED TCP on the pid for idleMs straight. False once busy past the bound. */
   const waitIdle = async (q: QueuedOwner, pid: string) => {
     const start = env.now();
     let since: number | undefined;
     for (;;) {
       if (q.probe) {
-        const r = await env.exec(q.probe, { timeoutMs: o.probeTimeoutMs ?? 30_000, ...LOG_ONLY });
-        if (r.rc === 0 && !r.timedOut) return true;
+        if (await idleNow(q, pid)) return true;
       } else {
-        const r = await env.exec([o.lsof, "-nP", "-w", "-a", "-p", pid, "-iTCP", "-sTCP:ESTABLISHED"]);
-        // lsof exits 1 with nothing to list: no connection. Anything else counts as busy.
-        const idle = r.rc === 1 && !r.out.trim();
+        const idle = await idleNow(q, pid);
         if (!idle) since = undefined;
         else {
           since ??= env.now();
@@ -618,6 +639,15 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     for (let tries = 0; ; tries++) {
       env.log(`${shown(q.label)}: waiting for idle (pid ${pid})`);
       if (!(await waitIdle(q, pid))) return { kind: "busy", line: `held: busy ${shown(q.label)} (busy past ${Math.round(bound / 60_000)} min)` };
+      // Right before the restart, in one order: the busy gate, then (when it was asked: the check may take a while) one more idle sample, then the pid read
+      // last. A connection taken meanwhile, or a pid launchd replaced meanwhile, is waited on again; nothing slow runs after the last pid read.
+      const busy = await gate(q, pid);
+      if (busy) return { kind: "busy", line: `held: busy ${shown(q.label)} (host busy: ${busy})` };
+      if (busy !== undefined && !(await idleNow(q, pid))) {
+        if (tries >= REPLACED_MAX) return { kind: "busy", line: `held: busy ${shown(q.label)} (went busy again during the busy check ${REPLACED_MAX + 1} times)` };
+        env.log(`${shown(q.label)}: busy again after the busy check (pid ${pid})`);
+        continue;
+      }
       const again = await print(q.target);
       if (!again?.pid) return { kind: "not-running", line: `held: ${shown(q.label)} not running` };
       plist = again.path ?? plist;
@@ -677,10 +707,25 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     };
     const before = await check();
     if (before) return before;
-    env.log(`${shown(q.label)}: waiting for idle (pid ${q.pid})`);
-    if (!(await waitIdle(q, q.pid))) return { kind: "busy", line: `held: busy ${shown(q.label)} (busy past ${Math.round(bound / 60_000)} min)` };
-    const after = await check();
-    if (after) return after;
+    for (let tries = 0; ; tries++) {
+      env.log(`${shown(q.label)}: waiting for idle (pid ${q.pid})`);
+      if (!(await waitIdle(q, q.pid))) return { kind: "busy", line: `held: busy ${shown(q.label)} (busy past ${Math.round(bound / 60_000)} min)` };
+      const after = await check();
+      if (after) return after;
+      const busy = await gate(q, q.pid);
+      if (busy) return { kind: "busy", line: `held: busy ${shown(q.label)} (host busy: ${busy})` };
+      // After an asked gate (the check may take a while), in one order: one more idle sample (a connection taken meanwhile is waited on again), then the pid
+      // read last (ended, changed or already off the keg is not restarted); nothing slow runs after it.
+      if (busy !== undefined && !(await idleNow(q, q.pid))) {
+        if (tries >= REPLACED_MAX) return { kind: "busy", line: `held: busy ${shown(q.label)} (went busy again during the busy check ${REPLACED_MAX + 1} times)` };
+        env.log(`${shown(q.label)}: busy again after the busy check (pid ${q.pid})`);
+        continue;
+      }
+      if (busy === undefined) break;
+      const last = await check();
+      if (last) return last;
+      break;
+    }
     await hooks.restarting?.(undefined);
     return finish(q, (await restartJob(q)) ?? (await commandHealth(q, q.pid)), undefined);
   };

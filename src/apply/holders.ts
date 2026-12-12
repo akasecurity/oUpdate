@@ -29,3 +29,14 @@ export function kegHolders(lsofOut: string, cellar: string): Holder[] {
   const key = (h: Holder) => `${h.pkg}\t${h.keg}`;
   return out.sort((a, b) => Number(a.pid) - Number(b.pid) || (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
 }
+
+/**
+ * Why an lsof answer is not a complete scan (undefined: it is): exit 0, nothing on stderr, not cut off by a bound, the COMMAND header, at least one row
+ * past it, every row with lsof's nine fields and a numeric pid, and the last line ended.
+ */
+export function lsofIncomplete(r: { rc: number; out: string; err: string; timedOut?: boolean; truncated?: true }): string | undefined {
+  const rows = r.out.split("\n").filter((l) => l.trim() !== "" && !l.startsWith("COMMAND"));
+  const whole = (l: string) => { const f = l.trim().split(/\s+/); return f.length >= 9 && /^\d+$/.test(f[1]!); };
+  return r.rc !== 0 ? "exited non-zero" : r.timedOut ? "timed out" : r.truncated ? "printed past its bound" : r.err.trim() ? "printed something on stderr" : !r.out.endsWith("\n") ? "printed a cut-off last line"
+    : !r.out.split("\n").some((l) => l.startsWith("COMMAND")) ? "printed no COMMAND header" : !rows.length ? "listed no process" : !rows.every(whole) ? "printed a row that is not lsof's" : undefined;
+}

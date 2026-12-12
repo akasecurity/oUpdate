@@ -460,6 +460,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const restartOpts = {
     deferred: cfg.deferred, helper: cfg.restartHelper, labelRestart: cfg.labelRestart, staleKegUnlisted: cfg.staleKegUnlisted, detachedLog: join(cfg.stateDir, "restart.log"), ownerHanded, helperRunning,
     staleOwners: cfg.staleOwners, log,
+    // The busy gate (restart-gate.ts): every restart of a Tailscale daemon made through these options asks it; the rollback passes ungated.
+    ...(cfg.tailscaleBusyCheck ? { busyGate: cfg.tailscaleBusyCheck } : {}),
   };
 
   const record = makeRunRecord({ fs, stateDir: cfg.stateDir, host, now, stamp, dryRun, log });
@@ -525,6 +527,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     // failing while the opt link cannot be read at once leaves the prefix links missing until the check decides (docs/tailscale-upgrades.md).
     const relinkable: string[] = [];
     const skipped = new Set<string>();
+
     for (const n of b.upgraded) {
       if (findCheck(cfg.releaseChecks, n)?.builtin && (await brewView(rcEnv.exec, cfg.brew, n, kegDirFor(rcEnv)))?.optState !== "ok") {
         log.push(`  ${last(n)}: the opt link is not read as on a keg — not relinked or restarted here, left to its release check`);
@@ -547,7 +550,10 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     const rl = await relinkUpgraded(kegEnv, relinkable, { brew: cfg.brew, log });
     b.relinkNote = rl.note;
     // A formula upgraded unchecked (its owner unloaded on purpose) is never restarted: no kickstart, helper or owner command.
-    await restartUpgraded({ exec: x, restartExec: waiterEnv.exec, exists: fs.exists, spawnDetached: fs.spawnDetached, home: fs.home, uid: fs.uid }, b.upgraded.filter((n) => !rcUnchecked.has(last(n)) && !skipped.has(n)), { ...restartOpts, into: b.restarted });
+    await restartUpgraded({ exec: x, restartExec: waiterEnv.exec, exists: fs.exists, spawnDetached: fs.spawnDetached, home: fs.home, uid: fs.uid }, b.upgraded.filter((n) => !rcUnchecked.has(last(n)) && !skipped.has(n)), {
+      ...restartOpts,
+      into: b.restarted,
+    });
     if (b.restarted.length) log.push(`restarted: ${b.restarted.join(" ")}`);
   });
   await step("brew", "cleanup", async () => {
@@ -600,7 +606,11 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     const waitingCask = (item: string) => b.casksRunning.includes(nameOf(item));
     const waiting = [...formulae.filter((i) => !byDesign(i) && waitingFormula(i)), ...casks.filter((i) => !byDesign(i) && waitingCask(i))];
     if (waiting.length) log.push(`  waiting, not stuck (a process is running from it, or the reviewer cannot read the formula): ${waiting.join(" ")}`);
-    const s = track("brew", [...formulae.filter((i) => !byDesign(i) && !waitingFormula(i)), ...casks.filter((i) => !byDesign(i) && !waitingCask(i))]);
+    // Held because the host is busy (config tailscaleBusyCheck): waiting on the host, not failing.
+    const busyHeld = (item: string) => b.busyHeld.includes(nameOf(item));
+    const busyWaiting = formulae.filter((i) => !byDesign(i) && !waitingFormula(i) && busyHeld(i));
+    if (busyWaiting.length) log.push(`  waiting, not stuck (this host is busy): ${busyWaiting.join(" ")}`);
+    const s = track("brew", [...formulae.filter((i) => !byDesign(i) && !waitingFormula(i) && !busyHeld(i)), ...casks.filter((i) => !byDesign(i) && !waitingCask(i))]);
     if (s !== undefined) b.stuck = s;
   });
 

@@ -67,6 +67,25 @@ describe("ownerWaiterMain", () => {
     expect(readdirSync(outs).map((n) => readFileSync(join(outs, n), "utf8"))).toEqual(["not tried: org.example.svc (no longer in staleOwners)\n"]);
     expect(calls.some((x) => x.includes("recorded") || x.includes("kickstart"))).toBe(false);
   });
+  test("passes the config's busy gate: a queued tailscale daemon restart on a busy host is held busy, not restarted", async () => {
+    // Fails on cli.ts ownerWaiterMain (the busyGate spread dropped): the waiter process restarted tailscaled on a busy host.
+    const c = config({ tailscaleBusyCheck: ["/opt/busy.test/check"], staleOwners: [{ match: "sh.brew.tailscale", probe: ["/opt/probe.test/idle"] }] });
+    const q = join(c.dir, "state", "owner-restarts", "queue");
+    mkdirSync(q, { recursive: true });
+    writeFileSync(join(q, "system%2Fsh.brew.tailscale.json"), JSON.stringify({ label: "sh.brew.tailscale", target: "system/sh.brew.tailscale", pid: "20", keg: join(c.dir, "Cellar", "tailscale", "1.0") }));
+    const calls: string[] = [];
+    const exec: Exec = async (argv) => {
+      calls.push(argv.join(" "));
+      if (argv[0] === "launchctl" && argv[1] === "print") return { rc: 0, out: "\tstate = running\n\tpid = 20\n", err: "" };
+      if (argv[0] === "/opt/probe.test/idle") return { rc: 0, out: "", err: "" };
+      return { rc: 1, out: "", err: "" };
+    };
+    await ownerWaiterMain({ mode: "owner-waiter", config: c.path }, { exec, out: () => {} });
+    const outs = join(c.dir, "state", "owner-restarts", "outcomes");
+    expect(readdirSync(outs).map((n) => readFileSync(join(outs, n), "utf8"))).toEqual(["held: busy sh.brew.tailscale (host busy: the busy check exited 1)\n"]);
+    expect(calls).toContain("/opt/busy.test/check");
+    expect(calls.some((x) => x.includes("kickstart"))).toBe(false);
+  });
   test("passes the config's staleOwners: a queued job's restart is the config's, never the queue file's", async () => {
     // A probe that answers idle at once (exit 0): no 60 s idle wait in a test.
     const c = config({ staleOwners: [{ match: "org.example.*", probe: ["/opt/probe.test/idle"], restart: ["/opt/restart.test/from-config"] }] });
