@@ -9,7 +9,7 @@
 //     ref (HEAD without one), compared with the installed gitCommitSha;
 //   - anything else (an npm source, a source of a kind not known here): unknown, shown and never counted behind.
 // A plugin behind is a freshness entry (kind "plugin", named "<profile>:<plugin>@<marketplace>"), so the days behind show as
-// for brew and npm. Only user-scope installs are checked: a project-scope install updates from inside that project.
+// for brew and npm. Only user-scope installs are checked: a project- or local-scope install updates from inside that project, and the row counts it as not checked.
 //
 // Apply, per user-scope plugin behind: an own plugin is updated with `claude plugin update`. Own goes by the plugin's own
 // source: a plugin kept inside an own marketplace (a directory marketplace whose real path is in ownDirs, or a github or git
@@ -30,6 +30,11 @@
 // A marketplace on is turned off before its refresh (in the settings.json entry when the marketplace is declared there, else in
 // known_marketplaces.json; both survive `claude plugin marketplace update`), reported only with review off or in a dry run,
 // and FAILED when managed settings turn it on (a user value cannot override that). A row with no auto-update part means off.
+// Managed settings are the file, then each visible *.json of managed-settings.d in name order; one that cannot be read makes the
+// auto-update part FAILED (unknown), never off. A macOS configuration profile that sets a policy key outranks the files (first-wins) and is the
+// managed tier alone: its extraKnownMarketplaces and env stand alone (the files' are ignored). A cached remote-settings.json that sets a policy key makes the part unknown;
+// a live remote policy with no cache is not seen.
+// An env var counts as set as Claude Code reads it (1, true, yes, on; CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC by being non-empty).
 // A marketplace added from claude.ai (on by default) is not told apart here; an environment variable set outside settings is not seen.
 // Every part is one "; "-separated piece of the profile's summary row; a reason never carries "; " itself.
 
@@ -53,6 +58,14 @@ export interface PluginEnv extends LaneEnv {
   claude: string;
   /** Claude Code's managed settings file for this platform; none read when unset. */
   managedSettings?: string;
+  /** The managed-settings.d directory next to it: every visible *.json in it is merged over the file, in name order. */
+  managedDropIn?: string;
+  /** The macOS configuration profile plists, the system one then the per-user one (managed preferences): read when present, through plistJson. */
+  managedProfiles?: string[];
+  /** A plist as a JSON object; undefined when it cannot be parsed. */
+  plistJson?: (path: string) => Promise<Record<string, unknown> | undefined>;
+  /** The entries of a directory: undefined when it cannot be read, [] when it does not exist. */
+  listDirStrict?: (path: string) => Promise<string[] | undefined>;
 }
 
 export type PluginLaneResult = LaneResult;
@@ -158,8 +171,10 @@ export function parseMarketplaces(text: string | undefined, ownOwners: string[])
 
 /** Marketplaces Anthropic documents as off by default although they are Anthropic's own. */
 const ANTHROPIC_OFF = new Set(["knowledge-work-plugins", "first-party-plugins"]);
-const GLOBAL_OFF = ["DISABLE_UPDATES", "DISABLE_AUTOUPDATER", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"];
-const envSet = (v: unknown) => v !== undefined && v !== null && !["", "0", "false"].includes(String(v).trim().toLowerCase());
+/** A yes/no variable the way Claude Code reads it: on for 1, true, yes or on in any casing; anything else is off. */
+const envOn = (v: unknown) => ["1", "true", "yes", "on"].includes(String(v ?? "").trim().toLowerCase());
+/** A variable Claude Code reads only for being set: any non-empty value, a 0 too. */
+const envPresent = (v: unknown) => v !== undefined && v !== null && String(v) !== "";
 const obj = (v: unknown): Record<string, any> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, any>) : {});
 
 /** Settings JSON as an object; undefined when the text is there but not a JSON object. */
@@ -176,7 +191,7 @@ export function parseSettings(text: string | undefined): Record<string, any> | u
 /** Claude Code's background plugin pass for a profile: off when settings env turns it off (FORCE_AUTOUPDATE_PLUGINS wins). */
 export function autoUpdatePassOn(managed: Record<string, any>, user: Record<string, any>): boolean {
   const env = { ...obj(user.env), ...obj(managed.env) };
-  return envSet(env.FORCE_AUTOUPDATE_PLUGINS) || !GLOBAL_OFF.some((k) => envSet(env[k]));
+  return envOn(env.FORCE_AUTOUPDATE_PLUGINS) || !(envOn(env.DISABLE_UPDATES) || envOn(env.DISABLE_AUTOUPDATER) || envPresent(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC));
 }
 
 /** The effective autoUpdate of one marketplace and where it comes from (Claude Code's order: managed, settings, known, default). */
@@ -226,30 +241,131 @@ ${VERDICT_CONTRACT}
 If FLAG, quote the specific offending line(s) verbatim and name the indicator from the list above. 12 lines max.`;
 
 /** The Claude adapter: installed_plugins.json and known_marketplaces.json, marketplace refresh, git and local latest, the auto-update guard, the directory-marketplace hold, `claude plugin update`. */
-async function claudeAdapter(cfg: ClaudePluginsConfig, env: PluginEnv): Promise<ExtensionAdapter<Installed, { markets: Map<string, Marketplace>; knownText: string | undefined }>> {
+async function claudeAdapter(cfg: ClaudePluginsConfig, env: PluginEnv): Promise<ExtensionAdapter<Installed, { markets: Map<string, Marketplace> }>> {
   const owners = new Set(cfg.ownOwners.map((o) => o.toLowerCase()));
   const expand = (p: string) => (p.startsWith("~/") ? join(env.home, p.slice(2)) : p);
   const real = async (p: string) => env.realpath(p).catch(() => undefined);
   const ownDirs = new Set((await Promise.all((cfg.ownDirs ?? []).map((d) => real(expand(d))))).filter((d): d is string => !!d));
-  const managedText = env.managedSettings ? await env.readText(env.managedSettings).catch(() => undefined) : undefined;
-  const managed = parseSettings(managedText);
+  // Managed settings the way Claude Code ranks and merges them (first-wins, the default): an MDM profile (the macOS plist) that sets
+  // a policy key outranks the managed files and is the managed tier alone (its extraKnownMarketplaces and its env). The files are managed-settings.json, then each visible *.json of managed-settings.d in name
+  // order (env merges key by key, an extraKnownMarketplaces entry of the same name replaces the earlier one whole). A source that
+  // exists and cannot be read or parsed is why the settings are unknown, never an empty file. A managedSourcesBehavior that is
+  // not first-wins is not handled (unknown). Server-managed (remote) settings are not seen here.
+  const CONTROL_KEYS = new Set(["wslInheritsWindowsSettings", "managedSourcesBehavior"]);
+  const hasPolicy = (j: Record<string, any>) => Object.entries(j).some(([k, v]) => !CONTROL_KEYS.has(k) && v !== null);
+  const mergeSettings = (into: Record<string, any>, j: Record<string, any>) => ({ ...into, ...j, env: { ...obj(into.env), ...obj(j.env) }, extraKnownMarketplaces: { ...obj(into.extraKnownMarketplaces), ...obj(j.extraKnownMarketplaces) } });
+  const readManaged = async (): Promise<{ settings?: Record<string, any>; why?: string }> => {
+    const strict = env.readState;
+    // A managed file: an empty one is an empty document; one that is not JSON, or that cannot be read, is undefined.
+    const one = async (path: string): Promise<Record<string, any> | undefined> => {
+      try {
+        if (!strict) return undefined;
+        const text = await strict(path);
+        return text !== undefined && text.trim() === "" ? {} : parseSettings(text);
+      } catch {
+        return undefined;
+      }
+    };
+    let file: Record<string, any> = {};
+    let fileBehavior: unknown;
+    const addFile = (j: Record<string, any>) => {
+      if (j.managedSourcesBehavior !== undefined && j.managedSourcesBehavior !== null) fileBehavior = j.managedSourcesBehavior;
+      file = mergeSettings(file, j);
+    };
+    if (env.managedSettings) {
+      const j = await one(env.managedSettings);
+      if (!j) return { why: "managed settings not readable" };
+      addFile(j);
+    }
+    if (env.managedDropIn) {
+      const names = await env.listDirStrict?.(env.managedDropIn).catch(() => undefined);
+      if (!names) return { why: "managed-settings.d not readable" };
+      for (const n of names.filter((n) => n.endsWith(".json") && !n.startsWith(".")).sort()) {
+        const j = await one(join(env.managedDropIn, n));
+        if (!j) return { why: "managed-settings.d not readable" };
+        addFile(j);
+      }
+    }
+    // The MDM profile: the system plist and the per-user one. Present = the file exists; it must then parse. Two that both set a
+    // policy key are unknown (their precedence is not documented).
+    let profile: Record<string, any> = {};
+    let profileSets = false;
+    let profileBehavior: unknown;
+    for (const path of env.managedProfiles ?? []) {
+      let there: boolean;
+      try {
+        there = !!strict && (await strict(path)) !== undefined;
+      } catch {
+        return { why: "managed profile not readable" };
+      }
+      if (!there) continue;
+      const j = await env.plistJson?.(path).catch(() => undefined);
+      if (!j) return { why: "managed profile not readable" };
+      if (hasPolicy(j) && profileSets) return { why: "managed profiles both set policy" };
+      profileSets ||= hasPolicy(j);
+      if (j.managedSourcesBehavior !== undefined && j.managedSourcesBehavior !== null) profileBehavior = j.managedSourcesBehavior;
+      profile = mergeSettings(profile, j);
+    }
+    // managedSourcesBehavior counts from the highest-ranked source that carries it or a policy key.
+    const behavior = profileSets || profileBehavior !== undefined ? profileBehavior : fileBehavior;
+    if (behavior !== undefined && behavior !== "first-wins") return { why: "managedSourcesBehavior not handled" };
+    const selected = profileSets ? profile : file;
+    // The selected source's policyHelper emits the only managed settings of a session: it is never run here, so they are unknown.
+    if (selected.policyHelper !== undefined && selected.policyHelper !== null) return { why: "managed policy helper not run" };
+    return { settings: selected };
+  };
+  const managedRead = await readManaged();
+  const managed = managedRead.settings;
   const cdEnv = (dir: string) => ({ CLAUDE_CONFIG_DIR: dir, GIT_TERMINAL_PROMPT: "0" });
   const installedFile = (dir: string) => join(dir, "plugins", "installed_plugins.json");
   const mkOf = (id: string) => id.slice(id.lastIndexOf("@") + 1);
 
-  const autoUpdate = async (dir: string, user: Installed[], knownText: string | undefined, fail: Fail, log: (l: string) => void): Promise<string[]> => {
+  /** A strict read of a state file: ok with text undefined when it does not exist; not ok when it exists and cannot be read. */
+  const readDoc = async (path: string): Promise<{ ok: boolean; text?: string }> => {
+    if (!env.readState) return { ok: false };
+    try {
+      return { ok: true, text: await env.readState(path) };
+    } catch {
+      return { ok: false };
+    }
+  };
+  /** A JSON object document: {} when missing or blank; undefined when it cannot be read or is no JSON object. */
+  const readObjectDoc = async (path: string): Promise<Record<string, any> | undefined> => {
+    const r = await readDoc(path);
+    if (!r.ok) return undefined;
+    return r.text !== undefined && r.text.trim() === "" ? {} : parseSettings(r.text);
+  };
+
+  const autoUpdate = async (dir: string, user: Installed[], fail: Fail, log: (l: string) => void): Promise<string[]> => {
     const out: string[] = [];
     const settingsPath = join(dir, "settings.json");
-    const userSettings = parseSettings(await env.readText(settingsPath).catch(() => undefined));
-    if (!managed || !userSettings) {
-      fail("autoupdate", `auto-update unknown (${!managed ? "managed settings" : "settings.json"} not readable)`, out);
+    const knownPath = join(dir, "plugins", "known_marketplaces.json");
+    if (!managed) {
+      fail("autoupdate", `auto-update unknown (${managedRead.why})`, out);
+      return out;
+    }
+    // Remote (server-managed) settings outrank every other source and are not read here; a cached copy in the profile that sets
+    // a policy key is why the settings are unknown. A live remote policy with no cache cannot be seen.
+    const remote = await readObjectDoc(join(dir, "remote-settings.json"));
+    if (!remote) {
+      fail("autoupdate", "auto-update unknown (remote-settings.json not readable)", out);
+      return out;
+    }
+    if (hasPolicy(remote)) {
+      fail("autoupdate", "auto-update unknown (remote managed settings present, not read)", out);
+      return out;
+    }
+    const userSettings = await readObjectDoc(settingsPath);
+    if (!userSettings) {
+      fail("autoupdate", "auto-update unknown (settings.json not readable)", out);
+      return out;
+    }
+    const known = await readObjectDoc(knownPath);
+    if (!known) {
+      fail("autoupdate", "auto-update unknown (known_marketplaces.json not readable)", out);
       return out;
     }
     if (!autoUpdatePassOn(managed, userSettings)) return out;
-    let known: Record<string, any> = {};
-    try {
-      known = obj(knownText ? JSON.parse(knownText) : {});
-    } catch {}
     const names = [...new Set(user.filter((p) => ID.test(p.id)).map((p) => p.id.slice(p.id.lastIndexOf("@") + 1)))];
     const on = names.filter((n) => (n in known || n in obj(userSettings.extraKnownMarketplaces)) && autoUpdateOn(n, managed, userSettings, known[n]).on);
     if (!on.length) return out;
@@ -372,10 +488,11 @@ async function claudeAdapter(cfg: ClaudePluginsConfig, env: PluginEnv): Promise<
         m.own = !!r && ownDirs.has(r);
       }
       const user = installed.filter((p) => p.scope === "user");
-      return { items: user, skipped: installed.length - user.length, ctx: { markets, knownText } };
+      const other = [...new Set(installed.filter((p) => p.scope !== "user").map((p) => p.scope))].sort();
+      return { items: user, skipped: installed.length - user.length, ...(other.length ? { skippedScope: partText(other.join("/")) } : {}), ctx: { markets } };
     },
-    async prepare(dir, user, { markets, knownText }, h) {
-      const autoParts = await autoUpdate(dir, user, knownText, h.fail, h.log);
+    async prepare(dir, user, { markets }, h) {
+      const autoParts = await autoUpdate(dir, user, h.fail, h.log);
       // Refresh each marketplace an installed plugin comes from, once.
       const refreshed = new Map<string, string | undefined>(); // name -> failure text
       for (const p of user) {
