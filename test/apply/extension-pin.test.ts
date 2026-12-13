@@ -31,7 +31,7 @@ const treeOf = (v: string, extra: Record<string, string> = {}) => tree({ ".packa
 const pinFile = (value: unknown, other: unknown = 1) => JSON.stringify({ pi: { package: value, other } }, null, 2) + "\n";
 const OLD_PIN = "npm:example-ext@0.48.0";
 
-function world(o: { text?: string; latest?: string; dryRun?: boolean; review?: boolean; verdict?: { approved: boolean; reason?: string }; trees?: Record<string, Map<string, TreeEntry>>; bundles?: string[]; afterWrite?: string[]; afterRc?: number; mvRc?: number; changeOnSecondRead?: boolean; pins?: { file: string; key: string; name?: string }[]; files?: Record<string, string>; installAs?: string; afterRcs?: number[]; freshTree?: Map<string, TreeEntry>; raceOnMv?: { hash: string; nest?: boolean }; linkTo?: string; failWrite?: string; afterMv?: "drop" | { hash: string } }) {
+function world(o: { text?: string; latest?: string; dryRun?: boolean; review?: boolean; verdict?: { approved: boolean; reason?: string }; trees?: Record<string, Map<string, TreeEntry>>; bundles?: string[]; afterWrite?: string[]; afterRc?: number; mvRc?: number; changeOnSecondRead?: boolean; pins?: { file: string; key: string; name?: string }[]; files?: Record<string, string>; installAs?: string; afterRcs?: number[]; freshTree?: Map<string, TreeEntry>; raceOnMv?: { hash: string; nest?: boolean }; linkTo?: string; omitPkg?: boolean; alive?: (pid: number) => boolean; failWrite?: string; afterMv?: "drop" | { hash: string } }) {
   const files = new Map<string, string>(Object.entries({ [FILE]: o.text ?? pinFile(OLD_PIN), ...(o.files ?? {}) }));
   const trees = new Map(Object.entries({ "0.48.0": treeOf("0.48.0"), "0.49.0": treeOf("0.49.0"), ...(o.trees ?? {}) }));
   const stageTrees = new Map<string, Map<string, TreeEntry>>();
@@ -62,7 +62,7 @@ function world(o: { text?: string; latest?: string; dryRun?: boolean; review?: b
       const deps = JSON.parse(files.get(`${dir}/package.json`) ?? "{}").dependencies as Record<string, string> | undefined;
       const v = deps?.["example-ext"] ?? (JSON.parse(files.get(`${dir}/package.json`) ?? "{}").bundle as string);
       stageTrees.set(`${dir}/node_modules`, (inst[1] === "install" && v === "0.49.0" && o.freshTree) || trees.get(v)!);
-      files.set(`${dir}/node_modules/example-ext/package.json`, pkg("example-ext", inst[1] === "install" && v === "0.49.0" ? (o.installAs ?? v) : v));
+      if (!(o.omitPkg && inst[1] === "ci" && v === "0.49.0")) files.set(`${dir}/node_modules/example-ext/package.json`, pkg("example-ext", inst[1] === "install" && v === "0.49.0" ? (o.installAs ?? v) : v));
       if (inst[1] === "install") {
         files.set(`${dir}/package-lock.json`, `{"staged":"${v}"}`);
       }
@@ -111,6 +111,8 @@ function world(o: { text?: string; latest?: string; dryRun?: boolean; review?: b
       if (o.changeOnSecondRead && p === FILE && (reads.get(p) ?? 0) > 1) return pinFile(OLD_PIN, 2);
       return files.get(p);
     },
+    listDir: async (d) => [...new Set([...files.keys()].filter((k) => k.startsWith(`${d}/`)).map((k) => k.slice(d.length + 1).split("/")[0]!))],
+    ...(o.alive ? { alive: o.alive } : {}),
     realpath: async (p) => (o.linkTo && p === FILE ? o.linkTo : p),
     writeText: async (p, t) => {
       if (o.failWrite && p.endsWith(o.failWrite)) throw new Error("disk full");
@@ -636,6 +638,61 @@ describe("OUP-547 review minors", () => {
     const ids = real.calls.filter((c) => c.startsWith(`mv -- ${b49}.tmp.`)).map((c) => c.split(" ")[2]!);
     expect(ids).toHaveLength(1);
     expect(ids[0]).toMatch(/\.tmp\.\d+-[0-9a-f-]{36}$/);
+  });
+});
+
+describe("OUP-550", () => {
+  const b49 = bundle("0.49.0");
+  const uuid = (n: string) => `${n.repeat(8)}-${n.repeat(4)}-${n.repeat(4)}-${n.repeat(4)}-${n.repeat(12)}`;
+
+  test("a bundle whose tree.sha256 is no v1 line is not used, and says which directory to move away", async () => {
+    // Fails on: the v1 line check in rebuild: a bundle with a damaged hash file read as having a hash, and the fix text.
+    const w = world({ bundles: ["0.48.0", "0.49.0"] });
+    w.files.set(`${b49}/tree.sha256`, "garbage\n");
+    const r = await w.go();
+    expect(r.rows[0]).toContain(`the bundle of 0.49.0 has no v1 tree hash; move ${b49} away and run again`);
+    expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
+  });
+
+  test("a bundle that installs no package.json for its package is not used", async () => {
+    // Fails on: the missing-version case of the version check in rebuild: an install with nothing at node_modules/<name> accepted.
+    const w = world({ bundles: ["0.48.0", "0.49.0"], omitPkg: true });
+    const r = await w.go();
+    expect(r.rows[0]).toContain(`the bundle of 0.49.0 installs example-ext nothing, not 0.49.0; move ${b49} away and run again`);
+    expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
+  });
+
+  test("a temp dir left by a run that was killed is swept before the next write; a live run's, and one this lane did not name, are left", async () => {
+    // Fails on: the sweep before the temp dir in writeBundle: a killed run's half bundle kept in the state dir for ever, or a running one's removed.
+    const w = world({ bundles: ["0.48.0"], alive: (pid) => pid === 4242 });
+    const dead = `${b49}.tmp.99999-${uuid("a")}`;
+    const live = `${b49}.tmp.4242-${uuid("b")}`;
+    const other = `${b49}.tmp.by-hand`;
+    const another = `${BUNDLES}/example-ext@0.50.0.tmp.99999-${uuid("c")}`;
+    // A pid followed by anything but one id, or an id with more after it, is no name this lane gave.
+    const keep = `${b49}.tmp.123-keep`;
+    const tail = `${b49}.tmp.123-${uuid("d")}x`;
+    const bare = `${b49}.tmp.123`;
+    for (const d of [dead, live, other, another, keep, tail, bare]) w.files.set(`${d}/package.json`, "{}");
+    await w.go();
+    expect(w.files.has(`${dead}/package.json`)).toBe(false);
+    expect(w.files.has(`${live}/package.json`)).toBe(true);
+    expect(w.files.has(`${other}/package.json`)).toBe(true);
+    expect(w.files.has(`${another}/package.json`)).toBe(true);
+    for (const d of [keep, tail, bare]) expect(w.files.has(`${d}/package.json`)).toBe(true);
+    expect(w.files.has(`${b49}/tree.sha256`)).toBe(true);
+  });
+
+  test("with no injected check, a pid that no longer runs is swept and a running one is kept (this process, and pid 1, which this user may not be able to signal)", async () => {
+    // Fails on: the kill -0 and EPERM handling of the default alive check: a live run's dir removed, or a dead one's kept.
+    const w = world({ bundles: ["0.48.0"] });
+    const gone = Bun.spawnSync(["true"]).pid;
+    const dirs = { gone: `${b49}.tmp.${gone}-${uuid("e")}`, me: `${b49}.tmp.${process.pid}-${uuid("f")}`, init: `${b49}.tmp.1-${uuid("a")}` };
+    for (const d of Object.values(dirs)) w.files.set(`${d}/package.json`, "{}");
+    await w.go();
+    expect(w.files.has(`${dirs.gone}/package.json`)).toBe(false);
+    expect(w.files.has(`${dirs.me}/package.json`)).toBe(true);
+    expect(w.files.has(`${dirs.init}/package.json`)).toBe(true);
   });
 });
 

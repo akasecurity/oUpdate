@@ -37,6 +37,8 @@ export interface PiPinEnv extends LaneEnv {
   registry: string;
   /** The id in a bundle's temp dir name; a pid and a random id by default. Settable so a test can name the dir. */
   tmpId?: () => string;
+  /** Whether a process runs on this host; kill -0 by default (a process this user cannot signal still counts as running). */
+  alive?: (pid: number) => boolean;
 }
 
 interface PinItem extends ExtItem {
@@ -87,6 +89,25 @@ export function pinAdapter(cfg: PiPinConfig, o: { npm: string; registry: string;
     return got === version ? undefined : `staged ${partText(String(got ?? "nothing"))}, expected ${version}`;
   }
 
+  /** Removes the temp dirs a killed run left beside a bundle (<final>.tmp.<pid>-<id>): only those whose pid no longer runs; a name that is not that form is nobody's to remove. */
+  async function sweepTemps(run: Run, final: string): Promise<void> {
+    const alive =
+      env.alive ??
+      ((pid: number) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch (e) {
+          return (e as NodeJS.ErrnoException).code === "EPERM";
+        }
+      });
+    const prefix = `${basename(final)}.tmp.`;
+    for (const name of (await env.listDir?.(dirname(final)).catch(() => undefined)) ?? []) {
+      const pid = name.startsWith(prefix) ? /^(\d+)-[0-9a-f-]{36}$/.exec(name.slice(prefix.length))?.[1] : undefined;
+      if (pid && !alive(Number(pid))) await run(["rm", "-rf", "--", join(dirname(final), name)]);
+    }
+  }
+
   /** Writes the bundle of name@version from a stage (its package.json and package-lock.json) and the tree hash: temp dir, then rename. Written once, never replaced. */
   async function writeBundle(run: Run, name: string, version: string, stage: string, files: Map<string, TreeEntry>): Promise<string | undefined> {
     const pj = await env.readText(join(stage, "package.json")).catch(() => undefined);
@@ -106,6 +127,7 @@ export function pinAdapter(cfg: PiPinConfig, o: { npm: string; registry: string;
       const r = await run(argv);
       return r.rc === 0 ? undefined : `${argv[0]} ${rcText(r.rc)}${(r.err || r.out).trim() ? `: ${partText((r.err || r.out).trim().split("\n").at(-1)!)}` : ""}`;
     };
+    await sweepTemps(run, final);
     let why = (await step(["rm", "-rf", "--", tmp])) ?? (await step(["mkdir", "-p", "--", tmp]));
     if (!why) {
       try {
