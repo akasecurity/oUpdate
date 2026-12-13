@@ -5,7 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { userInfo } from "node:os";
 import { groupAlive, isStopping as execStopping, LOG_ONLY } from "./exec.ts";
 import { containersLane } from "./containers.ts";
-import { composeChecksStore, composeStep } from "./compose-local.ts";
+import { composeChecksStore, composeStep, keptFailureParts } from "./compose-local.ts";
 import { claudePluginsLane, type PluginLaneResult } from "./claude-plugins.ts";
 import { piPackagesLane } from "./extensions/pi.ts";
 import { piPinLane } from "./extensions/pin.ts";
@@ -490,9 +490,14 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
       composeSkip = `the compose lock could not be taken (${e instanceof Error ? e.message : String(e)})`;
     }
   }
+  // A skipped run still names the failures already kept (read only), so its summary, notice, rc and last-run.json do not lose them.
+  const skippedCompose = async (why: string): Promise<NonNullable<Awaited<ReturnType<typeof composeStep>>>> => {
+    const kept = await keptFailureParts(composeChecksStore(rt.fs, rt.cfg.stateDir), why);
+    return { parts: [...kept.parts, `flag: compose step skipped, ${why}`], failed: kept.failed, lines: [], checks: [], ...(kept.stateFailed ? { stateFailed: true as const } : {}) };
+  };
   let compose: Awaited<ReturnType<typeof composeStep>>;
   try {
-    compose = !cfg.containers || opts.isStopping?.() ? undefined : composeSkip ? { parts: [`flag: compose step skipped, ${composeSkip}`], failed: [], lines: [], checks: [] } : await composeStep(cfg.containers, rt.x, rt.r, { dryRun, now, reviewBudgetMs: cfg.reviewBudgetMs, isStopping: () => !!opts.isStopping?.() || execStopping(), failedChecks: composeChecksStore(rt.fs, rt.cfg.stateDir) });
+    compose = !cfg.containers || opts.isStopping?.() ? undefined : composeSkip ? await skippedCompose(composeSkip) : await composeStep(cfg.containers, rt.x, rt.r, { dryRun, now, reviewBudgetMs: cfg.reviewBudgetMs, isStopping: () => !!opts.isStopping?.() || execStopping(), failedChecks: composeChecksStore(rt.fs, rt.cfg.stateDir) });
   } finally {
     if (composeHeld) await rt.ownerLock.release(composeLock).catch(() => undefined);
   }

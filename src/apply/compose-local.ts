@@ -104,6 +104,17 @@ export function composeChecksStore(fs: ApplyFs, stateDir: string): FailedCheckSt
   };
 }
 
+/** A run that skips the compose step names the failures already kept, read only (nothing written, no lock needed): each is FAILED (kept) and not re-checked; an unreadable record is unknown, so a FAILED part and the state failure. */
+export async function keptFailureParts(store: FailedCheckStore, why: string): Promise<{ parts: string[]; failed: string[]; stateFailed?: true }> {
+  try {
+    const kept = await store.load();
+    const names = Object.keys(kept).sort((x, y) => x.localeCompare(y));
+    return { parts: names.map((n) => `FAILED (kept): service ${n} failed its check on ${kept[n]!.image}; not re-checked this run, ${why}`), failed: names };
+  } catch (e) {
+    return { parts: [`FAILED: compose failed-check state could not be read: ${e instanceof Error ? e.message : String(e)}`], failed: [], stateFailed: true };
+  }
+}
+
 /** A compose service name a docker argv can take (no leading "-"). */
 export const SERVICE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 export const IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/;
