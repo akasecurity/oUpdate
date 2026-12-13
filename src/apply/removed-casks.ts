@@ -8,8 +8,8 @@ import type { RunCtx } from "./run-ctx.ts";
 
 export const removedCasksPath = (stateDir: string) => `${stateDir}/removed-casks.json`;
 
-/** The recorded names; [] when there is no record, and when it cannot be read (logged). */
-async function readRemoved(rt: RunCtx): Promise<string[]> {
+/** The recorded names; undefined when the record cannot be read (logged): nothing may be written over it then. */
+async function readRemoved(rt: RunCtx): Promise<string[] | undefined> {
   const path = removedCasksPath(rt.cfg.stateDir);
   try {
     const text = await (rt.fs.readState ?? rt.fs.readFile).call(rt.fs, path);
@@ -17,8 +17,10 @@ async function readRemoved(rt: RunCtx): Promise<string[]> {
     const casks = (JSON.parse(text) as { casks?: unknown }).casks;
     return Array.isArray(casks) ? casks.filter((c): c is string => typeof c === "string" && /^[\w@.+/-]+$/.test(c)) : [];
   } catch (e) {
-    rt.log.push(`  WARNING: could not read ${path} (${e instanceof Error ? e.message : String(e)}); removed casks not checked this run`);
-    return [];
+    rt.log.push(`  FAILED: could not read ${path} (${e instanceof Error ? e.message : String(e)}); removed casks not checked, the record is left as it is`);
+    if (!rt.b.failed.includes("removed-casks-read")) rt.b.failed.push("removed-casks-read");
+    rt.b.flagged = true;
+    return undefined;
   }
 }
 
@@ -31,10 +33,15 @@ async function writeRemoved(rt: RunCtx, casks: string[]): Promise<void> {
   }
 }
 
-/** Is the cask installed, as brew's Caskroom says: a failed or empty answer is not installed. */
-async function listed(rt: RunCtx, cask: string): Promise<boolean> {
+/** Is the cask installed, as brew's Caskroom says: "no" only when brew says so (rc 0 with no row, or "not installed" on stderr); any other failure is "unread". */
+async function listed(rt: RunCtx, cask: string): Promise<"yes" | "no" | "unread"> {
   const l = await rt.x([rt.cfg.brew, "list", "--cask", "--versions", cask]);
-  return l.rc === 0 && l.out.trim() !== "";
+  if (l.rc === 0) return l.out.trim() !== "" ? "yes" : "no";
+  if (/not installed/i.test(l.err)) return "no";
+  rt.log.push(`  ${cask}: brew list --cask --versions exited ${l.rc} without saying it is not installed — FAILED (cask-list-unread)`);
+  rt.b.failed.push(`cask-list-unread:${cask}`);
+  rt.b.flagged = true;
+  return "unread";
 }
 
 async function report(rt: RunCtx, cask: string): Promise<void> {
@@ -47,22 +54,23 @@ async function report(rt: RunCtx, cask: string): Promise<void> {
 
 /** After a failed reinstall: a cask brew no longer lists is reported and recorded. */
 export async function checkRemovedAfterReinstall(rt: RunCtx, cask: string): Promise<void> {
-  if (await listed(rt, cask)) return;
+  if ((await listed(rt, cask)) !== "no") return;
   await report(rt, cask);
   const now = await readRemoved(rt);
-  if (!now.includes(cask)) await writeRemoved(rt, [...now, cask]);
+  if (now && !now.includes(cask)) await writeRemoved(rt, [...now, cask]);
 }
 
 /** At the start of the brew phase: each recorded cask still not listed is reported again; one listed again is dropped. */
 export async function checkRecordedRemoved(rt: RunCtx): Promise<void> {
   const rec = await readRemoved(rt);
-  if (!rec.length) return;
+  if (!rec?.length) return;
   const left: string[] = [];
   for (const cask of rec) {
-    if (await listed(rt, cask)) rt.log.push(`  ${cask}: installed again, no longer recorded as removed`);
+    const l = await listed(rt, cask);
+    if (l === "yes") rt.log.push(`  ${cask}: installed again, no longer recorded as removed`);
     else {
       left.push(cask);
-      await report(rt, cask);
+      if (l === "no") await report(rt, cask);
     }
   }
   if (left.length !== rec.length && !rt.dryRun) await writeRemoved(rt, left);

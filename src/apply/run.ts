@@ -202,14 +202,16 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     const t0 = Date.now();
     const res = cutNote(argv, await exec(argv, { ...o, ...(env ? { env } : {}), timeoutMs: o.timeoutMs ?? cfg.timeoutMs }));
     // How long each upgrade took, so the limit can be set from measured runs.
-    if (argv[0] === cfg.brew && argv[1] === "upgrade" && !res.timedOut) {
+    // A prefixed cask's reinstall (brew upgrade refuses it) is an upgrade for these purposes.
+    const upgrading = argv[0] === cfg.brew && (argv[1] === "upgrade" || (argv[1] === "reinstall" && argv[2] === "--cask"));
+    if (upgrading && !res.timedOut) {
       log.push(`  ${argv.slice(1).join(" ")}: ${Math.round((Date.now() - t0) / 1000)} s`);
       // An upgrade that ran to its end, whatever its rc, ends the run of consecutive time-box hits. One that never started (a release check that stopped before it) does not.
       b.capHits = 0;
     }
     if (res.timedOut && o.soft) {
       // Only a brew upgrade counts toward the breaker: a slow read (brew deps, launchctl, tailscale status) is not an upgrade that hit the time box.
-      if (argv[0] === cfg.brew && argv[1] === "upgrade") b.capHits++;
+      if (upgrading) b.capHits++;
       log.push(`  TIMEOUT after ${o.timeoutMs ?? cfg.timeoutMs} ms: ${argv.join(" ")} — killed with the processes seen under it; skipped, the run goes on`);
       return res;
     }

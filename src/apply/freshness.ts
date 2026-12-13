@@ -3,7 +3,7 @@
 // Every run that asks the package managers (a real run and --dry-run; `host --report-only` asks none) merges what it
 // saw into the file; a package that is current again is pruned. A newer available version keeps the first-seen day, so a
 // held package whose upstream keeps releasing still alarms. An entry of a kind this run did not check (its query failed
-// or did not run) is kept with its day, shown as not checked, and left out of the loud line; once its kind has gone
+// or did not run, or a read only some entries came from failed) is kept with its day, shown as not checked, and left out of the loud line; once its kind has gone
 // unchecked for more than UNCHECKED_DAYS (the record keeps the last day each kind was checked), it is pruned.
 // It is evidence for the summary, the digest and last-run.json, never a gate: an unreadable or unwritable file is a
 // warning line and the run goes on. Names and versions only.
@@ -60,14 +60,15 @@ export function daysBetween(a: string, b: string): number {
 const same = (a: { kind: FreshKind; name: string }, b: { kind: FreshKind; name: string }) => a.kind === b.kind && a.name === b.name;
 
 /** The new file's entries: seen ones keep their first-seen day and take the versions seen now, new ones get `today`, an entry of a kind this run queried but did not see is pruned, and one of a kind it did not query, or one a failed read alone could have found (`kept`), is kept as it was. */
-export function mergeFreshness(prev: FreshEntry[], c: Pick<FreshCollector, "seen" | "queried"> & { kept?: FreshCollector["kept"] }, today: string): FreshEntry[] {
+export function mergeFreshness(prev: FreshEntry[], c: Pick<FreshCollector, "seen" | "queried"> & { kept?: FreshCollector["kept"]; upgraded?: { kind: FreshKind; name: string }[] }, today: string): FreshEntry[] {
   const out: FreshEntry[] = [];
   for (const s of c.seen) {
     const e = { kind: s.kind, name: clean(s.name), from: clean(s.from) || "?", to: clean(s.to) || "?" };
     if (!e.name || !e.to || out.some((o) => same(o, e))) continue;
     out.push({ ...e, first: prev.find((p) => same(p, e))?.first ?? today });
   }
-  for (const p of prev) if ((!c.queried.has(p.kind) || c.kept?.some((k) => k(p))) && !out.some((e) => same(e, p))) out.push(p);
+  // A package this run upgraded is current: a failed read that could have found it must not keep its entry.
+  for (const p of prev) if ((!c.queried.has(p.kind) || (c.kept?.some((k) => k(p)) && !c.upgraded?.some((u) => same(u, p)))) && !out.some((e) => same(e, p))) out.push(p);
   return out;
 }
 
@@ -76,9 +77,9 @@ export interface Behind extends FreshEntry {
   /** Its kind was not checked this run: shown, never in the loud line. */
   unchecked?: true;
 }
-/** Every entry with its days behind, most behind first (ties by name); an entry of a kind not in `queried` is marked unchecked. */
-export function behindList(entries: FreshEntry[], today: string, queried: ReadonlySet<FreshKind>): Behind[] {
-  return entries.map((e) => ({ ...e, days: daysBetween(e.first, today), ...(queried.has(e.kind) ? {} : { unchecked: true as const }) })).sort((a, b) => b.days - a.days || a.name.localeCompare(b.name) || a.kind.localeCompare(b.kind));
+/** Every entry with its days behind, most behind first (ties by name); an entry of a kind not in `queried`, or one a failed read alone could have found (`kept`), is marked unchecked. */
+export function behindList(entries: FreshEntry[], today: string, queried: ReadonlySet<FreshKind>, kept: FreshCollector["kept"] = []): Behind[] {
+  return entries.map((e) => ({ ...e, days: daysBetween(e.first, today), ...(queried.has(e.kind) && !kept.some((k) => k(e)) ? {} : { unchecked: true as const }) })).sort((a, b) => b.days - a.days || a.name.localeCompare(b.name) || a.kind.localeCompare(b.kind));
 }
 
 export const behindText = (b: Behind) => `${b.name}: ${b.from} -> ${b.to}, ${b.days} ${b.days === 1 ? "day" : "days"} behind${b.unchecked ? ", not checked this run" : ""}`;
@@ -131,7 +132,7 @@ export function readEntry(e: unknown, today: string): FreshEntry | undefined {
 }
 
 /** Merges the run's findings into the state file; returns the entries now on record, or undefined when the file could not be read (nothing is written then). */
-export async function recordFreshness(o: { fs: ApplyFs; stateDir: string; c: Pick<FreshCollector, "seen" | "queried"> & { kept?: FreshCollector["kept"] }; today: string; log: string[] }): Promise<FreshEntry[] | undefined> {
+export async function recordFreshness(o: { fs: ApplyFs; stateDir: string; c: Pick<FreshCollector, "seen" | "queried"> & { kept?: FreshCollector["kept"]; upgraded?: { kind: FreshKind; name: string }[] }; today: string; log: string[] }): Promise<FreshEntry[] | undefined> {
   const path = freshnessPath(o.stateDir);
   let prev: FreshEntry[] = [];
   // The last day each kind was checked; a kind missing here (a record written before these days existed) starts its clock today.

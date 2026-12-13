@@ -1,7 +1,7 @@
 // An auto-updating cask whose bundle short version carries a dotted prefix ahead of the cask version (a browser's
 // "158.1.100.62" for the cask's "1.100.62"): brew orders the whole string, reads it as newer and never lists it.
 import { describe, expect, test } from "bun:test";
-import { prefixedCasks, prefixedCompare } from "../../src/apply/cask-prefix.ts";
+import { atCaskVersion, prefixedCasks, prefixedCompare } from "../../src/apply/cask-prefix.ts";
 
 const cask = (token: string, version: string, short: string | null, o: { auto?: boolean; outdated?: boolean; long?: string } = {}) => ({
   token, version, installed: "0", bundle_short_version: short, bundle_version: o.long ?? null, auto_updates: o.auto ?? true, outdated: o.outdated ?? false,
@@ -37,6 +37,45 @@ describe("prefixedCompare", () => {
     // Fails on: the Chromium-major check in prefixedCompare: an app a major ahead of a lagging cask ("2.1.5.2" against
     // "1.5.3.0") read its major as a prefix and "1.5.2" as behind.
     expect(prefixedCompare("2.1.5.2", "1.5.3.0")).toBeUndefined();
+  });
+});
+
+describe("each condition of the prefix guard in prefixedCompare alone rejects", () => {
+  test("a cask version whose first part is 100 or more (the want[0] >= 100 test)", () => {
+    // Fails on: `Number(want[0]) >= 100` in prefixedCompare: without it "158.150.101.63" read as prefix 158 on cask "150.101.63.0" and was 0.
+    expect(prefixedCompare("158.150.101.63", "150.101.63.0")).toBeUndefined();
+  });
+  test("a cask version of fewer than three parts (the want.length < 3 test)", () => {
+    // Fails on: `want.length < 3` in prefixedCompare: without it "158.1.100" read as prefix 158 on cask "1.101" and was -1.
+    expect(prefixedCompare("158.1.100", "1.101")).toBeUndefined();
+  });
+  test("a bundle whose first part is below 100 (the parts[0] < 100 test)", () => {
+    // Fails on: `Number(parts[0]) < 100` in prefixedCompare: without it "99.1.100.62" read as prefix 99 on cask "1.101.63.0" and was -1.
+    expect(prefixedCompare("99.1.100.62", "1.101.63.0")).toBeUndefined();
+  });
+  test("a bundle whose first part is a year (the parts[0] >= 1000 test)", () => {
+    // Fails on: `Number(parts[0]) >= 1000` in prefixedCompare: without it "2024.1.2" read as prefix 2024 on cask "1.5.0" and was -1.
+    expect(prefixedCompare("2024.1.2", "1.5.0")).toBeUndefined();
+  });
+  test("a bundle with fewer parts after the prefix than the cask version has without trailing zeros (the parts.length - 1 < need test)", () => {
+    // Fails on: `parts.length - 1 < need` in prefixedCompare: without it "158.1" read as prefix 158 on cask "1.101.63.0" and was -1.
+    expect(prefixedCompare("158.1", "1.101.63.0")).toBeUndefined();
+    // The same count with the trailing zero left off the bundle still reads.
+    expect(prefixedCompare("158.1.100.62", "1.101.63.0")).toBe(-1);
+  });
+  test("a bundle whose second part is not the cask's first (the parts[1] !== want[0] test)", () => {
+    // Fails on: `Number(parts[1]) !== Number(want[0])` in prefixedCompare.
+    expect(prefixedCompare("158.2.100.62", "1.101.63.0")).toBeUndefined();
+  });
+});
+
+describe("atCaskVersion", () => {
+  test("a bundle behind the cask version, prefixed or plain, is not at it", () => {
+    // Fails on: `=== 0` in atCaskVersion: a `<= 0` took a bundle still behind as at the cask version.
+    expect(atCaskVersion("158.1.100.62", "1.101.63.0")).toBe(false);
+    expect(atCaskVersion("1.101.62", "1.101.63")).toBe(false);
+    expect(atCaskVersion("158.1.101.63", "1.101.63.0")).toBe(true);
+    expect(atCaskVersion("1.101.63", "1.101.63.0")).toBe(true);
   });
 });
 
