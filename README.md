@@ -105,6 +105,7 @@ oupdate gate --endpoint https://forge.example/api/v1 --repo owner/name \
 - **success:** every change lands.
 - **failure:** a layer other than cooldown stopped one.
 - **pending:** only cooldown or layer errors held it, or a forge error hit that PR (the other PRs are still gated); the next run reviews it again.
+- **Exit code:** 1 when a PR failed. 3 when every gated PR ended pending and at least one of them for a reason that is not the cooldown (a reviewer that was down the whole run or never configured, a layer error, a forge error, a lockfile that could not be read, a `--private-registry list` run where every change was private): nothing was decided, and a `GATE PENDING:` line on stderr says so, so a scheduled run is red instead of green. A PR that ended success keeps the run at 0 even if the reviewer was down for the others: a landed PR means the run decided something. 2 on a usage error or an error the run threw. 0 otherwise, a run held only by the cooldown included.
 
 The advisory layer splits OSV entries in two:
 - **Malicious** (an OpenSSF `MAL-` id or alias) always stops the update. The comment opens with a MALICIOUS line, because the useful next step is checking where that version is already installed.

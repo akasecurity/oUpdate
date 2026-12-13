@@ -142,6 +142,7 @@
   "test/corepack-npm-exec-run-s.test.ts",
   "test/dataset.test.ts",
   "test/ecosystem-cargo-once.test.ts",
+  "test/gate-exit.test.ts",
   "test/gate-waiver-regate.test.ts",
   "test/gitea-forge-http.test.ts",
   "test/guarddog.test.ts",
