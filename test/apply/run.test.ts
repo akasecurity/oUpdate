@@ -33,10 +33,10 @@ const LSOF_NONE = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nlaunchd 1 roo
 /** lsof's header alone: no process listed, so not a complete scan. */
 const LSOF_HEADER = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n";
 
-async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string; health?: NonNullable<Reviewer["health"]> } = {}) {
+async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string; health?: NonNullable<Reviewer["health"]>; ownerLock?: { take(path: string): Promise<boolean>; release(path: string): Promise<void> } } = {}) {
   const h = fakeHost(script);
   const tb = o.tb ?? fakeTypeB(0);
-  const res = await applyHost(testConfig(o.cfg), h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, now: new Date(2026, 9, 22, 7, 0) });
+  const res = await applyHost(testConfig(o.cfg), h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, ownerLock: o.ownerLock ?? { take: async () => true, release: async () => {} }, now: new Date(2026, 9, 22, 7, 0) });
   const text = [...res.log, ...res.summary].join("\n");
   return { ...res, ...h, tb, text, brew: brewLine(res.summary), npm: npmLine(res.summary) };
 }
@@ -909,6 +909,76 @@ describe("slice 7 review", () => {
     expect(r.summary.at(-1)).toBe("  containers: updated service web (registry.example/team/app-a:1.4.0)");
     expect(r.calls.filter((c) => /^docker compose (pull|up)\b/.test(c))).toEqual(["docker compose pull --quiet web", "docker compose up -d --no-deps --pull never web"]);
     expect(r.rc).toBe(0);
+  });
+  test("compose step: a run that cannot take the compose lock skips the step: nothing pulled or started, rc 0, the other run's state left alone", async () => {
+    // Fails on: the compose lock in finishRun (run-steps.ts): two runs of one host both ran the step and the last write of compose-checks.json won.
+    const { answers } = composeAnswers(0);
+    const events: string[] = [];
+    const r = await run({ answers }, { cfg: composeCfg, ownerLock: { take: async (p) => (events.push(`take ${p}`), false), release: async (p) => void events.push(`release ${p}`) } });
+    expect(events).toEqual(["take /state.test/compose.lock"]);
+    expect(r.summary.at(-1)).toBe("  containers: flag: compose step skipped, another run of this host holds the compose lock");
+    expect(r.calls.filter((c) => c.startsWith("docker compose"))).toEqual([]);
+    expect(r.rc).toBe(0);
+  });
+  const SKIP_ID = (c: string) => `sha256:${c.repeat(64)}`;
+  const keptRecord = JSON.stringify({
+    web: { was: SKIP_ID("a"), pulled: SKIP_ID("b"), image: SKIP_ID("c"), replicas: 1, check: "failed: http status 503" },
+    api: { was: SKIP_ID("a"), pulled: SKIP_ID("b"), image: SKIP_ID("d"), replicas: 1, check: "failed: http status 503" },
+  });
+  test("compose step: a run that skips the step on the held lock still names a kept failure: FAILED (kept), the compose:<service> token, rc 1, and the file is not written", async () => {
+    // Fails on: the skip result in finishRun (run-steps.ts): a skipped run reported only the flag, so its summary, notice, rc and last-run.json (last write wins) lost a failure another run had kept.
+    const { answers } = composeAnswers(0);
+    const r = await run({ answers, files: { "/state.test/compose-checks.json": keptRecord } }, { cfg: composeCfg, ownerLock: { take: async () => false, release: async () => {} } });
+    const why = "another run of this host holds the compose lock";
+    expect(r.summary.at(-1)).toBe(`  containers: FAILED (kept): service api failed its check on ${SKIP_ID("d")}; not re-checked this run, ${why}; FAILED (kept): service web failed its check on ${SKIP_ID("c")}; not re-checked this run, ${why}; flag: compose step skipped, ${why}`);
+    expect(r.rc).toBe(1);
+    expect(JSON.parse(r.files.get("/state.test/last-run.json")!).failed).toEqual(["compose:api", "compose:web"]);
+    expect(r.files.get("/state.test/compose-checks.json")).toBe(keptRecord);
+    expect(r.calls.filter((c) => c.startsWith("docker compose"))).toEqual([]);
+  });
+  test("compose step: a skipped run whose failed-check state cannot be read says so: FAILED, the state token, rc 1", async () => {
+    // Fails on: the state read in the skip result of finishRun (run-steps.ts): an unreadable file read as no failure and the skipped run was rc 0.
+    const { answers } = composeAnswers(0);
+    const r = await run({ answers, files: { "/state.test/compose-checks.json": "{not json" } }, { cfg: composeCfg, ownerLock: { take: async () => false, release: async () => {} } });
+    expect(r.summary.at(-1)).toMatch(/^ {2}containers: FAILED: compose failed-check state could not be read: .*; flag: compose step skipped, another run of this host holds the compose lock$/);
+    expect(r.rc).toBe(1);
+    expect(JSON.parse(r.files.get("/state.test/last-run.json")!).failed).toEqual(["compose-state"]);
+    expect(r.files.get("/state.test/compose-checks.json")).toBe("{not json");
+  });
+  test("compose step: a lock that cannot be taken (the take throws) is a failure: the step is skipped, FAILED names the error, the compose:lock token and rc 1, kept failures are still named, nothing is released", async () => {
+    // Fails on: the catch around the take in finishRun (run-steps.ts): a throwing take either ran the step without the lock, aborted the run, or was a quiet flag at rc 0 that skipped compose every run on a persistent lock fault.
+    const { answers } = composeAnswers(0);
+    const events: string[] = [];
+    const ownerLock = { take: async () => { throw new Error("EACCES: no lock dir"); }, release: async (p: string) => void events.push(`release ${p}`) };
+    const r = await run({ answers, files: { "/state.test/compose-checks.json": keptRecord } }, { cfg: composeCfg, ownerLock });
+    const why = "the compose lock could not be taken (EACCES: no lock dir)";
+    expect(r.summary.at(-1)).toBe(`  containers: FAILED (kept): service api failed its check on ${SKIP_ID("d")}; not re-checked this run, ${why}; FAILED (kept): service web failed its check on ${SKIP_ID("c")}; not re-checked this run, ${why}; FAILED: compose step skipped, ${why}`);
+    expect(r.calls.filter((c) => c.startsWith("docker compose"))).toEqual([]);
+    expect(events).toEqual([]);
+    expect(r.rc).toBe(1);
+    expect(JSON.parse(r.files.get("/state.test/last-run.json")!).failed).toEqual(["compose:api", "compose:web", "compose:lock"]);
+  });
+  test("compose step: the compose lock is held while the step runs and released after it; a dry run takes none", async () => {
+    // Fails on: the release in finishRun (run-steps.ts): the lock stayed held and the next run of the host skipped its compose step; on a dry run the lock is not taken.
+    const events: string[] = [];
+    const ownerLock = { take: async (p: string) => (events.push(`take ${p}`), true), release: async (p: string) => void events.push(`release ${p}`) };
+    const { answers } = composeAnswers(0);
+    const r = await run({ answers }, { cfg: composeCfg, ownerLock });
+    expect(r.calls).toContain("docker compose pull --quiet web");
+    expect(events).toEqual(["take /state.test/compose.lock", "release /state.test/compose.lock"]);
+    events.length = 0;
+    await run({ answers: composeAnswers(0).answers }, { cfg: composeCfg, dryRun: true, ownerLock });
+    expect(events).toEqual([]);
+  });
+  test("compose step: the compose lock is released when the step throws, and the error still propagates", async () => {
+    // Fails on: the finally around composeStep in finishRun (run-steps.ts): a release after the call was skipped by the throw, and the lock stayed held.
+    const { answers } = composeAnswers(0);
+    const h = fakeHost({ answers });
+    const events: string[] = [];
+    const ownerLock = { take: async (p: string) => (events.push(`take ${p}`), true), release: async (p: string) => void events.push(`release ${p}`) };
+    const exec: typeof h.exec = (argv, o) => (argv.join(" ") === "docker compose version" ? Promise.reject(new Error("exec exploded")) : h.exec(argv, o));
+    await expect(applyHost(testConfig(composeCfg), exec, h.fs, { dryRun: false, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB, ownerLock, now: new Date(2026, 9, 22, 7, 0) })).rejects.toThrow("exec exploded");
+    expect(events).toEqual(["take /state.test/compose.lock", "release /state.test/compose.lock"]);
   });
   test("compose step: a failed up -d after a pull is rc 1 and a compose:<service> failed token, naming both image ids", async () => {
     // Fails on: composeFailed in the rc of finishRun (run-steps.ts): a service left down by a failed start kept rc 0.

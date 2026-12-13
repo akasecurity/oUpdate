@@ -174,6 +174,15 @@ describe("composeStep", () => {
     expect(prompts[0]).toContain("RUN apk add app=1.4");
     expect(prompts[0]).not.toContain("app=1.3");
   });
+  test("a service whose image is a digest reference is held before any pull: such a reference cannot be a docker tag target, so a rollback could never run", async () => {
+    // Fails on: the digest test beside IMAGE_REF in composeStep (compose-local.ts): the reference passed IMAGE_REF, was pulled and started, and a failed check could only fail its rollback re-tag.
+    const digest = `registry.example/team/app-a@sha256:${"a".repeat(64)}`;
+    const f = fake({ config: { web: { image: digest } } });
+    const { res } = await step(f, { web: { policy: "auto" } });
+    expect(res?.parts).toEqual(["flag: HELD service web, image reference is a digest (nothing to pull, no rollback possible)"]);
+    expect(changes(f.calls)).toEqual([]);
+    expect(f.calls.some((c) => c.startsWith("docker tag "))).toBe(false);
+  });
   test("held control: a review that does not approve holds the service, pulled but not started", async () => {
     const f = fake();
     const { res } = await step(f, { web: { policy: "auto" } }, { answer: "FLAG: new layer fetches a script" });
@@ -648,6 +657,15 @@ describe("composeStep", () => {
       const { res } = await step(fake({ checks: oldOnly, afterUp: "timeout" }), http({ rollback: false }), { store });
       expect(res?.failed).toEqual(["web"]);
       expect(store.data.web).toEqual(kept(OLD, { check: "failed: after up -d, docker compose ps timed out" }));
+    });
+    test("a kept failure whose read failed names the old image beside the pulled one; a third image running clears it and the service is a normal service again", async () => {
+      // Fails on: the `!onKept` clear in composeStep (compose-local.ts): keep the entry for a third image and the dry run reports "still runs ... which failed its check" for an image that never failed.
+      const store = memStore();
+      await step(fake({ checks: oldOnly, afterUp: "timeout" }), http({ rollback: false }), { store });
+      expect(store.data.web).toMatchObject({ was: OLD, pulled: NEW, image: OLD });
+      const { res } = await step(fake({ running: { web: [OTHER], db: [OLD] }, checks: oldOnly }), http({ rollback: false }), { store, dryRun: true });
+      expect(res?.failed).toEqual([]);
+      expect(res?.parts).toEqual(["dry run: would pull service web"]);
     });
     test("an up -d that fails after it started the new image is a failed checked update: rolled back", async () => {
       // Fails on: the failed up -d branch in composeStep (compose-local.ts): FAILED with nothing kept and no rollback.

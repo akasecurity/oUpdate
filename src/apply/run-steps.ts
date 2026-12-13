@@ -5,7 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { userInfo } from "node:os";
 import { groupAlive, isStopping as execStopping, LOG_ONLY } from "./exec.ts";
 import { containersLane } from "./containers.ts";
-import { composeChecksStore, composeStep } from "./compose-local.ts";
+import { composeChecksStore, composeStep, keptFailureParts } from "./compose-local.ts";
 import { claudePluginsLane, type PluginLaneResult } from "./claude-plugins.ts";
 import { piPackagesLane } from "./extensions/pi.ts";
 import { piPinLane } from "./extensions/pin.ts";
@@ -477,7 +477,33 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   const ccFailed = !!ccPart?.startsWith("claude-code: FAILED");
   // The compose step (compose-local.ts), before the age lane so the lane reads the images it left: a FAILED part (a failed or
   // unchecked update, a failed check, the failed-check state) changes rc; a stop leaves it out.
-  const compose = cfg.containers && !opts.isStopping?.() ? await composeStep(cfg.containers, rt.x, rt.r, { dryRun, now, reviewBudgetMs: cfg.reviewBudgetMs, isStopping: () => !!opts.isStopping?.() || execStopping(), failedChecks: composeChecksStore(rt.fs, rt.cfg.stateDir) }) : undefined;
+  // A real run holds <stateDir>/compose.lock around it: two runs of one host would each rewrite compose-checks.json from what they read, and the last write
+  // would win. A run that cannot take the lock skips the step (the other run does it); a dry run writes nothing and takes none.
+  const composeLock = `${rt.cfg.stateDir}/compose.lock`;
+  let composeSkip: string | undefined;
+  let composeFault = false;
+  let composeHeld = false;
+  if (cfg.containers && !opts.isStopping?.() && !dryRun) {
+    try {
+      composeHeld = await rt.ownerLock.take(composeLock);
+      if (!composeHeld) composeSkip = "another run of this host holds the compose lock";
+    } catch (e) {
+      // A take that throws is a failure, not a quiet skip: a persistent lock fault would otherwise skip the compose step every run at rc 0.
+      composeSkip = `the compose lock could not be taken (${e instanceof Error ? e.message : String(e)})`;
+      composeFault = true;
+    }
+  }
+  // A skipped run still names the failures already kept (read only), so its summary, notice, rc and last-run.json do not lose them.
+  const skippedCompose = async (why: string): Promise<NonNullable<Awaited<ReturnType<typeof composeStep>>>> => {
+    const kept = await keptFailureParts(composeChecksStore(rt.fs, rt.cfg.stateDir), why);
+    return { parts: [...kept.parts, `${composeFault ? "FAILED" : "flag"}: compose step skipped, ${why}`], failed: composeFault ? [...kept.failed, "lock"] : kept.failed, lines: [], checks: [], ...(kept.stateFailed ? { stateFailed: true as const } : {}) };
+  };
+  let compose: Awaited<ReturnType<typeof composeStep>>;
+  try {
+    compose = !cfg.containers || opts.isStopping?.() ? undefined : composeSkip ? await skippedCompose(composeSkip) : await composeStep(cfg.containers, rt.x, rt.r, { dryRun, now, reviewBudgetMs: cfg.reviewBudgetMs, isStopping: () => !!opts.isStopping?.() || execStopping(), failedChecks: composeChecksStore(rt.fs, rt.cfg.stateDir) });
+  } finally {
+    if (composeHeld) await rt.ownerLock.release(composeLock).catch(() => undefined);
+  }
   if (compose) log.push(...compose.lines.map((l) => `  ${l}`));
   // A failed-check state that could not be read or written fails the step too (compose-state).
   const composeFailed = [...(compose?.failed ?? []), ...(compose?.stateFailed ? [STATE_TOKEN] : [])];
