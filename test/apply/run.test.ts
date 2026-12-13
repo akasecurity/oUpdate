@@ -1815,6 +1815,26 @@ describe("an auto-updating cask with a prefixed bundle version brew will not upg
     expect(r.brew).toContain("cask-removed:browser-x");
     expect(r.brew).toContain("update");
   });
+  test("a recorded cask whose brew list fails without saying not installed stays recorded and is not reported as removed", async () => {
+    // Fails on: `l === "yes"` and `l === "no"` in checkRecordedRemoved (removed-casks.ts): a transient list failure cleared the record, or was reported as REMOVED.
+    const rec = JSON.stringify({ casks: ["browser-x"] });
+    const r = await run({ casks: "", files: { [REMOVED]: rec }, answers: { [INFO]: { rc: 0, out: JSON.stringify({ casks: [] }) }, [LIST]: { rc: 1, out: "", err: "Error: permission denied" } } });
+    expect(r.brew).toContain("cask-list-unread:browser-x");
+    expect(r.brew).not.toContain("cask-removed:browser-x");
+    expect(r.files.get(REMOVED)).toBe(rec);
+  });
+  test.each([
+    ["an object with no casks", "{}"],
+    ["casks that is a string", JSON.stringify({ casks: "browser-x" })],
+    ["a cask entry that is not a string", JSON.stringify({ casks: ["browser-x", 5] })],
+    ["a cask entry that is not a cask name", JSON.stringify({ casks: ["browser-x", "bad name"] })],
+    ["null", "null"],
+  ])("a record of the wrong shape (%s) is FAILED removed-casks-read and is not written over", async (_what, text) => {
+    // Fails on: the shape check in readRemoved (removed-casks.ts): the record read as empty or filtered, and the next write replaced it.
+    const r = await run({ ...failsReinstall, files: { [REMOVED]: text }, answers: { [INFO]: info, [LIST]: NOT_INSTALLED } });
+    expect(r.brew).toContain("removed-casks-read");
+    expect(r.files.get(REMOVED)).toBe(text);
+  });
   test("a dry run clears no record, even for a cask listed again", async () => {
     // Fails on: the `!rt.dryRun` guard in checkRecordedRemoved (removed-casks.ts): a dry run rewrote the record.
     const rec = JSON.stringify({ casks: ["browser-x"] });

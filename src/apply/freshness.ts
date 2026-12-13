@@ -74,12 +74,12 @@ export function mergeFreshness(prev: FreshEntry[], c: Pick<FreshCollector, "seen
 
 export interface Behind extends FreshEntry {
   days: number;
-  /** Its kind was not checked this run: shown, never in the loud line. */
+  /** Its kind was not checked this run (or a failed read alone could have found it, for at most UNCHECKED_DAYS days behind): shown, never in the loud line. */
   unchecked?: true;
 }
 /** Every entry with its days behind, most behind first (ties by name); an entry of a kind not in `queried`, or one a failed read alone could have found (`kept`), is marked unchecked. */
 export function behindList(entries: FreshEntry[], today: string, queried: ReadonlySet<FreshKind>, kept: FreshCollector["kept"] = []): Behind[] {
-  return entries.map((e) => ({ ...e, days: daysBetween(e.first, today), ...(queried.has(e.kind) && !kept.some((k) => k(e)) ? {} : { unchecked: true as const }) })).sort((a, b) => b.days - a.days || a.name.localeCompare(b.name) || a.kind.localeCompare(b.kind));
+  return entries.map((e) => ({ ...e, days: daysBetween(e.first, today), ...(queried.has(e.kind) && !(kept.some((k) => k(e)) && daysBetween(e.first, today) <= UNCHECKED_DAYS) ? {} : { unchecked: true as const }) })).sort((a, b) => b.days - a.days || a.name.localeCompare(b.name) || a.kind.localeCompare(b.kind));
 }
 
 export const behindText = (b: Behind) => `${b.name}: ${b.from} -> ${b.to}, ${b.days} ${b.days === 1 ? "day" : "days"} behind${b.unchecked ? ", not checked this run" : ""}`;
