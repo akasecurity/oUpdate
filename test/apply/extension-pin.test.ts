@@ -4,7 +4,9 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { parseApplyConfig } from "../../src/apply/config.ts";
 import { treeSha256V1 } from "../../src/apply/extensions/bundle.ts";
+import { treeHash } from "../../src/apply/extensions/lane.ts";
 import { piPinLane, type PiPinEnv } from "../../src/apply/extensions/pin.ts";
+import { noteFreshness } from "../../src/apply/run-steps.ts";
 import type { Exec } from "../../src/apply/exec.ts";
 import type { TreeEntry } from "../../src/apply/tree.ts";
 
@@ -29,7 +31,7 @@ const treeOf = (v: string, extra: Record<string, string> = {}) => tree({ ".packa
 const pinFile = (value: unknown, other: unknown = 1) => JSON.stringify({ pi: { package: value, other } }, null, 2) + "\n";
 const OLD_PIN = "npm:example-ext@0.48.0";
 
-function world(o: { text?: string; latest?: string; dryRun?: boolean; review?: boolean; verdict?: { approved: boolean; reason?: string }; trees?: Record<string, Map<string, TreeEntry>>; bundles?: string[]; afterWrite?: string[]; afterRc?: number; mvRc?: number; changeOnSecondRead?: boolean; pins?: { file: string; key: string; name?: string }[]; files?: Record<string, string>; installAs?: string }) {
+function world(o: { text?: string; latest?: string; dryRun?: boolean; review?: boolean; verdict?: { approved: boolean; reason?: string }; trees?: Record<string, Map<string, TreeEntry>>; bundles?: string[]; afterWrite?: string[]; afterRc?: number; mvRc?: number; changeOnSecondRead?: boolean; pins?: { file: string; key: string; name?: string }[]; files?: Record<string, string>; installAs?: string; afterRcs?: number[]; freshTree?: Map<string, TreeEntry>; raceOnMv?: { hash: string; nest?: boolean }; linkTo?: string; failWrite?: string; afterMv?: "drop" | { hash: string } }) {
   const files = new Map<string, string>(Object.entries({ [FILE]: o.text ?? pinFile(OLD_PIN), ...(o.files ?? {}) }));
   const trees = new Map(Object.entries({ "0.48.0": treeOf("0.48.0"), "0.49.0": treeOf("0.49.0"), ...(o.trees ?? {}) }));
   const stageTrees = new Map<string, Map<string, TreeEntry>>();
@@ -45,6 +47,8 @@ function world(o: { text?: string; latest?: string; dryRun?: boolean; review?: b
     files.set(`${bundle(v)}/.npmrc`, NPMRC);
     files.set(`${bundle(v)}/tree.sha256`, `v1 ${treeSha256V1(trees.get(v)!)}\n`);
   }
+  let raced = false;
+  let afterCalls = 0;
   const x: Exec = async (argv, eo) => {
     const line = argv.join(" ");
     calls.push(line);
@@ -57,7 +61,7 @@ function world(o: { text?: string; latest?: string; dryRun?: boolean; review?: b
       const dir = inst[2]!;
       const deps = JSON.parse(files.get(`${dir}/package.json`) ?? "{}").dependencies as Record<string, string> | undefined;
       const v = deps?.["example-ext"] ?? (JSON.parse(files.get(`${dir}/package.json`) ?? "{}").bundle as string);
-      stageTrees.set(`${dir}/node_modules`, trees.get(v)!);
+      stageTrees.set(`${dir}/node_modules`, (inst[1] === "install" && v === "0.49.0" && o.freshTree) || trees.get(v)!);
       files.set(`${dir}/node_modules/example-ext/package.json`, pkg("example-ext", inst[1] === "install" && v === "0.49.0" ? (o.installAs ?? v) : v));
       if (inst[1] === "install") {
         files.set(`${dir}/package-lock.json`, `{"staged":"${v}"}`);
@@ -74,26 +78,45 @@ function world(o: { text?: string; latest?: string; dryRun?: boolean; review?: b
     const tst = line.match(/^test -e -- (\S+)$/);
     if (tst) return { rc: exists(tst[1]!) ? 0 : 1, out: "", err: "" };
     const mv = line.match(/^mv -- (\S+) (\S+)$/);
+    if (mv && o.raceOnMv && !raced) {
+      // Another run renamed its bundle into place between the existence check and this rename.
+      raced = true;
+      files.set(`${mv[2]}/tree.sha256`, `v1 ${o.raceOnMv.hash}\n`);
+      if (o.raceOnMv.nest) {
+        // BSD mv moves a directory into an existing one.
+        const base = mv[1]!.split("/").at(-1)!;
+        for (const k of [...files.keys()]) if (k.startsWith(`${mv[1]}/`)) (files.set(`${mv[2]}/${base}${k.slice(mv[1]!.length)}`, files.get(k)!), files.delete(k));
+        return { rc: 0, out: "", err: "" };
+      }
+      return { rc: 1, out: "", err: "mv: target exists" };
+    }
     if (mv) {
       if (o.mvRc) return { rc: o.mvRc, out: "", err: "boom" };
       // A real mv does not replace a directory that holds files: it moves into it or fails; either way the old content is not the new.
       if (exists(mv[2]!)) return { rc: 1, out: "", err: "mv: target exists" };
       for (const k of [...files.keys()]) if (k.startsWith(`${mv[1]}/`)) (files.set(`${mv[2]}${k.slice(mv[1]!.length)}`, files.get(k)!), files.delete(k));
+      // Another run that shares the temp dir rewrites it while this rename lands: what is in place is not what was hashed.
+      if (o.afterMv === "drop") files.delete(`${mv[2]}/tree.sha256`);
+      else if (o.afterMv) files.set(`${mv[2]}/tree.sha256`, `v1 ${o.afterMv.hash}\n`);
       return { rc: 0, out: "", err: "" };
     }
-    if (o.afterWrite && line === o.afterWrite.join(" ")) return { rc: o.afterRc ?? 0, out: "", err: "hook failed" };
+    if (o.afterWrite && line === o.afterWrite.join(" ")) return { rc: o.afterRcs ? (o.afterRcs[afterCalls++] ?? 0) : (o.afterRc ?? 0), out: "", err: "hook failed" };
     return { rc: 0, out: "", err: "" };
   };
   const log: string[] = [];
   const env: PiPinEnv = {
-    x, npm: "npm", registry: REG, home: HOME, stateDir: STATE, dryRun: !!o.dryRun, stopping: () => false, host: "hosta", log,
+    x, tmpId: () => "t1", npm: "npm", registry: REG, home: HOME, stateDir: STATE, dryRun: !!o.dryRun, stopping: () => false, host: "hosta", log,
     readText: async (p) => {
       reads.set(p, (reads.get(p) ?? 0) + 1);
       if (o.changeOnSecondRead && p === FILE && (reads.get(p) ?? 0) > 1) return pinFile(OLD_PIN, 2);
       return files.get(p);
     },
-    realpath: async (p) => p,
-    writeText: async (p, t) => (writes.push(p), void files.set(p, t)),
+    realpath: async (p) => (o.linkTo && p === FILE ? o.linkTo : p),
+    writeText: async (p, t) => {
+      if (o.failWrite && p.endsWith(o.failWrite)) throw new Error("disk full");
+      writes.push(p);
+      files.set(p, t);
+    },
     readTree: async (d) => (stageTrees.has(d) ? { ok: true, files: stageTrees.get(d)! } : { ok: false, why: "missing" }),
     review: async (a) => (reviews.push(a.diff), o.verdict ?? { approved: true }),
     notify: async () => {},
@@ -172,8 +195,8 @@ describe("apply", () => {
     const expected = createHash("sha256").update(["f - " + createHash("sha256").update("code 0.49.0").digest("hex") + " example-ext/index.js", "f - " + createHash("sha256").update(pkg("example-ext", "0.49.0")).digest("hex") + " example-ext/package.json"].join("\n")).digest("hex");
     expect(w.files.get(`${b}/tree.sha256`)).toBe(`v1 ${expected}\n`);
     // Atomic: written to a temp dir beside it, then renamed; nothing is left at the temp path.
-    expect(w.calls).toContain(`mv -- ${b}.tmp ${b}`);
-    expect([...w.files.keys()].filter((k) => k.startsWith(`${b}.tmp`))).toEqual([]);
+    expect(w.calls).toContain(`mv -- ${b}.tmp.t1 ${b}`);
+    expect([...w.files.keys()].filter((k) => k.startsWith(`${b}.tmp.t1`))).toEqual([]);
     expect(r.rows).toEqual(["pins.json: 0 current; example-ext 0.48.0 -> 0.49.0 updated; new pin applies at the next launch"]);
     expect(r.updated).toEqual([{ name: "pins.json:example-ext", from: "0.48.0", to: "0.49.0" }]);
   });
@@ -217,7 +240,7 @@ describe("apply", () => {
     const ok = await upgraded({ afterWrite: ["/bin.test/apply-pins", "--now"], afterRc: 0 });
     // Fails on: running afterWrite before the bundle and the bump: the command applied a pin that was not there yet.
     expect(ok.w.calls).toContain("/bin.test/apply-pins --now");
-    expect(ok.w.calls.indexOf("/bin.test/apply-pins --now")).toBeGreaterThan(ok.w.calls.indexOf(`mv -- ${bundle("0.49.0")}.tmp ${bundle("0.49.0")}`));
+    expect(ok.w.calls.indexOf("/bin.test/apply-pins --now")).toBeGreaterThan(ok.w.calls.indexOf(`mv -- ${bundle("0.49.0")}.tmp.t1 ${bundle("0.49.0")}`));
     expect(ok.w.files.get(FILE)).toBe(pinFile("npm:example-ext@0.49.0"));
     const bad = await upgraded({ afterWrite: ["/bin.test/apply-pins", "--now"], afterRc: 3 });
     expect(bad.r.failed).toEqual(["pi-package:pins.json:example-ext"]);
@@ -253,7 +276,7 @@ describe("apply", () => {
     w.files.set(`${bundle("0.48.0")}/tree.sha256`, `v1 ${"0".repeat(64)}\n`);
     const r = await w.go();
     expect(r.failed).toEqual(["pi-package:pins.json:example-ext"]);
-    expect(r.rows[0]).toContain("example-ext FAILED (the bundle of 0.48.0 does not rebuild to its tree hash)");
+    expect(r.rows[0]).toContain(`example-ext FAILED (the bundle of 0.48.0 does not rebuild to its tree hash; move ${bundle("0.48.0")} away and run again)`);
     expect(w.reviews).toEqual([]);
     expect(w.writes).not.toContain(FILE);
   });
@@ -303,7 +326,7 @@ describe("review fixes", () => {
     expect(r.updated).toHaveLength(2);
     expect(w.files.get(FILE)).toBe(pinFile("npm:example-ext@0.49.0"));
     expect(w.files.get(OTHER)).toBe(pinFile("npm:example-ext@0.49.0", 2));
-    expect(w.calls.filter((c) => c === `mv -- ${b}.tmp ${b}`)).toHaveLength(1);
+    expect(w.calls.filter((c) => c === `mv -- ${b}.tmp.t1 ${b}`)).toHaveLength(1);
     expect(w.calls).not.toContain(`rm -rf -- ${b}`);
     expect(w.files.get(`${b}/tree.sha256`)).toBe(`v1 ${treeSha256V1(treeOf("0.49.0"))}\n`);
   });
@@ -314,7 +337,7 @@ describe("review fixes", () => {
     w.files.set(`${bundle("0.49.0")}/tree.sha256`, `v1 ${"1".repeat(64)}\n`);
     const r = await w.go();
     expect(r.failed).toEqual(["pi-package:pins.json:example-ext"]);
-    expect(r.rows[0]).toContain("example-ext FAILED (could not write the bundle: example-ext@0.49.0 already has a bundle with another tree hash, not replaced)");
+    expect(r.rows[0]).toContain(`example-ext FAILED (could not stage 0.49.0: the bundle of 0.49.0 does not rebuild to its tree hash; move ${bundle("0.49.0")} away and run again)`);
     expect(w.files.get(`${bundle("0.49.0")}/tree.sha256`)).toBe(`v1 ${"1".repeat(64)}\n`);
     expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
   });
@@ -324,7 +347,7 @@ describe("review fixes", () => {
     const w = world({ bundles: ["0.48.0"] });
     w.files.set(`${bundle("0.49.0")}/package.json`, "{}");
     const r = await w.go();
-    expect(r.rows[0]).toContain("example-ext FAILED (could not write the bundle: example-ext@0.49.0 has a bundle directory without a tree hash, not replaced)");
+    expect(r.rows[0]).toContain(`example-ext FAILED (could not write the bundle: example-ext@0.49.0 has a bundle directory without a tree hash, not replaced; move ${bundle("0.49.0")} away and run again)`);
     expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
   });
 
@@ -388,6 +411,231 @@ describe("review fixes", () => {
     const w2 = world({ trees: { "0.48.0": treeOf("0.48.0", { ".package-lock.json": lock({ "node_modules/example-ext": { resolved: "https://elsewhere.test/x.tgz" } }) }) } });
     await w2.go();
     expect(w2.files.has(`${bundle("0.48.0")}/tree.sha256`)).toBe(false);
+  });
+});
+
+describe("OUP-547", () => {
+  const OTHER = `${HOME}/other/pins.json`;
+  const b49 = bundle("0.49.0");
+
+  test("a bundle kept after a failed afterWrite is installed from its own lock next run, so a changed transitive tree cannot lock the pin out", async () => {
+    // Fails on: staging the candidate fresh when its bundle exists: a new transitive version gives another tree hash and the pin fails for ever.
+    const fresh = treeOf("0.49.0", { "dep/index.js": "a dependency that changed since the bundle was written" });
+    const w = world({ bundles: ["0.48.0", "0.49.0"], freshTree: fresh });
+    const r = await w.go();
+    expect(r.updated).toHaveLength(1);
+    expect(w.files.get(FILE)).toBe(pinFile("npm:example-ext@0.49.0"));
+    expect(w.calls.filter((c) => c.startsWith("npm install"))).toEqual([]);
+    expect(w.calls).toContain(`npm ci --prefix ${STAGE} --ignore-scripts --no-audit --no-fund`);
+    expect(w.calls.filter((c) => c === `mv -- ${b49}.tmp.t1 ${b49}`)).toEqual([]);
+  });
+
+  test("a bundle directory without a hash says which directory to move away", async () => {
+    // Fails on: the failure text: an operator told "not replaced" with no path and no way on.
+    const w = world({ bundles: ["0.48.0"] });
+    w.files.set(`${b49}/package.json`, "{}");
+    const r = await w.go();
+    expect(r.rows[0]).toContain(`move ${b49} away and run again`);
+  });
+
+  test("a bundle for the current pin that is held can be waived by its hash, and the row names the hash to waive", async () => {
+    // Fails on: the waiver lookup for the baseline: a pinned version with an install script blocks every update with no way on.
+    const bad = treeOf("0.48.0", { "example-ext/package.json": pkg("example-ext", "0.48.0", { postinstall: "node x.js" }) });
+    const held = world({ trees: { "0.48.0": bad } });
+    const r = await held.go();
+    const hash = treeHash(bad);
+    expect(r.rows.join("\n")).toContain(`waive sha256 ${hash}`);
+    const waiver = [{ eco: "pi-package", name: "example-ext", version: "0.48.0", sha256: hash, reason: "reviewed by hand", who: "ops", at: "2026-01-01T00:00:00.000Z" }];
+    const w = world({ trees: { "0.48.0": bad }, files: { [`${STATE}/waivers.json`]: JSON.stringify(waiver) } });
+    const r2 = await w.go();
+    expect(w.files.get(`${bundle("0.48.0")}/tree.sha256`)).toBe(`v1 ${treeSha256V1(bad)}\n`);
+    expect(r2.failed).toEqual([]);
+  });
+
+  test("the baseline holds a link that points outside the package", async () => {
+    // Fails on: the link-escape hold in the baseline's bundleHold: a bundle made of a tree that links out.
+    const out: TreeEntry = { kind: "link", target: "../../../../outside" };
+    const w = world({ trees: { "0.48.0": new Map([...treeOf("0.48.0"), ["example-ext/evil", out]]) } });
+    await w.go();
+    expect(w.files.has(`${bundle("0.48.0")}/tree.sha256`)).toBe(false);
+  });
+
+  test("a failed write leaves no temp dir, and a temp dir left by a crashed run does not end up in the bundle", async () => {
+    // Fails on: the rm of the temp dir in writeBundle: a stale file from an earlier run shipped in a reviewed bundle, or a temp dir left after a failure.
+    const failed = world({ bundles: ["0.48.0"], mvRc: 1 });
+    await failed.go();
+    expect([...failed.files.keys()].filter((k) => k.startsWith(`${b49}.tmp.t1`))).toEqual([]);
+    const stale = world({ bundles: ["0.48.0"] });
+    stale.files.set(`${b49}.tmp.t1/stale.txt`, "left by a crashed run");
+    await stale.go();
+    expect(stale.files.has(`${b49}/stale.txt`)).toBe(false);
+    expect(stale.files.has(`${b49}/tree.sha256`)).toBe(true);
+  });
+
+  test("a bundle that has its hash but lost a file is not replaced by another tree either", async () => {
+    // Fails on: the hash compare before the write in writeBundle: a bundle with a different tree written over by the next one.
+    const w = world({ bundles: ["0.48.0", "0.49.0"] });
+    w.files.delete(`${b49}/.npmrc`);
+    w.files.set(`${b49}/tree.sha256`, `v1 ${"3".repeat(64)}\n`);
+    const r = await w.go();
+    expect(r.rows[0]).toContain("example-ext@0.49.0 already has a bundle with another tree hash, not replaced");
+    expect(w.files.get(`${b49}/tree.sha256`)).toBe(`v1 ${"3".repeat(64)}\n`);
+    expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
+  });
+
+  test("a bundle file that cannot be written leaves no temp dir behind", async () => {
+    // Fails on: the temp dir removal on a failed write: a half bundle left in the state dir.
+    const w = world({ bundles: ["0.48.0"], failWrite: ".tmp.t1/tree.sha256" });
+    const r = await w.go();
+    expect(r.rows[0]).toContain("could not write the bundle: could not write the bundle files (disk full)");
+    expect([...w.files.keys()].filter((k) => k.startsWith(`${b49}.tmp.t1`))).toEqual([]);
+    expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
+  });
+
+  test("a lost rename race with the same tree is a success whether mv refuses or nests, and leaves no nested temp dir", async () => {
+    // Fails on: the winner check after mv: a race between two runs reported as a failure, or a bundle with its own temp dir inside it.
+    const hash = treeSha256V1(treeOf("0.49.0"));
+    for (const nest of [false, true]) {
+      const w = world({ bundles: ["0.48.0"], raceOnMv: { hash, nest } });
+      const r = await w.go();
+      expect(r.updated).toHaveLength(1);
+      expect(w.files.get(FILE)).toBe(pinFile("npm:example-ext@0.49.0"));
+      expect([...w.files.keys()].filter((k) => k.startsWith(`${b49}/example-ext@0.49.0.tmp.t1`) || k.startsWith(`${b49}.tmp.t1`))).toEqual([]);
+    }
+  });
+
+  test("a lost rename race with another tree is FAILED, the pin untouched, no temp dir left", async () => {
+    // Fails on: the hash compare after a lost race: a pin bumped to a bundle that is not the reviewed tree.
+    const w = world({ bundles: ["0.48.0"], raceOnMv: { hash: "2".repeat(64) } });
+    const r = await w.go();
+    expect(r.rows[0]).toContain("already has a bundle with another tree hash, not replaced");
+    expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
+    expect([...w.files.keys()].filter((k) => k.startsWith(`${b49}.tmp.t1`))).toEqual([]);
+  });
+
+  test("after an afterWrite failure restores the file, the next pin in that file is still rewritten", async () => {
+    // Fails on: the file hash kept after the restore: the second pin refused as changed since it was read.
+    const text = JSON.stringify({ pi: { package: OLD_PIN, second: OLD_PIN } }, null, 2) + "\n";
+    const w = world({ bundles: ["0.48.0"], text, afterWrite: ["/bin.test/apply", "--now"], afterRcs: [3, 0], pins: [{ file: "~/launcher/pins.json", key: "pi.package" }, { file: "~/launcher/pins.json", key: "pi.second" }] });
+    const r = await w.go();
+    expect(r.updated).toHaveLength(1);
+    expect(w.files.get(FILE)).toBe(JSON.stringify({ pi: { package: OLD_PIN, second: "npm:example-ext@0.49.0" } }, null, 2) + "\n");
+  });
+
+  test("the stage dirs are removed when the work is done, the candidate's and the pinned version's", async () => {
+    // Fails on: the rm of the old stage in the lane's finally and in prepare: node_modules trees left in the state dir.
+    const up = world({ bundles: ["0.48.0"] });
+    await up.go();
+    expect(up.calls.lastIndexOf(`rm -rf -- ${OLDSTAGE}`)).toBeGreaterThan(up.calls.lastIndexOf(`npm ci --prefix ${OLDSTAGE} --ignore-scripts --no-audit --no-fund`));
+    expect(up.calls.lastIndexOf(`rm -rf -- ${STAGE}`)).toBeGreaterThan(up.calls.lastIndexOf(`npm install --prefix ${STAGE} --ignore-scripts --legacy-peer-deps --no-audit --no-fund`));
+    const cur = world({ latest: "0.48.0" });
+    await cur.go();
+    expect(cur.calls.lastIndexOf(`rm -rf -- ${OLDSTAGE}`)).toBeGreaterThan(cur.calls.findIndex((c) => c.startsWith("npm install --prefix")));
+  });
+
+  test("two pin files with the same name get labels that tell them apart", async () => {
+    // Fails on: the root label in the pin adapter: rows, stage dirs and failure tokens of two files collide.
+    const w = world({ bundles: ["0.48.0"], pins: [{ file: "~/launcher/pins.json", key: "pi.package" }, { file: "~/other/pins.json", key: "pi.package" }], files: { [OTHER]: pinFile(OLD_PIN, 2) } });
+    const r = await w.go();
+    expect(r.rows.map((x) => x.split(":")[0])).toEqual(["launcher/pins.json", "other/pins.json"]);
+  });
+
+  test("the same file named as ~/ and as an absolute path is visited once", async () => {
+    // Fails on: the roots of the pin adapter: a file processed twice, its pins bumped and reported twice.
+    const text = JSON.stringify({ pi: { package: OLD_PIN, second: OLD_PIN } }, null, 2) + "\n";
+    const w = world({ bundles: ["0.48.0"], text, pins: [{ file: "~/launcher/pins.json", key: "pi.package" }, { file: FILE, key: "pi.second" }] });
+    const r = await w.go();
+    expect(r.rows).toHaveLength(1);
+    expect(r.updated).toHaveLength(2);
+  });
+
+  test("a pin file that is a symlink is refused loudly, not replaced by a plain file", async () => {
+    // Fails on: the symlink check at inventory: the link replaced by a copy that drops the target's mode and place.
+    const w = world({ bundles: ["0.48.0"], linkTo: "/real.test/pins.json" });
+    const r = await w.go();
+    expect(r.rows[0]).toContain("pi.package unknown (pins.json is a symlink, so it is never rewritten; name the file it points to)");
+    expect(w.writes).not.toContain(FILE);
+    expect(w.calls.filter((c) => c.startsWith("npm "))).toEqual([]);
+  });
+
+  test("both Pi lanes note their seen entries once, so neither drops the other's", () => {
+    // Fails on: a note per lane: the second note replaces the first lane's freshness entries.
+    const notes: { kinds: string[]; found: { name: string }[] }[] = [];
+    const fresh = { note: (kinds: string[], found: { name: string }[]) => notes.push({ kinds, found }) };
+    const lane = (name: string, complete: boolean) => ({ rows: [], failed: [], held: [], updated: [], seen: [{ kind: "pi-package" as const, name, from: "1.0.0", to: "1.1.0" }], complete });
+    noteFreshness(fresh as never, [lane("settings:a", true), lane("pins.json:b", true)]);
+    expect(notes).toEqual([{ kinds: ["pi-package"], found: [expect.objectContaining({ name: "settings:a" }), expect.objectContaining({ name: "pins.json:b" })] }]);
+    // No Pi lane configured: nothing is noted, so the kind is not marked as checked.
+    notes.length = 0;
+    noteFreshness(fresh as never, []);
+    expect(notes).toEqual([]);
+    notes.length = 0;
+    noteFreshness(fresh as never, [lane("settings:a", true), lane("pins.json:b", false)]);
+    expect(notes[0]!.kinds).toEqual([]);
+    expect(notes[0]!.found).toHaveLength(2);
+  });
+});
+
+describe("OUP-547 review minors", () => {
+  const b49 = bundle("0.49.0");
+  const bad47 = treeOf("0.47.0", { "example-ext/package.json": pkg("example-ext", "0.47.0", { postinstall: "node x.js" }) });
+  const waiverOf = (o: { name?: string; version?: string }) => JSON.stringify([{ eco: "pi-package", name: o.name ?? "example-ext", version: o.version ?? "0.47.0", sha256: treeHash(bad47), reason: "reviewed by hand", who: "ops", at: "2026-01-01T00:00:00.000Z" }]);
+  const pinned47 = (waivers: string) => world({ text: pinFile("npm:example-ext@0.47.0"), latest: "0.47.0", trees: { "0.47.0": bad47 }, files: { [`${STATE}/waivers.json`]: waivers } });
+
+  test("a waiver for the pinned version and name clears the baseline hold, one for another version or another name does not", async () => {
+    // Fails on: the name and version of the waiver key in bundleHold: a waiver for one package or release clearing another's hold.
+    const ok = pinned47(waiverOf({}));
+    await ok.go();
+    expect(ok.files.get(`${bundle("0.47.0")}/tree.sha256`)).toBe(`v1 ${treeSha256V1(bad47)}\n`);
+    for (const other of [{ version: "0.48.0" }, { name: "other-ext" }]) {
+      const w = pinned47(waiverOf(other));
+      const r = await w.go();
+      expect(w.files.has(`${bundle("0.47.0")}/tree.sha256`)).toBe(false);
+      expect(r.rows.join("\n")).toContain(`waive sha256 ${treeHash(bad47)}`);
+    }
+  });
+
+  test("a bundle whose rebuild fails or does not hash right names the directory to move away", async () => {
+    // Fails on: the directory in the rebuild failures: an operator told a bundle is bad without which one.
+    const w = world({ bundles: ["0.48.0", "0.49.0"] });
+    w.files.set(`${b49}/package.json`, "{}");
+    const x = w.env.x;
+    w.env.x = async (argv, eo) => (argv[1] === "ci" && argv.includes(STAGE) ? { rc: 1, out: "", err: "ERESOLVE boom" } : x(argv, eo));
+    const r = await w.go();
+    expect(r.rows[0]).toContain(`npm ci of the bundle of 0.49.0 rc=1: ERESOLVE boom; move ${b49} away and run again`);
+  });
+
+  test("a bundle directory that installs another version than its name is not used", async () => {
+    // Fails on: the version check in rebuild: a directory X@0.49.0 holding 0.48.0's lock bumps the pin with no review of 0.49.0.
+    const w = world({ bundles: ["0.48.0", "0.49.0"] });
+    w.files.set(`${b49}/package.json`, w.bundleText("0.48.0").pj);
+    w.files.set(`${b49}/tree.sha256`, `v1 ${treeSha256V1(treeOf("0.48.0"))}\n`);
+    const r = await w.go();
+    expect(r.rows[0]).toContain(`the bundle of 0.49.0 installs example-ext 0.48.0, not 0.49.0; move ${b49} away and run again`);
+    expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
+  });
+
+  test("the bundle in place after the rename is checked against the hash before the pin is bumped", async () => {
+    // Fails on: the hash read after the rename in writeBundle: a pin bumped to a bundle another run half rewrote (no tree.sha256, or another tree).
+    for (const afterMv of ["drop", { hash: "4".repeat(64) }] as const) {
+      const w = world({ bundles: ["0.48.0"], afterMv });
+      const r = await w.go();
+      expect(r.failed).toEqual(["pi-package:pins.json:example-ext"]);
+      expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
+    }
+  });
+
+  test("each run writes its bundle through its own temp dir", async () => {
+    // Fails on: the temp name in writeBundle: two runs sharing one temp dir.
+    const w = world({ bundles: ["0.48.0"] });
+    await w.go();
+    expect(w.calls.find((c) => c.startsWith(`mv -- ${b49}.tmp.`))).toBe(`mv -- ${b49}.tmp.t1 ${b49}`);
+    const real = world({ bundles: ["0.48.0"] });
+    delete (real.env as { tmpId?: unknown }).tmpId;
+    await real.go();
+    const ids = real.calls.filter((c) => c.startsWith(`mv -- ${b49}.tmp.`)).map((c) => c.split(" ")[2]!);
+    expect(ids).toHaveLength(1);
+    expect(ids[0]).toMatch(/\.tmp\.\d+-[0-9a-f-]{36}$/);
   });
 });
 

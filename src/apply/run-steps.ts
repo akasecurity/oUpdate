@@ -297,8 +297,15 @@ export async function pluginsStep(rt: RunCtx): Promise<PluginLaneResult | undefi
 export async function piPackagesStep(rt: RunCtx): Promise<PluginLaneResult | undefined> {
   const a = await piSettingsStep(rt);
   const b = await piPinStep(rt);
+  noteFreshness(rt.fresh, [a, b].filter((x): x is PluginLaneResult => !!x));
   if (!a || !b) return a ?? b;
   return { rows: [...a.rows, ...b.rows], failed: [...a.failed, ...b.failed], held: [...a.held, ...b.held], updated: [...a.updated, ...b.updated], seen: [...a.seen, ...b.seen], complete: a.complete && b.complete };
+}
+
+/** One freshness note for every Pi lane that ran: a lane noting alone would replace the other's entries, and a lane that did not finish keeps the last known days. */
+export function noteFreshness(fresh: RunCtx["fresh"], lanes: { complete: boolean; seen: PluginLaneResult["seen"] }[]): void {
+  if (!lanes.length) return;
+  fresh.note(lanes.every((l) => l.complete) ? ["pi-package"] : [], lanes.flatMap((l) => l.seen));
 }
 
 /** What the generic extension lane needs from a run: the fs, exec, review and notify of this host. */
@@ -333,7 +340,6 @@ async function piSettingsStep(rt: RunCtx): Promise<PluginLaneResult | undefined>
   let out: PluginLaneResult | undefined;
   await step("npm", "pi packages", async () => {
     out = await piPackagesLane(pc, { ...extLaneEnv(rt, "Pi package"), pi, npm: cfg.npm ?? "npm", registry: cfg.npmRegistry });
-    rt.fresh.note(out.complete ? ["pi-package"] : [], out.seen);
     if (out.updated.length && !dryRun) await rt.record.add(out.updated.map((u) => ({ manager: "pi-package" as const, ...u })));
   });
   return out ?? { ...empty, rows: ["not completed"] };
@@ -348,7 +354,6 @@ async function piPinStep(rt: RunCtx): Promise<PluginLaneResult | undefined> {
   let out: PluginLaneResult | undefined;
   await step("npm", "pi pins", async () => {
     out = await piPinLane(pc, { ...extLaneEnv(rt, "Pi pin"), npm: cfg.npm ?? "npm", registry: cfg.npmRegistry });
-    rt.fresh.note(out.complete ? ["pi-package"] : [], out.seen);
     if (out.updated.length && !dryRun) await rt.record.add(out.updated.map((u) => ({ manager: "pi-package" as const, ...u })));
   });
   return out ?? { ...empty, rows: ["not completed"] };
