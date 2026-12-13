@@ -250,6 +250,8 @@ const PARTS: Part[] = [
   { re: /^outdated --fetch-HEAD FAILED\b/, on: (m, o) => void o.waiting.push(one(m.input!)) },
   { re: /^WARNING: /, on: (m, o) => void o.waiting.push(one(m.input!)) },
   { re: /^ERROR — (.*)$/, on: (m, o, lane) => void o.waiting.push(`${lane}: ${one(m[1]!)}; read the run log`) },
+  // The bun lane's integrity check is off for the whole lane: nothing failed, a reader should look.
+  { re: /^flag: (.*)$/, lane: "npm", on: (m, o, lane) => void o.waiting.push(`${lane}: ${one(m[1]!)}`) },
   { re: /^not completed(?: — still pending: (.*))?$/, lane: "npm", on: (m, o, lane) => void o.waiting.push(`${lane}: the step did not finish${m[1] ? `; still pending: ${one(m[1])}` : ""}`) },
   // An app bundle: "<name> held: <why>", "<name> FAILED: <why>", "<name> <old> → <new> (<restart>)".
   // Its reason can carry "; " between release surface findings, each "<path>: <why>".

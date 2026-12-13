@@ -45,6 +45,8 @@ const KNOWN_PART = [
   // src/apply/npm.ts: the npm path inside the first form is configured text and can hold ";".
   /^ERROR — (?:.+ not found, npm globals not checked|npm outdated query failed \(rc \d+\)|pending query failed|stuck state unusable)$/,
   /^STUCK: [^;]+$/,
+  // src/apply/bun-global.ts: the integrity check of the bun lane is off for the whole lane.
+  /^flag: [^;]+$/,
 ];
 
 export function isKnownNpmPart(part: string): boolean {
