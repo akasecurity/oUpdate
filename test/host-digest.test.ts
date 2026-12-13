@@ -638,3 +638,23 @@ describe("the shadow report reads the same run log", () => {
     expect(s.brew.flagged).toEqual(["wget"]);
   });
 });
+
+describe("the pinned tailscale daemon part", () => {
+  const line = (part: string) => `=== studio summary ===\n  brew: upgraded: tailscale; ${part}\n`;
+  test("a pin behind the keg waits on you, named with both versions", () => {
+    // Fails on: the digest entry for "keg moved, daemon on pinned copy" (src/host/digest.ts): without it the part is unrecognized.
+    const text = digest(line("keg moved, daemon on pinned copy 1.2.3 BEHIND the keg 1.4.0"));
+    expect(section(text, "Waiting on you")).toBe("- tailscale: the daemon runs a pinned copy 1.2.3, behind the keg 1.4.0; move the pin");
+    expect(text).not.toContain("unrecognized");
+  });
+  test("a pin that is not behind is a note, not a wait", () => {
+    const text = digest(line("keg moved, daemon on pinned copy 1.4.0"));
+    expect(section(text, "Waiting on you")).toBe("Nothing waits on you.");
+    expect(text).toContain("tailscale: the keg moved, the daemon runs a pinned copy 1.4.0");
+    expect(text).not.toContain("unrecognized");
+  });
+  test("a version that was not read waits on you", () => {
+    const text = digest(line("keg moved, daemon on pinned copy (version not read)"));
+    expect(section(text, "Waiting on you")).toBe("- tailscale: the daemon runs a pinned copy whose version was not read; check it");
+  });
+});

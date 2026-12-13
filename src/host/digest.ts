@@ -231,6 +231,15 @@ const PARTS: Part[] = [
       }
     },
   },
+  // src/apply/pinned-daemon.ts: the tailscale keg moved and the daemon runs a pinned copy outside it.
+  {
+    re: /^keg moved, daemon on pinned copy (?:(\d+(?:\.\d+)+)(?: BEHIND the keg (\d+(?:\.\d+)+))?|\(version not read\))$/,
+    on: (m, o) => {
+      if (m[1] === undefined) o.waiting.push("tailscale: the daemon runs a pinned copy whose version was not read; check it");
+      else if (m[2] !== undefined) o.waiting.push(`tailscale: the daemon runs a pinned copy ${m[1]}, behind the keg ${m[2]}; move the pin`);
+      else o.notes.push(`tailscale: the keg moved, the daemon runs a pinned copy ${m[1]}`);
+    },
+  },
   { re: /^GATEKEEPER pending: (.*)$/s, open: /^[^\s:]+: (?:\d+ unapproved|not checked)/, on: (m, o) => { for (const n of m[1]!.split("; ")) o.waiting.push(`Gatekeeper: ${one(n)}`); } },
   { re: /^(\S+) QUARANTINED — unreviewed install, not restarting \((.*)\)$/, on: (m, o) => void o.waiting.push(`${one(m[1]!)}: an unreviewed install is quarantined and not restarted; review it (${one(m[2]!)})`) },
   { re: /^(\S+) quarantined — not restarting \(see (.*)\)$/, on: (m, o) => void o.waiting.push(`${one(m[1]!)}: quarantined and not restarted; review it (${one(m[2]!)})`) },
