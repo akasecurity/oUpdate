@@ -301,14 +301,16 @@ test('import "child_process\\x00" is never static at a limit under 120', () => {
 });
 // A NUL name queued once per distinct name: N loads of one name add one lookup, not N. A lookup of a bundled name walks the package's
 // file index once (Map.prototype.keys on the file map), so the walks are counted, not timed: the same loads of "missing" make the
-// walks every load makes, and the NUL spelling adds exactly one walk per side of the diff (the part before the NUL, once).
+// walks every load makes, and the NUL spelling adds a fixed number of walks (the part before the NUL, once per side): the same at 40 loads
+// as at 80, where one walk per load would double it. The number itself depends on how deep a lookup walks, so it is derived, not written.
 test("repeated loads of one NUL name add one lookup, not one each", () => {
+  // Fails on: src/install-closure.ts ~:1064 `nul.add(...)`, where the Set declared at ~:1050 keeps each name once; a list there adds a walk per load and the extra differs between 40 and 80 loads.
   const LOADS = 40;
   const FILES = 30;
   const files: Record<string, string> = {};
   for (let i = 0; i < FILES; i++) files[`d${i % 5}/f${i}.txt`] = "a";
-  const walks = (name: string) => {
-    const hook = `require("${name}");\n`.repeat(LOADS);
+  const walks = (name: string, loads: number) => {
+    const hook = `require("${name}");\n`.repeat(loads);
     const mk = (v: string): FileMap => new Map(Object.entries({ "package.json": JSON.stringify({ name: "p", version: v, scripts: { postinstall: "node h.js" } }), "h.js": hook, ...Object.fromEntries(Object.entries(files).map(([k, t]) => [k, t + v])) }).map(([k, t]) => [k, enc(t)]));
     const a = mk("1.0.0");
     const b = mk("1.0.1");
@@ -326,11 +328,12 @@ test("repeated loads of one NUL name add one lookup, not one each", () => {
     }
     return n;
   };
-  const plain = walks("missing");
-  const nul = walks("missing\\x00");
-  // The plain loads walk once per load per side; the NUL ones the same, plus one more walk per side for the part before the NUL.
-  expect(plain).toBeGreaterThanOrEqual(LOADS);
-  expect(nul - plain).toBe(2);
+  const extra = (loads: number) => walks("missing\\x00", loads) - walks("missing", loads);
+  const once = extra(LOADS);
+  // The plain loads walk at least once per load; the NUL spelling adds some walks, the same however many loads there are.
+  expect(walks("missing", LOADS)).toBeGreaterThanOrEqual(LOADS);
+  expect(once).toBeGreaterThan(0);
+  expect(extra(2 * LOADS)).toBe(once);
 });
 // A .jsx file is followed through a NUL name like a .js one.
 test("a NUL name followed into a changed .jsx file is held where main faulted", () => {
