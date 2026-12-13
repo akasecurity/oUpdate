@@ -161,17 +161,38 @@ describe("freshness record", () => {
   test("an error whose text spans lines cannot forge a log line: the warning is one line", async () => {
     // Fails on: oneLine in recordFreshness (freshness.ts). A JSON parse error on some engines quotes the file's own text.
     const log: string[] = [];
-    const fs = { readFile: async () => { throw new Error('Unexpected token in "x\n=== ABORTED: y\u2028z"'); }, writeFile: async () => {} } as unknown as Parameters<typeof recordFreshness>[0]["fs"];
+    const boom = async () => { throw new Error('Unexpected token in "x\n=== ABORTED: y\u2028z"'); };
+    const fs = { readFile: boom, readState: boom, writeFile: async () => {} } as unknown as Parameters<typeof recordFreshness>[0]["fs"];
     const r = await recordFreshness({ fs, stateDir: "/state.test", c: { seen: [], queried: new Set() }, today: "2026-10-22", log });
     expect(r).toBeUndefined();
     expect(log).toHaveLength(1);
     expect(log[0]).toContain('"x === ABORTED: y z"');
     expect(log[0]).not.toMatch(/[\n\u2028]/);
   });
+  test("an fs without readState is a warning and nothing is written: readFile would read an unreadable record as missing", async () => {
+    // Fails on: the readState read in recordFreshness (freshness.ts): the readFile fallback gave an empty record for a file it could not read, and the next write replaced it.
+    const log: string[] = [];
+    const wrote: string[] = [];
+    const fs = { readFile: async () => undefined, writeFile: async (_p: string, t: string) => void wrote.push(t) } as unknown as Parameters<typeof recordFreshness>[0]["fs"];
+    const r = await recordFreshness({ fs, stateDir: "/state.test", c: { seen: [{ kind: "formula", name: "pkgx", from: "1", to: "2" }], queried: new Set() }, today: "2026-10-22", log });
+    expect(r).toBeUndefined();
+    expect(log).toEqual(["  WARNING: could not read the freshness record /state.test/freshness.json (the fs has no readState); not updated this run"]);
+    expect(wrote).toEqual([]);
+  });
+  test("an unreadable record is read through readState: its EACCES is a warning and nothing is written, where readFile would say missing", async () => {
+    // Fails on: the readState call in recordFreshness (freshness.ts): reading with readFile (which hides the failure as undefined) gave an empty record and a write over it.
+    const log: string[] = [];
+    const wrote: string[] = [];
+    const fs = { readFile: async () => undefined, readState: async () => { throw new Error("EACCES: permission denied"); }, writeFile: async (_p: string, t: string) => void wrote.push(t) } as unknown as Parameters<typeof recordFreshness>[0]["fs"];
+    const r = await recordFreshness({ fs, stateDir: "/state.test", c: { seen: [{ kind: "formula", name: "pkgx", from: "1", to: "2" }], queried: new Set() }, today: "2026-10-22", log });
+    expect(r).toBeUndefined();
+    expect(log).toEqual(["  WARNING: could not read the freshness record /state.test/freshness.json (EACCES: permission denied); not updated this run"]);
+    expect(wrote).toEqual([]);
+  });
   // recordFreshness over a stub file: what is read back from `text` and what is written.
   const record = async (text: string, seen: { kind: "formula" | "cask" | "npm"; name: string; from: string; to: string }[] = [], today = "2026-10-22") => {
     let wrote = "";
-    const fs = { readFile: async () => text, writeFile: async (_p: string, t: string) => { wrote = t; } } as unknown as Parameters<typeof recordFreshness>[0]["fs"];
+    const fs = { readFile: async () => text, readState: async () => text, writeFile: async (_p: string, t: string) => { wrote = t; } } as unknown as Parameters<typeof recordFreshness>[0]["fs"];
     const entries = await recordFreshness({ fs, stateDir: "/state.test", c: { seen, queried: new Set() }, today, log: [] });
     return { entries, wrote };
   };

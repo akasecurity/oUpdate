@@ -14,6 +14,7 @@ import { parsePrevSummary } from "../../src/host/prev-log.ts";
 import { fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
 import { LOG_STREAM_BYTES } from "../../src/apply/exec.ts";
+import { checkRecordedRemoved } from "../../src/apply/removed-casks.ts";
 
 const T = "\t";
 // As the previous updater's brew mocks: a core formula, a third-party tap formula, a third-party tap cask.
@@ -1836,6 +1837,30 @@ describe("an auto-updating cask with a prefixed bundle version brew will not upg
     // Fails on: the Array.isArray test and the `?.` in readRemoved (removed-casks.ts): without them the same failure came from a TypeError, with another text.
     expect(r.text).toContain("could not read /state.test/removed-casks.json (not a record of cask names)");
     expect(r.files.get(REMOVED)).toBe(text);
+  });
+  test("an fs without readState is FAILED removed-casks-read, never a record read as empty", async () => {
+    // Fails on: the readState read in readRemoved (removed-casks.ts): the readFile fallback read an unreadable record as missing, and the next write replaced it.
+    const log: string[] = [];
+    const b = { failed: [] as string[], flagged: false };
+    const wrote: string[] = [];
+    const fs = { readFile: async () => undefined, writeFile: async (_p: string, t: string) => void wrote.push(t) };
+    const rt = { cfg: { stateDir: "/state.test" }, fs, log, b, dryRun: false } as unknown as Parameters<typeof checkRecordedRemoved>[0];
+    await checkRecordedRemoved(rt);
+    expect(log).toEqual(["  FAILED: could not read /state.test/removed-casks.json (/state.test/removed-casks.json cannot be read: the fs has no readState); removed casks not checked, the record is left as it is"]);
+    expect(b).toEqual({ failed: ["removed-casks-read"], flagged: true });
+    expect(wrote).toEqual([]);
+  });
+  test("an unreadable removed-casks record is read through readState: its EACCES is FAILED removed-casks-read and nothing is written", async () => {
+    // Fails on: the readState call in readRemoved (removed-casks.ts): reading with readFile (which hides the failure as undefined) read the record as empty, and the next write replaced it.
+    const log: string[] = [];
+    const b = { failed: [] as string[], flagged: false };
+    const wrote: string[] = [];
+    const fs = { readFile: async () => undefined, readState: async () => { throw new Error("EACCES: permission denied"); }, writeFile: async (_p: string, t: string) => void wrote.push(t) };
+    const rt = { cfg: { stateDir: "/state.test" }, fs, log, b, dryRun: false } as unknown as Parameters<typeof checkRecordedRemoved>[0];
+    await checkRecordedRemoved(rt);
+    expect(log).toEqual(["  FAILED: could not read /state.test/removed-casks.json (EACCES: permission denied); removed casks not checked, the record is left as it is"]);
+    expect(b).toEqual({ failed: ["removed-casks-read"], flagged: true });
+    expect(wrote).toEqual([]);
   });
   test("a dry run clears no record, even for a cask listed again", async () => {
     // Fails on: the `!rt.dryRun` guard in checkRecordedRemoved (removed-casks.ts): a dry run rewrote the record.
