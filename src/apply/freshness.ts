@@ -10,7 +10,7 @@
 
 import type { ApplyFs } from "./fs.ts";
 
-export type FreshKind = "formula" | "cask" | "npm" | "bun" | "plugin";
+export type FreshKind = "formula" | "cask" | "npm" | "bun" | "plugin" | "pi-package";
 
 export interface FreshSeen {
   kind: FreshKind;
@@ -95,7 +95,7 @@ export function freshnessRows(behind: Behind[], sinceRun: number | undefined, cf
   return { behind: behind.map(behindText), loud };
 }
 
-const KINDS: readonly string[] = ["formula", "cask", "npm", "bun", "plugin"];
+const KINDS: readonly string[] = ["formula", "cask", "npm", "bun", "plugin", "pi-package"];
 /** Most entries read from or written to the record; more are cut (the merge compares each seen package with each entry). */
 export const MAX_ENTRIES = 2000;
 /** An entry of a kind not checked for more than this many days is pruned (a host that dropped a manager for good). */
@@ -155,7 +155,7 @@ export async function recordFreshness(o: { fs: ApplyFs; stateDir: string; c: Pic
   }
   // A plugin or bun day is kept only on a host that has checked that lane (apply.claudePlugins; bun globals, apply.bun): a host
   // without the lane writes none.
-  for (const k of KINDS as FreshKind[]) if (o.c.queried.has(k) || (!checked[k] && k !== "plugin" && k !== "bun")) checked[k] = o.today;
+  for (const k of KINDS as FreshKind[]) if (o.c.queried.has(k) || (!checked[k] && k !== "plugin" && k !== "bun" && k !== "pi-package")) checked[k] = o.today;
   const stale = (k: FreshKind) => !o.c.queried.has(k) && checked[k] !== undefined && daysBetween(checked[k]!, o.today) > UNCHECKED_DAYS;
   const merged = mergeFreshness(prev, o.c, o.today);
   const pruned = merged.filter((e) => stale(e.kind));

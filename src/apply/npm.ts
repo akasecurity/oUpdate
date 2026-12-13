@@ -186,7 +186,7 @@ function depDiff(before: DepBlocks, after: DepBlocks): string[] {
   return out;
 }
 
-function fromRegistry(tarball: string, registry: string): boolean {
+export function fromRegistry(tarball: string, registry: string): boolean {
   try {
     return new URL(tarball).origin === new URL(registry).origin;
   } catch {

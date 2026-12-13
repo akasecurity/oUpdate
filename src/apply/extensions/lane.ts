@@ -36,6 +36,8 @@ export interface LaneEnv {
   notify: (text: string) => Promise<void>;
   host: string;
   log: string[];
+  /** The entries of a directory; undefined when it cannot be read. Only a root with a trailing "*" needs it. */
+  listDir?: (path: string) => Promise<string[] | undefined>;
 }
 
 export interface LaneResult {
@@ -56,13 +58,17 @@ export interface ExtItem {
   id: string;
   version: string;
   installPath: string;
+  /** The directory the review, the hash check and the rollback cover, when it is wider than installPath (a shared node_modules). */
+  tree?: string;
   commit?: string;
 }
+const treeOf = (i: ExtItem) => i.tree ?? i.installPath;
 
 /** What a source offers now. own: the item's own source is yours: it updates unreviewed. */
 export type ExtLatest =
   | { kind: "local"; version: string; dir: string; own: boolean; root: boolean }
   | { kind: "git"; version: string; url: string; ref?: string; commit: string; path?: string; byVersion: boolean; own: boolean }
+  | { kind: "npm"; version: string; name: string; byVersion: true; own: false }
   | { kind: "unknown"; why: string; failed?: string };
 
 export type RunResult = { rc: number | "timeout" | "error"; out: string; err: string };
@@ -88,6 +94,7 @@ export type Screen = { unknown: string } | { skip: true } | { hold: string };
 export interface Cmd {
   argv: string[];
   env?: Record<string, string>;
+  cwd?: string;
 }
 
 export interface ExtensionAdapter<I extends ExtItem, C = undefined> {
@@ -99,6 +106,8 @@ export interface ExtensionAdapter<I extends ExtItem, C = undefined> {
   title: string;
   /** What the item is called in a notification. */
   noun: string;
+  /** What the item is called inside a tree review ("plugin", "package"). */
+  word: string;
   /** File name of the verdict store in the state dir. */
   verdictFile: string;
   /** Directory name of the staging area in the state dir. */
@@ -112,12 +121,22 @@ export interface ExtensionAdapter<I extends ExtItem, C = undefined> {
   /** Before any change: refresh, guards. Returns a screen per item and parts to say last. */
   prepare?(root: string, items: I[], ctx: C, h: RootHelpers): Promise<{ screen?: (i: I) => Screen | undefined; trailing?: string[] }>;
   latest(i: I, ctx: C, h: RootHelpers): Promise<ExtLatest>;
-  updateArgv(root: string, i: I): Cmd;
+  updateArgv(root: string, i: I, latest?: ExtLatest): Cmd;
   uninstallArgv(root: string, i: I): Cmd;
   /** The file holding the installed record, kept before an unreviewed update and put back on a rollback. */
   recordFile(root: string): string;
   /** This item as the record text now has it. */
-  own(text: string, i: I): I | undefined;
+  own(text: string, i: I, root: string): Promise<I | undefined> | I | undefined;
+  /** Other files kept before an unreviewed update and put back on a rollback, besides recordFile. */
+  alsoRecord?(root: string): string[];
+  /** A reason to hold a candidate before any review (an install script, say); the waiver for its hash clears it. */
+  screenCandidate?(old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): string | undefined;
+  /** Before the update runs on a reviewed candidate: carry the staged files the tool's own install must see. A reason when it could not. */
+  prepareUpdate?(root: string, i: I, stage: string): Promise<string | undefined>;
+  /** After a rollback, keep the candidate that landed differently from its review as a FLAG verdict, so the same candidate is held, not tried again. */
+  rememberMismatch?: boolean;
+  /** Stages an npm candidate with its whole dependency tree, scripts not run: its directory, or why not. */
+  stageNpm?(root: string, i: I, latest: Extract<ExtLatest, { kind: "npm" }>, stage: string, h: { run: Run }): Promise<{ dir: string } | { why: string }>;
   /** A path the rollback may remove. */
   removable(root: string, i: I, path: string): Promise<boolean>;
   /** The installed-copy layout a rollback removes, for the log line when a path is outside it. */
@@ -224,14 +243,14 @@ const sameEntry = (a: TreeEntry, b: TreeEntry) =>
 
 /**
  * The review body: one "=== <path> (status: ...) ===" block per added, removed or changed entry. A text file by its line
- * diff, a binary file by size and hash, a symlink by its target (marked when it resolves outside the plugin), a directory by
+ * diff, a binary file by size and hash, a symlink by its target (marked when it resolves outside the item), a directory by
  * its mode; a file mode other than 644 or a changed mode is in the header. A directory added or removed at 755 is left to its files.
  */
-export function treeDiff(old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): string {
+export function treeDiff(old: Map<string, TreeEntry>, now: Map<string, TreeEntry>, word = "plugin"): string {
   const blocks: string[] = [];
   const describe = (files: Map<string, TreeEntry>, p: string, e: TreeEntry | undefined) =>
     !e ? "none"
-    : e.kind === "link" ? `symlink -> ${e.target}${linkEscapes(files, p) ? " (outside the plugin)" : ""}`
+    : e.kind === "link" ? `symlink -> ${e.target}${linkEscapes(files, p) ? ` (outside the ${word})` : ""}`
     : e.kind === "dir" ? `directory mode ${oct(e.mode)}`
     : `file mode ${oct(e.mode)}, ${e.bytes.length} bytes sha256 ${sha256Hex(e.bytes)}`;
   for (const p of [...new Set([...old.keys(), ...now.keys()])].sort()) {
@@ -326,8 +345,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
   let verdictsDirty = false;
 
   env.log.push("", `--- ${adapter.title} ---`);
-  for (const raw of adapter.roots) {
-    const dir = raw.startsWith("~/") ? join(env.home, raw.slice(2)) : raw;
+  for (const dir of await expandRoots()) {
     const label = partText(dir.replace(/\/+$/, "").split("/").at(-1) || dir);
     const parts: string[] = [];
     const fail: Fail = (token, text, into = parts) => (res.failed.push(`${adapter.kind}:${label}:${token}`), into.push(text));
@@ -342,6 +360,22 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
     }
   }
   return res;
+
+  /** The roots to visit: "~/" expanded, and a trailing "*" segment replaced by the directories below it (sorted). */
+  async function expandRoots(): Promise<string[]> {
+    const out: string[] = [];
+    for (const raw of adapter.roots) {
+      const dir = raw.startsWith("~/") ? join(env.home, raw.slice(2)) : raw;
+      if (dir.split("/").at(-1) !== "*") {
+        out.push(dir);
+        continue;
+      }
+      const parent = dir.slice(0, -2) || "/";
+      const names = (await env.listDir?.(parent).catch(() => undefined)) ?? [];
+      for (const n of [...names].sort()) if (n && !n.startsWith(".")) out.push(join(parent, n));
+    }
+    return out;
+  }
 
   async function loadWaivers(): Promise<Waiver[]> {
     const p = join(env.stateDir, "waivers.json");
@@ -429,6 +463,15 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
     try {
       if (!own) {
         let cand = latest.kind === "local" ? latest.dir : undefined;
+        if (latest.kind === "npm") {
+          stage = base;
+          const st = await adapter.stageNpm!(dir, p, latest, stage, { run });
+          if ("why" in st) {
+            fail(p.id, `${p.id} FAILED (could not stage ${latest.version}: ${st.why})`);
+            return undefined;
+          }
+          cand = st.dir;
+        }
         if (latest.kind === "git") {
           stage = base;
           const why = await fetchCommit(run, stage, latest);
@@ -443,7 +486,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
           fail(p.id, `${p.id} FAILED (could not read the candidate: ${partText(now.why)})`);
           return undefined;
         }
-        const was = await env.readTree(p.installPath, "installed");
+        const was = await env.readTree(treeOf(p), "installed");
         const old = was.ok ? was.files : new Map<string, TreeEntry>();
         if (was.ok) oldHash = treeHash(was.files);
         const hash = treeHash(now.files);
@@ -459,7 +502,14 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
       // `claude plugin update` fetches again, so what lands may not be what was reviewed: keep the installed record and a copy
       // of the installed tree first, to put back if it is not.
       let prevText: string | undefined;
+      const alsoPrev = new Map<string, string>();
+      const alsoAbsent: string[] = [];
       if (reviewed) {
+        for (const f of adapter.alsoRecord?.(dir) ?? []) {
+          const t = await env.readText(f).catch(() => undefined);
+          if (t !== undefined) alsoPrev.set(f, t);
+          else alsoAbsent.push(f);
+        }
         prevText = await env.readText(installedFile).catch(() => undefined);
         if (prevText === undefined) {
           fail(p.id, `${p.id} FAILED (could not keep ${basename(installedFile)} before the update)`);
@@ -469,26 +519,41 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
           snapshot = `${base}.prev`;
           await run(["mkdir", "-p", "--", stageRoot]);
           await run(["rm", "-rf", "--", snapshot]);
-          const c = await run(["cp", "-Rp", "--", p.installPath, snapshot]);
+          const c = await run(["cp", "-Rp", "--", treeOf(p), snapshot]);
           if (c.rc !== 0) {
             fail(p.id, `${p.id} FAILED (could not copy the installed tree before the update: ${rcText(c.rc)})`);
             return undefined;
           }
         }
       }
-      const uc = adapter.updateArgv(dir, p);
-      const u = await run(uc.argv, { env: uc.env });
+      if (reviewed && stage && adapter.prepareUpdate) {
+        const why = await adapter.prepareUpdate(dir, p, stage);
+        if (why) {
+          const back = await rollBack(dir, p, prevText!, undefined, oldHash, snapshot, alsoPrev, alsoAbsent);
+          fail(p.id, `${p.id} FAILED (${why}, ${back})`);
+          return undefined;
+        }
+      }
+      const uc = adapter.updateArgv(dir, p, latest);
+      const u = await run(uc.argv, { env: uc.env, ...(uc.cwd ? { cwd: uc.cwd } : {}) });
       for (const l of `${u.out}${u.err}`.split("\n")) if (l.trim()) log(`${p.id}: ${l}`);
-      const after = adapter.own((await env.readText(installedFile).catch(() => undefined)) ?? "", p);
+      const after = await adapter.own((await env.readText(installedFile).catch(() => undefined)) ?? "", p, dir);
       if (reviewed) {
         // Hashed after every attempt, a failed or timed-out one too: a changed tree that is not the reviewed one is rolled back.
-        const landed = await env.readTree(after?.installPath ?? p.installPath, "installed");
+        const landed = await env.readTree(treeOf(after ?? p), "installed");
         const got = landed.ok ? treeHash(landed.files) : undefined;
         if (got !== reviewed && !(got !== undefined && got === oldHash)) {
           const why = `${u.rc !== 0 ? `update ${rcText(u.rc)}, ` : ""}${got ? `installed files differ from the reviewed candidate (sha256 ${got})` : `installed copy not readable: ${partText((landed as { why: string }).why)}`}`;
-          const back = await rollBack(dir, p, prevText!, after?.installPath, oldHash, snapshot);
+          const back = await rollBack(dir, p, prevText!, after ? treeOf(after) : undefined, oldHash, snapshot, alsoPrev, alsoAbsent);
           fail(p.id, `${p.id} FAILED (${why}, ${back})`);
           log(`${label}: ${p.id} ${after?.version ?? p.version}: ${why}; reviewed sha256 ${reviewed}; ${back}`);
+          if (adapter.rememberMismatch) {
+            // The same candidate is held on the next run, not installed (and its scripts run) again; a new registry version is a new candidate.
+            const at = verdicts.findIndex((v) => v.id === p.id && v.sha256 === reviewed);
+            if (at >= 0) verdicts.splice(at, 1);
+            verdicts.push({ id: p.id, sha256: reviewed, verdict: "FLAG", reason: "last update did not match the review", at: new Date().toISOString() });
+            verdictsDirty = true;
+          }
           try {
             await env.notify(`⚠️ <b>${env.host} ${adapter.noun} ${p.id} (${label})</b>\n${upgrade}: ${why}, ${back}`);
           } catch {}
@@ -516,29 +581,32 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
    * changed and is itself a removable cache dir, copied back from the snapshot. When the old tree cannot be had back, the
    * plugin is uninstalled. The words for the FAILED part: what is installed now.
    */
-  async function rollBack(dir: string, p: I, prevText: string, newPath: string | undefined, oldHash: string | undefined, snapshot: string | undefined): Promise<string> {
+  async function rollBack(dir: string, p: I, prevText: string, newPath: string | undefined, oldHash: string | undefined, snapshot: string | undefined, alsoPrev: Map<string, string>, alsoAbsent: string[]): Promise<string> {
     try {
       await env.writeText(adapter.recordFile(dir), prevText);
+      for (const [f, t] of alsoPrev) await env.writeText(f, t);
+      // A file the update carried that did not exist before is not left behind for the tool's next install to trust.
+      for (const f of alsoAbsent) await run(["rm", "-f", "--", f]);
     } catch (e) {
       log(`${p.id}: could not restore ${basename(adapter.recordFile(dir))} (${partText(e instanceof Error ? e.message : String(e))})`);
       return await uninstall(dir, p);
     }
     // The same directory however the paths are spelled ("1.0.0/" and "1.0.0", a link): compared by real path.
-    const [rNew, rOld] = await Promise.all([newPath, p.installPath].map((x) => (x ? env.realpath(x).catch(() => undefined) : Promise.resolve(undefined))));
-    const sameDir = newPath === p.installPath || (!!rNew && rNew === rOld);
+    const [rNew, rOld] = await Promise.all([newPath, treeOf(p)].map((x) => (x ? env.realpath(x).catch(() => undefined) : Promise.resolve(undefined))));
+    const sameDir = newPath === treeOf(p) || (!!rNew && rNew === rOld);
     if (newPath && !sameDir) {
       if (await adapter.removable(dir, p, newPath)) await run(["rm", "-rf", "--", newPath]);
       else log(`${p.id}: the new copy ${newPath} is not ${adapter.cacheLayout}: left in place, no longer installed`);
     }
     const isOld = async () => {
-      const t = await env.readTree(p.installPath, "installed");
+      const t = await env.readTree(treeOf(p), "installed");
       return !!oldHash && t.ok && treeHash(t.files) === oldHash;
     };
     if (await isOld()) return `rolled back to ${p.version}`;
     // The old dir changed (overwritten in place, or touched): copied back from the snapshot when it is a removable cache dir.
-    if (snapshot && (await adapter.removable(dir, p, p.installPath))) {
-      await run(["rm", "-rf", "--", p.installPath]);
-      const c = await run(["cp", "-Rp", "--", snapshot, p.installPath]);
+    if (snapshot && (await adapter.removable(dir, p, treeOf(p)))) {
+      await run(["rm", "-rf", "--", treeOf(p)]);
+      const c = await run(["cp", "-Rp", "--", snapshot, treeOf(p)]);
       if (c.rc === 0 && (await isOld())) return `rolled back to ${p.version}`;
     }
     return await uninstall(dir, p);
@@ -546,7 +614,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
 
   async function uninstall(dir: string, p: I): Promise<string> {
     const uc = adapter.uninstallArgv(dir, p);
-    const r = await run(uc.argv, { env: uc.env });
+    const r = await run(uc.argv, { env: uc.env, ...(uc.cwd ? { cwd: uc.cwd } : {}) });
     return r.rc === 0 ? "the old copy could not be restored, uninstalled" : `the old copy could not be restored and uninstall ${rcText(r.rc)}: remove it by hand`;
   }
 
@@ -559,13 +627,15 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
     }
     // A link out of the plugin points at files no review sees: held before any review, and not stored (it is no reviewer's verdict).
     const out = [...now.keys()].find((path) => linkEscapes(now, path));
-    if (out) return { approved: false, reason: `symlink ${out} points outside the plugin` };
+    if (out) return { approved: false, reason: `symlink ${out} points outside the ${adapter.word}` };
+    const hold = adapter.screenCandidate?.(old, now);
+    if (hold) return { approved: false, reason: hold };
     const stored = verdicts.find((v) => v.id === p.id && v.sha256 === hash);
     if (stored) {
       log(`${label}: ${p.id} ${to}: ${stored.verdict} stored ${stored.at.slice(0, 10)} for sha256 ${hash}`);
       return stored.verdict === "APPROVE" ? { approved: true } : { approved: false, reason: stored.reason ?? "review FLAG" };
     }
-    const diff = treeDiff(old, now);
+    const diff = treeDiff(old, now, adapter.word);
     if (!diff) {
       log(`${label}: ${p.id} ${to}: no file changes`);
       return { approved: true };

@@ -36,7 +36,7 @@
 
 import { join } from "node:path";
 import { VERDICT_CONTRACT } from "../formula.ts";
-import { extensionLane, linkEscapes, partText, rcText, treeDiff, treeHash, type Cmd, type ExtensionAdapter, type ExtLatest, type LaneEnv, type LaneResult, type RootHelpers, type Screen, type Fail, type Run } from "./lane.ts";
+import { extensionLane, linkEscapes, partText, rcText, treeDiff, treeHash, type Cmd, type ExtensionAdapter, type ExtLatest, type LaneEnv, type LaneResult, type Screen, type Fail, type Run } from "./lane.ts";
 
 export interface ClaudePluginsConfig {  profiles: string[];
   /** The claude binary; defaults to apply.claudeCode. */
@@ -69,7 +69,6 @@ const relInside = (p: string) => {
   const s = p.replace(/^\.\/?/, "").replace(/\/$/, "");
   return !p.startsWith("/") && (s === "" || s.split("/").every((x) => x !== "" && x !== "." && x !== ".."));
 };
-/** Free text for a summary part: one line, no "; " (the part separator), at most 160 characters. */
 const short = (s: string) => (SHA.test(s) ? s.slice(0, 12) : s);
 
 export const verdictsPath = (stateDir: string) => join(stateDir, VERDICT_FILE);
@@ -84,12 +83,6 @@ interface Installed {
   installPath: string;
   commit?: string;
 }
-
-/** own: the plugin's own source is yours (kept inside an own marketplace, or its repository's owner is in ownOwners): it updates unreviewed. */
-type Latest =
-  | { kind: "local"; version: string; dir: string; own: boolean; root: boolean }
-  | { kind: "git"; version: string; url: string; ref?: string; commit: string; path?: string; byVersion: boolean; own: boolean }
-  | { kind: "unknown"; why: string; failed?: string };
 
 interface Marketplace {
   name: string;
@@ -360,6 +353,7 @@ async function claudeAdapter(cfg: ClaudePluginsConfig, env: PluginEnv): Promise<
     eco: "claude-plugin",
     title: "claude code plugins",
     noun: "Claude Code plugin",
+    word: "plugin",
     verdictFile: VERDICT_FILE,
     stageDir: STAGE_DIR,
     restartPart: "restart sessions to apply",

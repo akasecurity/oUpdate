@@ -6,6 +6,7 @@ import { groupAlive, isStopping as execStopping, LOG_ONLY } from "./exec.ts";
 import { containersLane } from "./containers.ts";
 import { composeChecksStore, composeStep } from "./compose-local.ts";
 import { claudePluginsLane, type PluginLaneResult } from "./claude-plugins.ts";
+import { piPackagesLane } from "./extensions/pi.ts";
 import { chunkedReview } from "./chunked.ts";
 import { staleKegCheck } from "./kegs.ts";
 import { MAS_NOT_CHECKED } from "./summary-text.ts";
@@ -288,6 +289,42 @@ export async function pluginsStep(rt: RunCtx): Promise<PluginLaneResult | undefi
 }
 
 /**
+ * The Pi packages lane (extensions/pi.ts), a declarative spec over the generic extension lane. undefined when
+ * apply.extensions["pi-package"] is not set. A pi that is named by an absolute path and is not executable is one FAILED row.
+ */
+export async function piPackagesStep(rt: RunCtx): Promise<PluginLaneResult | undefined> {
+  const { cfg, opts, dryRun, log, x, step, fs, host, notify, r } = rt;
+  const pc = cfg.extensions?.["pi-package"];
+  if (!pc) return undefined;
+  const pi = pc.bin ?? "pi";
+  const empty: PluginLaneResult = { rows: [], failed: [], held: [], updated: [], seen: [], complete: false };
+  if (pi.startsWith("/") && !(await fs.isExecutable(pi))) {
+    log.push("", "--- pi packages ---", `  not run: ${pi} is not executable`);
+    return { ...empty, rows: ["FAILED (the pi binary is not executable)"], failed: ["pi-package:pi"] };
+  }
+  let out: PluginLaneResult | undefined;
+  await step("npm", "pi packages", async () => {
+    out = await piPackagesLane(pc, {
+      x, pi, npm: cfg.npm ?? "npm", registry: cfg.npmRegistry, home: fs.home, stateDir: cfg.stateDir, dryRun, host, log, notify,
+      stopping: () => !!opts.isStopping?.() || execStopping(),
+      readText: (p) => fs.readFile(p),
+      writeText: (p, t) => fs.writeFile(p, t),
+      listDir: (p) => fs.listDirStrict?.(p) ?? fs.listDir(p),
+      readTree: (d, side) => (fs.readTree ? fs.readTree(d, side) : Promise.resolve({ ok: false as const, why: "no tree reader" })),
+      realpath: (p) => (fs.realPath ? fs.realPath(p) : Promise.resolve(undefined)),
+      review: async (a) => {
+        const res = await chunkedReview(r, { title: "Pi package review", label: `${a.id} (pi package)`, upgrade: a.upgrade, head: a.head, tail: a.tail, diff: a.diff, diffLabel: "Package file diff (installed -> candidate):", caps: cfg.caps, budgetMs: cfg.reviewBudgetMs, host, logFile: cfg.logFile, notify });
+        log.push(...res.log.map((l) => `  ${l}`));
+        return res;
+      },
+    });
+    rt.fresh.note(out.complete ? ["pi-package"] : [], out.seen);
+    if (out.updated.length && !dryRun) await rt.record.add(out.updated.map((u) => ({ manager: "pi-package" as const, ...u })));
+  });
+  return out ?? { ...empty, rows: ["not completed"] };
+}
+
+/**
  * Each package upgraded this run that has a configured argv is run once; a failure is logged,
  * notified and counted (check:<name> in the brew line's FAILED list, so rc 1), never an abort.
  */
@@ -329,7 +366,7 @@ export async function postUpgradeChecks(rt: RunCtx, npmRun: NpmRun): Promise<voi
  * The summary block's lines. A status can carry free text (a reviewer's reason) with line breaks;
  * each lane stays one line, so a reader never meets a continuation line of its own.
  */
-export function summaryLines(host: string, dryRun: boolean, brewStatus: string, npmLine: string, mas: string, containers?: string, reviewer?: string, freshness?: { behind: string[]; loud: string[] }, plugins?: string[], bun?: string): string[] {
+export function summaryLines(host: string, dryRun: boolean, brewStatus: string, npmLine: string, mas: string, containers?: string, reviewer?: string, freshness?: { behind: string[]; loud: string[] }, plugins?: string[], bun?: string, pi?: string[]): string[] {
   const flat = (t: string) => t.replace(/\s*[\r\n\u2028\u2029]+\s*/g, " ");
   return [
     "",
@@ -339,6 +376,7 @@ export function summaryLines(host: string, dryRun: boolean, brewStatus: string, 
     `  mas:  ${flat(mas)}`,
     ...(containers === undefined ? [] : [`  containers: ${flat(containers)}`]),
     ...(plugins ?? []).map((t) => `  plugins: ${flat(t)}`),
+    ...(pi ?? []).map((t) => `  pi-packages: ${flat(t)}`),
     ...(bun === undefined ? [] : [`  bun:  ${flat(bun)}`]),
     ...(reviewer === undefined ? [] : [`  reviewer: ${flat(reviewer)}`]),
     ...(freshness?.loud ?? []).map((t) => `  ${flat(t)}`),
@@ -366,9 +404,9 @@ async function freshnessOf(rt: RunCtx, today: string, upgraded: { kind: FreshKin
 }
 
 /** The summary block, the done notice and the result. */
-export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: string; ccPart: string | undefined; prevName: string; plugins?: PluginLaneResult; bun?: { run: NpmRun; status: string | undefined } }): Promise<ApplyResult> {
+export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: string; ccPart: string | undefined; prevName: string; plugins?: PluginLaneResult; pi?: PluginLaneResult; bun?: { run: NpmRun; status: string | undefined } }): Promise<ApplyResult> {
   const { opts, dryRun, host, log, b, notify, npmFailed, cfg, now } = rt;
-  const { npmRun, npmStatus, ccPart, prevName, plugins } = a;
+  const { npmRun, npmStatus, ccPart, prevName, plugins, pi } = a;
   const bunRun = a.bun?.run;
   const bunStatus = a.bun?.status;
   const sink = opts.onLine;
@@ -392,21 +430,21 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   if (compose) log.push(...compose.lines.map((l) => `  ${l}`));
   // A failed-check state that could not be read or written fails the step too (compose-state).
   const composeFailed = [...(compose?.failed ?? []), ...(compose?.stateFailed ? [STATE_TOKEN] : [])];
-  const rc: 0 | 1 = b.failed.length || npmFailed.length || npmRun.failed.length || npmRun.errored || bunRun?.failed.length || bunRun?.errored || ccFailed || composeFailed.length || plugins?.failed.length ? 1 : 0;
+  const rc: 0 | 1 = b.failed.length || npmFailed.length || npmRun.failed.length || npmRun.errored || bunRun?.failed.length || bunRun?.errored || ccFailed || composeFailed.length || plugins?.failed.length || pi?.failed.length ? 1 : 0;
   // The age lane is read-only and report-only: it never changes rc, and a stop leaves it out.
   const age = cfg.containers && !opts.isStopping?.() ? await containersLane(cfg.containers, rt.x, now) : undefined;
   const containerParts = [...(compose?.parts ?? []), ...(age === undefined ? [] : [age])];
   const containers = containerParts.length ? containerParts.join("; ") : undefined;
   // The freshness record (freshness.ts): read-only evidence, never a change of rc; a stop leaves it out.
   const today = dayOf(now);
-  const fresh = opts.isStopping?.() ? undefined : await freshnessOf(rt, today, [...b.upgraded.map((n) => ({ kind: "formula" as const, name: last(n) })), ...b.casksUp.map((n) => ({ kind: "cask" as const, name: last(n) })), ...npmRun.upgraded.map((n) => ({ kind: "npm" as const, name: n })), ...(bunRun?.upgraded ?? []).map((n) => ({ kind: "bun" as const, name: n })), ...(plugins?.updated ?? []).map((u) => ({ kind: "plugin" as const, name: u.name }))], rc !== 0);
-  const summary = summaryLines(host, dryRun, brewStatus, npmLine, mas, containers, rt.reviewerLine, fresh && freshnessRows(fresh.behind, fresh.sinceRun, cfg.freshness ?? DEFAULT_FRESHNESS), plugins?.rows, bunStatus);
+  const fresh = opts.isStopping?.() ? undefined : await freshnessOf(rt, today, [...b.upgraded.map((n) => ({ kind: "formula" as const, name: last(n) })), ...b.casksUp.map((n) => ({ kind: "cask" as const, name: last(n) })), ...npmRun.upgraded.map((n) => ({ kind: "npm" as const, name: n })), ...(bunRun?.upgraded ?? []).map((n) => ({ kind: "bun" as const, name: n })), ...(plugins?.updated ?? []).map((u) => ({ kind: "plugin" as const, name: u.name })), ...(pi?.updated ?? []).map((u) => ({ kind: "pi-package" as const, name: u.name }))], rc !== 0);
+  const summary = summaryLines(host, dryRun, brewStatus, npmLine, mas, containers, rt.reviewerLine, fresh && freshnessRows(fresh.behind, fresh.sinceRun, cfg.freshness ?? DEFAULT_FRESHNESS), plugins?.rows, bunStatus, pi?.rows);
   for (const l of summary) sink?.(l);
   // A run being stopped by a signal sends no done notice: its ABORTED line is the last word.
   // A notice that cannot be sent never ends the run: a warning, and the result file is still written.
   if (!dryRun && !opts.isStopping?.()) {
     try {
-      await notify(`📋 <b>${host} ${prevName} done (oupdate)</b>\nbrew: ${brewStatus}\nnpm:  ${npmLine}\nmas:  ${mas}${containers === undefined ? "" : `\ncontainers: ${containers}`}${(plugins?.rows ?? []).map((t) => `\nplugins: ${t}`).join("")}${bunStatus === undefined ? "" : `\nbun:  ${bunStatus}`}${rt.reviewerLine ? `\nreviewer: ${rt.reviewerLine}` : ""}`);
+      await notify(`📋 <b>${host} ${prevName} done (oupdate)</b>\nbrew: ${brewStatus}\nnpm:  ${npmLine}\nmas:  ${mas}${containers === undefined ? "" : `\ncontainers: ${containers}`}${(plugins?.rows ?? []).map((t) => `\nplugins: ${t}`).join("")}${(pi?.rows ?? []).map((t) => `\npi-packages: ${t}`).join("")}${bunStatus === undefined ? "" : `\nbun:  ${bunStatus}`}${rt.reviewerLine ? `\nreviewer: ${rt.reviewerLine}` : ""}`);
     } catch (e) {
       log.push(`  WARNING: the done notice failed (${e instanceof Error ? e.message : String(e)})`);
     }
@@ -423,9 +461,9 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
     fs: rt.fs, stateDir: rt.cfg.stateDir, dryRun, log,
     run: {
       host, pid: process.pid, started: isoZone(rt.now), ended: isoZone(new Date()), rc: opts.cliRc?.() ?? rc, stopped: stoppedRun,
-      failed: uniq([...b.failed.map((t, i) => b.timeoutAt.brew.get(i) ?? t), ...npmTokens, ...(ccFailed ? ["claude-code"] : []), ...composeFailed.map((n) => (n === STATE_TOKEN ? n : `compose:${n}`)), ...(plugins?.failed ?? [])]),
-      upgraded: [...b.upgraded, ...b.casksUp, ...b.appUpgraded, ...npmRun.upgraded, ...(bunRun?.upgraded ?? []), ...(plugins?.updated ?? []).map((u) => u.name)],
-      held: uniq([...heldNames, ...(plugins?.held ?? [])]),
+      failed: uniq([...b.failed.map((t, i) => b.timeoutAt.brew.get(i) ?? t), ...npmTokens, ...(ccFailed ? ["claude-code"] : []), ...composeFailed.map((n) => (n === STATE_TOKEN ? n : `compose:${n}`)), ...(plugins?.failed ?? []), ...(pi?.failed ?? [])]),
+      upgraded: [...b.upgraded, ...b.casksUp, ...b.appUpgraded, ...npmRun.upgraded, ...(bunRun?.upgraded ?? []), ...(plugins?.updated ?? []).map((u) => u.name), ...(pi?.updated ?? []).map((u) => u.name)],
+      held: uniq([...heldNames, ...(plugins?.held ?? []), ...(pi?.held ?? [])]),
       linkage: b.linkageNote, log: rt.cfg.logFile ?? "",
       ...(compose?.checks.length ? { compose: compose.checks } : {}),
       ...(fresh ? { freshness: { behind: fresh.behind.map((x) => ({ name: x.name, days: x.days, ...(x.unchecked ? { unchecked: true as const } : {}) })), daysSinceRun: fresh.sinceRun ?? null } } : {}),

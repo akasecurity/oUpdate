@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 
 export interface Waiver {
   /** claude-plugin: a held Claude Code plugin update (host apply), named name@marketplace, its sha256 the candidate's tree hash. */
-  eco: "npm" | "pypi" | "claude-plugin";
+  eco: "npm" | "pypi" | "claude-plugin" | "pi-package";
   name: string;
   version: string;
   /** Lowercase hex sha256 of the binary file's bytes (the hash the review prints for it). */
@@ -49,7 +49,7 @@ export function waiverFingerprint(list: Waiver[]): string {
 function check(w: unknown, where: string): Waiver {
   const o = (w ?? {}) as Record<string, unknown>;
   const s = (k: string) => (typeof o[k] === "string" ? (o[k] as string) : "");
-  if (o.eco !== "npm" && o.eco !== "pypi" && o.eco !== "claude-plugin") throw new Error(`${where}: eco must be npm, pypi or claude-plugin`);
+  if (o.eco !== "npm" && o.eco !== "pypi" && o.eco !== "claude-plugin" && o.eco !== "pi-package") throw new Error(`${where}: eco must be npm, pypi or claude-plugin (or pi-package)`);
   if (!/^[0-9a-f]{64}$/.test(s("sha256"))) throw new Error(`${where}: sha256 must be 64 lowercase hex digits`);
   for (const k of ["name", "version", "reason", "who", "at"]) if (!s(k).trim()) throw new Error(`${where}: ${k} is required`);
   return { eco: o.eco, name: s("name").trim(), version: s("version").trim(), sha256: s("sha256"), reason: s("reason").trim(), who: s("who").trim(), at: s("at") };
