@@ -29,6 +29,13 @@ describe("renderDigest", () => {
     expect(alone).toContain("- example/tap/head-tool: held, the reviewer cannot read the formula");
   });
 
+  test("the bun lane's flag part is a known fragment that waits on the reader, never `unrecognized`", () => {
+    // Fails on: the `flag: ` part of PARTS in digest.ts: the part fell through to `unrecognized`.
+    const text = digest("=== studio summary ===\n  brew: nothing to update\n  npm:  nothing to update\n  bun:  nothing to update; flag: bun.lock could not be read, integrity of current packages not checked\n");
+    expect(text).not.toContain("unrecognized");
+    expect(text).toContain("bun: bun.lock could not be read, integrity of current packages not checked");
+  });
+
   test("the deferred owner waiter note of a live run is a known fragment, never `unrecognized`", () => {
     // Mutant caught: `waiter deferred` missing from the PARTS table (the fragment fell through to unrecognized under Waiting on you).
     const note = "owner restart waiter deferred to the end of the release checks for org.example.serving (started there unless a restart process is still running as root)";

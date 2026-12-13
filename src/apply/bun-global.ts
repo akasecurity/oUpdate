@@ -86,6 +86,10 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
   const run: NpmRun = o.into ?? { log: [], pending: [], upgraded: [], failed: [], held: [], errored: false };
   // The not-managed lines are logged once, though the lane asks for the outdated list again after the installs.
   const said = new Set<string>();
+  // What switches the integrity check off for the whole lane (not one package): said in the lane's status as `flag:` parts, like containers.ts, so a quiet
+  // "nothing to update" is not read as checked. Never a notice, never a failed run.
+  const flagParts = new Set<string>();
+  const regFailed = new Set<string>();
   const res = await npmSection(exec, r, {
     npm: o.npm, host: o.host, registry: o.registry, dryRun: o.dryRun, logFile: o.logFile, notify: o.notify, trackStuck: o.trackStuck, record: o.record, reviewBudgetMs: o.reviewBudgetMs, into: run,
     globals: {
@@ -119,12 +123,20 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
         const map = new Map<string, Outdated>();
         const flagged: string[] = [];
         const lock = await readLock(t.dir);
+        // A failed read for one package does not end the pass: the packages after it are still checked, so a held mismatch there is not lost while the cause persists.
+        let why: string | undefined;
+        let examined = 0;
         for (const n of names) {
           const current = t.pkgs.get(n);
-          // A failed read later in the list keeps the packages already held: they stay in the status and the failed list.
-          if (!current) return { why: `${n} not in bun pm ls -g`, flagged };
+          if (!current) {
+            why ??= `${n} not in bun pm ls -g`;
+            continue;
+          }
           const latest = await o.latest(n).catch(() => undefined);
-          if (!latest) return { why: `${n}: no latest version from the registry`, flagged };
+          if (!latest) {
+            why ??= `${n}: no latest version from the registry`;
+            continue;
+          }
           if (Bun.semver.order(latest, current) > 0) map.set(n, { current, next: latest });
           else {
             // A package at the latest version whose bun.lock integrity differs from the registry's (both read) is FLAGGED every run, never
@@ -136,17 +148,23 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
               said.add(key);
               run.log.push(`  bun: ${text} — integrity not checked`);
             };
+            examined++;
             if (lock === undefined) off("lock:*", "bun.lock could not be read");
             const got = lock === undefined ? undefined : lockIntegrity(lock, n, current);
-            if (lock !== undefined && !got) off(`lock:${n}@${current}`, `${n}@${current} has no bun.lock entry`);
+            if (lock !== undefined && !got) off(`lock:${n}@${current}`, `${n}@${current} has no integrity in bun.lock`);
             if (!got) continue;
             const key = `${n}@${current}`;
             if (!currentChecks.has(key)) currentChecks.set(key, registryIntegrity(n, current));
             const want = await currentChecks.get(key)!;
+            if (want === undefined) regFailed.add(n);
             if (want && got !== want) flagged.push(`${n} installed ${current} (bun.lock integrity ${got}, the registry's ${want})`);
           }
         }
-        return { map, flagged };
+        if (examined > 0) {
+          if (lock === undefined) flagParts.add("flag: bun.lock could not be read, integrity of current packages not checked");
+          else if (!names.some((n) => t.pkgs.has(n) && lockIntegrity(lock, n, t.pkgs.get(n)!) !== undefined)) flagParts.add("flag: bun.lock has no integrity for any listed package, integrity of current packages not checked");
+        }
+        return why === undefined ? { map, flagged } : { why, flagged };
       },
       install: (pkg, version) => exec([o.bun, "add", "-g", `--registry=${o.registry}`, `${pkg}@${version}`], { ...LOG_ONLY }),
       async installed(pkg) {
@@ -161,5 +179,6 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
       },
     },
   });
-  return { ...res, errored: run.errored };
+  if (regFailed.size) flagParts.add(`flag: registry integrity read failed for ${[...regFailed].join(", ")}, integrity not checked`);
+  return { ...res, status: [res.status, ...flagParts].join("; "), errored: run.errored };
 }

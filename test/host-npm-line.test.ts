@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { npmParts } from "../src/host/npm-line.ts";
+import { isKnownNpmPart, npmParts } from "../src/host/npm-line.ts";
 
 describe("npmParts", () => {
   test("parts are split on the writers' semicolon", () => {
@@ -17,5 +17,13 @@ describe("npmParts", () => {
   });
   test("a hold that merely starts like the off-version form is a hold", () => {
     expect(npmParts("FLAGGED — a installed 1, reviewed 2 and more; FAILED — z")).toEqual(["FLAGGED — a installed 1, reviewed 2 and more; FAILED — z"]);
+  });
+});
+
+describe("isKnownNpmPart", () => {
+  test("the bun lane's flag part is known, with no semicolon inside it", () => {
+    // Fails on: the `flag: ` entry of KNOWN_PART (npm-line.ts): the shadow report kept the part as unrecognized.
+    expect(isKnownNpmPart("flag: bun.lock could not be read, integrity of current packages not checked")).toBe(true);
+    expect(isKnownNpmPart("flag: a; b")).toBe(false);
   });
 });

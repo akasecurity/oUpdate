@@ -159,7 +159,7 @@ describe("bunGlobalSection", () => {
     const up = await host({ noLock: true }).go();
     expect(up.status).toContain("FLAGGED — @example/cli installed 0.174.0 (bun.lock integrity unread, the registry's sha512-good), reviewed 0.174.0");
     const current = await host({ noLock: true, ls: [LS("0.174.0")] }).go(true);
-    expect(current.status).toBe("nothing to update");
+    expect(current.status).toBe("nothing to update; flag: bun.lock could not be read, integrity of current packages not checked");
   });
 
   test("a current package whose bytes differ from the registry's is FLAGGED every run, with a notice, and never reviewed or reinstalled", async () => {
@@ -193,7 +193,7 @@ describe("bunGlobalSection", () => {
     // Fails on: the `want &&` guard in outdated() (bun-global.ts): an unread registry value differed from the lock's and held every package during an outage.
     const h = host({ ls: [LS("0.174.0")], viewRc: 1 });
     const s = await h.go(true);
-    expect(s.status).toBe("nothing to update");
+    expect(s.status).toBe("nothing to update; flag: registry integrity read failed for @example/cli, plain, integrity not checked");
     expect(s.log).toContain("  bun: npm view @example/cli@0.174.0 dist.integrity failed (rc 1) — integrity not checked");
   });
 
@@ -221,8 +221,41 @@ describe("bunGlobalSection", () => {
     expect(none.into.log.filter((l) => l.includes("bun.lock could not be read"))).toEqual(["  bun: bun.lock could not be read — integrity not checked"]);
     const shape = host({ ls: [LS("0.174.0")], lock: "not a lockfile\n" });
     const s = await shape.go();
+    expect(s.status).toBe("nothing to update; flag: bun.lock has no integrity for any listed package, integrity of current packages not checked");
+    expect(s.log.filter((l) => l.includes("has no integrity in bun.lock"))).toEqual(["  bun: @example/cli@0.174.0 has no integrity in bun.lock — integrity not checked", "  bun: plain@1.0.0 has no integrity in bun.lock — integrity not checked"]);
+  });
+
+  test("a bun.lock that cannot be read says so once and adds no per-package lines, and says so in the status", async () => {
+    // Fails on: the `lock !== undefined &&` of the per-package line in outdated() (bun-global.ts): an unread lock was also reported as a missing entry for each package.
+    const none = host({ ls: [LS("0.174.0")], noLock: true });
+    const s = await none.go();
+    expect(none.into.log.filter((l) => l.includes("has no integrity in bun.lock"))).toEqual([]);
+    expect(s.status).toBe("nothing to update; flag: bun.lock could not be read, integrity of current packages not checked");
+    expect(s.errored).toBe(false);
+    expect(none.notices).toEqual([]);
+  });
+
+  test("one package without a lock entry is a log line only; a lock that lists none of them is a flag in the status", async () => {
+    // Fails on: the whole-lock test in outdated() (bun-global.ts): one missing entry flagged the whole lane, or a lock of another shape did not.
+    const some = host({ ls: [LS("0.174.0")], lock: `    "plain": ["plain@1.0.0", "", {}, "sha512-good"],\n` });
+    const s = await some.go(true);
     expect(s.status).toBe("nothing to update");
-    expect(s.log.filter((l) => l.includes("has no bun.lock entry"))).toEqual(["  bun: @example/cli@0.174.0 has no bun.lock entry — integrity not checked", "  bun: plain@1.0.0 has no bun.lock entry — integrity not checked"]);
+    expect(s.log).toContain("  bun: @example/cli@0.174.0 has no integrity in bun.lock — integrity not checked");
+    // An entry without an integrity (a git or file dependency) is worded the same way.
+    const noSha = host({ ls: [LS("0.174.0")], lock: `    "@example/cli": ["@example/cli@0.174.0", "", {}],\n    "plain": ["plain@1.0.0", "", {}, "sha512-good"],\n` });
+    expect((await noSha.go(true)).log).toContain("  bun: @example/cli@0.174.0 has no integrity in bun.lock — integrity not checked");
+  });
+
+  test("a failed read for an earlier package does not hide a held mismatch of a later one", async () => {
+    // Fails on: the early return for a failed read in outdated() (bun-global.ts): the packages after it were never checked, so the mismatch went unreported every run while the cause lasted.
+    const h = host({ ls: [LS("0.174.0")], integrity: { "1.0.0": "sha512-registry" }, latest: { "@example/cli": undefined, plain: "1.0.0" } });
+    const s = await h.go();
+    expect(s.status).toBe("ERROR — bun globals query failed (@example/cli: no latest version from the registry); FLAGGED — plain installed 1.0.0 (bun.lock integrity sha512-good, the registry's sha512-registry)");
+    expect(h.into.failed).toEqual(["plain"]);
+    expect(h.notices).toHaveLength(1);
+    // The first failure is the one reported, and a package missing from the tree does not stop the pass either.
+    const gone = host({ ls: [`${DIR} node_modules (1 installed)\n└── plain@1.0.0\n`], integrity: { "1.0.0": "sha512-registry" }, latest: { "@example/cli": undefined, plain: "1.0.0" } });
+    expect((await gone.go()).status).toStartWith("ERROR — bun globals query failed (@example/cli not in bun pm ls -g); FLAGGED — plain installed 1.0.0");
   });
 
   test("a read that fails after a package was held keeps it in the status, the notices and the failed list", async () => {
