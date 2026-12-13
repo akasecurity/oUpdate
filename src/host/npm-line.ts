@@ -9,11 +9,13 @@ export const BATCH_HOLD = /^(?:FLAGGED|STRUCTURAL FLAG)\b/;
 
 /** The part that follows the npm status on the line. */
 const AFTER_STATUS = "claude-code: ";
+/** A lane-wide note (src/apply/bun-global.ts): its own part, never the tail of a hold's reason. */
+const FLAG_PART = "flag: ";
 
 /**
  * The parts of one npm line, split on "; ". A batch hold's reason can quote "; ERROR — x" or "; FAILED — y": after a
- * hold, every fragment up to the claude-code part is joined back into it (the off-version form is no reason: real parts
- * can follow it).
+ * hold, every fragment up to the claude-code part or a "flag: " part is joined back into it (the off-version form is no
+ * reason: real parts can follow it).
  */
 export function npmParts(line: string): string[] {
   const parts: string[] = [];
@@ -21,7 +23,7 @@ export function npmParts(line: string): string[] {
   for (const raw of line.split("; ")) {
     const frag = raw.trim();
     if (!frag) continue;
-    if (hold && !frag.startsWith(AFTER_STATUS)) {
+    if (hold && !frag.startsWith(AFTER_STATUS) && !frag.startsWith(FLAG_PART)) {
       parts[parts.length - 1] += `; ${frag}`;
       continue;
     }

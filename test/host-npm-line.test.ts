@@ -12,6 +12,12 @@ describe("npmParts", () => {
     expect(npmParts("FLAGGED — FLAG: warning; ERROR — x; FAILED — y; claude-code: 2.4.0")).toEqual(["FLAGGED — FLAG: warning; ERROR — x; FAILED — y", "claude-code: 2.4.0"]);
     expect(npmParts("STRUCTURAL FLAG — a; FAILED — b")).toEqual(["STRUCTURAL FLAG — a; FAILED — b"]);
   });
+  test("a flag: part ends a batch hold's reason: it is its own part, with or without claude-code after it", () => {
+    // Fails on: the join in npmParts (npm-line.ts): a bun lane flag swallowed into the FLAGGED hold, so it never shows as its own Waiting line.
+    const flag = "flag: bun.lock could not be read, integrity of current packages not checked";
+    expect(npmParts(`FLAGGED — plain installed 1.0.0 (bun.lock integrity a, the registry's b); ${flag}`)).toEqual(["FLAGGED — plain installed 1.0.0 (bun.lock integrity a, the registry's b)", flag]);
+    expect(npmParts(`FLAGGED — x; FAILED — y; ${flag}; claude-code: 2.4.0`)).toEqual(["FLAGGED — x; FAILED — y", flag, "claude-code: 2.4.0"]);
+  });
   test("an off-version flag is no reason: the parts after it stay parts", () => {
     expect(npmParts("FLAGGED — a installed 1, reviewed 2; ERROR — pending query failed")).toEqual(["FLAGGED — a installed 1, reviewed 2", "ERROR — pending query failed"]);
   });

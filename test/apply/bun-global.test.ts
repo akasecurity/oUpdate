@@ -225,6 +225,27 @@ describe("bunGlobalSection", () => {
     expect(s.log.filter((l) => l.includes("has no integrity in bun.lock"))).toEqual(["  bun: @example/cli@0.174.0 has no integrity in bun.lock — integrity not checked", "  bun: plain@1.0.0 has no integrity in bun.lock — integrity not checked"]);
   });
 
+  test("a lock with an entry only for an outdated package still says the check is off for the current ones", async () => {
+    // Fails on: the names examined in the whole-lock check (bun-global.ts): an outdated package's entry counted as proof the current ones are checked.
+    const only = host({ ls: [LS("0.166.0", "1.0.0")], lock: `    "@example/cli": ["@example/cli@0.166.0", "", {}, "sha512-good"],\n` });
+    const s = await only.go(true);
+    expect(s.status).toContain("flag: bun.lock has no integrity for any listed package, integrity of current packages not checked");
+  });
+
+  test("an empty registry answer for an integrity is said once in the log, not only counted in the status", async () => {
+    // Fails on: the empty answer of registryIntegrity (bun-global.ts): an rc-0 empty read switched the check off with no line.
+    const empty = host({ ls: [LS("0.174.0")], integrity: { "0.174.0": "" } });
+    const s = await empty.go();
+    expect(s.log.filter((l) => l.includes("dist.integrity returned no integrity"))).toEqual(["  bun: npm view @example/cli@0.174.0 dist.integrity returned no integrity — integrity not checked"]);
+    expect(s.status).toContain("flag: registry integrity read failed for @example/cli");
+  });
+
+  test("with several packages that have no registry latest, the first one is the failure reported", async () => {
+    // Fails on: `why ??=` on the no-latest branch (bun-global.ts): the last failed package named instead of the first.
+    const none = await host({ latest: { "@example/cli": undefined, plain: undefined } }).go();
+    expect(none.status).toBe("ERROR — bun globals query failed (@example/cli: no latest version from the registry)");
+  });
+
   test("a bun.lock that cannot be read says so once and adds no per-package lines, and says so in the status", async () => {
     // Fails on: the `lock !== undefined &&` of the per-package line in outdated() (bun-global.ts): an unread lock was also reported as a missing entry for each package.
     const none = host({ ls: [LS("0.174.0")], noLock: true });
