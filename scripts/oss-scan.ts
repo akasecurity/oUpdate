@@ -9,9 +9,73 @@
 // Env: OUPDATE_SCAN_DENY (file outside the repo, one word per line), as for scan.ts.
 //      OUPDATE_SCAN_HOSTS (comma list): your host names; without it, a .publish-hosts file in the current
 //      directory (one name per line, # comments). With neither, the host rules are off.
+//      OUPDATE_SCAN_PATTERNS (file): your own fleet patterns, one regex per line (# comments), else
+//      ~/.config/oupdate/scan-patterns.txt. A missing file means the generic rules only (said once); an unreadable
+//      or invalid one exits 2. A finding names the line (local-<n>), never the pattern.
 
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { scanText, type Finding } from "./scan.ts";
+
+export type ScanRule = { rule: string; re: RegExp };
+export class LocalPatternsError extends Error {}
+
+/** Where the local patterns file is read from: OUPDATE_SCAN_PATTERNS, else a file outside the repo. */
+export function localPatternsPath(env: Record<string, string | undefined> = process.env): string {
+  return env.OUPDATE_SCAN_PATTERNS || join(env.HOME || homedir(), ".config", "oupdate", "scan-patterns.txt");
+}
+
+/**
+ * The rules of a local patterns file: one regex per line (case-insensitive), blank lines and lines starting with # skipped.
+ * Each rule is named "local-<line number>", so a finding never prints the pattern. An invalid regex, or one that matches the
+ * empty string (it would flag every line), throws a LocalPatternsError naming the line and nothing of the pattern.
+ */
+export function parseLocalPatterns(text: string): ScanRule[] {
+  const out: ScanRule[] = [];
+  text.split("\n").forEach((raw, i) => {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) return;
+    let re: RegExp;
+    try {
+      re = new RegExp(line, "i");
+    } catch {
+      throw new LocalPatternsError(`local patterns line ${i + 1} is not a valid regular expression`);
+    }
+    if (re.test("")) throw new LocalPatternsError(`local patterns line ${i + 1} matches the empty string`);
+    out.push({ rule: `local-${i + 1}`, re });
+  });
+  return out;
+}
+
+/** The text of a file; undefined only when it does not exist, any other failure throws. */
+function readStrict(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw e;
+  }
+}
+
+let said = false;
+/** A path as shown: the home directory as ~, so the message names no user. */
+const tilde = (p: string) => (p.startsWith(homedir() + "/") ? `~${p.slice(homedir().length)}` : p);
+/** Loads the local patterns file: a missing file is no rules (said once); an unreadable or invalid one throws. */
+export function loadLocalPatterns(path: string = localPatternsPath(), read: (p: string) => string | undefined = readStrict, say: (l: string) => void = (l) => console.error(l)): ScanRule[] {
+  let text: string | undefined;
+  try {
+    text = read(path);
+  } catch (e) {
+    throw new LocalPatternsError(`local patterns ${tilde(path)} cannot be read (${(e as NodeJS.ErrnoException).code ?? "error"})`);
+  }
+  if (text === undefined) {
+    if (!said) say(`oss-scan: no local patterns loaded (${tilde(path)} not found)`);
+    said = true;
+    return [];
+  }
+  return parseLocalPatterns(text);
+}
 
 // The scanner and its test hold the patterns and sample hits, so they are not scanned.
 const SELF = new Set(["scripts/oss-scan.ts", "test/oss-scan.test.ts"]);
@@ -50,8 +114,10 @@ const SECRET_RULES: { rule: string; re: RegExp }[] = [
 const PLACEHOLDER = /(example|placeholder|your[-_ ]|xxxx|<[a-z-]+>|\$\{|dummy|fake|redacted|changeme)/i;
 
 let RULES: { rule: string; re: RegExp }[] | undefined;
+/** The host, tailnet and secret rules, then the local patterns. */
+export const defaultRules = () => (RULES ??= [...rulesFor(scanHosts()), ...loadLocalPatterns()]);
 
-export function ossScanText(file: string, text: string, deny: string[] = [], rules: { rule: string; re: RegExp }[] = (RULES ??= rulesFor(scanHosts()))): Finding[] {
+export function ossScanText(file: string, text: string, deny: string[] = [], rules: { rule: string; re: RegExp }[] = defaultRules()): Finding[] {
   const out = scanText(file, text, deny);
   text.split("\n").forEach((l, i) => {
     for (const { rule, re } of rules) if (re.test(l) && !(rule.includes("secret") || rule === "url-credentials" ? PLACEHOLDER.test(l) : false)) out.push({ file, line: i + 1, rule });
@@ -91,9 +157,17 @@ if (import.meta.main) {
     console.error(`oss-scan: OUPDATE_SCAN_DENY=${denyFile} is missing or empty`);
     process.exit(2);
   }
+  let local = 0;
+  try {
+    local = defaultRules().filter((r) => r.rule.startsWith("local-")).length;
+  } catch (e) {
+    if (!(e instanceof LocalPatternsError)) throw e;
+    console.error(`oss-scan: ${e.message}`);
+    process.exit(2);
+  }
   const { files, findings } = scanTracked(deny);
   if (process.argv.includes("--json")) console.log(JSON.stringify(findings));
   else for (const f of findings) console.log(`${f.file}:${f.line} ${f.rule}`);
-  console.log(`oss-scan: ${files} files, ${findings.length} findings${deny.length ? `, deny list ${deny.length} words` : ", no deny list"}`);
+  console.log(`oss-scan: ${files} files, ${findings.length} findings${deny.length ? `, deny list ${deny.length} words` : ", no deny list"}${local ? `, ${local} local patterns` : ""}`);
   process.exit(findings.length ? 1 : 0);
 }
