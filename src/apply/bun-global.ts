@@ -7,8 +7,10 @@
 // from the reviewed registry) and the installed read are bun's. The installed read checks the bytes too: bun.lock's integrity
 // for the package must be the registry's for that version, so a scoped registry that served other bytes is FLAGGED.
 // Fail-closed: a package named in package.json that the tree does not list, one the registry gives no latest for, or a tree
-// that lists packages with no package.json beside it fails the query. A host with no bun is not managed here; an empty
-// global tree has nothing to update.
+// that lists packages with no package.json beside it fails the query, as does a header that counts packages above no tree line. A
+// package at the latest version whose bun.lock integrity differs from the registry's (both read) is FLAGGED every run and never
+// reinstalled by the lane (a reinstall would overwrite the evidence; a person clears it). A host with no bun is not managed here; an empty global tree has
+// nothing to update.
 
 import { join } from "node:path";
 import type { Reviewer } from "../review.ts";
@@ -60,7 +62,7 @@ export function parseBunLs(text: string): Map<string, string> {
 }
 
 export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOptions): Promise<{ status: string; log: string[]; errored: boolean }> {
-  const tree = async (): Promise<{ dir?: string; pkgs: Map<string, string> } | "missing" | undefined> => {
+  const tree = async (): Promise<{ dir?: string; count?: number; pkgs: Map<string, string> } | "missing" | undefined> => {
     let q;
     try {
       q = await exec([o.bun, "pm", "ls", "-g"]);
@@ -69,9 +71,21 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
     }
     if (q.rc === 127) return "missing";
     // The first line names bun's own global directory: "<dir> node_modules (N installed)".
-    return q.rc === 0 ? { dir: q.out.match(/^(\/.*?) node_modules \(/)?.[1], pkgs: parseBunLs(q.out) } : undefined;
+    const count = q.out.match(/^\/.*? node_modules \((\d+) installed\)/)?.[1];
+    return q.rc === 0 ? { dir: q.out.match(/^(\/.*?) node_modules \(/)?.[1], ...(count === undefined ? {} : { count: Number(count) }), pkgs: parseBunLs(q.out) } : undefined;
   };
+  const readLock = (dir: string | undefined) => (dir ? o.readText(join(dir, "bun.lock")).catch(() => undefined) : Promise.resolve(undefined));
+  // The registry's integrity for a version, read from the reviewed registry; a failed read is said once, so an outage does not switch the check off silently.
+  const registryIntegrity = async (pkg: string, v: string) => {
+    const q = await exec([o.npm, "view", `${pkg}@${v}`, "dist.integrity", `--registry=${o.registry}`]);
+    if (q.rc !== 0) run.log.push(`  bun: npm view ${pkg}@${v} dist.integrity failed (rc ${q.rc}) — integrity not checked`);
+    return q.rc === 0 ? q.out.trim().split("\n")[0] || undefined : undefined;
+  };
+  // A package at its latest version is checked once per run, though the lane asks for the outdated list again after the installs.
+  const currentChecks = new Map<string, Promise<string | undefined>>();
   const run: NpmRun = o.into ?? { log: [], pending: [], upgraded: [], failed: [], held: [], errored: false };
+  // The not-managed lines are logged once, though the lane asks for the outdated list again after the installs.
+  const said = new Set<string>();
   const res = await npmSection(exec, r, {
     npm: o.npm, host: o.host, registry: o.registry, dryRun: o.dryRun, logFile: o.logFile, notify: o.notify, trackStuck: o.trackStuck, record: o.record, reviewBudgetMs: o.reviewBudgetMs, into: run,
     globals: {
@@ -80,29 +94,50 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
         const t = await tree();
         if (t === "missing") return { missing: true };
         if (!t) return { why: "bun pm ls -g failed" };
-        if (!t.pkgs.size) return { map: new Map() };
+        // A header that counts packages and tree lines that name none: the format changed, or the read was cut.
+        if (!t.pkgs.size && t.count) return { why: `bun pm ls -g reports ${t.count} installed but lists no package line` };
+        // An empty tree has nothing to update, unless the global package.json names a package it does not list (checked below).
+        if (!t.pkgs.size && !t.dir) return { why: "bun pm ls -g printed no global directory and no package line" };
         if (!t.dir) return { why: "bun pm ls -g named no global directory" };
         const file = join(t.dir, "package.json");
         const text = await o.readText(file).catch(() => undefined);
+        if (text === undefined && !t.pkgs.size) return { map: new Map() };
         if (text === undefined) return { why: `${file} is missing, while bun pm ls -g lists ${t.pkgs.size} packages` };
         let names: string[];
         try {
           const deps = (JSON.parse(text) as { dependencies?: unknown }).dependencies;
           const all = deps && typeof deps === "object" && !Array.isArray(deps) ? Object.entries(deps) : [];
-          for (const [n, spec] of all) if (!registrySpec(spec)) run.log.push(`  bun: ${n} is not managed here (${String(spec)} is not a registry version)`);
+          for (const [n, spec] of all) {
+            if (registrySpec(spec) || said.has(n)) continue;
+            said.add(n);
+            run.log.push(`  bun: ${n} is not managed here (${String(spec)} is not a registry version)`);
+          }
           names = all.filter(([, spec]) => registrySpec(spec)).map(([n]) => n);
         } catch {
           return { why: "the global package.json is not readable" };
         }
         const map = new Map<string, Outdated>();
+        const flagged: string[] = [];
+        const lock = await readLock(t.dir);
         for (const n of names) {
           const current = t.pkgs.get(n);
           if (!current) return { why: `${n} not in bun pm ls -g` };
           const latest = await o.latest(n).catch(() => undefined);
           if (!latest) return { why: `${n}: no latest version from the registry` };
           if (Bun.semver.order(latest, current) > 0) map.set(n, { current, next: latest });
+          else {
+            // A package at the latest version whose bun.lock integrity differs from the registry's (both read) is FLAGGED every run, never
+            // reinstalled here: a reinstall would overwrite the evidence, and any hook in the bytes has already run. A person clears it with a
+            // manual reinstall. An unread side is no evidence, and with no lock entry there is nothing to compare, so no registry read.
+            const got = lock === undefined ? undefined : lockIntegrity(lock, n, current);
+            if (!got) continue;
+            const key = `${n}@${current}`;
+            if (!currentChecks.has(key)) currentChecks.set(key, registryIntegrity(n, current));
+            const want = await currentChecks.get(key)!;
+            if (want && got !== want) flagged.push(`${n} installed ${current} (bun.lock integrity ${got}, the registry's ${want})`);
+          }
         }
-        return { map };
+        return { map, flagged };
       },
       install: (pkg, version) => exec([o.bun, "add", "-g", `--registry=${o.registry}`, `${pkg}@${version}`], { ...LOG_ONLY }),
       async installed(pkg) {
@@ -110,10 +145,9 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
         const v = t && t !== "missing" ? t.pkgs.get(pkg) : undefined;
         if (!v || !t || t === "missing") return v;
         // The bytes, not only the version: bun.lock's integrity must be the registry's for that version.
-        const lock = t.dir ? await o.readText(join(t.dir, "bun.lock")).catch(() => undefined) : undefined;
+        const lock = await readLock(t.dir);
         const got = lock === undefined ? undefined : lockIntegrity(lock, pkg, v);
-        const q = await exec([o.npm, "view", `${pkg}@${v}`, "dist.integrity"]);
-        const want = q.rc === 0 ? q.out.trim().split("\n")[0] || undefined : undefined;
+        const want = await registryIntegrity(pkg, v);
         return got && got === want ? v : `${v} (bun.lock integrity ${got ?? "unread"}, the registry's ${want ?? "unread"})`;
       },
     },

@@ -12,7 +12,7 @@ const DIR = "/home.test/.bun/install/global";
 const PKG = JSON.stringify({ dependencies: { "@example/cli": "^0.166.0", plain: "^1.0.0" } });
 const LS = (cli = "0.166.0", plain = "1.0.0") => `${DIR} node_modules (5 installed)\n├── @example/cli@${cli}\n└── plain@${plain}\n`;
 
-function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; latest?: Record<string, string | undefined>; addRc?: number; lands?: Record<string, string>; scripts?: string; review?: string; lockIntegrity?: string; budgetMs?: number } = {}) {
+function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; latest?: Record<string, string | undefined>; addRc?: number; lands?: Record<string, string>; scripts?: string; review?: string; lockIntegrity?: string; budgetMs?: number; integrity?: Record<string, string>; viewRc?: number; noLock?: boolean } = {}) {
   const calls: string[] = [];
   const ls = [...(o.ls ?? [LS(), LS("0.174.0", "1.0.0")])];
   // bun.lock follows the tree bun last printed: one top-level entry per package with its integrity.
@@ -31,17 +31,19 @@ function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; lat
     }
     if (argv[1] === "view" && argv[3] === "scripts") return { rc: 0, out: o.scripts ?? "", err: "" };
     if (argv[1] === "view" && argv[3] === "dist.tarball") return { rc: 0, out: `https://registry.npmjs.org/${argv[2]!.replace(/@[^@]*$/, "")}/-/x.tgz\n`, err: "" };
-    if (argv[1] === "view" && argv[3] === "dist.integrity") return { rc: 0, out: "sha512-good\n", err: "" };
+    // The registry's integrity is keyed by version: a read of the wrong version gets another value.
+    if (argv[1] === "view" && argv[3] === "dist.integrity") return o.viewRc ? { rc: o.viewRc, out: "", err: "E503" } : { rc: 0, out: `${o.integrity?.[argv[2]!.replace(/^.*@/, "")] ?? "sha512-good"}\n`, err: "" };
     if (argv[1] === "view") return { rc: 0, out: "", err: "" };
     return { rc: 0, out: "", err: "" };
   };
   const notices: string[] = [];
   const records: unknown[] = [];
+  const reads: string[] = [];
   const latest = o.latest ?? { "@example/cli": "0.174.0", plain: "1.0.0" };
   const dir = o.dir ?? DIR;
   const opts = (dryRun: boolean): BunGlobalOptions => ({
     bun: "bun", npm: "npm", host: "hosta", registry: "https://registry.npmjs.org", dryRun,
-    readText: async (p) => (p === `${dir}/package.json` ? (o.pkg === undefined ? PKG : o.pkg || undefined) : p === `${dir}/bun.lock` ? lock() : undefined),
+    readText: async (p) => (p.endsWith("/bun.lock") && reads.push(p), p === `${dir}/package.json` ? (o.pkg === undefined ? PKG : o.pkg || undefined) : p === `${dir}/bun.lock` && !o.noLock ? lock() : undefined),
     latest: async (n) => latest[n],
     notify: (t) => void notices.push(t),
     trackStuck: () => [],
@@ -52,7 +54,7 @@ function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; lat
   const r = o.budgetMs === undefined
     ? { name: "test", review: async () => o.review ?? APPROVE }
     : { name: "test", review: async (_p: string, c?: { timeoutMs?: number }) => { await Bun.sleep((c?.timeoutMs ?? 0) + 5); throw new Error("capped"); } };
-  return { calls, notices, records, go: (dryRun = false) => bunGlobalSection(exec, r, opts(dryRun)) };
+  return { calls, notices, records, reads, go: (dryRun = false) => bunGlobalSection(exec, r, opts(dryRun)) };
 }
 
 describe("parseBunLs", () => {
@@ -135,6 +137,91 @@ describe("bunGlobalSection", () => {
     expect(s.status).toContain("FLAGGED — @example/cli installed 0.174.0 (bun.lock integrity sha512-other, the registry's sha512-good), reviewed 0.174.0");
   });
 
+  test("the integrity read asks the installed version, from the registry the review read", async () => {
+    // Fails on: the version in the npm view argv of installed() (bun-global.ts): another version's integrity was compared; and on --registry: npm's own config was read, not the reviewed registry.
+    const h = host({ integrity: { "0.166.0": "sha512-old", "0.174.0": "sha512-good" } });
+    const s = await h.go();
+    expect(s.status).toBe("upgraded: @example/cli");
+    expect(h.calls).toContain("npm view @example/cli@0.174.0 dist.integrity --registry=https://registry.npmjs.org");
+  });
+
+  test("a registry integrity that cannot be read is FLAGGED as unread, never taken as a match", async () => {
+    // Fails on: the `want` read in installed() (bun-global.ts): a failed npm view was taken as a match.
+    const s = await host({ viewRc: 1 }).go();
+    expect(s.status).toContain("FLAGGED — @example/cli installed 0.174.0 (bun.lock integrity sha512-good, the registry's unread), reviewed 0.174.0");
+  });
+
+  test("a host with only bun.lockb has no integrity to read: an upgrade is FLAGGED as unread, a current package is left alone", async () => {
+    // Fails on: the lock read in installed() (bun-global.ts): an unread lock was taken as a match; and on the `got && want` guard of the current-package check: a host with only bun.lockb was flagged every run.
+    const up = await host({ noLock: true }).go();
+    expect(up.status).toContain("FLAGGED — @example/cli installed 0.174.0 (bun.lock integrity unread, the registry's sha512-good), reviewed 0.174.0");
+    const current = await host({ noLock: true, ls: [LS("0.174.0")] }).go(true);
+    expect(current.status).toBe("nothing to update");
+  });
+
+  test("a current package whose bytes differ from the registry's is FLAGGED every run, with a notice, and never reviewed or reinstalled", async () => {
+    // Fails on: the hold of a current package in outdated() (bun-global.ts): it was added as from == to, reviewed, reinstalled over the evidence and reported "upgraded".
+    const h = host({ ls: [LS("0.174.0")], lockIntegrity: "sha512-other" });
+    const s = await h.go();
+    const what = "@example/cli installed 0.174.0 (bun.lock integrity sha512-other, the registry's sha512-good)";
+    // Both packages of the fixture share the lock's integrity, so both are held.
+    expect(s.status).toStartWith(`FLAGGED — ${what}, plain installed 1.0.0`);
+    expect(s.log).toContain(`bun: ${what} — FLAGGED, held while it differs; reinstall it by hand to clear`);
+    expect(h.notices).toHaveLength(2);
+    expect(h.notices[0]).toContain(what);
+    expect(h.calls.filter((c) => c.startsWith("bun add") || c.includes(" scripts "))).toEqual([]);
+    expect(h.records).toEqual([]);
+    // The same the next run, and a package that matches is not held.
+    expect((await host({ ls: [LS("0.174.0")], lockIntegrity: "sha512-other" }).go()).status).toStartWith(`FLAGGED — ${what}`);
+    expect((await host({ ls: [LS("0.174.0")] }).go(true)).status).toBe("nothing to update");
+  });
+
+  test("a held current package does not hold the update of another package", async () => {
+    // Fails on: the flag being treated as a failed query or a batch hold: the outdated package beside it was not updated.
+    const h = host({ ls: [LS("0.166.0", "1.0.0"), LS("0.174.0", "1.0.0")], latest: { "@example/cli": "0.174.0", plain: "1.0.0" }, integrity: { "1.0.0": "sha512-registry" } });
+    const s = await h.go();
+    expect(s.status).toContain("upgraded: @example/cli");
+    expect(s.status).toContain("FLAGGED — plain installed 1.0.0 (bun.lock integrity sha512-good, the registry's sha512-registry)");
+  });
+
+  test("a registry integrity read that fails for a current package is no evidence: not held, and said in the log", async () => {
+    // Fails on: the `want &&` guard in outdated() (bun-global.ts): an unread registry value differed from the lock's and held every package during an outage.
+    const h = host({ ls: [LS("0.174.0")], viewRc: 1 });
+    const s = await h.go(true);
+    expect(s.status).toBe("nothing to update");
+    expect(s.log).toContain("  bun: npm view @example/cli@0.174.0 dist.integrity failed (rc 1) — integrity not checked");
+  });
+
+  test("with no bun.lock entry there is no registry read for a current package, and bun.lock is read once for all packages", async () => {
+    // Fails on: the `!got` skip and the single readLock in outdated() (bun-global.ts): one npm view and one lock read per package.
+    const none = host({ ls: [LS("0.174.0")], noLock: true });
+    await none.go(true);
+    expect(none.calls.filter((c) => c.includes("dist.integrity"))).toEqual([]);
+    const two = host({ ls: [LS("0.174.0", "1.0.0")] });
+    await two.go(true);
+    expect(two.reads).toHaveLength(1);
+    expect(two.calls.filter((c) => c.includes("dist.integrity"))).toHaveLength(2);
+  });
+
+  test("a tree with neither a header nor a package line is a failed query, not nothing to update", async () => {
+    // Fails on: the no-directory branch of outdated() (bun-global.ts): both formats changed and nothing was reported.
+    const s = await host({ ls: ["\n"] }).go();
+    expect(s.status).toBe("ERROR — bun globals query failed (bun pm ls -g printed no global directory and no package line)");
+  });
+
+  test("a tree header that counts packages but lists none is a failed query, not nothing to update", async () => {
+    // Fails on: the header count check in outdated() (bun-global.ts): a tree format bun changed read as no globals.
+    const s = await host({ ls: [`${DIR} node_modules (3 installed)\n`] }).go();
+    expect(s.status).toBe("ERROR — bun globals query failed (bun pm ls -g reports 3 installed but lists no package line)");
+    expect(s.errored).toBe(true);
+  });
+
+  test("an empty tree beside a package.json that names a registry package is a failed query", async () => {
+    // Fails on: the early return for an empty parse in outdated() (bun-global.ts): package.json was never read.
+    const s = await host({ ls: [`${DIR} node_modules (0 installed)\n`] }).go();
+    expect(s.status).toBe("ERROR — bun globals query failed (@example/cli not in bun pm ls -g)");
+  });
+
   test("an alias or a git dependency is not managed here, and the registry packages beside it still are", async () => {
     // Fails on: the registry-spec filter in bunOutdated: every row was an ERROR, or a git package was compared with an unrelated registry one.
     const pkg = JSON.stringify({ dependencies: { "@example/cli": "^0.166.0", plain: "^1.0.0", foo: "npm:bar@1", tool: "github:example/tool" } });
@@ -142,6 +229,8 @@ describe("bunGlobalSection", () => {
     expect(s.status).toBe("upgraded: @example/cli");
     expect(s.log).toContain("  bun: foo is not managed here (npm:bar@1 is not a registry version)");
     expect(s.log).toContain("  bun: tool is not managed here (github:example/tool is not a registry version)");
+    // Fails on: the logged set in outdated() (bun-global.ts): the re-query after the install logged each line again.
+    expect(s.log.filter((l) => l.includes("foo is not managed here"))).toHaveLength(1);
   });
 
   test("a package in package.json missing from the tree, or with no registry latest, is a failed query", async () => {
