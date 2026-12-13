@@ -14,6 +14,7 @@ import { DEFAULT_STALE_IMAGE_DAYS, type ContainersConfig } from "./containers.ts
 import { DEFAULT_CHECK_TIMEOUT_MS, IMAGE_DIGEST, SERVICE_NAME, type ServiceCheck, type ServiceConfig } from "./compose-local.ts";
 import { DEFAULT_FRESHNESS, type FreshnessConfig } from "./freshness.ts";
 import type { ClaudePluginsConfig } from "./claude-plugins.ts";
+import { DEFAULT_PI_ROOTS, type PiPackagesConfig } from "./extensions/pi.ts";
 import { parseFirewallAllow, type FirewallAllow } from "./firewall.ts";
 import { validateReviewerSpec, type ReviewerSpec } from "../adapters/reviewer/spec.ts";
 
@@ -167,6 +168,12 @@ export interface ApplyConfig {
    * marketplace; own marketplaces update, others after a review of the plugin's file diff. Absent: no lane.
    */
   claudePlugins?: ClaudePluginsConfig;
+  /**
+   * Declarative extension lanes (extensions/spec.ts), by tool. "pi-package": per agent dir (roots; a trailing "*" lists the
+   * directories below it), each package of settings.json against the npm registry, updated after a review of the whole
+   * dependency tree. Absent: no lane.
+   */
+  extensions?: { "pi-package"?: PiPackagesConfig };
   /** A stale-keg label not in labelRestart: "kickstart" (the default) restarts it, "report" only names it. */
   staleKegUnlisted?: "kickstart" | "report";
   /**
@@ -242,7 +249,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "bun", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "claudePlugins", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "caps",
+  "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "claudePlugins", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
 
@@ -599,6 +606,26 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     if (!claude && a.claudeCode === undefined) throw new Error(`${pw}.claude is required when ${w}.claudeCode is not set`);
     claudePlugins = { profiles, ownOwners, ...(ownDirs ? { ownDirs } : {}), review: c.review !== false, ...(claude ? { claude } : {}) };
   }
+  let extensions: ApplyConfig["extensions"];
+  if (a.extensions !== undefined) {
+    const ew = `${w}.extensions`;
+    const e = a.extensions;
+    if (!isObj(e)) throw new Error(`${ew} must be an object`);
+    for (const k of Object.keys(e)) if (k !== "pi-package") throw new Error(`${ew}: unknown extension ${k}`);
+    if (e["pi-package"] !== undefined) {
+      const pw = `${ew}.pi-package`;
+      const c = e["pi-package"];
+      if (!isObj(c)) throw new Error(`${pw} must be an object`);
+      for (const k of Object.keys(c)) if (!["roots", "review", "bin"].includes(k)) throw new Error(`${pw}: unknown key ${k}`);
+      const roots = list(c, "roots", pw, true) ?? DEFAULT_PI_ROOTS;
+      roots.forEach((p, i) => {
+        if (!isAbsolute(p) && !p.startsWith("~/")) throw new Error(`${pw}.roots[${i}] must be an absolute path or start with ~/`);
+      });
+      if (c.review !== undefined && typeof c.review !== "boolean") throw new Error(`${pw}.review must be true or false`);
+      const bin = path(c, "bin", pw);
+      extensions = { "pi-package": { roots, review: c.review !== false, ...(bin ? { bin } : {}) } };
+    }
+  }
   const staleKegUnlisted = a.staleKegUnlisted === "report" ? "report" : "kickstart";
   if (a.staleKegUnlisted !== undefined && a.staleKegUnlisted !== staleKegUnlisted) throw new Error(`${w}.staleKegUnlisted must be "kickstart" or "report"`);
   const jobRunners = list(a, "jobRunners", w);
@@ -654,6 +681,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     ...(containers ? { containers } : {}),
     ...(freshness ? { freshness } : {}),
     ...(claudePlugins ? { claudePlugins } : {}),
+    ...(extensions ? { extensions } : {}),
     ...(jobRunners ? { jobRunners } : {}),
     ...(a.staleOwners !== undefined ? { staleOwners: (a.staleOwners as unknown[]).map(staleOwner) } : {}),
     appBundles: ((a.appBundles as unknown[] | undefined) ?? []).map(appBundle),

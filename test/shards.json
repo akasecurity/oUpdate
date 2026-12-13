@@ -11,6 +11,7 @@
   "test/apply/config-backups.test.ts",
   "test/apply/config.test.ts",
   "test/apply/containers.test.ts",
+  "test/apply/extension-spec.test.ts",
   "test/apply/formula.test.ts",
   "test/apply/freshness.test.ts",
   "test/apply/ground.test.ts",

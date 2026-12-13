@@ -8,7 +8,7 @@
 import type { ApplyFs } from "./fs.ts";
 
 export interface RunRecordEntry {
-  manager: "brew-formula" | "brew-cask" | "npm" | "bun" | "claude-plugin";
+  manager: "brew-formula" | "brew-cask" | "npm" | "bun" | "claude-plugin" | "pi-package";
   name: string;
   from: string;
   to: string;
