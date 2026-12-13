@@ -7,7 +7,7 @@ import { fromRegistry } from "../npm.ts";
 import type { FreshKind } from "../freshness.ts";
 import type { TreeEntry } from "../tree.ts";
 import type { Waiver } from "../../waiver.ts";
-import { partText, rcText, type Cmd, type ExtensionAdapter, type ExtItem, type ExtLatest, type LaneEnv, type Screen } from "./lane.ts";
+import { partText, rcText, type Run, type Cmd, type ExtensionAdapter, type ExtItem, type ExtLatest, type LaneEnv, type Screen } from "./lane.ts";
 
 /** An argv with {bin}, {root}, {name}, {version} and {source} filled in per item. */
 export interface ArgvTemplate {
@@ -77,7 +77,7 @@ export interface SpecItem extends ExtItem {
 
 export type SpecEnv = LaneEnv;
 
-const NAME_OK = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
+export const NAME_OK = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
 const EXACT = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$/;
 /** The scripts npm runs on a registry install, and prepare (run for a git dependency, so a hold either way). */
 const RUN_HOOKS = ["preinstall", "install", "postinstall", "prepare"];
@@ -120,7 +120,7 @@ export function installHookHold(old: Map<string, TreeEntry>, now: Map<string, Tr
 }
 
 /** A reason to hold a candidate whose dependencies do not all come from the registry: read from the lockfile npm keeps in node_modules. */
-function originHold(now: Map<string, TreeEntry>, registry: string): string | undefined {
+export function originHold(now: Map<string, TreeEntry>, registry: string): string | undefined {
   const e = now.get(".package-lock.json");
   if (e?.kind !== "file") return "no .package-lock.json in the staged tree to check where dependencies come from";
   let packages: Record<string, { resolved?: unknown; link?: unknown }>;
@@ -140,6 +140,26 @@ function originHold(now: Map<string, TreeEntry>, registry: string): string | und
 }
 
 const fill = (s: string, v: Record<string, string>) => s.replace(/\{(\w+)\}/g, (m, k) => v[k] ?? m);
+
+/** What the npm registry offers for a package now: the newest version when it is newer than the current one, its tarball checked against the registry's origin. */
+export async function registryLatest(h: { run: Run; log: (l: string) => void }, npm: string[], name: string, current: string, registry: string): Promise<ExtLatest> {
+  const v = await h.run([...npm, "view", "--", name, "version"]);
+  const got = v.rc === 0 ? v.out.trim().split("\n").at(-1)!.trim() : "";
+  if (!EXACT.test(got)) {
+    const why = `npm view ${v.rc === 0 ? "gave no version" : rcText(v.rc)}${v.rc !== 0 && (v.err || v.out).trim() ? `: ${(v.err || v.out).trim().split("\n").at(-1)}` : ""}`;
+    h.log(`${name}: ${why}`);
+    return { kind: "unknown", why: "npm", failed: partText(why) };
+  }
+  // A registry at or below the installed version is current: an update never moves a package back.
+  if (Bun.semver.order(got, current) <= 0) return { kind: "npm", version: current, name: name, byVersion: true, own: false };
+  const t = await h.run([...npm, "view", "--", `${name}@${got}`, "dist.tarball"]);
+  const tarball = t.rc === 0 ? t.out.trim().split("\n")[0]! : "";
+  if (!tarball || !fromRegistry(tarball, registry)) {
+    h.log(`${name}@${got}: tarball ${partText(tarball || rcText(t.rc))} is not from ${registry}`);
+    return { kind: "unknown", why: "npm", failed: "tarball is not from the registry" };
+  }
+  return { kind: "npm", version: got, name: name, byVersion: true, own: false };
+}
 
 /** The adapter a spec describes. */
 export function specAdapter(spec: ExtensionSpec, o: SpecOptions, env: SpecEnv): ExtensionAdapter<SpecItem, { root: string }> {
@@ -234,22 +254,7 @@ export function specAdapter(spec: ExtensionSpec, o: SpecOptions, env: SpecEnv): 
     async latest(p, ctx, h) {
       const n = await npmCmd(ctx.root);
       if ("unsupported" in n) return { kind: "unknown", why: "npm", failed: `${basename(o.bin)} uses ${n.unsupported}, not npm` };
-      const v = await h.run([...n.argv, "view", "--", p.id, "version"]);
-      const got = v.rc === 0 ? v.out.trim().split("\n").at(-1)!.trim() : "";
-      if (!EXACT.test(got)) {
-        const why = `npm view ${v.rc === 0 ? "gave no version" : rcText(v.rc)}${v.rc !== 0 && (v.err || v.out).trim() ? `: ${(v.err || v.out).trim().split("\n").at(-1)}` : ""}`;
-        h.log(`${p.id}: ${why}`);
-        return { kind: "unknown", why: "npm", failed: partText(why) };
-      }
-      // A registry at or below the installed version is current: an update never moves a package back.
-      if (Bun.semver.order(got, p.version) <= 0) return { kind: "npm", version: p.version, name: p.id, byVersion: true, own: false };
-      const t = await h.run([...n.argv, "view", "--", `${p.id}@${got}`, "dist.tarball"]);
-      const tarball = t.rc === 0 ? t.out.trim().split("\n")[0]! : "";
-      if (!tarball || !fromRegistry(tarball, o.registry)) {
-        h.log(`${p.id}@${got}: tarball ${partText(tarball || rcText(t.rc))} is not from ${o.registry}`);
-        return { kind: "unknown", why: "npm", failed: "tarball is not from the registry" };
-      }
-      return { kind: "npm", version: got, name: p.id, byVersion: true, own: false };
+      return registryLatest(h, n.argv, p.id, p.version, o.registry);
     },
     updateArgv: (root, p, latest) => cmd(spec.update, root, p, latest && latest.kind !== "unknown" ? latest.version : p.version),
     uninstallArgv: (root, p) => cmd(spec.uninstall, root, p, p.version),

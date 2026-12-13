@@ -15,6 +15,7 @@ import { DEFAULT_CHECK_TIMEOUT_MS, IMAGE_DIGEST, SERVICE_NAME, type ServiceCheck
 import { DEFAULT_FRESHNESS, type FreshnessConfig } from "./freshness.ts";
 import type { ClaudePluginsConfig } from "./claude-plugins.ts";
 import { DEFAULT_PI_ROOTS, type PiPackagesConfig } from "./extensions/pi.ts";
+import type { PiPinConfig } from "./extensions/pin.ts";
 import { parseFirewallAllow, type FirewallAllow } from "./firewall.ts";
 import { validateReviewerSpec, type ReviewerSpec } from "../adapters/reviewer/spec.ts";
 
@@ -173,7 +174,7 @@ export interface ApplyConfig {
    * directories below it), each package of settings.json against the npm registry, updated after a review of the whole
    * dependency tree. Absent: no lane.
    */
-  extensions?: { "pi-package"?: PiPackagesConfig };
+  extensions?: { "pi-package"?: PiPackagesConfig; "pi-pin"?: PiPinConfig };
   /** A stale-keg label not in labelRestart: "kickstart" (the default) restarts it, "report" only names it. */
   staleKegUnlisted?: "kickstart" | "report";
   /**
@@ -611,7 +612,27 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     const ew = `${w}.extensions`;
     const e = a.extensions;
     if (!isObj(e)) throw new Error(`${ew} must be an object`);
-    for (const k of Object.keys(e)) if (k !== "pi-package") throw new Error(`${ew}: unknown extension ${k}`);
+    for (const k of Object.keys(e)) if (k !== "pi-package" && k !== "pi-pin") throw new Error(`${ew}: unknown extension ${k}`);
+    extensions = {};
+    if (e["pi-pin"] !== undefined) {
+      const pw = `${ew}.pi-pin`;
+      const c = e["pi-pin"];
+      if (!isObj(c)) throw new Error(`${pw} must be an object`);
+      for (const k of Object.keys(c)) if (!["pins", "review", "afterWrite"].includes(k)) throw new Error(`${pw}: unknown key ${k}`);
+      if (!Array.isArray(c.pins) || !c.pins.length) throw new Error(`${pw}.pins is required`);
+      const pins = c.pins.map((x: unknown, i: number) => {
+        if (!isObj(x)) throw new Error(`${pw}.pins[${i}] must be an object`);
+        for (const k of Object.keys(x)) if (!["file", "key", "name"].includes(k)) throw new Error(`${pw}.pins[${i}]: unknown key ${k}`);
+        if (typeof x.file !== "string" || (!isAbsolute(x.file) && !x.file.startsWith("~/"))) throw new Error(`${pw}.pins[${i}].file must be an absolute path or start with ~/`);
+        if (typeof x.key !== "string" || !x.key) throw new Error(`${pw}.pins[${i}].key is required`);
+        if (x.name !== undefined && (typeof x.name !== "string" || !x.name)) throw new Error(`${pw}.pins[${i}].name must be a package name`);
+        return { file: x.file, key: x.key, ...(x.name ? { name: x.name as string } : {}) };
+      });
+      if (c.review !== undefined && typeof c.review !== "boolean") throw new Error(`${pw}.review must be true or false`);
+      const aw = c.afterWrite;
+      if (aw !== undefined && (!Array.isArray(aw) || !aw.length || aw.some((s: unknown) => typeof s !== "string" || !s))) throw new Error(`${pw}.afterWrite must be a non-empty list of strings`);
+      extensions["pi-pin"] = { pins, review: c.review !== false, ...(aw ? { afterWrite: aw as string[] } : {}) };
+    }
     if (e["pi-package"] !== undefined) {
       const pw = `${ew}.pi-package`;
       const c = e["pi-package"];
@@ -623,9 +644,10 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
       });
       if (c.review !== undefined && typeof c.review !== "boolean") throw new Error(`${pw}.review must be true or false`);
       const bin = path(c, "bin", pw);
-      extensions = { "pi-package": { roots, review: c.review !== false, ...(bin ? { bin } : {}) } };
+      extensions["pi-package"] = { roots, review: c.review !== false, ...(bin ? { bin } : {}) };
     }
   }
+  if (extensions && !Object.keys(extensions).length) extensions = undefined;
   const staleKegUnlisted = a.staleKegUnlisted === "report" ? "report" : "kickstart";
   if (a.staleKegUnlisted !== undefined && a.staleKegUnlisted !== staleKegUnlisted) throw new Error(`${w}.staleKegUnlisted must be "kickstart" or "report"`);
   const jobRunners = list(a, "jobRunners", w);

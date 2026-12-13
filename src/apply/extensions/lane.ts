@@ -135,6 +135,10 @@ export interface ExtensionAdapter<I extends ExtItem, C = undefined> {
   prepareUpdate?(root: string, i: I, stage: string): Promise<string | undefined>;
   /** After a rollback, keep the candidate that landed differently from its review as a FLAG verdict, so the same candidate is held, not tried again. */
   rememberMismatch?: boolean;
+  /** For an adapter with no installed tree to diff against (a pin): the tree the review's old side is, rebuilt in `stage`, or why not. */
+  oldTree?(root: string, i: I, stage: string, h: { run: Run; log: (l: string) => void }): Promise<{ files: Map<string, TreeEntry> } | { why: string }>;
+  /** For an adapter that records an approved candidate itself (a pin) instead of running an update: nothing is hashed or rolled back after it. */
+  commit?(root: string, i: I, latest: Extract<ExtLatest, { kind: "npm" }>, c: { stage: string; files: Map<string, TreeEntry>; run: Run; log: (l: string) => void }): Promise<{ why: string } | { ok: true }>;
   /** Stages an npm candidate with its whole dependency tree, scripts not run: its directory, or why not. */
   stageNpm?(root: string, i: I, latest: Extract<ExtLatest, { kind: "npm" }>, stage: string, h: { run: Run }): Promise<{ dir: string } | { why: string }>;
   /** A path the rollback may remove. */
@@ -486,9 +490,19 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
           fail(p.id, `${p.id} FAILED (could not read the candidate: ${partText(now.why)})`);
           return undefined;
         }
-        const was = await env.readTree(treeOf(p), "installed");
-        const old = was.ok ? was.files : new Map<string, TreeEntry>();
-        if (was.ok) oldHash = treeHash(was.files);
+        let old: Map<string, TreeEntry>;
+        if (adapter.oldTree) {
+          const ot = await adapter.oldTree(dir, p, `${base}.old`, { run, log });
+          if ("why" in ot) {
+            fail(p.id, `${p.id} FAILED (${ot.why})`);
+            return undefined;
+          }
+          old = ot.files;
+        } else {
+          const was = await env.readTree(treeOf(p), "installed");
+          old = was.ok ? was.files : new Map<string, TreeEntry>();
+          if (was.ok) oldHash = treeHash(was.files);
+        }
         const hash = treeHash(now.files);
         const ok = await decide(label, p, latest.version, upgrade, hash, old, now.files);
         if (!ok.approved) {
@@ -498,6 +512,15 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
           return undefined;
         }
         reviewed = hash;
+        if (adapter.commit && latest.kind === "npm") {
+          const c = await adapter.commit(dir, p, latest, { stage: stage!, files: now.files, run, log });
+          if ("why" in c) {
+            fail(p.id, `${p.id} FAILED (${c.why})`);
+            return undefined;
+          }
+          tail.push(`${p.id} ${p.version} -> ${latest.version} updated`);
+          return latest.version;
+        }
       }
       // `claude plugin update` fetches again, so what lands may not be what was reviewed: keep the installed record and a copy
       // of the installed tree first, to put back if it is not.
@@ -572,6 +595,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
         await run(["rm", "-rf", "--", `${stage}.git`]);
       }
       if (snapshot) await run(["rm", "-rf", "--", snapshot]);
+      if (adapter.oldTree) await run(["rm", "-rf", "--", `${base}.old`]);
     }
   }
 

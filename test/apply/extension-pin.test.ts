@@ -1,0 +1,468 @@
+// Pin-file extensions (extensions/pin.ts): a pin "npm:<name>@<x.y.z>" in a JSON config key is reviewed, written as a bundle, then bumped.
+// Stubs: exec (npm, mv, mkdir, rm), the registry (exec output) and the file system. The lane and the adapter run for real.
+import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { parseApplyConfig } from "../../src/apply/config.ts";
+import { treeSha256V1 } from "../../src/apply/extensions/bundle.ts";
+import { piPinLane, type PiPinEnv } from "../../src/apply/extensions/pin.ts";
+import type { Exec } from "../../src/apply/exec.ts";
+import type { TreeEntry } from "../../src/apply/tree.ts";
+
+const HOME = "/home.test";
+const FILE = `${HOME}/launcher/pins.json`;
+const STATE = "/state.test";
+const STAGE = `${STATE}/pi-pin-stage/pins.json-example-ext`;
+const OLDSTAGE = `${STAGE}.old`;
+const BUNDLES = `${STATE}/reviewed/pi-package`;
+const bundle = (v: string) => `${BUNDLES}/example-ext@${v}`;
+const backupOf = (path: string) => `${STATE}/pin-backup/${createHash("sha256").update(path).digest("hex").slice(0, 16)}-${path.split("/").at(-1)}`;
+const BACKUP = backupOf(FILE);
+const NPMRC = "legacy-peer-deps=true\n";
+const REG = "https://registry.npmjs.org";
+const enc = (s: string) => new TextEncoder().encode(s);
+const file = (v: string, mode = 0o644): TreeEntry => ({ kind: "file", mode, bytes: enc(v) });
+const tree = (o: Record<string, string>) => new Map(Object.entries(o).map(([k, v]) => [k, file(v)]));
+const pkg = (name: string, version: string, scripts: Record<string, string> = {}) => JSON.stringify({ name, version, ...(Object.keys(scripts).length ? { scripts } : {}) });
+const lock = (packages: Record<string, Record<string, unknown>>) => JSON.stringify({ name: "x", lockfileVersion: 3, packages: { "": {}, ...packages } });
+const goodLock = (v: string) => lock({ "node_modules/example-ext": { version: v, resolved: `${REG}/example-ext/-/example-ext-${v}.tgz` } });
+const treeOf = (v: string, extra: Record<string, string> = {}) => tree({ ".package-lock.json": goodLock(v), "example-ext/package.json": pkg("example-ext", v), "example-ext/index.js": `code ${v}`, ...extra });
+const pinFile = (value: unknown, other: unknown = 1) => JSON.stringify({ pi: { package: value, other } }, null, 2) + "\n";
+const OLD_PIN = "npm:example-ext@0.48.0";
+
+function world(o: { text?: string; latest?: string; dryRun?: boolean; review?: boolean; verdict?: { approved: boolean; reason?: string }; trees?: Record<string, Map<string, TreeEntry>>; bundles?: string[]; afterWrite?: string[]; afterRc?: number; mvRc?: number; changeOnSecondRead?: boolean; pins?: { file: string; key: string; name?: string }[]; files?: Record<string, string>; installAs?: string }) {
+  const files = new Map<string, string>(Object.entries({ [FILE]: o.text ?? pinFile(OLD_PIN), ...(o.files ?? {}) }));
+  const trees = new Map(Object.entries({ "0.48.0": treeOf("0.48.0"), "0.49.0": treeOf("0.49.0"), ...(o.trees ?? {}) }));
+  const stageTrees = new Map<string, Map<string, TreeEntry>>();
+  const calls: string[] = [];
+  const writes: string[] = [];
+  const reviews: string[] = [];
+  const reads = new Map<string, number>();
+  const bundleText = (v: string) => ({ pj: `{"bundle":"${v}","package":true}`, lk: `{"bundle":"${v}","lock":true}`, rc: NPMRC });
+  // A bundle that already exists on disk for each listed version, with the hash of the tree for that version.
+  for (const v of o.bundles ?? []) {
+    files.set(`${bundle(v)}/package.json`, bundleText(v).pj);
+    files.set(`${bundle(v)}/package-lock.json`, bundleText(v).lk);
+    files.set(`${bundle(v)}/.npmrc`, NPMRC);
+    files.set(`${bundle(v)}/tree.sha256`, `v1 ${treeSha256V1(trees.get(v)!)}\n`);
+  }
+  const x: Exec = async (argv, eo) => {
+    const line = argv.join(" ");
+    calls.push(line);
+    void eo;
+    const view = line.match(/^npm view -- (\S+) version$/);
+    if (view) return { rc: 0, out: `${o.latest ?? "0.49.0"}\n`, err: "" };
+    if (/^npm view -- \S+@\S+ dist\.tarball$/.test(line)) return { rc: 0, out: `${REG}/example-ext/-/example-ext-x.tgz\n`, err: "" };
+    const inst = line.match(/^npm (install|ci) --prefix (\S+) /);
+    if (inst) {
+      const dir = inst[2]!;
+      const deps = JSON.parse(files.get(`${dir}/package.json`) ?? "{}").dependencies as Record<string, string> | undefined;
+      const v = deps?.["example-ext"] ?? (JSON.parse(files.get(`${dir}/package.json`) ?? "{}").bundle as string);
+      stageTrees.set(`${dir}/node_modules`, trees.get(v)!);
+      files.set(`${dir}/node_modules/example-ext/package.json`, pkg("example-ext", inst[1] === "install" && v === "0.49.0" ? (o.installAs ?? v) : v));
+      if (inst[1] === "install") {
+        files.set(`${dir}/package-lock.json`, `{"staged":"${v}"}`);
+      }
+      return { rc: 0, out: "", err: "" };
+    }
+    const rm = line.match(/^rm -rf -- (\S+)$/);
+    if (rm && !rm[1]!.includes("pi-pin-stage")) {
+      // Stage dirs are left in the fake file system so a test can read what was staged; every other path is removed.
+      for (const k of [...files.keys()]) if (k === rm[1] || k.startsWith(`${rm[1]}/`)) files.delete(k);
+      return { rc: 0, out: "", err: "" };
+    }
+    const exists = (p: string) => [...files.keys()].some((k) => k === p || k.startsWith(`${p}/`));
+    const tst = line.match(/^test -e -- (\S+)$/);
+    if (tst) return { rc: exists(tst[1]!) ? 0 : 1, out: "", err: "" };
+    const mv = line.match(/^mv -- (\S+) (\S+)$/);
+    if (mv) {
+      if (o.mvRc) return { rc: o.mvRc, out: "", err: "boom" };
+      // A real mv does not replace a directory that holds files: it moves into it or fails; either way the old content is not the new.
+      if (exists(mv[2]!)) return { rc: 1, out: "", err: "mv: target exists" };
+      for (const k of [...files.keys()]) if (k.startsWith(`${mv[1]}/`)) (files.set(`${mv[2]}${k.slice(mv[1]!.length)}`, files.get(k)!), files.delete(k));
+      return { rc: 0, out: "", err: "" };
+    }
+    if (o.afterWrite && line === o.afterWrite.join(" ")) return { rc: o.afterRc ?? 0, out: "", err: "hook failed" };
+    return { rc: 0, out: "", err: "" };
+  };
+  const log: string[] = [];
+  const env: PiPinEnv = {
+    x, npm: "npm", registry: REG, home: HOME, stateDir: STATE, dryRun: !!o.dryRun, stopping: () => false, host: "hosta", log,
+    readText: async (p) => {
+      reads.set(p, (reads.get(p) ?? 0) + 1);
+      if (o.changeOnSecondRead && p === FILE && (reads.get(p) ?? 0) > 1) return pinFile(OLD_PIN, 2);
+      return files.get(p);
+    },
+    realpath: async (p) => p,
+    writeText: async (p, t) => (writes.push(p), void files.set(p, t)),
+    readTree: async (d) => (stageTrees.has(d) ? { ok: true, files: stageTrees.get(d)! } : { ok: false, why: "missing" }),
+    review: async (a) => (reviews.push(a.diff), o.verdict ?? { approved: true }),
+    notify: async () => {},
+  };
+  const cfg = { pins: o.pins ?? [{ file: "~/launcher/pins.json", key: "pi.package" }], review: o.review ?? true, ...(o.afterWrite ? { afterWrite: o.afterWrite } : {}) };
+  return { env, cfg, calls, writes, files, reviews, bundleText, go: () => piPinLane(cfg, env) };
+}
+
+describe("report", () => {
+  test("a pin behind the registry is a freshness entry; in a dry run nothing is staged, written or bumped", async () => {
+    // Fails on: the pin value match in the pin adapter (pin.ts): a pin not read, or a dry run that stages.
+    const w = world({ dryRun: true });
+    const r = await w.go();
+    expect(r.rows).toEqual(["pins.json: 0 current; example-ext 0.48.0 -> 0.49.0 behind (dry run)"]);
+    expect(r.seen).toEqual([{ kind: "pi-package", name: "pins.json:example-ext", from: "0.48.0", to: "0.49.0" }]);
+    expect(w.writes).toEqual([]);
+    expect(w.calls.filter((c) => /^(npm (install|ci)|mv|mkdir|rm)/.test(c))).toEqual([]);
+  });
+
+  test("a value that is not exactly npm:<name>@x.y.z, a missing key and a name that differs from the configured one are unknown", async () => {
+    // Fails on: the exact pin regex: a range, a tag, a bare name or a git source read as a pin and handed to npm.
+    for (const v of ["npm:example-ext@^0.48.0", "npm:example-ext", "npm:example-ext@latest", "npm:example-ext@0.48", "npm:example-ext@0.48.0-beta.1", "git:example.test/x.git", 7]) {
+      const w = world({ text: pinFile(v), dryRun: true });
+      const r = await w.go();
+      expect(r.rows[0]).toContain("pi.package unknown (value is not npm:<name>@x.y.z)");
+      expect(w.calls.filter((c) => c.startsWith("npm "))).toEqual([]);
+    }
+    const missing = await world({ text: JSON.stringify({ pi: {} }, null, 2) + "\n", dryRun: true }).go();
+    expect(missing.rows[0]).toContain("pi.package unknown (value is not npm:<name>@x.y.z)");
+    const named = await world({ pins: [{ file: "~/launcher/pins.json", key: "pi.package", name: "other-ext" }], dryRun: true }).go();
+    expect(named.rows[0]).toContain("pi.package unknown (value is not npm:other-ext@x.y.z)");
+  });
+
+  test("a missing pin file is said and not complete; a file that is not JSON is a FAILED part", async () => {
+    // Fails on: the file read of the pin adapter: a missing or damaged file read as no pins.
+    const w = world({});
+    w.files.delete(FILE);
+    const r = await w.go();
+    expect(r.rows).toEqual(["pins.json: no pins.json"]);
+    expect(r.complete).toBe(false);
+    const w2 = world({ text: "{nope" });
+    const r2 = await w2.go();
+    expect(r2.rows).toEqual(["pins.json: FAILED (pins.json is not readable)"]);
+    expect(r2.failed).toEqual(["pi-package:pins.json:installed"]);
+  });
+});
+
+describe("apply", () => {
+  const upgraded = async (o: Parameters<typeof world>[0] = {}) => {
+    const w = world({ bundles: ["0.48.0"], ...o });
+    const r = await w.go();
+    return { w, r };
+  };
+
+  test("the candidate is staged alone: a package.json that depends on exactly name@version, installed without scripts; the old tree is rebuilt from its bundle with npm ci", async () => {
+    // Fails on: the stage package.json and argv in the pin adapter: a range in the stage, or install scripts run on it.
+    const { w } = await upgraded();
+    expect(w.files.get(`${STAGE}/package.json`)).toBe('{"name":"pi-pin-bundle","private":true,"version":"0.0.0","dependencies":{"example-ext":"0.49.0"}}\n');
+    expect(w.calls).toContain(`npm install --prefix ${STAGE} --ignore-scripts --legacy-peer-deps --no-audit --no-fund`);
+    expect(w.files.get(`${OLDSTAGE}/package.json`)).toBe(w.bundleText("0.48.0").pj);
+    expect(w.files.get(`${OLDSTAGE}/package-lock.json`)).toBe(w.bundleText("0.48.0").lk);
+    expect(w.files.get(`${OLDSTAGE}/.npmrc`)).toBe(NPMRC);
+    expect(w.calls).toContain(`npm ci --prefix ${OLDSTAGE} --ignore-scripts --no-audit --no-fund`);
+  });
+
+  test("on APPROVE the bundle is written whole: package.json, package-lock.json and tree.sha256 v1 of the candidate, through a temp dir renamed into place", async () => {
+    // Fails on: the bundle write in the pin adapter: a bundle missing a file, or the wrong hash.
+    const { w, r } = await upgraded();
+    expect(w.reviews).toHaveLength(1);
+    expect(w.reviews[0]).toContain("=== example-ext/index.js (status: modified) ===");
+    const b = bundle("0.49.0");
+    expect(w.files.get(`${b}/package.json`)).toBe('{"name":"pi-pin-bundle","private":true,"version":"0.0.0","dependencies":{"example-ext":"0.49.0"}}\n');
+    expect(w.files.get(`${b}/package-lock.json`)).toBe('{"staged":"0.49.0"}');
+    // The bundle is installed by plain `npm ci --ignore-scripts`: it carries the setting the lock was resolved with.
+    expect(w.files.get(`${b}/.npmrc`)).toBe(NPMRC);
+    const expected = createHash("sha256").update(["f - " + createHash("sha256").update("code 0.49.0").digest("hex") + " example-ext/index.js", "f - " + createHash("sha256").update(pkg("example-ext", "0.49.0")).digest("hex") + " example-ext/package.json"].join("\n")).digest("hex");
+    expect(w.files.get(`${b}/tree.sha256`)).toBe(`v1 ${expected}\n`);
+    // Atomic: written to a temp dir beside it, then renamed; nothing is left at the temp path.
+    expect(w.calls).toContain(`mv -- ${b}.tmp ${b}`);
+    expect([...w.files.keys()].filter((k) => k.startsWith(`${b}.tmp`))).toEqual([]);
+    expect(r.rows).toEqual(["pins.json: 0 current; example-ext 0.48.0 -> 0.49.0 updated; new pin applies at the next launch"]);
+    expect(r.updated).toEqual([{ name: "pins.json:example-ext", from: "0.48.0", to: "0.49.0" }]);
+  });
+
+  test("the pin is bumped only after the bundle exists: a bundle that cannot be written leaves the pin alone and the part FAILED", async () => {
+    // Fails on: the order in the pin adapter's commit: a pin bumped to a version no seat can install from a reviewed bundle.
+    const { w, r } = await upgraded({ mvRc: 1 });
+    expect(r.failed).toEqual(["pi-package:pins.json:example-ext"]);
+    expect(r.rows[0]).toContain("example-ext FAILED (could not write the bundle: mv rc=1");
+    expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
+    expect(w.writes).not.toContain(FILE);
+  });
+
+  test("the bump rewrites only that key's value, keeps two-space indent and the trailing newline, and keeps a backup", async () => {
+    // Fails on: the rewrite in the pin adapter: other keys reformatted or lost, or no backup of the file as it was.
+    const { w } = await upgraded();
+    expect(w.files.get(FILE)).toBe(pinFile("npm:example-ext@0.49.0"));
+    expect(w.files.get(BACKUP)).toBe(pinFile(OLD_PIN));
+  });
+
+  test("a file that changed since it was read is not rewritten: FAILED, the bundle kept", async () => {
+    // Fails on: the hash compare before the write: a concurrent edit overwritten.
+    const { w, r } = await upgraded({ changeOnSecondRead: true });
+    expect(r.failed).toEqual(["pi-package:pins.json:example-ext"]);
+    expect(r.rows[0]).toContain("example-ext FAILED (pins.json changed since it was read, not rewritten)");
+    expect(w.writes).not.toContain(FILE);
+    expect(w.files.has(`${bundle("0.49.0")}/tree.sha256`)).toBe(true);
+  });
+
+  test("a file that is not two-space JSON with a trailing newline is not rewritten", async () => {
+    // Fails on: the canonical-form check: a hand-formatted file reformatted whole by the bump.
+    // Read at inventory: nothing is staged, reviewed or bundled for a pin that cannot be rewritten.
+    const { w, r } = await upgraded({ text: `{"pi":{"package":"${OLD_PIN}"}}` });
+    expect(r.rows[0]).toContain("pi.package unknown (pins.json is not two-space JSON with a trailing newline, so it is never rewritten)");
+    expect(w.writes).not.toContain(FILE);
+    expect(w.calls.filter((c) => /^npm (install|ci)/.test(c))).toEqual([]);
+  });
+
+  test("afterWrite runs after the bump; when it fails the backup is restored, the part is FAILED and the bundle stays", async () => {
+    // Fails on: the afterWrite rollback: a pin left bumped though the command that applies it failed.
+    const ok = await upgraded({ afterWrite: ["/bin.test/apply-pins", "--now"], afterRc: 0 });
+    // Fails on: running afterWrite before the bundle and the bump: the command applied a pin that was not there yet.
+    expect(ok.w.calls).toContain("/bin.test/apply-pins --now");
+    expect(ok.w.calls.indexOf("/bin.test/apply-pins --now")).toBeGreaterThan(ok.w.calls.indexOf(`mv -- ${bundle("0.49.0")}.tmp ${bundle("0.49.0")}`));
+    expect(ok.w.files.get(FILE)).toBe(pinFile("npm:example-ext@0.49.0"));
+    const bad = await upgraded({ afterWrite: ["/bin.test/apply-pins", "--now"], afterRc: 3 });
+    expect(bad.r.failed).toEqual(["pi-package:pins.json:example-ext"]);
+    expect(bad.r.rows[0]).toContain("example-ext FAILED (afterWrite rc=3: hook failed, pin put back)");
+    expect(bad.w.files.get(FILE)).toBe(pinFile(OLD_PIN));
+    expect(bad.w.files.has(`${bundle("0.49.0")}/tree.sha256`)).toBe(true);
+    expect(bad.r.updated).toEqual([]);
+  });
+
+  test("a missing bundle for the current pin is staged and written, and the old tree comes from that stage, not a second install", async () => {
+    // Fails on: the baseline in prepare: a seat on the pinned version with no reviewed bundle.
+    const w = world({});
+    const r = await w.go();
+    expect(w.files.get(`${bundle("0.48.0")}/tree.sha256`)).toBe(`v1 ${treeSha256V1(treeOf("0.48.0"))}\n`);
+    expect(w.calls.filter((c) => c.startsWith("npm ci"))).toEqual([]);
+    expect(w.calls.filter((c) => c.startsWith("npm install --prefix")).length).toBe(2);
+    expect(r.updated).toHaveLength(1);
+  });
+
+  test("a pin that is current still gets its bundle when it has none, with no review", async () => {
+    // Fails on: writing the baseline only on a bump: the version in use never gets a bundle.
+    const w = world({ latest: "0.48.0" });
+    const r = await w.go();
+    expect(r.rows).toEqual(["pins.json: 1 current"]);
+    expect(w.files.has(`${bundle("0.48.0")}/tree.sha256`)).toBe(true);
+    expect(w.reviews).toEqual([]);
+    expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
+  });
+
+  test("a bundle that does not rebuild to its own tree hash is a FAILED part: the old tree cannot be trusted as the review's base", async () => {
+    // Fails on: the tree.sha256 check of the old stage: a drifted bundle reviewed against.
+    const w = world({ bundles: ["0.48.0"] });
+    w.files.set(`${bundle("0.48.0")}/tree.sha256`, `v1 ${"0".repeat(64)}\n`);
+    const r = await w.go();
+    expect(r.failed).toEqual(["pi-package:pins.json:example-ext"]);
+    expect(r.rows[0]).toContain("example-ext FAILED (the bundle of 0.48.0 does not rebuild to its tree hash)");
+    expect(w.reviews).toEqual([]);
+    expect(w.writes).not.toContain(FILE);
+  });
+
+  test("a new install script, a binding.gyp or a dependency from another host holds the bump, as in the pi package lane", async () => {
+    // Fails on: the shared screenCandidate in the pin adapter: a pin bumped onto a package that runs code at install.
+    const w = world({ bundles: ["0.48.0"], trees: { "0.49.0": treeOf("0.49.0", { "example-ext/package.json": pkg("example-ext", "0.49.0", { postinstall: "node x.js" }) }) } });
+    const r = await w.go();
+    expect(r.held).toEqual(["pins.json:example-ext"]);
+    expect(r.rows[0]).toMatch(/held \(new or changed install script: example-ext\/package\.json postinstall: node x\.js\) waive sha256 [0-9a-f]{64}/);
+    expect(w.writes).not.toContain(FILE);
+    const w2 = world({ bundles: ["0.48.0"], trees: { "0.49.0": treeOf("0.49.0", { ".package-lock.json": lock({ "node_modules/example-ext": { resolved: "https://elsewhere.test/x.tgz" } }) }) } });
+    const r2 = await w2.go();
+    expect(r2.rows[0]).toContain("held (node_modules/example-ext resolved from https://elsewhere.test/x.tgz, not the registry) waive sha256");
+  });
+
+  test("a FLAG is remembered: the same candidate is held with the stored reason, not reviewed again", async () => {
+    // Fails on: the verdict store in the lane for the pin adapter: a flagged candidate sent to the reviewer every run.
+    const w = world({ bundles: ["0.48.0"], verdict: { approved: false, reason: "curl in index.js" } });
+    const first = await w.go();
+    expect(first.held).toEqual(["pins.json:example-ext"]);
+    expect(w.reviews).toHaveLength(1);
+    const second = await w.go();
+    expect(w.reviews).toHaveLength(1);
+    expect(second.rows[0]).toContain("held (review FLAG: curl in index.js)");
+    expect(w.writes).not.toContain(FILE);
+  });
+
+  test("with review off nothing is staged, written or bumped", async () => {
+    // Fails on: the review flag in the pin adapter's baseline: a bundle written on a report-only run.
+    const w = world({ review: false });
+    const r = await w.go();
+    expect(r.rows).toEqual(["pins.json: 0 current; example-ext 0.48.0 -> 0.49.0 behind (report only)"]);
+    expect(w.writes).toEqual([]);
+  });
+});
+
+describe("review fixes", () => {
+  const OTHER = `${HOME}/other/pins.json`;
+  const twoFiles = { pins: [{ file: "~/launcher/pins.json", key: "pi.package" }, { file: "~/other/pins.json", key: "pi.package" }], files: { [OTHER]: pinFile(OLD_PIN, 2) } };
+
+  test("two pin files on one package: the second commit keeps the bundle the first wrote and the first pin still has it", async () => {
+    // Fails on: writeBundle replacing an existing bundle (rm -rf of the final dir): the bundle pin 1 points at deleted before a rename.
+    const w = world({ bundles: ["0.48.0"], ...twoFiles });
+    const r = await w.go();
+    const b = bundle("0.49.0");
+    expect(r.updated).toHaveLength(2);
+    expect(w.files.get(FILE)).toBe(pinFile("npm:example-ext@0.49.0"));
+    expect(w.files.get(OTHER)).toBe(pinFile("npm:example-ext@0.49.0", 2));
+    expect(w.calls.filter((c) => c === `mv -- ${b}.tmp ${b}`)).toHaveLength(1);
+    expect(w.calls).not.toContain(`rm -rf -- ${b}`);
+    expect(w.files.get(`${b}/tree.sha256`)).toBe(`v1 ${treeSha256V1(treeOf("0.49.0"))}\n`);
+  });
+
+  test("a bundle that exists with another tree hash is never replaced: FAILED, the pin and the bundle untouched", async () => {
+    // Fails on: the same-hash check in writeBundle: content changed under a pin that already points at the bundle.
+    const w = world({ bundles: ["0.48.0", "0.49.0"] });
+    w.files.set(`${bundle("0.49.0")}/tree.sha256`, `v1 ${"1".repeat(64)}\n`);
+    const r = await w.go();
+    expect(r.failed).toEqual(["pi-package:pins.json:example-ext"]);
+    expect(r.rows[0]).toContain("example-ext FAILED (could not write the bundle: example-ext@0.49.0 already has a bundle with another tree hash, not replaced)");
+    expect(w.files.get(`${bundle("0.49.0")}/tree.sha256`)).toBe(`v1 ${"1".repeat(64)}\n`);
+    expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
+  });
+
+  test("a bundle directory without a tree hash is not replaced either", async () => {
+    // Fails on: the existence check before the rename: a half-made bundle moved over or into.
+    const w = world({ bundles: ["0.48.0"] });
+    w.files.set(`${bundle("0.49.0")}/package.json`, "{}");
+    const r = await w.go();
+    expect(r.rows[0]).toContain("example-ext FAILED (could not write the bundle: example-ext@0.49.0 has a bundle directory without a tree hash, not replaced)");
+    expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
+  });
+
+  test("a latest that is not x.y.z is unknown and never written to a pin", async () => {
+    // Fails on: the x.y.z check on latest in the pin adapter: a pin of npm:name@0.49.0-beta.1 that the next run reads as no pin.
+    for (const latest of ["0.49.0-beta.1", "0.49.0+build.5"]) {
+      const w = world({ bundles: ["0.48.0"], latest });
+      const r = await w.go();
+      expect(r.rows[0]).toContain(`latest ${latest} is not x.y.z`);
+      expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
+      expect(w.calls.filter((c) => /^npm install/.test(c))).toEqual([]);
+    }
+  });
+
+  test("two pin files with the same name keep separate backups", async () => {
+    // Fails on: the backup path: the second file's backup written over the first's.
+    const w = world({ bundles: ["0.48.0"], ...twoFiles });
+    await w.go();
+    expect(backupOf(FILE)).not.toBe(backupOf(OTHER));
+    expect(w.files.get(backupOf(FILE))).toBe(pinFile(OLD_PIN));
+    expect(w.files.get(backupOf(OTHER))).toBe(pinFile(OLD_PIN, 2));
+  });
+
+  test("two pins in one file are both bumped: the second rewrite starts from the first's result", async () => {
+    // Fails on: the file hash kept after a bump: the second key refused as changed since it was read.
+    const text = JSON.stringify({ pi: { package: OLD_PIN, second: OLD_PIN } }, null, 2) + "\n";
+    const w = world({ bundles: ["0.48.0"], text, pins: [{ file: "~/launcher/pins.json", key: "pi.package" }, { file: "~/launcher/pins.json", key: "pi.second" }] });
+    const r = await w.go();
+    expect(r.updated).toHaveLength(2);
+    expect(w.files.get(FILE)).toBe(JSON.stringify({ pi: { package: "npm:example-ext@0.49.0", second: "npm:example-ext@0.49.0" } }, null, 2) + "\n");
+  });
+
+  test("a name npm would read as a path, a flag or a URL is no pin", async () => {
+    // Fails on: NAME_OK in the pin adapter's inventory: a hostile value in the file handed to npm as a spec.
+    for (const v of ["npm:../evil@1.0.0", "npm:-g@1.0.0", "npm:Bad Name@1.0.0", "npm:git+https://x.test/a@1.0.0"]) {
+      const w = world({ text: pinFile(v) });
+      const r = await w.go();
+      expect(r.rows[0]).toContain("pi.package unknown (value is not npm:<name>@x.y.z)");
+      expect(w.calls.filter((c) => c.startsWith("npm "))).toEqual([]);
+    }
+  });
+
+  test("a stage that installed another version than the one asked for is FAILED and no bundle is written", async () => {
+    // Fails on: the staged-version check in stageInto: a bundle and pin for a version that was not the reviewed one.
+    const w = world({ bundles: ["0.48.0"], installAs: "0.49.1" });
+    const r = await w.go();
+    expect(r.rows[0]).toContain("example-ext FAILED (could not stage 0.49.0: staged 0.49.1, expected 0.49.0)");
+    expect(w.files.has(`${bundle("0.49.0")}/tree.sha256`)).toBe(false);
+    expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
+  });
+
+  test("the bundle of the current pin gets the same holds: an install script is no bundle and no update", async () => {
+    // Fails on: the holds on the baseline: a bundle (a base for later reviews) written for a package that runs code at install.
+    const bad = treeOf("0.48.0", { "example-ext/package.json": pkg("example-ext", "0.48.0", { postinstall: "node x.js" }) });
+    const w = world({ trees: { "0.48.0": bad } });
+    const r = await w.go();
+    expect(w.files.has(`${bundle("0.48.0")}/tree.sha256`)).toBe(false);
+    expect(r.failed.length).toBeGreaterThan(0);
+    expect(r.rows.join("\n")).toContain("new or changed install script: example-ext/package.json postinstall: node x.js");
+    expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
+    const w2 = world({ trees: { "0.48.0": treeOf("0.48.0", { ".package-lock.json": lock({ "node_modules/example-ext": { resolved: "https://elsewhere.test/x.tgz" } }) }) } });
+    await w2.go();
+    expect(w2.files.has(`${bundle("0.48.0")}/tree.sha256`)).toBe(false);
+  });
+});
+
+describe("treeSha256V1", () => {
+  const dirE: TreeEntry = { kind: "dir", mode: 0o755 };
+  const base = () =>
+    new Map<string, TreeEntry>([
+      [".", dirE],
+      ["bin", dirE],
+      ["bin/run", file("echo", 0o755)],
+      ["a.txt", file("x")],
+      [".bin", dirE],
+      [".bin/run", { kind: "link", target: "../bin/run" }],
+      [".package-lock.json", file("anything")],
+    ]);
+  test("the documented format over a known tree: file lines with the execute flag, link lines, no directory lines, the hidden lockfile left out, sorted by path", () => {
+    // Fails on: any part of the format in treeSha256V1: the launcher computes this by hand and must get the same value.
+    expect(treeSha256V1(base())).toBe("0afbee73960fbc3e5399752b2f8c6fb25cfce118a43c09044b808ba606995cc9");
+  });
+
+  test("the owner-execute bit, and only it, changes the hash; other mode bits do not", () => {
+    // Fails on: the x flag mask: a umask difference (644 vs 664, 755 vs 775) changing the hash, or an execute bit ignored.
+    const h = treeSha256V1(base());
+    const noExec = base();
+    noExec.set("bin/run", file("echo", 0o644));
+    expect(treeSha256V1(noExec)).not.toBe(h);
+    const group = base();
+    group.set("bin/run", file("echo", 0o775));
+    group.set("a.txt", file("x", 0o664));
+    expect(treeSha256V1(group)).toBe(h);
+    // A restrictive umask (700) still has the owner bit; a file executable only by others (601) does not.
+    const owner = base();
+    owner.set("bin/run", file("echo", 0o700));
+    expect(treeSha256V1(owner)).toBe(h);
+    const other = base();
+    other.set("bin/run", file("echo", 0o601));
+    expect(treeSha256V1(other)).toBe(treeSha256V1(noExec));
+  });
+
+  test("a changed byte, a retargeted link, a new file and a renamed path all change the hash; the order of insertion does not", () => {
+    // Fails on: the content, target, and path parts of a line.
+    const h = treeSha256V1(base());
+    const a = base();
+    a.set("a.txt", file("y"));
+    const b = base();
+    b.set(".bin/run", { kind: "link", target: "../bin/other" });
+    const c = base();
+    c.set("new.txt", file("n"));
+    const d = base();
+    d.delete("a.txt");
+    d.set("b.txt", file("x"));
+    expect(new Set([h, treeSha256V1(a), treeSha256V1(b), treeSha256V1(c), treeSha256V1(d)]).size).toBe(5);
+    expect(treeSha256V1(new Map([...base()].reverse()))).toBe(h);
+  });
+
+  test("paths sort bytewise, not by locale: an uppercase name comes before a lowercase one and a multi-byte name after ASCII", () => {
+    // Fails on: the sort in treeSha256V1: a locale sort that orders "B" after "a" and gives another hash than the launcher's.
+    const files = new Map<string, TreeEntry>([["a", file("1")], ["B", file("2")], ["é", file("3")]]);
+    const line = (n: string, c: string) => `f - ${createHash("sha256").update(c).digest("hex")} ${n}`;
+    expect(treeSha256V1(files)).toBe(createHash("sha256").update([line("B", "2"), line("a", "1"), line("é", "3")].join("\n")).digest("hex"));
+  });
+});
+
+describe("config", () => {
+  const cfg = (e: unknown) => JSON.stringify({ apply: { stateDir: "/state.test", extensions: e } });
+  test("apply.extensions[pi-pin]: pins required with file and key; review defaults true; afterWrite an argv; unknown keys refused", () => {
+    // Fails on: the pi-pin block in parseApplyConfig: the key refused as unknown or its values unchecked.
+    const ok = parseApplyConfig(cfg({ "pi-pin": { pins: [{ file: "~/launcher/pins.json", key: "pi.package", name: "example-ext" }], afterWrite: ["/bin.test/apply", "--now"] } }), "hosta").extensions;
+    expect(ok).toEqual({ "pi-pin": { pins: [{ file: "~/launcher/pins.json", key: "pi.package", name: "example-ext" }], review: true, afterWrite: ["/bin.test/apply", "--now"] } });
+    expect(parseApplyConfig(cfg({ "pi-pin": { pins: [{ file: "/abs/p.json", key: "k" }], review: false } }), "hosta").extensions).toEqual({ "pi-pin": { pins: [{ file: "/abs/p.json", key: "k" }], review: false } });
+    expect(() => parseApplyConfig(cfg({ "pi-pin": {} }), "hosta")).toThrow("apply.extensions.pi-pin.pins is required");
+    expect(() => parseApplyConfig(cfg({ "pi-pin": { pins: [{ file: "rel.json", key: "k" }] } }), "hosta")).toThrow("apply.extensions.pi-pin.pins[0].file must be an absolute path or start with ~/");
+    expect(() => parseApplyConfig(cfg({ "pi-pin": { pins: [{ file: "/a.json" }] } }), "hosta")).toThrow("apply.extensions.pi-pin.pins[0].key is required");
+    expect(() => parseApplyConfig(cfg({ "pi-pin": { pins: [{ file: "/a.json", key: "k", extra: 1 }] } }), "hosta")).toThrow("apply.extensions.pi-pin.pins[0]: unknown key extra");
+    expect(() => parseApplyConfig(cfg({ "pi-pin": { pins: [{ file: "/a.json", key: "k" }], afterWrite: [] } }), "hosta")).toThrow("apply.extensions.pi-pin.afterWrite must be a non-empty list of strings");
+    expect(() => parseApplyConfig(cfg({ "pi-pin": { pins: [{ file: "/a.json", key: "k" }], nope: 1 } }), "hosta")).toThrow("apply.extensions.pi-pin: unknown key nope");
+  });
+});
