@@ -175,6 +175,17 @@ describe("parseApplyConfig", () => {
     expect(parseApplyConfig(cfg({ stateDir: "/state.test", staleKegUnlisted: "kickstart" }), "hosta").staleKegUnlisted).toBe("kickstart");
     expect(parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta").staleKegUnlisted).toBe("kickstart");
   });
+  test("cruftBackupPrefixes: absent is undefined; a list of file name prefixes; a path or an empty entry is refused", () => {
+    // Fails on: config.ts reading cruftBackupPrefixes (the key missing from KEYS or from the returned config) and the name check.
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta").cruftBackupPrefixes).toBeUndefined();
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test", cruftBackupPrefixes: ["tool-a.pre-", "tool-b.stale-"] }), "hosta").cruftBackupPrefixes).toEqual(["tool-a.pre-", "tool-b.stale-"]);
+    expect(() => parseApplyConfig(cfg({ stateDir: "/state.test", cruftBackupPrefixes: ["a/b"] }), "hosta")).toThrow(/cruftBackupPrefixes/);
+    expect(() => parseApplyConfig(cfg({ stateDir: "/state.test", cruftBackupPrefixes: [""] }), "hosta")).toThrow(/cruftBackupPrefixes/);
+    expect(() => parseApplyConfig(cfg({ stateDir: "/state.test", cruftBackupPrefixes: "tool-a.pre-" }), "hosta")).toThrow();
+    // Fails on: config.ts length / dots-and-dashes refusal (a prefix of "." or "-" or one character would match nearly every file name).
+    for (const bad of [".", "-", "a", "..", ".-.", "---"]) expect(() => parseApplyConfig(cfg({ stateDir: "/state.test", cruftBackupPrefixes: [bad] }), "hosta")).toThrow(/at least 2/);
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test", cruftBackupPrefixes: ["a-", ".b"] }), "hosta").cruftBackupPrefixes).toEqual(["a-", ".b"]);
+  });
   test("staleOwners: off by default; a list of label globs with an optional probe argv and health URL", () => {
     expect(parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta").staleOwners).toBeUndefined();
     const c = parseApplyConfig(cfg({ stateDir: "/state.test", staleOwners: [{ match: "org.example.*" }, { match: "org.example.svc", probe: ["/opt/svc.test/idle", "--quiet"], health: "http://127.0.0.1:8080/health" }] }), "hosta");

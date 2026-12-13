@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { realFs } from "../src/apply/fs.ts";
 import { parseApplyConfig } from "../src/apply/config.ts";
-import { cruftCount, cruftLines, launchScript, plistLaunch, safeName, sourceProblem } from "../src/host/cruft.ts";
+import { CRUFT_BACKUP_PREFIXES, cruftCount, cruftLines, launchScript, plistLaunch, safeName, sourceProblem } from "../src/host/cruft.ts";
 import { parseHostCommand } from "../src/host/cli.ts";
 
 /** The real path of a file: the system interpreter dirs answer with the path itself, so no fixture depends on what the host links /bin/sh, /bin/bash or /usr/bin/env to (dash on Linux, a real binary on macOS). Everything else is the real lookup. */
@@ -42,10 +42,22 @@ describe("cruft count", () => {
     const c = await cruftCount({ fs: fs({}, {}, [{ path: "/r/pins.json", text }]), configDir: "/cfg", pinRoots: ["/r"], ownerlessConfigValues: ["config caskExclude zoom"] });
     expect(c.pins).toEqual(["config caskExclude zoom", "/r/pins.json: brew a", "/r/pins.json: brew c"]);
   });
-  test("only the fixed backup patterns count, in the config directory", async () => {
-    const names = ["config.json", "config.json.bak-1", "config.json.pre-oq4e", "config.json.pre-oq4e.x", "config.json.bak-pre-staleowners", "oharness.pre-9", "ilane.stale-2", "renovate", "renovate-token", "config.json.pre-other"];
+  test("only the fixed backup pattern counts, in the config directory", async () => {
+    // Fails on: cruft.ts CRUFT_BACKUP_PREFIXES, a prefix dropped from or added to the fixed list (a one-off tag such as config.json.pre-x1 counts only when the host's config names it).
+    const names = ["config.json", "config.json.bak-1", "config.json.bak-pre-staleowners", "config.json.pre-x1", "config.json.pre-x1.x", "tool-a.pre-9", "tool-b.stale-2", "renovate", "renovate-token", "config.json.pre-other"];
     const c = await cruftCount({ fs: fs({}, { "/cfg": names }), configDir: "/cfg/", pinRoots: [], ownerlessConfigValues: [] });
-    expect(c.backups).toEqual(["/cfg/config.json.bak-1", "/cfg/config.json.bak-pre-staleowners", "/cfg/config.json.pre-oq4e", "/cfg/config.json.pre-oq4e.x", "/cfg/ilane.stale-2", "/cfg/oharness.pre-9"]);
+    expect(c.backups).toEqual(["/cfg/config.json.bak-1", "/cfg/config.json.bak-pre-staleowners"]);
+    // The fixed list is the one pattern; a one-off tag of some host's own is config, never code.
+    expect([...CRUFT_BACKUP_PREFIXES]).toEqual(["config.json.bak-"]);
+  });
+  test("the backup prefixes a host's config names count beside the fixed one", async () => {
+    // Fails on: cruftCount ignoring backupPrefixes (cruft.ts, the filter that builds `backups`).
+    const names = ["config.json.bak-1", "config.json.pre-x1", "config.json.pre-x1.x", "tool-a.pre-9", "tool-b.stale-2", "tool-a.other", "x.tool-a.pre-1", "renovate"];
+    const c = await cruftCount({ fs: fs({}, { "/cfg": names }), configDir: "/cfg", pinRoots: [], ownerlessConfigValues: [], backupPrefixes: ["config.json.pre-x1", "tool-a.pre-", "tool-b.stale-"] });
+    expect(c.backups).toEqual(["/cfg/config.json.bak-1", "/cfg/config.json.pre-x1", "/cfg/config.json.pre-x1.x", "/cfg/tool-a.pre-9", "/cfg/tool-b.stale-2"]);
+    // An empty list adds nothing.
+    const none = await cruftCount({ fs: fs({}, { "/cfg": names }), configDir: "/cfg", pinRoots: [], ownerlessConfigValues: [], backupPrefixes: [] });
+    expect(none.backups).toEqual(["/cfg/config.json.bak-1"]);
   });
   test("a wrapper is adopted only in the adopted-scripts directory with an owner line; a binary is not counted", async () => {
     const A = "/h/Library/LaunchAgents";
@@ -1176,6 +1188,6 @@ describe("cruft count follow-ups (OUP-370)", () => {
       expect({ name, n: await stub("/hm/x", prog, "/hm/x/scripts", { argv: [prog, "/hm/x/scripts/own.sh"], head: binHead(prog) }) }).toEqual({ name, n: 1 });
     }
     // A name that only contains one of them is still a binary to skip.
-    expect(await stub("/hm/x", "/usr/bin/atlas", "/hm/x/scripts", { argv: ["/usr/bin/atlas", "/hm/x/scripts/own.sh"], head: binHead("/usr/bin/atlas") })).toBe(0);
+    expect(await stub("/hm/x", "/usr/bin/atool", "/hm/x/scripts", { argv: ["/usr/bin/atool", "/hm/x/scripts/own.sh"], head: binHead("/usr/bin/atool") })).toBe(0);
   });
 });

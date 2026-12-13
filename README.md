@@ -383,6 +383,8 @@ A HEAD install and a source-built Type B package (except for an `upstreamTaps` t
 
 The Gatekeeper one-offs exit 1 when nothing was released or restored. They log to `gatekeeper-<log file name>`, never the dated log.
 
+`oupdate host --cruft-count` is a read-only count of ownerless pins, backup files in the config directory and unadopted wrappers; it prints the count and writes nothing. It counts files starting with `config.json.bak-` as backups. `cruftBackupPrefixes` adds file name prefixes of other tools' backups (letters, digits, `.`, `_`, `-`), for example `"cruftBackupPrefixes": ["config.json.pre-x1", "mytool.pre-", "othertool.stale-"]`; the default adds none. `adoptedScriptsDir` names the directory whose scripts count as adopted wrappers (default `~/scripts`).
+
 ### Firewall allow (macOS)
 
 The macOS application firewall blocks an app that accepts incoming connections unless the app is allowed, and an entry is keyed by the binary's path. A Homebrew formula that is ad-hoc signed gets a new keg path on every upgrade, so each upgrade needs the new path allowed again. `apply.firewallAllow` lists the apps to keep allowed; it is `[]` (the step is off) by default and has no effect off macOS.

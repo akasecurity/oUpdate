@@ -1,7 +1,7 @@
 // OUP-302 phase 1a: the pre-flight of a host run, REPORT ONLY. It reads the disk free on the brew prefix
 // and probes the two hosts a run needs (npm registry, formulae.brew.sh); it says what it would refuse and
 // refuses nothing. Only a dry run calls it (run.ts): a threshold that stops a real run is a new live-path
-// gate, and needs numbers from these reports first (ATLAS-4626 thread, OUP-302).
+// gate, and needs numbers from these reports first (OUP-302).
 
 import type { ApplyConfig } from "./config.ts";
 import type { Exec } from "./exec.ts";

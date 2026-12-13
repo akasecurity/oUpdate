@@ -195,4 +195,15 @@ describe("host --cruft-count and the policy file (OUP-349)", () => {
     await cruftMain({ mode: "cruft", config: c.config, host: "hosta" }, { fs, out: (l) => out.push(l) });
     expect(out).toEqual(["cruft: pins 0 ownerless, backups 0, wrappers 1 unadopted (this host only)", `  wrapper: ${A}/out.plist runs /opt/other/out.sh`]);
   });
+  test("the config's cruftBackupPrefixes reach the backup count", async () => {
+    // Fails on: cruftMain (host/cli.ts) not passing cfg.cruftBackupPrefixes to cruftCount.
+    const c = host({ cruftBackupPrefixes: ["tool-a.pre-"] });
+    writeFileSync(join(c.dir, "tool-a.pre-1"), "{}");
+    writeFileSync(join(c.dir, "tool-b.stale-1"), "{}");
+    const out: string[] = [];
+    const fs = { ...fakeHost().fs, listDir: async (d: string) => (d === c.dir ? readdirSync(d) : []) };
+    await cruftMain({ mode: "cruft", config: c.config, host: "hosta" }, { fs, out: (l) => out.push(l) });
+    expect(out).toContain(`  backup: ${c.dir}/tool-a.pre-1`);
+    expect(out.some((l) => l.includes("tool-b.stale-1"))).toBe(false);
+  });
 });

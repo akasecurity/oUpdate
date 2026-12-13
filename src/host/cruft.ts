@@ -20,8 +20,8 @@
 import { resolve } from "node:path";
 import { PLIST_MAX_BYTES, type ApplyFs } from "../apply/fs.ts";
 
-/** The fixed backup name prefixes (each pattern is `<prefix>*`, the rest may be empty). */
-export const CRUFT_BACKUP_PREFIXES = ["config.json.bak-", "config.json.pre-oq4e", "oharness.pre-", "ilane.stale-"] as const;
+/** The fixed backup name prefixes (each pattern is `<prefix>*`, the rest may be empty). A host's config adds its own tools' prefixes (cruftBackupPrefixes). */
+export const CRUFT_BACKUP_PREFIXES = ["config.json.bak-"] as const;
 /** Interpreters shapes (b) and (c) accept, by basename (versioned names such as python3.12 included). */
 const INTERPRETER = /^(?:python3?|ruby|perl|node|bun|bash|zsh|sh)(?:[0-9]+(?:\.[0-9]+)*)?$/;
 /** Programs that run another file or command (shells and launchers the interpreter list lacks): never a binary to skip, by basename (any case), also of the path the program resolves to. A binary with arguments that is not on this list is still skipped. */
@@ -439,13 +439,14 @@ async function badInterpreter(fs: CruftFs, wordList: Word[], dirList: string[] =
   return false;
 }
 
-export async function cruftCount(a: { fs: CruftFs; configDir: string; pinRoots: string[]; ownerlessConfigValues: string[]; adoptedScriptsDir?: string }): Promise<Cruft> {
+export async function cruftCount(a: { fs: CruftFs; configDir: string; pinRoots: string[]; ownerlessConfigValues: string[]; adoptedScriptsDir?: string; backupPrefixes?: readonly string[] }): Promise<Cruft> {
   const { fs } = a;
   const pins = [...a.ownerlessConfigValues];
   for (const f of fs.pinFiles(a.pinRoots)) if (f.text !== undefined) pins.push(...ownerlessPins(f.path, f.text));
 
   const dir = a.configDir.replace(/\/+$/, "") || "/";
-  const backups = (await fs.listDir(dir)).filter((n) => CRUFT_BACKUP_PREFIXES.some((p) => n.startsWith(p))).sort().map((n) => `${dir}/${n}`);
+  const prefixes = [...CRUFT_BACKUP_PREFIXES, ...(a.backupPrefixes ?? [])];
+  const backups = (await fs.listDir(dir)).filter((n) => prefixes.some((p) => n.startsWith(p))).sort().map((n) => `${dir}/${n}`);
 
   const wrappers: string[] = [];
   const home = fs.home.replace(/\/+$/, "");
