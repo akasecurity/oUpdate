@@ -111,6 +111,7 @@ function world(o: { text?: string; latest?: string; dryRun?: boolean; review?: b
       if (o.changeOnSecondRead && p === FILE && (reads.get(p) ?? 0) > 1) return pinFile(OLD_PIN, 2);
       return files.get(p);
     },
+    readState: async (p) => files.get(p),
     listDir: async (d) => [...new Set([...files.keys()].filter((k) => k.startsWith(`${d}/`)).map((k) => k.slice(d.length + 1).split("/")[0]!))],
     ...(o.alive ? { alive: o.alive } : {}),
     realpath: async (p) => (o.linkTo && p === FILE ? o.linkTo : p),

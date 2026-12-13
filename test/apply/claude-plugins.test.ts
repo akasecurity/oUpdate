@@ -69,6 +69,7 @@ function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Re
   const env: PluginEnv = {
     x, claude: "claude", home: HOME, stateDir: STATE, dryRun: !!o.dryRun, stopping: () => false, host: "hosta", log,
     readText: async (p) => files.get(p),
+    readState: async (p) => files.get(p),
     realpath: async (p) => o.real?.[p] ?? p,
     writeText: async (p, t) => void files.set(p, t),
     readTree: async (d, side) => (sides.push(`${side ?? "candidate"} ${d}`), trees.has(d) ? { ok: true, files: trees.get(d)! } : o.readTree ? o.readTree(d) : { ok: false, why: "missing" }),

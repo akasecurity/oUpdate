@@ -36,7 +36,7 @@ export interface LaneEnv {
   notify: (text: string) => Promise<void>;
   host: string;
   log: string[];
-  /** A strict read: undefined only for a file that does not exist; any other failure throws (readText cannot tell the two apart). A lane with files to keep before an update needs it: without it the update is not started. */
+  /** A strict read: undefined only for a file that does not exist; any other failure throws (readText cannot tell the two apart). Required: a lane without it checks nothing (its verdict store and the files it keeps could be read as missing and written over). */
   readState?: (path: string) => Promise<string | undefined>;
   /** The entries of a directory; undefined when it cannot be read. Only a root with a trailing "*" needs it. */
   listDir?: (path: string) => Promise<string[] | undefined>;
@@ -300,14 +300,15 @@ interface VerdictEntry {
 }
 const MAX_VERDICTS = 500;
 
-function readVerdicts(text: string | undefined): VerdictEntry[] {
-  if (!text) return [];
+/** The entries of a verdict store (one that does not hold a list is undefined); a missing store is empty. */
+function readVerdicts(text: string | undefined): VerdictEntry[] | undefined {
+  if (text === undefined) return [];
   try {
     const j = JSON.parse(text);
-    if (!Array.isArray(j?.entries)) return [];
+    if (!Array.isArray(j?.entries)) return undefined;
     return j.entries.filter((e: any) => e && typeof e.id === "string" && typeof e.sha256 === "string" && (e.verdict === "APPROVE" || e.verdict === "FLAG") && typeof e.at === "string").slice(-MAX_VERDICTS);
   } catch {
-    return [];
+    return undefined;
   }
 }
 
@@ -349,7 +350,25 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
   const verdictsFile = join(env.stateDir, adapter.verdictFile);
   const stageRoot = join(env.stateDir, adapter.stageDir);
   const waivers = await loadWaivers();
-  const verdicts = readVerdicts(await env.readText(verdictsFile).catch(() => undefined));
+  // The store holds the FLAGs that keep a mismatched candidate from being tried again, and the next write replaces it: a store that cannot be
+  // read whole (unreadable, corrupt, or no strict read to tell it from a missing one) checks nothing and is never written over.
+  const storeName = basename(verdictsFile);
+  const refuse = (why: string): LaneResult => {
+    res.rows.push(`${storeName}: FAILED (${storeName} ${why}; nothing was checked or written)`);
+    res.failed.push(`${adapter.kind}:verdicts`);
+    res.complete = false;
+    return res;
+  };
+  if (!env.readState) return refuse("cannot be read safely: this fs has no strict read");
+  let storeText: string | undefined;
+  try {
+    storeText = await env.readState(verdictsFile);
+  } catch (e) {
+    return refuse(`cannot be read (${partText(e instanceof Error ? e.message : String(e))}); fix it or remove it by hand`);
+  }
+  const readList = readVerdicts(storeText);
+  if (!readList) return refuse("is not a verdict list; fix it or remove it by hand");
+  const verdicts: VerdictEntry[] = readList;
   let verdictsDirty = false;
 
   env.log.push("", `--- ${adapter.title} ---`);
@@ -533,13 +552,8 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
       const alsoPrev = new Map<string, string>();
       const alsoAbsent: string[] = [];
       if (reviewed) {
-        const alsoFiles = adapter.alsoRecord?.(dir) ?? [];
-        // readText cannot tell an unreadable file from a missing one (the rollback would delete it): without a strict read nothing is started.
-        if (alsoFiles.length && !env.readState) {
-          fail(p.id, `${p.id} FAILED (could not keep ${basename(alsoFiles[0]!)} before the update: this fs has no strict read)`);
-          return undefined;
-        }
-        for (const f of alsoFiles) {
+        // A strict read (the lane refuses to start without one): an unreadable file is not an absent one, which the rollback would delete.
+        for (const f of adapter.alsoRecord?.(dir) ?? []) {
           // A file that cannot be read is not a file that is absent: the rollback would delete it. Not started.
           let t: string | undefined;
           try {
