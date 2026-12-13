@@ -15,7 +15,7 @@ const HOME = "/home.test";
 const ROOT = `${HOME}/.pi/agent`;
 const NM = `${ROOT}/npm/node_modules`;
 const STATE = "/state.test";
-const STAGE = `${STATE}/pi-package-stage/agent-pi-web-access`;
+const STAGE = `${STATE}/pi-package-stage/agent-example-pi-ext`;
 const SETTINGS = `${ROOT}/settings.json`;
 const enc = (s: string) => new TextEncoder().encode(s);
 const file = (v: string, mode = 0o644): TreeEntry => ({ kind: "file", mode, bytes: enc(v) });
@@ -26,16 +26,16 @@ const settings = (packages: unknown[]) => JSON.stringify({ theme: "dark", packag
 const REG = "https://registry.npmjs.org";
 /** The hidden lockfile npm keeps in node_modules: every package with where it was resolved from. */
 const lock = (packages: Record<string, Record<string, unknown>>) => JSON.stringify({ name: "npm", lockfileVersion: 3, packages: { "": {}, ...packages } });
-const goodLock = (v: string, d: string) => lock({ "node_modules/pi-web-access": { version: v, resolved: `${REG}/pi-web-access/-/pi-web-access-${v}.tgz` }, "node_modules/dep": { version: d, resolved: `${REG}/dep/-/dep-${d}.tgz` } });
-const OLD = () => tree({ ".package-lock.json": goodLock("0.48.0", "1.0.0"), "pi-web-access/package.json": pkg("pi-web-access", "0.48.0"), "pi-web-access/index.js": "old", "dep/package.json": pkg("dep", "1.0.0"), "dep/index.js": "dep-old" });
-const NEW = () => tree({ ".package-lock.json": goodLock("0.49.0", "1.0.1"), "pi-web-access/package.json": pkg("pi-web-access", "0.49.0"), "pi-web-access/index.js": "new", "dep/package.json": pkg("dep", "1.0.1"), "dep/index.js": "dep-new" });
+const goodLock = (v: string, d: string) => lock({ "node_modules/example-pi-ext": { version: v, resolved: `${REG}/example-pi-ext/-/example-pi-ext-${v}.tgz` }, "node_modules/dep": { version: d, resolved: `${REG}/dep/-/dep-${d}.tgz` } });
+const OLD = () => tree({ ".package-lock.json": goodLock("0.48.0", "1.0.0"), "example-pi-ext/package.json": pkg("example-pi-ext", "0.48.0"), "example-pi-ext/index.js": "old", "dep/package.json": pkg("dep", "1.0.0"), "dep/index.js": "dep-old" });
+const NEW = () => tree({ ".package-lock.json": goodLock("0.49.0", "1.0.1"), "example-pi-ext/package.json": pkg("example-pi-ext", "0.49.0"), "example-pi-ext/index.js": "new", "dep/package.json": pkg("dep", "1.0.1"), "dep/index.js": "dep-new" });
 const STAGE_LOCK = '{"lockfileVersion":3,"staged":true}';
 
 function world(o: { entries?: unknown[]; latest?: Record<string, string>; dryRun?: boolean; review?: boolean; verdict?: { approved: boolean; reason?: string }; candidate?: Map<string, TreeEntry>; landed?: Map<string, TreeEntry>; installed?: Map<string, TreeEntry>; roots?: string[]; dirs?: Record<string, string[]>; tarball?: string; files?: Record<string, string>; piRc?: number; settingsAfter?: string; real?: Record<string, string>; stagedVersion?: string }) {
   const files = new Map<string, string>(Object.entries({
-    [SETTINGS]: settings(o.entries ?? ["npm:pi-web-access@0.48.0"]),
+    [SETTINGS]: settings(o.entries ?? ["npm:example-pi-ext@0.48.0"]),
     [`${NM}/bare-ext/package.json`]: pkg("bare-ext", "1.0.0"),
-    [`${ROOT}/npm/package.json`]: '{"dependencies":{"pi-web-access":"0.48.0"}}',
+    [`${ROOT}/npm/package.json`]: '{"dependencies":{"example-pi-ext":"0.48.0"}}',
     ...(o.files ?? {}),
   }));
   const trees = new Map<string, Map<string, TreeEntry>>([[NM, o.installed ?? OLD()]]);
@@ -52,22 +52,22 @@ function world(o: { entries?: unknown[]; latest?: Record<string, string>; dryRun
     cwds.push((eo as { cwd?: string } | undefined)?.cwd);
     envs.push(eo?.env);
     const view = line.match(/^npm view (?:-- )?(\S+) version$/);
-    if (view) return { rc: 0, out: `${(o.latest ?? { "pi-web-access": "0.49.0", "bare-ext": "1.0.0" })[view[1]!] ?? "1.0.0"}\n`, err: "" };
-    if (/^npm view (?:-- )?\S+@\S+ dist\.tarball$/.test(line)) return { rc: 0, out: `${o.tarball ?? "https://registry.npmjs.org/pi-web-access/-/pi-web-access-0.49.0.tgz"}\n`, err: "" };
+    if (view) return { rc: 0, out: `${(o.latest ?? { "example-pi-ext": "0.49.0", "bare-ext": "1.0.0" })[view[1]!] ?? "1.0.0"}\n`, err: "" };
+    if (/^npm view (?:-- )?\S+@\S+ dist\.tarball$/.test(line)) return { rc: 0, out: `${o.tarball ?? "https://registry.npmjs.org/example-pi-ext/-/example-pi-ext-0.49.0.tgz"}\n`, err: "" };
     if (line.startsWith("npm install ")) {
       trees.set(`${STAGE}/node_modules`, o.candidate ?? NEW());
-      files.set(`${STAGE}/node_modules/pi-web-access/package.json`, pkg("pi-web-access", o.stagedVersion ?? "0.49.0"));
+      files.set(`${STAGE}/node_modules/example-pi-ext/package.json`, pkg("example-pi-ext", o.stagedVersion ?? "0.49.0"));
       files.set(`${STAGE}/package-lock.json`, STAGE_LOCK);
-      files.set(`${STAGE}/package.json`, '{"dependencies":{"pi-web-access":"^0.49.0"}}');
+      files.set(`${STAGE}/package.json`, '{"dependencies":{"example-pi-ext":"^0.49.0"}}');
       return { rc: 0, out: "", err: "" };
     }
     if (line.startsWith("pi install ") || line.startsWith("pi update ")) {
       piSaw.push({ lock: files.get(`${ROOT}/npm/package-lock.json`), pkgJson: files.get(`${ROOT}/npm/package.json`) });
       if (o.piRc === undefined || o.piRc === 0) {
         trees.set(NM, o.landed ?? o.candidate ?? NEW());
-        files.set(SETTINGS, o.settingsAfter ?? settings(["npm:pi-web-access@0.49.0"]));
-        files.set(`${NM}/pi-web-access/package.json`, pkg("pi-web-access", "0.49.0"));
-        files.set(`${ROOT}/npm/package.json`, '{"dependencies":{"pi-web-access":"0.49.0"}}');
+        files.set(SETTINGS, o.settingsAfter ?? settings(["npm:example-pi-ext@0.49.0"]));
+        files.set(`${NM}/example-pi-ext/package.json`, pkg("example-pi-ext", "0.49.0"));
+        files.set(`${ROOT}/npm/package.json`, '{"dependencies":{"example-pi-ext":"0.49.0"}}');
       }
       return { rc: o.piRc ?? 0, out: "ok\n", err: "" };
     }
@@ -92,17 +92,17 @@ function world(o: { entries?: unknown[]; latest?: Record<string, string>; dryRun
 describe("report", () => {
   test("a pinned and a bare npm entry are compared with the registry; other entries are left alone; a newer one is a freshness entry", async () => {
     // Fails on: the `match` regex of the pi spec (pi.ts): the npm entries not read, or a local path read as a package.
-    const w = world({ dryRun: true, entries: ["npm:pi-web-access@0.48.0", "npm:bare-ext", "./local/ext", "git:example.test/x.git"] });
+    const w = world({ dryRun: true, entries: ["npm:example-pi-ext@0.48.0", "npm:bare-ext", "./local/ext", "git:example.test/x.git"] });
     const r = await w.go();
-    expect(r.rows).toEqual(["agent: 1 current; pi-web-access 0.48.0 -> 0.49.0 behind (dry run)"]);
-    expect(r.seen).toEqual([{ kind: "pi-package", name: "agent:pi-web-access", from: "0.48.0", to: "0.49.0" }]);
+    expect(r.rows).toEqual(["agent: 1 current; example-pi-ext 0.48.0 -> 0.49.0 behind (dry run)"]);
+    expect(r.seen).toEqual([{ kind: "pi-package", name: "agent:example-pi-ext", from: "0.48.0", to: "0.49.0" }]);
     expect(r.complete).toBe(true);
     expect(w.calls.filter((c) => c.startsWith("pi ") || c.startsWith("npm install"))).toEqual([]);
   });
 
   test("a registry that is older than the installed version is current, never behind", async () => {
     // Fails on: the version order check in the npm source: a downgrade offered as an update.
-    const w = world({ dryRun: true, latest: { "pi-web-access": "0.47.0" } });
+    const w = world({ dryRun: true, latest: { "example-pi-ext": "0.47.0" } });
     const r = await w.go();
     expect(r.rows).toEqual(["agent: 1 current"]);
     expect(r.seen).toEqual([]);
@@ -124,10 +124,10 @@ describe("report", () => {
 
   test("a tarball from another origin than the registry is a FAILED part", async () => {
     // Fails on: the dist.tarball origin check of the npm source: a package fetched from elsewhere accepted.
-    const w = world({ tarball: "https://elsewhere.test/pi-web-access-0.49.0.tgz" });
+    const w = world({ tarball: "https://elsewhere.test/example-pi-ext-0.49.0.tgz" });
     const r = await w.go();
-    expect(r.failed).toEqual(["pi-package:agent:pi-web-access"]);
-    expect(r.rows[0]).toContain("pi-web-access FAILED (tarball is not from the registry");
+    expect(r.failed).toEqual(["pi-package:agent:example-pi-ext"]);
+    expect(r.rows[0]).toContain("example-pi-ext FAILED (tarball is not from the registry");
     expect(w.calls.filter((c) => c.startsWith("pi ") || c.startsWith("npm install"))).toEqual([]);
   });
 
@@ -148,36 +148,36 @@ describe("apply", () => {
     const w = world({});
     const r = await w.go();
     expect(w.calls).toContain(`cp -Rp -- ${ROOT}/npm/. ${STAGE}`);
-    expect(w.calls).toContain(`npm install --prefix ${STAGE} --ignore-scripts --legacy-peer-deps --no-audit --no-fund -- pi-web-access@0.49.0`);
+    expect(w.calls).toContain(`npm install --prefix ${STAGE} --ignore-scripts --legacy-peer-deps --no-audit --no-fund -- example-pi-ext@0.49.0`);
     // Fails on: the diff of the staged node_modules against the installed one: a dependency change left out of the review.
     expect(w.reviews).toHaveLength(1);
     expect(w.reviews[0]).toContain("=== dep/index.js (status: modified) ===");
-    expect(w.reviews[0]).toContain("=== pi-web-access/index.js (status: modified) ===");
+    expect(w.reviews[0]).toContain("=== example-pi-ext/index.js (status: modified) ===");
     // Fails on: the pinned update argv of the spec: `pi update` skips a pinned entry, so the version never moves.
-    expect(w.calls).toContain("pi install npm:pi-web-access@0.49.0");
-    expect(w.envs[w.calls.indexOf("pi install npm:pi-web-access@0.49.0")]).toMatchObject({ PI_CODING_AGENT_DIR: ROOT });
+    expect(w.calls).toContain("pi install npm:example-pi-ext@0.49.0");
+    expect(w.envs[w.calls.indexOf("pi install npm:example-pi-ext@0.49.0")]).toMatchObject({ PI_CODING_AGENT_DIR: ROOT });
     // Fails on: cwd on the update command: pi ran in the lane's own cwd and read a project's .pi.
-    expect(w.cwds[w.calls.indexOf("pi install npm:pi-web-access@0.49.0")]).toBe(ROOT);
-    expect(r.rows).toEqual(["agent: 0 current; pi-web-access 0.48.0 -> 0.49.0 updated; reload needed"]);
-    expect(r.updated).toEqual([{ name: "agent:pi-web-access", from: "0.48.0", to: "0.49.0" }]);
+    expect(w.cwds[w.calls.indexOf("pi install npm:example-pi-ext@0.49.0")]).toBe(ROOT);
+    expect(r.rows).toEqual(["agent: 0 current; example-pi-ext 0.48.0 -> 0.49.0 updated; reload needed"]);
+    expect(r.updated).toEqual([{ name: "agent:example-pi-ext", from: "0.48.0", to: "0.49.0" }]);
     expect(r.failed).toEqual([]);
     expect(w.calls.filter((c) => c.startsWith("rm -rf") && c.includes("pi-package-stage"))).not.toEqual([]);
   });
 
   test("a bare entry is installed at the reviewed exact version, never handed to pi update, and becomes exact", async () => {
     // Fails on: the update argv of the spec: `pi update --extension npm:name` resolves a version nobody reviewed.
-    const w = world({ entries: ["npm:pi-web-access"], files: { [`${NM}/pi-web-access/package.json`]: pkg("pi-web-access", "0.48.0") } });
+    const w = world({ entries: ["npm:example-pi-ext"], files: { [`${NM}/example-pi-ext/package.json`]: pkg("example-pi-ext", "0.48.0") } });
     const r = await w.go();
-    expect(w.calls).toContain("pi install npm:pi-web-access@0.49.0");
+    expect(w.calls).toContain("pi install npm:example-pi-ext@0.49.0");
     expect(w.calls.filter((c) => c.startsWith("pi update"))).toEqual([]);
     expect(r.updated).toHaveLength(1);
   });
 
   test("a range or tag entry is unknown: reported, never updated, the registry not asked", async () => {
     // Fails on: the entry kind check in the spec interpreter: a range or tag handed to the tool's own resolution.
-    const w = world({ entries: ["npm:pi-web-access@^0.48.0", "npm:bare-ext@next", "npm:bare-ext2@latest"] });
+    const w = world({ entries: ["npm:example-pi-ext@^0.48.0", "npm:bare-ext@next", "npm:bare-ext2@latest"] });
     const r = await w.go();
-    expect(r.rows).toEqual(["agent: 0 current; pi-web-access unknown (entry npm:pi-web-access@^0.48.0 is a range or tag, not updated); bare-ext unknown (entry npm:bare-ext@next is a range or tag, not updated); bare-ext2 unknown (entry npm:bare-ext2@latest is a range or tag, not updated)"]);
+    expect(r.rows).toEqual(["agent: 0 current; example-pi-ext unknown (entry npm:example-pi-ext@^0.48.0 is a range or tag, not updated); bare-ext unknown (entry npm:bare-ext@next is a range or tag, not updated); bare-ext2 unknown (entry npm:bare-ext2@latest is a range or tag, not updated)"]);
     expect(w.calls.filter((c) => c.startsWith("npm ") || c.startsWith("pi "))).toEqual([]);
   });
 
@@ -185,7 +185,7 @@ describe("apply", () => {
     // Fails on: prepareUpdate in the spec adapter: pi resolved the tree itself, newer than the one reviewed.
     const w = world({});
     await w.go();
-    expect(w.piSaw).toEqual([{ lock: STAGE_LOCK, pkgJson: '{"dependencies":{"pi-web-access":"^0.49.0"}}' }]);
+    expect(w.piSaw).toEqual([{ lock: STAGE_LOCK, pkgJson: '{"dependencies":{"example-pi-ext":"^0.49.0"}}' }]);
   });
 
   test("a lockfile that cannot be carried over is a FAILED part and pi is never run", async () => {
@@ -195,24 +195,24 @@ describe("apply", () => {
     const orig = w.env.readText;
     w.env.readText = async (p) => (p === `${STAGE}/package-lock.json` ? undefined : orig(p));
     const r = await go();
-    expect(r.failed).toEqual(["pi-package:agent:pi-web-access"]);
-    expect(r.rows[0]).toContain("pi-web-access FAILED (could not carry the reviewed package-lock.json to the npm dir");
+    expect(r.failed).toEqual(["pi-package:agent:example-pi-ext"]);
+    expect(r.rows[0]).toContain("example-pi-ext FAILED (could not carry the reviewed package-lock.json to the npm dir");
     expect(w.calls.filter((c) => c.startsWith("pi "))).toEqual([]);
   });
 
   test("the npm command pi is told to use in settings.json is the one that stages and reads the registry", async () => {
     // Fails on: npmCommand in the spec: the stage ran another npm than the one pi installs with.
     const w = world({});
-    w.files.set(SETTINGS, JSON.stringify({ npmCommand: ["/opt/node.test/bin/npm", "--loglevel=error"], packages: ["npm:pi-web-access@0.48.0"] }));
+    w.files.set(SETTINGS, JSON.stringify({ npmCommand: ["/opt/node.test/bin/npm", "--loglevel=error"], packages: ["npm:example-pi-ext@0.48.0"] }));
     const r = await w.go();
-    expect(w.calls).toContain("/opt/node.test/bin/npm --loglevel=error view -- pi-web-access version");
-    expect(w.calls).toContain(`/opt/node.test/bin/npm --loglevel=error install --prefix ${STAGE} --ignore-scripts --legacy-peer-deps --no-audit --no-fund -- pi-web-access@0.49.0`);
+    expect(w.calls).toContain("/opt/node.test/bin/npm --loglevel=error view -- example-pi-ext version");
+    expect(w.calls).toContain(`/opt/node.test/bin/npm --loglevel=error install --prefix ${STAGE} --ignore-scripts --legacy-peer-deps --no-audit --no-fund -- example-pi-ext@0.49.0`);
     expect(r.updated).toHaveLength(1);
     // pi resolves another package manager's flags itself: not staged with npm's.
     const w2 = world({});
-    w2.files.set(SETTINGS, JSON.stringify({ npmCommand: ["pnpm"], packages: ["npm:pi-web-access@0.48.0"] }));
+    w2.files.set(SETTINGS, JSON.stringify({ npmCommand: ["pnpm"], packages: ["npm:example-pi-ext@0.48.0"] }));
     const r2 = await w2.go();
-    expect(r2.rows[0]).toContain("pi-web-access FAILED (pi uses pnpm, not npm)");
+    expect(r2.rows[0]).toContain("example-pi-ext FAILED (pi uses pnpm, not npm)");
     expect(w2.calls.filter((c) => c.startsWith("pi "))).toEqual([]);
   });
 
@@ -220,8 +220,8 @@ describe("apply", () => {
     // Fails on: the staged version check in stageNpm: a candidate of another version reviewed as the one named.
     const w = world({ stagedVersion: "0.48.9" });
     const r = await w.go();
-    expect(r.failed).toEqual(["pi-package:agent:pi-web-access"]);
-    expect(r.rows[0]).toContain("pi-web-access FAILED (could not stage 0.49.0: staged 0.48.9, expected 0.49.0)");
+    expect(r.failed).toEqual(["pi-package:agent:example-pi-ext"]);
+    expect(r.rows[0]).toContain("example-pi-ext FAILED (could not stage 0.49.0: staged 0.48.9, expected 0.49.0)");
     expect(w.calls.filter((c) => c.startsWith("pi "))).toEqual([]);
   });
 
@@ -232,8 +232,8 @@ describe("apply", () => {
     const w = world({ candidate: cand });
     const r = await w.go();
     expect(w.calls.filter((c) => c.startsWith("pi "))).toEqual([]);
-    expect(r.held).toEqual(["agent:pi-web-access"]);
-    expect(r.rows[0]).toMatch(/pi-web-access 0\.48\.0 -> 0\.49\.0 held \(new or changed install script: dep\/package\.json postinstall: node setup\.js\) waive sha256 [0-9a-f]{64}/);
+    expect(r.held).toEqual(["agent:example-pi-ext"]);
+    expect(r.rows[0]).toMatch(/example-pi-ext 0\.48\.0 -> 0\.49\.0 held \(new or changed install script: dep\/package\.json postinstall: node setup\.js\) waive sha256 [0-9a-f]{64}/);
     expect(w.reviews).toEqual([]);
   });
 
@@ -265,15 +265,15 @@ describe("apply", () => {
     const w = world({ landed });
     // The rollback finds the old tree gone, so it copies the snapshot back.
     const r = await w.go();
-    expect(r.failed).toEqual(["pi-package:agent:pi-web-access"]);
-    expect(r.rows[0]).toContain("pi-web-access FAILED (installed files differ from the reviewed candidate");
+    expect(r.failed).toEqual(["pi-package:agent:example-pi-ext"]);
+    expect(r.rows[0]).toContain("example-pi-ext FAILED (installed files differ from the reviewed candidate");
     // settings.json is back to the old entry.
-    expect(JSON.parse(w.files.get(SETTINGS)!).packages).toEqual(["npm:pi-web-access@0.48.0"]);
+    expect(JSON.parse(w.files.get(SETTINGS)!).packages).toEqual(["npm:example-pi-ext@0.48.0"]);
     // The tree is restored from the snapshot taken before the update.
     expect(w.calls).toContain(`rm -rf -- ${NM}`);
     expect(w.calls.some((c) => c.startsWith(`cp -Rp -- ${STAGE}.prev ${NM}`))).toBe(true);
     // Fails on: the alsoRecord restore in the lane's rollback: the npm manifest pi rewrote left at the rejected version.
-    expect(w.files.get(`${ROOT}/npm/package.json`)).toBe('{"dependencies":{"pi-web-access":"0.48.0"}}');
+    expect(w.files.get(`${ROOT}/npm/package.json`)).toBe('{"dependencies":{"example-pi-ext":"0.48.0"}}');
     expect(r.updated).toEqual([]);
   });
 
@@ -281,7 +281,7 @@ describe("apply", () => {
     // Fails on: the review flag check in the lane for a non-Claude adapter.
     const w = world({ review: false });
     const r = await w.go();
-    expect(r.rows).toEqual(["agent: 0 current; pi-web-access 0.48.0 -> 0.49.0 behind (report only)"]);
+    expect(r.rows).toEqual(["agent: 0 current; example-pi-ext 0.48.0 -> 0.49.0 behind (report only)"]);
     expect(w.calls.filter((c) => c.startsWith("pi ") || c.startsWith("npm install"))).toEqual([]);
   });
 
@@ -346,10 +346,10 @@ describe("apply: holds and memory", () => {
 
   test("a name npm would not accept, or one that reads as an option, is unknown and never reaches npm or pi", async () => {
     // Fails on: NAME_OK in the spec interpreter: a name starting with "-" or "." passed on to npm view.
-    const w = world({ entries: ["npm:-evil", "npm:.hidden", "npm:_x", "npm:pi-web-access@0.48.0"], dryRun: true });
+    const w = world({ entries: ["npm:-evil", "npm:.hidden", "npm:_x", "npm:example-pi-ext@0.48.0"], dryRun: true });
     const r = await w.go();
     expect(r.rows[0]).toContain("-evil unknown (unusual name, not handled); .hidden unknown (unusual name, not handled); _x unknown (unusual name, not handled)");
-    expect(w.calls.filter((c) => c.startsWith("npm "))).toEqual(["npm view -- pi-web-access version", "npm view -- pi-web-access@0.49.0 dist.tarball"]);
+    expect(w.calls.filter((c) => c.startsWith("npm "))).toEqual(["npm view -- example-pi-ext version", "npm view -- example-pi-ext@0.49.0 dist.tarball"]);
   });
 
   test("after a rollback the same candidate is not tried again: held with the reason until the registry version changes", async () => {
@@ -358,21 +358,21 @@ describe("apply: holds and memory", () => {
     landed.set("dep/index.js", file("tampered by a script"));
     const w = world({ landed });
     const first = await w.go();
-    expect(first.failed).toEqual(["pi-package:agent:pi-web-access"]);
+    expect(first.failed).toEqual(["pi-package:agent:example-pi-ext"]);
     expect(w.calls.filter((c) => c.startsWith("pi install"))).toHaveLength(1);
     // The next run: same registry version, same candidate.
     const second = await w.go();
     expect(w.calls.filter((c) => c.startsWith("pi install"))).toHaveLength(1);
-    expect(second.held).toEqual(["agent:pi-web-access"]);
+    expect(second.held).toEqual(["agent:example-pi-ext"]);
     expect(second.failed).toEqual([]);
-    expect(second.rows[0]).toMatch(/pi-web-access 0\.48\.0 -> 0\.49\.0 held \(last update did not match the review\) waive sha256 [0-9a-f]{64}/);
+    expect(second.rows[0]).toMatch(/example-pi-ext 0\.48\.0 -> 0\.49\.0 held \(last update did not match the review\) waive sha256 [0-9a-f]{64}/);
     // A new registry version is a new candidate: reviewed and tried again.
     const w3 = world({ landed });
     w3.files.set(`${STATE}/pi-package-verdicts.json`, w.files.get(`${STATE}/pi-package-verdicts.json`)!);
     w3.env.x = (async (argv, eo) => {
       const line = argv.join(" ");
-      if (line === "npm view -- pi-web-access version") return { rc: 0, out: "0.50.0\n", err: "" };
-      if (line === "npm view -- pi-web-access@0.50.0 dist.tarball") return { rc: 0, out: `${REG}/pi-web-access/-/pi-web-access-0.50.0.tgz\n`, err: "" };
+      if (line === "npm view -- example-pi-ext version") return { rc: 0, out: "0.50.0\n", err: "" };
+      if (line === "npm view -- example-pi-ext@0.50.0 dist.tarball") return { rc: 0, out: `${REG}/example-pi-ext/-/example-pi-ext-0.50.0.tgz\n`, err: "" };
       return w.env.x(argv, eo);
     }) as Exec;
     const third = await w3.go();
@@ -411,21 +411,21 @@ describe("apply: holds and memory", () => {
     await w.go();
     expect(w.calls).toContain(`rm -f -- ${ROOT}/npm/package-lock.json`);
     expect(w.calls).not.toContain(`rm -f -- ${ROOT}/npm/package.json`);
-    expect(w.files.get(`${ROOT}/npm/package.json`)).toBe('{"dependencies":{"pi-web-access":"0.48.0"}}');
+    expect(w.files.get(`${ROOT}/npm/package.json`)).toBe('{"dependencies":{"example-pi-ext":"0.48.0"}}');
   });
 
   test("a settings.json npmCommand is never run in a dry run, and only one named npm is accepted", async () => {
     // Fails on: npmCmd in the spec adapter: a command written into settings.json run by a dry run, or any command accepted.
-    const evil = JSON.stringify({ npmCommand: ["/tmp/evil.test/run", "x"], packages: ["npm:pi-web-access@0.48.0"] });
+    const evil = JSON.stringify({ npmCommand: ["/tmp/evil.test/run", "x"], packages: ["npm:example-pi-ext@0.48.0"] });
     const dry = world({ dryRun: true });
     dry.files.set(SETTINGS, evil);
     await dry.go();
     expect(dry.calls.filter((c) => c.includes("evil"))).toEqual([]);
-    expect(dry.calls).toContain("npm view -- pi-web-access version");
+    expect(dry.calls).toContain("npm view -- example-pi-ext version");
     const live = world({});
     live.files.set(SETTINGS, evil);
     const r = await live.go();
-    expect(r.rows[0]).toContain("pi-web-access FAILED (pi uses run, not npm)");
+    expect(r.rows[0]).toContain("example-pi-ext FAILED (pi uses run, not npm)");
     expect(live.calls.filter((c) => c.includes("evil") || c.startsWith("pi "))).toEqual([]);
   });
 
@@ -441,14 +441,14 @@ describe("apply: holds and memory", () => {
       return read(p);
     };
     const r = await w.go();
-    expect(r.rows[0]).toContain("pi-web-access FAILED (could not keep package-lock.json before the update)");
+    expect(r.rows[0]).toContain("example-pi-ext FAILED (could not keep package-lock.json before the update)");
     expect(w.calls.filter((c) => c.startsWith("pi ") || c.startsWith("rm -f"))).toEqual([]);
   });
 
   test("a verdict store that cannot be read, or is no verdict list, fails the lane: nothing is checked and the store is never written over", async () => {
     // Fails on: the verdict store read in extensionLane (lane.ts): an unreadable store read as empty and replaced by the next write, losing a stored FLAG.
     const VER = `${STATE}/pi-package-verdicts.json`;
-    const flag = JSON.stringify({ entries: [{ id: "pi-web-access", sha256: "a".repeat(64), verdict: "FLAG", reason: "last update did not match the review", at: "2026-01-01T00:00:00.000Z" }] });
+    const flag = JSON.stringify({ entries: [{ id: "example-pi-ext", sha256: "a".repeat(64), verdict: "FLAG", reason: "last update did not match the review", at: "2026-01-01T00:00:00.000Z" }] });
     for (const [state, say] of [["EACCES", "pi-package-verdicts.json cannot be read (EACCES: permission denied)"], ["{not json", "pi-package-verdicts.json is not a verdict list"], ['{"entries":"none"}', "pi-package-verdicts.json is not a verdict list"]] as const) {
       // As the real fs: readFile cannot tell an unreadable file from a missing one (undefined); readState throws on anything but a missing file.
       const w = world({ files: { [VER]: flag } });
@@ -536,7 +536,7 @@ describe("apply: holds and memory", () => {
     w.env.x = async (argv, eo) => (argv[0] === "rm" && argv[1] === "-f" ? { rc: 1, out: "", err: "rm: busy" } : x(argv, eo));
     const r = await w.go();
     expect(r.rows[0]).toContain(`${ROOT}/npm/package-lock.json could not be removed (rm rc=1): remove it by hand`);
-    expect(w.log).toContain(`  pi-web-access: ${ROOT}/npm/package-lock.json could not be removed (rm rc=1)`);
+    expect(w.log).toContain(`  example-pi-ext: ${ROOT}/npm/package-lock.json could not be removed (rm rc=1)`);
   });
 
   test("originHold: a bundled copy inside a registry package's own node_modules has no resolved source and does not hold; nothing else without one does", () => {
@@ -560,9 +560,9 @@ describe("apply: holds and memory", () => {
     landed.set("dep/index.js", file("tampered by a script"));
     const w = world({ landed, real: { [NM]: "/elsewhere.test/modules" } });
     const r = await w.go();
-    expect(r.failed).toEqual(["pi-package:agent:pi-web-access"]);
+    expect(r.failed).toEqual(["pi-package:agent:example-pi-ext"]);
     expect(w.calls).not.toContain(`rm -rf -- ${NM}`);
-    expect(w.calls).toContain("pi remove npm:pi-web-access@0.48.0");
+    expect(w.calls).toContain("pi remove npm:example-pi-ext@0.48.0");
   });
 });
 
@@ -580,7 +580,7 @@ describe("config and ecosystems", () => {
 
   test("a waiver for the pi-package eco parses", () => {
     // Fails on: the eco list in waiver.ts: a Pi waiver refused as an unknown ecosystem.
-    const text = JSON.stringify([{ eco: "pi-package", name: "pi-web-access", version: "0.49.0", sha256: "a".repeat(64), reason: "r", who: "w", at: "2026-01-01T00:00:00Z" }]);
+    const text = JSON.stringify([{ eco: "pi-package", name: "example-pi-ext", version: "0.49.0", sha256: "a".repeat(64), reason: "r", who: "w", at: "2026-01-01T00:00:00Z" }]);
     expect(parseWaiverList(text, "waivers.json")).toHaveLength(1);
   });
 
