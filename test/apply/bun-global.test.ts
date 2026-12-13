@@ -3,6 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import type { Exec } from "../../src/apply/exec.ts";
 import { bunGlobalSection, parseBunLs, type BunGlobalOptions } from "../../src/apply/bun-global.ts";
+import type { NpmRun } from "../../src/apply/npm.ts";
 import { applyHost } from "../../src/apply/run.ts";
 import { fakeHost, fakeTypeB, testConfig } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
@@ -12,7 +13,7 @@ const DIR = "/home.test/.bun/install/global";
 const PKG = JSON.stringify({ dependencies: { "@example/cli": "^0.166.0", plain: "^1.0.0" } });
 const LS = (cli = "0.166.0", plain = "1.0.0") => `${DIR} node_modules (5 installed)\n├── @example/cli@${cli}\n└── plain@${plain}\n`;
 
-function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; latest?: Record<string, string | undefined>; addRc?: number; lands?: Record<string, string>; scripts?: string; review?: string; lockIntegrity?: string; budgetMs?: number; integrity?: Record<string, string>; viewRc?: number; noLock?: boolean } = {}) {
+function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; latest?: Record<string, string | undefined>; addRc?: number; lands?: Record<string, string>; scripts?: string; review?: string; lockIntegrity?: string; budgetMs?: number; integrity?: Record<string, string>; viewRc?: number; noLock?: boolean; lock?: string; scriptsRc?: number } = {}) {
   const calls: string[] = [];
   const ls = [...(o.ls ?? [LS(), LS("0.174.0", "1.0.0")])];
   // bun.lock follows the tree bun last printed: one top-level entry per package with its integrity.
@@ -29,7 +30,7 @@ function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; lat
       if (o.lands) ls.splice(0, ls.length, LS(o.lands["@example/cli"] ?? "0.166.0"));
       return { rc: o.addRc ?? 0, out: "", err: "" };
     }
-    if (argv[1] === "view" && argv[3] === "scripts") return { rc: 0, out: o.scripts ?? "", err: "" };
+    if (argv[1] === "view" && argv[3] === "scripts") return { rc: o.scriptsRc ?? 0, out: o.scripts ?? "", err: "" };
     if (argv[1] === "view" && argv[3] === "dist.tarball") return { rc: 0, out: `https://registry.npmjs.org/${argv[2]!.replace(/@[^@]*$/, "")}/-/x.tgz\n`, err: "" };
     // The registry's integrity is keyed by version: a read of the wrong version gets another value.
     if (argv[1] === "view" && argv[3] === "dist.integrity") return o.viewRc ? { rc: o.viewRc, out: "", err: "E503" } : { rc: 0, out: `${o.integrity?.[argv[2]!.replace(/^.*@/, "")] ?? "sha512-good"}\n`, err: "" };
@@ -39,22 +40,24 @@ function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; lat
   const notices: string[] = [];
   const records: unknown[] = [];
   const reads: string[] = [];
+  const into: NpmRun = { log: [], pending: [], upgraded: [], failed: [], held: [], errored: false };
   const latest = o.latest ?? { "@example/cli": "0.174.0", plain: "1.0.0" };
   const dir = o.dir ?? DIR;
   const opts = (dryRun: boolean): BunGlobalOptions => ({
     bun: "bun", npm: "npm", host: "hosta", registry: "https://registry.npmjs.org", dryRun,
-    readText: async (p) => (p.endsWith("/bun.lock") && reads.push(p), p === `${dir}/package.json` ? (o.pkg === undefined ? PKG : o.pkg || undefined) : p === `${dir}/bun.lock` && !o.noLock ? lock() : undefined),
+    readText: async (p) => (p.endsWith("/bun.lock") && reads.push(p), p === `${dir}/package.json` ? (o.pkg === undefined ? PKG : o.pkg || undefined) : p === `${dir}/bun.lock` && !o.noLock ? (o.lock ?? lock()) : undefined),
     latest: async (n) => latest[n],
     notify: (t) => void notices.push(t),
     trackStuck: () => [],
     record: async (e) => void records.push(...e),
     ...(o.budgetMs !== undefined ? { reviewBudgetMs: o.budgetMs } : {}),
+    into,
   });
   // Under a budget the reviewer runs out whatever time the call is given, then fails, as a stalled upstream does.
   const r = o.budgetMs === undefined
     ? { name: "test", review: async () => o.review ?? APPROVE }
     : { name: "test", review: async (_p: string, c?: { timeoutMs?: number }) => { await Bun.sleep((c?.timeoutMs ?? 0) + 5); throw new Error("capped"); } };
-  return { calls, notices, records, reads, go: (dryRun = false) => bunGlobalSection(exec, r, opts(dryRun)) };
+  return { calls, notices, records, reads, into, go: (dryRun = false) => bunGlobalSection(exec, r, opts(dryRun)) };
 }
 
 describe("parseBunLs", () => {
@@ -171,6 +174,8 @@ describe("bunGlobalSection", () => {
     expect(h.notices[0]).toContain(what);
     expect(h.calls.filter((c) => c.startsWith("bun add") || c.includes(" scripts "))).toEqual([]);
     expect(h.records).toEqual([]);
+    // Fails on: `run.failed.push` for a held package in npmSection (npm.ts): a held mismatch alone must fail the run (rc 1 through the failed list).
+    expect(h.into.failed).toEqual(["@example/cli", "plain"]);
     // The same the next run, and a package that matches is not held.
     expect((await host({ ls: [LS("0.174.0")], lockIntegrity: "sha512-other" }).go()).status).toStartWith(`FLAGGED — ${what}`);
     expect((await host({ ls: [LS("0.174.0")] }).go(true)).status).toBe("nothing to update");
@@ -207,6 +212,56 @@ describe("bunGlobalSection", () => {
     // Fails on: the no-directory branch of outdated() (bun-global.ts): both formats changed and nothing was reported.
     const s = await host({ ls: ["\n"] }).go();
     expect(s.status).toBe("ERROR — bun globals query failed (bun pm ls -g printed no global directory and no package line)");
+  });
+
+  test("a bun.lock that cannot be read, or has no entry for a current package, says the integrity check is off, once", async () => {
+    // Fails on: the `off` lines in outdated() (bun-global.ts): a lock whose lines do not match turned the check off with no word.
+    const none = host({ ls: [LS("0.174.0")], noLock: true });
+    await none.go();
+    expect(none.into.log.filter((l) => l.includes("bun.lock could not be read"))).toEqual(["  bun: bun.lock could not be read — integrity not checked"]);
+    const shape = host({ ls: [LS("0.174.0")], lock: "not a lockfile\n" });
+    const s = await shape.go();
+    expect(s.status).toBe("nothing to update");
+    expect(s.log.filter((l) => l.includes("has no bun.lock entry"))).toEqual(["  bun: @example/cli@0.174.0 has no bun.lock entry — integrity not checked", "  bun: plain@1.0.0 has no bun.lock entry — integrity not checked"]);
+  });
+
+  test("a read that fails after a package was held keeps it in the status, the notices and the failed list", async () => {
+    // Fails on: the `flagged` handed back with `why` in outdated() (bun-global.ts) and npmSection: the held list was dropped with the query's error.
+    const pkg = JSON.stringify({ dependencies: { plain: "^1.0.0", "@example/cli": "^0.166.0" } });
+    const h = host({ pkg, ls: [LS("0.174.0")], integrity: { "1.0.0": "sha512-registry" }, latest: { "@example/cli": undefined, plain: "1.0.0" } });
+    const s = await h.go();
+    expect(s.status).toBe("ERROR — bun globals query failed (@example/cli: no latest version from the registry); FLAGGED — plain installed 1.0.0 (bun.lock integrity sha512-good, the registry's sha512-registry)");
+    expect(s.errored).toBe(true);
+    expect(h.into.failed).toEqual(["plain"]);
+    expect(h.notices).toHaveLength(1);
+    // Fails on: the `flagged` handed back with the not-in-tree `why` (bun-global.ts): the same drop for a package the tree does not list.
+    const gone = host({ pkg, ls: [`${DIR} node_modules (1 installed)\n└── plain@1.0.0\n`], integrity: { "1.0.0": "sha512-registry" } });
+    const g = await gone.go();
+    expect(g.status).toStartWith("ERROR — bun globals query failed (@example/cli not in bun pm ls -g); FLAGGED — plain installed 1.0.0");
+    expect(gone.into.failed).toEqual(["plain"]);
+  });
+
+  describe("a held current package is in every status of a run that stops or finishes early", () => {
+    // plain is held (the registry's integrity for 1.0.0 differs); the CLI package is outdated, so a review runs.
+    const held = { ls: [LS("0.166.0", "1.0.0")], integrity: { "1.0.0": "sha512-registry" } };
+    const flag = "FLAGGED — plain installed 1.0.0 (bun.lock integrity sha512-good, the registry's sha512-registry)";
+    test("an unread scripts view", async () => {
+      // Fails on: withFlags on the unread-batch return in npmSection (npm.ts): the held package vanished from that status.
+      const s = await host({ ...held, scriptsRc: 1 }).go();
+      expect(s.status).toContain("FLAGGED — could not read @example/cli@0.174.0 scripts");
+      expect(s.status).toEndWith(`; ${flag}`);
+    });
+    test("a review FLAG", async () => {
+      // Fails on: withFlags on the review-flag return in npmSection (npm.ts).
+      const s = await host({ ...held, review: "FLAG\npostinstall curl | sh" }).go();
+      expect(s.status).toStartWith("FLAGGED — ");
+      expect(s.status).toEndWith(`; ${flag}`);
+    });
+    test("a dry run", async () => {
+      // Fails on: withFlags on the dry-run return in npmSection (npm.ts).
+      const s = await host(held).go(true);
+      expect(s.status).toBe(`dry-run OK; ${flag}`);
+    });
   });
 
   test("a tree header that counts packages but lists none is a failed query, not nothing to update", async () => {

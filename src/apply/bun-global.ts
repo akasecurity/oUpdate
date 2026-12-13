@@ -121,15 +121,24 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
         const lock = await readLock(t.dir);
         for (const n of names) {
           const current = t.pkgs.get(n);
-          if (!current) return { why: `${n} not in bun pm ls -g` };
+          // A failed read later in the list keeps the packages already held: they stay in the status and the failed list.
+          if (!current) return { why: `${n} not in bun pm ls -g`, flagged };
           const latest = await o.latest(n).catch(() => undefined);
-          if (!latest) return { why: `${n}: no latest version from the registry` };
+          if (!latest) return { why: `${n}: no latest version from the registry`, flagged };
           if (Bun.semver.order(latest, current) > 0) map.set(n, { current, next: latest });
           else {
             // A package at the latest version whose bun.lock integrity differs from the registry's (both read) is FLAGGED every run, never
             // reinstalled here: a reinstall would overwrite the evidence, and any hook in the bytes has already run. A person clears it with a
             // manual reinstall. An unread side is no evidence, and with no lock entry there is nothing to compare, so no registry read.
+            // Said once each, though the lane asks again after the installs: a check that is off must not be off silently.
+            const off = (key: string, text: string) => {
+              if (said.has(key)) return;
+              said.add(key);
+              run.log.push(`  bun: ${text} — integrity not checked`);
+            };
+            if (lock === undefined) off("lock:*", "bun.lock could not be read");
             const got = lock === undefined ? undefined : lockIntegrity(lock, n, current);
+            if (lock !== undefined && !got) off(`lock:${n}@${current}`, `${n}@${current} has no bun.lock entry`);
             if (!got) continue;
             const key = `${n}@${current}`;
             if (!currentChecks.has(key)) currentChecks.set(key, registryIntegrity(n, current));
