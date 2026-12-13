@@ -79,7 +79,10 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
   const registryIntegrity = async (pkg: string, v: string) => {
     const q = await exec([o.npm, "view", `${pkg}@${v}`, "dist.integrity", `--registry=${o.registry}`]);
     if (q.rc !== 0) run.log.push(`  bun: npm view ${pkg}@${v} dist.integrity failed (rc ${q.rc}) — integrity not checked`);
-    return q.rc === 0 ? q.out.trim().split("\n")[0] || undefined : undefined;
+    const got = q.rc === 0 ? q.out.trim().split("\n")[0] || undefined : undefined;
+    // An rc-0 answer with nothing in it is as unread as a failed one: said, so it is not a silent off (a current package's read is made once per run).
+    if (q.rc === 0 && !got) run.log.push(`  bun: npm view ${pkg}@${v} dist.integrity returned no integrity — integrity not checked`);
+    return got;
   };
   // A package at its latest version is checked once per run, though the lane asks for the outdated list again after the installs.
   const currentChecks = new Map<string, Promise<string | undefined>>();
@@ -125,7 +128,7 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
         const lock = await readLock(t.dir);
         // A failed read for one package does not end the pass: the packages after it are still checked, so a held mismatch there is not lost while the cause persists.
         let why: string | undefined;
-        let examined = 0;
+        const examined: string[] = [];
         for (const n of names) {
           const current = t.pkgs.get(n);
           if (!current) {
@@ -148,7 +151,7 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
               said.add(key);
               run.log.push(`  bun: ${text} — integrity not checked`);
             };
-            examined++;
+            examined.push(n);
             if (lock === undefined) off("lock:*", "bun.lock could not be read");
             const got = lock === undefined ? undefined : lockIntegrity(lock, n, current);
             if (lock !== undefined && !got) off(`lock:${n}@${current}`, `${n}@${current} has no integrity in bun.lock`);
@@ -160,9 +163,9 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
             if (want && got !== want) flagged.push(`${n} installed ${current} (bun.lock integrity ${got}, the registry's ${want})`);
           }
         }
-        if (examined > 0) {
+        if (examined.length > 0) {
           if (lock === undefined) flagParts.add("flag: bun.lock could not be read, integrity of current packages not checked");
-          else if (!names.some((n) => t.pkgs.has(n) && lockIntegrity(lock, n, t.pkgs.get(n)!) !== undefined)) flagParts.add("flag: bun.lock has no integrity for any listed package, integrity of current packages not checked");
+          else if (!examined.some((n) => lockIntegrity(lock, n, t.pkgs.get(n)!) !== undefined)) flagParts.add("flag: bun.lock has no integrity for any listed package, integrity of current packages not checked");
         }
         return why === undefined ? { map, flagged } : { why, flagged };
       },
