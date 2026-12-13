@@ -299,27 +299,38 @@ test('import "child_process\\x00" is never static at a limit under 120', () => {
     }
   }
 });
-// A NUL name queued once per distinct name: N loads of one name add one lookup, not N (head 1.05x the same loads without the NUL, 1.8x with
-// the queue kept per load).
+// A NUL name queued once per distinct name: N loads of one name add one lookup, not N. A lookup of a bundled name walks the package's
+// file index once (Map.prototype.keys on the file map), so the walks are counted, not timed: the same loads of "missing" make the
+// walks every load makes, and the NUL spelling adds exactly one walk per side of the diff (the part before the NUL, once).
 test("repeated loads of one NUL name add one lookup, not one each", () => {
+  const LOADS = 40;
+  const FILES = 30;
   const files: Record<string, string> = {};
-  for (let i = 0; i < 3000; i++) files[`d${i % 50}/f${i}.txt`] = "a";
-  const time = (name: string) => {
-    const hook = `require("${name}");\n`.repeat(4000);
-    let best = Infinity;
-    for (let r = 0; r < 3; r++) {
-      const mk = (v: string): FileMap => new Map(Object.entries({ "package.json": JSON.stringify({ name: "p", version: v, scripts: { postinstall: "node h.js" } }), "h.js": hook, ...Object.fromEntries(Object.entries(files).map(([k, s]) => [k, s + v])) }).map(([k, s]) => [k, enc(s)]));
-      const a = mk("1.0.0");
-      const b = mk("1.0.1");
-      const t0 = performance.now();
+  for (let i = 0; i < FILES; i++) files[`d${i % 5}/f${i}.txt`] = "a";
+  const walks = (name: string) => {
+    const hook = `require("${name}");\n`.repeat(LOADS);
+    const mk = (v: string): FileMap => new Map(Object.entries({ "package.json": JSON.stringify({ name: "p", version: v, scripts: { postinstall: "node h.js" } }), "h.js": hook, ...Object.fromEntries(Object.entries(files).map(([k, t]) => [k, t + v])) }).map(([k, t]) => [k, enc(t)]));
+    const a = mk("1.0.0");
+    const b = mk("1.0.1");
+    // Only walks of a map as big as the package's file index count; the call goes through to the real keys().
+    const real = Map.prototype.keys;
+    let n = 0;
+    Map.prototype.keys = function (this: Map<unknown, unknown>) {
+      if (this.size >= FILES) n++;
+      return real.call(this);
+    } as typeof Map.prototype.keys;
+    try {
       prepass("npm", a, b);
-      best = Math.min(best, performance.now() - t0);
+    } finally {
+      Map.prototype.keys = real;
     }
-    return best;
+    return n;
   };
-  const plain = time("missing");
-  const nul = time("missing\\x00");
-  expect(nul / plain).toBeLessThan(1.4);
+  const plain = walks("missing");
+  const nul = walks("missing\\x00");
+  // The plain loads walk once per load per side; the NUL ones the same, plus one more walk per side for the part before the NUL.
+  expect(plain).toBeGreaterThanOrEqual(LOADS);
+  expect(nul - plain).toBe(2);
 });
 // A .jsx file is followed through a NUL name like a .js one.
 test("a NUL name followed into a changed .jsx file is held where main faulted", () => {
