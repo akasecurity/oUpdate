@@ -7,7 +7,9 @@ import { containersLane } from "./containers.ts";
 import { composeChecksStore, composeStep } from "./compose-local.ts";
 import { claudePluginsLane, type PluginLaneResult } from "./claude-plugins.ts";
 import { piPackagesLane } from "./extensions/pi.ts";
+import { piPinLane } from "./extensions/pin.ts";
 import { chunkedReview } from "./chunked.ts";
+import type { TreeSide } from "./tree.ts";
 import { staleKegCheck } from "./kegs.ts";
 import { MAS_NOT_CHECKED } from "./summary-text.ts";
 import { DEFAULT_FRESHNESS, behindList, daysBetween, freshnessRows, isDay, recordFreshness, type Behind, type FreshKind } from "./freshness.ts";
@@ -293,7 +295,33 @@ export async function pluginsStep(rt: RunCtx): Promise<PluginLaneResult | undefi
  * apply.extensions["pi-package"] is not set. A pi that is named by an absolute path and is not executable is one FAILED row.
  */
 export async function piPackagesStep(rt: RunCtx): Promise<PluginLaneResult | undefined> {
-  const { cfg, opts, dryRun, log, x, step, fs, host, notify, r } = rt;
+  const a = await piSettingsStep(rt);
+  const b = await piPinStep(rt);
+  if (!a || !b) return a ?? b;
+  return { rows: [...a.rows, ...b.rows], failed: [...a.failed, ...b.failed], held: [...a.held, ...b.held], updated: [...a.updated, ...b.updated], seen: [...a.seen, ...b.seen], complete: a.complete && b.complete };
+}
+
+/** What the generic extension lane needs from a run: the fs, exec, review and notify of this host. */
+function extLaneEnv(rt: RunCtx, what: string) {
+  const { cfg, opts, dryRun, log, x, fs, host, notify, r } = rt;
+  return {
+    x, home: fs.home, stateDir: cfg.stateDir, dryRun, host, log, notify,
+    stopping: () => !!opts.isStopping?.() || execStopping(),
+    readText: (p: string) => fs.readFile(p),
+    writeText: (p: string, t: string) => fs.writeFile(p, t),
+    listDir: (p: string) => fs.listDirStrict?.(p) ?? fs.listDir(p),
+    readTree: (d: string, side?: TreeSide) => (fs.readTree ? fs.readTree(d, side) : Promise.resolve({ ok: false as const, why: "no tree reader" })),
+    realpath: (p: string) => (fs.realPath ? fs.realPath(p) : Promise.resolve(undefined)),
+    review: async (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => {
+      const res = await chunkedReview(r, { title: `${what} review`, label: `${a.id} (${what.toLowerCase()})`, upgrade: a.upgrade, head: a.head, tail: a.tail, diff: a.diff, diffLabel: "Package file diff (installed -> candidate):", caps: cfg.caps, budgetMs: cfg.reviewBudgetMs, host, logFile: cfg.logFile, notify });
+      log.push(...res.log.map((l) => `  ${l}`));
+      return res;
+    },
+  };
+}
+
+async function piSettingsStep(rt: RunCtx): Promise<PluginLaneResult | undefined> {
+  const { cfg, dryRun, log, step, fs } = rt;
   const pc = cfg.extensions?.["pi-package"];
   if (!pc) return undefined;
   const pi = pc.bin ?? "pi";
@@ -304,20 +332,22 @@ export async function piPackagesStep(rt: RunCtx): Promise<PluginLaneResult | und
   }
   let out: PluginLaneResult | undefined;
   await step("npm", "pi packages", async () => {
-    out = await piPackagesLane(pc, {
-      x, pi, npm: cfg.npm ?? "npm", registry: cfg.npmRegistry, home: fs.home, stateDir: cfg.stateDir, dryRun, host, log, notify,
-      stopping: () => !!opts.isStopping?.() || execStopping(),
-      readText: (p) => fs.readFile(p),
-      writeText: (p, t) => fs.writeFile(p, t),
-      listDir: (p) => fs.listDirStrict?.(p) ?? fs.listDir(p),
-      readTree: (d, side) => (fs.readTree ? fs.readTree(d, side) : Promise.resolve({ ok: false as const, why: "no tree reader" })),
-      realpath: (p) => (fs.realPath ? fs.realPath(p) : Promise.resolve(undefined)),
-      review: async (a) => {
-        const res = await chunkedReview(r, { title: "Pi package review", label: `${a.id} (pi package)`, upgrade: a.upgrade, head: a.head, tail: a.tail, diff: a.diff, diffLabel: "Package file diff (installed -> candidate):", caps: cfg.caps, budgetMs: cfg.reviewBudgetMs, host, logFile: cfg.logFile, notify });
-        log.push(...res.log.map((l) => `  ${l}`));
-        return res;
-      },
-    });
+    out = await piPackagesLane(pc, { ...extLaneEnv(rt, "Pi package"), pi, npm: cfg.npm ?? "npm", registry: cfg.npmRegistry });
+    rt.fresh.note(out.complete ? ["pi-package"] : [], out.seen);
+    if (out.updated.length && !dryRun) await rt.record.add(out.updated.map((u) => ({ manager: "pi-package" as const, ...u })));
+  });
+  return out ?? { ...empty, rows: ["not completed"] };
+}
+
+/** The pin-file lane (extensions/pin.ts): reviewed bundles and pin bumps. undefined when apply.extensions["pi-pin"] is not set. */
+async function piPinStep(rt: RunCtx): Promise<PluginLaneResult | undefined> {
+  const { cfg, dryRun, step } = rt;
+  const pc = cfg.extensions?.["pi-pin"];
+  if (!pc) return undefined;
+  const empty: PluginLaneResult = { rows: [], failed: [], held: [], updated: [], seen: [], complete: false };
+  let out: PluginLaneResult | undefined;
+  await step("npm", "pi pins", async () => {
+    out = await piPinLane(pc, { ...extLaneEnv(rt, "Pi pin"), npm: cfg.npm ?? "npm", registry: cfg.npmRegistry });
     rt.fresh.note(out.complete ? ["pi-package"] : [], out.seen);
     if (out.updated.length && !dryRun) await rt.record.add(out.updated.map((u) => ({ manager: "pi-package" as const, ...u })));
   });
