@@ -481,19 +481,22 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   // would win. A run that cannot take the lock skips the step (the other run does it); a dry run writes nothing and takes none.
   const composeLock = `${rt.cfg.stateDir}/compose.lock`;
   let composeSkip: string | undefined;
+  let composeFault = false;
   let composeHeld = false;
   if (cfg.containers && !opts.isStopping?.() && !dryRun) {
     try {
       composeHeld = await rt.ownerLock.take(composeLock);
       if (!composeHeld) composeSkip = "another run of this host holds the compose lock";
     } catch (e) {
+      // A take that throws is a failure, not a quiet skip: a persistent lock fault would otherwise skip the compose step every run at rc 0.
       composeSkip = `the compose lock could not be taken (${e instanceof Error ? e.message : String(e)})`;
+      composeFault = true;
     }
   }
   // A skipped run still names the failures already kept (read only), so its summary, notice, rc and last-run.json do not lose them.
   const skippedCompose = async (why: string): Promise<NonNullable<Awaited<ReturnType<typeof composeStep>>>> => {
     const kept = await keptFailureParts(composeChecksStore(rt.fs, rt.cfg.stateDir), why);
-    return { parts: [...kept.parts, `flag: compose step skipped, ${why}`], failed: kept.failed, lines: [], checks: [], ...(kept.stateFailed ? { stateFailed: true as const } : {}) };
+    return { parts: [...kept.parts, `${composeFault ? "FAILED" : "flag"}: compose step skipped, ${why}`], failed: composeFault ? [...kept.failed, "lock"] : kept.failed, lines: [], checks: [], ...(kept.stateFailed ? { stateFailed: true as const } : {}) };
   };
   let compose: Awaited<ReturnType<typeof composeStep>>;
   try {
