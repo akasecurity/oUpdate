@@ -87,26 +87,40 @@ describe("restartUpgraded", () => {
     const check = (body: string) => (wf(join(dir, "busy"), `#!/bin/sh\n${body}\n`), chmodSync(join(dir, "busy"), 0o755));
     return { dir, busy: join(dir, "busy"), check };
   };
+  // A random odd bound in a high range, unique to one test run: the watchdog's sleep (`sleep <bound>`) is found by its command line alone, a second run at once never sees it, and a leaked one lives for the whole bound.
+  const watchdogBound = () => {
+    const bound = 100001 + 2 * Math.floor(Math.random() * 400000);
+    const watchdogs = () =>
+      Bun.spawnSync(["/bin/ps", "-axo", "pid=,command="]).stdout.toString().split("\n")
+        .map((l) => l.trim().match(new RegExp(`^(\\d+)\\s+sleep ${bound}$`)))
+        .flatMap((m) => (m ? [Number(m[1])] : []));
+    const killLeft = () => { for (const pid of watchdogs()) { try { process.kill(pid, "SIGKILL"); } catch {} } };
+    return { bound, watchdogs, killLeft };
+  };
   const TS_PLIST = "/Library/LaunchDaemons/sh.brew.tailscale.plist";
   const runScript = async (dir: string, argv: string[], pipe = false) => {
     const { existsSync, readFileSync: rf, rmSync } = await import("node:fs");
     const { join } = await import("node:path");
     rmSync(join(dir, "ran"), { force: true });
     const t0 = Date.now();
-    const p = Bun.spawnSync(argv, { env: { PATH: `${dir}:/usr/bin:/bin` }, stdout: pipe ? "pipe" : "ignore", stderr: pipe ? "pipe" : "ignore" });
-    return { ms: Date.now() - t0, code: p.exitCode, out: pipe ? (p.stdout?.toString() ?? "") : "", err: pipe ? (p.stderr?.toString() ?? "") : "", ran: existsSync(join(dir, "ran")) ? rf(join(dir, "ran"), "utf8").trim() : undefined };
+    // Output goes to files, not pipes: a sleep left running by the script would hold a pipe open and block this read until its bound.
+    const of = join(dir, "stdout"), ef = join(dir, "stderr");
+    const p = Bun.spawnSync(argv, { env: { PATH: `${dir}:/usr/bin:/bin` }, stdout: pipe ? Bun.file(of) : "ignore", stderr: pipe ? Bun.file(ef) : "ignore" });
+    return { ms: Date.now() - t0, code: p.exitCode, out: pipe && existsSync(of) ? rf(of, "utf8") : "", err: pipe && existsSync(ef) ? rf(ef, "utf8") : "", ran: existsSync(join(dir, "ran")) ? rf(join(dir, "ran"), "utf8").trim() : undefined };
   };
   test("a detached tailscale restart asks the busy gate after its delay, right before the helper: busy, or a check that cannot run, makes no restart, said on stderr", async () => {
-    // Fails on: the detached script's busy notice on stdout (realSpawnDetached drops stdout), and the package spliced into its text.
+    // Fails on: restart-gate.ts:60, the `echo "$p: busy, deferred restart not made" >&2; exit 75` line (no notice on stderr, or a restart made after a busy answer), and restarts.ts:136-137, where the package or the check would be spliced into the script text.
     const g = await gateDir();
     const { rmSync } = await import("node:fs");
+    const w = watchdogBound();
     try {
       const { e, spawned } = env([TS_PLIST, HELPER]);
-      const o = { deferred: [], helper: { path: HELPER, packages: [], detached: ["tailscale"], delaySec: 0 }, detachedLog: "/log.test", busyGate: [g.busy, "--local"] };
+      const o = { deferred: [], helper: { path: HELPER, packages: [], detached: ["tailscale"], delaySec: 0 }, detachedLog: "/log.test", busyGate: [g.busy, "--local"], busyTimeoutSec: w.bound };
       expect(await restartUpgraded(e, ["tailscale"], o)).toEqual(["tailscale(sys,deferred)"]);
       g.check('[ "$1" = --local ] || exit 9\nexit 1');
       const busy = await runScript(g.dir, spawned[0]!, true);
       expect(busy.ran).toBeUndefined();
+      expect(busy.code).toBe(75);
       expect(busy.err).toContain("tailscale: busy, deferred restart not made");
       expect(busy.out).toBe("");
       rmSync(g.busy);
@@ -120,7 +134,11 @@ describe("restartUpgraded", () => {
       const a = env(["/Library/LaunchDaemons/sh.brew.a.plist", HELPER]);
       await restartUpgraded(a.e, ["a"], { ...o, helper: { ...o.helper, detached: ["a"] } });
       expect(a.spawned[0]).toEqual(["/bin/sh", "-c", `sleep 0; exec sudo -n "$0" "$1"`, HELPER, "a"]);
+      // No watchdog of this run is left behind by any of the runs above: the kill reaches a sleep a moment after its script returns, so wait for the process to be gone (a condition, well under bun's 5 s test timeout).
+      for (let i = 0; i < 10 && w.watchdogs().length; i++) await Bun.sleep(50);
+      expect(w.watchdogs()).toEqual([]);
     } finally {
+      w.killLeft();
       rmSync(g.dir, { recursive: true, force: true });
     }
   });
@@ -189,22 +207,25 @@ describe("restartUpgraded", () => {
     expect(r.selfAlive).toBe(false);
   });
   test("a quick answer leaves no watchdog behind: the script ends with the check, its sleep killed", async () => {
-    // Fails on: the watchdog's sleep left running after the check answered (it held the script's output open until the bound).
+    // Fails on: the kill of the watchdog's sleep in gatedDeferredScript (restart-gate.ts): the sleep stayed running after the check answered (it held the script's output open until the bound).
     const g = await gateDir();
     const { rmSync } = await import("node:fs");
+    const { bound: BOUND, watchdogs, killLeft } = watchdogBound();
     try {
       g.check(`touch "${g.dir}/asked"\nexit 0`);
       const { e, spawned } = env([TS_PLIST, HELPER]);
-      // An odd bound, so its watchdog sleep can be found by its command line.
-      await restartUpgraded(e, ["tailscale"], { deferred: [], helper: { path: HELPER, packages: [], detached: ["tailscale"], delaySec: 0 }, detachedLog: "/log.test", busyGate: [g.busy], busyTimeoutSec: 13 });
-      const sleeps = () => Bun.spawnSync(["/bin/ps", "-axo", "command="]).stdout.toString().split("\n").filter((l) => l.trim() === "sleep 13").length;
-      const before = sleeps();
+      await restartUpgraded(e, ["tailscale"], { deferred: [], helper: { path: HELPER, packages: [], detached: ["tailscale"], delaySec: 0 }, detachedLog: "/log.test", busyGate: [g.busy], busyTimeoutSec: BOUND });
+      expect(watchdogs()).toEqual([]);
       const r = await runScript(g.dir, spawned[0]!);
       expect(r.ran).toBe(`-n ${HELPER} tailscale`);
-      // The check ran under the watchdog, and the watchdog's sleep is gone with it.
+      // The check ran under the watchdog.
       expect((await import("node:fs")).existsSync(`${g.dir}/asked`)).toBe(true);
-      expect(sleeps()).toBe(before);
+      // The kill reaches the sleep a moment after the script returns: wait for the process to be gone (a condition, not a clock), then it must be.
+      // Well under bun's 5 s default test timeout, so a failure is this assertion, not a timeout that skips the cleanup.
+      for (let i = 0; i < 20 && watchdogs().length; i++) await Bun.sleep(100);
+      expect(watchdogs()).toEqual([]);
     } finally {
+      killLeft();
       rmSync(g.dir, { recursive: true, force: true });
     }
   });
