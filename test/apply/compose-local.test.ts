@@ -141,6 +141,7 @@ function reviewer(answer: string | Error) {
 }
 
 /** The failed-check state a run keeps between runs, in memory. */
+const CLEAR = (name: string) => `clear it by deleting the "${name}" entry from <stateDir>/compose-checks.json`;
 const memStore = (data: Record<string, FailedCheck> = {}) => ({ data, load: async () => ({ ...data }), save: async (m: Record<string, FailedCheck>) => {
   for (const k of Object.keys(data)) delete data[k];
   Object.assign(data, m);
@@ -512,7 +513,7 @@ describe("composeStep", () => {
     });
     test("a kept failure of a service that is now report-only or no longer listed is still FAILED, and is not checked or rolled back", async () => {
       // Fails on: the `listed` filter and the early return in composeStep (compose-local.ts): a kept entry of a report-only or removed service was never visited, so the run was rc 0 with its failed image unreported.
-      const msg = (name: string, why: string) => `FAILED (kept): service ${name} failed its check on ${NEW}; no longer checked (${why}); clear it by deleting its entry from compose-checks.json in the state dir, or list the service again`;
+      const msg = (name: string, why: string) => `FAILED (kept): service ${name} failed its check on ${NEW}; no longer checked (${why}); ${CLEAR(name)}`;
       for (const services of [{ web: { policy: "report" } }, { db: { policy: "auto" } }] as Record<string, ServiceConfig>[]) {
         const store = memStore({ web: kept(NEW) });
         const f = fake({ checks: oldOnly });
@@ -532,8 +533,13 @@ describe("composeStep", () => {
       expect(res?.parts).toEqual(["FAILED: compose failed-check state could not be read: not JSON"]);
     });
     test("no service to check and no kept failure is no compose step", async () => {
-      // Fails on: the early return in composeStep (compose-local.ts): an empty state gave a result with nothing in it.
+      // Fails on: the early return in composeStep (compose-local.ts) (`!listed.length && !failed.length && !unread`): without it an empty state and no listed service gave a result with nothing in it.
       expect((await step(fake({}), { web: { policy: "report" } })).res).toBeUndefined();
+    });
+    test("composeChecksStore: an fs without readState is refused, never read through readFile (which hides an unreadable file as missing)", async () => {
+      // Fails on: the readState guard in composeChecksStore (compose-local.ts): falling back to readFile gave {} for a file it could not read.
+      const fs = { readFile: async () => undefined, writeFile: async () => {} } as unknown as ApplyFs;
+      await expect(composeChecksStore(fs, "/state.test").load()).rejects.toThrow("readState");
     });
     test("a failed-check state that cannot be written is a FAILED part", async () => {
       // Fails on: the save catch in composeStep (compose-local.ts): it was a WARNING log line only.
@@ -733,13 +739,32 @@ describe("composeStep", () => {
       expect(res?.failed).toEqual(["web"]);
       expect(res?.parts).toEqual([`FAILED: service web still runs ${NEW}, which failed its check: http status 503`]);
     });
-    test("a kept service that is no longer in the compose project stays FAILED", async () => {
-      // Fails on: the not-in-project flag in composeStep (compose-local.ts): it went on before the kept read, rc 0.
+    test("a kept service that is no longer in the compose project stays FAILED, and the part names how to clear it", async () => {
+      // Fails on: the not-in-project branch in composeStep (compose-local.ts): it went on before the kept read, rc 0; with no clear instruction in the part the entry has no named way out.
       const store = memStore({ web: kept(NEW) });
       const { res } = await step(fake({ config: { db: { image: B } } }), http(), { store });
       expect(res?.failed).toEqual(["web"]);
-      expect(res?.parts).toEqual([`FAILED: service web failed its check on ${NEW} and is not in the compose project`]);
+      expect(res?.parts).toEqual([`FAILED: service web failed its check on ${NEW} and is not in the compose project; ${CLEAR("web")}`]);
       expect(store.data.web).toEqual(kept(NEW));
+    });
+    test("a listed service missing from this run's compose config never clears its kept failure (an empty project, whatever the policy)", async () => {
+      // Fails on: any delete of a kept entry in the not-in-project branch of composeStep (compose-local.ts): an inactive profile or a config with no services dropped the entry and the run read rc 0 while the service still ran the failed image.
+      const check = { kind: "http" as const, url: HEALTH, status: 200, timeoutMs: 2000 };
+      const cases: [string, Record<string, ServiceConfig>, boolean][] = [
+        ["pinned", { web: { policy: "pinned", pin: NEW } }, true],
+        ["auto with a check", { web: { policy: "auto", check, rollback: false } }, true],
+        ["auto with no check", { web: { policy: "auto" } }, false],
+      ];
+      for (const [why, services, reported] of cases) {
+        const store = memStore({ web: kept(NEW) });
+        const { res } = await step(fake({ config: {}, running: { web: [NEW] } }), services, { store, dryRun: true });
+        expect(res?.failed, why).toEqual(reported ? ["web"] : []);
+        expect(res?.parts.some((p) => p.includes("cleared") || p.includes("deleted")), why).toBe(false);
+        expect(store.data.web, why).toEqual(kept(NEW));
+        const live = memStore({ web: kept(NEW) });
+        await step(fake({ config: {}, running: { web: [NEW] } }), services, { store: live });
+        expect(live.data.web, why).toEqual(kept(NEW));
+      }
     });
     test("a kept service now pinned on a kept image stays FAILED; pinned to another image, the entry clears", async () => {
       // Fails on: the PINNED branch in composeStep (compose-local.ts): it went on before the kept read, rc 0.
