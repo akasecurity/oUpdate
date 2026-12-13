@@ -658,6 +658,15 @@ describe("composeStep", () => {
       expect(res?.failed).toEqual(["web"]);
       expect(store.data.web).toEqual(kept(OLD, { check: "failed: after up -d, docker compose ps timed out" }));
     });
+    test("a kept failure whose read failed names the old image beside the pulled one; a third image running clears it and the service is a normal service again", async () => {
+      // Fails on: the `!onKept` clear in composeStep (compose-local.ts): keep the entry for a third image and the dry run reports "still runs ... which failed its check" for an image that never failed.
+      const store = memStore();
+      await step(fake({ checks: oldOnly, afterUp: "timeout" }), http({ rollback: false }), { store });
+      expect(store.data.web).toMatchObject({ was: OLD, pulled: NEW, image: OLD });
+      const { res } = await step(fake({ running: { web: [OTHER], db: [OLD] }, checks: oldOnly }), http({ rollback: false }), { store, dryRun: true });
+      expect(res?.failed).toEqual([]);
+      expect(res?.parts).toEqual(["dry run: would pull service web"]);
+    });
     test("an up -d that fails after it started the new image is a failed checked update: rolled back", async () => {
       // Fails on: the failed up -d branch in composeStep (compose-local.ts): FAILED with nothing kept and no rollback.
       const f = fake({ checks: oldOnly, up: 1, upRecreates: true });
