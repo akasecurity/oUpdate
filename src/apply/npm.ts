@@ -54,8 +54,8 @@ export interface NpmOptions {
 export interface GlobalsBackend {
   /** The lane's name in the log, notices and record ("bun"). */
   label: "bun";
-  /** What is outdated; missing: the manager is not on this host (not managed here); why: the query failed. */
-  outdated: () => Promise<{ map: Map<string, Outdated> } | { missing: true } | { why: string }>;
+  /** What is outdated; flagged: current packages whose installed bytes are not the registry's (held, never updated by the lane); missing: the manager is not on this host (not managed here); why: the query failed. */
+  outdated: () => Promise<{ map: Map<string, Outdated>; flagged?: string[] } | { missing: true } | { why: string }>;
   install: (pkg: string, version: string) => Promise<{ rc: number }>;
   installed: (pkg: string) => Promise<string | undefined>;
 }
@@ -221,6 +221,7 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
     }
   };
   let outdated: Map<string, Outdated> | undefined;
+  const preFlags: string[] = [];
   if (g) {
     const a = await g.outdated();
     if ("missing" in a) {
@@ -233,7 +234,15 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
       return { status: `ERROR — ${label} globals query failed (${a.why})`, log };
     }
     outdated = a.map;
+    for (const what of a.flagged ?? []) {
+      preFlags.push(what);
+      run.failed.push(what.split(" ")[0]!);
+      log.push(`${label}: ${what} — FLAGGED, held while it differs; reinstall it by hand to clear`);
+      await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(what)}\nLog: ${o.logFile ?? "-"}`);
+    }
   }
+  // The statuses below carry the flags found before any update.
+  const withFlags = (status: string) => (preFlags.length ? [status === "nothing to update" ? "" : status, `FLAGGED — ${preFlags.join(", ")}`].filter(Boolean).join("; ") : status);
   // `npm outdated` exits 1 when something is outdated: the answer decides, not the exit code.
   const q = g ? { rc: 0, out: "" } : await exec([o.npm, "outdated", "-g", "--json"]);
   if (q.rc === 127) {
@@ -251,7 +260,7 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
   if (!outdated.size) {
     log.push(`${label}: nothing to update`);
     await o.record?.([]);
-    return { status: "nothing to update", log };
+    return { status: withFlags("nothing to update"), log };
   }
   await o.record?.([...outdated].map(([name, v]) => ({ manager: label, name, from: v.current, to: v.next })));
 
@@ -341,7 +350,7 @@ One-line reason if FLAG. 6 lines max.`;
     log.push(`${label}: ${reason}; skipping upgrade`);
     run.held.push(...names);
     await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(reason)}\nPackages: ${esc(names.join(" "))}\nLog: ${o.logFile ?? "-"}`);
-    return { status: `FLAGGED — ${reason}`, log };
+    return { status: withFlags(`FLAGGED — ${reason}`), log };
   }
   const hookHit = [hooks.length ? `new or changed install script: ${hooks.join(", ")}` : "", runs.length ? `install script runs unreviewed package files: ${runs.join(", ")}` : "", drops.length ? `dependency floor dropped or alias retargeted: ${drops.join(", ")}` : ""].filter(Boolean).join("; ");
   const hard = npmHardHit(details) || hookHit;
@@ -359,11 +368,11 @@ One-line reason if FLAG. 6 lines max.`;
     await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(reason)}\nPackages: ${esc(names.join(" "))}\nLog: ${o.logFile ?? "-"}`);
     log.push(`${label}: flagged — skipping upgrade`);
     run.held.push(...names);
-    return { status: `FLAGGED — ${reason}`, log };
+    return { status: withFlags(`FLAGGED — ${reason}`), log };
   }
   if (o.dryRun) {
     log.push(`dry-run: would upgrade: ${names.join(" ")}`);
-    return { status: "dry-run OK", log };
+    return { status: withFlags("dry-run OK"), log };
   }
 
   let status = "";
@@ -391,6 +400,7 @@ One-line reason if FLAG. 6 lines max.`;
   }
   if (off.length) status = [status, `FLAGGED — ${off.join(", ")}`].filter(Boolean).join("; ");
   if (!status) status = `upgraded: ${names.join(" ")}`;
+  if (preFlags.length) status = withFlags(status);
 
   // What is still outdated: re-queried, not inferred.
   let leftMap: Map<string, Outdated> | undefined;
