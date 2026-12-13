@@ -3,6 +3,8 @@
 import { describe, expect, test } from "bun:test";
 import { parseApplyConfig } from "../../src/apply/config.ts";
 import { installHookHold, piPackagesLane, type PiEnv } from "../../src/apply/extensions/pi.ts";
+import { originHold } from "../../src/apply/extensions/spec.ts";
+import { extLaneEnv } from "../../src/apply/run-steps.ts";
 import { verdictsPath } from "../../src/apply/claude-plugins.ts";
 import { extensionLane } from "../../src/apply/extensions/lane.ts";
 import { parseWaiverList } from "../../src/waiver.ts";
@@ -75,6 +77,7 @@ function world(o: { entries?: unknown[]; latest?: Record<string, string>; dryRun
   const env: PiEnv = {
     x, pi: "pi", npm: "npm", registry: "https://registry.npmjs.org", home: HOME, stateDir: STATE, dryRun: !!o.dryRun, stopping: () => false, host: "hosta", log,
     readText: async (p) => files.get(p),
+    readState: async (p) => files.get(p),
     realpath: async (p) => o.real?.[p] ?? p,
     writeText: async (p, t) => void files.set(p, t),
     readTree: async (d) => (trees.has(d) ? { ok: true, files: trees.get(d)! } : { ok: false, why: "missing" }),
@@ -424,6 +427,76 @@ describe("apply: holds and memory", () => {
     const r = await live.go();
     expect(r.rows[0]).toContain("pi-web-access FAILED (pi uses run, not npm)");
     expect(live.calls.filter((c) => c.includes("evil") || c.startsWith("pi "))).toEqual([]);
+  });
+
+  test("a carried file that cannot be read is no file that did not exist: the update is not started, and nothing is deleted on a rollback", async () => {
+    // Fails on: the alsoRecord read in applyOne (lane.ts): an unreadable lockfile taken as absent and removed by the rollback.
+    // As the real fs: readFile cannot tell an unreadable file from a missing one (undefined), readState throws on anything but a missing file.
+    const w = world({});
+    const read = w.env.readText;
+    const lockPath = `${ROOT}/npm/package-lock.json`;
+    w.env.readText = async (p) => (p === lockPath ? undefined : read(p));
+    w.env.readState = async (p) => {
+      if (p === lockPath) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+      return read(p);
+    };
+    const r = await w.go();
+    expect(r.rows[0]).toContain("pi-web-access FAILED (could not keep package-lock.json before the update)");
+    expect(w.calls.filter((c) => c.startsWith("pi ") || c.startsWith("rm -f"))).toEqual([]);
+  });
+
+  test("an fs with no strict read starts no update that has files to keep, and says why", async () => {
+    // Fails on: the readState check before the alsoRecord reads (lane.ts): an unreadable file taken as absent through readText, as an fs without readState would.
+    const w = world({});
+    delete w.env.readState;
+    const r = await w.go();
+    expect(r.rows[0]).toContain("pi-web-access FAILED (could not keep package.json before the update: this fs has no strict read)");
+    expect(w.calls.filter((c) => c.startsWith("pi ") || c.startsWith("rm -f"))).toEqual([]);
+  });
+
+  test("the lane env of a real run reads state strictly: a file that cannot be read throws, a missing one is undefined, and readText cannot tell them apart", async () => {
+    // Fails on: the readState wiring in extLaneEnv (run-steps.ts): the lane given only readFile, which never throws.
+    const denied = Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    const fs = {
+      home: HOME,
+      readFile: async () => undefined,
+      readState: async (p: string) => {
+        if (p === "/denied") throw denied;
+        return p === "/there" ? "text" : undefined;
+      },
+    };
+    const env = extLaneEnv({ cfg: { stateDir: STATE }, opts: {}, dryRun: false, log: [], x: async () => ({ rc: 0, out: "", err: "" }), fs, host: "hosta", notify: async () => {}, r: {} } as never, "Pi package");
+    expect(await env.readText("/denied")).toBeUndefined();
+    await expect(env.readState!("/denied")).rejects.toThrow("EACCES");
+    expect(await env.readState!("/there")).toBe("text");
+    expect(await env.readState!("/missing")).toBeUndefined();
+  });
+
+  test("a carried file the rollback cannot remove is said, in the part and the log, not reported as a clean rollback", async () => {
+    // Fails on: the rc of the absent-before rm in rollBack (lane.ts): a leftover lockfile behind a "rolled back" part.
+    const landed = NEW();
+    landed.set("dep/index.js", file("tampered by a script"));
+    const w = world({ landed });
+    const x = w.env.x;
+    w.env.x = async (argv, eo) => (argv[0] === "rm" && argv[1] === "-f" ? { rc: 1, out: "", err: "rm: busy" } : x(argv, eo));
+    const r = await w.go();
+    expect(r.rows[0]).toContain(`${ROOT}/npm/package-lock.json could not be removed (rm rc=1): remove it by hand`);
+    expect(w.log).toContain(`  pi-web-access: ${ROOT}/npm/package-lock.json could not be removed (rm rc=1)`);
+  });
+
+  test("originHold: a bundled copy inside a registry package's own node_modules has no resolved source and does not hold; nothing else without one does", () => {
+    // Fails on: the inBundle skip in originHold (spec.ts): a package that bundles its dependencies held with no way on but a waiver.
+    const nm = (packages: Record<string, Record<string, unknown>>) => new Map([[".package-lock.json", file(lock(packages))]]);
+    const reg = { resolved: `${REG}/a/-/a-1.0.0.tgz` };
+    expect(originHold(nm({ "node_modules/a": reg, "node_modules/a/node_modules/b": { inBundle: true } }), REG)).toBeUndefined();
+    // A scoped parent is a package's own node_modules too; a truthy non-true flag and a path that is not below the top node_modules are not.
+    expect(originHold(nm({ "node_modules/@scope/a": reg, "node_modules/@scope/a/node_modules/b": { inBundle: true } }), REG)).toBeUndefined();
+    expect(originHold(nm({ "node_modules/a": reg, "node_modules/a/node_modules/b": { inBundle: "yes" } }), REG)).toContain("has no resolved source");
+    expect(originHold(nm({ "node_modules/a": reg, "packages/w/node_modules/a/node_modules/b": { inBundle: true } }), REG)).toContain("packages/w/node_modules/a/node_modules/b has no resolved source");
+    expect(originHold(nm({ "node_modules/a": reg, "node_modules/a/node_modules/b": {} }), REG)).toContain("node_modules/a/node_modules/b has no resolved source");
+    expect(originHold(nm({ "node_modules/b": { inBundle: true } }), REG)).toContain("node_modules/b has no resolved source");
+    expect(originHold(nm({ "node_modules/a": reg, "node_modules/a/node_modules/b": { inBundle: true, resolved: "https://elsewhere.test/b.tgz" } }), REG)).toContain("resolved from https://elsewhere.test/b.tgz");
+    expect(originHold(nm({ "node_modules/a": reg, "node_modules/a/node_modules/b": { inBundle: true, link: true } }), REG)).toContain("is a link");
   });
 
   test("a rollback never removes a node_modules that is a symlink: it uninstalls instead", async () => {

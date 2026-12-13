@@ -309,12 +309,13 @@ export function noteFreshness(fresh: RunCtx["fresh"], lanes: { complete: boolean
 }
 
 /** What the generic extension lane needs from a run: the fs, exec, review and notify of this host. */
-function extLaneEnv(rt: RunCtx, what: string) {
+export function extLaneEnv(rt: RunCtx, what: string) {
   const { cfg, opts, dryRun, log, x, fs, host, notify, r } = rt;
   return {
     x, home: fs.home, stateDir: cfg.stateDir, dryRun, host, log, notify,
     stopping: () => !!opts.isStopping?.() || execStopping(),
     readText: (p: string) => fs.readFile(p),
+    ...(fs.readState ? { readState: (p: string) => fs.readState!(p) } : {}),
     writeText: (p: string, t: string) => fs.writeFile(p, t),
     listDir: (p: string) => fs.listDirStrict?.(p) ?? fs.listDir(p),
     readTree: (d: string, side?: TreeSide) => (fs.readTree ? fs.readTree(d, side) : Promise.resolve({ ok: false as const, why: "no tree reader" })),

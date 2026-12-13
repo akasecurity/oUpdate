@@ -119,11 +119,14 @@ export function installHookHold(old: Map<string, TreeEntry>, now: Map<string, Tr
   return undefined;
 }
 
+/** A path in the hidden lockfile below a package's own node_modules: node_modules/<pkg>/node_modules/... */
+const BUNDLED_KEY = /^node_modules\/(?:@[^/]+\/)?[^/]+\/node_modules\//;
+
 /** A reason to hold a candidate whose dependencies do not all come from the registry: read from the lockfile npm keeps in node_modules. */
 export function originHold(now: Map<string, TreeEntry>, registry: string): string | undefined {
   const e = now.get(".package-lock.json");
   if (e?.kind !== "file") return "no .package-lock.json in the staged tree to check where dependencies come from";
-  let packages: Record<string, { resolved?: unknown; link?: unknown }>;
+  let packages: Record<string, { resolved?: unknown; link?: unknown; inBundle?: unknown }>;
   try {
     packages = JSON.parse(dec.decode(e.bytes)).packages ?? {};
   } catch {
@@ -133,6 +136,8 @@ export function originHold(now: Map<string, TreeEntry>, registry: string): strin
     if (key === "") continue;
     const v = packages[key] ?? {};
     if (v.link) return `${key} is a link, not a registry package`;
+    // A copy bundled inside a registry package's own node_modules ships in that package's tarball (its files are in the reviewed tree): npm records no source for it.
+    if (typeof v.resolved !== "string" && v.inBundle === true && BUNDLED_KEY.test(key)) continue;
     if (typeof v.resolved !== "string") return `${key} has no resolved source`;
     if (!fromRegistry(v.resolved, registry)) return `${key} resolved from ${partText(v.resolved)}, not the registry`;
   }

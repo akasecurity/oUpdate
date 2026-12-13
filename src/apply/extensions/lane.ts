@@ -36,6 +36,8 @@ export interface LaneEnv {
   notify: (text: string) => Promise<void>;
   host: string;
   log: string[];
+  /** A strict read: undefined only for a file that does not exist; any other failure throws (readText cannot tell the two apart). A lane with files to keep before an update needs it: without it the update is not started. */
+  readState?: (path: string) => Promise<string | undefined>;
   /** The entries of a directory; undefined when it cannot be read. Only a root with a trailing "*" needs it. */
   listDir?: (path: string) => Promise<string[] | undefined>;
 }
@@ -531,8 +533,21 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
       const alsoPrev = new Map<string, string>();
       const alsoAbsent: string[] = [];
       if (reviewed) {
-        for (const f of adapter.alsoRecord?.(dir) ?? []) {
-          const t = await env.readText(f).catch(() => undefined);
+        const alsoFiles = adapter.alsoRecord?.(dir) ?? [];
+        // readText cannot tell an unreadable file from a missing one (the rollback would delete it): without a strict read nothing is started.
+        if (alsoFiles.length && !env.readState) {
+          fail(p.id, `${p.id} FAILED (could not keep ${basename(alsoFiles[0]!)} before the update: this fs has no strict read)`);
+          return undefined;
+        }
+        for (const f of alsoFiles) {
+          // A file that cannot be read is not a file that is absent: the rollback would delete it. Not started.
+          let t: string | undefined;
+          try {
+            t = await env.readState!(f);
+          } catch {
+            fail(p.id, `${p.id} FAILED (could not keep ${basename(f)} before the update)`);
+            return undefined;
+          }
           if (t !== undefined) alsoPrev.set(f, t);
           else alsoAbsent.push(f);
         }
@@ -609,11 +624,23 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
    * plugin is uninstalled. The words for the FAILED part: what is installed now.
    */
   async function rollBack(dir: string, p: I, prevText: string, newPath: string | undefined, oldHash: string | undefined, snapshot: string | undefined, alsoPrev: Map<string, string>, alsoAbsent: string[]): Promise<string> {
+    const left: string[] = [];
+    const back = await rollBackSteps(dir, p, prevText, newPath, oldHash, snapshot, alsoPrev, alsoAbsent, left);
+    return left.length ? `${back}; ${left.join("; ")}` : back;
+  }
+
+  async function rollBackSteps(dir: string, p: I, prevText: string, newPath: string | undefined, oldHash: string | undefined, snapshot: string | undefined, alsoPrev: Map<string, string>, alsoAbsent: string[], left: string[]): Promise<string> {
     try {
       await env.writeText(adapter.recordFile(dir), prevText);
       for (const [f, t] of alsoPrev) await env.writeText(f, t);
       // A file the update carried that did not exist before is not left behind for the tool's next install to trust.
-      for (const f of alsoAbsent) await run(["rm", "-f", "--", f]);
+      for (const f of alsoAbsent) {
+        const r = await run(["rm", "-f", "--", f]);
+        if (r.rc !== 0) {
+          log(`${p.id}: ${f} could not be removed (rm ${rcText(r.rc)})`);
+          left.push(`${f} could not be removed (rm ${rcText(r.rc)}): remove it by hand`);
+        }
+      }
     } catch (e) {
       log(`${p.id}: could not restore ${basename(adapter.recordFile(dir))} (${partText(e instanceof Error ? e.message : String(e))})`);
       return await uninstall(dir, p);
