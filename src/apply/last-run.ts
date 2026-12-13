@@ -27,8 +27,8 @@ export interface LastRun {
   version: string;
   /** `ended` of the last ok run: this one when ok, else carried from the previous file (absent: no ok run is known). */
   lastOk?: string;
-  /** Per package days behind (freshness.ts; unchecked: its kind was not checked this run) and the days since the last ok run (null: none is known), so a fleet reader can alarm without parsing text. */
-  freshness?: { behind: { name: string; days: number; unchecked?: true }[]; daysSinceRun: number | null };
+  /** Per package days behind (freshness.ts; unchecked: not counted this run; unread: a failed read alone could have found it) and the days since the last ok run (null: none is known), so a fleet reader can alarm without parsing text. */
+  freshness?: { behind: { name: string; days: number; unchecked?: true; unread?: true }[]; daysSinceRun: number | null };
   /** Compose updates that ran a post-update check (compose-local.ts): both image ids, the check's result and the rollback's. Absent: none ran. */
   compose?: ComposeCheck[];
 }

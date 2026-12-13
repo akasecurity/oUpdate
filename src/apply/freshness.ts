@@ -74,15 +74,23 @@ export function mergeFreshness(prev: FreshEntry[], c: Pick<FreshCollector, "seen
 
 export interface Behind extends FreshEntry {
   days: number;
-  /** Its kind was not checked this run (or a failed read alone could have found it, for at most UNCHECKED_DAYS days behind): shown, never in the loud line. */
+  /** Not counted this run: its kind was not checked, or a failed read alone could have found it and it is at most UNCHECKED_DAYS days behind (counted from first seen): shown, never in the loud line. */
   unchecked?: true;
+  /** A failed read alone could have found it (`kept`): its row says so, and past UNCHECKED_DAYS it is loud whatever maxDaysBehind is. */
+  unread?: true;
 }
-/** Every entry with its days behind, most behind first (ties by name); an entry of a kind not in `queried`, or one a failed read alone could have found (`kept`), is marked unchecked. */
+/** Every entry with its days behind, most behind first (ties by name); an entry of a kind not in `queried`, or one a failed read alone could have found (`kept`) and at most UNCHECKED_DAYS behind, is marked unchecked. */
 export function behindList(entries: FreshEntry[], today: string, queried: ReadonlySet<FreshKind>, kept: FreshCollector["kept"] = []): Behind[] {
-  return entries.map((e) => ({ ...e, days: daysBetween(e.first, today), ...(queried.has(e.kind) && !(kept.some((k) => k(e)) && daysBetween(e.first, today) <= UNCHECKED_DAYS) ? {} : { unchecked: true as const }) })).sort((a, b) => b.days - a.days || a.name.localeCompare(b.name) || a.kind.localeCompare(b.kind));
+  return entries
+    .map((e) => {
+      const days = daysBetween(e.first, today);
+      const unread = kept.some((k) => k(e));
+      return { ...e, days, ...(unread ? { unread: true as const } : {}), ...(queried.has(e.kind) && !(unread && days <= UNCHECKED_DAYS) ? {} : { unchecked: true as const }) };
+    })
+    .sort((a, b) => b.days - a.days || a.name.localeCompare(b.name) || a.kind.localeCompare(b.kind));
 }
 
-export const behindText = (b: Behind) => `${b.name}: ${b.from} -> ${b.to}, ${b.days} ${b.days === 1 ? "day" : "days"} behind${b.unchecked ? ", not checked this run" : ""}`;
+export const behindText = (b: Behind) => `${b.name}: ${b.from} -> ${b.to}, ${b.days} ${b.days === 1 ? "day" : "days"} behind${b.unchecked ? ", not checked this run" : b.unread ? `, not checked this run (the read that finds it failed), counted past ${UNCHECKED_DAYS} days` : ""}`;
 
 /** The names for the loud line: at most 10, then a count of the rest. A formula and a cask of one name are one name. */
 const namesText = (names: string[]) => names.slice(0, 10).join(", ") + (names.length > 10 ? ` +${names.length - 10} more` : "");
@@ -90,8 +98,11 @@ const namesText = (names: string[]) => names.slice(0, 10).join(", ") + (names.le
 /** The summary rows' texts: each `behind:` row, then the loud lines. `sinceRun` is the days since the last successful run, undefined when none is known. */
 export function freshnessRows(behind: Behind[], sinceRun: number | undefined, cfg: FreshnessConfig): { behind: string[]; loud: string[] } {
   const over = [...new Set(behind.filter((b) => !b.unchecked && b.days > cfg.maxDaysBehind).map((b) => b.name))];
+  // An entry only a failed read finds, past UNCHECKED_DAYS, is loud whatever maxDaysBehind is (its row would otherwise read as checked and stay quiet).
+  const unread = [...new Set(behind.filter((b) => !b.unchecked && b.unread && !over.includes(b.name)).map((b) => b.name))];
   const loud: string[] = [];
   if (over.length) loud.push(`FRESHNESS: ${over.length} ${over.length === 1 ? "package" : "packages"} more than ${cfg.maxDaysBehind} days behind: ${namesText(over)}`);
+  if (unread.length) loud.push(`FRESHNESS: ${unread.length} ${unread.length === 1 ? "package" : "packages"} behind more than ${UNCHECKED_DAYS} days with the read that finds ${unread.length === 1 ? "it" : "them"} failing: ${namesText(unread)}`);
   if (sinceRun !== undefined && sinceRun > cfg.maxDaysSinceRun) loud.push(`FRESHNESS: no successful run for ${sinceRun} days`);
   return { behind: behind.map(behindText), loud };
 }
