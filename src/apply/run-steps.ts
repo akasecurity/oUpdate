@@ -466,7 +466,7 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
       held: uniq([...heldNames, ...(plugins?.held ?? []), ...(pi?.held ?? [])]),
       linkage: b.linkageNote, log: rt.cfg.logFile ?? "",
       ...(compose?.checks.length ? { compose: compose.checks } : {}),
-      ...(fresh ? { freshness: { behind: fresh.behind.map((x) => ({ name: x.name, days: x.days, ...(x.unchecked ? { unchecked: true as const } : {}) })), daysSinceRun: fresh.sinceRun ?? null } } : {}),
+      ...(fresh ? { freshness: { behind: fresh.behind.map((x) => ({ name: x.name, days: x.days, ...(x.unchecked ? { unchecked: true as const } : {}), ...(x.unread ? { unread: true as const } : {}) })), daysSinceRun: fresh.sinceRun ?? null } } : {}),
     },
   });
   return { log, summary, rc, plan: { holds: Object.fromEntries(rt.b.plan.holds), typeAHeld: [...rt.b.plan.typeAHeld], typeAUp: [...rt.b.plan.typeAUp] } };

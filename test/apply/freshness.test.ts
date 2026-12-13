@@ -359,7 +359,7 @@ describe("an auto-updating cask with a prefixed bundle version", () => {
     const r = await run({ formulas: "", casks: "", answers: { [INFO]: { rc: 1, out: "" } }, files: { [FILE]: seed(browser) } });
     expect(r.summary).toContain("  behind: browser-x: bundle 158.1.100.62 -> 1.101.63.0,201.63, 12 days behind, not checked this run");
     expect(r.summary.some((l) => l.includes("FRESHNESS"))).toBe(false);
-    expect(r.lastRun?.freshness.behind).toEqual([{ name: "browser-x", days: 12, unchecked: true }]);
+    expect(r.lastRun?.freshness.behind).toEqual([{ name: "browser-x", days: 12, unchecked: true, unread: true }]);
   });
   test("a kept entry does not survive an upgrade of its cask in the same run", async () => {
     // Fails on: `upgraded` in mergeFreshness (freshness.ts): the old entry was kept though the run had just upgraded the cask.
@@ -390,8 +390,29 @@ describe("an auto-updating cask with a prefixed bundle version", () => {
     expect(quiet.summary).toContain("  behind: browser-x: bundle 158.1.100.62 -> 1.101.63.0,201.63, 14 days behind, not checked this run");
     expect(quiet.summary.some((l) => l.includes("FRESHNESS"))).toBe(false);
     const loud = await run({ formulas: "", casks: "", answers: { [INFO]: { rc: 1, out: "" } }, files: { [FILE]: seed(over) } });
-    expect(loud.summary).toContain("  behind: browser-x: bundle 158.1.100.62 -> 1.101.63.0,201.63, 15 days behind");
+    // Fails on: the `unread` text of behindText and the unread field of last-run.json (freshness.ts, run-steps.ts): past the limit the row and the record read as a fresh check though brew info failed.
+    expect(loud.summary).toContain("  behind: browser-x: bundle 158.1.100.62 -> 1.101.63.0,201.63, 15 days behind, not checked this run (the read that finds it failed), counted past 14 days");
     expect(loud.summary).toContain("  FRESHNESS: 1 package more than 3 days behind: browser-x");
+    // Fails on: `!over.includes(b.name)` in freshnessRows: the entry was named in a second line.
+    expect(loud.summary.filter((l) => l.includes("FRESHNESS"))).toHaveLength(1);
+    expect(loud.lastRun?.freshness.behind).toEqual([{ name: "browser-x", days: 15, unread: true }]);
+  });
+  test("two kept entries past the limit are named together in the plural line", async () => {
+    // Fails on: the plural forms and namesText in the `unread` line of freshnessRows (freshness.ts): "package"/"it" for two, or only the first name.
+    const one = entry("browser-x", "2026-10-07", "bundle 158.1.100.62", "1.101.63.0,201.63", "cask");
+    const two = entry("browser-y", "2026-10-06", "bundle 159.1.100.62", "1.101.63.0,201.63", "cask");
+    const r = await run({ formulas: "", casks: "", answers: { [INFO]: { rc: 1, out: "" } }, files: { [FILE]: seed(one, two) } }, { cfg: { freshness: { maxDaysBehind: 30, maxDaysSinceRun: 2 } } });
+    expect(r.summary.filter((l) => l.includes("FRESHNESS"))).toEqual(["  FRESHNESS: 2 packages behind more than 14 days with the read that finds them failing: browser-y, browser-x"]);
+  });
+  test("a kept entry past the limit is loud whatever maxDaysBehind is, in a line that names the failing read", async () => {
+    // Fails on: the `unread` line in freshnessRows (freshness.ts): with maxDaysBehind above 14 the entry read as checked and stayed quiet.
+    const over = entry("browser-x", "2026-10-07", "bundle 158.1.100.62", "1.101.63.0,201.63", "cask");
+    const r = await run({ formulas: "", casks: "", answers: { [INFO]: { rc: 1, out: "" } }, files: { [FILE]: seed(over) } }, { cfg: { freshness: { maxDaysBehind: 30, maxDaysSinceRun: 2 } } });
+    expect(r.summary.filter((l) => l.includes("FRESHNESS"))).toEqual(["  FRESHNESS: 1 package behind more than 14 days with the read that finds it failing: browser-x"]);
+    // At the limit it is still quiet.
+    const at = entry("browser-x", "2026-10-08", "bundle 158.1.100.62", "1.101.63.0,201.63", "cask");
+    const q = await run({ formulas: "", casks: "", answers: { [INFO]: { rc: 1, out: "" } }, files: { [FILE]: seed(at) } }, { cfg: { freshness: { maxDaysBehind: 30, maxDaysSinceRun: 2 } } });
+    expect(q.summary.some((l) => l.includes("FRESHNESS"))).toBe(false);
   });
   test("a failed formula query: no cask entry loses its first-seen day", async () => {
     // Fails on: the kinds passed with the prefixed rows in run-brew.ts: ["cask"] marked casks checked though no cask list was recorded, so every other cask entry was pruned.

@@ -1833,6 +1833,8 @@ describe("an auto-updating cask with a prefixed bundle version brew will not upg
     // Fails on: the shape check in readRemoved (removed-casks.ts): the record read as empty or filtered, and the next write replaced it.
     const r = await run({ ...failsReinstall, files: { [REMOVED]: text }, answers: { [INFO]: info, [LIST]: NOT_INSTALLED } });
     expect(r.brew).toContain("removed-casks-read");
+    // Fails on: the Array.isArray test and the `?.` in readRemoved (removed-casks.ts): without them the same failure came from a TypeError, with another text.
+    expect(r.text).toContain("could not read /state.test/removed-casks.json (not a record of cask names)");
     expect(r.files.get(REMOVED)).toBe(text);
   });
   test("a dry run clears no record, even for a cask listed again", async () => {
