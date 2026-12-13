@@ -932,6 +932,16 @@ describe("slice 7 review", () => {
     await run({ answers: composeAnswers(0).answers }, { cfg: composeCfg, dryRun: true, ownerLock });
     expect(events).toEqual([]);
   });
+  test("compose step: the compose lock is released when the step throws, and the error still propagates", async () => {
+    // Fails on: the finally around composeStep in finishRun (run-steps.ts): a release after the call was skipped by the throw, and the lock stayed held.
+    const { answers } = composeAnswers(0);
+    const h = fakeHost({ answers });
+    const events: string[] = [];
+    const ownerLock = { take: async (p: string) => (events.push(`take ${p}`), true), release: async (p: string) => void events.push(`release ${p}`) };
+    const exec: typeof h.exec = (argv, o) => (argv.join(" ") === "docker compose version" ? Promise.reject(new Error("exec exploded")) : h.exec(argv, o));
+    await expect(applyHost(testConfig(composeCfg), exec, h.fs, { dryRun: false, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB, ownerLock, now: new Date(2026, 9, 22, 7, 0) })).rejects.toThrow("exec exploded");
+    expect(events).toEqual(["take /state.test/compose.lock", "release /state.test/compose.lock"]);
+  });
   test("compose step: a failed up -d after a pull is rc 1 and a compose:<service> failed token, naming both image ids", async () => {
     // Fails on: composeFailed in the rc of finishRun (run-steps.ts): a service left down by a failed start kept rc 0.
     const { answers, was, now } = composeAnswers(1);
