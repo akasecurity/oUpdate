@@ -33,10 +33,10 @@ const LSOF_NONE = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nlaunchd 1 roo
 /** lsof's header alone: no process listed, so not a complete scan. */
 const LSOF_HEADER = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n";
 
-async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string; health?: NonNullable<Reviewer["health"]> } = {}) {
+async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string; health?: NonNullable<Reviewer["health"]>; ownerLock?: { take(path: string): Promise<boolean>; release(path: string): Promise<void> } } = {}) {
   const h = fakeHost(script);
   const tb = o.tb ?? fakeTypeB(0);
-  const res = await applyHost(testConfig(o.cfg), h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, now: new Date(2026, 9, 22, 7, 0) });
+  const res = await applyHost(testConfig(o.cfg), h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, ownerLock: o.ownerLock ?? { take: async () => true, release: async () => {} }, now: new Date(2026, 9, 22, 7, 0) });
   const text = [...res.log, ...res.summary].join("\n");
   return { ...res, ...h, tb, text, brew: brewLine(res.summary), npm: npmLine(res.summary) };
 }
@@ -909,6 +909,28 @@ describe("slice 7 review", () => {
     expect(r.summary.at(-1)).toBe("  containers: updated service web (registry.example/team/app-a:1.4.0)");
     expect(r.calls.filter((c) => /^docker compose (pull|up)\b/.test(c))).toEqual(["docker compose pull --quiet web", "docker compose up -d --no-deps --pull never web"]);
     expect(r.rc).toBe(0);
+  });
+  test("compose step: a run that cannot take the compose lock skips the step: nothing pulled or started, rc 0, the other run's state left alone", async () => {
+    // Fails on: the compose lock in finishRun (run-steps.ts): two runs of one host both ran the step and the last write of compose-checks.json won.
+    const { answers } = composeAnswers(0);
+    const taken: string[] = [];
+    const r = await run({ answers }, { cfg: composeCfg, ownerLock: { take: async (p) => (taken.push(p), false), release: async () => { throw new Error("released a lock never taken"); } } });
+    expect(taken).toEqual(["/state.test/compose.lock"]);
+    expect(r.summary.at(-1)).toBe("  containers: flag: compose step skipped, another run of this host holds the compose lock");
+    expect(r.calls.filter((c) => c.startsWith("docker compose"))).toEqual([]);
+    expect(r.rc).toBe(0);
+  });
+  test("compose step: the compose lock is held while the step runs and released after it; a dry run takes none", async () => {
+    // Fails on: the release in finishRun (run-steps.ts): the lock stayed held and the next run of the host skipped its compose step; on a dry run the lock is not taken.
+    const events: string[] = [];
+    const ownerLock = { take: async (p: string) => (events.push(`take ${p}`), true), release: async (p: string) => void events.push(`release ${p}`) };
+    const { answers } = composeAnswers(0);
+    const r = await run({ answers }, { cfg: composeCfg, ownerLock });
+    expect(r.calls).toContain("docker compose pull --quiet web");
+    expect(events).toEqual(["take /state.test/compose.lock", "release /state.test/compose.lock"]);
+    events.length = 0;
+    await run({ answers: composeAnswers(0).answers }, { cfg: composeCfg, dryRun: true, ownerLock });
+    expect(events).toEqual([]);
   });
   test("compose step: a failed up -d after a pull is rc 1 and a compose:<service> failed token, naming both image ids", async () => {
     // Fails on: composeFailed in the rc of finishRun (run-steps.ts): a service left down by a failed start kept rc 0.
