@@ -116,6 +116,8 @@ export interface ApplyConfig {
   policyFile?: string;
   /** The directory whose scripts count as adopted wrappers for `host --cruft-count` (absolute, or "~/" for the home directory); default <home>/scripts. */
   adoptedScriptsDir?: string;
+  /** File name prefixes of other tools' backups in the config directory, counted by `host --cruft-count` beside the fixed `config.json.bak-`; default none. */
+  cruftBackupPrefixes?: string[];
   /** Set when the config is loaded from a file: the policy's ownerless warnings, logged after the run. */
   policyNotes?: string[];
   /** The policy's own pinRoots and caskExclude entries (policy.ts), so a run logs the owner and reason of an exclusion it came from. */
@@ -250,7 +252,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "bun", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "claudePlugins", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "caps",
+  "caskExclude", "cruftBackupPrefixes", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "claudePlugins", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
 
@@ -650,6 +652,9 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
   if (extensions && !Object.keys(extensions).length) extensions = undefined;
   const staleKegUnlisted = a.staleKegUnlisted === "report" ? "report" : "kickstart";
   if (a.staleKegUnlisted !== undefined && a.staleKegUnlisted !== staleKegUnlisted) throw new Error(`${w}.staleKegUnlisted must be "kickstart" or "report"`);
+  const cruftBackupPrefixes = list(a, "cruftBackupPrefixes", w);
+  if (cruftBackupPrefixes?.some((p) => !/^[A-Za-z0-9._-]+$/.test(p))) throw new Error(`${w}.cruftBackupPrefixes must be file name prefixes (letters, digits, ".", "_" and "-")`);
+  if (cruftBackupPrefixes?.some((p) => p.length < 2 || /^[.-]+$/.test(p))) throw new Error(`${w}.cruftBackupPrefixes entries must be at least 2 characters and not only dots and dashes`);
   const jobRunners = list(a, "jobRunners", w);
   if (jobRunners?.some((r) => !/^[A-Za-z0-9._-]+$/.test(r))) throw new Error(`${w}.jobRunners must be command names (letters, digits, ".", "_" and "-")`);
   if (a.appBundles !== undefined && !Array.isArray(a.appBundles)) throw new Error(`${w}.appBundles must be an array`);
@@ -704,6 +709,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     ...(freshness ? { freshness } : {}),
     ...(claudePlugins ? { claudePlugins } : {}),
     ...(extensions ? { extensions } : {}),
+    ...(cruftBackupPrefixes ? { cruftBackupPrefixes } : {}),
     ...(jobRunners ? { jobRunners } : {}),
     ...(a.staleOwners !== undefined ? { staleOwners: (a.staleOwners as unknown[]).map(staleOwner) } : {}),
     appBundles: ((a.appBundles as unknown[] | undefined) ?? []).map(appBundle),

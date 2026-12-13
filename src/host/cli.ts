@@ -157,7 +157,7 @@ export async function cruftMain(c: Extract<HostCommand, { mode: "cruft" }>, deps
     const m = new RegExp(`^${POLICY_NOTE_PREFIX}(pinRoots|caskExclude) ("(?:[^"\\\\]|\\\\.)*") has no owner`).exec(n);
     return m ? [`config ${m[1]} ${JSON.parse(m[2]!) as string}`] : [];
   });
-  const c2 = await cruftCount({ fs: deps.fs, configDir: dirname(resolve(c.config)), pinRoots: cfg.pinRoots, ownerlessConfigValues, ...(cfg.adoptedScriptsDir ? { adoptedScriptsDir: cfg.adoptedScriptsDir } : {}) });
+  const c2 = await cruftCount({ fs: deps.fs, configDir: dirname(resolve(c.config)), pinRoots: cfg.pinRoots, ownerlessConfigValues, ...(cfg.adoptedScriptsDir ? { adoptedScriptsDir: cfg.adoptedScriptsDir } : {}), ...(cfg.cruftBackupPrefixes ? { backupPrefixes: cfg.cruftBackupPrefixes } : {}) });
   for (const l of cruftLines(c2)) (deps.out ?? ((x: string) => console.log(x)))(l);
   return 0;
 }

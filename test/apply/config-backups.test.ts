@@ -48,7 +48,7 @@ const run = (c: { dir: string; cfg: string }, dryRun: boolean, over: Partial<App
 
 const OLD = {
   "config.json.bak-20261101": 10,
-  "config.json.pre-oq4e": 20,
+  "config.json.pre-x1": 20,
   "config.json.bak-pre-staleowners": 30,
   "targets.json.pre-edit": 40,
 };
@@ -64,8 +64,8 @@ const KEEP = {
   "config.json.pre-": 10,
   "config.json.keep": 10,
   "targets.json": 10,
-  "oharness.pre-x": 10,
-  "ilane.stale-x": 10,
+  "tool-a.pre-x": 10,
+  "tool-b.stale-x": 10,
 };
 
 describe("old config backups", () => {
