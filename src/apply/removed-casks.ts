@@ -12,7 +12,9 @@ export const removedCasksPath = (stateDir: string) => `${stateDir}/removed-casks
 async function readRemoved(rt: RunCtx): Promise<string[] | undefined> {
   const path = removedCasksPath(rt.cfg.stateDir);
   try {
-    const text = await (rt.fs.readState ?? rt.fs.readFile).call(rt.fs, path);
+    // readFile cannot tell a missing file from an unreadable one, so an fs without readState is refused.
+    if (!rt.fs.readState) throw new Error(`${path} cannot be read: the fs has no readState`);
+    const text = await rt.fs.readState(path);
     if (text === undefined) return [];
     const casks = (JSON.parse(text) as { casks?: unknown } | null)?.casks;
     // Valid JSON of another shape is no record: reading it as empty would let the next write replace it.

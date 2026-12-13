@@ -149,7 +149,9 @@ export async function recordFreshness(o: { fs: ApplyFs; stateDir: string; c: Pic
   // The last day each kind was checked; a kind missing here (a record written before these days existed) starts its clock today.
   const checked: Partial<Record<FreshKind, string>> = {};
   try {
-    const text = await (o.fs.readState ?? o.fs.readFile).call(o.fs, path);
+    // readFile cannot tell a missing file from an unreadable one, so an fs without readState is refused.
+    if (!o.fs.readState) throw new Error("the fs has no readState");
+    const text = await o.fs.readState(path);
     if (text !== undefined) {
       if (text.length > MAX_BYTES) throw new Error(`more than ${MAX_BYTES} bytes`);
       const doc = JSON.parse(text) as { entries?: unknown; checked?: unknown };
