@@ -76,13 +76,18 @@ export interface ComposeCheck {
   rollback?: string;
 }
 
+/** How a kept failure is cleared by hand: its service's key in the state file. */
+const clearHow = (name: string) => `clear it by deleting the "${name}" entry from <stateDir>/compose-checks.json`;
+
 /** The failed-check state in <stateDir>/compose-checks.json (whole file each write). Only a missing file is no state: an unreadable or corrupt file, or a bad entry, throws, and the step reports it FAILED. */
 export function composeChecksStore(fs: ApplyFs, stateDir: string): FailedCheckStore {
   const path = `${stateDir}/compose-checks.json`;
   return {
     load: async () => {
       // Strict: only a missing file is no state; an unreadable one throws (readState), as does a corrupt one or a bad entry.
-      const text = await (fs.readState ?? fs.readFile).call(fs, path);
+      // readFile cannot tell a missing file from an unreadable one, so an fs without readState is refused.
+      if (!fs.readState) throw new Error(`${path} cannot be read: the fs has no readState`);
+      const text = await fs.readState(path);
       if (text === undefined) return {};
       const v: unknown = JSON.parse(text);
       if (typeof v !== "object" || v === null || Array.isArray(v)) throw new Error(`${path} is not an object`);
@@ -158,7 +163,7 @@ export async function composeStep(
   for (const [name, k] of Object.entries(kept).sort(([x], [y]) => x.localeCompare(y))) {
     if (listed.some(([l]) => l === name)) continue;
     failed.push(name);
-    failures.push(`FAILED (kept): service ${name} failed its check on ${k.image}; no longer checked (${c.services?.[name] ? "policy report" : "removed"}); clear it by deleting its entry from compose-checks.json in the state dir, or list the service again`);
+    failures.push(`FAILED (kept): service ${name} failed its check on ${k.image}; no longer checked (${c.services?.[name] ? "policy report" : "removed"}); ${clearHow(name)}`);
   }
   if (!listed.length && !failed.length && !unread) return undefined;
   if (!listed.length) return { parts: failures, failed, lines, checks, ...(stateFailed ? { stateFailed: true as const } : {}) };
@@ -233,7 +238,8 @@ export async function composeStep(
         const k = keptOf(name, s);
         if (k) {
           failed.push(name);
-          failures.push(`FAILED: service ${name} failed its check on ${k.image} and is not in the compose project`);
+          // Never cleared here: a service missing from one run's compose config (an inactive profile, a missing override) may still run the failed image.
+          failures.push(`FAILED: service ${name} failed its check on ${k.image} and is not in the compose project; ${clearHow(name)}`);
         } else flags.push(`flag: service ${name} is not in the compose project`);
         continue;
       }

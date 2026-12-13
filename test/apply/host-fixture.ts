@@ -204,6 +204,13 @@ export function fakeHost(s: HostScript = {}) {
       if ((s.failRead ?? []).includes(p)) throw new Error("EISDIR: illegal operation on a directory");
       return files.get(p);
     },
+    // A state file: a missing file is undefined, a read failure throws (as src/apply/fs.ts readState). Goes through fs.readFile, so a test that wraps readFile sees it; a file that is there but reads as undefined is unreadable.
+    readState: async (p) => {
+      if (dirs.has(p) && !files.has(p)) throw new Error(`EISDIR: illegal operation on a directory, read '${p}'`);
+      const t = await fs.readFile(p);
+      if (t === undefined && files.has(p)) throw new Error(`cannot read ${p}`);
+      return t;
+    },
     writeFile: async (p, t) => {
       if ((s.failWrite ?? []).includes(p)) throw new Error("ENOSPC: no space left on device");
       writes.push(p);
