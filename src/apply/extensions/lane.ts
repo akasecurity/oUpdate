@@ -116,6 +116,8 @@ export interface ExtensionAdapter<I extends ExtItem, C = undefined> {
   restartPart: string;
   /** The roots to visit (absolute, or ~/...). */
   roots: string[];
+  /** The label of a root in rows, stage names and failure tokens, given every root of the run; the last path segment when absent. */
+  label?(dir: string, all: string[]): string;
   /** The items of a root to check, and how many were left out of scope; or the part (or failure) that stands for the whole root. */
   inventory(root: string, h: RootHelpers): Promise<{ stop: { part?: string; fail?: { token: string; text: string } } } | { items: I[]; skipped: number; ctx: C }>;
   /** Before any change: refresh, guards. Returns a screen per item and parts to say last. */
@@ -349,8 +351,9 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
   let verdictsDirty = false;
 
   env.log.push("", `--- ${adapter.title} ---`);
-  for (const dir of await expandRoots()) {
-    const label = partText(dir.replace(/\/+$/, "").split("/").at(-1) || dir);
+  const dirs = await expandRoots();
+  for (const dir of dirs) {
+    const label = partText(adapter.label?.(dir, dirs) ?? (dir.replace(/\/+$/, "").split("/").at(-1) || dir));
     const parts: string[] = [];
     const fail: Fail = (token, text, into = parts) => (res.failed.push(`${adapter.kind}:${label}:${token}`), into.push(text));
     await root(dir, label, parts, fail);
