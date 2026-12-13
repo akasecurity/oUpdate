@@ -300,6 +300,11 @@ export async function composeStep(
         flags.push(`flag: HELD service ${name}, ${ref ? "image reference not usable" : "it has no image (built locally)"}`);
         continue;
       }
+      // A digest reference names one image, so a pull changes nothing, and it cannot be a docker tag target: a failed check could never roll back.
+      if (ref.includes("@")) {
+        flags.push(`flag: HELD service ${name}, image reference is a digest (nothing to pull, no rollback possible)`);
+        continue;
+      }
       if (running.size !== 1) {
         flags.push(`flag: HELD service ${name}, ${running.size ? "its containers run different images" : "no running container"}`);
         continue;

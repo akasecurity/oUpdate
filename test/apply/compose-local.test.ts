@@ -174,6 +174,15 @@ describe("composeStep", () => {
     expect(prompts[0]).toContain("RUN apk add app=1.4");
     expect(prompts[0]).not.toContain("app=1.3");
   });
+  test("a service whose image is a digest reference is held before any pull: such a reference cannot be a docker tag target, so a rollback could never run", async () => {
+    // Fails on: the digest test beside IMAGE_REF in composeStep (compose-local.ts): the reference passed IMAGE_REF, was pulled and started, and a failed check could only fail its rollback re-tag.
+    const digest = `registry.example/team/app-a@sha256:${"a".repeat(64)}`;
+    const f = fake({ config: { web: { image: digest } } });
+    const { res } = await step(f, { web: { policy: "auto" } });
+    expect(res?.parts).toEqual(["flag: HELD service web, image reference is a digest (nothing to pull, no rollback possible)"]);
+    expect(changes(f.calls)).toEqual([]);
+    expect(f.calls.some((c) => c.startsWith("docker tag "))).toBe(false);
+  });
   test("held control: a review that does not approve holds the service, pulled but not started", async () => {
     const f = fake();
     const { res } = await step(f, { web: { policy: "auto" } }, { answer: "FLAG: new layer fetches a script" });
