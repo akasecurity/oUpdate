@@ -14,8 +14,10 @@ async function readRemoved(rt: RunCtx): Promise<string[] | undefined> {
   try {
     const text = await (rt.fs.readState ?? rt.fs.readFile).call(rt.fs, path);
     if (text === undefined) return [];
-    const casks = (JSON.parse(text) as { casks?: unknown }).casks;
-    return Array.isArray(casks) ? casks.filter((c): c is string => typeof c === "string" && /^[\w@.+/-]+$/.test(c)) : [];
+    const casks = (JSON.parse(text) as { casks?: unknown } | null)?.casks;
+    // Valid JSON of another shape is no record: reading it as empty would let the next write replace it.
+    if (!Array.isArray(casks) || !casks.every((c) => typeof c === "string" && /^[\w@.+/-]+$/.test(c))) throw new Error("not a record of cask names");
+    return casks as string[];
   } catch (e) {
     rt.log.push(`  FAILED: could not read ${path} (${e instanceof Error ? e.message : String(e)}); removed casks not checked, the record is left as it is`);
     if (!rt.b.failed.includes("removed-casks-read")) rt.b.failed.push("removed-casks-read");

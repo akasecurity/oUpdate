@@ -376,6 +376,23 @@ describe("an auto-updating cask with a prefixed bundle version", () => {
     const r = await run({ formulas: "", casks: "", answers: { [INFO]: { rc: 1, out: "" } }, files: { [FILE]: seed(formula, plain) } });
     expect(r.fresh?.entries).toEqual([]);
   });
+  test("an entry whose from only ends like a bundle version, behind a seven-character prefix other than the marker, is not kept", async () => {
+    // Fails on: `e.from.startsWith(BUNDLE_MARK)` in the keep of run-brew.ts: slicing "bundle:158.1.100.62" by the marker's length reads as a prefixed bundle, so it was kept.
+    const lookalike = entry("plain-cask", "2026-10-10", "bundle:158.1.100.62", "1.101.63.0,201.63", "cask");
+    const r = await run({ formulas: "", casks: "", answers: { [INFO]: { rc: 1, out: "" } }, files: { [FILE]: seed(lookalike) } });
+    expect(r.fresh?.entries).toEqual([]);
+  });
+  test("a kept entry behind for more than the unchecked limit goes loud, one at the limit stays quiet", async () => {
+    // Fails on: `daysBetween(e.first, today) <= UNCHECKED_DAYS` in behindList (freshness.ts): a persistent brew info failure kept the entry silent forever.
+    const at = entry("browser-x", "2026-10-08", "bundle 158.1.100.62", "1.101.63.0,201.63", "cask");
+    const over = entry("browser-x", "2026-10-07", "bundle 158.1.100.62", "1.101.63.0,201.63", "cask");
+    const quiet = await run({ formulas: "", casks: "", answers: { [INFO]: { rc: 1, out: "" } }, files: { [FILE]: seed(at) } });
+    expect(quiet.summary).toContain("  behind: browser-x: bundle 158.1.100.62 -> 1.101.63.0,201.63, 14 days behind, not checked this run");
+    expect(quiet.summary.some((l) => l.includes("FRESHNESS"))).toBe(false);
+    const loud = await run({ formulas: "", casks: "", answers: { [INFO]: { rc: 1, out: "" } }, files: { [FILE]: seed(over) } });
+    expect(loud.summary).toContain("  behind: browser-x: bundle 158.1.100.62 -> 1.101.63.0,201.63, 15 days behind");
+    expect(loud.summary).toContain("  FRESHNESS: 1 package more than 3 days behind: browser-x");
+  });
   test("a failed formula query: no cask entry loses its first-seen day", async () => {
     // Fails on: the kinds passed with the prefixed rows in run-brew.ts: ["cask"] marked casks checked though no cask list was recorded, so every other cask entry was pruned.
     const r = await run({ rc: { "brew outdated --fetch-HEAD --formula": 1, "brew outdated --formula": 1 }, formulas: "", casks: "", answers: { [INFO]: answer("158.1.100.62") }, files: { [FILE]: seed(entry("other-cask", "2026-10-10", "4.0", "4.1", "cask")) } });
