@@ -1,7 +1,8 @@
 // The Claude Code plugins lane (claude-plugins.ts): report, own updates, reviewed third-party updates, holds and waivers.
+import { pluginsStep } from "../../src/apply/run-steps.ts";
 import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { claudePluginsLane, gitSource, linkEscapes, sourceOwner, treeDiff, treeHash, verdictsPath, type ClaudePluginsConfig, type PluginEnv } from "../../src/apply/claude-plugins.ts";
 import { readTreeAt, type TreeEntry } from "../../src/apply/tree.ts";
@@ -28,7 +29,7 @@ const installed = (ps: P[]) =>
   JSON.stringify({ version: 2, plugins: Object.fromEntries(ps.map((p) => [p.id, [{ scope: p.scope ?? "user", version: p.version, installPath: p.installPath ?? `${PROF}/plugins/cache/${p.id.split("@")[1]}/${p.id.split("@")[0]}/${p.version}`, ...(p.commit ? { gitCommitSha: p.commit } : {}) }]])) });
 
 /** A profile: two marketplaces, own-mkt (a directory source) and third-mkt (github, owner example-other). */
-function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Record<string, string>; trees?: Record<string, Map<string, TreeEntry>>; rc?: Record<string, number>; out?: Record<string, string>; ownOwners?: string[]; dryRun?: boolean; review?: boolean; verdict?: { approved: boolean; reason?: string }; afterUpdate?: (id: string) => P | undefined; landed?: Map<string, TreeEntry>; updateRc?: number; readTree?: PluginEnv["readTree"]; ownDirs?: string[]; real?: Record<string, string>; clobberOld?: Map<string, TreeEntry> }) {
+function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Record<string, string>; trees?: Record<string, Map<string, TreeEntry>>; rc?: Record<string, number>; out?: Record<string, string>; ownOwners?: string[]; dryRun?: boolean; review?: boolean; verdict?: { approved: boolean; reason?: string }; afterUpdate?: (id: string) => P | undefined; landed?: Map<string, TreeEntry>; updateRc?: number; readTree?: PluginEnv["readTree"]; ownDirs?: string[]; real?: Record<string, string>; clobberOld?: Map<string, TreeEntry>; deny?: string[]; dirs?: Record<string, string[] | undefined>; envExtra?: Partial<PluginEnv>; stopping?: boolean; failWrite?: string; plists?: Record<string, Record<string, unknown> | undefined> }) {
   const files = new Map<string, string>(Object.entries({
     [`${PROF}/plugins/installed_plugins.json`]: installed(o.plugins),
     [`${PROF}/plugins/known_marketplaces.json`]: JSON.stringify({
@@ -69,14 +70,25 @@ function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Re
   const env: PluginEnv = {
     x, claude: "claude", home: HOME, stateDir: STATE, dryRun: !!o.dryRun, stopping: () => false, host: "hosta", log,
     readText: async (p) => files.get(p),
-    readState: async (p) => files.get(p),
+    // As the real fs: readText cannot tell an unreadable file from a missing one; readState throws on anything but a missing file.
+    readState: async (p) => {
+      if (o.deny?.includes(p)) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+      return files.get(p);
+    },
+    listDirStrict: async (d) => (o.dirs && d in o.dirs ? o.dirs[d] : []),
+    plistJson: async (p) => o.plists?.[p],
     realpath: async (p) => o.real?.[p] ?? p,
-    writeText: async (p, t) => void files.set(p, t),
+    writeText: async (p, t) => {
+      if (o.failWrite === p) throw new Error("EROFS: read-only file system");
+      files.set(p, t);
+    },
     readTree: async (d, side) => (sides.push(`${side ?? "candidate"} ${d}`), trees.has(d) ? { ok: true, files: trees.get(d)! } : o.readTree ? o.readTree(d) : { ok: false, why: "missing" }),
     review: async (a) => (reviews.push(a.diff), o.verdict ?? { approved: true }),
     notify: async (t) => void notices.push(t),
     managedSettings: MANAGED,
+    ...o.envExtra,
   };
+  if (o.stopping) env.stopping = () => true;
   const cfg: ClaudePluginsConfig = { profiles: ["~/.claude-example"], ownOwners: o.ownOwners ?? [], ownDirs: o.ownDirs ?? ["/srv.test/own"], review: o.review ?? true };
   return { cfg, env, calls, envs, reviews, notices, files, log, sides, go: () => claudePluginsLane(cfg, env) };
 }
@@ -128,6 +140,21 @@ describe("report", () => {
     expect(r.rows).toEqual([`.claude-example: 1 current; ext@third-mkt 0.1.0 -> ${SHA_NEW.slice(0, 12)} behind (dry run)`]);
     // The pinned sha is read from the entry: no ls-remote for it.
     expect(w.calls.filter((c) => c.startsWith("git ls-remote"))).toEqual(["git ls-remote -- https://example.test/ext.git main"]);
+  });
+
+  test("a local-scope install is counted and named as not checked, with project scope", async () => {
+    // Fails on: the scope label of the skipped count in inventory (claude.ts): a local-scope plugin was called project-scope.
+    const mk = { entries: { "own-mkt": [{ name: "a", source: "./a", version: "1.0.0" }] } };
+    const local = world({ ...mk, plugins: [{ id: "a@own-mkt", version: "1.0.0" }, { id: "b@own-mkt", version: "1.0.0", scope: "local" }] });
+    expect((await local.go()).rows).toEqual([".claude-example: 1 current; 1 local-scope not checked"]);
+    const both = world({ ...mk, plugins: [{ id: "a@own-mkt", version: "1.0.0" }, { id: "b@own-mkt", version: "1.0.0", scope: "local" }, { id: "c@own-mkt", version: "1.0.0", scope: "project" }] });
+    expect((await both.go()).rows).toEqual([".claude-example: 1 current; 2 local/project-scope not checked"]);
+  });
+
+  test("a scope label with a semicolon cannot split the part", async () => {
+    // Fails on: partText around the scope label in inventory (claude.ts): a "; " in a scope name split the summary part.
+    const w = world({ entries: { "own-mkt": [{ name: "a", source: "./a", version: "1.0.0" }] }, plugins: [{ id: "a@own-mkt", version: "1.0.0" }, { id: "b@own-mkt", version: "1.0.0", scope: "x; y" }] });
+    expect((await w.go()).rows).toEqual([".claude-example: 1 current; 1 x, y-scope not checked"]);
   });
 
   test("an npm source and an unknown marketplace are unknown; a project-scope install is counted, not checked", async () => {
@@ -704,7 +731,7 @@ describe("auto-update", () => {
   const autoOf = (text: string | undefined, name: string) => JSON.parse(text ?? "{}")[name]?.autoUpdate;
 
   test("a marketplace with autoUpdate on is turned off before its refresh, so a version landing mid-run waits for the review", async () => {
-    // Fails on: the writeText of known_marketplaces.json in turnOffAutoUpdate: Claude Code would install 1.1.0 unreviewed.
+    // Fails on: the writeText of known_marketplaces.json in autoUpdate (claude.ts): Claude Code would install 1.1.0 unreviewed.
     const w = world({ ...behind, verdict: { approved: false, reason: "no" }, files: { [KNOWN]: known({ "third-mkt": { source: { source: "github", repo: "example-other/plugins" }, installLocation: `${MK}/third-mkt`, autoUpdate: true } }) } });
     const atRefresh: (boolean | undefined)[] = [];
     const x0 = w.env.x;
@@ -724,7 +751,7 @@ describe("auto-update", () => {
   });
 
   test("a marketplace declared in settings.json is turned off there, where Claude Code reads it first", async () => {
-    // Fails on: the declared-in-settings branch of turnOffAutoUpdate: a false in known_marketplaces.json loses to the settings entry.
+    // Fails on: the declared-in-settings branch of autoUpdate (claude.ts): a false in known_marketplaces.json loses to the settings entry.
     const w = world({ ...behind, files: { [SETTINGS]: JSON.stringify({ model: "m", extraKnownMarketplaces: { "third-mkt": { source: { source: "github", repo: "example-other/plugins" }, autoUpdate: true } } }) } });
     const r = await w.go();
     const s = JSON.parse(w.files.get(SETTINGS)!);
@@ -744,7 +771,7 @@ describe("auto-update", () => {
   });
 
   test("DISABLE_AUTOUPDATER in the profile's settings env turns the whole pass off; FORCE_AUTOUPDATE_PLUGINS turns it back on", async () => {
-    // Fails on: the global-off check in autoUpdateOn: a profile with the pass off still had its marketplaces rewritten.
+    // Fails on: the autoUpdatePassOn check in autoUpdate (claude.ts): a profile with the pass off still had its marketplaces rewritten.
     const on = known({ "third-mkt": { source: { source: "github", repo: "example-other/plugins" }, autoUpdate: true } });
     const off = world({ ...behind, files: { [KNOWN]: on, [SETTINGS]: JSON.stringify({ env: { DISABLE_AUTOUPDATER: "1" } }) } });
     expect((await off.go()).rows[0]).not.toContain("auto-update");
@@ -754,7 +781,7 @@ describe("auto-update", () => {
   });
 
   test("a managed entry that sets autoUpdate on cannot be changed: a FAILED part, and nothing is written", async () => {
-    // Fails on: the managed check in turnOffAutoUpdate: a user-level false would be written that Claude Code ignores, and the row would say off.
+    // Fails on: the `locked` managed check in autoUpdate (claude.ts): a user-level false would be written that Claude Code ignores, and the row would say off.
     const w = world({ ...behind, files: { [MANAGED]: JSON.stringify({ extraKnownMarketplaces: { "third-mkt": { source: { source: "github", repo: "example-other/plugins" }, autoUpdate: true } } }) } });
     const before = w.files.get(KNOWN);
     const r = await w.go();
@@ -763,8 +790,262 @@ describe("auto-update", () => {
     expect(w.files.get(KNOWN)).toBe(before);
   });
 
+  const DROP = "/managed.test/managed-settings.d";
+  const mkOn = (b: boolean) => ({ extraKnownMarketplaces: { "third-mkt": { source: { source: "github", repo: "example-other/plugins" }, autoUpdate: b } } });
+  const onKnown = known({ "third-mkt": { source: { source: "github", repo: "example-other/plugins" }, autoUpdate: true } });
+
+  test("managed settings that cannot be read fail the profile's auto-update part: not 'off', and nothing is written", async () => {
+    // Fails on: the managed read in readManaged (claude.ts): an unreadable file taken as absent, so the row said off while managed settings kept it on.
+    const w = world({ ...behind, deny: [MANAGED], files: { [KNOWN]: onKnown, [MANAGED]: JSON.stringify(mkOn(true)) } });
+    const r = await w.go();
+    expect(r.rows[0]).toEndWith("; auto-update unknown (managed settings not readable)");
+    expect(r.failed).toContain("plugin:.claude-example:autoupdate");
+    expect(autoOf(w.files.get(KNOWN), "third-mkt")).toBe(true);
+  });
+
+  test("a managed-settings.d drop-in is read after managed-settings.json, in name order; hidden and non-json files are ignored", async () => {
+    // Fails on: the drop-in read in readManaged (claude.ts): a managed autoUpdate on set in a drop-in was missed, and the lane wrote a false Claude Code ignores.
+    const w = world({
+      ...behind,
+      envExtra: { managedDropIn: DROP },
+      dirs: { [DROP]: ["20-b.json", "10-a.json", ".30-hidden.json", "notes.txt"] },
+      files: { [KNOWN]: onKnown, [`${DROP}/10-a.json`]: JSON.stringify(mkOn(false)), [`${DROP}/20-b.json`]: JSON.stringify(mkOn(true)), [`${DROP}/.30-hidden.json`]: "{", [`${DROP}/notes.txt`]: "{" },
+    });
+    const r = await w.go();
+    expect(r.rows[0]).toEndWith("; auto-update on: third-mkt FAILED (set on by managed settings)");
+    expect(autoOf(w.files.get(KNOWN), "third-mkt")).toBe(true);
+  });
+
+  test("a managed-settings.d that cannot be listed or a drop-in that is not JSON fails the part", async () => {
+    // Fails on: the drop-in listing and parse checks in readManaged (claude.ts): an unreadable drop-in treated as none.
+    const noList = world({ ...behind, envExtra: { managedDropIn: DROP }, dirs: { [DROP]: undefined }, files: { [KNOWN]: onKnown } });
+    expect((await noList.go()).rows[0]).toEndWith("; auto-update unknown (managed-settings.d not readable)");
+    const bad = world({ ...behind, envExtra: { managedDropIn: DROP }, dirs: { [DROP]: ["10-a.json"] }, files: { [KNOWN]: onKnown, [`${DROP}/10-a.json`]: "{not json" } });
+    expect((await bad.go()).rows[0]).toEndWith("; auto-update unknown (managed-settings.d not readable)");
+  });
+
+  const SYS = "/mdm.test/com.anthropic.claudecode.plist";
+  const USR = "/mdm.test/user/com.anthropic.claudecode.plist";
+  const mdm = (plists: Record<string, Record<string, unknown>>, files: Record<string, string> = {}, extra: Partial<Parameters<typeof world>[0]> = {}) =>
+    world({ ...behind, ...extra, plists, envExtra: { managedProfiles: [SYS, USR] }, files: { [KNOWN]: onKnown, ...Object.fromEntries(Object.keys(plists).map((k) => [k, "bplist00"])), ...files } });
+
+  test("a macOS profile that sets a policy key outranks the managed files: their marketplace entries are ignored (first-wins)", async () => {
+    // Fails on: the selected-source choice in readManaged (claude.ts): the file's autoUpdate false was believed, the lane reported nothing on, and Claude Code auto-updated outside the review.
+    const w = mdm({ [SYS]: { model: "m" } }, { [MANAGED]: JSON.stringify(mkOn(false)) });
+    expect((await w.go()).rows[0]).toEndWith("; auto-update turned off: third-mkt");
+  });
+
+  test("a profile that sets autoUpdate on locks it, whatever the managed file says: FAILED, nothing written", async () => {
+    // Fails on: the profile's extraKnownMarketplaces in readManaged (claude.ts): the lane wrote a user-level false the profile overrides, and said turned off.
+    const w = mdm({ [SYS]: mkOn(true) }, { [MANAGED]: JSON.stringify(mkOn(false)) });
+    const before = w.files.get(KNOWN);
+    const r = await w.go();
+    expect(r.rows[0]).toEndWith("; auto-update on: third-mkt FAILED (set on by managed settings)");
+    expect(w.files.get(KNOWN)).toBe(before);
+  });
+
+  test("a profile's env outranks the user's settings env: its FORCE_AUTOUPDATE_PLUGINS turns the pass back on", async () => {
+    // Fails on: the env merge across sources in readManaged (claude.ts): a user DISABLE_AUTOUPDATER=1 judged the pass off while the profile forced plugin auto-update.
+    const w = mdm({ [SYS]: { env: { FORCE_AUTOUPDATE_PLUGINS: "1" } } }, { [SETTINGS]: JSON.stringify({ env: { DISABLE_AUTOUPDATER: "1" } }) });
+    expect((await w.go()).rows[0]).toEndWith("; auto-update turned off: third-mkt");
+  });
+
+  test("a profile with only control keys is not a source: the managed file stays selected", async () => {
+    // Fails on: the policy-key test in readManaged (claude.ts): a profile of control keys alone outranked the file that locks autoUpdate on.
+    const w = mdm({ [SYS]: { managedSourcesBehavior: "first-wins" } }, { [MANAGED]: JSON.stringify(mkOn(true)) });
+    expect((await w.go()).rows[0]).toEndWith("; auto-update on: third-mkt FAILED (set on by managed settings)");
+  });
+
+  test("a per-user profile is read as well as the system one", async () => {
+    // Fails on: the profile list in readManaged (claude.ts): a per-user profile locking autoUpdate on was never read.
+    const w = mdm({ [USR]: mkOn(true) });
+    expect((await w.go()).rows[0]).toEndWith("; auto-update on: third-mkt FAILED (set on by managed settings)");
+  });
+
+  test("a profile that is there and cannot be read or parsed fails the part: never off", async () => {
+    // Fails on: the profile checks in readManaged (claude.ts): an unreadable profile was taken as absent and the row said off.
+    const unparsed = mdm({}, { [SYS]: "bplist00" });
+    expect((await unparsed.go()).rows[0]).toEndWith("; auto-update unknown (managed profile not readable)");
+    const denied = mdm({ [SYS]: mkOn(true) }, {}, { deny: [SYS] });
+    const r = await denied.go();
+    expect(r.rows[0]).toEndWith("; auto-update unknown (managed profile not readable)");
+    expect(r.failed).toContain("plugin:.claude-example:autoupdate");
+  });
+
+  test("managedSourcesBehavior other than first-wins is not handled: the part fails rather than guessing", async () => {
+    // Fails on: the managedSourcesBehavior check in readManaged (claude.ts): a merge policy read as first-wins.
+    const w = mdm({ [SYS]: { managedSourcesBehavior: "merge", ...mkOn(false) } });
+    expect((await w.go()).rows[0]).toEndWith("; auto-update unknown (managedSourcesBehavior not handled)");
+  });
+
+  test("a selected managed source that sets policyHelper is not run: the part fails, whichever source it is in; an unselected one is ignored", async () => {
+    // Fails on: the policyHelper check on the selected source in readManaged (claude.ts): the helper's own managed settings were never seen and the row said off.
+    const inProfile = mdm({ [SYS]: { policyHelper: { command: "example-helper" }, ...mkOn(false) } });
+    expect((await inProfile.go()).rows[0]).toEndWith("; auto-update unknown (managed policy helper not run)");
+    const inFile = world({ ...behind, files: { [KNOWN]: onKnown, [MANAGED]: JSON.stringify({ policyHelper: { command: "example-helper" } }) } });
+    expect((await inFile.go()).rows[0]).toEndWith("; auto-update unknown (managed policy helper not run)");
+    const unselected = mdm({ [SYS]: { model: "m" } }, { [MANAGED]: JSON.stringify({ policyHelper: { command: "example-helper" } }) });
+    expect((await unselected.go()).rows[0]).toEndWith("; auto-update turned off: third-mkt");
+  });
+
+  test("a system and a per-user profile that both set a policy key are unknown: their precedence is not documented", async () => {
+    // Fails on: the conflict check in readManaged (claude.ts): the later profile was merged over the earlier and the row said off.
+    const w = mdm({ [SYS]: mkOn(true), [USR]: mkOn(false) });
+    expect((await w.go()).rows[0]).toEndWith("; auto-update unknown (managed profiles both set policy)");
+    const one = mdm({ [SYS]: { managedSourcesBehavior: "first-wins" }, [USR]: mkOn(true) });
+    expect((await one.go()).rows[0]).toEndWith("; auto-update on: third-mkt FAILED (set on by managed settings)");
+  });
+
+  test("managedSourcesBehavior counts from the highest-ranked source that carries it or a policy key only", async () => {
+    // Fails on: the behavior source choice in readManaged (claude.ts): a merge in a lower source failed a run whose selected source says nothing.
+    const lower = mdm({ [SYS]: { model: "m" } }, { [MANAGED]: JSON.stringify({ managedSourcesBehavior: "merge" }) });
+    expect((await lower.go()).rows[0]).toEndWith("; auto-update turned off: third-mkt");
+    const top = mdm({ [SYS]: { managedSourcesBehavior: "merge" } }, { [MANAGED]: JSON.stringify(mkOn(false)) });
+    expect((await top.go()).rows[0]).toEndWith("; auto-update unknown (managedSourcesBehavior not handled)");
+  });
+
+  test("an empty managed-settings.json or drop-in is an empty document", async () => {
+    // Fails on: the blank-text case in readManaged (claude.ts): an empty file failed the part as not readable.
+    const DROP = "/managed.test/managed-settings.d";
+    const w = world({ ...behind, envExtra: { managedDropIn: DROP }, dirs: { [DROP]: ["10-a.json"] }, files: { [KNOWN]: onKnown, [MANAGED]: "", [`${DROP}/10-a.json`]: "\n" } });
+    expect((await w.go()).rows[0]).toEndWith("; auto-update turned off: third-mkt");
+  });
+
+  test("the selected managed source's env stands alone: a managed file's env is ignored under a selected profile", async () => {
+    // Fails on: the env choice in readManaged (claude.ts): the file's DISABLE_AUTOUPDATER=1 was merged into a selected profile, so the lane judged the pass off while Claude Code kept updating.
+    const shared = mdm({ [SYS]: { env: { DISABLE_AUTOUPDATER: "0" } } }, { [MANAGED]: JSON.stringify({ env: { DISABLE_AUTOUPDATER: "1" } }) });
+    expect((await shared.go()).rows[0]).toEndWith("; auto-update turned off: third-mkt");
+    const other = mdm({ [SYS]: { model: "m" } }, { [MANAGED]: JSON.stringify({ env: { DISABLE_AUTOUPDATER: "1" } }) });
+    expect((await other.go()).rows[0]).toEndWith("; auto-update turned off: third-mkt");
+    // With no profile the file is the selected source and its env counts.
+    const file = mdm({}, { [MANAGED]: JSON.stringify({ env: { DISABLE_AUTOUPDATER: "1" } }) });
+    expect((await file.go()).rows[0]).not.toContain("auto-update");
+  });
+
+  test("a user settings.json or known_marketplaces.json that exists and cannot be read or parsed fails the part: only a missing file is absent", async () => {
+    // Fails on: the strict reads in autoUpdate (claude.ts): an unreadable settings.json read as {} missed a user autoUpdate:true, a broken known_marketplaces.json counted no marketplace as on.
+    const fresh = (o: Parameters<typeof world>[0] extends infer W ? Partial<W> : never) => world({ ...behind, files: { [KNOWN]: onKnown }, ...o });
+    const set = fresh({ deny: [SETTINGS], files: { [KNOWN]: onKnown, [SETTINGS]: "{}" } });
+    const r = await set.go();
+    expect(r.rows[0]).toEndWith("; auto-update unknown (settings.json not readable)");
+    expect(r.failed).toContain("plugin:.claude-example:autoupdate");
+    const kn = fresh({ deny: [KNOWN] });
+    expect((await kn.go()).rows[0]).toEndWith("; auto-update unknown (known_marketplaces.json not readable)");
+    const bad = fresh({ files: { [KNOWN]: "{not json" } });
+    expect((await bad.go()).rows[0]).toEndWith("; auto-update unknown (known_marketplaces.json not readable)");
+    // A blank file is an empty document, not an unreadable one.
+    const blank = fresh({ files: { [KNOWN]: onKnown, [SETTINGS]: "\n" } });
+    expect((await blank.go()).rows[0]).toEndWith("; auto-update turned off: third-mkt");
+    const list = fresh({ files: { [KNOWN]: "[]" } });
+    expect((await list.go()).rows[0]).toEndWith("; auto-update unknown (known_marketplaces.json not readable)");
+  });
+
+  test("a cached remote settings file in the profile that sets a policy key is unknown: server-managed settings outrank everything and are not read", async () => {
+    // Fails on: the remote-settings.json check in autoUpdate (claude.ts): a cached server policy was ignored and the row said off.
+    const REMOTE = `${PROF}/remote-settings.json`;
+    const part = async (files: Record<string, string>, deny: string[] = []) => (await world({ ...behind, deny, files: { [KNOWN]: onKnown, ...files } }).go()).rows[0];
+    expect(await part({ [REMOTE]: JSON.stringify({ model: "m" }) })).toEndWith("; auto-update unknown (remote managed settings present, not read)");
+    expect(await part({ [REMOTE]: "{not json" })).toEndWith("; auto-update unknown (remote-settings.json not readable)");
+    expect(await part({ [REMOTE]: "{}" }, [REMOTE])).toEndWith("; auto-update unknown (remote-settings.json not readable)");
+    // An empty cache or none is no policy.
+    expect(await part({ [REMOTE]: "{}" })).toEndWith("; auto-update turned off: third-mkt");
+    expect(await part({})).toEndWith("; auto-update turned off: third-mkt");
+  });
+
+  test("a marketplace entry of a later managed file replaces the earlier one whole, and a drop-in's env merges per variable", async () => {
+    // Fails on: the merge in readManaged (claude.ts): an entry merged field by field kept the earlier autoUpdate true (locked FAILED), an env block replaced whole lost DISABLE_AUTOUPDATER.
+    const DROP = "/managed.test/managed-settings.d";
+    const whole = world({ ...behind, envExtra: { managedDropIn: DROP }, dirs: { [DROP]: ["10-a.json"] }, files: { [KNOWN]: onKnown, [MANAGED]: JSON.stringify(mkOn(true)), [`${DROP}/10-a.json`]: JSON.stringify({ extraKnownMarketplaces: { "third-mkt": { source: { source: "github", repo: "example-other/plugins" } } } }) } });
+    expect((await whole.go()).rows[0]).toEndWith("; auto-update turned off: third-mkt");
+    const envs = world({ ...behind, envExtra: { managedDropIn: DROP }, dirs: { [DROP]: ["10-a.json"] }, files: { [KNOWN]: onKnown, [MANAGED]: JSON.stringify({ env: { DISABLE_AUTOUPDATER: "1" } }), [`${DROP}/10-a.json`]: JSON.stringify({ env: { OTHER: "x" } }) } });
+    expect((await envs.go()).rows[0]).not.toContain("auto-update");
+  });
+
+  test("a managed env value outranks the user's for the same variable", async () => {
+    // Fails on: the spread order of the two env blocks in autoUpdatePassOn (claude.ts): the user's DISABLE_AUTOUPDATER=1 won over the managed 0.
+    const w = world({ ...behind, files: { [KNOWN]: onKnown, [SETTINGS]: JSON.stringify({ env: { DISABLE_AUTOUPDATER: "1" } }), [MANAGED]: JSON.stringify({ env: { DISABLE_AUTOUPDATER: "0" } }) } });
+    expect((await w.go()).rows[0]).toEndWith("; auto-update turned off: third-mkt");
+  });
+  test("an env var counts as set the way Claude Code reads it: 1, true, yes, on in any casing for the boolean ones; any non-empty value for DISABLE_NONESSENTIAL_TRAFFIC", async () => {
+    // Fails on: envOn and envPresent in autoUpdatePassOn (claude.ts): "no" or "2" turned the pass off, and a "0" traffic flag did not.
+    const passOff = async (env: Record<string, string>) => {
+      const w = world({ ...behind, files: { [KNOWN]: onKnown, [SETTINGS]: JSON.stringify({ env }) } });
+      return !(await w.go()).rows[0]!.includes("auto-update");
+    };
+    expect(await passOff({ DISABLE_AUTOUPDATER: "YES" })).toBe(true);
+    expect(await passOff({ DISABLE_UPDATES: "on" })).toBe(true);
+    expect(await passOff({ DISABLE_AUTOUPDATER: "no" })).toBe(false);
+    expect(await passOff({ DISABLE_AUTOUPDATER: "2" })).toBe(false);
+    expect(await passOff({ DISABLE_AUTOUPDATER: "0" })).toBe(false);
+    expect(await passOff({ CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "0" })).toBe(true);
+    expect(await passOff({ CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "" })).toBe(false);
+    expect(await passOff({ DISABLE_AUTOUPDATER: "1", FORCE_AUTOUPDATE_PLUGINS: "no" })).toBe(true);
+    expect(await passOff({ DISABLE_AUTOUPDATER: "1", FORCE_AUTOUPDATE_PLUGINS: "yes" })).toBe(false);
+  });
+
+  test("a settings.json that is not JSON fails the part and nothing is written", async () => {
+    // Fails on: the `!userSettings` check in autoUpdate (claude.ts): a broken settings.json read as empty and rewritten over.
+    const w = world({ ...behind, files: { [KNOWN]: onKnown, [SETTINGS]: "{not json" } });
+    const r = await w.go();
+    expect(r.rows[0]).toEndWith("; auto-update unknown (settings.json not readable)");
+    expect(w.files.get(SETTINGS)).toBe("{not json");
+    expect(autoOf(w.files.get(KNOWN), "third-mkt")).toBe(true);
+  });
+
+  test("a write that fails leaves the marketplace on: a FAILED part and a log line, not 'turned off'", async () => {
+    // Fails on: the catch in the write of autoUpdate (claude.ts): a failed write reported as turned off.
+    const w = world({ ...behind, failWrite: KNOWN, files: { [KNOWN]: onKnown } });
+    const r = await w.go();
+    expect(r.rows[0]).toContain("auto-update on: third-mkt FAILED (could not turn it off)");
+    expect(r.rows[0]).not.toContain("turned off");
+    expect(r.failed).toContain("plugin:.claude-example:autoupdate:third-mkt");
+    expect(w.log.some((l) => l.includes(`could not write ${KNOWN} (`))).toBe(true);
+  });
+
+  test("a run that is stopping reports the marketplace on and writes nothing", async () => {
+    // Fails on: the env.stopping() check before the write in autoUpdate (claude.ts): a stopping run rewrote the profile.
+    const w = world({ ...behind, stopping: true, files: { [KNOWN]: onKnown } });
+    const before = w.files.get(KNOWN);
+    const r = await w.go();
+    expect(r.rows[0]).toContain("auto-update on: third-mkt (stopping)");
+    expect(w.files.get(KNOWN)).toBe(before);
+  });
+
+  test("the claude step of a real run lists the managed-settings.d directory strictly: a missing one is empty, an unreadable one fails the part", async () => {
+    // Fails on: the listDirStrict wiring in pluginsStep (run-steps.ts): the lane given no lister reads every drop-in directory as unreadable.
+    const files = new Map([[`${PROF}/plugins/installed_plugins.json`, installed([{ id: "a@own-mkt", version: "1.0.0" }])]]);
+    const lane = async (list: (p: string) => Promise<string[] | undefined>) => {
+      const fs = { home: HOME, isExecutable: async () => true, readFile: async (p: string) => files.get(p), readState: async (p: string) => files.get(p), listDirStrict: list, writeFile: async () => {} };
+      const rt = { cfg: { stateDir: STATE, claudeCode: "claude", claudePlugins: { profiles: [PROF], ownOwners: [], review: true }, caps: {} }, opts: {}, dryRun: true, log: [] as string[], x: async () => ({ rc: 0, out: "", err: "" }), step: async (_k: string, _n: string, f: () => Promise<void>) => f(), fs, host: "hosta", notify: async () => {}, r: {}, fresh: { note: () => {} }, record: { add: async () => {} } };
+      return pluginsStep(rt as never);
+    };
+    if (process.platform !== "darwin" && process.platform !== "linux") return;
+    expect(((await lane(async () => []))?.failed ?? []).filter((f) => f.endsWith("autoupdate"))).toEqual([]);
+    expect(((await lane(async () => undefined))?.failed ?? []).filter((f) => f.endsWith("autoupdate"))).toHaveLength(1);
+  });
+
+  test("the claude step of a real run reads the macOS system and per-user profiles through plistJson (macOS only: elsewhere the test returns at once)", async () => {
+    // Fails on: the plistJson wiring in pluginsStep (run-steps.ts): a present profile read as not readable, so no marketplace was named.
+    if (process.platform !== "darwin") return;
+    const PLIST = "/Library/Managed Preferences/com.anthropic.claudecode.plist";
+    const files = new Map([
+      [`${PROF}/plugins/installed_plugins.json`, installed([{ id: "ext@third-mkt", version: "1.0.0" }])],
+      [KNOWN, known({ "third-mkt": { source: { source: "github", repo: "example-other/plugins" }, autoUpdate: true } })],
+      [PLIST, "bplist00"],
+    ]);
+    const fs = { home: HOME, isExecutable: async () => true, readFile: async (p: string) => files.get(p), readState: async (p: string) => files.get(p), listDirStrict: async () => [], plistJson: async (p: string) => (p === PLIST ? mkOn(true) : undefined), writeFile: async () => {} };
+    const rt = { cfg: { stateDir: STATE, claudeCode: "claude", claudePlugins: { profiles: [PROF], ownOwners: [], review: true }, caps: {} }, opts: {}, dryRun: true, log: [] as string[], x: async () => ({ rc: 0, out: "", err: "" }), step: async (_k: string, _n: string, f: () => Promise<void>) => f(), fs, host: "hosta", notify: async () => {}, r: {}, fresh: { note: () => {} }, record: { add: async () => {} } };
+    expect((await pluginsStep(rt as never))?.failed).toContain("plugin:.claude-example:autoupdate:third-mkt");
+    // The per-user profile path is wired too: the lock comes only from the profile of the user running the test.
+    const USER_PLIST = `/Library/Managed Preferences/${userInfo().username}/com.anthropic.claudecode.plist`;
+    files.delete(PLIST);
+    files.set(USER_PLIST, "bplist00");
+    fs.plistJson = async (p: string) => (p === USER_PLIST ? mkOn(true) : undefined);
+    expect((await pluginsStep(rt as never))?.failed).toContain("plugin:.claude-example:autoupdate:third-mkt");
+  });
+
   test("with review off the lane reports only: the marketplace stays on", async () => {
-    // Fails on: the cfg.review check before turnOffAutoUpdate: report-only mode changed a profile.
+    // Fails on: the cfg.review check before the write in autoUpdate (claude.ts): report-only mode changed a profile.
     const w = world({ ...behind, review: false, files: { [KNOWN]: known({ "third-mkt": { source: { source: "github", repo: "example-other/plugins" }, autoUpdate: true } }) } });
     const r = await w.go();
     expect(r.rows[0]).toEndWith("; auto-update on: third-mkt (report only)");

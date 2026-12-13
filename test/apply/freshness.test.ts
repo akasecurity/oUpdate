@@ -17,7 +17,9 @@ const STUCK: HostScript = { formulas: "pkgx", verbose: "pkgx (1.0) < 1.1", formu
 
 async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean } = {}) {
   const h = fakeHost(script);
-  const res = await applyHost(testConfig({ logFile: "/log.test/h.log", ...o.cfg }), h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB, now: NOW });
+  // As src/apply/fs.ts listDirStrict: a directory that does not exist lists as empty (the managed-settings.d of the plugins lane).
+  const fs = { ...h.fs, listDirStrict: async () => [] };
+  const res = await applyHost(testConfig({ logFile: "/log.test/h.log", ...o.cfg }), h.exec, fs, { dryRun: o.dryRun ?? false, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB, now: NOW });
   const read = (p: string) => {
     try {
       return h.files.get(p) === undefined ? undefined : JSON.parse(h.files.get(p)!);

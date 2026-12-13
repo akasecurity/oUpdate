@@ -2,6 +2,7 @@
 // update, the post-upgrade checks and the closing summary and notice.
 
 import { basename, dirname, join } from "node:path";
+import { userInfo } from "node:os";
 import { groupAlive, isStopping as execStopping, LOG_ONLY } from "./exec.ts";
 import { containersLane } from "./containers.ts";
 import { composeChecksStore, composeStep } from "./compose-local.ts";
@@ -253,6 +254,15 @@ export async function claudeCodeStep(rt: RunCtx): Promise<string | undefined> {
   return ccPart;
 }
 
+/** The login name of the user running oupdate, for the per-user managed preferences path; "" when it cannot be read. */
+const osUser = () => {
+  try {
+    return userInfo().username;
+  } catch {
+    return "";
+  }
+};
+
 /**
  * The Claude Code plugins lane (claude-plugins.ts), after the native update so a freshly updated claude does the work.
  * undefined when apply.claudePlugins is not set. A claude that is not executable is one FAILED row, never an abort.
@@ -272,6 +282,10 @@ export async function pluginsStep(rt: RunCtx): Promise<PluginLaneResult | undefi
     out = await claudePluginsLane(pc, {
       x, claude, home: fs.home, stateDir: cfg.stateDir, dryRun, host, log, notify,
       managedSettings: process.platform === "darwin" ? "/Library/Application Support/ClaudeCode/managed-settings.json" : process.platform === "linux" ? "/etc/claude-code/managed-settings.json" : undefined,
+      managedDropIn: process.platform === "darwin" ? "/Library/Application Support/ClaudeCode/managed-settings.d" : process.platform === "linux" ? "/etc/claude-code/managed-settings.d" : undefined,
+      ...(process.platform === "darwin" ? { managedProfiles: ["/Library/Managed Preferences/com.anthropic.claudecode.plist", ...(osUser() ? [`/Library/Managed Preferences/${osUser()}/com.anthropic.claudecode.plist`] : [])] } : {}),
+      ...(fs.plistJson ? { plistJson: (p: string) => fs.plistJson!(p) } : {}),
+      ...(fs.listDirStrict ? { listDirStrict: (p: string) => fs.listDirStrict!(p) } : {}),
       stopping: () => !!opts.isStopping?.() || execStopping(),
       readText: (p) => fs.readFile(p),
       ...(fs.readState ? { readState: (p: string) => fs.readState!(p) } : {}),

@@ -121,7 +121,7 @@ export interface ExtensionAdapter<I extends ExtItem, C = undefined> {
   /** The label of a root in rows, stage names and failure tokens, given every root of the run; the last path segment when absent. */
   label?(dir: string, all: string[]): string;
   /** The items of a root to check, and how many were left out of scope; or the part (or failure) that stands for the whole root. */
-  inventory(root: string, h: RootHelpers): Promise<{ stop: { part?: string; fail?: { token: string; text: string } } } | { items: I[]; skipped: number; ctx: C }>;
+  inventory(root: string, h: RootHelpers): Promise<{ stop: { part?: string; fail?: { token: string; text: string } } } | { items: I[]; skipped: number; skippedScope?: string; ctx: C }>;
   /** Before any change: refresh, guards. Returns a screen per item and parts to say last. */
   prepare?(root: string, items: I[], ctx: C, h: RootHelpers): Promise<{ screen?: (i: I) => Screen | undefined; trailing?: string[] }>;
   latest(i: I, ctx: C, h: RootHelpers): Promise<ExtLatest>;
@@ -426,7 +426,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
       if (inv.stop.fail) fail(inv.stop.fail.token, inv.stop.fail.text);
       return;
     }
-    const { items, skipped, ctx } = inv;
+    const { items, skipped, skippedScope, ctx } = inv;
     let current = 0;
     const unknown: string[] = [];
     const tail: string[] = [];
@@ -474,7 +474,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
       }
     }
     parts.push(`${current} current`, ...tail, ...unknown);
-    if (skipped) parts.push(`${skipped} project-scope not checked`);
+    if (skipped) parts.push(`${skipped} ${skippedScope ?? "project"}-scope not checked`);
     if (restart) parts.push(adapter.restartPart);
     parts.push(...(prep.trailing ?? []));
   }
