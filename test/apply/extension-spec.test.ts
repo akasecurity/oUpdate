@@ -4,7 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { parseApplyConfig } from "../../src/apply/config.ts";
 import { installHookHold, piPackagesLane, type PiEnv } from "../../src/apply/extensions/pi.ts";
 import { originHold } from "../../src/apply/extensions/spec.ts";
-import { extLaneEnv } from "../../src/apply/run-steps.ts";
+import { extLaneEnv, pluginsStep } from "../../src/apply/run-steps.ts";
 import { verdictsPath } from "../../src/apply/claude-plugins.ts";
 import { extensionLane } from "../../src/apply/extensions/lane.ts";
 import { parseWaiverList } from "../../src/waiver.ts";
@@ -445,13 +445,43 @@ describe("apply: holds and memory", () => {
     expect(w.calls.filter((c) => c.startsWith("pi ") || c.startsWith("rm -f"))).toEqual([]);
   });
 
-  test("an fs with no strict read starts no update that has files to keep, and says why", async () => {
-    // Fails on: the readState check before the alsoRecord reads (lane.ts): an unreadable file taken as absent through readText, as an fs without readState would.
+  test("a verdict store that cannot be read, or is no verdict list, fails the lane: nothing is checked and the store is never written over", async () => {
+    // Fails on: the verdict store read in extensionLane (lane.ts): an unreadable store read as empty and replaced by the next write, losing a stored FLAG.
+    const VER = `${STATE}/pi-package-verdicts.json`;
+    const flag = JSON.stringify({ entries: [{ id: "pi-web-access", sha256: "a".repeat(64), verdict: "FLAG", reason: "last update did not match the review", at: "2026-01-01T00:00:00.000Z" }] });
+    for (const [state, say] of [["EACCES", "pi-package-verdicts.json cannot be read (EACCES: permission denied)"], ["{not json", "pi-package-verdicts.json is not a verdict list"], ['{"entries":"none"}', "pi-package-verdicts.json is not a verdict list"]] as const) {
+      // As the real fs: readFile cannot tell an unreadable file from a missing one (undefined); readState throws on anything but a missing file.
+      const w = world({ files: { [VER]: flag } });
+      const read = w.env.readText;
+      const wrote: string[] = [];
+      const write = w.env.writeText;
+      w.env.writeText = async (p, t) => (wrote.push(p), write(p, t));
+      w.env.readText = async (p) => (p === VER ? undefined : read(p));
+      w.env.readState = async (p) => {
+        if (p !== VER) return read(p);
+        if (state === "EACCES") throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+        return state;
+      };
+      const r = await w.go();
+      expect(r.rows).toHaveLength(1);
+      expect(r.rows[0]).toContain(say);
+      expect(r.rows[0]).toContain("nothing was checked or written");
+      expect(r.failed).toEqual(["pi-package:verdicts"]);
+      expect(r.complete).toBe(false);
+      expect(w.calls.filter((c) => c.startsWith("pi ") || c.startsWith("npm "))).toEqual([]);
+      expect(wrote).toEqual([]);
+      expect(w.files.get(VER)).toBe(flag);
+    }
+  });
+
+  test("a lane whose fs has no strict read cannot trust its verdict store and checks nothing", async () => {
+    // Fails on: the readState check before the verdict store read (lane.ts): a store read through readText, which cannot tell unreadable from missing.
     const w = world({});
     delete w.env.readState;
     const r = await w.go();
-    expect(r.rows[0]).toContain("pi-web-access FAILED (could not keep package.json before the update: this fs has no strict read)");
-    expect(w.calls.filter((c) => c.startsWith("pi ") || c.startsWith("rm -f"))).toEqual([]);
+    expect(r.rows).toEqual([expect.stringContaining("pi-package-verdicts.json cannot be read safely: this fs has no strict read; nothing was checked or written")]);
+    expect(r.failed).toEqual(["pi-package:verdicts"]);
+    expect(w.calls.filter((c) => c.startsWith("pi ") || c.startsWith("npm "))).toEqual([]);
   });
 
   test("the lane env of a real run reads state strictly: a file that cannot be read throws, a missing one is undefined, and readText cannot tell them apart", async () => {
@@ -470,6 +500,31 @@ describe("apply: holds and memory", () => {
     await expect(env.readState!("/denied")).rejects.toThrow("EACCES");
     expect(await env.readState!("/there")).toBe("text");
     expect(await env.readState!("/missing")).toBeUndefined();
+  });
+
+  test("the Claude plugin lane of a real run reads its verdict store strictly: a missing store is empty, an unreadable one fails the lane", async () => {
+    // Fails on: the readState wiring in pluginsStep (run-steps.ts): the lane given no strict read refuses every run.
+    const denied = Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    const lane = async (deny: boolean) => {
+      const fs = {
+        home: HOME,
+        isExecutable: async () => true,
+        readFile: async () => undefined,
+        readState: async (p: string) => {
+          if (deny && p.endsWith("claude-plugin-verdicts.json")) throw denied;
+          return undefined;
+        },
+        writeFile: async () => {},
+      };
+      const log: string[] = [];
+      const rt = { cfg: { stateDir: STATE, claudeCode: "/bin.test/claude", claudePlugins: { profiles: ["/prof.test/p"], ownOwners: [], review: true }, caps: {} }, opts: {}, dryRun: true, log, x: async () => ({ rc: 0, out: "", err: "" }), step: async (_k: string, _n: string, f: () => Promise<void>) => f(), fs, host: "hosta", notify: async () => {}, r: {}, fresh: { note: () => {} }, record: { add: async () => {} } };
+      return pluginsStep(rt as never);
+    };
+    const ok = await lane(false);
+    expect(ok?.failed.filter((f) => f.endsWith(":verdicts"))).toEqual([]);
+    const bad = await lane(true);
+    expect(bad?.failed.filter((f) => f.endsWith(":verdicts"))).toHaveLength(1);
+    expect(bad?.rows.join("\n")).toContain("claude-plugin-verdicts.json cannot be read (EACCES: permission denied)");
   });
 
   test("a carried file the rollback cannot remove is said, in the part and the log, not reported as a clean rollback", async () => {
@@ -532,7 +587,7 @@ describe("config and ecosystems", () => {
   test("the generic lane takes any adapter: a stub adapter's kind, eco and files are used, not Claude's", async () => {
     // Fails on: adapter.verdictFile in the lane: a hard-coded Claude path.
     const written: string[] = [];
-    const env = { x: (async () => ({ rc: 0, out: "", err: "" })) as Exec, home: HOME, stateDir: STATE, dryRun: false, stopping: () => false, readText: async () => undefined, writeText: async (p: string) => void written.push(p), readTree: async () => ({ ok: false as const, why: "x" }), realpath: async (p: string) => p, review: async () => ({ approved: true }), notify: async () => {}, host: "h", log: [] as string[] };
+    const env = { x: (async () => ({ rc: 0, out: "", err: "" })) as Exec, home: HOME, stateDir: STATE, dryRun: false, stopping: () => false, readText: async () => undefined, readState: async () => undefined, writeText: async (p: string) => void written.push(p), readTree: async () => ({ ok: false as const, why: "x" }), realpath: async (p: string) => p, review: async () => ({ approved: true }), notify: async () => {}, host: "h", log: [] as string[] };
     const adapter = {
       kind: "pi-package" as const, eco: "pi-package" as const, title: "t", noun: "n", word: "thing", verdictFile: "v.json", stageDir: "s", restartPart: "again", cacheLayout: "x", roots: ["/r"],
       inventory: async () => ({ stop: { part: "none" } }),

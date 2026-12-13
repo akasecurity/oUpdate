@@ -274,6 +274,7 @@ export async function pluginsStep(rt: RunCtx): Promise<PluginLaneResult | undefi
       managedSettings: process.platform === "darwin" ? "/Library/Application Support/ClaudeCode/managed-settings.json" : process.platform === "linux" ? "/etc/claude-code/managed-settings.json" : undefined,
       stopping: () => !!opts.isStopping?.() || execStopping(),
       readText: (p) => fs.readFile(p),
+      ...(fs.readState ? { readState: (p: string) => fs.readState!(p) } : {}),
       writeText: (p, t) => fs.writeFile(p, t),
       readTree: (d, side) => (fs.readTree ? fs.readTree(d, side) : Promise.resolve({ ok: false as const, why: "no tree reader" })),
       realpath: (p) => (fs.realPath ? fs.realPath(p) : Promise.resolve(undefined)),
