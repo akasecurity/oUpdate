@@ -142,18 +142,45 @@ describe("restartUpgraded", () => {
       rmSync(g.dir, { recursive: true, force: true });
     }
   });
+  /**
+   * The script run in its own session (detached) and held to `limitMs`: a script that outlives the limit is reported as `timedOut`, and the script's
+   * process group is killed in every case, so the watchdog's sleep and everything else left in the script's group is gone when a bound is wrong. Under a
+   * shell with job control the check runs in a group of its own, which this kill does not reach: a test kills the check's recorded pids (killRecorded).
+   */
+  /** Kills the pids a check recorded in `dir` (files `self` and `child`), for the check's own group that runBounded's group kill does not reach. */
+  const killRecorded = async (dir: string) => {
+    const { readFileSync: rf } = await import("node:fs");
+    for (const f of ["self", "child"]) {
+      try { const pid = Number(rf(`${dir}/${f}`, "utf8").trim().split(/\s+/)[0]); if (pid > 1) process.kill(pid, "SIGKILL"); } catch {}
+    }
+  };
+  const runBounded = async (dir: string, argv: string[], limitMs: number) => {
+    const { existsSync: ex, readFileSync: rf, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    rmSync(join(dir, "ran"), { force: true });
+    const t0 = Date.now();
+    const p = Bun.spawn(argv, { env: { PATH: `${dir}:/usr/bin:/bin` }, stdout: "ignore", stderr: "ignore", detached: true });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = await Promise.race([p.exited.then(() => false), new Promise<boolean>((r) => { timer = setTimeout(() => r(true), limitMs); })]);
+    clearTimeout(timer);
+    const ms = Date.now() - t0;
+    try { process.kill(-p.pid, "SIGKILL"); } catch {}
+    return { ms, timedOut, ran: ex(join(dir, "ran")) ? rf(join(dir, "ran"), "utf8").trim() : undefined };
+  };
   test("the detached busy check is bounded on its own clock: one that ignores TERM and exits 0 after the bound is busy, and no restart is made", async () => {
     // Fails on: the watchdog only sending TERM and the script trusting the exit status (a check that traps TERM and exits 0 late restarted).
     const g = await gateDir();
     const { rmSync } = await import("node:fs");
     try {
-      g.check("trap '' TERM\nsleep 3\nexit 0");
+      // The check ignores TERM and answers 0 after 2 s, past the 1 s bound; 2 s keeps the run about 2 s inside a 4 s limit, so a loaded host does not flake it.
+      g.check(`echo $$ > "${g.dir}/self"\ntrap '' TERM\nsleep 2 &\necho $! > "${g.dir}/child"\nwait\nexit 0`);
       const { e, spawned } = env([TS_PLIST, HELPER]);
       await restartUpgraded(e, ["tailscale"], { deferred: [], helper: { path: HELPER, packages: [], detached: ["tailscale"], delaySec: 0 }, detachedLog: "/log.test", busyGate: [g.busy], busyTimeoutSec: 1 });
-      const r = await runScript(g.dir, spawned[0]!);
+      const r = await runBounded(g.dir, spawned[0]!, 4000);
+      expect(r.timedOut).toBe(false);
       expect(r.ran).toBeUndefined();
-      expect(r.ms).toBeLessThan(9000);
     } finally {
+      await killRecorded(g.dir);
       rmSync(g.dir, { recursive: true, force: true });
     }
   });
@@ -174,12 +201,12 @@ describe("restartUpgraded", () => {
       g.check(`echo $$ $(ps -o pgid= -p $$) > "${g.dir}/self"\nsleep 23 &\necho $! > "${g.dir}/child"\nwait`);
       const { e, spawned } = env([TS_PLIST, HELPER]);
       await restartUpgraded(e, ["tailscale"], { deferred: [], helper: { path: HELPER, packages: [], detached: ["tailscale"], delaySec: 0 }, detachedLog: "/log.test", busyGate: [g.busy], busyTimeoutSec: 1 });
-      const r = await runScript(g.dir, [shell, ...spawned[0]!.slice(1)]);
+      const r = await runBounded(g.dir, [shell, ...spawned[0]!.slice(1)], 3000);
       const [self, pgid] = rf(`${g.dir}/self`, "utf8").trim().split(/\s+/).map(Number);
       const child = Number(rf(`${g.dir}/child`, "utf8").trim());
       pids.push(self!, child);
-      for (let i = 0; i < 20 && (alive(self!) || (self === pgid && alive(child))); i++) await Bun.sleep(100);
-      return { ran: r.ran, ms: r.ms, ownGroup: self === pgid, selfAlive: alive(self!), childAlive: alive(child) };
+      for (let i = 0; i < 10 && (alive(self!) || (self === pgid && alive(child))); i++) await Bun.sleep(100);
+      return { ran: r.ran, ms: r.ms, timedOut: r.timedOut, ownGroup: self === pgid, selfAlive: alive(self!), childAlive: alive(child) };
     } finally {
       for (const pid of pids) if (pid > 1 && alive(pid)) process.kill(pid, "SIGKILL");
       rmSync(g.dir, { recursive: true, force: true });
@@ -188,6 +215,7 @@ describe("restartUpgraded", () => {
   test("a detached busy check that runs past the bound is stopped with everything it started: no process of the check outlives the script", async () => {
     // Fails on: the watchdog signalling only the check's own pid (its children were left running as orphans).
     const r = await pastBound("/bin/sh");
+    expect(r.timedOut).toBe(false);
     expect(r.ran).toBeUndefined();
     // Stopped by the TERM at the bound, well before the KILL after the grace.
     expect(r.ms).toBeLessThan(5000);
@@ -201,6 +229,7 @@ describe("restartUpgraded", () => {
     // Fails on: the watchdog signalling only the check's process group (dash leaves the check in the script's group, so the kill fails and nothing is stopped),
     // and on the TERM with no fallback to the pid (then only the KILL after the grace stops it).
     const r = await pastBound(DASH);
+    expect(r.timedOut).toBe(false);
     expect(r.ran).toBeUndefined();
     // Stopped by the TERM at the bound, well before the KILL after the grace.
     expect(r.ms).toBeLessThan(5000);
