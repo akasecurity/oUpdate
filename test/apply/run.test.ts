@@ -1763,9 +1763,11 @@ describe("an auto-updating cask with a prefixed bundle version brew will not upg
   });
   const LIST = "brew list --cask --versions browser-x";
   const REMOVED = "/state.test/removed-casks.json";
+  const NOT_INSTALLED = { rc: 1, out: "", err: "Error: Cask 'browser-x' is not installed." };
+  const failsReinstall = { ...base, upgradeRc: { "reinstall --cask browser-x": 1 } };
   test("a reinstall that fails after brew uninstalled the cask is REMOVED: a FAILED token, the fix in the log and a record for later runs", async () => {
     // Fails on: the brew list check after a failed prefixed reinstall in casksSection: brew reinstall --cask has no rollback, and the cask vanished from every later read.
-    const r = await run({ ...base, upgradeRc: { "reinstall --cask browser-x": 1 }, answers: { [INFO]: info, [LIST]: { rc: 1, out: "" } } });
+    const r = await run({ ...base, upgradeRc: { "reinstall --cask browser-x": 1 }, answers: { [INFO]: info, [LIST]: NOT_INSTALLED } });
     expect(r.brew).toContain("cask-removed:browser-x");
     expect(r.text).toContain("browser-x: REMOVED, not reinstalled — brew install --cask browser-x");
     expect(JSON.parse(r.files.get(REMOVED) ?? "{}")).toEqual({ casks: ["browser-x"] });
@@ -1779,12 +1781,66 @@ describe("an auto-updating cask with a prefixed bundle version brew will not upg
   test("a recorded REMOVED cask fails every later run until brew lists it again, then the record is cleared", async () => {
     // Fails on: the removed-casks check at the start of brewSection: the next run no longer saw the cask at all.
     const files = { [REMOVED]: JSON.stringify({ casks: ["browser-x"] }) };
-    const still = await run({ casks: "", files, answers: { [INFO]: { rc: 0, out: JSON.stringify({ casks: [] }) }, [LIST]: { rc: 1, out: "" } } });
+    const still = await run({ casks: "", files, answers: { [INFO]: { rc: 0, out: JSON.stringify({ casks: [] }) }, [LIST]: NOT_INSTALLED } });
     expect(still.brew).toContain("cask-removed:browser-x");
     expect(still.text).toContain("browser-x: REMOVED, not reinstalled — brew install --cask browser-x");
     const back = await run({ casks: "", files, answers: { [INFO]: { rc: 0, out: JSON.stringify({ casks: [] }) }, [LIST]: { rc: 0, out: "browser-x 1.101.63.0,201.63\n" } } });
     expect(back.brew).not.toContain("cask-removed:browser-x");
     expect(JSON.parse(back.files.get(REMOVED) ?? "{}")).toEqual({ casks: [] });
+  });
+  test("brew list failing with output on stdout is still not installed when stderr says so", async () => {
+    // Fails on: the `l.rc === 0` test in listed (removed-casks.ts): a row on stdout beside a nonzero rc was read as installed.
+    const r = await run({ ...failsReinstall, answers: { [INFO]: info, [LIST]: { ...NOT_INSTALLED, out: "browser-x 1.100.62.0,200.62\n" } } });
+    expect(r.brew).toContain("cask-removed:browser-x");
+  });
+  test("a brew list failure that does not say not installed is cask-list-unread: not REMOVED, nothing recorded", async () => {
+    // Fails on: the `not installed` match in listed (removed-casks.ts): any failed list was taken as the cask being gone.
+    const r = await run({ ...failsReinstall, answers: { [INFO]: info, [LIST]: { rc: 1, out: "", err: "Error: permission denied" } } });
+    expect(r.brew).toContain("cask-list-unread:browser-x");
+    expect(r.brew).not.toContain("cask-removed:browser-x");
+    expect(r.files.get(REMOVED)).toBeUndefined();
+  });
+  test("an unreadable record is FAILED removed-casks-read and is not written over", async () => {
+    // Fails on: the undefined return of readRemoved (removed-casks.ts): the corrupt record was replaced by one holding only this cask.
+    const files = { [REMOVED]: "{not json" };
+    const r = await run({ ...failsReinstall, files, answers: { [INFO]: info, [LIST]: NOT_INSTALLED } });
+    expect(r.brew).toContain("removed-casks-read");
+    expect(r.brew).toContain("cask-removed:browser-x");
+    expect(r.files.get(REMOVED)).toBe("{not json");
+  });
+  test("a recorded REMOVED cask is checked even when brew update fails", async () => {
+    // Fails on: the place of checkRecordedRemoved in brewSection (run-brew.ts): after the update, its failure returned before the check.
+    const files = { [REMOVED]: JSON.stringify({ casks: ["browser-x"] }) };
+    const r = await run({ casks: "", files, rc: { "brew update": 1 }, answers: { [LIST]: NOT_INSTALLED } });
+    expect(r.brew).toContain("cask-removed:browser-x");
+    expect(r.brew).toContain("update");
+  });
+  test("a dry run clears no record, even for a cask listed again", async () => {
+    // Fails on: the `!rt.dryRun` guard in checkRecordedRemoved (removed-casks.ts): a dry run rewrote the record.
+    const rec = JSON.stringify({ casks: ["browser-x"] });
+    const r = await run({ casks: "", files: { [REMOVED]: rec }, answers: { [INFO]: { rc: 0, out: JSON.stringify({ casks: [] }) }, [LIST]: { rc: 0, out: "browser-x 1.101.63.0,201.63\n" } } }, { dryRun: true });
+    expect(r.files.get(REMOVED)).toBe(rec);
+  });
+  test("a cask already recorded is not recorded twice when its reinstall fails again", async () => {
+    // Fails on: the `includes` test in checkRemovedAfterReinstall (removed-casks.ts): the cask was appended again.
+    const files = { [REMOVED]: JSON.stringify({ casks: ["browser-x"] }) };
+    const r = await run({ ...failsReinstall, files, answers: { [INFO]: info, [LIST]: NOT_INSTALLED } });
+    expect(r.calls).toContain("brew reinstall --cask browser-x");
+    expect(JSON.parse(r.files.get(REMOVED) ?? "{}")).toEqual({ casks: ["browser-x"] });
+  });
+  test("a reinstall's duration is logged like an upgrade's", async () => {
+    // Fails on: the `reinstall` arm of `upgrading` in the exec wrapper (run.ts): only brew upgrade was timed.
+    const r = await run(base);
+    expect(r.log.some((l) => /^ {2}reinstall --cask browser-x: \d+ s$/.test(l))).toBe(true);
+  });
+  test("two reinstall time-outs in a row open the breaker like two upgrade ones", async () => {
+    // Fails on: the `reinstall` arm of `upgrading` in the exec wrapper (run.ts): reinstall time-outs never counted, so the third cask was tried.
+    const tok = (t: string) => ({ token: t, version: "1.101.63.0,201.63", installed: "1.100.62.0,200.62", bundle_short_version: "158.1.100.62", auto_updates: true, outdated: false });
+    const three = { rc: 0, out: JSON.stringify({ formulae: [], casks: ["browser-a", "browser-b", "browser-c"].map(tok) }) };
+    const listed = Object.fromEntries(["a", "b", "c"].map((k) => [`brew list --cask --versions browser-${k}`, { rc: 0, out: `browser-${k} 1.100.62.0,200.62\n` }]));
+    const r = await run({ casks: "", caskTaps: { "browser-a": "homebrew/cask", "browser-b": "homebrew/cask", "browser-c": "homebrew/cask" }, lsof: [LSOF_NONE], timeout: ["brew reinstall --cask browser-a", "brew reinstall --cask browser-b"], answers: { [INFO]: three, ...listed } });
+    expect(r.calls).not.toContain("brew reinstall --cask browser-c");
+    expect(r.log.some((l) => l.includes("2 brew upgrades in a row hit the 500 ms time box"))).toBe(true);
   });
   test("a vendor that drops the prefix: a plain bundle at the cask version reads back as upgraded", async () => {
     // Fails on: the read-back accepting only a prefixed bundle at the cask version.

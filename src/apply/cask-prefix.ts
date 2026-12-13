@@ -18,6 +18,9 @@ export interface PrefixedCask {
 
 const PLAIN = /^\d+(?:\.\d+)*$/;
 
+/** The marker the freshness record's `from` carries for a prefixed cask: it is the app's bundle version, not the installed cask version. */
+export const BUNDLE_MARK = "bundle ";
+
 /** Numeric order of two dotted versions; a missing part is 0, so "1.2" equals "1.2.0". */
 function order(a: string, b: string): -1 | 0 | 1 {
   const x = a.split(".").map(Number);
@@ -42,7 +45,11 @@ export function prefixedCompare(bundle: string, caskVersion: string): -1 | 0 | 1
   // follows it starts with that first part. One matching part alone is no signal: an app a major ahead of a lagging cask
   // ("2.1.5.2" against "1.5.3.0") is not prefixed. A cask version of fewer than three parts (counted before trailing zeros
   // are dropped) is too short to tell.
-  if (want.length < 3 || parts.length < 2 || Number(parts[0]) < 100 || Number(want[0]) >= 100 || Number(parts[1]) !== Number(want[0])) return undefined;
+  // What follows the prefix must be as long as the cask version with its trailing zeros dropped ("158.1" against "1.101.63.0" is
+  // not a prefixed bundle), and the prefix is a major of three digits (a year such as "2024" is not one).
+  let need = want.length;
+  while (need > 1 && Number(want[need - 1]) === 0) need--;
+  if (want.length < 3 || parts.length - 1 < need || Number(parts[0]) < 100 || Number(parts[0]) >= 1000 || Number(want[0]) >= 100 || Number(parts[1]) !== Number(want[0])) return undefined;
   return order(parts.slice(1).join("."), short);
 }
 
