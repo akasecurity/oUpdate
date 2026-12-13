@@ -55,7 +55,7 @@ export interface GlobalsBackend {
   /** The lane's name in the log, notices and record ("bun"). */
   label: "bun";
   /** What is outdated; flagged: current packages whose installed bytes are not the registry's (held, never updated by the lane); missing: the manager is not on this host (not managed here); why: the query failed. */
-  outdated: () => Promise<{ map: Map<string, Outdated>; flagged?: string[] } | { missing: true } | { why: string }>;
+  outdated: () => Promise<{ map: Map<string, Outdated>; flagged?: string[] } | { missing: true } | { why: string; flagged?: string[] }>;
   install: (pkg: string, version: string) => Promise<{ rc: number }>;
   installed: (pkg: string) => Promise<string | undefined>;
 }
@@ -222,27 +222,29 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
   };
   let outdated: Map<string, Outdated> | undefined;
   const preFlags: string[] = [];
+  let withFlags = (status: string) => status;
   if (g) {
     const a = await g.outdated();
     if ("missing" in a) {
       log.push(`${label}: not found — not managed here`);
       return { status: `not managed here (${label} not found)`, log };
     }
-    if ("why" in a) {
-      log.push(`${label}: globals query failed (${a.why}) — nothing upgraded`);
-      run.errored = true;
-      return { status: `ERROR — ${label} globals query failed (${a.why})`, log };
-    }
-    outdated = a.map;
+    // Packages held before a later read failed stay held: failed, noticed and in the status either way.
     for (const what of a.flagged ?? []) {
       preFlags.push(what);
       run.failed.push(what.split(" ")[0]!);
       log.push(`${label}: ${what} — FLAGGED, held while it differs; reinstall it by hand to clear`);
       await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(what)}\nLog: ${o.logFile ?? "-"}`);
     }
+    // The statuses below carry the flags found before any update.
+    withFlags = (status: string) => (preFlags.length ? [status === "nothing to update" ? "" : status, `FLAGGED — ${preFlags.join(", ")}`].filter(Boolean).join("; ") : status);
+    if ("why" in a) {
+      log.push(`${label}: globals query failed (${a.why}) — nothing upgraded`);
+      run.errored = true;
+      return { status: withFlags(`ERROR — ${label} globals query failed (${a.why})`), log };
+    }
+    outdated = a.map;
   }
-  // The statuses below carry the flags found before any update.
-  const withFlags = (status: string) => (preFlags.length ? [status === "nothing to update" ? "" : status, `FLAGGED — ${preFlags.join(", ")}`].filter(Boolean).join("; ") : status);
   // `npm outdated` exits 1 when something is outdated: the answer decides, not the exit code.
   const q = g ? { rc: 0, out: "" } : await exec([o.npm, "outdated", "-g", "--json"]);
   if (q.rc === 127) {
