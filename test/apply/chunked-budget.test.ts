@@ -6,7 +6,7 @@ import { openaiReviewer } from "../../src/adapters/reviewer/openai.ts";
 import { ReviewerError } from "../../src/review.ts";
 import { chunkedReview } from "../../src/apply/chunked.ts";
 import { reviewChunk } from "../../src/apply/verdict.ts";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { genFile } from "./helpers.ts";
@@ -103,6 +103,28 @@ describe("commandReviewer caller's cap", () => {
     expect((e as ReviewerError).capped).toBe(true);
     await Bun.sleep(1000);
     expect(existsSync(marker)).toBe(false);
+  }, 20000);
+});
+
+describe("commandReviewer kills what the cap cuts off", () => {
+  test("a command still running when the caller's cap ends is killed, and the call is the capped error", async () => {
+    // Fails on: `timeoutMs: capped ? left : own` in commandReviewer's review (command.ts): with the reviewer's own 600 s limit passed instead, the command ran on past the caller's cap.
+    const root = mkdtempSync(join(tmpdir(), "oup-cap-kill-"));
+    roots.push(root);
+    const pidFile = join(root, "pid");
+    const r = commandReviewer({ name: "slow", argv: ["/bin/sh", "-c", `echo $$ > '${pidFile}'; exec sleep 30`], workRoot: root });
+    const t0 = performance.now();
+    const e = await r.review("p", { timeoutMs: 600 }).then(() => undefined, (x: unknown) => x);
+    const took = performance.now() - t0;
+    expect((e as ReviewerError).capped).toBe(true);
+    expect(took).toBeLessThan(5000);
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    expect(pid).toBeGreaterThan(1);
+    let alive = true;
+    for (let i = 0; i < 40 && alive; i++) {
+      try { process.kill(pid, 0); await Bun.sleep(50); } catch { alive = false; }
+    }
+    expect(alive).toBe(false);
   }, 20000);
 });
 
