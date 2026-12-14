@@ -631,6 +631,28 @@ describe("a cask with a running process is deferred (oupdate#4)", () => {
     // A line under the cap keeps its text after a URL.
     expect(await failedTail("download https://example.test/app.dmg failed\n")).toEqual(["    brew: download https://example.test/app.dmg failed"]);
   });
+  test("the cap boundary: 2001 code points is capped, 2000 is not", async () => {
+    // Fails on: `cps.length > LINE_CAP` in cleanFrame (run-brew.ts): at 2001 the cut drops the "@" that ends the credentials, so the line must count as capped; at 2000 scrub sees the "@" and removes them.
+    const [over] = await failedTail(`https://oauth2:${"P".repeat(1985)}@\n`);
+    expect(`https://oauth2:${"P".repeat(1985)}@`.length).toBe(2001);
+    expect(over).toBe("    brew: https://…");
+    const [at] = await failedTail(`https://oauth2:${"P".repeat(1983)}@h\n`);
+    expect(`https://oauth2:${"P".repeat(1983)}@h`.length).toBe(2000);
+    expect(at).toBe("    brew: https://h");
+  });
+  test("a capped line stops after a secret word in any letter case", async () => {
+    // Fails on: the "i" flag of CAPPED_STOP in run-brew.ts: `Password=` and `Authorization=` did not stop the capped line, so the rest of their value was logged.
+    for (const word of ["Password", "Authorization", "TOKEN"]) {
+      const [out] = await failedTail(`${word}=${"zq9x ".repeat(600)}\n`);
+      expect(out).not.toContain("zq9x");
+    }
+  });
+  test("a signature value ends at the next &, the rest of the line is kept", async () => {
+    // Fails on: the `[^&\s]+` value of the signature mask in run-brew.ts: a wider value also hid the parameter after it.
+    const [out] = await failedTail("x-amz Signature=zq10x&Expires=1 more\n");
+    expect(out).not.toContain("zq10x");
+    expect(out).toContain("&Expires=1 more");
+  });
   test("prose about a digest or a signature is not masked, only Digest username= and signature=<v>", async () => {
     // Fails on: the Digest and signature masks in failureTail (run-brew.ts): "digest mismatch" and "invalid signature: ..." were rewritten and their reason lost.
     expect(await failedTail("SHA256 digest mismatch for /tmp/app.dmg\ninvalid signature: code object is not signed\n")).toEqual([
