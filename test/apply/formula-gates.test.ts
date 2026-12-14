@@ -317,6 +317,19 @@ describe("dynamicPath and the sibling and doc files it lets in", () => {
     const plain = `class Tool < Formula\n  CONF = File.read("x")\nend`;
     expect(otherTapFiles(changed, "Formula/tool.rb", plain, await codeOf(plain))).toEqual(["util/foo.go"]);
   });
+  test("a doc counts when the formula lists files at its own location (a glob there reaches the doc without naming it), not when it only names a path", async () => {
+    // Fails on: otherTapFiles, which counted a doc only by its file name: `path.parent.glob("*.md").each { |f| eval f.read }` reads README.md without it.
+    const changed = ["README.md", "docs/usage.md", "LICENSE", ".github/ci.yml", "util/foo.go"];
+    for (const line of [`  path.parent.glob("*.md").each { |f| eval f.read }`, `  Dir["#{__dir__}/../*.md"].each { |f| eval File.read(f) }`, `  tap.path.children.each { |f| load f }`]) {
+      const text = `class Tool < Formula\n${line}\nend`;
+      expect(otherTapFiles(changed, "Formula/tool.rb", text, await codeOf(text))).toEqual(changed);
+    }
+    // Controls: a location with no listing, or a listing with no location, still leaves a doc out.
+    for (const line of [`  system tap.path/"scripts/post.sh"`, `  bin.install Dir["*"]`]) {
+      const text = `class Tool < Formula\n${line}\nend`;
+      expect(otherTapFiles(changed, "Formula/tool.rb", text, await codeOf(text))).not.toContain("README.md");
+    }
+  });
   test("a doc counts only when its file name is in the formula's text", async () => {
     const changed = ["README.md", "README", "LICENSE.txt", ".github/ci.yml", "docs/usage.md"];
     const text = `class Tool < Formula\n  def install\n    doc.install "usage.md"\n    x = File.dirname(buildpath)\n  end\nend`;
