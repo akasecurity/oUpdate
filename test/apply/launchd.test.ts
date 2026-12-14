@@ -1,13 +1,15 @@
 // `oupdate host --launchd-plist`: prints the LaunchDaemon that schedules `oupdate host --apply`.
 import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { userInfo } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseHostCommand } from "../../src/host/cli.ts";
 import { launchdPlist, parseLaunchdArgs, type LaunchdArgs } from "../../src/host/launchd.ts";
 
 const tree = resolve(import.meta.dir, "../..");
-const root = mkdtempSync(join(tree, ".tmp-launchd-"));
+// The fixtures (a fake bun, app trees) live under the home directory, not the checkout: a checkout under a temp dir (a gate clone in /tmp) would make the
+// real bun path a "temporary path", which the parser refuses, and every row that runs the real checks would fail for that and nothing else.
+const root = mkdtempSync(join(homedir(), ".tmp-launchd-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 let n = 0;
 function config(apply: Record<string, unknown>) {
@@ -38,6 +40,10 @@ chmodSync(realBun, 0o755);
 const realBase = base.map((a, i) => (base[i - 1] === "--bun" ? realBun : base[i - 1] === "--app" ? tree : a));
 
 describe("parseLaunchdArgs", () => {
+  test("the fixture bun is not under a temp dir, wherever the checkout is", () => {
+    // Fails on: the fixture root under the checkout or os.tmpdir() (above): moved under /tmp, the rows that run the real checks hit the temporary-path rule instead of their own.
+    expect(parse(realBase)).toMatchObject({ bun: realBun });
+  });
   test("the full form", () => {
     expect(parse(base)).toEqual({
       label: "org.example.oupdate-apply", user: "svc", hour: 3, minute: 30, home: "/var/svc",
