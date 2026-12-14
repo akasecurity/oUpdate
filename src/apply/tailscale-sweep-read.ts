@@ -13,12 +13,21 @@ import { recordName, sameVersion, type SweepStatus } from "./tailscale-sweep.ts"
 export const SSH_TIMEOUT_MS = 20_000;
 const CONNECT_SECONDS = 10;
 const RECORD_MAX_BYTES = 4096;
+export const MAX_HOSTS = 64;
+/** A value shown in a message: JSON-quoted, cut at 64 characters, with DEL, the C1 controls and the line separators U+2028/U+2029 written out (JSON.stringify leaves them raw). */
+export const shown = (s: string): string => JSON.stringify(s.slice(0, 64)).replace(/[\u007f-\u009f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 
 /** A DNS host name: labels of letters, digits and inner hyphens, up to 63 characters each, 253 in all; no leading dash, no space, nothing a shell or ssh would read. */
 const LABEL = "[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?";
 const HOSTNAME = new RegExp(`^${LABEL}(?:\\.${LABEL})*$`);
-/** At least one letter: a name of digits and dots is an address to ssh (`0` is this machine), and a host is never named by address here. */
-export const validHostName = (h: string): boolean => h.length <= 253 && HOSTNAME.test(h) && /[A-Za-z]/.test(h);
+/**
+ * The last label must not be an address form: inet_aton reads `0x7f000001`, `0x7f.1`, `127.1` and `2130706433` as addresses (loopback and the like), so a name whose last
+ * label is all digits or 0x-hex is refused. A host is never named by address here (`0` is this machine to ssh).
+ */
+export const validHostName = (h: string): boolean => h.length <= 253 && HOSTNAME.test(h) && /[A-Za-z]/.test(h) && !/^(?:0x[0-9a-f]*|[0-9]+)$/i.test(h.slice(h.lastIndexOf(".") + 1));
+
+/** What the refusal says, so a host the config names with a rule the reader does not take (underscore, digits only) is explained and not just left waiting. */
+export const HOST_RULE = "letters, digits, '.' and '-' only, no underscore, not numeric or an address, 253 characters at most";
 
 /** An absolute folder of plain characters, no `..` and no empty or `.` step. */
 export const validStateDir = (d: string): boolean => /^\/[A-Za-z0-9._+\/-]*$/.test(d) && !d.split("/").slice(1).some((s) => s === ".." || s === "." ) && !d.includes("//") && d.length <= 1024;
@@ -49,14 +58,18 @@ export function recordStatus(text: string, host: string, version: string): Sweep
   return o.status === "verified" || o.status === "failed" ? o.status : undefined;
 }
 
-/** The reader's lines for the hosts, in the order given. Throws on a host name, folder or version that is not plain (nothing is run then). */
+/** The reader's lines for the hosts, in the order given, a host named twice read once (at its first place). Throws on a host name, folder or version that is not plain (nothing is run then). */
 export async function sweepReadLines(exec: Exec, hosts: readonly string[], stateDir: string, version: string): Promise<string[]> {
-  for (const h of hosts) if (!validHostName(h)) throw new Error(`not a host name: ${JSON.stringify(h.slice(0, 64))}`);
-  if (!validStateDir(stateDir)) throw new Error(`--state must be an absolute folder of letters, digits and . _ + - / (got ${JSON.stringify(stateDir.slice(0, 64))})`);
-  if (!validVersion(version)) throw new Error(`not a version: ${JSON.stringify(version.slice(0, 64))}`);
+  // A host named twice, in any letter case, is read once at its first spelling.
+  const seen = new Set<string>();
+  const distinct = hosts.filter((h) => !seen.has(h.toLowerCase()) && seen.add(h.toLowerCase()));
+  if (distinct.length > MAX_HOSTS) throw new Error(`at most ${MAX_HOSTS} hosts are read (got ${distinct.length})`);
+  for (const h of hosts) if (!validHostName(h)) throw new Error(`not a host name: ${shown(h)} (${HOST_RULE})`);
+  if (!validStateDir(stateDir)) throw new Error(`--state must be an absolute folder of letters, digits and . _ + - / (got ${shown(stateDir)})`);
+  if (!validVersion(version)) throw new Error(`not a version: ${shown(version)}`);
   // All hosts at once: each may take its full limit, and the sum of them one after another could pass the sweep's own limit on the reader and lose the lines already read.
   const lines = await Promise.all(
-    hosts.map(async (host): Promise<string | undefined> => {
+    distinct.map(async (host): Promise<string | undefined> => {
       let r;
       try {
         r = await exec(sshArgv(host, stateDir, version), { timeoutMs: SSH_TIMEOUT_MS, maxBytes: RECORD_MAX_BYTES, soft: true });
