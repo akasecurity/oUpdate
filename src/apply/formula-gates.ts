@@ -137,13 +137,16 @@ export function supportFilesChanged(changed: string[], sourceBuilt = false, link
  * The changed tap files a formula that loads other files can reach, besides its own file. Other formula and cask files count
  * only when a require or load line names them or the formula finds files by its own location (dynamicPath: a Dir glob or
  * a read at __dir__ can reach every one); otherwise a tap that bumps many formulae would hold each one on the others. A doc
- * (a readme, license, *.md, .github/) counts only when its file name is in the formula's text.
+ * (a readme, license, *.md, .github/) counts only when its file name is in the formula's text, or when the formula finds files by its own
+ * location and lists files (a glob, Dir[...], children), which reaches a doc without its name.
  */
+/** A formula's code that lists files (a glob, Dir[...], children, entries, find): at its own location it reaches a doc without naming it. */
+const LISTS_FILES = /(?<![\w$@])Dir\b|\.(?:glob|children|each_child|entries|find|each_entry)\b/;
 export function otherTapFiles(changed: string[], rbPath: string, text: string, code?: string): string[] {
   const near = dynamicPath(text, code);
   return changed.filter((f) => {
     if (f === "" || f === rbPath) return false;
-    if (isDoc(f)) return text.includes(f.split("/").at(-1)!);
+    if (isDoc(f)) return text.includes(f.split("/").at(-1)!) || (near && LISTS_FILES.test(code ?? text));
     return !isFormulaFile(f) || near || namesFile(text, f);
   });
 }
