@@ -38,8 +38,9 @@ const IMAGES: Record<string, Img> = {
  * rollbackUpStarts: a failing rollback up (rollbackUp) has started the old image all the same. afterRollbackUp: a `ps -q` after the
  * second up fails. oneoffs: stopped one-off containers (compose run) of web that `ps -a -q` lists, ids starting with f.
  * probeExits: how many of the service's last containers exit during its first check probe. tms: each call's timeoutMs.
+ * readMin: a `ps -q` or image read given less than this many ms times out, as docker would with so little time.
  */
-function fake(o: { compose?: number; running?: Record<string, string[]>; pulled?: string; pull?: number; up?: number; upTimeout?: boolean; stopping?: boolean; upRuns?: string; timeout?: string; images?: Record<string, Img>; checks?: (line: string, runs: string | undefined, cid: string) => { rc: number; out: string; timedOut?: boolean }; tag?: number; rollbackUp?: number; rollbackRuns?: string; probeMs?: number; probeSwaps?: string; exited?: number; removed?: number; afterUp?: "fail" | "timeout"; stale?: number; upRecreates?: boolean; config?: Record<string, unknown>; rollbackUpStarts?: boolean; afterRollbackUp?: boolean; oneoffs?: number; probeExits?: number } = {}) {
+function fake(o: { readMin?: number; compose?: number; running?: Record<string, string[]>; pulled?: string; pull?: number; up?: number; upTimeout?: boolean; stopping?: boolean; upRuns?: string; timeout?: string; images?: Record<string, Img>; checks?: (line: string, runs: string | undefined, cid: string) => { rc: number; out: string; timedOut?: boolean }; tag?: number; rollbackUp?: number; rollbackRuns?: string; probeMs?: number; probeSwaps?: string; exited?: number; removed?: number; afterUp?: "fail" | "timeout"; stale?: number; upRecreates?: boolean; config?: Record<string, unknown>; rollbackUpStarts?: boolean; afterRollbackUp?: boolean; oneoffs?: number; probeExits?: number } = {}) {
   const time = { t: 0 };
   const exited = new Set<string>();
   const calls: string[] = [];
@@ -66,6 +67,7 @@ function fake(o: { compose?: number; running?: Record<string, string[]>; pulled?
     calls.push(line);
     cwds.push(eo?.cwd);
     tms.push(eo?.timeoutMs);
+    if (o.readMin !== undefined && eo?.timeoutMs !== undefined && eo.timeoutMs < o.readMin && /^docker (compose ps -q|inspect --format \{\{\.Image\}\})/.test(line)) return { rc: 124, out: "", err: "", timedOut: true };
     if (o.timeout && line.startsWith(o.timeout)) return { rc: 124, out: "", err: "", timedOut: true };
     if (line === "docker compose version") return { rc: o.compose ?? 0, out: "", err: "" };
     if (line === "docker compose config --format json") return ok(JSON.stringify({ services: o.config ?? { web: { image: A }, db: { image: B }, tool: { build: { context: "." } } } }));
@@ -626,6 +628,13 @@ describe("composeStep", () => {
       const f = fake({ checks: () => ({ rc: 0, out: "503" }) });
       await step(f, http({ timeoutMs: 6000, rollback: false }), { frozen: true });
       expect(f.calls.filter((c) => c.startsWith("curl "))).toHaveLength(4);
+    });
+    test("an answer given just inside the deadline passes: the closing reads are not cut to the little time left", async () => {
+      // Fails on: FINAL_READ_MS in probe's floor (compose-local.ts): the replica and image reads got 1 ms, timed out, and a pass rolled back.
+      const f = fake({ checks: () => ({ rc: 0, out: "200" }), probeMs: 1999, readMin: 1000 });
+      const { res } = await step(f, http({ timeoutMs: 2000, rollback: false }));
+      expect(res?.checks?.[0]?.check).toBe("passed");
+      expect(res?.failed ?? []).toEqual([]);
     });
     test("a probe that ends past the deadline does not pass, and a health read shares one deadline", async () => {
       // Fails on: the deadline test after a probe in runCheck (compose-local.ts): a late answer was taken as passed.

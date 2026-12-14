@@ -50,6 +50,8 @@ export const DEFAULT_CHECK_TIMEOUT_MS = 60_000;
 const CHECK_INTERVAL_MS = 2000;
 /** A docker read's or an http probe's own limit, inside the check's timeout (an exec probe gets all that is left of it). */
 const PROBE_TIMEOUT_MS = 10_000;
+/** The reads after a passing answer (the replica floor and each container's image) get at least this, even with the deadline almost spent: a pass given in time is not failed by a read that had no time left. */
+const FINAL_READ_MS = 5000;
 
 /** A service left on an image that failed its check: kept between runs until it runs another image or passes. */
 export interface FailedCheck {
@@ -520,9 +522,9 @@ async function runCheck(chk: ServiceCheck, name: string, replicas: number, image
     const r = await probe(chk, name, replicas, image, d.run, left, () => Math.ceil(end - d.clock()));
     // A stop that came during the probe: an interrupted check, never a pass.
     if (d.stopping()) return STOPPED;
-    // An answer that came after the deadline is not taken.
-    if (r.ok && d.clock() <= end) return "passed";
-    why = r.ok || d.clock() > end ? "timed out" : r.why;
+    // A pass is one the probe took in time (it checks the deadline before its closing reads, which may run past it).
+    if (r.ok) return "passed";
+    why = d.clock() > end ? "timed out" : r.why;
     if (d.clock() > end) break;
     if ((!r.ok && r.final) || end - d.clock() <= CHECK_INTERVAL_MS) break;
     await d.sleep(CHECK_INTERVAL_MS);
@@ -533,12 +535,17 @@ async function runCheck(chk: ServiceCheck, name: string, replicas: number, image
 async function probe(chk: ServiceCheck, name: string, replicas: number, image: string, run: Run, left: () => number, rest: () => number): Promise<Probe> {
   const late: Probe = { ok: false, why: "timed out" };
   if (left() <= 0) return late;
-  if (chk.kind === "healthy") return healthy(name, replicas, run, left, late);
+  if (chk.kind === "healthy") {
+    const h = await healthy(name, replicas, run, left, late);
+    return h.ok && rest() < 0 ? late : h;
+  }
   // The replica floor: at least as many running containers as ran before the update, so one survivor's answer is not a pass. It is
   // read before the probe and again after a passing one, so a replica that exits during a slow probe does not pass with one left.
   // After the probe the floor also reads each running container's image again: a replica replaced by another image meanwhile is not the one checked.
   const floor = async (images = false): Promise<Probe> => {
-    const ps = await run(["docker", "compose", "ps", "-q", name], left());
+    // The re-read after a passing answer is not cut by the deadline: the answer was in time, so the read gets a floor of its own.
+    const budget = () => (images ? Math.max(left(), FINAL_READ_MS) : left());
+    const ps = await run(["docker", "compose", "ps", "-q", name], budget());
     if (ps.rc !== 0 || ps.timedOut) return { ok: false, why: "containers could not be read" };
     const ids = ps.out.split("\n").map((l) => l.trim()).filter(Boolean);
     const n = ids.length;
@@ -546,19 +553,20 @@ async function probe(chk: ServiceCheck, name: string, replicas: number, image: s
     if (images) {
       for (const id of ids) {
         if (!CONTAINER_ID.test(id)) return { ok: false, why: "an unexpected container id", final: true };
-        if (left() <= 0) return late;
-        const r = await run(["docker", "inspect", "--format", "{{.Image}}", id], left());
+        const r = await run(["docker", "inspect", "--format", "{{.Image}}", id], budget());
         if (r.rc !== 0 || r.timedOut) return { ok: false, why: "container images could not be read" };
         const img = r.out.trim();
         if (img !== image) return { ok: false, why: `a container runs ${img}, not ${image}` };
       }
     }
-    return left() <= 0 ? late : { ok: true };
+    return images || left() > 0 ? { ok: true } : late;
   };
   const before = await floor();
   if (!before.ok) return before;
   const r = await answer(chk, name, run, left, rest);
-  return r.ok ? floor(true) : r;
+  if (!r.ok) return r;
+  // An answer that came after the deadline is not taken.
+  return rest() < 0 ? late : floor(true);
 }
 
 async function answer(chk: Exclude<ServiceCheck, { kind: "healthy" }>, name: string, run: Run, left: () => number, rest: () => number): Promise<Probe> {
