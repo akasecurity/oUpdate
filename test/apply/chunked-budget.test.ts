@@ -106,6 +106,23 @@ describe("commandReviewer caller's cap", () => {
   }, 20000);
 });
 
+describe("commandReviewer with no time left on arrival", () => {
+  test("a cap already spent when the turn starts touches no review folder and spawns nothing", async () => {
+    // Fails on: the `deadline - performance.now() <= 0` refusal at the top of commandReviewer's turn (command.ts): without it the review folder is made and emptied (a
+    // setup and a spawn path run) for a call that has no time at all; the check after the setup then alone refused it.
+    const root = mkdtempSync(join(tmpdir(), "oup-cap-arrive-"));
+    roots.push(root);
+    const marker = join(root, "started");
+    const r = commandReviewer({ name: "marker", argv: ["/bin/sh", "-c", `: > '${marker}'; echo APPROVE`], workRoot: root });
+    for (const timeoutMs of [0, -5]) {
+      const e = await r.review("p", { timeoutMs }).then(() => undefined, (x: unknown) => x);
+      expect((e as ReviewerError).capped, String(timeoutMs)).toBe(true);
+    }
+    expect(readdirSync(root)).toEqual([]);
+    expect(existsSync(marker)).toBe(false);
+  });
+});
+
 describe("reviewChunk under a budget", () => {
   test("a chunk with no time left makes no call and counts none", async () => {
     // Fails on: the no-time-left return in reviewChunk (verdict.ts): it counted the call it skipped.
