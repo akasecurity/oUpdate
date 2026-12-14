@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import type { GhRelease } from "../../src/apply/appbundle.ts";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TooBigError } from "../../src/apply/appbundle.ts";
@@ -38,7 +38,8 @@ const release = (tag: string, o: { published?: string | null; assets?: { name: s
 });
 
 /** An in-memory tree: files by path, directories as the prefixes of the files. */
-function world(o: { files?: Record<string, string>; releases?: (GhRelease & { published_at?: string })[]; payload?: Record<string, string>; failRename?: boolean; releasesThrow?: boolean } = {}) {
+function world(o: { files?: Record<string, string>; releases?: (GhRelease & { published_at?: string })[]; payload?: Record<string, string>; failRename?: boolean; releasesThrow?: boolean; emptyDirs?: Record<string, number>; ages?: Record<string, number>; mtimeThrows?: boolean } = {}) {
+  const empties = new Map(Object.entries(o.emptyDirs ?? {}));
   const files = new Map(Object.entries(o.files ?? { [`${DIR}/1.0.0/example-engine`]: "old bytes" }));
   const events: string[] = [];
   const modes = new Map<string, number>();
@@ -56,8 +57,21 @@ function world(o: { files?: Record<string, string>; releases?: (GhRelease & { pu
     },
     sha256: async (f) => sha(files.get(f) ?? ""),
     size: async (f) => (files.get(f) ?? "").length,
-    exists: async (p) => claimed.has(p) || files.has(p) || [...files.keys()].some((k) => k.startsWith(`${p}/`)),
-    listDir: async (d) => [...new Set([...files.keys()].filter((k) => k.startsWith(`${d}/`)).map((k) => k.slice(d.length + 1).split("/")[0]!))],
+    exists: async (p) => empties.has(p) || claimed.has(p) || files.has(p) || [...files.keys()].some((k) => k.startsWith(`${p}/`)),
+    listDir: async (d) => [...new Set([...files.keys(), ...empties.keys()].filter((k) => k.startsWith(`${d}/`)).map((k) => k.slice(d.length + 1).split("/")[0]!))],
+    mtimeMs: async (p) => {
+      if (o.mtimeThrows) throw new Error("EIO");
+      return NOW.getTime() - (o.ages?.[p] ?? empties.get(p) ?? 0);
+    },
+    unlink: async (p) => {
+      events.push(`unlink ${p}`);
+      if (!files.delete(p)) throw new Error("ENOENT");
+    },
+    rmdir: async (p) => {
+      events.push(`rmdir ${p}`);
+      if ([...files.keys()].some((k) => k.startsWith(`${p}/`))) throw new Error("ENOTEMPTY");
+      empties.delete(p);
+    },
     mkdir: async (p) => void events.push(`mkdir ${p}`),
     claim: async (p) => {
       if (claimed.has(p) || files.has(p) || [...files.keys()].some((k) => k.startsWith(`${p}/`))) return false;
@@ -82,7 +96,7 @@ function world(o: { files?: Record<string, string>; releases?: (GhRelease & { pu
     writeText: async (p, t) => void files.set(p, t),
     chmod: async (p, m) => void modes.set(p, m),
   };
-  return { env, files, events, modes, claimed };
+  return { env, files, events, modes, claimed, empties };
 }
 const run = (w: ReturnType<typeof world>, e: ReleaseBinary = rb(), o: { dryRun?: boolean } = {}) => releaseBinaryUpgrade(w.env, e, { dryRun: o.dryRun ?? false, now: NOW, stageId: "s1" });
 const stages = (w: ReturnType<typeof world>) => [...w.files.keys()].filter((k) => k.includes(".oupdate-"));
@@ -379,6 +393,126 @@ describe("release-binary lane, versioned-dir", () => {
   });
 });
 
+describe("leftovers of a killed run", () => {
+  const H = 3600_000;
+  const stale = (name: string) => `${DIR}/${name}`;
+  test("a stage older than a day is removed with a log line; a younger one, and a directory that is not one of this lane's stages, stay", async () => {
+    // Fails on: the stage sweep in releaseBinaryUpgrade (releasebin.ts): stages of killed runs (up to the byte cap each) accumulated forever, or a younger or foreign directory was deleted.
+    const w = world({
+      files: { [`${DIR}/1.0.0/example-engine`]: "old", [stale(".oupdate-1.1.0.dead.tmp/example-engine")]: "half", [stale(".oupdate-1.1.0.dead.tmp/.oupdate-stage")]: "dead", [stale(".oupdate-1.1.0.recent.tmp/example-engine")]: "half", [stale(".oupdate-1.1.0.recent.tmp/.oupdate-stage")]: "recent", [stale(".oupdate-notes/x")]: "mine", [stale(".oupdate-notes/.oupdate-stage")]: "m", [stale("backup.tmp/x")]: "mine" },
+      ages: { [stale(".oupdate-1.1.0.dead.tmp")]: 25 * H, [stale(".oupdate-1.1.0.recent.tmp")]: 23 * H, [stale(".oupdate-notes")]: 99 * 24 * H, [stale("backup.tmp")]: 99 * 24 * H },
+    });
+    const r = await run(w);
+    expect(r.log).toContain("  example-engine: removed the stage .oupdate-1.1.0.dead.tmp a killed run left (older than 1 day)");
+    expect([...w.files.keys()].filter((k) => k.includes(".oupdate-1.1.0.dead.tmp"))).toEqual([]);
+    for (const keep of [".oupdate-1.1.0.recent.tmp/example-engine", ".oupdate-notes/x", "backup.tmp/x"]) expect(w.files.has(stale(keep))).toBe(true);
+  });
+  test("an empty version directory older than an hour is removed and the install goes on; a younger one is held on, never removed", async () => {
+    // Fails on: the empty-version sweep in releaseBinaryUpgrade (releasebin.ts): a killed run's empty claim held every later run forever, or a claim of a live run was removed.
+    const old = world({ emptyDirs: { [`${DIR}/1.1.0`]: 2 * H } });
+    const r = await run(old);
+    expect(r.log).toContain("  example-engine: removed the empty version directory 1.1.0 a killed run left (no binary, older than 1 hour)");
+    expect(r.status).toBe("upgraded");
+    const young = world({ emptyDirs: { [`${DIR}/1.1.0`]: 30 * 60_000 } });
+    const r2 = await run(young);
+    expect(r2.status).toBe("held");
+    expect(young.events.filter((e) => e.startsWith("rmdir"))).toEqual([]);
+  });
+  test("a version directory that holds anything without the binary is never removed, however old", async () => {
+    // Fails on: the emptiness check and the non-recursive rmdir in the version sweep (releasebin.ts): someone's files in <dir>/<version> were deleted.
+    const w = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [`${DIR}/1.1.0/notes.txt`]: "mine" }, ages: { [`${DIR}/1.1.0`]: 99 * 24 * H } });
+    const r = await run(w);
+    expect(w.files.get(`${DIR}/1.1.0/notes.txt`)).toBe("mine");
+    expect(r.log.join("\n")).not.toContain("could not clean up");
+    expect(r.status).toBe("held");
+  });
+  test("an installed version directory is never removed, however old", async () => {
+    // Fails on: the no-binary condition in the version sweep (releasebin.ts): an old installed version was swept.
+    const w = world({ ages: { [`${DIR}/1.0.0`]: 99 * 24 * H } });
+    await run(w);
+    expect(w.files.get(`${DIR}/1.0.0/example-engine`)).toBe("old bytes");
+    expect(w.events.filter((e) => e.startsWith("rmdir") || (e.startsWith("remove") && e.includes("1.0.0")))).toEqual([]);
+  });
+  test("a directory with a stage-like name and no marker file is a user's: kept with its files, however old", async () => {
+    // Fails on: the marker check in the stage sweep (releasebin.ts): a user's directory named like a stage was deleted on its name alone.
+    const w = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [stale(".oupdate-1.1.0.mine.tmp/notes")]: "mine" }, ages: { [stale(".oupdate-1.1.0.mine.tmp")]: 99 * 24 * H } });
+    await run(w);
+    expect(w.files.get(stale(".oupdate-1.1.0.mine.tmp/notes"))).toBe("mine");
+  });
+  test("the lane's own stage carries the marker while it is staged, and the installed version directory does not", async () => {
+    // Fails on: the marker write and removal in releaseBinaryUpgrade (releasebin.ts): a stage without proof was never swept, or the marker file ended up in the installed version.
+    const w = world();
+    const seen: boolean[] = [];
+    const rename = w.env.rename;
+    w.env.rename = async (a, b) => {
+      seen.push(w.files.has(`${a}/.oupdate-stage`));
+      await rename(a, b);
+    };
+    await run(w);
+    expect(seen).toEqual([false]);
+    expect(w.events.some((e) => e === `remove ${DIR}/.oupdate-1.1.0.s1.tmp/.oupdate-stage`)).toBe(true);
+    expect(w.files.has(`${DIR}/1.1.0/.oupdate-stage`)).toBe(false);
+    const w2 = world();
+    const mark = w2.env.writeText;
+    let marked = false;
+    w2.env.writeText = async (p, t) => {
+      if (p.endsWith("/.oupdate-stage")) marked = true;
+      await mark(p, t);
+    };
+    await run(w2);
+    expect(marked).toBe(true);
+  });
+  test.each([
+    ["a name with a prefix", "x.oupdate-1.2.3.ab.tmp"],
+    ["a name with a suffix", ".oupdate-1.2.3.ab.tmp.bak"],
+  ])("a near-miss name (%s) is kept even with a marker and an old date", async (_what, name) => {
+    // Fails on: the anchors of STAGE_DIR in releasebin.ts: a directory that only contains a stage's name was swept.
+    const w = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [stale(`${name}/f`)]: "mine", [stale(`${name}/.oupdate-stage`)]: "m" }, ages: { [stale(name)]: 99 * 24 * H } });
+    await run(w);
+    expect(w.files.get(stale(`${name}/f`))).toBe("mine");
+  });
+  test("the age bounds are exclusive: exactly one day (stage) and exactly one hour (empty version) are kept, a second more is removed", async () => {
+    // Fails on: the > in the two age tests of the sweep (releasebin.ts): a leftover exactly at the limit was removed.
+    const at = (extra: number) => world({
+      files: { [`${DIR}/1.0.0/example-engine`]: "old", [stale(".oupdate-1.1.0.dead.tmp/.oupdate-stage")]: "d" },
+      emptyDirs: { [`${DIR}/1.1.0`]: H + extra },
+      ages: { [stale(".oupdate-1.1.0.dead.tmp")]: 24 * H + extra },
+    });
+    const exact = at(0);
+    await run(exact);
+    expect(exact.files.has(stale(".oupdate-1.1.0.dead.tmp/.oupdate-stage"))).toBe(true);
+    expect(exact.events.filter((e) => e.startsWith("rmdir"))).toEqual([]);
+    const over = at(1000);
+    await run(over);
+    expect(over.files.has(stale(".oupdate-1.1.0.dead.tmp/.oupdate-stage"))).toBe(false);
+    expect(over.events.filter((e) => e.startsWith("rmdir"))).toEqual([`rmdir ${DIR}/1.1.0`]);
+  });
+  test("an empty version directory holding only .DS_Store is swept (the side file first); one holding anything else is not", async () => {
+    // Fails on: the .DS_Store allowance in the version sweep (releasebin.ts): Finder's side file kept a killed run's claim forever, or another file in it was deleted.
+    const ds = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [`${DIR}/1.1.0/.DS_Store`]: "x" }, ages: { [`${DIR}/1.1.0`]: 2 * H } });
+    const r = await run(ds);
+    expect(r.log).toContain("  example-engine: removed the empty version directory 1.1.0 a killed run left (no binary, older than 1 hour)");
+    expect(ds.events.indexOf(`unlink ${DIR}/1.1.0/.DS_Store`)).toBeGreaterThan(-1);
+    const other = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [`${DIR}/1.1.0/.DS_Store`]: "x", [`${DIR}/1.1.0/notes`]: "mine" }, ages: { [`${DIR}/1.1.0`]: 2 * H } });
+    await run(other);
+    expect(other.files.get(`${DIR}/1.1.0/notes`)).toBe("mine");
+    expect(other.files.has(`${DIR}/1.1.0/.DS_Store`)).toBe(true);
+  });
+  test("a dry run removes nothing", async () => {
+    // Fails on: the dryRun guard on the sweep in releaseBinaryUpgrade (releasebin.ts): a dry run deleted leftovers.
+    const w = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [stale(".oupdate-1.1.0.dead.tmp/x")]: "half", [stale(".oupdate-1.1.0.dead.tmp/.oupdate-stage")]: "d" }, emptyDirs: { [`${DIR}/1.1.0`]: 5 * H }, ages: { [stale(".oupdate-1.1.0.dead.tmp")]: 25 * H } });
+    await run(w, rb(), { dryRun: true });
+    expect(w.events.filter((e) => e.startsWith("remove") || e.startsWith("rmdir"))).toEqual([]);
+  });
+  test("a leftover whose age cannot be read is logged and the lane goes on", async () => {
+    // Fails on: the catch around the sweep in releaseBinaryUpgrade (releasebin.ts): one unreadable leftover ended the lane.
+    const w = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [stale(".oupdate-1.1.0.dead.tmp/x")]: "half", [stale(".oupdate-1.1.0.dead.tmp/.oupdate-stage")]: "d" }, mtimeThrows: true });
+    const r = await run(w);
+    expect(r.log.join("\n")).toContain("could not clean up .oupdate-1.1.0.dead.tmp: EIO");
+    expect(r.status).toBe("upgraded");
+  });
+});
+
 describe("the real download path with the byte cap", () => {
   test("through realBinEnv against a local http server: a body over maxBytes is held (TooBigError), nothing is installed and the stage is removed", async () => {
     // Fails on: the maxBytes forwarding in realBinEnv.download (releasebin.ts): the cap was dropped and the whole body was written and installed.
@@ -411,6 +545,31 @@ describe("the real download path with the byte cap", () => {
   });
 });
 
+describe("the sweep on a real directory", () => {
+  test("a symlinked stage is removed as the link only: its target keeps its files", async () => {
+    // Fails on: the removal in the stage sweep (releasebin.ts, realBinEnv.remove): the sweep followed the link and deleted the target's files.
+    const root = mkdtempSync(join(tmpdir(), "oupdate-sweep-"));
+    try {
+      const dir = join(root, "bin");
+      const target = join(root, "elsewhere");
+      mkdirSync(join(dir, "1.0.0"), { recursive: true });
+      mkdirSync(target);
+      await realBinEnv.writeText(join(dir, "1.0.0", "example-engine"), "old");
+      await realBinEnv.writeText(join(target, "precious"), "keep");
+      await realBinEnv.writeText(join(target, ".oupdate-stage"), "x");
+      symlinkSync(target, join(dir, ".oupdate-1.1.0.link.tmp"));
+      const later = new Date(Date.now() + 3 * 24 * 3600_000);
+      const env: BinEnv = { ...realBinEnv, releases: async () => [release("v1.0.0")] };
+      const r = await releaseBinaryUpgrade(env, rb({ install: { shape: "versioned-dir", dir, binary: "example-engine" } }), { dryRun: false, now: later });
+      expect(r.log.join("\n")).toContain("removed the stage .oupdate-1.1.0.link.tmp");
+      expect(existsSync(join(dir, ".oupdate-1.1.0.link.tmp"))).toBe(false);
+      expect(readFileSync(join(target, "precious"), "utf8")).toBe("keep");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("the real file operations", () => {
   test("listDir, size, chmod, rename, writeText and remove work on a real directory; a missing directory lists nothing", async () => {
     // Fails on: realBinEnv (releasebin.ts): an operation did nothing, or a missing directory threw instead of listing nothing.
@@ -426,6 +585,10 @@ describe("the real file operations", () => {
       expect(await realBinEnv.listDir(root)).toEqual(["b"]);
       expect(readFileSync(join(root, "b", "f"), "utf8")).toBe("12345");
       expect(await realBinEnv.sha256(join(root, "b", "f"))).toBe(sha("12345"));
+      expect(await realBinEnv.mtimeMs(join(root, "b", "f"))).toBeGreaterThan(Date.now() - 60_000);
+      await expect(realBinEnv.rmdir(join(root, "b"))).rejects.toThrow();
+      expect(readFileSync(join(root, "b", "f"), "utf8")).toBe("12345");
+      await expect(realBinEnv.unlink(join(root, "b"))).rejects.toThrow();
       expect(await realBinEnv.claim(join(root, "b"))).toBe(false);
       expect(await realBinEnv.claim(join(root, "c"))).toBe(true);
       expect(await realBinEnv.claim(join(root, "c"))).toBe(false);

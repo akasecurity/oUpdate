@@ -12,7 +12,7 @@
 // the stage is renamed to <dir>/<version> in one step. The old version directories are never touched.
 
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { cooldownVerdict } from "../cooldown.ts";
 import { latestStable, newer, onReleasePath, realAppNet, TooBigError, type GhRelease } from "./appbundle.ts";
@@ -65,6 +65,12 @@ export interface BinEnv {
   claim(path: string): Promise<boolean>;
   /** Moves a path; onto an existing empty directory (the one this run claimed) it replaces that directory. */
   rename(from: string, to: string): Promise<void>;
+  /** The modification time of a path in ms since the epoch. */
+  mtimeMs(path: string): Promise<number>;
+  /** Removes one file (or a symlink itself), never a directory. */
+  unlink(path: string): Promise<void>;
+  /** Removes an empty directory; fails when it holds anything (never recursive). */
+  rmdir(path: string): Promise<void>;
   /** Removes a path this run created (a file or a directory tree); a missing path is fine. */
   remove(path: string): Promise<void>;
   writeText(path: string, text: string): Promise<void>;
@@ -79,6 +85,12 @@ export interface ReleaseResult {
 }
 
 const VERSION_DIR = /^\d+\.\d+\.\d+$/;
+/** The stage directories this lane makes: .oupdate-<version>.<run id>.tmp. */
+const STAGE_DIR = /^\.oupdate-\d+\.\d+\.\d+\.[A-Za-z0-9]+\.tmp$/;
+/** The file a stage directory holds from the moment this lane makes it: a stage is swept by proof (this file), not by its name alone. */
+const STAGE_MARK = ".oupdate-stage";
+const STALE_STAGE_MS = 24 * 3600_000;
+const STALE_EMPTY_VERSION_MS = 3600_000;
 const DIGEST = /^sha256:([0-9a-f]{64})$/;
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -89,6 +101,28 @@ export async function releaseBinaryUpgrade(env: BinEnv, rb: ReleaseBinary, o: { 
     log.push(`  ${line}`);
     return { status, note, log };
   };
+  // Leftovers of a killed run, removed under the lane lock (the caller holds it for a real run): a stage this lane made more than a day
+  // ago, and an empty version directory (the claim of a run killed before its rename) more than an hour old. Nothing else is touched.
+  if (!o.dryRun) {
+    for (const d of await env.listDir(dir)) {
+      try {
+        if (STAGE_DIR.test(d) && (await env.exists(join(dir, d, STAGE_MARK))) && o.now.getTime() - (await env.mtimeMs(join(dir, d))) > STALE_STAGE_MS) {
+          await env.remove(join(dir, d));
+          log.push(`  ${rb.name}: removed the stage ${d} a killed run left (older than 1 day)`);
+        } else if (VERSION_DIR.test(d) && o.now.getTime() - (await env.mtimeMs(join(dir, d))) > STALE_EMPTY_VERSION_MS && !(await env.exists(join(dir, d, binary)))) {
+          // Empty means nothing in it but Finder's .DS_Store side file; anything else is someone's and keeps the directory.
+          const inside = await env.listDir(join(dir, d));
+          if (inside.every((n) => n === ".DS_Store")) {
+            for (const n of inside) await env.unlink(join(dir, d, n));
+            await env.rmdir(join(dir, d));
+            log.push(`  ${rb.name}: removed the empty version directory ${d} a killed run left (no binary, older than 1 hour)`);
+          }
+        }
+      } catch (e) {
+        log.push(`  ${rb.name}: could not clean up ${d}: ${msg(e)}`);
+      }
+    }
+  }
   let installed: string | undefined;
   // A version directory counts as installed only with its binary in it; one without is an unfinished leftover and never the base of an update.
   for (const d of await env.listDir(dir)) if (VERSION_DIR.test(d) && (installed === undefined || newer(d, installed)) && (await env.exists(join(dir, d, binary)))) installed = d;
@@ -126,6 +160,7 @@ export async function releaseBinaryUpgrade(env: BinEnv, rb: ReleaseBinary, o: { 
   let claimed = false;
   try {
     await env.mkdir(stage);
+    await env.writeText(join(stage, STAGE_MARK), `${o.stageId ?? "run"}\n`);
     const file = join(stage, binary);
     try {
       await env.download(asset.browser_download_url, file, rb.maxBytes);
@@ -149,6 +184,7 @@ export async function releaseBinaryUpgrade(env: BinEnv, rb: ReleaseBinary, o: { 
     await env.chmod(file, 0o755);
     if (marker) await env.writeText(`${file}.verified`, `${got} ${bytes}\n`);
     // The version directory is made by mkdir (atomic, fails when it exists), then the stage is renamed onto that empty directory.
+    await env.remove(join(stage, STAGE_MARK));
     claimed = await env.claim(dest);
     if (!claimed) {
       await env.remove(stage);
@@ -185,4 +221,7 @@ export const realBinEnv: BinEnv = {
   remove: async (p) => void rmSync(p, { recursive: true, force: true }),
   writeText: async (p, t) => writeFileSync(p, t),
   chmod: async (p, m) => chmodSync(p, m),
+  mtimeMs: async (p) => statSync(p).mtimeMs,
+  rmdir: async (p) => rmdirSync(p),
+  unlink: async (p) => unlinkSync(p),
 };
