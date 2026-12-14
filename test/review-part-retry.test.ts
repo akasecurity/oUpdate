@@ -308,6 +308,15 @@ describe("the read budget covers the first try too", () => {
       spy.mockRestore();
     }
   });
+  test("a late APPROVE whose body contradicts it stands as the FLAG, not a budget hold", async () => {
+    // Fails on: `parseVerdict(text) !== "FLAG"` in the late-verdict check in reviewUpdate (review.ts): read as a plain late APPROVE, the contradiction was dropped for a budget hold.
+    const bad = { name: "late", review: (p: string) => Bun.sleep(p.includes("part 5 of 5") ? 300 : 0).then(() => (p.includes("part 5 of 5") ? "APPROVE\nVerdict: FLAG, a new install script fetches code" : "APPROVE\nno attack indicators found")) };
+    const r = await run({}, { reviewer: bad, maxReadMs: 150 });
+    expect(reviewerLayer(r).verdict).toBe("stop");
+    expect(reviewerLayer(r).detail).not.toContain("read time budget");
+    expect(reviewerLayer(r).detail).toContain("FLAG");
+    expect(r.decision).not.toBe("land");
+  });
   test("the limits stats count a budget cut, a timed-out part among them, as a partial read", async () => {
     const cutMid = await run({ 3: "slow" }, { maxReadMs: 150 });
     expect(reviewerLayer(cutMid).verdict).toBe("stop");
