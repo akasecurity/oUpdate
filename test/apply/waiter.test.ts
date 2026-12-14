@@ -345,9 +345,12 @@ describe("owner waiter", () => {
     links?: Record<string, string>;
     /** readlink never answers: it ends only by the caller's timeoutMs (as realExec kills on it); with none given it answers the restored link late. */
     linkHangs?: boolean;
+    /** readlink answers this on every call (rc, out, timedOut), whatever the path: for a read that failed or timed out while its output still names the restored keg. */
+    linkAnswer?: { rc: number; out: string; timedOut?: boolean };
   }
   function owEnv(s: Script = {}) {
     const calls: string[] = [];
+    const readlinkTimeouts: (number | undefined)[] = [];
     const logs: string[] = [];
     const files = new Map(Object.entries(s.files ?? {}));
     const busy = [...(s.busy ?? [])];
@@ -405,6 +408,8 @@ describe("owner waiter", () => {
         if (argv.includes("-a")) return { rc: 0, out: `${LSOF_HEAD}${mine}`, err: "" };
         return { rc: 0, out: mine + Object.entries(s.others ?? {}).map(([p, k]) => maps(p, k)).join(""), err: "" };
       }
+      if (argv[0] === "/usr/bin/readlink") readlinkTimeouts.push(eo?.timeoutMs);
+      if (argv[0] === "/usr/bin/readlink" && s.linkAnswer) return { ...s.linkAnswer, err: "" };
       if (argv[0] === "/usr/bin/readlink" && s.linkHangs) {
         if (eo?.timeoutMs !== undefined) return { rc: 143, out: "", err: "", timedOut: true };
         return new Promise((done) => setTimeout(() => done({ rc: 0, out: "../Cellar/tailscale/1.78.0\n", err: "" }), 300));
@@ -439,7 +444,7 @@ describe("owner waiter", () => {
       for (const q of qs) files.set(`${Q}/queue/${encodeURIComponent(q.target)}.json`, JSON.stringify(q));
     };
     const outcome = () => [...files.keys()].filter((k) => k.startsWith(`${Q}/outcomes/`)).sort().map((k) => files.get(k)!.trim());
-    return { env, calls, logs, files, queue, outcome, released: () => released, clock: () => t };
+    return { env, calls, logs, files, queue, outcome, readlinkTimeouts, released: () => released, clock: () => t };
   }
   test("a job that restarts tailscaled asks the busy gate right before its restart, after the idle wait: busy is held busy and nothing restarts; other labels are not asked", async () => {
     // Fails on owner-waiter.ts job() (no gate before hooks.restarting): the waiter, after an idle wait of up to its busy bound, restarted tailscaled on a busy host.
@@ -511,6 +516,31 @@ describe("owner waiter", () => {
     expect(w.calls).toContain("/x/busy");
     expect(w.calls.some((c) => c.includes("kickstart"))).toBe(false);
     expect(w.outcome()).toEqual(["held: busy sh.brew.tailscale (host busy: the busy check exited 1: 1 job)"]);
+  });
+  test("a rollback's link read that failed or timed out is gated as usual even when its output names the restored keg", async () => {
+    // Fails on owner-waiter.ts restoredLinked (`r.rc === 0` and `!r.timedOut`, each alone): a read with rc 1, or one killed at its bound with rc 0 and a stale answer, was trusted and the job restarted ungated.
+    const { job, script } = rollbackJob();
+    const out = "../Cellar/tailscale/1.78.0\n";
+    for (const linkAnswer of [{ rc: 1, out }, { rc: 0, out, timedOut: true }]) {
+      const w = owEnv({ ...script, linkAnswer });
+      gated(w, () => 1);
+      w.queue(job);
+      await runOwnerWaiter(w.env, { dir: Q, lsof: "/usr/sbin/lsof", idleMs: 0, busyGate: ["/x/busy"] });
+      expect(w.calls).toContain("/x/busy");
+      expect(w.calls.some((c) => c.includes("kickstart"))).toBe(false);
+      expect(w.outcome()).toEqual(["held: busy sh.brew.tailscale (host busy: the busy check exited 1: 1 job)"]);
+    }
+  });
+  test("the rollback's link read is given a bound of seconds (at least 5 s, at most 30 s)", async () => {
+    // Fails on owner-waiter.ts LINK_READ_TIMEOUT_MS: a bound of 1 s cut a slow but healthy filesystem read and gated a rollback that should have gone ungated.
+    const { job, script } = rollbackJob();
+    const w = owEnv({ ...script, links: { "/brew/opt/tailscale": "../Cellar/tailscale/1.78.0" } });
+    gated(w, () => 1);
+    w.queue(job);
+    await runOwnerWaiter(w.env, { dir: Q, lsof: "/usr/sbin/lsof", idleMs: 0, busyGate: ["/x/busy"] });
+    expect(w.readlinkTimeouts).toHaveLength(1);
+    expect(w.readlinkTimeouts[0]).toBeGreaterThanOrEqual(5_000);
+    expect(w.readlinkTimeouts[0]).toBeLessThanOrEqual(30_000);
   });
   test("a rollback's owner restarted ungated runs nothing slow at the gate: no extra idle sample after it (the same samples as an unmarked job with no gate set)", async () => {
     // Fails on owner-waiter.ts gate() (`slow` of the rollback skip): an ungated rollback job took one more idle sample after a gate that ran nothing slow.
