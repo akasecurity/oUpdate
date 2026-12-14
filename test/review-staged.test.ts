@@ -342,6 +342,52 @@ describe("read time budget", () => {
     expect(r.decision).toBe("land");
   });
 
+  // A one-part read whose reviewer answers `answer` at `elapsed` ms on a stubbed clock (budget 1000 ms).
+  const readAt = async (answer: string, elapsed: number, chunkChars = 200) => {
+    const realNow = performance.now.bind(performance);
+    let answered = false;
+    // Whole numbers, so "exactly at the budget" has no rounding in it.
+    performance.now = () => (answered ? elapsed : 0);
+    try {
+      const prompts: string[] = [];
+      const r = await reviewUpdate({
+        eco: "npm", name: "lib", from: "1.0.0", to: "1.0.1",
+        registry: { latest: async () => undefined, publishedAt: async () => new Date("2020-01-01"), artifactUrls: async () => [] },
+        advisories: { query: async () => [] },
+        reviewer: { name: "fake", review: async (t) => (prompts.push(t), answered = true, answer) },
+        cooldownDays: 1, now: new Date("2026-10-21T00:00:00Z"),
+        loadArtifacts: async () => release(12), chunkChars, maxReadMs: 1000,
+      });
+      return { r, prompts, detail: r.layers.find((l) => l.layer === "reviewer")!.detail };
+    } finally {
+      performance.now = realNow;
+    }
+  };
+
+  // Fails on: the late check in review.ts (`>= budget`): an answer that ends exactly at the budget has no time left (the re-ask gate's left() <= 0), so a malformed one is no verdict and holds.
+  test("a malformed answer that ends exactly at the budget holds on the budget, not as a FLAG", async () => {
+    const { r, prompts, detail } = await readAt("no verdict here", 1000);
+    expect(prompts).toHaveLength(1);
+    expect(detail).toContain("the read time budget of 1000 ms ran out");
+    expect(classifyOutcome(r)).toBe("held-human");
+  });
+
+  // Fails on: the `parseVerdict(text) !== "FLAG"` term of the late check in review.ts: a late APPROVE whose body contradicts it stands as a FLAG, with its reason.
+  test("a late APPROVE whose body contradicts it stands as a FLAG, not a budget hold", async () => {
+    const { r, detail } = await readAt("APPROVE\nVerdict: FLAG, it runs a shell", 5000);
+    expect(detail).toContain("fake FLAG on part(s) 1 of");
+    expect(detail).not.toContain("read time budget");
+    expect(r.decision).toBe("hold");
+  });
+
+  // Fails on: the `parseVerdict(text) !== "FLAG"` term, for the last part: no later part's check catches a late plain APPROVE, so it would land.
+  test("a late plain APPROVE on the only part holds on the budget and never lands", async () => {
+    const { r, prompts, detail } = await readAt("APPROVE\nno attack indicators found", 5000, 1_000_000);
+    expect(prompts).toHaveLength(1);
+    expect(detail).toContain("the read time budget of 1000 ms ran out");
+    expect(r.decision).toBe("hold");
+  });
+
   test("no budget, or a bad one, reads every part as before", async () => {
     const art = release(12);
     const total = chunkDiff(art.old, art.new, 200).length;
