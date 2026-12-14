@@ -438,6 +438,24 @@ describe("leftovers of a killed run", () => {
     expect(r.log.join("\n")).not.toContain("could not clean up");
     expect(w.events.filter((e) => e.startsWith("rmdir") || e.startsWith("unlink"))).toEqual([]);
   });
+  test("a stage marker left inside an installed version directory is removed with the binary kept", async () => {
+    // Fails on: the leftover-marker removal in the sweep (releasebin.ts): a kill between the rename and the marker removal left the file forever.
+    const w = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [`${DIR}/1.0.0/.oupdate-stage`]: "run1\n" }, releases: [] });
+    const r = await run(w);
+    expect(w.files.has(`${DIR}/1.0.0/.oupdate-stage`)).toBe(false);
+    expect(w.files.get(`${DIR}/1.0.0/example-engine`)).toBe("old");
+    expect(r.log).toContain("  example-engine: removed the stage marker a killed run left in 1.0.0");
+  });
+  test("a marker is removed only from a real version directory that holds the binary", async () => {
+    // Fails on: the isRealDir and binary conditions of the marker removal (releasebin.ts): a marker in a symlinked directory (someone else's file) or beside no binary was deleted.
+    const link = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [`${DIR}/1.0.0/.oupdate-stage`]: "r\n" }, releases: [] });
+    link.env.isRealDir = async () => false;
+    await run(link);
+    expect(link.files.has(`${DIR}/1.0.0/.oupdate-stage`)).toBe(true);
+    const bare = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [`${DIR}/1.1.0/.oupdate-stage`]: "r\n" }, releases: [] });
+    await run(bare);
+    expect(bare.files.has(`${DIR}/1.1.0/.oupdate-stage`)).toBe(true);
+  });
   test("a version directory that holds anything without the binary is never removed, however old", async () => {
     // Fails on: the emptiness check and the non-recursive rmdir in the version sweep (releasebin.ts): someone's files in <dir>/<version> were deleted.
     const w = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [`${DIR}/1.1.0/notes.txt`]: "mine" }, ages: { [`${DIR}/1.1.0`]: 99 * 24 * H } });
