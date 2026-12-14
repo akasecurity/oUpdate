@@ -52,6 +52,7 @@ import { adoptInstalled, brewView, kegDirFor, findCheck, pendingPath, shortName,
 import { heldFromPinned } from "./pins.ts";
 import { preflight } from "./preflight.ts";
 import { makeRunRecord } from "./run-record.ts";
+import { PINNED_READ_TIMEOUT_MS, pinnedDaemonNote } from "./pinned-daemon.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { firewallAllow } from "./firewall.ts";
 import { pendingFromOutdated, trackStuck } from "./stuck.ts";
@@ -567,6 +568,16 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   await step("brew", "app bundles", () => appBundlesSection(rt));
   await step("brew", "stale-keg check", () => staleKegStep(rt));
   await step("brew", "release checks", () => releaseChecksSection(rt));
+  // The keg moved, but the daemon launchd runs may be a pinned copy outside it: report it, never touch it (pinned-daemon.ts).
+  await step("brew", "pinned daemon", async () => {
+    const pkg = b.upgraded.find((n) => n.split("/").at(-1) === "tailscale");
+    if (!pkg) return;
+    // Every read here is soft and short: a hung one is a missing answer, never a failed brew phase.
+    const ask: Exec = (argv, opts) => x(argv, { ...opts, soft: true, timeoutMs: PINNED_READ_TIMEOUT_MS });
+    const keg = (await brewView(ask, cfg.brew, pkg))?.current;
+    b.pinnedDaemonNote = await pinnedDaemonNote({ ask, exists: fs.exists, ...(fs.realPath ? { realPath: fs.realPath } : {}), home: fs.home, uid: fs.uid }, { brew: cfg.brew, keg });
+    if (b.pinnedDaemonNote) log.push(`  ${pkg}: ${b.pinnedDaemonNote}`);
+  });
   await step("brew", "linkage check", async () => {
     if (b.noBrew) return;
     const l = await linkageCheck(kegEnv, { brew: cfg.brew, host, logFile: cfg.logFile, notify, log });

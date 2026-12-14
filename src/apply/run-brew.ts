@@ -100,6 +100,7 @@ export function assembleBrew(rt: RunCtx): string {
     b.rcHeld.length ? `HELD by release check: ${b.rcHeld.join(" ")}` : "",
     b.rcNotes.length ? `release check: ${b.rcNotes.join(", ")}` : "",
     ...b.sweepNotes,
+    b.pinnedDaemonNote,
     b.pinWarn, stale, b.linkageNote, b.waiterNote, notifyNote,
   ].filter(Boolean).join("; ");
 }

@@ -274,6 +274,8 @@ export function newBrewState(dryRun: boolean) {
     waiterNote: "",
     staleNote: "",
     linkageNote: "",
+    /** The tailscale keg was upgraded but the daemon runs a pinned copy outside it (pinned-daemon.ts); "" when not. */
+    pinnedDaemonNote: "",
     handoffNotes: [] as string[],
     stuck: [] as string[],
     appNotes: [] as string[],
