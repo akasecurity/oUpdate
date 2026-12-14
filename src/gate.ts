@@ -70,6 +70,38 @@ export interface GatePull {
   number: number;
   state: StatusState | "skipped";
   results: ReviewResult[];
+  /** Why a pending PR has no results where it is not a forge error: set where the gate itself left nothing decided. */
+  undecided?: string;
+}
+
+/**
+ * Why a gated PR ended pending for a reason that is not an ordinary wait: a forge error (no results) or a layer that errored (the reviewer was down, a source
+ * could not be read). "" for any other state, and for a hold by the cooldown alone: that waits for the clock, it is not an undecided run.
+ */
+function undecidedWhy(p: GatePull): string {
+  if (p.state !== "pending") return "";
+  if (!p.results.length) return p.undecided ? `nothing decided on #${p.number} (${p.undecided})` : `forge error on #${p.number}`;
+  const l = p.results.flatMap((r) => r.layers).find((x) => x.verdict === "error");
+  return l ? `${l.layer} error on #${p.number}` : "";
+}
+
+/** The gated pulls of a run: a verdict kept from an earlier run is not one. */
+const gated = (pulls: GatePull[]) => pulls.filter((p) => p.state !== "skipped");
+
+/**
+ * The exit code of `oupdate gate`: 1 when a PR failed; 3 when every gated PR ended pending and at least one of them for a reason that is not an ordinary
+ * wait (a reviewer down the whole run is not a green run); else 0.
+ */
+export function gateExitCode(pulls: GatePull[]): 0 | 1 | 3 {
+  if (pulls.some((p) => p.state === "failure")) return 1;
+  const g = gated(pulls);
+  return g.length > 0 && g.every((p) => p.state === "pending") && g.some((p) => undecidedWhy(p)) ? 3 : 0;
+}
+
+/** The line a run prints when `gateExitCode` is 3. */
+export function gatePendingLine(pulls: GatePull[]): string {
+  const g = gated(pulls);
+  return `GATE PENDING: all ${g.length} gated PR${g.length === 1 ? "" : "s"} ended pending and nothing was decided (${g.map(undecidedWhy).filter(Boolean).join(", ")}); exit 3`;
 }
 
 export const MARKER = "<!-- oupdate-gate -->";
@@ -644,7 +676,7 @@ async function gatePull(a: GateArgs, pr: Pull, self: string, paths: string[], co
     const why = e instanceof Error ? e.message : String(e);
     await a.forge.setStatus(a.repo, pr.headSha, { state: "pending", context, description: why.slice(0, 200) });
     await a.forge.upsertComment(a.repo, pr.number, MARKER, [MARKER, `**oupdate: pending** (${paths.map(codeDetail).join(", ")})`, "", codeDetail(why)].join("\n"));
-    return { number: pr.number, state: "pending", results: [] };
+    return { number: pr.number, state: "pending", results: [], undecided: "lockfile unreadable" };
   }
   const print = waiverPrint(a.waivers, changes);
   const locks = found.join(", ");
@@ -689,5 +721,5 @@ async function gatePull(a: GateArgs, pr: Pull, self: string, paths: string[], co
   const skipped = unreviewed.length ? `, ${unreviewed.length} not reviewed (private registry)` : "";
   await a.forge.setStatus(a.repo, pr.headSha, { state, context, description: `${results.length} package${results.length === 1 ? "" : "s"}: ${land} land, ${results.length - land} hold${skipped}` });
   if (state !== "pending" || priv.length || results.some((r) => r.layers.some((l) => l.verdict === "stop"))) await a.forge.upsertComment(a.repo, pr.number, MARKER, comment(pr.headSha, shownLocks, state, results, unreviewed, print));
-  return { number: pr.number, state, results };
+  return { number: pr.number, state, results, ...(!results.length && unreviewed.length ? { undecided: "private registry list" } : {}) };
 }

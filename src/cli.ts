@@ -18,7 +18,7 @@ import { parseScannerSpec, makeScanner, type ScannerSpec } from "./adapters/scan
 import { giteaForge } from "./adapters/forge/gitea.ts";
 import { githubForge } from "./adapters/forge/github.ts";
 import type { Forge } from "./adapters/forge/types.ts";
-import { BOT_LOGINS, PRIVATE_REGISTRY_DEFAULT, PRIVATE_REGISTRY_POLICIES, runGate, type PrivateRegistryPolicy } from "./gate.ts";
+import { BOT_LOGINS, PRIVATE_REGISTRY_DEFAULT, PRIVATE_REGISTRY_POLICIES, gateExitCode, gatePendingLine, runGate, type PrivateRegistryPolicy } from "./gate.ts";
 import { lockKind } from "./lockfile/index.ts";
 import type { LockedFile } from "./lockfile/types.ts";
 import { parseHostCommand, hostMain, applyMain, ownerWaiterMain, readinessMain, cruftMain, firewallGrantMain } from "./host/cli.ts";
@@ -450,7 +450,9 @@ async function gateMain(argv: string[]): Promise<number> {
     console.log(`PR #${p.number}: ${p.state}`);
     for (const r of p.results) console.log(render(r).replace(/^/gm, "  "));
   }
-  return pulls.some((p) => p.state === "failure") ? 1 : 0;
+  const code = gateExitCode(pulls);
+  if (code === 3) console.error(gatePendingLine(pulls));
+  return code;
 }
 
 const VERDICTS_USAGE = `usage: oupdate verdicts --verdict-dir DIR [--forget TARGET]\n       ${FORGET_USAGE}`;
