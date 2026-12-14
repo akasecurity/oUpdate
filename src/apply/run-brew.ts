@@ -1107,13 +1107,13 @@ export async function appBundlesSection(rt: RunCtx) {
   }
 }
 
-/** The release-binary lane (releasebin.ts): reported like the app bundles, a hold is a flag and a broken step is the failed token bin:<name>. */
-/** What an entry that threw is: failed (FAILED bin:<name>), with the error as its note. */
+/** What an entry that threw is: failed (FAILED <lane>:<name>), with the error message as its note. */
 const thrownEntry = (name: string, e: unknown): ReleaseResult => {
   const why = e instanceof Error ? e.message : String(e);
   return { status: "failed", note: `${name} failed: ${why}`, log: [`  ${name}: failed: ${why}`] };
 };
 
+/** The release-binary lane (releasebin.ts): reported like the app bundles, a hold is a flag and a broken step is the failed token bin:<name>. */
 export async function releaseBinariesSection(rt: RunCtx) {
   const { opts, dryRun, log, b, cfg, now } = rt;
   if (!cfg.releaseBinaries.length) return;
