@@ -6,17 +6,19 @@ import { isStopping, onStop, type Exec } from "./exec.ts";
 
 export interface OsUpdateConfig {
   enabled: boolean;
-  /** Seconds `drain-tool host drain` waits for the host's running jobs. */
+  /** Seconds the drain command waits for the host's running jobs. */
   drainTimeoutS: number;
   /** True: only an update with the same major version as the running macOS is taken. */
   maxMinorOnly: boolean;
   /** Labels allowed; [] is any label that passes the other rules. */
   allowLabels: string[];
+  /** The host-drain command as an argv prefix: first element an absolute path. Run as `<command> drain <host> --timeout <s>` and `<command> undrain <host>`. [] (the default): the step names the update and does nothing else. */
+  drainCommand: string[];
   /** The user the privileged install helper's osupdate row runs softwareupdate as (the authrestart user); "" raises nothing. */
   authrestartUser: string;
 }
 
-export const OS_UPDATE_DEFAULTS: OsUpdateConfig = { enabled: false, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "" };
+export const OS_UPDATE_DEFAULTS: OsUpdateConfig = { enabled: false, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "", drainCommand: [] };
 
 export interface PendingOs {
   /** The label as softwareupdate printed it: the key a later install goes by. */
@@ -51,7 +53,7 @@ const labelMajor = (l: string) => /(\d+)\.\d+/.exec(l)?.[1];
 /** A label or job name for the report: control bytes and ANSI escapes out, at most 80 characters. */
 export const shown = (t: string, max = 80) => t.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, max);
 
-/** The `<rid> <label>` pairs `drain-tool host drain` prints under "still running on <host>: N". */
+/** The `<rid> <label>` pairs the drain command prints under "still running on <host>: N". */
 export function runningJobs(out: string): string[] {
   const i = out.indexOf("still running on");
   if (i < 0) return [];
@@ -80,9 +82,9 @@ export const USER_NAME = /^[a-z_][a-z0-9_-]{0,31}$/;
 
 /**
  * One run of the step, after the run's summary and last-run.json are written. undefined: the step is off, nothing to say.
- * `bin` is the drain-tool binary (the scheduled job's PATH may not hold ~/.local/bin); `localHost` is this machine's short name: only it is ever drained.
+ * `localHost` is this machine's short name: only it is ever drained.
  */
-export async function osUpdateStep(x: Exec, host: string, cfg: OsUpdateConfig, o: { dryRun: boolean; platform: string; localHost: string; bin?: string }): Promise<OsUpdateResult | undefined> {
+export async function osUpdateStep(x: Exec, host: string, cfg: OsUpdateConfig, o: { dryRun: boolean; platform: string; localHost: string }): Promise<OsUpdateResult | undefined> {
   if (!cfg.enabled || o.platform !== "darwin") return undefined;
   const log: string[] = [];
   const done = (line: string, extra: Partial<OsUpdateResult> = {}): OsUpdateResult => ({ line, log, failed: [], flagged: false, ...extra });
@@ -120,14 +122,15 @@ export async function osUpdateStep(x: Exec, host: string, cfg: OsUpdateConfig, o
   } else pick = pending[0]!;
   const label = shown(pick.label);
   if (!cfg.authrestartUser) return done(`${label} pending, no authrestart user configured (osUpdate.authrestartUser)`, { flagged: true });
+  if (!cfg.drainCommand.length) return done(`${label} pending, no drain command configured (osUpdate.drainCommand)`, { flagged: true });
   if (o.dryRun) return done(`would install ${label} after draining ${host}`);
-  const bin = o.bin ?? "drain-tool";
+  const cmd = cfg.drainCommand;
   // The mark is released once and forced (oupdate refuses every unforced command while it stops). On a stop, killLive SIGTERMs, waits, then SIGKILLs every
   // live command, and only then runs the stop tasks: an undrain started inside that window is killed with the rest. So a stopping run starts none from the
   // finally and leaves it to the stop task, which also redoes one that a kill took (rc 137 / 143). The install is not built: a later one ends in a
   // restart that clears the mark itself.
   let released: Promise<number> | undefined;
-  const release = () => (released ??= x([bin, "host", "undrain", host], { soft: true, force: true, timeoutMs: 60_000 }).then((r) => r.rc, () => 1));
+  const release = () => (released ??= x([...cmd, "undrain", host], { soft: true, force: true, timeoutMs: 60_000 }).then((r) => r.rc, () => 1));
   const killed = (rc: number) => rc === 137 || rc === 143;
   const offStop = onStop(async (lg) => {
     let rc = await release();
@@ -135,11 +138,11 @@ export async function osUpdateStep(x: Exec, host: string, cfg: OsUpdateConfig, o
       released = undefined;
       rc = await release();
     }
-    if (rc !== 0) lg(`  os update: WARNING ${bin} host undrain ${host} failed on stop (rc ${rc}); the mark stays until it is undrained or the host restarts`);
+    if (rc !== 0) lg(`  os update: WARNING ${cmd.join(" ")} undrain ${host} failed on stop (rc ${rc}); the mark stays until it is undrained or the host restarts`);
   });
   let res: OsUpdateResult | undefined;
   try {
-    const d = await x([bin, "host", "drain", host, "--timeout", String(cfg.drainTimeoutS)], { soft: true, timeoutMs: (cfg.drainTimeoutS + 60) * 1000 });
+    const d = await x([...cmd, "drain", host, "--timeout", String(cfg.drainTimeoutS)], { soft: true, timeoutMs: (cfg.drainTimeoutS + 60) * 1000 });
     if (d.rc === 0 && d.out.includes(`DRAINED ${host}`)) {
       log.push(`  os update: ${host} drained for ${label}`);
       // The install call is not built: the osupdate row is not live.
@@ -149,7 +152,7 @@ export async function osUpdateStep(x: Exec, host: string, cfg: OsUpdateConfig, o
       log.push(`  os update: ${host} not drained in ${cfg.drainTimeoutS} s${jobs.length ? `: ${jobs.join(", ")}` : ""}`);
       res = done(`${label} pending, host busy${jobs.length ? ` (${jobs.join(", ")})` : ""}: not installed`, { flagged: true });
     } else {
-      log.push(`  os update: ${bin} host drain exited ${d.rc}`);
+      log.push(`  os update: ${cmd.join(" ")} drain exited ${d.rc}`);
       res = done(`${label} pending, drain failed (rc ${d.rc})`, { failed: ["os:drain"] });
     }
   } finally {
@@ -158,7 +161,7 @@ export async function osUpdateStep(x: Exec, host: string, cfg: OsUpdateConfig, o
       if (!(killed(rc) && isStopping())) {
         offStop();
         if (rc !== 0) {
-          log.push(`  os update: WARNING ${bin} host undrain ${host} exited ${rc}; the mark stays until it is undrained or the host restarts`);
+          log.push(`  os update: WARNING ${cmd.join(" ")} undrain ${host} exited ${rc}; the mark stays until it is undrained or the host restarts`);
           if (res) res.failed.push("os:undrain");
         }
       }

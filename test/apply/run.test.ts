@@ -1774,19 +1774,19 @@ describe("app bundles", () => {
 });
 
 describe("os update step", () => {
-  const os = { enabled: true, drainTimeoutS: 60, maxMinorOnly: true, allowLabels: [], authrestartUser: "ops" };
+  const os = { enabled: true, drainTimeoutS: 60, maxMinorOnly: true, allowLabels: [], authrestartUser: "ops", drainCommand: ["/opt/example/fleet", "host"] };
   const LIST = "* Label: macOS Example 27.2.1-24Z99\n\tTitle: macOS Example 27.2.1, Version: 27.2.1, Size: 1K, Recommended: YES, Action: restart,\n";
   const answer = (drain: { rc: number; out: string }, seen: string[]) => (e: HostExec): HostExec => async (argv, o) => {
     const k = argv.join(" ");
     if (k === "softwareupdate -l") return { rc: 0, out: LIST, err: "" };
     if (k === "sw_vers -productVersion") return { rc: 0, out: "27.2\n", err: "" };
-    if (k.startsWith("drain-tool host ")) {
+    if (k.startsWith("/opt/example/fleet host ")) {
       seen.push(k);
       return k.includes(" drain ") ? { ...drain, err: "" } : { rc: 0, out: "", err: "" };
     }
     return e(argv, o);
   };
-  test("off by default: the run never asks softwareupdate or drain-tool", async () => {
+  test("off by default: the run never asks softwareupdate or the drain command", async () => {
     // Fails on: the enabled check in osUpdateStep (osupdate.ts) and the guard in osUpdateAfter (run.ts) together: a default config listed updates; either alone keeps it green.
     const seen: string[] = [];
     const r = await run(BREW, { wrapExec: answer({ rc: 0, out: "DRAINED hosta\n" }, seen) });
@@ -1804,7 +1804,7 @@ describe("os update step", () => {
     expect(streamed.indexOf("--- os update ---")).toBeGreaterThan(i);
     expect(r.text).toContain("  os: macOS Example 27.2.1-24Z99 pending, host busy (r1 build example): not installed");
     expect(r.brew).not.toContain("os:");
-    expect(seen).toEqual(["drain-tool host drain hosta --timeout 60", "drain-tool host undrain hosta"]);
+    expect(seen).toEqual(["/opt/example/fleet host drain hosta --timeout 60", "/opt/example/fleet host undrain hosta"]);
     expect(r.rc).toBe(0);
   });
   test.skipIf(process.platform !== "darwin")("a drain that fails makes the rc 1", async () => {
@@ -1831,23 +1831,6 @@ describe("os update step", () => {
     const r = await run(BREW, { cfg: { osUpdate: os }, dryRun: true, wrapExec: answer({ rc: 0, out: "DRAINED hosta\n" }, seen) });
     expect(seen).toEqual([]);
     expect(r.text).toContain("  os: would install macOS Example 27.2.1-24Z99 after draining hosta");
-  });
-  test.skipIf(process.platform !== "darwin")("drain-tool is run from ~/.local/bin when it is there: a scheduled job's PATH does not hold it", async () => {
-    // Fails on: the bin lookup in osUpdateAfter (run.ts): the drain ran a bare drain-tool that launchd cannot find.
-    const BIN = "/home.test/.local/bin/drain-tool";
-    const seen: string[] = [];
-    const wrap = (e: HostExec): HostExec => async (argv, o) => {
-      const k = argv.join(" ");
-      if (k === "softwareupdate -l") return { rc: 0, out: LIST, err: "" };
-      if (k === "sw_vers -productVersion") return { rc: 0, out: "27.2\n", err: "" };
-      if (argv[0]!.endsWith("drain-tool")) {
-        seen.push(k);
-        return { rc: 0, out: k.includes(" drain ") ? "DRAINED hosta\n" : "", err: "" };
-      }
-      return e(argv, o);
-    };
-    await run({ ...BREW, files: { [BIN]: "" } }, { cfg: { osUpdate: os }, wrapExec: wrap });
-    expect(seen).toEqual([`${BIN} host drain hosta --timeout 60`, `${BIN} host undrain hosta`]);
   });
   test.skipIf(process.platform !== "darwin")("a stopping run does not start the step", async () => {
     // Fails on: the isStopping check in osUpdateAfter (run.ts): a stopped run drained the host.

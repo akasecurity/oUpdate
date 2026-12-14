@@ -448,7 +448,7 @@ The macOS application firewall blocks an app that accepts incoming connections u
 Off by default. With `apply.osUpdate.enabled` true, the last thing a real run does, after the summary and `last-run.json` are written, is read `softwareupdate -l` for a pending macOS update that restarts the host, and drain the host (wait for its running jobs to end). The install itself is not built yet: after a drain the step says so and releases the drain. A dry run only lists.
 
 ```json
-"osUpdate": { "enabled": true, "drainTimeoutS": 600, "maxMinorOnly": true, "allowLabels": [], "authrestartUser": "ops" }
+"osUpdate": { "enabled": true, "drainTimeoutS": 600, "maxMinorOnly": true, "allowLabels": [], "authrestartUser": "ops", "drainCommand": ["/opt/example/fleet", "host"] }
 ```
 
 - `enabled` (default `false`): the step does nothing, and runs no command, unless it is true. Only on macOS, and only for this machine: `apply.host` must be this machine's short name, else the step reports a host mismatch and does nothing.
@@ -456,6 +456,7 @@ Off by default. With `apply.osUpdate.enabled` true, the last thing a real run do
 - `maxMinorOnly` (default `true`): only an update with the same major version as the running macOS is taken, judged from both the label and the version field; a label and a version that disagree are refused.
 - `allowLabels` (default `[]`, any): when set, only these exact update labels are taken.
 - `authrestartUser` (default empty): the lower-case user short name the later install runs as (`^[a-z_][a-z0-9_-]{0,31}$`). Empty: the step names the pending update and does nothing else.
+- `drainCommand` (default `[]`): the command that drains and undrains the host, an argv prefix whose first word is an absolute path (a scheduled job's `PATH` is not trusted). The step runs `<drainCommand> drain <host> --timeout <drainTimeoutS>`, which must exit 0 and print `DRAINED <host>` once the host's running jobs have ended, or exit 1 and list the jobs still running; and `<drainCommand> undrain <host>` to release the drain, on every path. Empty: the step names the pending update and does nothing else.
 - The step's lines follow the summary block (`--- os update ---`); a failed step makes the exit code 1. It is never part of `oupdate host --readiness`.
 
 ## OS targets

@@ -795,11 +795,19 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
   };
 }
 
-/** drain-tool host drain settles for 6 s before it counts jobs: under 10 s every host reads busy. */
+/** The drain command settles for 6 s before it counts jobs: under 10 s every host reads busy. */
 function drainSeconds(v: Obj, w: string): number {
   const n = posInt(v, "drainTimeoutS", w, 3600);
   if (n !== undefined && n < 10) throw new Error(`${w}.drainTimeoutS must be at least 10 (the drain settles for 6 s before it counts jobs)`);
   return n ?? OS_UPDATE_DEFAULTS.drainTimeoutS;
+}
+
+/** apply.osUpdate.drainCommand: an argv prefix whose first element is an absolute path (a scheduled job's PATH is not trusted), no empty or whitespace-only element. */
+function drainCommand(v: Obj, w: string): string[] {
+  const c = list(v, "drainCommand", w);
+  if (c === undefined) return [];
+  if (!c.length || !isAbsolute(c[0]!) || c.some((e) => /[\s]/.test(e))) throw new Error(`${w}.drainCommand must be a non-empty list of words with an absolute path first, no spaces`);
+  return c;
 }
 
 /** The authrestart user: a lower-case macOS short name; it later goes into a privileged-helper slot, so anything else is an error. */
@@ -814,7 +822,7 @@ function osUser(v: Obj, w: string): string {
 function parseOsUpdate(v: unknown, w: string): OsUpdateConfig {
   if (v === undefined) return { ...OS_UPDATE_DEFAULTS, allowLabels: [] };
   if (!isObj(v)) throw new Error(`${w} must be an object`);
-  for (const k of Object.keys(v)) if (!["enabled", "drainTimeoutS", "maxMinorOnly", "allowLabels", "authrestartUser"].includes(k)) throw new Error(`${w}: unknown key ${k}`);
+  for (const k of Object.keys(v)) if (!["enabled", "drainTimeoutS", "maxMinorOnly", "allowLabels", "authrestartUser", "drainCommand"].includes(k)) throw new Error(`${w}: unknown key ${k}`);
   const maxMinor = v.maxMinorOnly;
   if (maxMinor !== undefined && typeof maxMinor !== "boolean") throw new Error(`${w}.maxMinorOnly must be true or false`);
   return {
@@ -823,6 +831,7 @@ function parseOsUpdate(v: unknown, w: string): OsUpdateConfig {
     maxMinorOnly: maxMinor ?? OS_UPDATE_DEFAULTS.maxMinorOnly,
     allowLabels: list(v, "allowLabels", w) ?? [],
     authrestartUser: osUser(v, w),
+    drainCommand: drainCommand(v, w),
   };
 }
 
