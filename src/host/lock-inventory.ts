@@ -1,0 +1,67 @@
+// The repo lockfile leg of the host sweep: each named repo's bun.lock gives the registry packages the
+// advisory feed is asked about. Repos come from the command line only; nothing is discovered or read from host config.
+
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { basename } from "node:path";
+import { parseLock } from "../lockfile/index.ts";
+
+export interface LockRepo {
+  /** The repo folder's name, never its path. */
+  repo: string;
+  packages: { name: string; version: string }[];
+}
+
+/** The largest bun.lock read: 5 MB is far above a real one. */
+export const MAX_LOCK_BYTES = 5 * 1024 * 1024;
+
+const fail = (code: string): never => { throw Object.assign(new Error(code), { code }); };
+
+/**
+ * A regular file within the cap only. One open file is checked and read, so a swap between a check and the read changes nothing: O_NOFOLLOW refuses a symlink
+ * (it can point outside the folder), O_NONBLOCK keeps a FIFO from hanging the open, a non-regular file is refused, and at most the cap is read.
+ */
+export function readRegularFile(path: string): string {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) fail("NOT_REGULAR");
+    if (st.size > MAX_LOCK_BYTES) fail("TOO_LARGE");
+    const buf = Buffer.alloc(MAX_LOCK_BYTES); // a file that grows after the size check is cut at the cap
+    let n = 0;
+    for (let r = readSync(fd, buf, 0, buf.length, null); r > 0 && n < buf.length; r = readSync(fd, buf, n, buf.length - n, null)) n += r;
+    return buf.toString("utf8", 0, n);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// A path or URL spec that ends in @<semver> is split by the parser at its last "@", so its name holds the path or URL: only a real npm name and a whole semver version go to OSV.
+const NPM_NAME = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/i; // older packages have uppercase names
+const SEMVER = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
+// OSV matches on the version without its build metadata.
+const release = (v: string) => v.split("+")[0]!;
+
+export function readLockInventory(repos: string[], read: (path: string) => string): { locks: LockRepo[]; notes: string[] } {
+  const locks: LockRepo[] = [];
+  const notes: string[] = [];
+  for (const dir of repos) {
+    const name = basename(dir) || "(root)";
+    try {
+      const { pkgs } = parseLock("bun.lock", read(`${dir.replace(/\/+$/, "")}/bun.lock`));
+      // A git, URL or file dependency has no registry version for the feed to match, and a private registry's package is not the public one OSV knows by that name.
+      const reg = pkgs.filter((p) => !p.direct);
+      const priv = reg.filter((p) => p.registry).length;
+      if (priv) notes.push(`${name}: ${priv} private-registry package(s) not asked of OSV`);
+      const plain = reg.filter((p) => !p.registry);
+      const ok = plain.filter((p) => NPM_NAME.test(p.name) && SEMVER.test(p.version));
+      if (ok.length < plain.length) notes.push(`${name}: ${plain.length - ok.length} entries whose name or version is not a plain npm name and semver, not asked of OSV`);
+      const seen = new Set<string>();
+      const packages = ok.filter((p) => !seen.has(`${p.name}@${release(p.version)}`) && seen.add(`${p.name}@${release(p.version)}`)).map((p) => ({ name: p.name, version: release(p.version) }));
+      locks.push({ repo: name, packages });
+    } catch (e) {
+      // The error code or class only: a file error's text names the absolute path, a parse error's text can hold the file's contents.
+      notes.push(`${name}: bun.lock not read (${(e as { code?: string }).code ?? (e instanceof Error ? e.name : "error")})`);
+    }
+  }
+  return { locks, notes };
+}
