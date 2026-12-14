@@ -68,6 +68,9 @@ export interface ReviewArgs {
   waivers?: Waiver[];
 }
 
+/** The usage of `oupdate review`, said by its own argument errors. */
+const REVIEW_USAGE = "usage: oupdate review <npm|pypi> <name> <from> <to> [--old-artifact F --new-artifact F] [--published ISO] [--now ISO] [--only layers] [--reviewer JSON] [--scanner JSON] [--advisory-fix] [--cooldown-days N] [--state-dir DIR] [--verdict-dir DIR] [--json FILE]";
+
 const VALUE_FLAGS = new Set(["--old-artifact", "--new-artifact", "--published", "--now", "--only", "--reviewer", "--scanner", "--json", "--cooldown-days", "--state-dir", "--verdict-dir"]);
 
 function date(flag: string, v: string): Date {
@@ -93,7 +96,7 @@ export function parseReviewArgs(argv: string[], env: Record<string, string | und
   }
   const [eco, name, from, to] = pos;
   if (eco !== "npm" && eco !== "pypi") throw new Error(`ecosystem must be npm or pypi, got ${eco ?? "nothing"}`);
-  if (!name || !from || !to || pos.length !== 4) throw new Error("usage: oupdate gate [--forge gitea|github] [--endpoint URL] --repo owner/name (--token-file F | --token-env NAME) [--reviewer JSON] [--scanner JSON] [--state-dir DIR] [--branch-prefix renovate/]... [--bot-login LOGIN]... [--gate-login LOGIN] [--lock PATH]... [--cooldown-days N] [--private-registry hold|list|review]\n       oupdate review <npm|pypi> <name> <from> <to> [flags]");
+  if (!name || !from || !to || pos.length !== 4) throw new Error(REVIEW_USAGE);
   const out: ReviewArgs = { eco, name, from, to, now: new Date(), cooldownDays: 2, advisoryFix };
   const oldA = flags.get("--old-artifact");
   const newA = flags.get("--new-artifact");
@@ -627,7 +630,7 @@ if (import.meta.main) {
       console.log(text);
       process.exit(0);
     }
-    if (cmd !== "review") throw new Error("usage: oupdate review <npm|pypi> <name> <from> <to> [--old-artifact F --new-artifact F] [--published ISO] [--now ISO] [--only layers] [--reviewer JSON] [--scanner JSON] [--advisory-fix] [--cooldown-days N] [--state-dir DIR] [--verdict-dir DIR] [--json FILE]\n       oupdate verdicts --verdict-dir DIR [--forget <key>|<eco>:<name>@<from>><to>]\n       oupdate waive add|list|remove --state-dir DIR ...\n       oupdate image <old-ref> <new-ref> [--platform linux/amd64] [--reviewer JSON] [--second-reviewer JSON] [--now ISO] [--json FILE]\n       oupdate targets --apply [--dry-run] --config FILE [--target ID]...\n       oupdate targets parity --record FILE --script-log FILE --date YYYY-MM-DD --ledger FILE [--target ID]\n       oupdate firewall-grant [--config FILE] [--user NAME]");
+    if (cmd !== "review") throw new Error(`${REVIEW_USAGE}\n       oupdate verdicts --verdict-dir DIR [--forget <key>|<eco>:<name>@<from>><to>]\n       oupdate waive add|list|remove --state-dir DIR ...\n       oupdate image <old-ref> <new-ref> [--platform linux/amd64] [--reviewer JSON] [--second-reviewer JSON] [--now ISO] [--json FILE]\n       oupdate targets --apply [--dry-run] --config FILE [--target ID]...\n       oupdate targets parity --record FILE --script-log FILE --date YYYY-MM-DD --ledger FILE [--target ID]\n       oupdate firewall-grant [--config FILE] [--user NAME]`);
     const args = parseReviewArgs(rest);
     const r = await runReview(args);
     if (args.json) writeFileSync(args.json, JSON.stringify(r, null, 2) + "\n");
