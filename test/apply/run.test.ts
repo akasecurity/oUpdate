@@ -1772,6 +1772,44 @@ describe("app bundles", () => {
   });
 });
 
+describe("os update step", () => {
+  const os = { enabled: true, drainTimeoutS: 60, maxMinorOnly: true, allowLabels: [], authrestartUser: "ops" };
+  const LIST = "* Label: macOS Example 27.2.1-24Z99\n\tTitle: macOS Example 27.2.1, Version: 27.2.1, Size: 1K, Recommended: YES, Action: restart,\n";
+  const answer = (drain: { rc: number; out: string }, seen: string[]) => (e: HostExec): HostExec => async (argv, o) => {
+    const k = argv.join(" ");
+    if (k === "softwareupdate -l") return { rc: 0, out: LIST, err: "" };
+    if (k === "sw_vers -productVersion") return { rc: 0, out: "27.2\n", err: "" };
+    if (k.startsWith("drain-tool host ")) {
+      seen.push(k);
+      return k.includes(" drain ") ? { ...drain, err: "" } : { rc: 0, out: "", err: "" };
+    }
+    return e(argv, o);
+  };
+  test("off by default: the run never asks softwareupdate or drain-tool", async () => {
+    // Fails on: the call to osUpdateStep in run.ts being outside its enabled check: a default config listed updates.
+    const seen: string[] = [];
+    const r = await run(BREW, { wrapExec: answer({ rc: 0, out: "DRAINED hosta\n" }, seen) });
+    expect(seen).toEqual([]);
+    expect(r.calls).not.toContain("softwareupdate -l");
+    expect(r.text).not.toContain("--- os update ---");
+  });
+  test.skipIf(process.platform !== "darwin")("enabled and busy: the brew line carries the os note and the flag; the mark is released", async () => {
+    // Fails on: the step's wiring in run.ts (note, flag, failed tokens): the result of the step never reached the summary.
+    const seen: string[] = [];
+    const r = await run(BREW, { cfg: { osUpdate: os }, wrapExec: answer({ rc: 1, out: "still running on hosta: 1\n  r1  build example\n" }, seen) });
+    expect(r.text).toContain("--- os update ---");
+    expect(r.brew).toContain("os: macOS Example 27.2.1-24Z99 pending, host busy (r1 build example): not installed");
+    expect(seen).toEqual(["drain-tool host drain hosta --timeout 60", "drain-tool host undrain hosta"]);
+    expect(JSON.parse(r.files.get("/state.test/last-run.json")!).held).toContain("os-update");
+  });
+  test.skipIf(process.platform !== "darwin")("a drain that fails is FAILED os:drain and rc 1", async () => {
+    // Fails on: the failed-token push in the os update step of run.ts: a failed drain left the run green.
+    const r = await run(BREW, { cfg: { osUpdate: os }, wrapExec: answer({ rc: 2, out: "" }, []) });
+    expect(r.brew).toContain("os:drain");
+    expect(r.rc).toBe(1);
+  });
+});
+
 describe("release binaries", () => {
   const DIR = "/home.test/.example-engine/bin";
   const RB = { name: "example-engine", source: { kind: "github" as const, repo: "example-org/example-engine", asset: "^example-engine$" }, install: { shape: "versioned-dir" as const, dir: DIR, binary: "example-engine" }, sha256: { source: "asset-digest" as const }, cooldownDays: 2, maxBytes: 512 * 1024 * 1024 };

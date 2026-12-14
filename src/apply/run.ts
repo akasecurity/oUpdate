@@ -55,6 +55,7 @@ import { makeRunRecord } from "./run-record.ts";
 import { PINNED_READ_TIMEOUT_MS, pinnedDaemonNote } from "./pinned-daemon.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { firewallAllow } from "./firewall.ts";
+import { osUpdateStep } from "./osupdate.ts";
 import { pendingFromOutdated, trackStuck } from "./stuck.ts";
 import { awaitingTapApproval, typeBUpgrades, type TypeBEnv, type TypeBOptions } from "./typeb.ts";
 import { handoff, waiterReport, type DeferredService, type WaiterEnv } from "./waiter.ts";
@@ -600,6 +601,16 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     if (b.noBrew || !cfg.firewallAllow.length || process.platform !== "darwin") return;
     log.push("", "--- firewall allow ---");
     b.firewall = await firewallAllow({ exec: x, exists: fs.exists, platform: process.platform }, cfg.firewallAllow, { dryRun, log });
+  });
+  // The OS-update step: reads the pending update and drains the host; the install is not built yet (osupdate.ts). Off unless osUpdate.enabled.
+  await step("brew", "os update", async () => {
+    const os = await osUpdateStep(x, host, cfg.osUpdate, { dryRun, platform: process.platform });
+    if (!os) return;
+    log.push("", "--- os update ---", ...os.log, `  os: ${os.line}`);
+    b.appNotes.push(`os: ${os.line}`);
+    b.failed.push(...os.failed);
+    // b.flagged is read right after the brew step, before this one: a hold is a held name (last-run.json), as for the release binaries.
+    if (os.flagged) b.appHeld.push("os-update");
   });
   await step("brew", "stuck tracking", async () => {
     if (dryRun || b.noBrew) return;
