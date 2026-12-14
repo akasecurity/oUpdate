@@ -232,6 +232,7 @@
   "test/apply/formula-gates.test.ts",
   "test/apply/last-run.test.ts",
   "test/apply/launchd.test.ts",
+  "test/apply/outcome.test.ts",
   "test/apply/pins-warnings.test.ts",
   "test/apply/runtime-restart.test.ts",
   "test/apply/run.test.ts",

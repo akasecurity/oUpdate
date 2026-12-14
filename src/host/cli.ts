@@ -27,7 +27,8 @@ import { readiness } from "./readiness.ts";
 import { brewPrefix, grantFiles, renderGrant } from "../apply/firewall.ts";
 import { ownerDir, realHttpStatus, realReleaseLock, realTakeLock, runOwnerWaiter } from "../apply/owner-waiter.ts";
 import { realFs } from "../apply/fs.ts";
-import { parseLaunchdArgs, type LaunchdArgs } from "./launchd.ts";
+import { appRoot, parseLaunchdArgs, type LaunchdArgs } from "./launchd.ts";
+import { HOST_OK, outcomeLines, type Read } from "./outcome.ts";
 import { DEFAULT_COMPAT } from "../targets/compat.ts";
 
 export interface HostArgs {
@@ -99,6 +100,7 @@ export type HostCommand =
   | { mode: "owner-waiter"; config: string; host?: string }
   | { mode: "readiness"; config: string; host?: string }
   | { mode: "cruft"; config: string; host?: string }
+  | { mode: "outcome"; config: string; host?: string; previous?: string }
   | { mode: "launchd"; args: LaunchdArgs };
 
 export const defaultConfigPath = () => join(homedir(), ".config", "oupdate", "config.json");
@@ -109,7 +111,7 @@ export const defaultConfigPath = () => join(homedir(), ".config", "oupdate", "co
  */
 export function parseHostCommand(argv: string[]): HostCommand {
   const has = (f: string) => argv.includes(f);
-  const modes = ["--report-only", "--apply", "--gatekeeper-approve", "--gatekeeper-revert", "--launchd-plist", "--stale-owners-waiter", "--readiness", "--cruft-count"].filter(has);
+  const modes = ["--report-only", "--apply", "--gatekeeper-approve", "--gatekeeper-revert", "--launchd-plist", "--stale-owners-waiter", "--readiness", "--cruft-count", "--outcome-count"].filter(has);
   if (modes.length > 1) throw new Error(`host takes one of ${modes.join(", ")}`);
   if (modes[0] === "--launchd-plist") return { mode: "launchd", args: parseLaunchdArgs(argv) };
   if (!modes.length || modes[0] === "--report-only") {
@@ -120,6 +122,7 @@ export function parseHostCommand(argv: string[]): HostCommand {
   let host: string | undefined;
   let cask: string | undefined;
   let dryRun = false;
+  let previous: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     const value = () => {
@@ -127,7 +130,8 @@ export function parseHostCommand(argv: string[]): HostCommand {
       if (v === undefined || v.startsWith("--")) throw new Error(`${a} needs a value`);
       return v;
     };
-    if (a === "--apply" || a === "--stale-owners-waiter" || a === "--readiness" || a === "--cruft-count") continue;
+    if (a === "--apply" || a === "--stale-owners-waiter" || a === "--readiness" || a === "--cruft-count" || a === "--outcome-count") continue;
+    else if (a === "--previous") previous = value();
     else if (a === "--dry-run") dryRun = true;
     else if (a === "--config") config = value();
     else if (a === "--host") host = value();
@@ -135,9 +139,11 @@ export function parseHostCommand(argv: string[]): HostCommand {
     else throw new Error(`unknown flag ${a}`);
   }
   config ??= defaultConfigPath();
+  if (previous !== undefined && modes[0] !== "--outcome-count") throw new Error("--previous goes with --outcome-count");
   if (modes[0] === "--apply") return { mode: "apply", config, dryRun, ...(host ? { host } : {}) };
   if (dryRun) throw new Error("--dry-run goes with --apply");
   if (modes[0] === "--readiness") return { mode: "readiness", config, ...(host ? { host } : {}) };
+  if (modes[0] === "--outcome-count") return { mode: "outcome", config, ...(host ? { host } : {}), ...(previous ? { previous } : {}) };
   if (modes[0] === "--cruft-count") return { mode: "cruft", config, ...(host ? { host } : {}) };
   if (modes[0] === "--stale-owners-waiter") return { mode: "owner-waiter", config, ...(host ? { host } : {}) };
   return { mode: "gatekeeper", action: modes[0] === "--gatekeeper-approve" ? "approve" : "revert", cask: cask!, config, ...(host ? { host } : {}) };
@@ -148,6 +154,28 @@ export async function readinessMain(c: Extract<HostCommand, { mode: "readiness" 
   const r = await readiness(loadConfig(c), deps.exec, deps.fs, { ...(deps.now ? { now: deps.now } : {}) });
   for (const l of r.lines) (deps.out ?? ((x: string) => console.log(x)))(l);
   return r.rc;
+}
+
+/** `host --outcome-count`: this host's weekly outcome numbers (outcome.ts). Prints them; writes nothing. */
+export async function outcomeMain(c: Extract<HostCommand, { mode: "outcome" }>, deps: { fs: ApplyFs; exec: Exec; now?: Date; out?: (line: string) => void }): Promise<number> {
+  const cfg = loadConfig(c);
+  // The sweep splits the line on spaces: a host name that breaks that is refused before anything prints.
+  if (!HOST_OK.test(cfg.host)) {
+    console.error(`--outcome-count: the host name ${JSON.stringify(cfg.host.slice(0, 64))} must be 1 to 64 letters, digits, "_", "." or "-" (pass --host NAME)`);
+    return 2;
+  }
+  let previous: Read | undefined;
+  if (c.previous !== undefined) {
+    try {
+      const t = await deps.fs.readFile(c.previous);
+      previous = t === undefined ? { why: "is missing or unreadable" } : { text: t };
+    } catch {
+      previous = { why: "is unreadable" };
+    }
+  }
+  const lines = await outcomeLines({ fs: deps.fs, exec: deps.exec, stateDir: cfg.stateDir, host: cfg.host, now: deps.now ?? new Date(), appRoot: appRoot(), ...(previous ? { previous } : {}) });
+  for (const l of lines) (deps.out ?? ((x: string) => console.log(x)))(l);
+  return 0;
 }
 
 /** `host --cruft-count`: the read-only count of ownerless pins, tool-made backups and unadopted wrappers on this host (cruft.ts). Prints it; writes and deletes nothing. */
