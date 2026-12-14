@@ -1341,7 +1341,8 @@ describe("slice 7 re-review", () => {
     const brew = brewLine(res.summary);
     expect(brew).not.toContain("timeout:");
     expect(brew).toContain("good-a(FAILED to restart)");
-    expect(h.calls).toContain("brew cleanup");
+    // The package whose restart failed keeps its old keg: the run's cleanup names it as skipped (the fixture has no other package to clean).
+    expect(res.log).toContain("  good-a: its restart was not made cleanly — cleanup skips good-a (its old keg stays; a process may still run from it)");
     await new Promise((r) => setTimeout(r, KILL_GRACE_MS + 200));
   }, 20_000);
 
@@ -2265,5 +2266,201 @@ describe("an auto-updating cask with a prefixed bundle version brew will not upg
     // Fails on: the prefixed casks in the pending items of the stuck tracking.
     const r = await run({ ...base, upgradeRc: { "reinstall --cask browser-x": 1 } }, { cfg: { stuckAfter: 1 } });
     expect(r.files.get("/state.test/pending-state.tsv") ?? "").toContain("browser-x=1.101.63.0,201.63");
+  });
+});
+
+describe("the old keg stays until the restarts are done", () => {
+  const PLIST = (n: string) => `/Library/LaunchDaemons/sh.brew.${n}.plist`;
+  const SCRIPT: HostScript = {
+    formulas: "good-a good-b good-d", verbose: "good-a (1.0) < 1.1\ngood-b (1.0) < 1.1\ngood-d (1.0) < 1.1",
+    formulaTaps: { "good-a": "homebrew/core", "good-b": "homebrew/core", "good-d": "homebrew/core" },
+    files: { [PLIST("good-a")]: "", [PLIST("good-b")]: "" },
+    answers: { "brew list --formula --full-name": { rc: 0, out: "good-a\ngood-b\ngood-c\ngood-d\n" }, "brew list --cask": { rc: 0, out: "" }, "ps -axww -o pid=,uid=,command=": { rc: 0, out: "", err: "" } },
+  };
+  const FAIL_B = { "sudo -n launchctl kickstart -k system/sh.brew.good-b": 1 };
+
+  test("every brew upgrade runs with brew's own cleanup off, whatever the config", async () => {
+    // Fails on: `HOMEBREW_NO_INSTALL_CLEANUP` in installEnv (run.ts): it was set only with a quarantine, a release check or a risky package, so brew deleted the old keg at install.
+    const r = await run(BREW);
+    const up = r.callOpts.filter((c) => c.line.startsWith("brew upgrade "));
+    expect(up.length).toBeGreaterThan(0);
+    for (const c of up) expect(c.opts?.env?.HOMEBREW_NO_INSTALL_CLEANUP).toBe("1");
+  });
+
+  test("a package whose restart failed keeps its old keg, one with no service and one restarted cleanly are cleaned, after the restarts", async () => {
+    // Fails on: `keepKegs` in the restart step (run.ts) and the skip list in cleanup (run-brew.ts): the cleanup took every package, or none before the restarts.
+    const r = await run({ ...SCRIPT, rc: FAIL_B, lsof: [LSOF_NONE], dirs: ["/brew/Cellar"] });
+    expect(r.brew).toContain("good-a(sys)");
+    expect(r.brew).toContain("good-b(FAILED to restart)");
+    const at = (re: RegExp) => r.calls.findIndex((c) => re.test(c));
+    expect(r.calls).toContain("brew cleanup good-a good-c good-d");
+    expect(at(/^brew cleanup /)).toBeGreaterThan(at(/kickstart -k system\/sh\.brew\.good-b$/));
+    expect(r.log).toContain("  good-b: its restart was not made cleanly — cleanup skips good-b (its old keg stays; a process may still run from it)");
+  });
+
+  test("the next run's cleanup reaches the kept keg: nothing failed, so it is the plain cleanup of everything", async () => {
+    // Fails on: the skip list keeping a package beyond the run whose restart failed (the plain `brew cleanup` ran only when nothing at all was skipped).
+    const r = await run({ ...SCRIPT, lsof: [LSOF_NONE], dirs: ["/brew/Cellar"] });
+    expect(r.brew).toContain("good-b(sys)");
+    expect(r.calls).toContain("brew cleanup");
+    expect(r.calls.some((c) => c.startsWith("brew cleanup "))).toBe(false);
+  });
+
+  test("a restart step that did not finish keeps the old keg of every upgraded package", async () => {
+    // Fails on: `restartStepDone` in cleanup (run-brew.ts): a step that threw before the restarts let the cleanup delete kegs whose services were never restarted.
+    const h = fakeHost({ ...SCRIPT, lsof: [LSOF_NONE], dirs: ["/brew/Cellar"] });
+    const exec: Exec = (argv, o) => (argv.includes("kickstart") ? Promise.reject(new Error("kickstart exploded")) : h.exec(argv, o));
+    const res = await applyHost(testConfig({ npm: null }), exec, h.fs, { dryRun: false, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB, now: new Date(2026, 9, 22, 7, 0) });
+    expect(h.calls.filter((c) => c.startsWith("brew cleanup "))).toEqual(["brew cleanup good-c"]);
+    expect(res.log.filter((l) => l.includes("its restart was not made cleanly")).length).toBe(3);
+  });
+
+  test("a process still on the kept keg of a package whose restart failed is reported by the stale-keg check, though the keg is on disk", async () => {
+    // Fails on: `keptRacks` in the stale-keg check (kegs.ts isRetired): the keg is on disk, so the process read as healthy and the failed restart was hidden.
+    const lsof = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\ngood-b 77 u txt REG 1,4 1 2 /brew/Cellar/good-b/1.0/bin/good-b\n";
+    const r = await run({ ...SCRIPT, rc: FAIL_B, lsof: [lsof], dirs: ["/brew/Cellar", "/brew/Cellar/good-b/1.0", "/brew/Cellar/good-b/1.1"], ps: { "77": { comm: "good-b", ppid: "1" } } });
+    expect(r.log.join("\n")).toMatch(/STALE KEG: good-b/);
+  });
+
+  test("a process on the current keg of a kept package is not stale", async () => {
+    // Fails on: isRetired comparing against the rack's current keg (kegs.ts): the new keg of a kept package read as stale.
+    const lsof = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\ngood-b 77 u txt REG 1,4 1 2 /brew/Cellar/good-b/1.1/bin/good-b\n";
+    const r = await run({ ...SCRIPT, rc: FAIL_B, lsof: [lsof], dirs: ["/brew/Cellar", "/brew/Cellar/good-b/1.0", "/brew/Cellar/good-b/1.1"], ps: { "77": { comm: "good-b", ppid: "1" } } });
+    expect(r.log.join("\n")).not.toMatch(/STALE KEG: good-b/);
+  });
+
+  const KEPT = "/state.test/kept-kegs.json";
+  const two = async (first: HostScript, second: (kept: string) => HostScript, tweak?: (h: ReturnType<typeof fakeHost>) => void) => {
+    const go = async (script: HostScript, t?: (h: ReturnType<typeof fakeHost>) => void) => {
+      const h = fakeHost(script);
+      t?.(h);
+      const res = await applyHost(testConfig({ npm: null }), h.exec, h.fs, { dryRun: false, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB, now: new Date(2026, 9, 22, 7, 0) });
+      return { h, res, kept: h.files.get(KEPT) };
+    };
+    const a = await go(first);
+    const b = await go(second(a.kept ?? ""), tweak);
+    return { a, b };
+  };
+  const NOTHING: HostScript = { ...SCRIPT, formulas: "", verbose: "" };
+
+  const INFO_B = { "brew info --json=v2 good-b": { rc: 0, out: JSON.stringify({ formulae: [{ name: "good-b", tap: "homebrew/core", installed: [{ version: "1.1" }] }] }), err: "" } };
+  const LSOF_B = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\ngood-b 77 u txt REG 1,4 1 2 /brew/Cellar/good-b/1.0/bin/good-b\n";
+  const DIRS_B = ["/brew/Cellar", "/brew/Cellar/good-b/1.0", "/brew/Cellar/good-b/1.1"];
+  const PS_B = { "77": { comm: "good-b", ppid: "1" } };
+
+  test("a kept keg survives the next run's cleanup when that run upgrades nothing, for as long as a process runs from it: the kept set is a record", async () => {
+    // Fails on: the kept-kegs record (kept-kegs.ts, cleanup in run-brew.ts): the next run restarted nothing, kept nothing and ran a plain `brew cleanup` that deleted the keg under its process.
+    const { a, b } = await two({ ...SCRIPT, rc: FAIL_B, lsof: [LSOF_B], dirs: DIRS_B, ps: PS_B }, (kept) => ({ ...NOTHING, answers: { ...NOTHING.answers, ...INFO_B }, lsof: [LSOF_B], dirs: DIRS_B, ps: PS_B, files: { ...NOTHING.files, [KEPT]: kept } }));
+    expect(a.kept).toBe('{"names":["good-b"]}\n');
+    expect(b.h.calls).not.toContain("brew cleanup");
+    expect(b.h.calls).toContain("brew cleanup good-a good-c good-d");
+    expect(b.res.log).toContain("  good-b: kept by an earlier run — cleanup skips good-b (its old keg stays; a process may still run from it)");
+    expect(b.res.log.join("\n")).toMatch(/STALE KEG: good-b/);
+    expect(b.kept).toBe('{"names":["good-b"]}\n');
+  });
+
+  test("the keeping ends when the stale-keg check finds no process on the kept rack: the run after it cleans the keg and the record is gone", async () => {
+    // Fails on: the prune in the stale-keg step (run-steps.ts): the record stayed for ever and the old keg was never cleaned.
+    const { a, b } = await two({ ...SCRIPT, rc: FAIL_B, lsof: [LSOF_NONE], dirs: ["/brew/Cellar"] }, (kept) => ({ ...NOTHING, lsof: [LSOF_NONE, LSOF_NONE], dirs: ["/brew/Cellar"], files: { ...NOTHING.files, [KEPT]: kept } }));
+    // run a: restart failed, no process on the rack at its stale-keg check, so the record is dropped at the end of it
+    expect(a.kept).toBeUndefined();
+    expect(a.res.log).toContain("  kept old kegs no process runs from now: good-b — the next run's cleanup takes them");
+    expect(b.h.calls).toContain("brew cleanup");
+  });
+
+  test("an unreadable kept-kegs record stops the cleanup: a keg a process runs from is never guessed at", async () => {
+    // Fails on: the unread branch of cleanup (run-brew.ts): the plain cleanup ran with the record unknown.
+    const { b } = await two({ ...NOTHING, lsof: [LSOF_NONE], dirs: ["/brew/Cellar"] }, () => ({ ...NOTHING, lsof: [LSOF_NONE], dirs: ["/brew/Cellar"], files: { ...NOTHING.files, [KEPT]: "{not json" } }));
+    expect(b.h.calls.some((c) => c.startsWith("brew cleanup"))).toBe(false);
+    expect(b.res.log.join("\n")).toContain(`the kept-kegs record ${KEPT} cannot be read`);
+  });
+
+  test("a record the real fs.readFile cannot open (it reads every failure as no file) stops the cleanup: the state read is the one that throws", async () => {
+    // Fails on: `fs.readState` in loadKept (kept-kegs.ts): readFile answered undefined for an EACCES or EIO, which read as an empty record and a plain cleanup.
+    const swallow = (h: ReturnType<typeof fakeHost>) => {
+      const read = h.fs.readFile;
+      h.fs.readFile = async (p) => (p === KEPT ? undefined : read(p));
+    };
+    const { b } = await two({ ...NOTHING, lsof: [LSOF_NONE], dirs: ["/brew/Cellar"] }, () => ({ ...NOTHING, lsof: [LSOF_NONE], dirs: ["/brew/Cellar"], files: { ...NOTHING.files, [KEPT]: '{"names":["good-b"]}' } }), swallow);
+    expect(b.h.calls.some((c) => c.startsWith("brew cleanup"))).toBe(false);
+    expect(b.res.log.join("\n")).toContain(`the kept-kegs record ${KEPT} cannot be read`);
+  });
+
+  test("a record that is JSON but not a list of names stops the cleanup", async () => {
+    // Fails on: the Array.isArray check in loadKept (kept-kegs.ts): {"names": "good-b"} read as an empty record.
+    const { b } = await two({ ...NOTHING, lsof: [LSOF_NONE], dirs: ["/brew/Cellar"] }, () => ({ ...NOTHING, lsof: [LSOF_NONE], dirs: ["/brew/Cellar"], files: { ...NOTHING.files, [KEPT]: '{"names":"good-b"}' } }));
+    expect(b.h.calls.some((c) => c.startsWith("brew cleanup"))).toBe(false);
+  });
+
+  test("a kept package whose rack could not be recorded stays on the record: without its rack a process on its kept keg reads as healthy", async () => {
+    // Fails on: `judged` in the prune (run-steps.ts): the second run could not read good-b's current keg (no brew info), saw no stale process and dropped the record under a live one.
+    const { a, b } = await two({ ...SCRIPT, rc: FAIL_B, lsof: [LSOF_B], dirs: DIRS_B, ps: PS_B }, (kept) => ({ ...NOTHING, lsof: [LSOF_B], dirs: DIRS_B, ps: PS_B, files: { ...NOTHING.files, [KEPT]: kept } }));
+    expect(a.kept).toBe('{"names":["good-b"]}\n');
+    expect(b.res.log.join("\n")).toContain("good-b: its current keg is unreadable");
+    expect(b.kept).toBe('{"names":["good-b"]}\n');
+    expect(b.h.calls).not.toContain("brew cleanup");
+  });
+
+  test("a kept package brew no longer lists leaves the record, and the warning does not come back", async () => {
+    // Fails on: the installed filter in cleanup (run-brew.ts): an uninstalled package stayed on the record and its warning repeated every run.
+    const { a, b } = await two({ ...SCRIPT, rc: FAIL_B, lsof: [LSOF_B], dirs: DIRS_B, ps: PS_B }, (kept) => ({ ...NOTHING, answers: { ...NOTHING.answers, "brew list --formula --full-name": { rc: 0, out: "good-a\ngood-c\ngood-d\n" } }, lsof: [LSOF_B], dirs: DIRS_B, ps: PS_B, files: { ...NOTHING.files, [KEPT]: kept } }));
+    expect(a.kept).toBe('{"names":["good-b"]}\n');
+    expect(b.res.log).toContain("  kept old kegs of packages brew no longer lists: good-b — dropped from the record");
+    expect(b.kept).toBeUndefined();
+    expect(b.res.log.join("\n")).not.toContain("its current keg is unreadable");
+  });
+
+  test("a brew list that failed drops nothing from the record: a failed formula list or a failed cask list is not a package that left", async () => {
+    // Fails on: `fl.rc === 0 && cl.rc === 0` in cleanup (run-brew.ts): a failed `brew list` read as an empty install set, the record was cleared and the next cleanup deleted every kept keg under its live process.
+    const lists = { "brew list --formula --full-name": { rc: 0, out: "good-a\ngood-c\ngood-d\n" }, "brew list --cask": { rc: 0, out: "" } };
+    for (const bad of ["brew list --formula --full-name", "brew list --cask"]) {
+      const answers = { ...NOTHING.answers, ...INFO_B, ...lists, [bad]: { rc: 1, out: "", err: "" } };
+      const { a, b } = await two({ ...SCRIPT, rc: FAIL_B, lsof: [LSOF_B], dirs: DIRS_B, ps: PS_B }, (kept) => ({ ...NOTHING, answers, lsof: [LSOF_B], dirs: DIRS_B, ps: PS_B, files: { ...NOTHING.files, [KEPT]: kept } }));
+      expect(a.kept).toBe('{"names":["good-b"]}\n');
+      expect(b.res.log.join("\n")).not.toContain("no longer lists");
+      expect(b.kept).toBe('{"names":["good-b"]}\n');
+    }
+  });
+
+  test("a package upgraded this run stays on the record when brew's list does not show it", async () => {
+    // Fails on: `!now.includes(n)` in cleanup (run-brew.ts): a package whose restart failed this run was dropped from the record at once because the list read before its keg showed.
+    const { a } = await two({ ...SCRIPT, rc: FAIL_B, answers: { ...SCRIPT.answers, "brew list --formula --full-name": { rc: 0, out: "good-a\ngood-c\ngood-d\n" } }, lsof: [LSOF_B], dirs: DIRS_B, ps: PS_B }, () => NOTHING);
+    expect(a.res.log.join("\n")).not.toContain("no longer lists");
+    expect(a.kept).toBe('{"names":["good-b"]}\n');
+  });
+
+  test("a scan that could not read other users' processes drops nothing from the record: a root daemon on the kept keg would not show", async () => {
+    // Fails on: `!s.blind` in the prune (run-steps.ts): ps failed, lsof as this user listed no holder, and the record was dropped under a live root daemon.
+    const { b } = await two({ ...SCRIPT, rc: FAIL_B, lsof: [LSOF_B], dirs: DIRS_B, ps: PS_B }, (kept) => ({ ...NOTHING, answers: { ...NOTHING.answers, ...INFO_B, "ps -axww -o pid=,uid=,command=": { rc: 1, out: "", err: "" } }, lsof: [LSOF_NONE], dirs: DIRS_B, files: { ...NOTHING.files, [KEPT]: kept } }));
+    expect(b.kept).toBe('{"names":["good-b"]}\n');
+    expect(b.h.calls).not.toContain("brew cleanup");
+  });
+
+  test("a scan that is not clean drops nothing from the record", async () => {
+    // Fails on: the `scanOut.clean === true` gate of the prune (run-steps.ts): an lsof answer that is not lsof's read as a scan with no holder and the record was dropped.
+    const { b } = await two({ ...SCRIPT, rc: FAIL_B, lsof: [LSOF_B], dirs: DIRS_B, ps: PS_B }, (kept) => ({ ...NOTHING, answers: { ...NOTHING.answers, ...INFO_B }, lsof: ["lsof: WARNING: can't stat() fuse file system\nnot a listing\n"], dirs: DIRS_B, ps: PS_B, files: { ...NOTHING.files, [KEPT]: kept } }));
+    expect(b.kept).toBe('{"names":["good-b"]}\n');
+  });
+
+  test("a package a later run restarts cleanly leaves the record, and its old keg is cleaned", async () => {
+    // Fails on: `keptClean` in the keepKegs loop (run.ts): the package stayed on the record after a clean restart, its old keg never cleaned while a process still read as holding it.
+    const { a, b } = await two({ ...SCRIPT, rc: FAIL_B, lsof: [LSOF_B], dirs: DIRS_B, ps: PS_B }, (kept) => ({ ...SCRIPT, answers: { ...SCRIPT.answers, ...INFO_B }, lsof: [LSOF_B], dirs: DIRS_B, ps: PS_B, files: { ...SCRIPT.files, [KEPT]: kept } }));
+    expect(a.kept).toBe('{"names":["good-b"]}\n');
+    expect(b.h.calls).toContain("brew cleanup");
+    expect(b.kept).toBeUndefined();
+  });
+
+  test("a restart left to the idle waiter keeps the old keg", async () => {
+    // Fails on: the (sys)/(user) comparison in the keepKegs loop (run.ts): a restart left to the waiter read as clean and its old keg was cleaned.
+    const r = await run({ ...SCRIPT, lsof: [LSOF_NONE], dirs: ["/brew/Cellar"] }, { cfg: { deferred: [{ name: "good-b", waiter: "/conf.test/b-waiter.sh", holdFile: "/state.test/b-hold", quarantineFile: "/state.test/b-quarantine", outcomeFile: "/state.test/b-outcome", restartLog: "/state.test/b-restart.log" }] } });
+    expect(r.brew).toContain("good-b(deferred to idle waiter)");
+    expect(r.calls).toContain("brew cleanup good-a good-c good-d");
+  });
+
+  test("a user-agent restart is a clean one: its old keg is cleaned", async () => {
+    // Fails on: the (sys)/(user) comparison in the keepKegs loop (run.ts): a user restart read as unclean and its old keg stayed for ever.
+    const r = await run({ ...SCRIPT, files: { [PLIST("good-a")]: "", "/home.test/Library/LaunchAgents/sh.brew.good-b.plist": "" }, lsof: [LSOF_NONE], dirs: ["/brew/Cellar"] });
+    expect(r.brew).toContain("good-b(user)");
+    expect(r.calls).toContain("brew cleanup");
   });
 });

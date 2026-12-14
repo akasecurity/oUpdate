@@ -330,7 +330,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   // The previous version of each risky package (tailscale) is kept for good: no install cleanup at all on a host that has a risky list (brew's periodic cleanup after any upgrade would remove it), and
   // the run's own cleanup always leaves those packages out. A release check keeps its formula's previous keg the same way: no install cleanup at all then (brew's periodic
   // cleanup after any upgrade would remove it too); the run's own cleanup step skips that formula.
-  const installEnv = { HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1", ...(quarantined || cfg.releaseChecks?.some((c) => !c.builtin) || cfg.riskyKeepPrevious.length ? { HOMEBREW_NO_INSTALL_CLEANUP: "1" } : {}) };
+  // Brew's own cleanup after an install is off for every upgrade: the old keg stays so running processes keep their binary until the restarts are done, and the run's closing cleanup removes it.
+  const installEnv = { HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1", HOMEBREW_NO_INSTALL_CLEANUP: "1" };
 
   // Release checks: the upgrades whose check has not decided (this run's and any a stopped run left),
   // and the staleOwners jobs of their previous kegs, restarted inline before the check.
@@ -560,6 +561,14 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
       into: b.restarted,
     });
     if (b.restarted.length) log.push(`restarted: ${b.restarted.join(" ")}`);
+    // A package whose restart was not made cleanly keeps its old keg through the run's cleanup: a process may still run from it.
+    for (const n of b.upgraded) {
+      const k = last(n);
+      const entry = b.restarted.find((e) => e.startsWith(`${n}(`));
+      if (rcUnchecked.has(k) || skipped.has(n) || (entry !== undefined && entry !== `${n}(sys)` && entry !== `${n}(user)`)) b.keepKegs.add(k);
+      else b.keptClean.add(k);
+    }
+    b.restartStepDone = true;
   });
   await step("brew", "cleanup", async () => {
     if (!dryRun && b.started && !b.noBrew) await cleanup(rt);
