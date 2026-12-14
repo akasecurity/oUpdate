@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { openaiReviewer, scrub } from "../src/adapters/reviewer/openai.ts";
 import { validateReviewerSpec } from "../src/adapters/reviewer/spec.ts";
 import { commandReviewer } from "../src/adapters/reviewer/command.ts";
@@ -291,6 +291,31 @@ describe("the read budget covers the first try too", () => {
     expect(reviewerLayer(f).verdict).toBe("stop");
     expect(reviewerLayer(f).detail).not.toContain("read time budget");
     expect(reviewerLayer(f).detail).toContain("FLAG");
+  });
+  test("a malformed answer that lands exactly at the budget is a budget hold with no re-ask, not a FLAG", async () => {
+    // Fails on: the `>=` of the late-verdict check in reviewUpdate (review.ts, `performance.now() - started >= budget`): with `>` the exact-boundary malformed line parsed as a FLAG that stood.
+    let t = 1000;
+    const spy = spyOn(performance, "now").mockImplementation(() => t);
+    try {
+      let asked = 0;
+      const edge = { name: "edge", review: async () => { asked++; t += 150; return "Looks fine to me"; } };
+      const r = await run({}, { reviewer: edge, maxReadMs: 150 });
+      expect(asked).toBe(1);
+      expect(reviewerLayer(r).verdict).toBe("stop");
+      expect(reviewerLayer(r).detail).toContain("read time budget of 150 ms ran out");
+      expect(reviewerLayer(r).detail).not.toContain("FLAG");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+  test("a late APPROVE whose body contradicts it stands as the FLAG, not a budget hold", async () => {
+    // Fails on: `parseVerdict(text) !== "FLAG"` in the late-verdict check in reviewUpdate (review.ts): read as a plain late APPROVE, the contradiction was dropped for a budget hold.
+    const bad = { name: "late", review: (p: string) => Bun.sleep(p.includes("part 5 of 5") ? 300 : 0).then(() => (p.includes("part 5 of 5") ? "APPROVE\nVerdict: FLAG, a new install script fetches code" : "APPROVE\nno attack indicators found")) };
+    const r = await run({}, { reviewer: bad, maxReadMs: 150 });
+    expect(reviewerLayer(r).verdict).toBe("stop");
+    expect(reviewerLayer(r).detail).not.toContain("read time budget");
+    expect(reviewerLayer(r).detail).toContain("FLAG");
+    expect(r.decision).not.toBe("land");
   });
   test("the limits stats count a budget cut, a timed-out part among them, as a partial read", async () => {
     const cutMid = await run({ 3: "slow" }, { maxReadMs: 150 });

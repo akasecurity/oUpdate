@@ -28,6 +28,15 @@ describe("acceptance --max-read-ms", () => {
     expect(r.rc).not.toBe(0);
     expect(r.err).toContain("--max-read-ms must be a positive integer (ms), at most 2147483647");
   });
+  // Fails on: the `--max-read-ms=` form in acceptance/run.ts (flag/hasFlag): the `=N` form was taken for no flag at all and the default 1200000 ms stood.
+  test("the --max-read-ms=N form is read like the two-word form: a bad value is refused, an empty one too", () => {
+    for (const v of ["2147483648", "0", "abc", ""]) {
+      const r = run(`--max-read-ms=${v}`);
+      expect(r.rc, v).not.toBe(0);
+      expect(r.err, v).toContain("--max-read-ms must be a positive integer (ms), at most 2147483647");
+    }
+    expect(run("--max-read-ms=2147483647").rc).toBe(0);
+  });
   test("2147483647 and an absent flag are accepted", () => {
     expect(run("--max-read-ms", "2147483647").rc).toBe(0);
     expect(run().rc).toBe(0);

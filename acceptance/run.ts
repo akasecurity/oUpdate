@@ -5,7 +5,7 @@
 // STATIC ONLY: nothing downloaded is installed, imported or run. The gate layer
 // is never run here, because running a package's tests would run the payload.
 //
-// usage: bun acceptance/run.ts [--reviewers <file | JSON array>] [--only <id,...>] [--layers <layer,...>] [--max-read-ms <ms>]
+// usage: bun acceptance/run.ts [--reviewers <file | JSON array>] [--only <id,...>] [--layers <layer,...>] [--max-read-ms <ms> | --max-read-ms=<ms>]
 // --layers prepass,scan,reviewer,gate runs with no outside knowledge (no advisory, no cooldown).
 //          [--scanner <JSON>] [--work <dir>] [--offline] [--cache <dir>] [--prefetch] [--set core|extended|all]
 //   --set picks the cases (acceptance/sets.ts): core (default) is the published set scored
@@ -68,9 +68,12 @@ const DATASET_PASS = "infected"; // the dataset's published passphrase
 
 const argv = process.argv.slice(2);
 const flag = (n: string) => {
+  const eq = argv.find((a) => a.startsWith(`${n}=`)); // the `--flag=value` form
+  if (eq !== undefined) return eq.slice(n.length + 1);
   const i = argv.indexOf(n);
   return i >= 0 ? argv[i + 1] : undefined;
 };
+const hasFlag = (n: string) => argv.includes(n) || argv.some((a) => a.startsWith(`${n}=`));
 const offline = argv.includes("--offline");
 const prefetch = argv.includes("--prefetch");
 const verifyPinsFlag = argv.includes("--verify-pins");
@@ -89,7 +92,7 @@ const reviewers: (ReviewerSpec | undefined)[] = rspec
   : [undefined];
 // One case's whole review time (reviewUpdate's maxReadMs): a reviewer upstream that stalls costs at most this, and the case holds.
 // Given, it needs a value (an empty one is not the default), and at most 2147483647: a longer timer overflows setTimeout.
-const maxReadMs = argv.includes("--max-read-ms") ? Number(flag("--max-read-ms") || NaN) : 1_200_000;
+const maxReadMs = hasFlag("--max-read-ms") ? Number(flag("--max-read-ms") || NaN) : 1_200_000;
 if (!Number.isInteger(maxReadMs) || maxReadMs < 1 || maxReadMs > 2147483647) throw new Error("--max-read-ms must be a positive integer (ms), at most 2147483647");
 const sspec = flag("--scanner");
 const scanner = sspec ? makeScanner(parseScannerSpec(sspec)) : undefined;
