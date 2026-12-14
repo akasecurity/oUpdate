@@ -137,7 +137,7 @@ export async function releaseBinaryUpgrade(env: BinEnv, rb: ReleaseBinary, o: { 
   }
   if (!Array.isArray(rels)) return done("failed", `${rb.name}: the release list is not a list`);
   // A malformed entry (not an object, no tag, no assets) is skipped or held below, never a throw that ends the lane.
-  const latest = latestStable(rels.filter((r) => !!r && typeof r === "object" && typeof r.tag_name === "string"));
+  const latest = latestStable(rels);
   if (!latest || !newer(latest.tag_name, installed)) return done("current", "", `${rb.name} ${installed}: up to date`);
   const version = latest.tag_name.replace(/^v/, "");
   const held = (why: string) => done("held", `${rb.name} ${version} held: ${why}`);

@@ -140,6 +140,12 @@ describe("versions", () => {
     expect(latestStable([r("v0.8.0", { prerelease: true }), r("v0.7.9", { draft: true }), r("v0.7.1")])?.tag_name).toBe("v0.7.1");
     expect(latestStable([r("v0.7.3.dev2")])).toBeUndefined();
   });
+  test("latestStable skips an entry whose tag is not a string (an array stringifies to a stable tag)", () => {
+    const bad = release({ tag_name: ["v9.9.9"] as unknown as string });
+    expect(latestStable([bad, release({ tag_name: "v0.7.1" })])?.tag_name).toBe("v0.7.1");
+    expect(latestStable([release({ tag_name: "v0.7.1" }), bad])?.tag_name).toBe("v0.7.1");
+    expect(latestStable([bad])).toBeUndefined();
+  });
 });
 
 describe("appBundleUpgrade", () => {

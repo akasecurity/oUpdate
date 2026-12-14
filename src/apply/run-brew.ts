@@ -6,7 +6,7 @@ import { checkRecordedRemoved, checkRemovedAfterReinstall } from "./removed-cask
 import { busyCheck, isTailscaleCask, recordPath, sameVersion, sweepTurn, type Turn } from "./tailscale-sweep.ts";
 import { TAILSCALE } from "./tailscale-verify.ts";
 import { join } from "node:path";
-import { appBundleUpgrade, realAppNet } from "./appbundle.ts";
+import { appBundleUpgrade, realAppNet, type AppResult } from "./appbundle.ts";
 import { realBinEnv, releaseBinaryUpgrade, type ReleaseResult } from "./releasebin.ts";
 import { upgradeUnits } from "./dependents.ts";
 import { STUCK_AFTER_RUNS, clearPendingRestart, pendingRestarts, recordPendingRestart, runRestarts, type RestartResult } from "./runtime-restart.ts";
@@ -1089,9 +1089,10 @@ export async function appBundlesSection(rt: RunCtx) {
   const net = opts.appNet ?? realAppNet;
   const env = { ...net, exec: x, git: tbEnv.git, spawnDetached: fs.spawnDetached };
   for (const app of cfg.appBundles) {
-    const res = await appBundleUpgrade(env, r, app, {
+    // One entry's unexpected throw is its failure; the entries after it still run.
+    const res: AppResult = await appBundleUpgrade(env, r, app, {
       dryRun, host, logFile: cfg.logFile, stateDir: cfg.stateDir, notify, caps: cfg.caps, reviewBudgetMs: cfg.reviewBudgetMs, detachedLog: join(cfg.stateDir, "restart.log"),
-    });
+    }).catch((e) => thrownEntry(app.name, e));
     log.push(...res.log);
     if (res.status === "upgraded") b.appUpgraded.push(app.name);
     if (res.status === "held") {
