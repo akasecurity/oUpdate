@@ -18,6 +18,7 @@ import type { ClaudePluginsConfig } from "./claude-plugins.ts";
 import { DEFAULT_PI_ROOTS, type PiPackagesConfig } from "./extensions/pi.ts";
 import type { PiPinConfig } from "./extensions/pin.ts";
 import { parseFirewallAllow, type FirewallAllow } from "./firewall.ts";
+import { OS_UPDATE_DEFAULTS, USER_NAME, type OsUpdateConfig } from "./osupdate.ts";
 import { validateReviewerSpec, type ReviewerSpec } from "../adapters/reviewer/spec.ts";
 
 export interface RestartHelper {
@@ -235,6 +236,8 @@ export interface ApplyConfig {
   npmRegistry: string;
   /** macOS only: apps kept allowed through the application firewall after each upgrade (firewall.ts). [] (the default) is off. */
   firewallAllow: FirewallAllow[];
+  /** The OS-update step (osupdate.ts); off by default. */
+  osUpdate: OsUpdateConfig;
   caps?: Caps;
   /** A time budget, in ms, for one update's whole review (every chunk and retry): a reviewer upstream that stalls costs at most this, and the update holds. Unset (the default): no budget, each call is bounded by the reviewer's own timeout only. */
   reviewBudgetMs?: number;
@@ -255,7 +258,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "bun", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "claudePlugins", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "caps",
+  "caskExclude", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "claudePlugins", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "osUpdate", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
 
@@ -787,7 +790,49 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     ...(a.reviewBudgetMs !== undefined ? { reviewBudgetMs: posInt(a, "reviewBudgetMs", w, 2147483647) } : {}),
     npmRegistry: str(a, "npmRegistry", w) ?? DEFAULTS.npmRegistry,
     firewallAllow: parseFirewallAllow(a.firewallAllow, `${w}.firewallAllow`),
+    osUpdate: parseOsUpdate(a.osUpdate, `${w}.osUpdate`),
     caps,
+  };
+}
+
+/** The drain command settles for 6 s before it counts jobs: under 10 s every host reads busy. */
+function drainSeconds(v: Obj, w: string): number {
+  const n = posInt(v, "drainTimeoutS", w, 3600);
+  if (n !== undefined && n < 10) throw new Error(`${w}.drainTimeoutS must be at least 10 (the drain settles for 6 s before it counts jobs)`);
+  return n ?? OS_UPDATE_DEFAULTS.drainTimeoutS;
+}
+
+/** apply.osUpdate.drainCommand: an argv prefix whose first element is an absolute path (a scheduled job's PATH is not trusted), no word with whitespace, a control or zero-width character, or over 4096 characters; [] is not set. */
+function drainCommand(v: Obj, w: string): string[] {
+  const c = list(v, "drainCommand", w);
+  // [] is "not set", like the default.
+  if (c === undefined || !c.length) return [];
+  if (c.length > RESTART_ARGV_MAX || !isAbsolute(c[0]!) || c.some((e) => e.length > 4096 || /[\s\x00-\x1f\x7f-\x9f\u200b-\u200f\u2060\ufeff]/.test(e))) throw new Error(`${w}.drainCommand must be a list of at most ${RESTART_ARGV_MAX} words with an absolute path first, no spaces, control or zero-width characters, none over 4096 characters`);
+  return c;
+}
+
+/** The authrestart user: a lower-case macOS short name; it later goes into a privileged-helper slot, so anything else is an error. */
+function osUser(v: Obj, w: string): string {
+  const u = str(v, "authrestartUser", w);
+  if (u === undefined) return "";
+  if (!USER_NAME.test(u)) throw new Error(`${w}.authrestartUser must be a lower-case user short name (letters, digits, _ and -, at most 32, not starting with a digit or -)`);
+  return u;
+}
+
+/** apply.osUpdate: every key optional, all off or inert by default (OS_UPDATE_DEFAULTS). */
+function parseOsUpdate(v: unknown, w: string): OsUpdateConfig {
+  if (v === undefined) return { ...OS_UPDATE_DEFAULTS, allowLabels: [] };
+  if (!isObj(v)) throw new Error(`${w} must be an object`);
+  for (const k of Object.keys(v)) if (!["enabled", "drainTimeoutS", "maxMinorOnly", "allowLabels", "authrestartUser", "drainCommand"].includes(k)) throw new Error(`${w}: unknown key ${k}`);
+  const maxMinor = v.maxMinorOnly;
+  if (maxMinor !== undefined && typeof maxMinor !== "boolean") throw new Error(`${w}.maxMinorOnly must be true or false`);
+  return {
+    enabled: flag(v, "enabled", w),
+    drainTimeoutS: drainSeconds(v, w),
+    maxMinorOnly: maxMinor ?? OS_UPDATE_DEFAULTS.maxMinorOnly,
+    allowLabels: list(v, "allowLabels", w) ?? [],
+    authrestartUser: osUser(v, w),
+    drainCommand: drainCommand(v, w),
   };
 }
 

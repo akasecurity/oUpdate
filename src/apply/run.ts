@@ -55,6 +55,8 @@ import { makeRunRecord } from "./run-record.ts";
 import { PINNED_READ_TIMEOUT_MS, pinnedDaemonNote } from "./pinned-daemon.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { firewallAllow } from "./firewall.ts";
+import { hostname } from "node:os";
+import { osUpdateStep, shown } from "./osupdate.ts";
 import { pendingFromOutdated, trackStuck } from "./stuck.ts";
 import { awaitingTapApproval, typeBUpgrades, type TypeBEnv, type TypeBOptions } from "./typeb.ts";
 import { handoff, waiterReport, type DeferredService, type WaiterEnv } from "./waiter.ts";
@@ -145,10 +147,30 @@ export async function applyHost(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts:
     }
   }
   try {
-    return await runApply(cfg, exec, fs, opts, sweepLock);
+    return await osUpdateAfter(cfg, exec, fs, opts, await runApply(cfg, exec, fs, opts, sweepLock));
   } finally {
     if (sweepLock.held) await ownerLock.release(sweepLock.path).catch(() => undefined);
   }
+}
+
+/**
+ * The OS-update step (osupdate.ts) runs last, after the summary and last-run.json are written: a drain can wait for minutes and a restart ends the run.
+ * Its lines follow the summary block, as the policy notes do; a failed token makes the rc 1. Cost of the order: its outcome is in the log and the rc,
+ * not in the summary block, the brew line or last-run.json. Off unless apply.osUpdate.enabled.
+ */
+async function osUpdateAfter(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOptions, res: ApplyResult): Promise<ApplyResult> {
+  if (!cfg.osUpdate.enabled || opts.isStopping?.() || execStopping()) return res;
+  // A finished run never becomes an abort for this step: a throw is its failure line and rc 1.
+  let os: Awaited<ReturnType<typeof osUpdateStep>>;
+  try {
+    os = await osUpdateStep(exec, cfg.host, cfg.osUpdate, { dryRun: opts.dryRun, platform: process.platform, localHost: opts.localHost ?? hostname().split(".")[0]! });
+  } catch (e) {
+    os = { line: `failed: ${shown(e instanceof Error ? e.message : String(e), 200)}`, log: [], failed: ["os:error"], flagged: false };
+  }
+  if (!os) return res;
+  const lines = ["", "--- os update ---", ...os.log, `  os: ${os.line}`];
+  for (const l of lines) opts.onLine?.(l);
+  return { ...res, log: [...res.log, ...lines], rc: os.failed.length ? 1 : res.rc };
 }
 
 async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOptions, sweepLock: { path: string; held: boolean | undefined; why: string }): Promise<ApplyResult> {

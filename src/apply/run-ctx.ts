@@ -36,6 +36,8 @@ export interface ApplyOptions {
   now?: Date;
   /** True once a signal is stopping oupdate: the done notice is not sent. */
   isStopping?: () => boolean;
+  /** This machine's short host name, for the OS-update step's host check; default os.hostname(). A test seam. */
+  localHost?: string;
   /** What the CLI will exit with when it is not the apply result: the signal's code after a stop, 1 once the log file could not be written. */
   cliRc?: () => number | undefined;
   /** Every line of the run, the summary block included, as it is produced. */

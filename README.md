@@ -443,6 +443,22 @@ The macOS application firewall blocks an app that accepts incoming connections u
 - What root does: the helper takes a name, never a path. It reads the path from the root-owned config, refuses unless the config and its directory are root-owned and not writable by others, the real path sits under the entry's root, is an executable file and has the signature the entry names, and then runs `socketfilterfw --add` and `--unblockapp` for that one path. Its tests (`scripts/fw-allow-test.sh`) run against a stub firewall.
 - Undo: as root, remove `/etc/sudoers.d/fw-allow`, `/usr/local/sbin/fw-allow` and `/private/etc/fw-allow.conf`. Entries already added stay in the firewall until removed with `/usr/libexec/ApplicationFirewall/socketfilterfw --remove <path>` as root.
 
+### OS update (macOS)
+
+Off by default. With `apply.osUpdate.enabled` true, the last thing a real run does, after the summary and `last-run.json` are written, is read `softwareupdate -l` for a pending macOS update that restarts the host, and drain the host (wait for its running jobs to end). The install itself is not built yet: after a drain the step says so and releases the drain. A dry run only lists.
+
+```json
+"osUpdate": { "enabled": true, "drainTimeoutS": 600, "maxMinorOnly": true, "allowLabels": [], "authrestartUser": "ops", "drainCommand": ["/opt/example/fleet", "host"] }
+```
+
+- `enabled` (default `false`): the step does nothing, and runs no command, unless it is true. Only on macOS, and only for this machine: `apply.host` must be this machine's short name, else the step reports a host mismatch and does nothing.
+- `drainTimeoutS` (default 600, 10 to 3600): how long the drain waits for the host's running jobs. A host still busy then is reported with the running job ids and labels, and nothing is installed.
+- `maxMinorOnly` (default `true`): only an update with the same major version as the running macOS is taken, judged from both the label and the version field; a label and a version that disagree are refused.
+- `allowLabels` (default `[]`, any): when set, only these exact update labels are taken.
+- `authrestartUser` (default empty): the lower-case user short name the later install runs as (`^[a-z_][a-z0-9_-]{0,31}$`). Empty: the step names the pending update and does nothing else.
+- `drainCommand` (default `[]`): the command that drains and undrains the host, an argv prefix of at most 64 words whose first word is an absolute path (a scheduled job's `PATH` is not trusted); no word holds whitespace or a control character. `[]` is the same as not set. The step runs `<drainCommand> drain <host> --timeout <drainTimeoutS>`, which must exit 0 and print `DRAINED <host>` once the host's running jobs have ended, or exit 1 and list the jobs still running (the report names the first ten, then a count); and `<drainCommand> undrain <host>` to release the drain, on every path. Empty: the step names the pending update and does nothing else.
+- The step's lines follow the summary block (`--- os update ---`); a failed step makes the exit code 1. It is never part of `oupdate host --readiness`.
+
 ## OS targets
 
 <details>

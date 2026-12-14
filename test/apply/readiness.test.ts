@@ -1,6 +1,7 @@
 // `oupdate host --readiness`: the read-only "latest-readiness" report of one host (OUP-302 phase 0).
 // The apply dry run is reused as it is; only exec and the file system are scripted (fakeHost).
 import { describe, expect, test } from "bun:test";
+import { hostname } from "node:os";
 import { ROW_TIMEOUT_MS, lapTimer } from "../machine-speed.ts";
 import { applyHost } from "../../src/apply/run.ts";
 import { parseHostCommand } from "../../src/host/cli.ts";
@@ -2314,5 +2315,19 @@ describe("a lone escape code in a shown field leaves no letter behind", () => {
     const { t, r } = await run({}, { [N]: { rc: 1, out: JSON.stringify({ pk: { current: `1${esc}0`, latest: "2" } }) } });
     expect(t).toContain("pk 10 → 2");
     expect(r.rc).toBe(0);
+  });
+});
+
+describe("readiness and the OS-update step", () => {
+  test.skipIf(process.platform !== "darwin")("an enabled OS-update step is not part of a readiness read: softwareupdate -l is never asked", async () => {
+    // Fails on: osUpdate: { ...cfg.osUpdate, enabled: false } in readiness.ts: the dry run listed OS updates (up to 120 s) inside a read-only report.
+    const h = fakeHost(base);
+    const asked: string[] = [];
+    const exec: Exec = async (argv, o) => {
+      asked.push(argv.join(" "));
+      return h.exec(argv, o);
+    };
+    await readiness(testConfig({ pinRoots: ["/r"], host: hostname().split(".")[0]!, osUpdate: { enabled: true, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "ops", drainCommand: ["/opt/example/fleet", "host"] } }), exec, h.fs, {});
+    expect(asked).not.toContain("softwareupdate -l");
   });
 });

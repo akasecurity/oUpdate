@@ -39,9 +39,10 @@ type HostExec = ReturnType<typeof fakeHost>["exec"];
 async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string; health?: NonNullable<Reviewer["health"]>; binEnv?: BinEnv; wrapExec?: (e: HostExec) => HostExec; ownerLock?: { take(path: string): Promise<boolean>; release(path: string): Promise<void> } } = {}) {
   const h = fakeHost(script);
   const tb = o.tb ?? fakeTypeB(0);
-  const res = await applyHost(testConfig(o.cfg), o.wrapExec ? o.wrapExec(h.exec) : h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, ...(o.binEnv ? { binEnv: o.binEnv } : {}), ownerLock: o.ownerLock ?? { take: async () => true, release: async () => {} }, now: new Date(2026, 9, 22, 7, 0) });
+  const lines: string[] = [];
+  const res = await applyHost(testConfig(o.cfg), o.wrapExec ? o.wrapExec(h.exec) : h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, ...(o.binEnv ? { binEnv: o.binEnv } : {}), ownerLock: o.ownerLock ?? { take: async () => true, release: async () => {} }, localHost: "hosta", onLine: (l) => void lines.push(l), now: new Date(2026, 9, 22, 7, 0) });
   const text = [...res.log, ...res.summary].join("\n");
-  return { ...res, ...h, tb, text, brew: brewLine(res.summary), npm: npmLine(res.summary) };
+  return { ...res, ...h, tb, text, lines, brew: brewLine(res.summary), npm: npmLine(res.summary) };
 }
 
 describe("post-upgrade check (issue 2)", () => {
@@ -1769,6 +1770,75 @@ describe("app bundles", () => {
     expect(r.brew).toContain("app:exampletwo");
     expect(r.text).toContain("exampleapp: failed: EACCES: plist");
     expect(r.rc).toBe(1);
+  });
+});
+
+describe("os update step", () => {
+  const os = { enabled: true, drainTimeoutS: 60, maxMinorOnly: true, allowLabels: [], authrestartUser: "ops", drainCommand: ["/opt/example/fleet", "host"] };
+  const LIST = "* Label: macOS Example 27.2.1-24Z99\n\tTitle: macOS Example 27.2.1, Version: 27.2.1, Size: 1K, Recommended: YES, Action: restart,\n";
+  const answer = (drain: { rc: number; out: string }, seen: string[]) => (e: HostExec): HostExec => async (argv, o) => {
+    const k = argv.join(" ");
+    if (k === "softwareupdate -l") return { rc: 0, out: LIST, err: "" };
+    if (k === "sw_vers -productVersion") return { rc: 0, out: "27.2\n", err: "" };
+    if (k.startsWith("/opt/example/fleet host ")) {
+      seen.push(k);
+      return k.includes(" drain ") ? { ...drain, err: "" } : { rc: 0, out: "", err: "" };
+    }
+    return e(argv, o);
+  };
+  test("off by default: the run never asks softwareupdate or the drain command", async () => {
+    // Fails on: the enabled check in osUpdateStep (osupdate.ts) and the guard in osUpdateAfter (run.ts) together: a default config listed updates; either alone keeps it green.
+    const seen: string[] = [];
+    const r = await run(BREW, { wrapExec: answer({ rc: 0, out: "DRAINED hosta\n" }, seen) });
+    expect(seen).toEqual([]);
+    expect(r.calls).not.toContain("softwareupdate -l");
+    expect(r.text).not.toContain("--- os update ---");
+  });
+  test.skipIf(process.platform !== "darwin")("enabled and busy: the os lines follow the summary block, the mark is released, the rc stays 0", async () => {
+    // Fails on: the order in applyHost (run.ts): the step ran before the summary, or its lines never reached the log.
+    const seen: string[] = [];
+    const r = await run(BREW, { cfg: { osUpdate: os }, wrapExec: answer({ rc: 1, out: "still running on hosta: 1\n  r1  build example\n" }, seen) });
+    const streamed = r.lines.join("\n");
+    const i = streamed.indexOf("=== hosta summary ===");
+    expect(i).toBeGreaterThan(0);
+    expect(streamed.indexOf("--- os update ---")).toBeGreaterThan(i);
+    expect(r.text).toContain("  os: macOS Example 27.2.1-24Z99 pending, host busy (r1 build example): not installed");
+    expect(r.brew).not.toContain("os:");
+    expect(seen).toEqual(["/opt/example/fleet host drain hosta --timeout 60", "/opt/example/fleet host undrain hosta"]);
+    expect(r.rc).toBe(0);
+  });
+  test.skipIf(process.platform !== "darwin")("a drain that fails makes the rc 1", async () => {
+    // Fails on: the rc from os.failed in osUpdateAfter (run.ts): a failed drain left the run green.
+    const r = await run(BREW, { cfg: { osUpdate: os }, wrapExec: answer({ rc: 2, out: "" }, []) });
+    expect(r.text).toContain("drain failed (rc 2)");
+    expect(r.rc).toBe(1);
+  });
+  test.skipIf(process.platform !== "darwin")("a step that throws is os:error and rc 1, never an aborted run", async () => {
+    // Fails on: the try/catch in osUpdateAfter (run.ts): a throw from the step turned a finished run into an abort (digest and cleanup skipped).
+    const wrap = (e: HostExec): HostExec => async (argv, o) => {
+      if (argv.join(" ") === "softwareupdate -l") throw new Error("boom ".repeat(100));
+      return e(argv, o);
+    };
+    const r = await run(BREW, { cfg: { osUpdate: os }, wrapExec: wrap });
+    expect(r.text).toContain("  os: failed: boom boom");
+    expect(r.lines.join("\n")).toContain("--- os update ---");
+    expect(r.rc).toBe(1);
+    expect(r.text.split("\n").find((l) => l.startsWith("  os: failed"))!.length).toBeLessThan(230);
+  });
+  test.skipIf(process.platform !== "darwin")("a dry run only lists: no drain, no undrain", async () => {
+    // Fails on: the dryRun pass-through in osUpdateAfter (run.ts): a dry run drained the host.
+    const seen: string[] = [];
+    const r = await run(BREW, { cfg: { osUpdate: os }, dryRun: true, wrapExec: answer({ rc: 0, out: "DRAINED hosta\n" }, seen) });
+    expect(seen).toEqual([]);
+    expect(r.text).toContain("  os: would install macOS Example 27.2.1-24Z99 after draining hosta");
+  });
+  test.skipIf(process.platform !== "darwin")("a stopping run does not start the step", async () => {
+    // Fails on: the isStopping check in osUpdateAfter (run.ts): a stopped run drained the host.
+    const seen: string[] = [];
+    const h = fakeHost(BREW);
+    const wrapped = answer({ rc: 0, out: "DRAINED hosta\n" }, seen)(h.exec);
+    await applyHost(testConfig({ osUpdate: os }), wrapped, h.fs, { dryRun: false, reviewer: scripted([], "APPROVE").r, typeB: fakeTypeB().typeB, localHost: "hosta", isStopping: () => true });
+    expect(seen).toEqual([]);
   });
 });
 
