@@ -795,6 +795,13 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
   };
 }
 
+/** drain-tool host drain settles for 6 s before it counts jobs: under 10 s every host reads busy. */
+function drainSeconds(v: Obj, w: string): number {
+  const n = posInt(v, "drainTimeoutS", w, 3600);
+  if (n !== undefined && n < 10) throw new Error(`${w}.drainTimeoutS must be at least 10 (the drain settles for 6 s before it counts jobs)`);
+  return n ?? OS_UPDATE_DEFAULTS.drainTimeoutS;
+}
+
 /** The authrestart user: a lower-case macOS short name; it later goes into a privileged-helper slot, so anything else is an error. */
 function osUser(v: Obj, w: string): string {
   const u = str(v, "authrestartUser", w);
@@ -812,7 +819,7 @@ function parseOsUpdate(v: unknown, w: string): OsUpdateConfig {
   if (maxMinor !== undefined && typeof maxMinor !== "boolean") throw new Error(`${w}.maxMinorOnly must be true or false`);
   return {
     enabled: flag(v, "enabled", w),
-    drainTimeoutS: posInt(v, "drainTimeoutS", w, 3600) ?? OS_UPDATE_DEFAULTS.drainTimeoutS,
+    drainTimeoutS: drainSeconds(v, w),
     maxMinorOnly: maxMinor ?? OS_UPDATE_DEFAULTS.maxMinorOnly,
     allowLabels: list(v, "allowLabels", w) ?? [],
     authrestartUser: osUser(v, w),

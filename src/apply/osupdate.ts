@@ -2,7 +2,7 @@
 // The install itself goes through the privileged install helper's osupdate row (slots label, user, restart "none"; the authrestart row restarts) and is
 // not built yet: the row is not live. Everything here is off by default (osUpdate.enabled=false) and a dry run only reads.
 
-import { onStop, type Exec } from "./exec.ts";
+import { isStopping, onStop, type Exec } from "./exec.ts";
 
 export interface OsUpdateConfig {
   enabled: boolean;
@@ -122,12 +122,20 @@ export async function osUpdateStep(x: Exec, host: string, cfg: OsUpdateConfig, o
   if (!cfg.authrestartUser) return done(`${label} pending, no authrestart user configured (osUpdate.authrestartUser)`, { flagged: true });
   if (o.dryRun) return done(`would install ${label} after draining ${host}`);
   const bin = o.bin ?? "drain-tool";
-  // The mark is released once, whichever comes first: the finally below, or a stop signal (the stop task runs forced, because every unforced command is refused
-  // while oupdate stops). The install is not built: a later one ends in a restart that clears the mark itself.
+  // The mark is released once and forced (oupdate refuses every unforced command while it stops). On a stop, killLive SIGTERMs, waits, then SIGKILLs every
+  // live command, and only then runs the stop tasks: an undrain started inside that window is killed with the rest. So a stopping run starts none from the
+  // finally and leaves it to the stop task, which also redoes one that a kill took (rc 137 / 143). The install is not built: a later one ends in a
+  // restart that clears the mark itself.
   let released: Promise<number> | undefined;
   const release = () => (released ??= x([bin, "host", "undrain", host], { soft: true, force: true, timeoutMs: 60_000 }).then((r) => r.rc, () => 1));
-  const off = onStop(async (lg) => {
-    if ((await release()) !== 0) lg(`  os update: WARNING ${bin} host undrain ${host} failed on stop; the mark stays until it is undrained or the host restarts`);
+  const killed = (rc: number) => rc === 137 || rc === 143;
+  const offStop = onStop(async (lg) => {
+    let rc = await release();
+    if (killed(rc)) {
+      released = undefined;
+      rc = await release();
+    }
+    if (rc !== 0) lg(`  os update: WARNING ${bin} host undrain ${host} failed on stop (rc ${rc}); the mark stays until it is undrained or the host restarts`);
   });
   let res: OsUpdateResult | undefined;
   try {
@@ -145,11 +153,15 @@ export async function osUpdateStep(x: Exec, host: string, cfg: OsUpdateConfig, o
       res = done(`${label} pending, drain failed (rc ${d.rc})`, { failed: ["os:drain"] });
     }
   } finally {
-    off();
-    const rc = await release();
-    if (rc !== 0) {
-      log.push(`  os update: WARNING ${bin} host undrain ${host} exited ${rc}; the mark stays until it is undrained or the host restarts`);
-      if (res) res.failed.push("os:undrain");
+    if (!isStopping()) {
+      const rc = await release();
+      if (!(killed(rc) && isStopping())) {
+        offStop();
+        if (rc !== 0) {
+          log.push(`  os update: WARNING ${bin} host undrain ${host} exited ${rc}; the mark stays until it is undrained or the host restarts`);
+          if (res) res.failed.push("os:undrain");
+        }
+      }
     }
   }
   return res;

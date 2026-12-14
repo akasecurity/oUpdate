@@ -56,7 +56,7 @@ import { PINNED_READ_TIMEOUT_MS, pinnedDaemonNote } from "./pinned-daemon.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { firewallAllow } from "./firewall.ts";
 import { hostname } from "node:os";
-import { osUpdateStep } from "./osupdate.ts";
+import { osUpdateStep, shown } from "./osupdate.ts";
 import { pendingFromOutdated, trackStuck } from "./stuck.ts";
 import { awaitingTapApproval, typeBUpgrades, type TypeBEnv, type TypeBOptions } from "./typeb.ts";
 import { handoff, waiterReport, type DeferredService, type WaiterEnv } from "./waiter.ts";
@@ -161,7 +161,13 @@ export async function applyHost(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts:
 async function osUpdateAfter(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOptions, res: ApplyResult): Promise<ApplyResult> {
   if (!cfg.osUpdate.enabled || opts.isStopping?.() || execStopping()) return res;
   const bin = join(fs.home, ".local", "bin", "drain-tool");
-  const os = await osUpdateStep(exec, cfg.host, cfg.osUpdate, { dryRun: opts.dryRun, platform: process.platform, localHost: opts.localHost ?? hostname().split(".")[0]!, ...((await fs.exists(bin)) ? { bin } : {}) });
+  // A finished run never becomes an abort for this step: a throw is its failure line and rc 1.
+  let os: Awaited<ReturnType<typeof osUpdateStep>>;
+  try {
+    os = await osUpdateStep(exec, cfg.host, cfg.osUpdate, { dryRun: opts.dryRun, platform: process.platform, localHost: opts.localHost ?? hostname().split(".")[0]!, ...((await fs.exists(bin)) ? { bin } : {}) });
+  } catch (e) {
+    os = { line: `failed: ${shown(e instanceof Error ? e.message : String(e), 200)}`, log: [], failed: ["os:error"], flagged: false };
+  }
   if (!os) return res;
   const lines = ["", "--- os update ---", ...os.log, `  os: ${os.line}`];
   for (const l of lines) opts.onLine?.(l);

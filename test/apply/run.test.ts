@@ -1787,7 +1787,7 @@ describe("os update step", () => {
     return e(argv, o);
   };
   test("off by default: the run never asks softwareupdate or drain-tool", async () => {
-    // Fails on: the enabled check before osUpdateStep in run.ts: a default config listed updates.
+    // Fails on: the enabled check in osUpdateStep (osupdate.ts) and the guard in osUpdateAfter (run.ts) together: a default config listed updates; either alone keeps it green.
     const seen: string[] = [];
     const r = await run(BREW, { wrapExec: answer({ rc: 0, out: "DRAINED hosta\n" }, seen) });
     expect(seen).toEqual([]);
@@ -1812,6 +1812,18 @@ describe("os update step", () => {
     const r = await run(BREW, { cfg: { osUpdate: os }, wrapExec: answer({ rc: 2, out: "" }, []) });
     expect(r.text).toContain("drain failed (rc 2)");
     expect(r.rc).toBe(1);
+  });
+  test.skipIf(process.platform !== "darwin")("a step that throws is os:error and rc 1, never an aborted run", async () => {
+    // Fails on: the try/catch in osUpdateAfter (run.ts): a throw from the step turned a finished run into an abort (digest and cleanup skipped).
+    const wrap = (e: HostExec): HostExec => async (argv, o) => {
+      if (argv.join(" ") === "softwareupdate -l") throw new Error("boom ".repeat(100));
+      return e(argv, o);
+    };
+    const r = await run(BREW, { cfg: { osUpdate: os }, wrapExec: wrap });
+    expect(r.text).toContain("  os: failed: boom boom");
+    expect(r.lines.join("\n")).toContain("--- os update ---");
+    expect(r.rc).toBe(1);
+    expect(r.text.split("\n").find((l) => l.startsWith("  os: failed"))!.length).toBeLessThan(230);
   });
   test.skipIf(process.platform !== "darwin")("a dry run only lists: no drain, no undrain", async () => {
     // Fails on: the dryRun pass-through in osUpdateAfter (run.ts): a dry run drained the host.

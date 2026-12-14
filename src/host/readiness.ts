@@ -137,8 +137,9 @@ export async function readiness(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, o: { 
     }
   };
 
+  // The OS-update step is the run's own, never part of a readiness read: it would run softwareupdate -l (up to 120 s) here.
   // The dry run's own npm calls (outdated, view) get the same notifier-off environment as the reads above.
-  const dry = await applyHost({ ...cfg, appBundles: [], releaseBinaries: [] }, npmQuiet(cfg.npm, exec), fs, { dryRun: true, skipPreflight: true, ...(o.now ? { now: o.now } : {}), ...(o.appNet ? { appNet: o.appNet } : {}) });
+  const dry = await applyHost({ ...cfg, appBundles: [], releaseBinaries: [], osUpdate: { ...cfg.osUpdate, enabled: false } }, npmQuiet(cfg.npm, exec), fs, { dryRun: true, skipPreflight: true, ...(o.now ? { now: o.now } : {}), ...(o.appNet ? { appNet: o.appNet } : {}) });
   const dryLines = [...dry.log, ...dry.summary].flatMap((l) => l.split(/\r?\n/));
   if (dry.rc !== 0) trouble = true;
 

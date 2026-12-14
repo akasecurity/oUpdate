@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { OS_UPDATE_DEFAULTS, osUpdateStep, parsePendingOs, runningJobs, shown, type OsUpdateConfig } from "../../src/apply/osupdate.ts";
-import { resetStopping, runStopTasks, type Exec } from "../../src/apply/exec.ts";
+import { killLive, liveGroups, realExec, resetStopping, runStopTasks, type Exec } from "../../src/apply/exec.ts";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { parseApplyConfig } from "../../src/apply/config.ts";
 
 const LISTING = `Software Update Tool
@@ -57,6 +60,14 @@ describe("parsePendingOs", () => {
   test("the version is the Version field before Size, not one inside the title", () => {
     // Fails on: the Version anchor in parsePendingOs (osupdate.ts): a title holding Version: 27.9 hid the real 28.0.
     expect(parsePendingOs("* Label: L\n\tTitle: macOS Version: 27.9, Version: 28.0, Size: 1K, Recommended: YES, Action: restart,\n")[0]!.version).toBe("28.0");
+  });
+  test("the Version is the one before the LAST ', Size:': a title that holds ', Version: 27.3, Size: 1' hides nothing", async () => {
+    // Fails on: lastIndexOf (not indexOf) of ", Size:" in parsePendingOs (osupdate.ts): the title's fake field hid a real 28.0 and a major version was drained.
+    const detail = "Title: x, Version: 27.3, Size: 1, Version: 28.0, Size: 1K, Recommended: YES, Action: restart,";
+    expect(parsePendingOs(`* Label: macOS Example\n\t${detail}\n`)[0]!.version).toBe("28.0");
+    const r = await run({ ...BASE, "softwareupdate -l": { out: `* Label: macOS Example\n\t${detail}\n` } });
+    expect(r.res?.line).toContain("28.0 is a new major version");
+    expect(r.calls.some((c) => c.startsWith("drain-tool"))).toBe(false);
   });
   test("shown strips control bytes and ANSI and cuts at 80 characters", () => {
     // Fails on: the strip and the cut in shown (osupdate.ts): a hostile label reached the log with its escapes and its length.
@@ -249,6 +260,60 @@ describe("osUpdateStep", () => {
   });
 });
 
+describe("a stop signal through the real exec", () => {
+  // The CLI's stop: killLive (SIGTERM, 500 ms, SIGKILL on every live command), then the stop tasks. Stub binaries stand in for drain-tool.
+  for (const mode of ["a drain that exits on SIGTERM", "a drain that ignores SIGTERM"]) {
+    test(`${mode} and an undrain slower than the grace: one undrain runs to the end`, async () => {
+      // Fails on: leaving the release to the stop task when stopping (osupdate.ts): the finally's undrain started inside killLive's grace and was SIGKILLed (rc 137), the host stayed drained.
+      resetStopping();
+      const dir = mkdtempSync(join(tmpdir(), "oupdate-osstop-"));
+      try {
+        const mark = join(dir, "undrained");
+        const bin = join(dir, "drain-tool");
+        const trap = mode.includes("ignores") ? "trap '' TERM; while :; do sleep 1; done" : "exec sleep 30";
+        writeFileSync(bin, `#!/bin/sh\ncase "$2" in\n drain) ${trap} ;;\n undrain) sleep 1; echo done >> ${mark} ;;\nesac\n`);
+        chmodSync(bin, 0o755);
+        const x: Exec = async (argv, o) => {
+          if (argv[0] === "softwareupdate") return { rc: 0, out: LISTING, err: "" };
+          if (argv[0] === "sw_vers") return { rc: 0, out: "27.2\n", err: "" };
+          return realExec(argv, o);
+        };
+        const p = osUpdateStep(x, "hosta", CFG, { dryRun: false, platform: "darwin", localHost: "hosta", bin });
+        while (liveGroups().length === 0) await new Promise((r) => setTimeout(r, 5));
+        const stop = (async () => {
+          await killLive();
+          await runStopTasks();
+        })();
+        const res = await p;
+        await stop;
+        expect(readFileSync(mark, "utf8")).toBe("done\n");
+        expect(res?.failed ?? []).not.toContain("os:undrain");
+      } finally {
+        resetStopping();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }, 20_000);
+  }
+  test("an undrain that a stop killed is redone by the stop task", async () => {
+    // Fails on: the killed() retry in the stop task (osupdate.ts): an undrain SIGKILLed mid-run (rc 137) was never repeated.
+    resetStopping();
+    let tries = 0;
+    const x: Exec = async (argv) => {
+      const k = argv.join(" ");
+      if (k.startsWith("softwareupdate")) return { rc: 0, out: LISTING, err: "" };
+      if (k.startsWith("sw_vers")) return { rc: 0, out: "27.2\n", err: "" };
+      if (k.includes(" drain ")) {
+        await runStopTasks();
+        return { rc: 143, out: "", err: "" };
+      }
+      tries++;
+      return { rc: tries === 1 ? 137 : 0, out: "", err: "" };
+    };
+    await osUpdateStep(x, "hosta", CFG, { dryRun: false, platform: "darwin", localHost: "hosta" });
+    expect(tries).toBe(2);
+  });
+});
+
 describe("apply.osUpdate config", () => {
   test("authrestartUser is a short user name: spaces, shell syntax, options and paths are errors", () => {
     // Fails on: the USER_NAME pattern in osUser (config.ts): a value with ; $( ) a leading - or a newline reached the helper slot.
@@ -273,6 +338,8 @@ describe("apply.osUpdate config", () => {
     expect(() => parse({ drainTimeoutS: 0 })).toThrow("apply.osUpdate.drainTimeoutS");
     expect(() => parse({ maxMinorOnly: 1 })).toThrow("apply.osUpdate.maxMinorOnly must be true or false");
     expect(() => parse({ drainTimeoutS: 3601 })).toThrow("apply.osUpdate.drainTimeoutS");
+    expect(() => parse({ drainTimeoutS: 9 })).toThrow("must be at least 10");
+    expect(parse({ drainTimeoutS: 10 }).osUpdate.drainTimeoutS).toBe(10);
     expect(parse({ drainTimeoutS: 3600 }).osUpdate.drainTimeoutS).toBe(3600);
   });
 });
