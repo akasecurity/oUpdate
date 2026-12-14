@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 const enc = new TextEncoder();
 const map = (f: Record<string, string>): FileMap => new Map(Object.entries(f).map(([k, v]) => [k, enc.encode(v)]));
@@ -458,14 +459,14 @@ describe("round 10: linear substitutions, clustered o, wrong cd base, clustered 
 
   test("1. many substitutions are read in linear time", () => {
     const hook = `true "${"$(a) ".repeat(60)}x"`;
-    const t = Date.now();
+    const t = lapTimer();
     held({ postinstall: hook }, {}, {});
-    expect(Date.now() - t).toBeLessThan(10000);
+    expect(t()).toBeLessThan(10000);
     const nested = `true "${"$(a ".repeat(30)}${")".repeat(30)}"`;
-    const t2 = Date.now();
+    const t2 = lapTimer();
     held({ postinstall: nested }, {}, {});
-    expect(Date.now() - t2).toBeLessThan(10000);
-  });
+    expect(t2()).toBeLessThan(10000);
+  }, ROW_TIMEOUT_MS);
 
   test("2. o anywhere in a -c cluster takes an option name", () => {
     for (const cmd of ["bash -oc pipefail 'cd test && node setup.js'", "bash -eoc pipefail 'cd test && node setup.js'", "bash -ocu pipefail 'cd test && node setup.js'"]) {
@@ -513,25 +514,25 @@ describe("round 11: fail closed when the shell scan cannot be sure", () => {
 
   test("4. deep nesting stays within a budget and widens", () => {
     const hook = `echo "${"$(".repeat(20000)}${")".repeat(20000)}"`;
-    const t = Date.now();
+    const t = lapTimer();
     expect(testHeld(hook)).toBe(true);
-    expect(Date.now() - t).toBeLessThan(20000);
-  });
+    expect(t()).toBeLessThan(20000);
+  }, ROW_TIMEOUT_MS);
 
   test("5. a long run of pipes into a shell stays linear", () => {
     const hook = "echo 'a b' | sh; ".repeat(2000);
-    const t = Date.now();
+    const t = lapTimer();
     held({ postinstall: hook }, {}, {});
-    expect(Date.now() - t).toBeLessThan(20000);
-  });
+    expect(t()).toBeLessThan(20000);
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("round 11b: unclosed substitutions and nested escaped backticks", () => {
   const pkgHeld = (cmd: string) => held({ postinstall: cmd }, { "tests/pkg/build.js": "1" }, { "tests/pkg/build.js": "evil()" });
   const timed = (cmd: string) => {
-    const t = Date.now();
+    const t = lapTimer();
     const r = pkgHeld(cmd);
-    expect(Date.now() - t).toBeLessThan(20000);
+    expect(t()).toBeLessThan(20000);
     return r;
   };
 
@@ -539,7 +540,7 @@ describe("round 11b: unclosed substitutions and nested escaped backticks", () =>
     expect(timed(`${"$(".repeat(5000)} cd tests/pkg && node build.js`)).toBe(true);
     expect(timed(`${'echo "$(" '.repeat(5000)} cd tests/pkg && node build.js`)).toBe(true);
     expect(timed(`${"$(".repeat(2000)}${")".repeat(2000)}`)).toBe(true);
-  });
+  }, ROW_TIMEOUT_MS);
 
   test("an escaped backtick inside a backtick body widens", () => {
     expect(pkgHeld("echo `echo \\`cd tests/pkg && node build.js\\``")).toBe(true);
@@ -565,29 +566,29 @@ describe("round 12: unresolvable cd targets, npm exec flags after the command, b
 
   test("3. deep wrapper recursion widens instead of crashing", () => {
     for (const hook of ["npx ".repeat(20000) + "x", "pnpm exec ".repeat(20000) + "x", "npm exec ".repeat(20000)]) {
-      const t = Date.now();
+      const t = lapTimer();
       expect(testHeld(hook), hook.slice(0, 12)).toBe(true);
-      expect(Date.now() - t).toBeLessThan(30000);
+      expect(t()).toBeLessThan(30000);
     }
     // bun's default test timeout is 5 s and these three reads take about 2.5 s on dev, 5.7 s on a CI runner: the test is given three times
     // the per-hook bound above, so the bound (30 s each) is the line that fails on a blow-up and a slow runner does not trip the default.
   }, 90_000);
 
   test("3b. a long wrapper chain is read without crashing", () => {
-    const t = Date.now();
+    const t = lapTimer();
     held({ postinstall: "env ".repeat(20000) + "x" }, {}, {});
     held({ postinstall: "sh -c ".repeat(5000) + "x" }, {}, {});
     // bun's default test timeout is 5 s: the chain must be read in a fraction of that.
-    expect(Date.now() - t).toBeLessThan(1500);
-  });
+    expect(t()).toBeLessThan(1500);
+  }, ROW_TIMEOUT_MS);
 
   test("3c. thousands of directory changes are bounded and read every file", () => {
     for (const hook of ["cd x && ".repeat(20000) + "node a.js", "cd x > /dev/null && ".repeat(20000) + "node a.js"]) {
-      const t = Date.now();
+      const t = lapTimer();
       expect(testHeld(hook, { "a.js": "1" })).toBe(true);
-      expect(Date.now() - t).toBeLessThan(30000);
+      expect(t()).toBeLessThan(30000);
     }
-  });
+  }, ROW_TIMEOUT_MS);
 
   test("4. CDPATH changes where cd lands", () => {
     const f = (v: string) => ({ "test/fixtures/setup.js": v });
@@ -723,15 +724,15 @@ describe("round 15: export assignments, cd past the root, root configs, piped te
   test("7. quoted nested substitutions stay within one shared budget", () => {
     let s = "cd test && node setup.js";
     for (let i = 0; i < 14; i++) s = `echo "$(${s})"`;
-    const t0 = Date.now();
+    const t0 = lapTimer();
     expect(testHeld(s)).toBe(true);
-    expect(Date.now() - t0).toBeLessThan(30000);
+    expect(t0()).toBeLessThan(30000);
     let q = "echo ok";
     for (let i = 0; i < 40; i++) q = `echo "$(${q} "$(echo a)" "$(echo b)")"`;
-    const t1 = Date.now();
+    const t1 = lapTimer();
     testHeld(q);
-    expect(Date.now() - t1).toBeLessThan(30000);
-  });
+    expect(t1()).toBeLessThan(30000);
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("round 16: wrapped stdin sinks, node stdin, more library variables", () => {
@@ -891,12 +892,12 @@ describe("round 20: no-space redirects, class sinks, scan budget, dir-flag abbre
 
   test("5. many valued long flags do not blow up the interpreter scan", () => {
     const flags = Array.from({ length: 40 }, (_, i) => `--f${i} 1`).join(" ");
-    const t = Date.now();
+    const t = lapTimer();
     // The node stage is read like the bare command (valued flags it does not know widen it): a hold, as the bare command's.
     expect(fed(`cat x | node ${flags} -e 1`)).toBe(true);
     expect(fed(`cat x | node ${flags}`)).toBe(true);
-    expect(Date.now() - t).toBeLessThan(10000);
-  });
+    expect(t()).toBeLessThan(10000);
+  }, ROW_TIMEOUT_MS);
 
   test("6. abbreviated and joined directory flags", () => {
     for (const cmd of ["npm --prefi test run build", "npm --workspace=test run build", "npm -sw test run build", "npm --prefi test exec node x.js"]) {
@@ -1136,13 +1137,13 @@ describe("round 28: heredoc cost, quoted runners, archive case, narrow forms", (
   test("1. repeated unterminated heredocs do not cost quadratic time", () => {
     for (const interp of ["node", "python3", "sh"]) {
       const cmd = Array.from({ length: 3000 }, () => `${interp} <<A`).join("; ");
-      const t = Date.now();
+      const t = lapTimer();
       held({ postinstall: cmd }, { "a.js": "1\n" }, { "a.js": "2\n" });
-      expect(Date.now() - t, interp).toBeLessThan(3000);
+      expect(t(), interp).toBeLessThan(3000);
     }
     const terminated = Array.from({ length: 500 }, () => "node <<A\nrequire('./test/x.js')\nA").join("\n");
     expect(inert(terminated, "test/x.js")).toBe(true);
-  });
+  }, ROW_TIMEOUT_MS);
 
   test("2. a runner inside a quoted string in an unsplit body", () => {
     expect(held({ postinstall: "bash -c 'npm run build' 2>&1 | tee log", build: "echo ok" }, { ".npmrc": "a=1\n" }, { ".npmrc": "node-options=--require=./x.js\n", "x.js": "evil()" })).toBe(true);
@@ -1209,20 +1210,20 @@ describe("round 30: fed shell bodies without an extension, here-strings on produ
   test("4. nested shell heredocs cost a bounded amount", () => {
     let s = "echo hi";
     for (let i = 30; i >= 1; i--) s = `sh <<D${i}\n${s}\nD${i}`;
-    const t = Date.now();
+    const t = lapTimer();
     held({ postinstall: s }, { "a.js": "1\n" }, { "a.js": "2\n" });
-    expect(Date.now() - t).toBeLessThan(3000);
+    expect(t()).toBeLessThan(3000);
     let c = "cd test && node setup.js";
     for (let i = 5; i >= 1; i--) c = `sh <<D${i}\n${c}\nD${i}`;
     expect(inertOnly(c)).toBe(true);
-  });
+  }, ROW_TIMEOUT_MS);
 
   test("5. unterminated heredocs on separate lines cost a bounded amount", () => {
     const cmd = Array.from({ length: 3000 }, () => "node <<A").join("\n");
-    const t = Date.now();
+    const t = lapTimer();
     held({ postinstall: cmd }, { "a.js": "1\n" }, { "a.js": "2\n" });
-    expect(Date.now() - t).toBeLessThan(3000);
-  });
+    expect(t()).toBeLessThan(3000);
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("round 31: xargs lists, heredocs on producer stages, paired heredocs, arithmetic, many marks, path-run scripts", () => {
@@ -1251,11 +1252,11 @@ describe("round 31: xargs lists, heredocs on producer stages, paired heredocs, a
   test("5. many heredoc marks on one line cost a bounded amount", () => {
     for (const n of [10000, 50000]) {
       const cmd = `cat ${"<<A ".repeat(n)}\n${"A\n".repeat(32)}`;
-      const t = Date.now();
+      const t = lapTimer();
       held({ postinstall: cmd }, { "a.js": "1\n" }, { "a.js": "2\n" });
-      expect(Date.now() - t, String(n)).toBeLessThan(3000);
+      expect(t(), String(n)).toBeLessThan(3000);
     }
-  });
+  }, ROW_TIMEOUT_MS);
 
   test("6. a script run by its path is read as a body", () => {
     const f = { "scripts/setup.sh": "node test/setup.js\n" };
@@ -1429,11 +1430,11 @@ describe("round 36: sourced files after cd, xargs and env -S c-strings, wrappers
 
   test("5. many npm flags and workspace flags do not recurse badly", () => {
     const flags = Array.from({ length: 5000 }, (_, i) => `--f${i}`).join(" ");
-    const t = Date.now();
+    const t = lapTimer();
     held({ postinstall: `npm run build ${flags} --workspaces`, build: "echo ok" }, { "a.js": "1\n" }, { "a.js": "2\n" });
     held({ postinstall: `npm ${flags} run build`, build: "echo ok" }, { "a.js": "1\n" }, { "a.js": "2\n" });
-    expect(Date.now() - t).toBeLessThan(5000);
-  });
+    expect(t()).toBeLessThan(5000);
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("round 37: an unknown command in front of a package runner", () => {

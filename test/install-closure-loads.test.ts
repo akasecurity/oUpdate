@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { ROW_TIMEOUT_MS, lapTimer } from "./machine-speed.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { ROW_TIMEOUT_MS, lapTimer } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -148,7 +148,7 @@ for (const [label, hook, changed] of later2) {
   test(`${label} holds the changed ${changed}`, () => {
     const mk = changed === "scripts/evil.js" || changed === "x/evil.js" ? nestHolds : rootHolds;
     expect(mk(hook, changed)).toBe(true);
-  });
+  }, ROW_TIMEOUT_MS);
 }
 
 for (const [label, hook] of [
@@ -268,7 +268,7 @@ for (const [label, hook] of [
 ] as [string, string][]) {
   test(`${label} does not hold an unrelated changed x/evil.js`, () => {
     expect(holds(nested("1.0.0", hook, "x/evil.js"), nested("1.0.1", hook, "x/evil.js"))).toEqual([]);
-  });
+  }, ROW_TIMEOUT_MS);
 }
 
 test("2000 createRequire calls in a file of about 1 MB are read in bounded time", () => {

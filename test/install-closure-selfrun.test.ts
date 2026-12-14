@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { installView } from "../src/install-closure.ts";
 import { prepass } from "../src/prepass.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 const enc = new TextEncoder();
 // The package's bin (or main) runs docs/evil.js; docs/ is left out of the plain widen, so only reading that file reaches it.
@@ -137,11 +138,11 @@ describe("a self-run read leaves the commands after it as they were", () => {
       bin[`b${b}`] = `bin/b${b}.js`;
       files[`bin/b${b}.js`] = `#!/usr/bin/env node\n${shared}\n`;
     }
-    const t = performance.now();
+    const t = lapTimer();
     const v = view({ "package.json": pj({ bin, scripts: { postinstall: "npx ." } }), ...files });
     expect(v.hold).toBe("unresolved: script depth");
-    expect(performance.now() - t).toBeLessThan(5000);
-  });
+    expect(t()).toBeLessThan(5000);
+  }, ROW_TIMEOUT_MS);
   // A package spec read from a file the hook runs (a mark, not a hook word) reaches the package's bins too.
   test.each([
     'require("child_process").execSync("npx -p . other");',

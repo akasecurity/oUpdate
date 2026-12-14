@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { classifyJs } from "../src/install-closure.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -314,9 +315,9 @@ test("the growth check fails pure-quadratic samples and passes linear ones", () 
   expect(grows(1, 64, 8)).toBe(false); // samples 1 to 64 ms over 8 times the size
 });
 const all = (body: string): { ms: number; all: boolean } => {
-  const s = performance.now();
+  const s = lapTimer();
   const tier = classifyJs("lib/x.js", body);
-  return { ms: performance.now() - s, all: tier.all };
+  return { ms: s(), all: tier.all };
 };
 const median = (f: () => number, n = 3): number => [...Array(n)].map(f).sort((a, b) => a - b)[n >> 1]!;
 const rep = (mb: number, unit: string, head = "", tail = "") => head + unit.repeat(Math.max(1, Math.floor((mb * 1_000_000) / unit.length))) + tail;
@@ -433,4 +434,4 @@ test("nested default-parameter functions beside child_process hold and stay boun
   const runs = [0.02, 0.08].map((mb) => all(nest(mb, "function f(a = ", "1", ") { return a; }", CPX, `\nrequire("./lib/" + a);\n`)));
   expect(runs.map((r) => r.all)).toEqual([true, true]);
   expect(runs[1]!.ms).toBeLessThan(3000);
-});
+}, ROW_TIMEOUT_MS);

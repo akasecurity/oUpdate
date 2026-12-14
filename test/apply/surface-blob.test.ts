@@ -5,6 +5,7 @@ import { chmodSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BLOB_READ_MS, blobBytes, gatherSurface } from "../../src/apply/surface.ts";
+import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
 
 const made: string[] = [];
 afterAll(() => {
@@ -48,7 +49,7 @@ describe("blobBytes", () => {
       }
       expect({ pid, gone }).toEqual({ pid, gone: true });
     }
-  });
+  }, ROW_TIMEOUT_MS);
   test("bytes that arrive in several chunks are joined in order (40 + 40 -> the first 64)", async () => {
     const got = await blobBytes("/x", "r", "a.png", { git: fakeGit(`head -c 40 /dev/zero | tr '\\0' a; sleep 0.4; head -c 40 /dev/zero | tr '\\0' b`) });
     expect(new TextDecoder().decode(got!)).toBe("a".repeat(40) + "b".repeat(24));
@@ -64,7 +65,7 @@ describe("blobBytes", () => {
     const t0 = Date.now();
     expect(await blobBytes("/x", "r", "a.png", { git: fakeGit(`sleep 30`), ms: 300 })).toBeUndefined();
     expect(Date.now() - t0).toBeLessThan(5000);
-  });
+  }, ROW_TIMEOUT_MS);
   test("a child that keeps the pipe open after git's own death (a lazy fetch) does not hold the read past the deadline, and is killed", async () => {
     const pidFile = join(tmp(), "child.pid");
     // The "fetch" child inherits stdout and outlives git, which exits at once after a few bytes. A generous deadline: the child
@@ -89,7 +90,7 @@ describe("blobBytes", () => {
       await new Promise((r) => setTimeout(r, 100));
     }
     throw new Error(`the child ${pid} is still running`);
-  });
+  }, ROW_TIMEOUT_MS);
   test("a git that is not installed is undefined (the binary is flagged), never a rejection", async () => {
     expect(await blobBytes("/x", "r", "a.png", { git: "/nonexistent/oup304/git" })).toBeUndefined();
   });
@@ -97,7 +98,7 @@ describe("blobBytes", () => {
     const t0 = Date.now();
     expect(await blobBytes("/x", "r", "a.png", { git: fakeGit(`printf 'ab'; exec >&-; sleep 30`), ms: 400 })).toBeUndefined();
     expect(Date.now() - t0).toBeLessThan(5000);
-  });
+  }, ROW_TIMEOUT_MS);
   test("the object is named after `--`, so a rev that starts with a dash is never an option", async () => {
     const out = join(tmp(), "argv.txt");
     await blobBytes("/x", "-evil", "a.png", { git: fakeGit(`echo "$@" > ${out}; printf 'x'`) });
@@ -115,7 +116,7 @@ describe("blobBytes", () => {
     const p = Bun.spawn([process.execPath, "run", script], { stdout: "ignore", stderr: "ignore" });
     expect(await p.exited).toBe(0);
     expect(Date.now() - t0).toBeLessThan(10_000);
-  });
+  }, ROW_TIMEOUT_MS);
   // The exit status of a git we stopped is not read: stated behavior change (base read the whole blob and flagged a non-zero status).
   for (const n of [64, 65]) {
     test(`a git that prints ${n} bytes of PNG magic and then exits 1 passes (stated: its exit is not read once the head is in)`, async () => {
@@ -195,7 +196,7 @@ describe("blobBytes", () => {
     const got = await blobBytes("/x", "r", "a.png", { git: fakeGit(`head -c 3000000 /dev/zero >&2; printf '${PNG}'`), ms: 4000 });
     expect([...got!]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     expect(Date.now() - t0).toBeLessThan(3500);
-  });
+  }, ROW_TIMEOUT_MS);
 });
 
 // A real partial clone, as appBundleUpgrade's src.git is (--filter=blob:none): the blob of a new release tag is not local, and the read
@@ -267,5 +268,5 @@ describe("blobBytes on a --filter=blob:none clone", () => {
       }
     }
     expect(gone).toBe(true);
-  });
+  }, ROW_TIMEOUT_MS);
 });

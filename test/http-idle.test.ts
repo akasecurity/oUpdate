@@ -6,6 +6,7 @@ import { githubForge } from "../src/adapters/forge/github.ts";
 import { dockerHubSource, registrySource, parseImageRef } from "../src/adapters/oci/registry.ts";
 import { DOWNLOAD_IDLE_MS, HTTP_IDLE_MS, downloadIdleMs, fetchIdle, httpIdleMs, HTTP_TOTAL_MS, DOWNLOAD_TOTAL_MS, httpTotalMs, downloadTotalMs } from "../src/adapters/http.ts";
 import { fetchVerified } from "../src/targets/pins/npm.ts";
+import { ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 const servers: ReturnType<typeof Bun.serve>[] = [];
 const serve = (fetch: (req: Request) => Response | Promise<Response>) => {
@@ -174,7 +175,7 @@ describe("a dropped response does not hold the process", () => {
     const p = Bun.spawn([process.execPath, "-e", code], { stdout: "ignore", stderr: "ignore" });
     expect(await p.exited).toBe(0);
     expect(Date.now() - t0).toBeLessThan(3000);
-  });
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("the limit starts over when the headers arrive", () => {

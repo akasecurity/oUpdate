@@ -15,6 +15,7 @@ import { ownerGate, rollbackRestartOpts } from "../../src/apply/run-release.ts";
 import { brewView, failOptLink, installedAbove, invalidateRecord, loadPending, pruneOlderKegs, rollback, runCheck, staleSweepRecords, type ReleaseEnv } from "../../src/apply/release-checks.ts";
 import { fakeHost, fakeTypeB, testConfig } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
+import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
 
 const cfg = (apply: Record<string, unknown>) => JSON.stringify({ apply });
 /** Canary first; host-h and host-i are not in it. */
@@ -278,7 +279,7 @@ describe("the verify and its record", () => {
     expect(maxVerifyMs(2)).toBe(307_000);
     expect(ATTEMPTS).toBe(3);
     expect(SETTLE_MS).toBe(10_000);
-  });
+  }, ROW_TIMEOUT_MS);
   test("a tailscale that cannot be run, or no GATE_VERSION: exit 2 and no record", async () => {
     const h = harness({ "status --json": { rc: undefined } });
     expect(await verify(args, h.deps)).toBe(2);

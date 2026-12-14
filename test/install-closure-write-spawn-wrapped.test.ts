@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 // A write to a loader surface beside a start holds the package files (install-closure-write-spawn-corners.test.ts). These are more spellings of the file-system
 // binding and of the module builtin that the scan read as no binding: other interop helpers around the load, a destructure from a wrapped load, the builtin's
@@ -113,10 +114,10 @@ describe("a long run of spaces around an assignment", () => {
   test("the module alias scan stays linear", () => {
     const pad = " ".repeat(50_000);
     const body = `const M = require("module");\n${CP}${RUN}a${pad}=${pad}(\n{${pad}}\n`;
-    const t = performance.now();
+    const t = lapTimer();
     held(body);
-    expect(performance.now() - t).toBeLessThan(3000);
-  });
+    expect(t()).toBeLessThan(3000);
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("a prototype held by a name, written by a bracket key", () => {

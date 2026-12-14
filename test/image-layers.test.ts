@@ -4,6 +4,7 @@ import { detailLines, diffIndexes, dirChange, EXACT_MANDATORY, holderDirs, LAYER
 import { LayerStore, LIMITS, MergedIndex, parseListing, type FsNode, type LayerListing } from "../src/oci-fs.ts";
 import type { ImageEvidence } from "../src/targets/broker/answer.ts";
 import { bareTar, fakeLayers, hardlinkTar, noDetail, specLayers, withTmp, type LayerSpec } from "./oci-helpers.ts";
+import { ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 const EV: ImageEvidence = { entrypoint: '["/app/server"]', cmd: "null", history: [] };
 const OLD = ["base.tar", "old-top.tar"];
@@ -680,7 +681,7 @@ describe("round 10", () => {
     const b3 = { work: 1_999_000 };
     linkAliases(MergedIndex.fromListings([kids]), () => true, () => true, b3);
     expect(b3.work).toBeLessThan(2_000_100);
-  });
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("reviewLayers staging", () => {

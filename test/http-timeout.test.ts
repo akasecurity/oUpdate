@@ -3,6 +3,7 @@ import { npmIntegrity, npmRegistry } from "../src/adapters/ecosystem/npm.ts";
 import { pypiRegistry } from "../src/adapters/ecosystem/pypi.ts";
 import { osvFeed } from "../src/adapters/advisory/osv.ts";
 import { reviewUpdate } from "../src/review.ts";
+import { ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 // Three local servers: one that answers, one that never answers, one that sends the headers and then stalls the body.
 const servers: ReturnType<typeof Bun.serve>[] = [];
@@ -24,7 +25,7 @@ describe("a stalled request fails instead of hanging", () => {
     const t = Date.now();
     expect(await timedOut(npmRegistry({ base: never, timeoutMs: MS }).latest("yaml"))).toMatch(/^timed out after 150 ms without data: /);
     expect(Date.now() - t).toBeLessThan(5000);
-  });
+  }, ROW_TIMEOUT_MS);
   test("npm packument: body stalls after the headers", async () => {
     expect(await timedOut(npmRegistry({ base: stall, timeoutMs: MS }).latest("yaml"))).toMatch(/^timed out after 150 ms without data: /);
   });

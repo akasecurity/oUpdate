@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { setJsScanSteps } from "../src/install-closure.ts";
 import { allowFaults } from "./fault-guard.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -394,10 +395,10 @@ describe("run-s --npm-path <file> runs that file as npm", () => {
     }
     test("many repeated flags are read in one pass", () => {
       const hook = `npm-run-all ${Array.from({ length: 400 }, (_, k) => `--npm-path ../x${k}`).join(" ")} evil`;
-      const t0 = performance.now();
+      const t0 = lapTimer();
       changed(hook, "tools/npm");
-      expect(performance.now() - t0).toBeLessThan(4000);
-    });
+      expect(t0()).toBeLessThan(4000);
+    }, ROW_TIMEOUT_MS);
   });
   // After a cd the value is a path from that folder.
   describe("a value after a cd names a file of that folder", () => {
@@ -456,9 +457,9 @@ describe("run-s --npm-path <file> runs that file as npm", () => {
       const hook = Array.from({ length: commands }, () => `npm-run-all --npm-path=${value} build`).join("; ");
       const mk = (ver: string) =>
         new Map<string, Uint8Array>([["package.json", enc(JSON.stringify({ name: "p", version: ver, scripts: { postinstall: hook, build: "echo b" } }))], ...Array.from({ length: nfiles }, (_, k) => [`lib/f${k}.js`, enc("1")] as [string, Uint8Array])]);
-      const t0 = performance.now();
+      const t0 = lapTimer();
       const h = holds(mk("1.0.0"), mk("1.0.1"));
-      return { ms: performance.now() - t0, held: h.length > 0 };
+      return { ms: t0(), held: h.length > 0 };
     };
     // No millisecond cap a runner must meet: four times the commands over four times the files may take at most 8 times as long (linear gives 4; a widen redone per command is commands x files and gives 16),
     // the two sizes timed in turns and the best of three kept, so a stretch of load falls on both. A floor of 100 ms for the smaller one; a 30 s ceiling is only a sanity cap.

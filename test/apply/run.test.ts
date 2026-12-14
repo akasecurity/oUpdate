@@ -16,6 +16,7 @@ import { scripted } from "./helpers.ts";
 import { LOG_STREAM_BYTES } from "../../src/apply/exec.ts";
 import { checkRecordedRemoved } from "../../src/apply/removed-casks.ts";
 import type { BinEnv } from "../../src/apply/releasebin.ts";
+import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
 
 const T = "\t";
 // As the previous updater's brew mocks: a core formula, a third-party tap formula, a third-party tap cask.
@@ -714,7 +715,7 @@ describe("a cask with a running process is deferred (oupdate#4)", () => {
       expect(tail.at(-1)).toBe("    brew: Error: end");
       expect(performance.now() - t).toBeLessThan(5000);
     }
-  });
+  }, ROW_TIMEOUT_MS);
   test("a cask upgrade that succeeds logs no brew stderr tail", async () => {
     // Fails on: the `upgrade FAILED` guard around failureTail (run-brew.ts): a warning on stderr of a good upgrade was logged as a failure's tail.
     const r = await run({ ...base, lsof: [LSOF_NONE], answers: { "brew upgrade --cask --greedy app": { rc: 0, out: "", err: "Warning: noisy but fine" } } });

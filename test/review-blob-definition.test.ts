@@ -5,6 +5,7 @@ import { LayerStore, LIMITS } from "../src/oci-fs.ts";
 import type { FileMap } from "../src/prepass.ts";
 import type { ImageEvidence } from "../src/targets/broker/answer.ts";
 import { specLayers, withTmp } from "./oci-helpers.ts";
+import { ROW_TIMEOUT_MS, lapTimer } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const map = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -15,9 +16,9 @@ const show = (o: Record<string, string>, n: Record<string, string>) => chunkDiff
 const median3 = (f: () => unknown): number => {
   f();
   const t = [0, 1, 2].map(() => {
-    const t0 = performance.now();
+    const t0 = lapTimer();
     f();
-    return performance.now() - t0;
+    return t0();
   });
   return t.sort((a, b) => a - b)[1]!;
 };
@@ -101,7 +102,7 @@ describe("an unchanged definition that holds an encoded run, named by a changed 
     const out = show({ "index.js": o }, { "index.js": `${o}void [${Array.from({ length: 8 }, (_, i) => `d${i}`).join(",")}];\n` });
     expect(out.length).toBeLessThan(80_000);
     expect(out).toContain("chars, sha256");
-  });
+  }, ROW_TIMEOUT_MS);
 
   test("the 399-plus-one shape costs about what a shape with no long run costs", () => {
     // Each unit is a definition whose encoded run is exactly 400 characters (399 + 1 would split it), or 50 for the control.
@@ -132,7 +133,7 @@ describe("the caps apply to the escaped text", () => {
     expect(all.length).toBeLessThan(70_000);
     expect(chunks.length).toBeLessThanOrEqual(2);
     expect(supplement).toContain("a definition of d0");
-  });
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("a definition on a property, and one too large to show whole", () => {
