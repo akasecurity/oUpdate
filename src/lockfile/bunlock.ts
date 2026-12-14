@@ -107,8 +107,16 @@ function addDescriptors(lock: { packages?: Record<string, unknown[]>; workspaces
   for (const [p, set] of sets) p.descriptors = [...set].sort();
 }
 
-export function parseBunLock(text: string): LockedPackage[] {
-  const lock = JSON.parse(stripTrailingCommas(text)) as { packages?: Record<string, unknown[]>; workspaces?: Record<string, unknown> };
+/**
+ * `descriptors: false` skips the dependency ranges each entry carries: a caller that only needs name and version (the host sweep) does not pay
+ * for resolving every dependency up its key path, which grows with the square of a key's depth.
+ */
+export function parseBunLock(text: string, opts: { descriptors?: boolean } = {}): LockedPackage[] {
+  const parsed: unknown = JSON.parse(stripTrailingCommas(text));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw Object.assign(new Error("bun.lock is not a JSON object"), { code: "NOT_AN_OBJECT" });
+  const lock = parsed as { packages?: Record<string, unknown[]>; workspaces?: Record<string, unknown> };
+  const pk = (lock as { packages?: unknown }).packages;
+  if (pk !== undefined && (!pk || typeof pk !== "object" || Array.isArray(pk))) throw Object.assign(new Error("bun.lock packages is not an object"), { code: "NOT_AN_OBJECT" });
   const out: LockedPackage[] = [];
   const byKey = new Map<string, LockedPackage>();
   const byDedup = new Map<string, LockedPackage>();
@@ -152,6 +160,6 @@ export function parseBunLock(text: string): LockedPackage[] {
     const key = `${name}@${version} ${p.source ?? ""} ${p.digest ?? ""}`;
     add(pkey, key, p);
   }
-  addDescriptors(lock, byKey);
+  if (opts.descriptors !== false) addDescriptors(lock, byKey);
   return out;
 }

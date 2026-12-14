@@ -3,7 +3,7 @@
 
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { basename } from "node:path";
-import { parseLock } from "../lockfile/index.ts";
+import { parseBunLock } from "../lockfile/bunlock.ts";
 
 export interface LockRepo {
   /** The repo folder's name, never its path. */
@@ -37,7 +37,11 @@ export function readRegularFile(path: string): string {
 
 // A path or URL spec that ends in @<semver> is split by the parser at its last "@", so its name holds the path or URL: only a real npm name and a whole semver version go to OSV.
 const NPM_NAME = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/i; // older packages have uppercase names
-const SEMVER = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
+const MAX_NAME = 214; // npm's own limit
+// npm's semver: no leading zeros in the numbers or the numeric prerelease ids, no empty identifier, numbers within 15 digits (a safe integer).
+const NUM = "(?:0|[1-9]\\d{0,14})";
+const PRE_ID = "(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)";
+const SEMVER = new RegExp(`^${NUM}\\.${NUM}\\.${NUM}(?:-${PRE_ID}(?:\\.${PRE_ID})*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$`);
 // OSV matches on the version without its build metadata.
 const release = (v: string) => v.split("+")[0]!;
 
@@ -47,13 +51,15 @@ export function readLockInventory(repos: string[], read: (path: string) => strin
   for (const dir of repos) {
     const name = basename(dir) || "(root)";
     try {
-      const { pkgs } = parseLock("bun.lock", read(`${dir.replace(/\/+$/, "")}/bun.lock`));
+      // Only name and version are used, so the dependency ranges are not resolved (that cost grows with the square of a key's depth).
+      const pkgs = parseBunLock(read(`${dir.replace(/\/+$/, "")}/bun.lock`), { descriptors: false });
       // A git, URL or file dependency has no registry version for the feed to match, and a private registry's package is not the public one OSV knows by that name.
       const reg = pkgs.filter((p) => !p.direct);
+      if (reg.length < pkgs.length) notes.push(`${name}: ${pkgs.length - reg.length} git, URL or file entries not asked of OSV`);
       const priv = reg.filter((p) => p.registry).length;
       if (priv) notes.push(`${name}: ${priv} private-registry package(s) not asked of OSV`);
       const plain = reg.filter((p) => !p.registry);
-      const ok = plain.filter((p) => NPM_NAME.test(p.name) && SEMVER.test(p.version));
+      const ok = plain.filter((p) => p.name.length <= MAX_NAME && NPM_NAME.test(p.name) && SEMVER.test(p.version));
       if (ok.length < plain.length) notes.push(`${name}: ${plain.length - ok.length} entries whose name or version is not a plain npm name and semver, not asked of OSV`);
       const seen = new Set<string>();
       const packages = ok.filter((p) => !seen.has(`${p.name}@${release(p.version)}`) && seen.add(`${p.name}@${release(p.version)}`)).map((p) => ({ name: p.name, version: release(p.version) }));
