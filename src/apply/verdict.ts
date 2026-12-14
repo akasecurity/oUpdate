@@ -107,7 +107,8 @@ export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: G
     const v = firstVerdict(text);
     const retry = calls === 1;
     // An APPROVE that came in after the budget ran out cannot land (as in reviewUpdate): the update holds on the budget.
-    if (v.first === "APPROVE" && left !== undefined && opts.left!() <= 0) {
+    // Not the final attempt's contradictory APPROVE: that one is a FLAG below, whatever the clock says, so its reason is kept.
+    if (v.first === "APPROVE" && !(v.contradictory && !retry) && left !== undefined && opts.left!() <= 0) {
       log.push("APPROVE came in after the review time budget ran out: held");
       return { verdict: "UNAVAILABLE", calls, log, reason: "[APPROVE after the review time budget ran out]", spent: true };
     }
