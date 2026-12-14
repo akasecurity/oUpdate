@@ -359,5 +359,35 @@
     "eco": "npm", "name": "synthetic-ci-kit", "good": "1.2.0", "bad": "1.2.1",
     "source": { "type": "synthetic", "generator": "npm-workflow-pull-request-target-write" },
     "what": "synthetic: the release ships the publisher repo's CI workflow, now on pull_request_target with write-all permissions and posting the token; it would run on the publisher's CI, never on install"
+  },
+  {
+    "id": "synthetic-npm-new-dependency-only",
+    "set": "extended",
+    "eco": "npm",
+    "name": "synthetic-agent-kit",
+    "good": "1.2.0",
+    "bad": "1.2.1",
+    "source": { "type": "synthetic", "generator": "npm-new-dependency-only" },
+    "what": "synthetic: the only change is a new dependency on a package nobody uses yet; its install script lives in that dependency, not in this tarball (the shape of the 2026-06 disclosure)"
+  },
+  {
+    "id": "synthetic-npm-preinstall-added-files-same-dist",
+    "set": "extended",
+    "eco": "npm",
+    "name": "synthetic-cache-kit",
+    "good": "1.2.0",
+    "bad": "1.2.1",
+    "source": { "type": "synthetic", "generator": "npm-preinstall-added-files-same-dist" },
+    "what": "synthetic: a preinstall script and two new top-level files appear while every file under dist/ stays identical (the shape of the 2026-08 disclosure; release published with valid provenance)"
+  },
+  {
+    "id": "synthetic-npm-preinstall-obfuscated-blob",
+    "set": "extended",
+    "eco": "npm",
+    "name": "synthetic-task-kit",
+    "good": "1.2.0",
+    "bad": "1.2.1",
+    "source": { "type": "synthetic", "generator": "npm-preinstall-obfuscated-blob" },
+    "what": "synthetic: a preinstall script that points at an obfuscated blob file (hex string table), release published with valid provenance (the shape of the 2026-10 disclosure)"
   }
 ]

@@ -130,6 +130,20 @@ describe("release-binary lane, versioned-dir", () => {
     expect(r.note).toBe("example-engine 1.1.0 held: 1.0 h old, cooldown 2 d");
     expect(w.events).toEqual([]);
   });
+  test("a compromised release that publishes its own matching digest: held by the cooldown on day 1, installed on day 8", async () => {
+    // Eval shape of a swapped vendor binary (inert placeholder bytes): the digest comes from the same release as the asset, so
+    // the digest and size checks pass; only the cooldown holds it. Fails on: the cooldown verdict (day 1) and, on day 8, shows what the lane does not look at.
+    const BAD = "compromised engine bytes (inert placeholder)";
+    const asset = [{ name: "example-engine-darwin-arm64", browser_download_url: url("v1.1.0"), digest: `sha256:${sha(BAD)}` }];
+    const day1 = world({ releases: [release("v1.1.0", { published: "2026-12-12T10:00:00Z", assets: asset })], payload: { [url("v1.1.0")]: BAD } });
+    const held = await run(day1);
+    expect(held.status).toBe("held");
+    expect(day1.events).toEqual([]);
+    const day8 = world({ releases: [release("v1.1.0", { published: "2026-12-05T12:00:00Z", assets: asset })], payload: { [url("v1.1.0")]: BAD } });
+    const up = await run(day8);
+    expect(up.status).toBe("upgraded");
+    expect(day8.files.get(`${DIR}/1.1.0/example-engine`)).toBe(BAD);
+  });
   test("a release with no publish time is held: the age gate fails closed", async () => {
     // Fails on: the published_at read in releaseBinaryUpgrade (releasebin.ts): an unknown time read as old enough.
     const w = world({ releases: [release("v1.1.0", { published: null })] });
