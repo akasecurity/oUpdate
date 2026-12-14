@@ -28,7 +28,7 @@ function env(o: { program?: string; version?: string | null; versionOut?: string
       },
       exists: async (p: string) => (o.plists ?? [PLIST]).includes(p),
       realPath: async (p: string) => { if (o.throws) throw new Error("EACCES"); return o.real?.[p] ?? p; },
-      home: "/Users/u.test",
+      home: "/home.test/u",
       uid: 501,
     },
   };
