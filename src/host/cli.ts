@@ -30,6 +30,7 @@ import { realFs } from "../apply/fs.ts";
 import { appRoot, parseLaunchdArgs, type LaunchdArgs } from "./launchd.ts";
 import { HOST_OK, outcomeLines, type Read } from "./outcome.ts";
 import { readLockInventory, readRegularFile } from "./lock-inventory.ts";
+import { sweepReadLines } from "../apply/tailscale-sweep-read.ts";
 import { DEFAULT_COMPAT } from "../targets/compat.ts";
 
 export interface HostArgs {
@@ -115,6 +116,7 @@ export type HostCommand =
   | { mode: "owner-waiter"; config: string; host?: string }
   | { mode: "readiness"; config: string; host?: string }
   | { mode: "cruft"; config: string; host?: string }
+  | { mode: "sweep-read"; hosts: string[]; state: string; version: string }
   | { mode: "outcome"; config: string; host?: string; previous?: string }
   | { mode: "launchd"; args: LaunchdArgs };
 
@@ -126,13 +128,14 @@ export const defaultConfigPath = () => join(homedir(), ".config", "oupdate", "co
  */
 export function parseHostCommand(argv: string[]): HostCommand {
   const has = (f: string) => argv.includes(f);
-  const modes = ["--report-only", "--apply", "--gatekeeper-approve", "--gatekeeper-revert", "--launchd-plist", "--stale-owners-waiter", "--readiness", "--cruft-count", "--outcome-count"].filter(has);
+  const modes = ["--report-only", "--apply", "--gatekeeper-approve", "--gatekeeper-revert", "--launchd-plist", "--stale-owners-waiter", "--readiness", "--cruft-count", "--outcome-count", "--sweep-read"].filter(has);
   if (modes.length > 1) throw new Error(`host takes one of ${modes.join(", ")}`);
   if (modes[0] === "--launchd-plist") return { mode: "launchd", args: parseLaunchdArgs(argv) };
   if (!modes.length || modes[0] === "--report-only") {
     if (has("--dry-run")) throw new Error("--dry-run goes with --apply");
     return { mode: "report", args: parseHostArgs(argv) };
   }
+  if (modes[0] === "--sweep-read") return parseSweepRead(argv);
   let config: string | undefined;
   let host: string | undefined;
   let cask: string | undefined;
@@ -162,6 +165,42 @@ export function parseHostCommand(argv: string[]): HostCommand {
   if (modes[0] === "--cruft-count") return { mode: "cruft", config, ...(host ? { host } : {}) };
   if (modes[0] === "--stale-owners-waiter") return { mode: "owner-waiter", config, ...(host ? { host } : {}) };
   return { mode: "gatekeeper", action: modes[0] === "--gatekeeper-approve" ? "approve" : "revert", cask: cask!, config, ...(host ? { host } : {}) };
+}
+
+/** `host --sweep-read --hosts A,B --state DIR VERSION`: the tailscaleSweepRead reader (apply/tailscale-sweep-read.ts); the version is the last word, as the sweep appends it. */
+function parseSweepRead(argv: string[]): Extract<HostCommand, { mode: "sweep-read" }> {
+  let hosts: string | undefined;
+  let state: string | undefined;
+  const words: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === "--sweep-read") continue;
+    if (a === "--hosts" || a === "--state") {
+      const v = argv[++i];
+      if (v === undefined || v.startsWith("--")) throw new Error(`${a} needs a value`);
+      if ((a === "--hosts" ? hosts : state) !== undefined) throw new Error(`${a} is given once`);
+      if (a === "--hosts") hosts = v;
+      else state = v;
+    } else if (a.startsWith("--")) throw new Error(`unknown flag ${a}`);
+    else words.push(a);
+  }
+  if (hosts === undefined || !hosts) throw new Error("--sweep-read needs --hosts A,B");
+  if (state === undefined) throw new Error("--sweep-read needs --state DIR");
+  if (words.length !== 1) throw new Error("--sweep-read needs the version as one last word");
+  return { mode: "sweep-read", hosts: hosts.split(","), state, version: words[0]! };
+}
+
+/** `host --sweep-read`: prints the reader's lines; a host, folder or version that is not plain exits 2 with nothing run. */
+export async function sweepReadMain(c: Extract<HostCommand, { mode: "sweep-read" }>, deps: { exec: Exec; out?: (line: string) => void }): Promise<number> {
+  let lines: string[];
+  try {
+    lines = await sweepReadLines(deps.exec, c.hosts, c.state, c.version);
+  } catch (e) {
+    console.error(`--sweep-read: ${e instanceof Error ? e.message : String(e)}`);
+    return 2;
+  }
+  for (const l of lines) (deps.out ?? ((x: string) => console.log(x)))(l);
+  return 0;
 }
 
 /** `host --readiness`: the read-only latest-readiness report (readiness.ts). Prints it; writes nothing. */
