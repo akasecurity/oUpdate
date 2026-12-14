@@ -1588,7 +1588,7 @@ describe("release binaries", () => {
   const env = (releases: () => Promise<unknown[]>, events: string[] = []): BinEnv => ({
     releases: releases as BinEnv["releases"], download: async (u) => void events.push(`download ${u}`), sha256: async () => digest.slice(7), size: async () => BYTES.length,
     exists: async (p) => p === `${DIR}/1.0.0/example-engine`, listDir: async () => ["1.0.0"], mkdir: async () => {}, claim: async () => true, rename: async (a, b) => void events.push(`rename ${a} ${b}`),
-    remove: async () => {}, writeText: async () => {}, chmod: async () => {}, mtimeMs: async () => 0, rmdir: async () => {}, unlink: async () => {},
+    remove: async () => {}, writeText: async () => {}, chmod: async () => {}, mtimeMs: async () => 0, rmdir: async () => {}, unlink: async () => {}, isRealDir: async () => true,
   });
   test("none configured: the phase is silent", async () => {
     // Fails on: the empty-list return in releaseBinariesSection (run-brew.ts): a header was logged for a host with no binaries.

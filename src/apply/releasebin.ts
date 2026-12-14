@@ -12,7 +12,7 @@
 // the stage is renamed to <dir>/<version> in one step. The old version directories are never touched.
 
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { cooldownVerdict } from "../cooldown.ts";
 import { latestStable, newer, onReleasePath, realAppNet, TooBigError, type GhRelease } from "./appbundle.ts";
@@ -67,6 +67,8 @@ export interface BinEnv {
   rename(from: string, to: string): Promise<void>;
   /** The modification time of a path in ms since the epoch. */
   mtimeMs(path: string): Promise<number>;
+  /** True for a real directory: false for a symlink (even to a directory), a file or a missing path (lstat, never follows). */
+  isRealDir(path: string): Promise<boolean>;
   /** Removes one file (or a symlink itself), never a directory. */
   unlink(path: string): Promise<void>;
   /** Removes an empty directory; fails when it holds anything (never recursive). */
@@ -109,8 +111,8 @@ export async function releaseBinaryUpgrade(env: BinEnv, rb: ReleaseBinary, o: { 
         if (STAGE_DIR.test(d) && (await env.exists(join(dir, d, STAGE_MARK))) && o.now.getTime() - (await env.mtimeMs(join(dir, d))) > STALE_STAGE_MS) {
           await env.remove(join(dir, d));
           log.push(`  ${rb.name}: removed the stage ${d} a killed run left (older than 1 day)`);
-        } else if (VERSION_DIR.test(d) && o.now.getTime() - (await env.mtimeMs(join(dir, d))) > STALE_EMPTY_VERSION_MS) {
-          // Empty means nothing in it but Finder's .DS_Store side file; anything else (the binary included) is someone's and keeps the directory.
+        } else if (VERSION_DIR.test(d) && o.now.getTime() - (await env.mtimeMs(join(dir, d))) > STALE_EMPTY_VERSION_MS && (await env.isRealDir(join(dir, d)))) {
+          // A symlink named like a version is not ours to empty: readdir and unlink would act on its target. Empty means nothing in it but Finder's .DS_Store side file; anything else (the binary included) is someone's and keeps the directory.
           const inside = await env.listDir(join(dir, d));
           if (inside.every((n) => n === ".DS_Store")) {
             for (const n of inside) await env.unlink(join(dir, d, n));
@@ -227,4 +229,11 @@ export const realBinEnv: BinEnv = {
   mtimeMs: async (p) => statSync(p).mtimeMs,
   rmdir: async (p) => rmdirSync(p),
   unlink: async (p) => unlinkSync(p),
+  isRealDir: async (p) => {
+    try {
+      return lstatSync(p).isDirectory();
+    } catch {
+      return false;
+    }
+  },
 };

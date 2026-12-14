@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import type { GhRelease } from "../../src/apply/appbundle.ts";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TooBigError } from "../../src/apply/appbundle.ts";
@@ -63,6 +63,7 @@ function world(o: { files?: Record<string, string>; releases?: (GhRelease & { pu
       if (o.mtimeThrows) throw new Error("EIO");
       return NOW.getTime() - (o.ages?.[p] ?? empties.get(p) ?? 0);
     },
+    isRealDir: async () => true,
     unlink: async (p) => {
       events.push(`unlink ${p}`);
       if (!files.delete(p)) throw new Error("ENOENT");
@@ -611,6 +612,33 @@ describe("the sweep on a real directory", () => {
       expect(r.log.join("\n")).toContain("removed the stage .oupdate-1.1.0.link.tmp");
       expect(existsSync(join(dir, ".oupdate-1.1.0.link.tmp"))).toBe(false);
       expect(readFileSync(join(target, "precious"), "utf8")).toBe("keep");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("the version sweep on a real directory", () => {
+  test("a symlink named like a version, pointing at a directory holding only .DS_Store, is left alone with its target", async () => {
+    // Fails on: the isRealDir (lstat) test in the version sweep (releasebin.ts): readdir and unlink followed the link and deleted the target's .DS_Store, then rmdir on the link failed.
+    const root = mkdtempSync(join(tmpdir(), "oupdate-vlink-"));
+    try {
+      const dir = join(root, "bin");
+      const target = join(root, "elsewhere");
+      mkdirSync(join(dir, "1.0.0"), { recursive: true });
+      mkdirSync(target);
+      await realBinEnv.writeText(join(dir, "1.0.0", "example-engine"), "old");
+      await realBinEnv.writeText(join(target, ".DS_Store"), "x");
+      symlinkSync(target, join(dir, "1.1.0"));
+      expect(await realBinEnv.isRealDir(join(dir, "1.1.0"))).toBe(false);
+      expect(await realBinEnv.isRealDir(join(dir, "1.0.0"))).toBe(true);
+      expect(await realBinEnv.isRealDir(join(dir, "absent"))).toBe(false);
+      const later = new Date(Date.now() + 3 * 24 * 3600_000);
+      const env: BinEnv = { ...realBinEnv, releases: async () => [release("v1.0.0")] };
+      const r = await releaseBinaryUpgrade(env, rb({ install: { shape: "versioned-dir", dir, binary: "example-engine" } }), { dryRun: false, now: later });
+      expect(r.log.join("\n")).not.toContain("1.1.0");
+      expect(existsSync(join(target, ".DS_Store"))).toBe(true);
+      expect(lstatSync(join(dir, "1.1.0")).isSymbolicLink()).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
