@@ -66,6 +66,14 @@ export function runningJobs(out: string): string[] {
     .map((m) => shown(`${m[1]} ${m[2]}`));
 }
 
+/** At most this many running jobs are named in a line, then "and N more"; and a job text is cut to this many characters in all. */
+const MAX_JOBS_SHOWN = 10;
+const JOBS_TEXT_MAX = 400;
+const LINE_MAX = 600;
+const jobsText = (jobs: string[]) => shown(jobs.slice(0, MAX_JOBS_SHOWN).join(", "), JOBS_TEXT_MAX) + (jobs.length > MAX_JOBS_SHOWN ? ` and ${jobs.length - MAX_JOBS_SHOWN} more` : "");
+/** A command that could not be started comes back rc 127 with the spawn error: the errno code alone (never a path) says why. */
+const startFailure = (r: { rc: number; err: string }): string | undefined => (r.rc === 127 ? /\b(ENOENT|EACCES|ENOTDIR|ELOOP|EPERM)\b/.exec(r.err)?.[1] ?? "not started" : undefined);
+
 export interface OsUpdateResult {
   /** The report line, after "os: ". */
   line: string;
@@ -87,7 +95,7 @@ export const USER_NAME = /^[a-z_][a-z0-9_-]{0,31}$/;
 export async function osUpdateStep(x: Exec, host: string, cfg: OsUpdateConfig, o: { dryRun: boolean; platform: string; localHost: string }): Promise<OsUpdateResult | undefined> {
   if (!cfg.enabled || o.platform !== "darwin") return undefined;
   const log: string[] = [];
-  const done = (line: string, extra: Partial<OsUpdateResult> = {}): OsUpdateResult => ({ line, log, failed: [], flagged: false, ...extra });
+  const done = (line: string, extra: Partial<OsUpdateResult> = {}): OsUpdateResult => ({ line: shown(line, LINE_MAX), log, failed: [], flagged: false, ...extra });
   if (!HOST_NAME.test(host) || host.toLowerCase() !== o.localHost.toLowerCase()) return done(`host mismatch: ${shown(host, 40)} is not this host (${shown(o.localHost, 40)}); nothing done`, { flagged: true });
   const listed = await x(["softwareupdate", "-l"], { soft: true, timeoutMs: 120_000 });
   if (listed.rc !== 0) {
@@ -138,9 +146,10 @@ export async function osUpdateStep(x: Exec, host: string, cfg: OsUpdateConfig, o
       released = undefined;
       rc = await release();
     }
-    if (rc !== 0) lg(`  os update: WARNING ${cmd.join(" ")} undrain ${host} failed on stop (rc ${rc}); the mark stays until it is undrained or the host restarts`);
+    if (rc !== 0) lg(`  os update: WARNING ${shown(cmd.join(" "), 200)} undrain ${host} failed on stop (rc ${rc}); the mark stays until it is undrained or the host restarts`);
   });
   let res: OsUpdateResult | undefined;
+  let notStarted: string | undefined;
   try {
     const d = await x([...cmd, "drain", host, "--timeout", String(cfg.drainTimeoutS)], { soft: true, timeoutMs: (cfg.drainTimeoutS + 60) * 1000 });
     if (d.rc === 0 && d.out.includes(`DRAINED ${host}`)) {
@@ -149,11 +158,13 @@ export async function osUpdateStep(x: Exec, host: string, cfg: OsUpdateConfig, o
       res = done(`${label} pending, ${host} drained; the install is not available yet`);
     } else if (d.rc === 1) {
       const jobs = runningJobs(d.out);
-      log.push(`  os update: ${host} not drained in ${cfg.drainTimeoutS} s${jobs.length ? `: ${jobs.join(", ")}` : ""}`);
-      res = done(`${label} pending, host busy${jobs.length ? ` (${jobs.join(", ")})` : ""}: not installed`, { flagged: true });
+      log.push(`  os update: ${host} not drained in ${cfg.drainTimeoutS} s${jobs.length ? `: ${jobsText(jobs)}` : ""}`);
+      res = done(`${label} pending, host busy${jobs.length ? ` (${jobsText(jobs)})` : ""}: not installed`, { flagged: true });
     } else {
-      log.push(`  os update: ${cmd.join(" ")} drain exited ${d.rc}`);
-      res = done(`${label} pending, drain failed (rc ${d.rc})`, { failed: ["os:drain"] });
+      const why = startFailure(d);
+      notStarted = why;
+      log.push(`  os update: ${shown(cmd.join(" "), 200)} drain ${why ? `did not start (${why})` : `exited ${d.rc}`}`);
+      res = done(`${label} pending, drain ${why ? `did not start (${why})` : `failed (rc ${d.rc})`}`, { failed: ["os:drain"] });
     }
   } finally {
     if (!isStopping()) {
@@ -161,7 +172,7 @@ export async function osUpdateStep(x: Exec, host: string, cfg: OsUpdateConfig, o
       if (!(killed(rc) && isStopping())) {
         offStop();
         if (rc !== 0) {
-          log.push(`  os update: WARNING ${cmd.join(" ")} undrain ${host} exited ${rc}; the mark stays until it is undrained or the host restarts`);
+          log.push(`  os update: WARNING ${shown(cmd.join(" "), 200)} undrain ${host} exited ${rc}${notStarted ? " (the drain did not start, so no mark was set by this run)" : "; the mark stays until it is undrained or the host restarts"}`);
           if (res) res.failed.push("os:undrain");
         }
       }

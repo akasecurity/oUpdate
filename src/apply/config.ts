@@ -802,11 +802,12 @@ function drainSeconds(v: Obj, w: string): number {
   return n ?? OS_UPDATE_DEFAULTS.drainTimeoutS;
 }
 
-/** apply.osUpdate.drainCommand: an argv prefix whose first element is an absolute path (a scheduled job's PATH is not trusted), no empty or whitespace-only element. */
+/** apply.osUpdate.drainCommand: an argv prefix whose first element is an absolute path (a scheduled job's PATH is not trusted), no word with whitespace or a control character; [] is not set. */
 function drainCommand(v: Obj, w: string): string[] {
   const c = list(v, "drainCommand", w);
-  if (c === undefined) return [];
-  if (!c.length || !isAbsolute(c[0]!) || c.some((e) => /[\s]/.test(e))) throw new Error(`${w}.drainCommand must be a non-empty list of words with an absolute path first, no spaces`);
+  // [] is "not set", like the default.
+  if (c === undefined || !c.length) return [];
+  if (c.length > RESTART_ARGV_MAX || !isAbsolute(c[0]!) || c.some((e) => /[\s\x00-\x1f\x7f]/.test(e))) throw new Error(`${w}.drainCommand must be a list of at most ${RESTART_ARGV_MAX} words with an absolute path first, no spaces or control characters`);
   return c;
 }
 

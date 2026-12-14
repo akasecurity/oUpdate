@@ -224,6 +224,37 @@ describe("osUpdateStep", () => {
     const r = await run(BASE_OTHER, { ...CFG, drainCommand: ["/h.test/bin/drainer", "--flag"] });
     expect(r.calls.filter((c) => c.includes("drainer"))).toEqual(["/h.test/bin/drainer --flag drain hosta --timeout 600", "/h.test/bin/drainer --flag undrain hosta"]);
   });
+  test("20,000 running jobs give a short report: ten named, then 'and N more', the line under 600 characters", async () => {
+    // Fails on: jobsText and the LINE_MAX cut (osupdate.ts): a drain that listed 20,000 jobs produced a 300 KB report and log line.
+    const many = "still running on hosta: 20000\n" + Array.from({ length: 20_000 }, (_, i) => `  r${i}  build ${"x".repeat(60)}`).join("\n") + "\n";
+    const r = await run({ ...BASE, "/opt/example/fleet host drain": { rc: 1, out: many } });
+    expect(r.res!.line.length).toBeLessThanOrEqual(600);
+    expect(r.res!.line).toContain("and 19990 more");
+    expect(r.res!.line).toContain("r0 build");
+    expect(r.res!.line).not.toContain("r10 build");
+    for (const l of r.res!.log) expect(l.length).toBeLessThan(700);
+  });
+  test("a drain command that cannot start says why (the errno code only) and the undrain warning does not claim a mark", async () => {
+    // Fails on: startFailure and notStarted (osupdate.ts): a missing command read as "drain exited 127" and the warning implied a drain had happened.
+    const r = await run({ ...BASE, "/opt/example/fleet host drain": { rc: 127, out: "" }, "/opt/example/fleet host undrain": { rc: 127 } });
+    expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 pending, drain did not start (not started)");
+    const withCode = fake({ ...BASE });
+    const x: Exec = async (argv, o) => (argv.includes("drain") ? { rc: 127, out: "", err: "ENOENT: no such file or directory, posix_spawn '/secret/path/drainer'" } : withCode.x(argv, o));
+    const res = await osUpdateStep(x, "hosta", CFG, { dryRun: false, platform: "darwin", localHost: "hosta" });
+    expect(res?.line).toBe("macOS Example 27.2.1-24Z99 pending, drain did not start (ENOENT)");
+    expect(res?.line).not.toContain("secret");
+    expect(res?.log.join("\n")).not.toContain("secret");
+    expect(r.res?.log.join("\n")).toContain("the drain did not start, so no mark was set by this run");
+    expect(r.res?.log.join("\n")).not.toContain("the mark stays");
+  });
+  test("the host-name pattern alone refuses a host that equals the local name", async () => {
+    // Fails on: !HOST_NAME.test(host) (osupdate.ts): a host argument that looks like an option reached the drain command whenever the local name matched it.
+    for (const host of ["--timeout", "a b", "-x"]) {
+      const r = await run(BASE, CFG, { dryRun: false, platform: "darwin", localHost: host }, host);
+      expect(r.res?.line).toContain("host mismatch");
+      expect(r.calls).toEqual([]);
+    }
+  });
   test("no drain command configured: the update is named and nothing else runs", async () => {
     // Fails on: the drainCommand check in osUpdateStep (osupdate.ts): the step ran an empty argv.
     const r = await run(BASE, { ...CFG, drainCommand: [] });
@@ -339,7 +370,9 @@ describe("apply.osUpdate config", () => {
     // Fails on: drainCommand() in config.ts: a bare name (found on PATH), spaces in a word or an empty list reached the step.
     const parse = (c: unknown) => parseApplyConfig(JSON.stringify({ apply: { stateDir: "/state.test", osUpdate: { drainCommand: c } } }), "hosta");
     expect(parse(["/opt/example/fleet", "host"]).osUpdate.drainCommand).toEqual(["/opt/example/fleet", "host"]);
-    for (const bad of [[], ["drainer", "host"], ["/opt/example/fleet host"], ["/opt/x", "a b"], "/opt/x", [1]]) expect(() => parse(bad)).toThrow("drainCommand");
+    for (const bad of [["drainer", "host"], ["/opt/example/fleet host"], ["/opt/x", "a b"], ["/opt/x", "a\u0000b"], ["/opt/x", "a\u001b[31m"], ["/opt/x\n"], "/opt/x", [1], ["/opt/x", ...Array.from({ length: 64 }, () => "w")]]) expect(() => parse(bad)).toThrow("drainCommand");
+    expect(parse([]).osUpdate.drainCommand).toEqual([]);
+    expect(parse(["/opt/x", ...Array.from({ length: 63 }, () => "w")]).osUpdate.drainCommand).toHaveLength(64);
   });
   test("a given osUpdate keeps the other defaults, maxMinorOnly stays true", () => {
     // Fails on: the maxMinorOnly default in parseOsUpdate (config.ts): setting one key turned the major-version guard off.
