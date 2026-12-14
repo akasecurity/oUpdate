@@ -2,12 +2,13 @@
 // the "apply" object of oupdate's config file. Paths must be absolute. An unknown key or a wrong
 // type is an error, so a typo never silently turns a guard off.
 
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, posix } from "node:path";
 import { expandEnv } from "../env.ts";
 import type { Caps } from "./chunked.ts";
 import type { DeferredService } from "./waiter.ts";
 import type { LabelRestart } from "./kegs.ts";
 import type { AppBundle } from "./appbundle.ts";
+import { DEFAULT_COOLDOWN_DAYS, DEFAULT_MAX_BYTES, type ReleaseBinary } from "./releasebin.ts";
 import { RESTART_ARGV_MAX, type StaleOwner } from "./owner-waiter.ts";
 import { DEFAULT_CANARY_ORDER, DEFAULT_RISKY_KEEP_PREVIOUS, verifyPeers } from "./tailscale-sweep.ts";
 import { DEFAULT_STALE_IMAGE_DAYS, type ContainersConfig } from "./containers.ts";
@@ -195,6 +196,8 @@ export interface ApplyConfig {
    * release (see appbundle.ts). Each one is reviewed and upgraded in place; the old bundle is kept.
    */
   appBundles: AppBundle[];
+  /** Standalone vendor binaries installed outside brew (see releasebin.ts): the newest stable release, held unless the vendor's sha256 matches. */
+  releaseBinaries: ReleaseBinary[];
   /** A notify command: the notice text is passed as its last argument. [] is log-only by choice; absent is "not configured". */
   notify?: string[];
   reviewer?: ReviewerSpec;
@@ -252,7 +255,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "bun", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "cruftBackupPrefixes", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "claudePlugins", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "caps",
+  "caskExclude", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "claudePlugins", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
 
@@ -336,6 +339,58 @@ function appBundle(v: unknown, i: number): AppBundle {
   const restart = list(v, "restart", where, true);
   if (restart && !isAbsolute(restart[0]!)) throw new Error(`${where}.restart[0] must be an absolute path`);
   return { name, app, repo, asset, ...(restart ? { restart } : {}) };
+}
+
+const RB_KEYS = ["name", "source", "install", "sha256", "cooldownDays", "maxBytes"];
+
+function releaseBinary(v: unknown, i: number): ReleaseBinary {
+  const where = `apply.releaseBinaries[${i}]`;
+  if (!isObj(v)) throw new Error(`${where} must be an object`);
+  for (const k of Object.keys(v)) if (!RB_KEYS.includes(k)) throw new Error(`${where}: unknown key ${k}`);
+  if (v.name === undefined || v.source === undefined || v.install === undefined || v.sha256 === undefined) throw new Error(`${where}: name, source, install and sha256 are required`);
+  const name = str(v, "name", where);
+  if (!name || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) throw new Error(`${where}.name must be letters, digits, ".", "_" and "-"`);
+  const sw = `${where}.source`;
+  if (!isObj(v.source)) throw new Error(`${sw} must be an object`);
+  if (v.source.kind !== "github") throw new Error(`${sw}.kind must be github`);
+  for (const k of Object.keys(v.source)) if (!["kind", "repo", "asset"].includes(k)) throw new Error(`${sw}: unknown key ${k}`);
+  const repo = str(v.source, "repo", sw);
+  const asset = str(v.source, "asset", sw);
+  if (!repo || !asset) throw new Error(`${sw}: repo and asset are required`);
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw new Error(`${sw}.repo must be owner/name`);
+  try {
+    new RegExp(asset);
+  } catch {
+    throw new Error(`${sw}.asset must be a valid regular expression`);
+  }
+  const iw = `${where}.install`;
+  if (!isObj(v.install)) throw new Error(`${iw} must be an object`);
+  for (const k of Object.keys(v.install)) if (!["shape", "dir", "binary", "marker", "path"].includes(k)) throw new Error(`${iw}: unknown key ${k}`);
+  if (v.install.shape !== "versioned-dir") throw new Error(`${iw}.shape must be versioned-dir`);
+  if (v.install.path !== undefined) throw new Error(`${iw}: unknown key path`);
+  const dir = path(v.install, "dir", iw);
+  const binary = str(v.install, "binary", iw);
+  if (!dir || !binary) throw new Error(`${iw}: dir and binary are required`);
+  // A dir the lane writes beside: normalized (no "..", ".", "//" or trailing slash) and never the root.
+  if (dir === "/" || posix.normalize(dir) !== dir || dir.endsWith("/")) throw new Error(`${iw}.dir must be a normalized absolute path, not "/" (no "..", "." or "//" segments, no trailing slash)`);
+  if (binary.includes("/") || binary === "." || binary === ".." || binary.includes("\0")) throw new Error(`${iw}.binary must be a file name`);
+  if (v.install.marker !== undefined && v.install.marker !== "verified") throw new Error(`${iw}.marker must be verified`);
+  const shw = `${where}.sha256`;
+  if (!isObj(v.sha256)) throw new Error(`${shw} must be an object`);
+  for (const k of Object.keys(v.sha256)) if (k !== "source") throw new Error(`${shw}: unknown key ${k}`);
+  if (v.sha256.source !== "asset-digest") throw new Error(`${shw}.source must be asset-digest`);
+  const cd = v.cooldownDays;
+  if (cd !== undefined && (typeof cd !== "number" || !Number.isFinite(cd) || cd < 0)) throw new Error(`${where}.cooldownDays must be a number of days, 0 or more`);
+  const mb = v.maxBytes;
+  if (mb !== undefined && (typeof mb !== "number" || !Number.isSafeInteger(mb) || mb < 1)) throw new Error(`${where}.maxBytes must be a whole number of bytes, 1 or more`);
+  return {
+    name,
+    source: { kind: "github", repo, asset },
+    install: { shape: "versioned-dir", dir, binary, ...(v.install.marker ? { marker: "verified" as const } : {}) },
+    sha256: { source: "asset-digest" },
+    cooldownDays: (cd as number | undefined) ?? DEFAULT_COOLDOWN_DAYS,
+    maxBytes: (mb as number | undefined) ?? DEFAULT_MAX_BYTES,
+  };
 }
 
 const OWNER_KEYS = ["match", "command", "probe", "health", "restart", "healthWithinSec", "restartTimeoutSec"];
@@ -658,6 +713,10 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
   const jobRunners = list(a, "jobRunners", w);
   if (jobRunners?.some((r) => !/^[A-Za-z0-9._-]+$/.test(r))) throw new Error(`${w}.jobRunners must be command names (letters, digits, ".", "_" and "-")`);
   if (a.appBundles !== undefined && !Array.isArray(a.appBundles)) throw new Error(`${w}.appBundles must be an array`);
+  if (a.releaseBinaries !== undefined && !Array.isArray(a.releaseBinaries)) throw new Error(`${w}.releaseBinaries must be an array`);
+  const releaseBinaries = ((a.releaseBinaries as unknown[] | undefined) ?? []).map(releaseBinary);
+  for (const [i, rb] of releaseBinaries.entries()) if (releaseBinaries.findIndex((o) => o.name === rb.name) !== i) throw new Error(`${w}.releaseBinaries[${i}]: duplicate name ${rb.name}`);
+  for (const [i, rb] of releaseBinaries.entries()) if (releaseBinaries.findIndex((o) => o.install.dir.toLowerCase() === rb.install.dir.toLowerCase()) !== i) throw new Error(`${w}.releaseBinaries[${i}]: install.dir ${rb.install.dir} is already used by another entry (compared without case: a default macOS volume is case-insensitive)`);
   if (a.deferred !== undefined && !Array.isArray(a.deferred)) throw new Error(`${w}.deferred must be an array`);
   if (a.releaseChecks !== undefined && !Array.isArray(a.releaseChecks)) throw new Error(`${w}.releaseChecks must be an array`);
   const seenChecks = new Set<string>();
@@ -713,6 +772,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     ...(jobRunners ? { jobRunners } : {}),
     ...(a.staleOwners !== undefined ? { staleOwners: (a.staleOwners as unknown[]).map(staleOwner) } : {}),
     appBundles: ((a.appBundles as unknown[] | undefined) ?? []).map(appBundle),
+    releaseBinaries,
     notify: list(a, "notify", w),
     postUpgradeCheck,
     ...(sweep.releaseChecks ? { releaseChecks: sweep.releaseChecks } : {}),

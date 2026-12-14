@@ -1,0 +1,443 @@
+// The release-binary lane (apply.releaseBinaries, versioned-dir shape): every check passes before a version directory
+// appears, a failed check holds and writes nothing, and the old version is never touched. No network, no real files:
+// the env is an in-memory tree and the vendor's release list is a value.
+import { createHash } from "node:crypto";
+import { describe, expect, test } from "bun:test";
+import type { GhRelease } from "../../src/apply/appbundle.ts";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { TooBigError } from "../../src/apply/appbundle.ts";
+import { realBinEnv, releaseBinaryUpgrade, type BinEnv, type ReleaseBinary } from "../../src/apply/releasebin.ts";
+
+const DIR = "/home.test/.example-engine/bin";
+const REPO = "example-org/example-engine";
+/** The userinfo separator, built apart so no source line reads as an email address. */
+const AT = "@";
+const NOW = new Date("2026-12-13T12:00:00Z");
+const BYTES = "new engine bytes";
+const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+const url = (tag: string) => `https://github.com/${REPO}/releases/download/${tag}/example-engine-darwin-arm64`;
+
+const rb = (over: Partial<ReleaseBinary> = {}): ReleaseBinary => ({
+  name: "example-engine",
+  source: { kind: "github", repo: REPO, asset: "^example-engine-darwin-arm64$" },
+  install: { shape: "versioned-dir", dir: DIR, binary: "example-engine", marker: "verified" },
+  sha256: { source: "asset-digest" },
+  cooldownDays: 2,
+  maxBytes: 512 * 1024 * 1024,
+  ...over,
+});
+
+const release = (tag: string, o: { published?: string | null; assets?: { name: string; browser_download_url: string; digest?: string }[] } = {}): GhRelease & { published_at?: string } => ({
+  tag_name: tag,
+  prerelease: false,
+  draft: false,
+  ...(o.published === null ? {} : { published_at: o.published ?? "2026-12-01T00:00:00Z" }),
+  assets: o.assets ?? [{ name: "example-engine-darwin-arm64", browser_download_url: url(tag), digest: `sha256:${sha(BYTES)}` }],
+});
+
+/** An in-memory tree: files by path, directories as the prefixes of the files. */
+function world(o: { files?: Record<string, string>; releases?: (GhRelease & { published_at?: string })[]; payload?: Record<string, string>; failRename?: boolean; releasesThrow?: boolean } = {}) {
+  const files = new Map(Object.entries(o.files ?? { [`${DIR}/1.0.0/example-engine`]: "old bytes" }));
+  const events: string[] = [];
+  const modes = new Map<string, number>();
+  const claimed = new Set<string>();
+  const env: BinEnv = {
+    releases: async () => {
+      if (o.releasesThrow) throw new Error("offline");
+      return o.releases ?? [release("v1.1.0")];
+    },
+    download: async (u, dest) => {
+      events.push(`download ${u}`);
+      const bytes = (o.payload ?? { [url("v1.1.0")]: BYTES })[u];
+      if (bytes === undefined) throw new Error("HTTP 404");
+      files.set(dest, bytes);
+    },
+    sha256: async (f) => sha(files.get(f) ?? ""),
+    size: async (f) => (files.get(f) ?? "").length,
+    exists: async (p) => claimed.has(p) || files.has(p) || [...files.keys()].some((k) => k.startsWith(`${p}/`)),
+    listDir: async (d) => [...new Set([...files.keys()].filter((k) => k.startsWith(`${d}/`)).map((k) => k.slice(d.length + 1).split("/")[0]!))],
+    mkdir: async (p) => void events.push(`mkdir ${p}`),
+    claim: async (p) => {
+      if (claimed.has(p) || files.has(p) || [...files.keys()].some((k) => k.startsWith(`${p}/`))) return false;
+      claimed.add(p);
+      events.push(`claim ${p}`);
+      return true;
+    },
+    rename: async (from, to) => {
+      events.push(`rename ${from} ${to}`);
+      if (o.failRename) throw new Error("EXDEV");
+      claimed.delete(to);
+      for (const k of [...files.keys()]) if (k === from || k.startsWith(`${from}/`)) {
+        files.set(to + k.slice(from.length), files.get(k)!);
+        files.delete(k);
+      }
+    },
+    remove: async (p) => {
+      events.push(`remove ${p}`);
+      claimed.delete(p);
+      for (const k of [...files.keys()]) if (k === p || k.startsWith(`${p}/`)) files.delete(k);
+    },
+    writeText: async (p, t) => void files.set(p, t),
+    chmod: async (p, m) => void modes.set(p, m),
+  };
+  return { env, files, events, modes, claimed };
+}
+const run = (w: ReturnType<typeof world>, e: ReleaseBinary = rb(), o: { dryRun?: boolean } = {}) => releaseBinaryUpgrade(w.env, e, { dryRun: o.dryRun ?? false, now: NOW, stageId: "s1" });
+const stages = (w: ReturnType<typeof world>) => [...w.files.keys()].filter((k) => k.includes(".oupdate-"));
+
+describe("release-binary lane, versioned-dir", () => {
+  test("a newer stable release past its cooldown is installed beside the old one, with the marker and mode 755; the old version is untouched", async () => {
+    // Fails on: the install sequence in releaseBinaryUpgrade (releasebin.ts): no new version directory, no marker, or the old directory changed.
+    const w = world();
+    const r = await run(w);
+    expect(r.status).toBe("upgraded");
+    expect(w.files.get(`${DIR}/1.1.0/example-engine`)).toBe(BYTES);
+    expect(w.files.get(`${DIR}/1.1.0/example-engine.verified`)).toBe(`${sha(BYTES)} ${BYTES.length}\n`);
+    expect(w.files.get(`${DIR}/1.0.0/example-engine`)).toBe("old bytes");
+    expect(w.modes.get(`${DIR}/.oupdate-1.1.0.s1.tmp/example-engine`)).toBe(0o755);
+    expect(stages(w)).toEqual([]);
+    expect(r.note).toBe("example-engine 1.0.0 -> 1.1.0 installed beside the old version");
+  });
+  test("without the marker key no marker file is written", async () => {
+    // Fails on: the marker branch in releaseBinaryUpgrade (releasebin.ts): a marker was written for an entry that did not ask for one.
+    const w = world();
+    await run(w, rb({ install: { shape: "versioned-dir", dir: DIR, binary: "example-engine" } }));
+    expect(w.files.has(`${DIR}/1.1.0/example-engine`)).toBe(true);
+    expect(w.files.has(`${DIR}/1.1.0/example-engine.verified`)).toBe(false);
+  });
+  test("a release inside its cooldown is held with the reason, and nothing is downloaded", async () => {
+    // Fails on: the cooldown verdict in releaseBinaryUpgrade (releasebin.ts): a release one hour old was installed.
+    const w = world({ releases: [release("v1.1.0", { published: "2026-12-13T11:00:00Z" })] });
+    const r = await run(w);
+    expect(r.status).toBe("held");
+    expect(r.note).toBe("example-engine 1.1.0 held: 1.0 h old, cooldown 2 d");
+    expect(w.events).toEqual([]);
+  });
+  test("a release with no publish time is held: the age gate fails closed", async () => {
+    // Fails on: the published_at read in releaseBinaryUpgrade (releasebin.ts): an unknown time read as old enough.
+    const w = world({ releases: [release("v1.1.0", { published: null })] });
+    const r = await run(w);
+    expect(r.status).toBe("held");
+    expect(r.note).toBe("example-engine 1.1.0 held: publish time unknown");
+    expect(w.events).toEqual([]);
+  });
+  test("cooldownDays 0 turns the wait off", async () => {
+    // Fails on: the days value passed to cooldownVerdict in releaseBinaryUpgrade (releasebin.ts): a fixed default ignored the entry's setting.
+    const w = world({ releases: [release("v1.1.0", { published: "2026-12-13T11:59:00Z" })] });
+    expect((await run(w, rb({ cooldownDays: 0 }))).status).toBe("upgraded");
+  });
+  test("an asset with no published sha256 is held, never installed", async () => {
+    // Fails on: the digest requirement in releaseBinaryUpgrade (releasebin.ts): an unverified asset was downloaded and installed.
+    const w = world({ releases: [release("v1.1.0", { assets: [{ name: "example-engine-darwin-arm64", browser_download_url: url("v1.1.0") }] })] });
+    const r = await run(w);
+    expect(r.status).toBe("held");
+    expect(r.note).toBe("example-engine 1.1.0 held: the asset has no published sha256 digest");
+    expect(w.events).toEqual([]);
+  });
+  test("a digest that is not a sha256 is held", async () => {
+    // Fails on: the digest format check in releaseBinaryUpgrade (releasebin.ts): a md5 or truncated digest was compared and installed.
+    const w = world({ releases: [release("v1.1.0", { assets: [{ name: "example-engine-darwin-arm64", browser_download_url: url("v1.1.0"), digest: "md5:abc" }] })] });
+    expect((await run(w)).status).toBe("held");
+    expect(w.events).toEqual([]);
+  });
+  test("a downloaded file whose sha256 differs from the vendor's is held, the stage is removed and no version directory appears", async () => {
+    // Fails on: the sha256 compare in releaseBinaryUpgrade (releasebin.ts): bytes that do not match the published digest were installed.
+    const w = world({ payload: { [url("v1.1.0")]: "tampered bytes" } });
+    const r = await run(w);
+    expect(r.status).toBe("held");
+    expect(r.note).toBe(`example-engine 1.1.0 held: sha256 ${sha("tampered bytes")} is not the vendor's ${sha(BYTES)}`);
+    expect(w.files.has(`${DIR}/1.1.0/example-engine`)).toBe(false);
+    expect(stages(w)).toEqual([]);
+  });
+  test.each([
+    ["no asset matches", []],
+    ["two assets match", [{ name: "example-engine-darwin-arm64", browser_download_url: url("v1.1.0"), digest: `sha256:${sha(BYTES)}` }, { name: "example-engine-darwin-arm64", browser_download_url: url("v1.1.0"), digest: `sha256:${sha(BYTES)}` }]],
+  ])("%s: held, nothing downloaded", async (_what, assets) => {
+    // Fails on: the exactly-one-asset rule in releaseBinaryUpgrade (releasebin.ts): the first of several, or none, was taken.
+    const w = world({ releases: [release("v1.1.0", { assets })] });
+    const r = await run(w);
+    expect(r.status).toBe("held");
+    expect(r.note).toContain("assets match the pattern, exactly one is required");
+    expect(w.events).toEqual([]);
+  });
+  test("a download url off the project's release path is held", async () => {
+    // Fails on: the url prefix check in releaseBinaryUpgrade (releasebin.ts): an asset pointing at another host was fetched.
+    const bad = { name: "example-engine-darwin-arm64", browser_download_url: "https://evil.example/x", digest: `sha256:${sha(BYTES)}` };
+    const w = world({ releases: [release("v1.1.0", { assets: [bad] })] });
+    const r = await run(w);
+    expect(r.status).toBe("held");
+    expect(r.note).toContain("download url is not on the project's release path");
+    expect(w.events).toEqual([]);
+  });
+  test.each([
+    ["dot segments to another repo", `https://github.com/${REPO}/releases/download/../../../../attacker/repo/releases/download/v1.1.0/e`],
+    ["userinfo", `https://x${AT}github.com/${REPO}/releases/download/v1.1.0/e`],
+    ["http", `http://github.com/${REPO}/releases/download/v1.1.0/e`],
+    ["a port", `https://github.com:444/${REPO}/releases/download/v1.1.0/e`],
+    ["another host", `https://evil.example/${REPO}/releases/download/v1.1.0/e`],
+    ["another repo", "https://github.com/other-org/other/releases/download/v1.1.0/e"],
+  ])("a download url with %s is held, nothing downloaded", async (_what, bad) => {
+    // Fails on: the onReleasePath call in releaseBinaryUpgrade (releasebin.ts): a string prefix test fetched a url that resolves to another repository.
+    const a = { name: "example-engine-darwin-arm64", browser_download_url: bad, digest: `sha256:${sha(BYTES)}` };
+    const w = world({ releases: [release("v1.1.0", { assets: [a] })] });
+    const r = await run(w);
+    expect(r.status).toBe("held");
+    expect(r.note).toContain("download url is not on the project's release path");
+    expect(w.events).toEqual([]);
+  });
+  test.each([
+    ["a release without assets", { ...release("v1.1.0"), assets: undefined }],
+    ["an asset without a url", release("v1.1.0", { assets: [{ name: "example-engine-darwin-arm64", digest: `sha256:${sha(BYTES)}` } as never] })],
+    ["an asset that is null", release("v1.1.0", { assets: [null as never, { name: "example-engine-darwin-arm64", digest: `sha256:${sha(BYTES)}` } as never] })],
+    ["a numeric digest", release("v1.1.0", { assets: [{ name: "example-engine-darwin-arm64", browser_download_url: url("v1.1.0"), digest: 5 as never }] })],
+  ])("malformed release data (%s) is a held entry with a reason, never a throw", async (_what, rel) => {
+    // Fails on: the shape checks on assets, asset url and digest in releaseBinaryUpgrade (releasebin.ts): a TypeError escaped the lane and skipped the entries after it.
+    const w = world({ releases: [rel as never] });
+    const r = await run(w);
+    expect(r.status).toBe("held");
+    expect(r.note).toMatch(/^example-engine 1\.1\.0 held: .+/);
+    expect(w.events).toEqual([]);
+  });
+  test("a release list with a null or tagless entry skips it and still reads the others", async () => {
+    // Fails on: the entry filter before latestStable in releaseBinaryUpgrade (releasebin.ts): a null entry threw.
+    const w = world({ releases: [null as never, { assets: [] } as never, release("v1.1.0")] });
+    expect((await run(w)).status).toBe("upgraded");
+  });
+  test("a release list that is not a list is failed", async () => {
+    // Fails on: the Array.isArray check in releaseBinaryUpgrade (releasebin.ts): the error escaped the lane.
+    const w = world({ releases: {} as never });
+    expect((await run(w)).status).toBe("failed");
+  });
+  test("a version directory of the release's version that has no binary is held and never overwritten", async () => {
+    // Fails on: the exists check before the download in releaseBinaryUpgrade (releasebin.ts): an existing version directory was replaced.
+    const w = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [`${DIR}/1.1.0/notes.txt`]: "unfinished" } });
+    const r = await run(w);
+    expect(r.status).toBe("held");
+    expect(r.note).toBe("example-engine 1.1.0 held: the version directory is present without the binary");
+    expect(w.files.get(`${DIR}/1.1.0/notes.txt`)).toBe("unfinished");
+    expect(w.events.filter((e) => e.startsWith("download") || e.startsWith("rename"))).toEqual([]);
+  });
+  test("a release whose version is already installed with its binary is current: its directory is never fetched again", async () => {
+    // Fails on: the installed-version read in releaseBinaryUpgrade (releasebin.ts): the newest directory was not counted and the version was downloaded over it.
+    const w = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [`${DIR}/1.1.0/example-engine`]: "already here" } });
+    expect((await run(w)).status).toBe("current");
+    expect(w.events).toEqual([]);
+    expect(w.files.get(`${DIR}/1.1.0/example-engine`)).toBe("already here");
+  });
+  test("a version directory that appears during the download is not overwritten and the stage is removed", async () => {
+    // Fails on: the exists re-check before the rename in releaseBinaryUpgrade (releasebin.ts): a directory another run made was replaced.
+    const w = world();
+    const download = w.env.download;
+    w.env.download = async (u, d) => {
+      await download(u, d);
+      w.files.set(`${DIR}/1.1.0/example-engine`, "someone else");
+    };
+    const r = await run(w);
+    expect(r.status).toBe("held");
+    expect(r.note).toBe("example-engine 1.1.0 held: the version directory appeared during the install");
+    expect(w.files.get(`${DIR}/1.1.0/example-engine`)).toBe("someone else");
+    expect(stages(w)).toEqual([]);
+  });
+  test("a dry run reads the release list only: nothing downloaded, nothing written", async () => {
+    // Fails on: the dryRun return in releaseBinaryUpgrade (releasebin.ts): a dry run downloaded and installed.
+    const w = world();
+    const r = await run(w, rb(), { dryRun: true });
+    expect(r.status).toBe("dry-run");
+    expect(r.note).toBe("example-engine: would install 1.1.0 beside 1.0.0");
+    expect(w.events).toEqual([]);
+  });
+  test("nothing newer is current; nothing installed is current and nothing is fetched into the directory", async () => {
+    // Fails on: the newer() test and the installed-version read in releaseBinaryUpgrade (releasebin.ts): an equal or older release, or an empty directory, was installed.
+    expect((await run(world({ releases: [release("v1.0.0")] }))).status).toBe("current");
+    const none = world({ files: {} });
+    const r = await run(none);
+    expect(r.status).toBe("current");
+    expect(none.events).toEqual([]);
+  });
+  test("a release older than the installed version is never installed: no downgrade", async () => {
+    // Fails on: the newer(latest, installed) test in releaseBinaryUpgrade (releasebin.ts): any release different from the installed one was installed, so 1.2.0 went back to 1.1.0.
+    const w = world({ files: { [`${DIR}/1.2.0/example-engine`]: "newest" }, releases: [release("v1.1.0")] });
+    const r = await run(w);
+    expect(r.status).toBe("current");
+    expect(w.events).toEqual([]);
+    expect(w.files.has(`${DIR}/1.1.0/example-engine`)).toBe(false);
+  });
+  test.each([
+    ["the highest first", [`${DIR}/1.2.0/example-engine`, `${DIR}/1.0.0/example-engine`]],
+    ["the highest last", [`${DIR}/1.0.0/example-engine`, `${DIR}/1.2.0/example-engine`]],
+  ])("the highest installed version is the one compared, whatever the listing order (%s)", async (_what, paths) => {
+    // Fails on: the highest-version pick in the installed-version loop of releaseBinaryUpgrade (releasebin.ts): the first or the last directory listed was compared, so 1.1.5 was installed over 1.2.0 (or 1.2.1 was missed).
+    const files = Object.fromEntries(paths.map((p) => [p, "bytes"]));
+    const w = world({ files, releases: [release("v1.1.5")] });
+    expect((await run(w)).status).toBe("current");
+    expect(w.events).toEqual([]);
+    const w2 = world({ files, releases: [release("v1.2.1")], payload: { [url("v1.2.1")]: BYTES } });
+    const r2 = await run(w2);
+    expect(r2.status).toBe("upgraded");
+    expect(r2.note).toBe("example-engine 1.2.0 -> 1.2.1 installed beside the old version");
+  });
+  test("a prerelease and a draft are ignored", async () => {
+    // Fails on: latestStable in releaseBinaryUpgrade (releasebin.ts): a prerelease newer than the stable one was installed.
+    const pre = { ...release("v2.0.0"), prerelease: true };
+    expect((await run(world({ releases: [pre, { ...release("v2.0.1"), draft: true }, release("v1.0.0")] }))).status).toBe("current");
+  });
+  test("a rename that fails is failed, the stage is removed and no version directory appears", async () => {
+    // Fails on: the catch around the install in releaseBinaryUpgrade (releasebin.ts): the stage stayed behind or the error escaped the lane.
+    const w = world({ failRename: true });
+    const r = await run(w);
+    expect(r.status).toBe("failed");
+    expect(r.note).toBe("example-engine 1.1.0 failed: EXDEV");
+    expect(w.files.has(`${DIR}/1.1.0/example-engine`)).toBe(false);
+    expect(stages(w)).toEqual([]);
+  });
+  test("a release list that cannot be read is failed, not held", async () => {
+    // Fails on: the catch around the release read in releaseBinaryUpgrade (releasebin.ts): the error escaped the lane.
+    const r = await run(world({ releasesThrow: true }));
+    expect(r.status).toBe("failed");
+    expect(r.note).toBe("example-engine: the release list could not be read: offline");
+  });
+  test("a stage left by an earlier run is neither reused nor merged: this run stages under its own name", async () => {
+    // Fails on: the per-run stage name in releaseBinaryUpgrade (releasebin.ts): a fixed name reused a leftover (or a concurrent run's) stage and merged its files.
+    const w = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [`${DIR}/.oupdate-1.1.0.s0.tmp/stale`]: "leftover" } });
+    await run(w);
+    expect(w.files.has(`${DIR}/1.1.0/stale`)).toBe(false);
+    expect(w.files.get(`${DIR}/1.1.0/example-engine`)).toBe(BYTES);
+    expect(w.files.get(`${DIR}/.oupdate-1.1.0.s0.tmp/stale`)).toBe("leftover");
+  });
+  test("two runs with no stageId get different stage names", async () => {
+    // Fails on: the random default of stageId in releaseBinaryUpgrade (releasebin.ts): every run staged under one name.
+    const names = new Set<string>();
+    for (let i = 0; i < 2; i++) {
+      const w = world();
+      await releaseBinaryUpgrade(w.env, rb(), { dryRun: false, now: NOW });
+      for (const e of w.events) if (e.startsWith("mkdir ")) names.add(e);
+    }
+    expect(names.size).toBe(2);
+  });
+  test("the version directory is made by the atomic claim just before the rename, and the rename follows it", async () => {
+    // Fails on: the claim before the rename in releaseBinaryUpgrade (releasebin.ts): the rename ran without claiming, so it could replace a directory made after the last exists check.
+    const w = world();
+    await run(w);
+    const claim = w.events.indexOf(`claim ${DIR}/1.1.0`);
+    expect(claim).toBeGreaterThan(-1);
+    expect(w.events[claim + 1]).toBe(`rename ${DIR}/.oupdate-1.1.0.s1.tmp ${DIR}/1.1.0`);
+  });
+  test("a failed rename after the claim removes the claimed empty directory", async () => {
+    // Fails on: the claimed cleanup in the catch of releaseBinaryUpgrade (releasebin.ts): an empty version directory was left, so every later run held on it.
+    const w = world({ failRename: true });
+    await run(w);
+    expect(w.claimed.size).toBe(0);
+  });
+  test("a file whose size differs from the one the release lists is held, nothing installed", async () => {
+    // Fails on: the size compare in releaseBinaryUpgrade (releasebin.ts): bytes of another length than the API's asset.size were installed.
+    const a = { name: "example-engine-darwin-arm64", browser_download_url: url("v1.1.0"), digest: `sha256:${sha(BYTES)}`, size: BYTES.length + 1 };
+    const w = world({ releases: [release("v1.1.0", { assets: [a] })] });
+    const r = await run(w);
+    expect(r.status).toBe("held");
+    expect(r.note).toBe(`example-engine 1.1.0 held: the file is ${BYTES.length} bytes, the release lists ${BYTES.length + 1}`);
+    expect(w.files.has(`${DIR}/1.1.0/example-engine`)).toBe(false);
+    expect(stages(w)).toEqual([]);
+  });
+  test("a matching listed size installs", async () => {
+    // Fails on: the size compare in releaseBinaryUpgrade (releasebin.ts): an equal size was held.
+    const a = { name: "example-engine-darwin-arm64", browser_download_url: url("v1.1.0"), digest: `sha256:${sha(BYTES)}`, size: BYTES.length };
+    expect((await run(world({ releases: [release("v1.1.0", { assets: [a] })] }))).status).toBe("upgraded");
+  });
+  test.each([["a string", "5"], ["null", null], ["negative", -1], ["NaN", Number.NaN]])("an asset whose listed size is %s is held, nothing downloaded", async (_what, size) => {
+    // Fails on: the listed-size type check in releaseBinaryUpgrade (releasebin.ts): a non-number size skipped both the cap and the size compare.
+    const a = { name: "example-engine-darwin-arm64", browser_download_url: url("v1.1.0"), digest: `sha256:${sha(BYTES)}`, size } as never;
+    const w = world({ releases: [release("v1.1.0", { assets: [a] })] });
+    const r = await run(w);
+    expect(r.status).toBe("held");
+    expect(r.note).toBe("example-engine 1.1.0 held: the asset's listed size is not a number");
+    expect(w.events).toEqual([]);
+  });
+  test("an asset listed over the byte cap is held before any download", async () => {
+    // Fails on: the listed-size cap check in releaseBinaryUpgrade (releasebin.ts): a 2 GB asset was downloaded.
+    const a = { name: "example-engine-darwin-arm64", browser_download_url: url("v1.1.0"), digest: `sha256:${sha(BYTES)}`, size: 101 };
+    const w = world({ releases: [release("v1.1.0", { assets: [a] })] });
+    const r = await run(w, rb({ maxBytes: 100 }));
+    expect(r.status).toBe("held");
+    expect(r.note).toBe("example-engine 1.1.0 held: the asset is 101 bytes, over the 100 byte cap");
+    expect(w.events).toEqual([]);
+  });
+  test("a download that outgrows the cap (TooBigError) is held, the stage removed; a file over the cap with no listed size is held too", async () => {
+    // Fails on: the TooBigError catch and the written-size cap check in releaseBinaryUpgrade (releasebin.ts): an over-cap file was installed or the run failed instead of holding.
+    const w = world();
+    w.env.download = async () => { throw new TooBigError(5); };
+    const r = await run(w, rb({ maxBytes: 5 }));
+    expect(r.status).toBe("held");
+    expect(r.note).toBe("example-engine 1.1.0 held: the download is larger than the 5 byte cap");
+    expect(stages(w)).toEqual([]);
+    const w2 = world();
+    const r2 = await run(w2, rb({ maxBytes: BYTES.length - 1 }));
+    expect(r2.status).toBe("held");
+    expect(r2.note).toBe(`example-engine 1.1.0 held: the file is ${BYTES.length} bytes, over the ${BYTES.length - 1} byte cap`);
+    expect(stages(w2)).toEqual([]);
+  });
+});
+
+describe("the real download path with the byte cap", () => {
+  test("through realBinEnv against a local http server: a body over maxBytes is held (TooBigError), nothing is installed and the stage is removed", async () => {
+    // Fails on: the maxBytes forwarding in realBinEnv.download (releasebin.ts): the cap was dropped and the whole body was written and installed.
+    const big = "x".repeat(5000);
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(new ReadableStream({ start(c) { for (let i = 0; i < 5; i++) c.enqueue(new TextEncoder().encode(big.slice(0, 1000))); c.close(); } })) });
+    const root = mkdtempSync(join(tmpdir(), "oupdate-cap-"));
+    try {
+      const dir = join(root, "bin");
+      mkdirSync(join(dir, "1.0.0"), { recursive: true });
+      await realBinEnv.writeText(join(dir, "1.0.0", "example-engine"), "old");
+      const env: BinEnv = {
+        ...realBinEnv,
+        releases: async () => [release("v1.1.0", { assets: [{ name: "example-engine-darwin-arm64", browser_download_url: url("v1.1.0"), digest: `sha256:${sha(big)}` }] })],
+        // The release url must be the project's own; the bytes come from the local server through the real download.
+        download: (_u, dest, max) => realBinEnv.download(`http://127.0.0.1:${server.port}/asset`, dest, max),
+      };
+      const r = await releaseBinaryUpgrade(env, rb({ install: { shape: "versioned-dir", dir, binary: "example-engine" }, maxBytes: 3000 }), { dryRun: false, now: NOW, stageId: "s1" });
+      expect(r.status).toBe("held");
+      expect(r.note).toBe("example-engine 1.1.0 held: the download is larger than the 3000 byte cap");
+      expect(existsSync(join(dir, "1.1.0"))).toBe(false);
+      expect(existsSync(join(dir, ".oupdate-1.1.0.s1.tmp"))).toBe(false);
+      // The same server with a cap that fits installs it: the cap, not the transport, was the difference.
+      const ok = await releaseBinaryUpgrade(env, rb({ install: { shape: "versioned-dir", dir, binary: "example-engine" }, maxBytes: 5000 }), { dryRun: false, now: NOW, stageId: "s2" });
+      expect(ok.status).toBe("upgraded");
+      expect(readFileSync(join(dir, "1.1.0", "example-engine"), "utf8")).toBe(big);
+    } finally {
+      server.stop(true);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("the real file operations", () => {
+  test("listDir, size, chmod, rename, writeText and remove work on a real directory; a missing directory lists nothing", async () => {
+    // Fails on: realBinEnv (releasebin.ts): an operation did nothing, or a missing directory threw instead of listing nothing.
+    const root = mkdtempSync(join(tmpdir(), "oupdate-bin-"));
+    try {
+      expect(await realBinEnv.listDir(join(root, "absent"))).toEqual([]);
+      mkdirSync(join(root, "a"));
+      await realBinEnv.writeText(join(root, "a", "f"), "12345");
+      expect(await realBinEnv.size(join(root, "a", "f"))).toBe(5);
+      await realBinEnv.chmod(join(root, "a", "f"), 0o755);
+      expect(statSync(join(root, "a", "f")).mode & 0o777).toBe(0o755);
+      await realBinEnv.rename(join(root, "a"), join(root, "b"));
+      expect(await realBinEnv.listDir(root)).toEqual(["b"]);
+      expect(readFileSync(join(root, "b", "f"), "utf8")).toBe("12345");
+      expect(await realBinEnv.sha256(join(root, "b", "f"))).toBe(sha("12345"));
+      expect(await realBinEnv.claim(join(root, "b"))).toBe(false);
+      expect(await realBinEnv.claim(join(root, "c"))).toBe(true);
+      expect(await realBinEnv.claim(join(root, "c"))).toBe(false);
+      // A rename onto the empty directory this run claimed replaces it; onto a non-empty one it fails.
+      await realBinEnv.rename(join(root, "b"), join(root, "c"));
+      expect(readFileSync(join(root, "c", "f"), "utf8")).toBe("12345");
+      await realBinEnv.remove(join(root, "c"));
+      await realBinEnv.remove(join(root, "c"));
+      expect(existsSync(join(root, "c"))).toBe(false);
+      await realBinEnv.mkdir(join(root, "b"));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
