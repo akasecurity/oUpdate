@@ -104,14 +104,19 @@ export async function releaseBinaryUpgrade(env: BinEnv, rb: ReleaseBinary, o: { 
     return { status, note, log };
   };
   // Leftovers of a killed run, removed under the lane lock (the caller holds it for a real run): a stage this lane made more than a day
-  // ago, and an empty version directory (the claim of a run killed before its rename) more than an hour old. Nothing else is touched.
+  // ago, and an empty version directory (the claim of a run killed before its rename) more than an hour old, and a stage marker file a run killed after its
+  // rename left beside an installed binary. Nothing else is touched.
   if (!o.dryRun) {
     for (const d of await env.listDir(dir)) {
       try {
         if (STAGE_DIR.test(d) && (await env.exists(join(dir, d, STAGE_MARK))) && o.now.getTime() - (await env.mtimeMs(join(dir, d))) > STALE_STAGE_MS) {
           await env.remove(join(dir, d));
           log.push(`  ${rb.name}: removed the stage ${d} a killed run left (older than 1 day)`);
-        } else if (VERSION_DIR.test(d) && o.now.getTime() - (await env.mtimeMs(join(dir, d))) > STALE_EMPTY_VERSION_MS && (await env.isRealDir(join(dir, d)))) {
+        } else if (VERSION_DIR.test(d) && (await env.isRealDir(join(dir, d))) && (await env.exists(join(dir, d, binary))) && (await env.exists(join(dir, d, STAGE_MARK)))) {
+          // A kill between the rename and the marker removal leaves one harmless file beside the binary; this is its only cleanup.
+          await env.unlink(join(dir, d, STAGE_MARK));
+          log.push(`  ${rb.name}: removed the stage marker a killed run left in ${d}`);
+        } else if (VERSION_DIR.test(d) && (await env.isRealDir(join(dir, d))) && o.now.getTime() - (await env.mtimeMs(join(dir, d))) > STALE_EMPTY_VERSION_MS) {
           // A symlink named like a version is not ours to empty: readdir and unlink would act on its target. Empty means nothing in it but Finder's .DS_Store side file; anything else (the binary included) is someone's and keeps the directory.
           const inside = await env.listDir(join(dir, d));
           if (inside.every((n) => n === ".DS_Store")) {
@@ -137,7 +142,7 @@ export async function releaseBinaryUpgrade(env: BinEnv, rb: ReleaseBinary, o: { 
   }
   if (!Array.isArray(rels)) return done("failed", `${rb.name}: the release list is not a list`);
   // A malformed entry (not an object, no tag, no assets) is skipped or held below, never a throw that ends the lane.
-  const latest = latestStable(rels.filter((r) => !!r && typeof r === "object" && typeof r.tag_name === "string"));
+  const latest = latestStable(rels);
   if (!latest || !newer(latest.tag_name, installed)) return done("current", "", `${rb.name} ${installed}: up to date`);
   const version = latest.tag_name.replace(/^v/, "");
   const held = (why: string) => done("held", `${rb.name} ${version} held: ${why}`);

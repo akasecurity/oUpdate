@@ -117,11 +117,11 @@ export function onReleasePath(raw: unknown, repo: string): boolean {
   return u.pathname.startsWith(prefix) && u.pathname.length > prefix.length && !u.search && !u.hash;
 }
 
-/** The newest stable release: not a draft or prerelease, tag exactly vX.Y.Z. */
+/** The newest stable release: not a draft or prerelease, tag a string exactly vX.Y.Z (an array tag would stringify to one and then throw in newer()). */
 export function latestStable(rels: GhRelease[]): GhRelease | undefined {
   let best: GhRelease | undefined;
   for (const r of rels) {
-    if (r.draft || r.prerelease || !STABLE_TAG.test(r.tag_name)) continue;
+    if (!r || typeof r !== "object" || r.draft || r.prerelease || typeof r.tag_name !== "string" || !STABLE_TAG.test(r.tag_name)) continue;
     if (!best || newer(r.tag_name, best.tag_name)) best = r;
   }
   return best;

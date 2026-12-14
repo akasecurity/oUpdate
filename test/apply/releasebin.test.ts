@@ -426,6 +426,43 @@ describe("leftovers of a killed run", () => {
     expect(r2.status).toBe("held");
     expect(young.events.filter((e) => e.startsWith("rmdir"))).toEqual([]);
   });
+  test("a dangling symlink named like a version is not an error: the real-directory test runs before the stat that follows links", async () => {
+    // Fails on: the order of the version-sweep condition (releasebin.ts): mtimeMs (stat follows links) ran first and logged "could not clean up" ENOENT on every run.
+    const w = world({ emptyDirs: { [`${DIR}/1.1.0`]: 2 * H } });
+    w.env.mtimeMs = async (p) => {
+      if (p === `${DIR}/1.1.0`) throw new Error("ENOENT: dangling link");
+      return NOW.getTime();
+    };
+    w.env.isRealDir = async (p) => p !== `${DIR}/1.1.0`;
+    const r = await run(w);
+    expect(r.log.join("\n")).not.toContain("could not clean up");
+    expect(w.events.filter((e) => e.startsWith("rmdir") || e.startsWith("unlink"))).toEqual([]);
+  });
+  test("a stage marker left inside an installed version directory is removed with the binary kept", async () => {
+    // Fails on: the leftover-marker removal in the sweep (releasebin.ts): a kill between the rename and the marker removal left the file forever.
+    const w = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [`${DIR}/1.0.0/.oupdate-stage`]: "run1\n" }, releases: [] });
+    const r = await run(w);
+    expect(w.files.has(`${DIR}/1.0.0/.oupdate-stage`)).toBe(false);
+    expect(w.files.get(`${DIR}/1.0.0/example-engine`)).toBe("old");
+    expect(r.log).toContain("  example-engine: removed the stage marker a killed run left in 1.0.0");
+  });
+  test("a marker is removed only from a real version directory that holds the binary", async () => {
+    // Fails on: the isRealDir and binary conditions of the marker removal (releasebin.ts): a marker in a symlinked directory (someone else's file) or beside no binary was deleted.
+    const link = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [`${DIR}/1.0.0/.oupdate-stage`]: "r\n" }, releases: [] });
+    link.env.isRealDir = async () => false;
+    await run(link);
+    expect(link.files.has(`${DIR}/1.0.0/.oupdate-stage`)).toBe(true);
+    const bare = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [`${DIR}/1.1.0/.oupdate-stage`]: "r\n" }, releases: [] });
+    await run(bare);
+    expect(bare.files.has(`${DIR}/1.1.0/.oupdate-stage`)).toBe(true);
+  });
+  test("a young stage holding the binary and its marker keeps the marker: only a version directory is cleaned", async () => {
+    // Fails on: the VERSION_DIR test of the marker removal (releasebin.ts): a live run's stage lost its marker, and an unmarked stage stays forever.
+    const stage = `${DIR}/.oupdate-1.1.0.live.tmp`;
+    const w = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [`${stage}/example-engine`]: "new", [`${stage}/.oupdate-stage`]: "r\n" }, releases: [] });
+    await run(w);
+    expect(w.files.has(`${stage}/.oupdate-stage`)).toBe(true);
+  });
   test("a version directory that holds anything without the binary is never removed, however old", async () => {
     // Fails on: the emptiness check and the non-recursive rmdir in the version sweep (releasebin.ts): someone's files in <dir>/<version> were deleted.
     const w = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [`${DIR}/1.1.0/notes.txt`]: "mine" }, ages: { [`${DIR}/1.1.0`]: 99 * 24 * H } });
@@ -639,6 +676,22 @@ describe("the version sweep on a real directory", () => {
       expect(r.log.join("\n")).not.toContain("1.1.0");
       expect(existsSync(join(target, ".DS_Store"))).toBe(true);
       expect(lstatSync(join(dir, "1.1.0")).isSymbolicLink()).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  test("a marker that is a directory is left with its contents: the sweep says it could not clean up", async () => {
+    // Fails on: unlink (not remove) for the marker in the version sweep (releasebin.ts): remove is recursive and deleted a directory named like the marker with the user's file in it.
+    const root = mkdtempSync(join(tmpdir(), "oupdate-mdir-"));
+    try {
+      const dir = join(root, "bin");
+      mkdirSync(join(dir, "1.0.0", ".oupdate-stage"), { recursive: true });
+      await realBinEnv.writeText(join(dir, "1.0.0", "example-engine"), "old");
+      await realBinEnv.writeText(join(dir, "1.0.0", ".oupdate-stage", "mine.txt"), "keep");
+      const env: BinEnv = { ...realBinEnv, releases: async () => [release("v1.0.0")] };
+      const r = await releaseBinaryUpgrade(env, rb({ install: { shape: "versioned-dir", dir, binary: "example-engine" } }), { dryRun: false, now: new Date() });
+      expect(readFileSync(join(dir, "1.0.0", ".oupdate-stage", "mine.txt"), "utf8")).toBe("keep");
+      expect(r.log.join("\n")).toContain("could not clean up 1.0.0");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

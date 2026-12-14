@@ -34,10 +34,11 @@ const LSOF_NONE = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nlaunchd 1 roo
 /** lsof's header alone: no process listed, so not a complete scan. */
 const LSOF_HEADER = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n";
 
-async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string; health?: NonNullable<Reviewer["health"]>; binEnv?: BinEnv; ownerLock?: { take(path: string): Promise<boolean>; release(path: string): Promise<void> } } = {}) {
+type HostExec = ReturnType<typeof fakeHost>["exec"];
+async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string; health?: NonNullable<Reviewer["health"]>; binEnv?: BinEnv; wrapExec?: (e: HostExec) => HostExec; ownerLock?: { take(path: string): Promise<boolean>; release(path: string): Promise<void> } } = {}) {
   const h = fakeHost(script);
   const tb = o.tb ?? fakeTypeB(0);
-  const res = await applyHost(testConfig(o.cfg), h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, ...(o.binEnv ? { binEnv: o.binEnv } : {}), ownerLock: o.ownerLock ?? { take: async () => true, release: async () => {} }, now: new Date(2026, 9, 22, 7, 0) });
+  const res = await applyHost(testConfig(o.cfg), o.wrapExec ? o.wrapExec(h.exec) : h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, ...(o.binEnv ? { binEnv: o.binEnv } : {}), ownerLock: o.ownerLock ?? { take: async () => true, release: async () => {} }, now: new Date(2026, 9, 22, 7, 0) });
   const text = [...res.log, ...res.summary].join("\n");
   return { ...res, ...h, tb, text, brew: brewLine(res.summary), npm: npmLine(res.summary) };
 }
@@ -1754,6 +1755,19 @@ describe("app bundles", () => {
     expect(r.brew).toContain("app:exampleapp");
     expect(r.rc).toBe(1);
   });
+  test("an entry that throws is FAILED app:<name> and the entries after it still run", async () => {
+    // Fails on: the catch around appBundleUpgrade in appBundlesSection (run-brew.ts): one throw ended the step and the run.
+    const second = { ...APP, name: "exampletwo", app: "/Applications/Two.app" };
+    const wrapExec = (e: HostExec): HostExec => async (argv, o) => {
+      if (argv.join(" ").includes("/Applications/Example.app")) throw new Error("EACCES: plist");
+      return e(argv, o);
+    };
+    const r = await run(BREW, { cfg: { appBundles: [APP, second] }, appNet: net(async () => { throw new Error("offline"); }), wrapExec });
+    expect(r.brew).toContain("app:exampleapp");
+    expect(r.brew).toContain("app:exampletwo");
+    expect(r.text).toContain("exampleapp: failed: EACCES: plist");
+    expect(r.rc).toBe(1);
+  });
 });
 
 describe("release binaries", () => {
@@ -1846,6 +1860,8 @@ describe("release binaries", () => {
     const binEnv: BinEnv = { ...base, listDir: async (d) => { if (first) { first = false; throw new Error("EACCES"); } return base.listDir(d); }, exists: async (p) => p.endsWith("/1.0.0/example-engine") };
     const r = await run(BREW, { cfg: { releaseBinaries: [RB, good] }, binEnv });
     expect(r.brew).toContain("bin:example-engine");
+    expect(r.brew).toContain("example-engine failed: EACCES");
+    expect(r.text).toContain("  example-engine: failed: EACCES");
     expect(r.brew).toContain("example-two 1.0.0 -> 1.1.0 installed");
     expect(r.rc).toBe(1);
   });
