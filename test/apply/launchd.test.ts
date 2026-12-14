@@ -1,6 +1,6 @@
 // `oupdate host --launchd-plist`: prints the LaunchDaemon that schedules `oupdate host --apply`.
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseHostCommand } from "../../src/host/cli.ts";
@@ -19,12 +19,23 @@ function config(apply: Record<string, unknown>) {
 }
 
 const base = ["--label", "org.example.oupdate-apply", "--user", "svc", "--at", "03:30", "--home", "/var/svc", "--bun", "/opt/bun/bin/bun", "--app", "/srv/oupdate", "--stdout", "/var/log/oupdate/launchd-oupdate.log"];
-const parse = (argv: string[], deps?: Parameters<typeof parseLaunchdArgs>[1]) => parseLaunchdArgs(argv, deps);
-const without = (flag: string) => {
-  const i = base.indexOf(flag);
-  return [...base.slice(0, i), ...base.slice(i + 2)];
-};
-const swap = (flag: string, v: string) => base.map((a, i) => (base[i - 1] === flag ? v : a));
+// The paths above are not on this machine: the file checks are answered true, except in the tests that are about them.
+const THERE = { executable: () => true, isFile: () => true };
+const parse = (argv: string[], deps?: Parameters<typeof parseLaunchdArgs>[1]) => parseLaunchdArgs(argv, { ...THERE, ...deps });
+const editors = (b: string[]) => ({
+  without: (flag: string) => {
+    const i = b.indexOf(flag);
+    return [...b.slice(0, i), ...b.slice(i + 2)];
+  },
+  swap: (flag: string, v: string) => b.map((a, i) => (b[i - 1] === flag ? v : a)),
+});
+const { without, swap } = editors(base);
+// The same command line over files that exist, for the tests that run the real checks.
+const realBun = join(root, "bin", "bun");
+mkdirSync(join(root, "bin"), { recursive: true });
+writeFileSync(realBun, "#!/bin/sh\n");
+chmodSync(realBun, 0o755);
+const realBase = base.map((a, i) => (base[i - 1] === "--bun" ? realBun : base[i - 1] === "--app" ? tree : a));
 
 describe("parseLaunchdArgs", () => {
   test("the full form", () => {
@@ -132,7 +143,7 @@ describe("parseLaunchdArgs", () => {
 
 describe("parseHostCommand", () => {
   test("--launchd-plist is its own mode", () => {
-    expect(parseHostCommand(["--launchd-plist", ...base])).toEqual({ mode: "launchd", args: parse(base) });
+    expect(parseHostCommand(["--launchd-plist", ...realBase])).toEqual({ mode: "launchd", args: parse(realBase) });
     expect(() => parseHostCommand(["--launchd-plist", "--apply", ...base])).toThrow(/one of/);
     expect(() => parseHostCommand(["--launchd-plist", "--dry-run", ...base])).toThrow(/unknown flag --dry-run/);
   });
@@ -211,7 +222,52 @@ describe.if(process.platform === "darwin")("plutil", () => {
   });
 });
 
+describe("the interpreter and the entry file must exist", () => {
+  // Fails on: the executable check in parseLaunchdArgs (launchd.ts): a plist for /opt/homebrew/bin/bun printed on a host with no bun there, installed, and the daemon never ran.
+  test("a --bun that does not exist is refused with the reason, real file checks", () => {
+    expect(() => parseLaunchdArgs(swap("--bun", "/nonexistent/bin/bun").map((a, i, all) => (all[i - 1] === "--app" ? tree : a)), { invoker: { username: "svc", homedir: "/var/svc" } })).toThrow(
+      "--bun /nonexistent/bin/bun does not exist or is not executable: install bun first or pass --bun with the path of an installed bun",
+    );
+  });
+  const real = (argv: string[]) => parseLaunchdArgs(argv, { invoker: { username: "svc", homedir: "/var/svc" } });
+  test("a directory, or a file with no execute bit, is not an interpreter", () => {
+    const plain = join(root, "bin", "plain");
+    writeFileSync(plain, "x");
+    chmodSync(plain, 0o644);
+    for (const bad of [join(root, "bin"), plain]) expect(() => real(editors(realBase).swap("--bun", bad))).toThrow(/does not exist or is not executable/);
+  });
+  test("a symlink to an installed executable passes, as launchd follows links; a dangling link does not", () => {
+    const link = join(root, "bin", "link-bun");
+    symlinkSync(realBun, link);
+    expect(real(editors(realBase).swap("--bun", link)).bun).toBe(link);
+    const dangling = join(root, "bin", "dangling-bun");
+    symlinkSync(join(root, "bin", "gone"), dangling);
+    expect(() => real(editors(realBase).swap("--bun", dangling))).toThrow(/does not exist or is not executable/);
+  });
+  test("a bun the PATH search finds is checked too", () => {
+    expect(() => parse(without("--bun"), { which: () => "/opt/bun/bin/bun", executable: () => false })).toThrow(/^the bun on PATH \/opt\/bun\/bin\/bun does not exist or is not executable/);
+  });
+  // Fails on: the isFile check of <app>/src/cli.ts (launchd.ts): the plist ran a cli.ts that was not there.
+  test("an --app with no src/cli.ts is refused", () => {
+    expect(() => real(editors(realBase).swap("--app", root))).toThrow(`--app ${root} has no src/cli.ts`);
+    expect(real(realBase).app).toBe(tree);
+  });
+  // Fails on: `realIsFile` (launchd.ts) reduced to "exists": a directory named cli.ts passed.
+  test("an --app whose src/cli.ts is a directory is refused", () => {
+    const app = join(root, "dirapp");
+    mkdirSync(join(app, "src", "cli.ts"), { recursive: true });
+    expect(() => real(editors(realBase).swap("--app", app))).toThrow(`--app ${app} has no src/cli.ts`);
+  });
+  test("the CLI prints nothing and exits 2 for a missing bun", () => {
+    const r = Bun.spawnSync(["bun", join(tree, "src/cli.ts"), "host", "--launchd-plist", ...editors(realBase).swap("--bun", "/nonexistent/bin/bun")]);
+    expect(r.exitCode).toBe(2);
+    expect(r.stdout.toString()).toBe("");
+    expect(r.stderr.toString()).toContain("--bun /nonexistent/bin/bun does not exist or is not executable");
+  });
+});
+
 describe("the CLI", () => {
+  const { without, swap } = editors(realBase);
   const cli = (argv: string[]) => {
     const p = Bun.spawnSync(["bun", join(tree, "src/cli.ts"), "host", ...argv]);
     return { rc: p.exitCode, out: p.stdout.toString(), err: p.stderr.toString() };
@@ -220,7 +276,7 @@ describe("the CLI", () => {
     const c = config({ logFile: join(root, "logs", "{date}.log") });
     const r = cli(["--launchd-plist", ...without("--stdout"), "--config", c]);
     expect(r.rc).toBe(0);
-    expect(r.out).toBe(launchdPlist({ ...args, config: c, stdout: join(root, "logs", "launchd-oupdate.log") }));
+    expect(r.out).toBe(launchdPlist({ ...args, bun: realBun, app: tree, config: c, stdout: join(root, "logs", "launchd-oupdate.log") }));
     expect(existsSync(join(root, "logs"))).toBe(false);
     expect(r.err).toBe("");
   });

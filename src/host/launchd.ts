@@ -1,7 +1,7 @@
 // oupdate host --launchd-plist: prints the LaunchDaemon that runs `oupdate host --apply` once a
 // day, in place of the old updater's job. It only prints; the operator installs it as root.
 
-import { readFileSync } from "node:fs";
+import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { parseApplyConfig } from "../apply/config.ts";
@@ -28,7 +28,28 @@ export interface LaunchdDeps {
   which?: (cmd: string) => string | null;
   /** The user running this (default: os.userInfo()). */
   invoker?: { username: string; homedir: string };
+  /** Whether a path is a file the job can run, following symlinks as launchd does (default: a regular file with an execute bit). */
+  executable?: (path: string) => boolean;
+  /** Whether a path is a regular file (default: statSync, following symlinks). */
+  isFile?: (path: string) => boolean;
 }
+
+const realExecutable = (p: string) => {
+  try {
+    if (!statSync(p).isFile()) return false;
+    accessSync(p, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const realIsFile = (p: string) => {
+  try {
+    return statSync(p).isFile();
+  } catch {
+    return false;
+  }
+};
 
 /** The tree this file is in. */
 export const appRoot = () => resolve(import.meta.dir, "../..");
@@ -128,7 +149,10 @@ export function parseLaunchdArgs(argv: string[], deps: LaunchdDeps = {}): Launch
     if (user !== invoker.username && bun.startsWith(`${invoker.homedir.replace(/\/+$/, "")}/`))
       throw new Error(`the bun on PATH ${bun} is under the home of ${invoker.username}, which ${user} may not be able to reach: pass --bun with a bun ${user} can run`);
   } else bun = notTemp(stableBun(abs("--bun", bun), true), true);
+  // A plist for an interpreter or entry file that is not there installs without a word and never runs.
+  if (!(deps.executable ?? realExecutable)(bun)) throw new Error(`${f.has("--bun") ? "--bun" : "the bun on PATH"} ${bun} does not exist or is not executable: install bun first or pass --bun with the path of an installed bun`);
   const app = abs("--app", f.get("--app") ?? appRoot());
+  if (!(deps.isFile ?? realIsFile)(join(app, "src", "cli.ts"))) throw new Error(`--app ${app} has no src/cli.ts`);
   let home = f.get("--home");
   if (home === undefined) {
     // Only the passwd entry of the user running this is known safely; anyone else's HOME is given.
