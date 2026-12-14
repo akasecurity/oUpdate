@@ -96,6 +96,13 @@ describe("linkage then reinstall (OUP-326)", () => {
     expect(r.lastRun.failed).toEqual(["reinstall:a"]);
     expect(r.lastRun.ok).toBe(false);
   });
+  test("a reinstall that itself ended with 143 and says 'not started' is a failed reinstall, not a stop", async () => {
+    // Fails on: the stop test after the reinstall in reinstall.ts: it matched any stderr containing "not started" and counted the formula as not tried (stopped), never failed.
+    const r = await run({ names: ["a", "b"], linkage: [BAD("a", "b"), ""], script: { answers: { [REINSTALL("a")]: { rc: 143, out: "", err: "formula a was not started" } } } });
+    expect(r.lastRun.failed).toEqual(["reinstall:a"]);
+    expect(r.text).not.toContain("not tried (stopped)");
+    expect(reinstalls(r.calls)).toEqual([REINSTALL("a"), REINSTALL("b")]);
+  });
   test("every reinstall failing: no second linkage test, the note says so", async () => {
     const r = await run({ linkage: [BAD("good-a")], reinstallRc: { "good-a": 1 } });
     expect(r.calls.filter((c) => c.startsWith("brew linkage"))).toEqual(["brew linkage --test good-a"]);
