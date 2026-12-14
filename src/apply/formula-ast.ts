@@ -10,7 +10,7 @@ export interface AstFindings {
 
 /**
  * The Ruby program for brew's portable Ruby (formula text on stdin). Output, one line each: `HOLD <rule> L<line>`,
- * then a last line `DONE`. Exits 2 when Ripper cannot parse the text, 3 when it is not UTF-8, 125 when a bound is hit.
+ * then a last line `DONE`. Exits 2 when Ripper cannot parse the text, 125 when a bound is hit.
  * The walk uses an explicit stack (no recursion, so deep nesting is no stack overflow) and visits each node once.
  */
 export const RUBY_AST_HOLD = String.raw`require "ripper"
@@ -25,9 +25,11 @@ SYSTEMS = %w[system exec spawn popen].freeze
 STDLIB = %w[json set fileutils time date uri digest securerandom erb yaml tempfile tmpdir optparse shellwords English benchmark pp].freeze
 FORBID = (LOADERS + EVALS + SENDS + FOLDS + SYSTEMS + %w[alias_method to_proc refine using source_location caller_locations]).freeze
 DISPLAY = %w[puts ohai opoo oh1 odie ofail onoe print p pp].freeze
-GVARS = ["$LOAD_PATH", "$:", "$LOADED_FEATURES", "$\"", "$-I"].freeze
-CONSTS = %w[RbConfig ObjectSpace TracePoint Fiddle Ractor].freeze
-RUBYISH = /\A\s*(\S*\/)?(ruby|irb)(\s|\z)/
+GVARS = ["$LOAD_PATH", "$:", "$LOADED_FEATURES", "$\"", "$-I", "$!", "$@", "$0", "$PROGRAM_NAME"].freeze
+CONSTS = %w[RbConfig ObjectSpace TracePoint Fiddle Ractor RubyVM HOMEBREW_PREFIX HOMEBREW_REPOSITORY HOMEBREW_LIBRARY].freeze
+RUBYWORD = /\b(ruby|irb)\b/
+KEGS = %w[bin sbin libexec prefix etc share pkgshare lib include opt_bin opt_prefix opt_libexec var buildpath testpath].freeze
+ENVDANGER = /\A(RUBY|ENV\z|SHELLOPTS|LD_|DYLD_)/
 READ_RECV = %w[File IO Kernel URI].freeze
 const_of = lambda do |r|
   r = r[1] if r.is_a?(Array) && r[0] == :top_const_ref
@@ -64,8 +66,14 @@ arg_list = lambda do |a|
   next [[], nil] unless a.is_a?(Array)
   if a[0] == :args_add_block
     list = a[1]
+    items = []
+    while list.is_a?(Array) && list[0] == :args_add_star
+      post = list[3..-1] || []
+      items = [[:splat]] + post + items
+      list = list[1]
+    end
     next [[[:splat]], a[2]] unless list.is_a?(Array) && (list.empty? || list[0].is_a?(Array))
-    next [list, a[2]]
+    next [list + items, a[2]]
   end
   next [[[:splat]], nil] if a[0].is_a?(Symbol)
   [a, nil]
@@ -106,7 +114,24 @@ check_arg_symbols = lambda do |list, blk, line|
   if blk.is_a?(Array) && (blk[0] == :symbol_literal || blk[0] == :dyna_symbol)
     v = plain_sym.(blk)
     hold.("block-symbol", line) if v.nil? || FORBID.include?(v)
+  elsif blk.is_a?(Array)
+    hold.("block-argument", line)
   end
+end
+keg_ok = lambda do |n|
+  next false unless n.is_a?(Array)
+  ident = lambda { |i| i.is_a?(Array) && %i[vcall var_ref].include?(i[0]) && i[1].is_a?(Array) && i[1][0] == :@ident && KEGS.include?(i[1][1]) }
+  if n[0] == :binary && n[2] == :/
+    ident.(n[1]) && (t = plain_str.(n[3])) && !t.include?("..")
+  elsif n[0] == :string_literal && n[1].is_a?(Array) && n[1][0] == :string_content
+    n[1][1..-1].all? { |p| p.is_a?(Array) && (p[0] == :@tstring_content && !p[1].include?("..") && !p[1].include?("\\") || p[0] == :string_embexpr && p[1].is_a?(Array) && p[1].size == 1 && ident.(p[1][0])) }
+  else
+    false
+  end
+end
+hash_ok = lambda do |h|
+  pairs = h[1].is_a?(Array) && h[1][0] == :assoclist_from_args ? h[1][1] : nil
+  pairs.is_a?(Array) && pairs.all? { |a| a.is_a?(Array) && a[0] == :assoc_new && (k = plain_str.(a[1])) && !ENVDANGER.match?(k) }
 end
 site = lambda do |name, recv, args, is_blocked, line|
   list, blk = arg_list.(args)
@@ -116,16 +141,29 @@ site = lambda do |name, recv, args, is_blocked, line|
   list.each { |a| shown[a.object_id] = true if a.is_a?(Array) } if DISPLAY.include?(name) || SYSTEMS.include?(name) || rc == "Open3"
   if %w[source_location caller_locations caller __dir__ refine using].include?(name) then hold.("own-location", line)
   elsif name == "open" && (recv.nil? || rc == "Kernel") then hold.("file-read", line)
-  elsif rc && READ_RECV.include?(rc) && %w[new open read binread readlines foreach].include?(name) then hold.("file-read", line)
+  elsif rc && READ_RECV.include?(rc) && %w[new open read binread readlines foreach for_fd sysopen sysread pread copy_stream].include?(name) then hold.("file-read", line)
+  elsif rc && READ_RECV.include?(rc) && %w[method public_method singleton_method].include?(name) && !list.empty? then hold.("file-method", line)
+  elsif %w[backtrace backtrace_locations].include?(name) then hold.("own-location", line)
   elsif SYSTEMS.include?(name) || rc == "Open3"
-    list.each do |a|
+    argv = list.dup
+    if argv[0].is_a?(Array) && argv[0][0] == :hash
+      hold.("env-hash", line) unless hash_ok.(argv[0])
+      argv = argv[1..-1]
+    end
+    argv.each do |a|
       es = a.is_a?(Array) && a[0] == :array && a[1].is_a?(Array) ? a[1] : [a]
-      es.each { |e| v = lit_text.(e); hold.("ruby-argv", line) if v && RUBYISH.match?(v) }
+      es.each { |e| v = lit_text.(e); hold.("ruby-argv", line) if v && RUBYWORD.match?(v) }
+    end
+    first = argv[0]
+    first = first[1][0] if first.is_a?(Array) && first[0] == :array && first[1].is_a?(Array) && first[1].size > 0
+    unless argv.empty?
+      hold.("system-computed", line) unless plain_str.(first) || keg_ok.(first)
+      hold.("shell-string", line) if argv.size == 1 && (v = plain_str.(first)) && v.match?(/[;&|<>$\x60(){}\n*?~!]/)
     end
   elsif LOADERS.include?(name)
     p = name == "autoload" ? list[1] : list[0]
     s = plain_str.(p)
-    if s.nil? then hold.("loader-path-not-literal", line)
+    if s.nil? || list.include?([:splat]) then hold.("loader-path-not-literal", line)
     elsif s.start_with?("/", "~") || s.include?("..") then hold.("loader-path-outside-tap", line)
     elsif name != "require" || !STDLIB.include?(s) then hold.("loader-literal", line)
     end
@@ -190,7 +228,7 @@ until stack.empty?
     if n[0] == :string_literal
       v = plain_str.(n)
       hold.("name-literal", 0) if v && FORBID.include?(v) && !shown[n.object_id]
-      hold.("ruby-env", 0) if v && v.start_with?("RUBYOPT", "RUBYLIB")
+      hold.("ruby-env", 0) if v && v.start_with?("RUBYOPT", "RUBYLIB", "BASH_ENV", "HOMEBREW_")
     end
   when :symbol_literal, :dyna_symbol
     v = plain_sym.(n)
@@ -209,7 +247,7 @@ end
 strs.reverse_each do |n|
   t = lit_text.(n)
   hold.("brew-repository", 0) if t && t.bytesize > 4 && repo_text.(t)
-  hold.("ruby-command", 0) if n[0] == :xstring_literal && t && RUBYISH.match?(t)
+  hold.("ruby-command", 0) if n[0] == :xstring_literal && t && RUBYWORD.match?(t)
 end
 puts out
 puts "DONE"
@@ -223,7 +261,7 @@ const AST_RC: Record<number, string> = { 2: "Ripper cannot parse the formula", 1
 
 /**
  * The AST findings of a formula's text, or why Ruby could not read it: no Ruby (absent: the regex reader is all there is), a non-zero exit, a timeout, a throw, or an answer
- * that does not end with DONE. The caller holds the formula on any why that is not absent (fails closed).
+ * that does not end with DONE. The caller holds the formula on any why, absent Ruby included (fails closed).
  */
 export async function astHolds(text: string, ruby: RubyRun | undefined): Promise<AstFindings | { why: string; absent?: true }> {
   if (!ruby) return { why: "no Ruby", absent: true };
