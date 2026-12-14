@@ -430,7 +430,8 @@ export async function composeStep(
         const now = await keepRuns(result, upFailed || after.err ? undefined : after);
         rec.rollback = "off";
         failed.push(name);
-        failures.push(`FAILED: service ${name} check failed: ${why}, runs ${shown(now)}, was ${old}, rollback off`);
+        // "after up -d, runs X" already names the image: it is not said twice.
+        failures.push(`FAILED: service ${name} check failed: ${why},${why.startsWith("after up -d, runs ") ? "" : ` runs ${shown(now)},`} was ${old}, rollback off`);
         continue;
       }
       // Rollback: the old image id back under the reference, started with no pull, then checked again.

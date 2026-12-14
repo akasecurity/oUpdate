@@ -837,11 +837,11 @@ describe("composeStep", () => {
       expect(r2.res?.parts[0]).toBe(`FAILED: service web still runs ${OLD}, which failed its check: http status 503`);
     });
     test("rollback off, an up -d that starts another image: that image is kept and named", async () => {
-      // Fails on: the rollback-off keep in composeStep (compose-local.ts): it named and kept the pulled image.
+      // Fails on: the rollback-off keep in composeStep (compose-local.ts): it named and kept the pulled image; and the rollback-off message (the `why.startsWith("after up -d, runs ")` test), which said the image twice.
       const store = memStore();
       const { res } = await step(fake({ checks: oldOnly, upRuns: OTHER }), http({ rollback: false }), { store });
       expect(store.data.web).toEqual(kept(OTHER, { check: `failed: after up -d, runs ${OTHER}` }));
-      expect(res?.parts).toEqual([`FAILED: service web check failed: after up -d, runs ${OTHER}, runs ${OTHER}, was ${OLD}, rollback off`]);
+      expect(res?.parts).toEqual([`FAILED: service web check failed: after up -d, runs ${OTHER}, was ${OLD}, rollback off`]);
     });
     test("the replica floor is read again after a passing probe: a replica that exits during it fails the check", async () => {
       // Fails on: the floor after the probe in probe (compose-local.ts): one survivor's 200 passed.
