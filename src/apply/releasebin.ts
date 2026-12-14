@@ -153,7 +153,7 @@ export async function releaseBinaryUpgrade(env: BinEnv, rb: ReleaseBinary, o: { 
   // The newest installed version has its binary, so a directory of the release's version here is one without it: never overwritten.
   if (await env.exists(dest)) return held("the version directory is present without the binary");
   if (o.dryRun) return done("dry-run", `${rb.name}: would install ${version} beside ${installed}`);
-  if (asset.size !== undefined && (typeof asset.size !== "number" || !Number.isFinite(asset.size) || asset.size < 0)) return held("the asset's listed size is not a number");
+  if (asset.size !== undefined && (!Number.isFinite(asset.size) || asset.size < 0)) return held("the asset's listed size is not a number");
   if (typeof asset.size === "number" && asset.size > rb.maxBytes) return held(`the asset is ${asset.size} bytes, over the ${rb.maxBytes} byte cap`);
   // A stage name no other run shares, so a leftover or a concurrent run's stage is never reused or merged.
   const stage = join(dirname(dest), `.oupdate-${version}.${o.stageId ?? randomBytes(4).toString("hex")}.tmp`);
