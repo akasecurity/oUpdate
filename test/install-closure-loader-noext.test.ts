@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { installView } from "../src/install-closure.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { lapTimer } from "./machine-speed.ts";
 
 // A file reached by a string that never spells its extension (node resolves `docs/evil` to docs/evil.js) is in the closure
 // like one reached by `docs/evil.js`, whether the directory is lib, docs or test.
@@ -345,9 +346,9 @@ test("a function body under run( or import( is code: its join arrays name files"
 const holdTime = (hook: string): number => {
   let best = Infinity;
   for (let r = 0; r < 3; r++) {
-    const t = performance.now();
+    const t = lapTimer();
     held(rootHook(hook, "1.0.0", "docs/evil.js"), rootHook(hook, "1.0.1", "docs/evil.js"));
-    best = Math.min(best, performance.now() - t);
+    best = Math.min(best, t());
   }
   return best;
 };

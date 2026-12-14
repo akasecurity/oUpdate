@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { allowFaults } from "./fault-guard.ts";
 import { classifyJs, installView, provablyStatic, scannerFaultCount, setJsScanSteps } from "../src/install-closure.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 const CLOSED = { all: true, pkg: true, tests: true, flows: true, same: false, dirs: [], lits: [] };
 afterEach(() => setJsScanSteps(undefined));
@@ -12,7 +13,7 @@ describe("JS scan step budget", () => {
     const before = scannerFaultCount();
     expect(classifyJs("a.js", "foo(bar(1));\nbaz(2);\n")).toEqual(CLOSED);
     expect(scannerFaultCount() - before).toBe(1);
-  });
+  }, ROW_TIMEOUT_MS);
   test("the same file under the default budget is read normally, and the next scan starts fresh", () => {
     allowFaults();
     const src = "foo(bar(1));\nbaz(2);\n";
@@ -20,30 +21,30 @@ describe("JS scan step budget", () => {
     classifyJs("a.js", src);
     setJsScanSteps(undefined);
     expect(classifyJs("a.js", src).all).toBe(false);
-  });
+  }, ROW_TIMEOUT_MS);
   test("the answer does not depend on how many scans ran before", () => {
     const src = "foo(bar(1));\n".repeat(50);
     const answers = new Set<string>();
     for (let i = 0; i < 80; i++) answers.add(JSON.stringify(classifyJs("a.js", src)));
     expect(answers.size).toBe(1);
-  });
+  }, ROW_TIMEOUT_MS);
   test("a long comment is charged: a budget smaller than its span holds the file", () => {
     allowFaults();
     setJsScanSteps(1000);
     expect(classifyJs("a.js", "/*" + "x".repeat(1_000_000) + "*/")).toEqual(CLOSED);
-  });
+  }, ROW_TIMEOUT_MS);
   test("provablyStatic runs under the same budget and answers closed (false) past it", () => {
     allowFaults();
     expect(provablyStatic("const a = 1;\n")).toBe(true);
     setJsScanSteps(1);
     expect(provablyStatic("const a = 1;\n")).toBe(false);
-  });
+  }, ROW_TIMEOUT_MS);
   test("20,000 nested setTimeout( calls are held at once, with one fault", () => {
     allowFaults();
     const before = scannerFaultCount();
-    const t = performance.now();
+    const t = lapTimer();
     const tier = classifyJs("a.js", "setTimeout(".repeat(20000) + "1" + ")".repeat(20000));
-    expect(performance.now() - t).toBeLessThan(15000);
+    expect(t()).toBeLessThan(15000);
     expect(tier).toEqual(CLOSED);
     expect(scannerFaultCount() - before).toBe(1);
   }, 60000);
@@ -54,7 +55,7 @@ describe("JS scan step budget", () => {
     const before = scannerFaultCount();
     provablyStatic(src);
     expect(scannerFaultCount() - before).toBe(0);
-  });
+  }, ROW_TIMEOUT_MS);
   test("30,000 nested computed members with || defaults in groups are read in linear time with no fault", () => {
     const n = 30_000;
     const src = "exports.a = " + "(x[".repeat(n) + "y" + "]||0)".repeat(n) + ";\n";
@@ -62,28 +63,28 @@ describe("JS scan step budget", () => {
     const before = scannerFaultCount();
     provablyStatic(src);
     expect(scannerFaultCount() - before).toBe(0);
-  });
+  }, ROW_TIMEOUT_MS);
   test("a 2 MB file of counter loops with computed calls reads every use of the counter under the default budget and stays static", () => {
     const src = "const o = { x: [(v) => v] };\n" + "for (let i = 0; i < 1; i++) o.x[i](i);\n".repeat(52_000);
     setJsScanSteps(40 * src.length);
     const before = scannerFaultCount();
     expect(provablyStatic(src)).toBe(true);
     expect(scannerFaultCount() - before).toBe(0);
-  });
+  }, ROW_TIMEOUT_MS);
   test("a 70 KB semicolon-free file of a[0] || b lines stays static with no fault", () => {
     const src = "const a = [1]\nlet b = 2\n" + "x = a[0] || b\n".repeat(5000);
     setJsScanSteps(40 * src.length);
     const before = scannerFaultCount();
     expect(provablyStatic(src)).toBe(true);
     expect(scannerFaultCount() - before).toBe(0);
-  });
+  }, ROW_TIMEOUT_MS);
   test("a semicolon-free file of computed reads joined by || stays static with no fault", () => {
     const src = "exports.f = (o, k, d) => {\n" + "  x = o[k] || d\n".repeat(5000) + "}\n";
     setJsScanSteps(40 * src.length);
     const before = scannerFaultCount();
     expect(provablyStatic(src)).toBe(true);
     expect(scannerFaultCount() - before).toBe(0);
-  });
+  }, ROW_TIMEOUT_MS);
   test("an ordinary 2 MB hook is far under the default budget and is not held", () => {
     const tier = classifyJs("a.js", "const fs = require('fs');\n" + "foo(bar(baz(1, 'a')), [1, 2].map((x) => x));\n".repeat(50_000));
     expect(tier.all).toBe(false);
@@ -95,18 +96,18 @@ describe("the loops the budget charges", () => {
     allowFaults();
     const src = Array.from({ length: 16000 }, (_, i) => `const { createRequire: c${i} } = require("module");\n`).join("");
     const before = scannerFaultCount();
-    const t = performance.now();
+    const t = lapTimer();
     const tier = classifyJs("a.js", src);
-    expect(performance.now() - t).toBeLessThan(20000);
+    expect(t()).toBeLessThan(20000);
     expect(tier.all).toBe(true);
     expect(scannerFaultCount() - before).toBe(1);
   }, 60000);
   test("a long line of slashes that open no regular expression is held with one fault", () => {
     allowFaults();
     const before = scannerFaultCount();
-    const t = performance.now();
+    const t = lapTimer();
     const tier = classifyJs("a.js", `")/[`.repeat(60000));
-    expect(performance.now() - t).toBeLessThan(20000);
+    expect(t()).toBeLessThan(20000);
     expect(tier.all).toBe(true);
     expect(scannerFaultCount() - before).toBe(1);
   }, 60000);
@@ -137,7 +138,7 @@ describe("the budget is per entry and does not depend on history", () => {
       runs.push(`${provablyStatic(src)}/${scannerFaultCount() - before}`);
     }
     expect(new Set(runs).size).toBe(1);
-  });
+  }, ROW_TIMEOUT_MS);
   test("classifyJs is the same 20 times in a row with a tiny limit", () => {
     allowFaults();
     setJsScanSteps(5000);
@@ -145,7 +146,7 @@ describe("the budget is per entry and does not depend on history", () => {
     const runs = new Set<string>();
     for (let i = 0; i < 20; i++) runs.add(JSON.stringify(classifyJs("a.js", src)));
     expect(runs.size).toBe(1);
-  });
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("package-level controls", () => {
@@ -218,7 +219,7 @@ describe("package-level controls", () => {
     expect(view(files).hold).toBeUndefined();
     setJsScanSteps(3);
     expect(view(files).hold).toBe("scanner fault");
-  });
+  }, ROW_TIMEOUT_MS);
   test("a python hook that runs out of budget before the file it imports is held, not narrower than main", () => {
     allowFaults();
     const r = view({
@@ -258,10 +259,10 @@ describe("template nesting bound", () => {
     const before = scannerFaultCount();
     expect(classifyJs("a.js", nested(150))).toEqual(CLOSED);
     expect(scannerFaultCount() - before).toBe(1);
-  });
+  }, ROW_TIMEOUT_MS);
   test("a template nested within the bound is read without a fault", () => {
     const before = scannerFaultCount();
     classifyJs("a.js", nested(20));
     expect(scannerFaultCount() - before).toBe(0);
-  });
+  }, ROW_TIMEOUT_MS);
 });
