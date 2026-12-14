@@ -41,12 +41,16 @@ export interface GhAsset {
   name: string;
   browser_download_url: string;
   digest?: string;
+  /** The asset's size in bytes, as the API gives it. */
+  size?: number;
 }
 
 export interface GhRelease {
   tag_name: string;
   prerelease: boolean;
   draft: boolean;
+  /** ISO time the release was published (the GitHub API returns it). */
+  published_at?: string;
   assets: GhAsset[];
 }
 
@@ -55,7 +59,8 @@ export interface AppEnv {
   git: Git;
   /** The repository's releases, newest first. */
   releases(repo: string): Promise<GhRelease[]>;
-  download(url: string, dest: string): Promise<void>;
+  /** maxBytes: when given, a body larger than it stops the download with a TooBigError. */
+  download(url: string, dest: string, maxBytes?: number): Promise<void>;
   sha256(file: string): Promise<string>;
   exists(path: string): Promise<boolean>;
   mkdir(path: string): Promise<void>;
@@ -92,6 +97,24 @@ export function newer(a: string, b: string): boolean {
   const y = triple(b);
   for (let i = 0; i < 3; i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) > (y[i] ?? 0);
   return false;
+}
+
+/**
+ * True when `raw` is exactly a download url on the project's own release path: https, host github.com, no userinfo, no port, no dot
+ * segments (the url equals its own normalized form) and a pathname under /<repo>/releases/download/. A string prefix test passes
+ * ".../releases/download/../../../other/repo/...", which resolves to another repository; this one does not.
+ */
+export function onReleasePath(raw: unknown, repo: string): boolean {
+  if (typeof raw !== "string") return false;
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (u.href !== raw || u.protocol !== "https:" || u.hostname !== "github.com" || u.port !== "" || u.username !== "" || u.password !== "") return false;
+  const prefix = `/${repo}/releases/download/`;
+  return u.pathname.startsWith(prefix) && u.pathname.length > prefix.length && !u.search && !u.hash;
 }
 
 /** The newest stable release: not a draft or prerelease, tag exactly vX.Y.Z. */
@@ -178,7 +201,7 @@ export async function appBundleUpgrade(env: AppEnv, r: Reviewer, b: AppBundle, o
   const asset = hits[0]!;
   const digest = asset.digest?.match(/^sha256:([0-9a-f]{64})$/)?.[1];
   if (!digest) return held(`asset ${asset.name} has no sha256 digest`);
-  if (!asset.browser_download_url.startsWith(`https://github.com/${b.repo}/releases/download/`)) return held(`asset url is not on ${b.repo}'s release path: ${asset.browser_download_url}`);
+  if (!onReleasePath(asset.browser_download_url, b.repo)) return held(`asset url is not on ${b.repo}'s release path: ${asset.browser_download_url}`);
 
   // ── the release surface ──
   const work = join(o.stateDir, "appbundle", b.name);
@@ -304,6 +327,39 @@ export type AppNet = Pick<AppEnv, "releases" | "download" | "sha256" | "exists" 
 const GH_TIMEOUT_MS = 60_000;
 const DL_TIMEOUT_MS = 30 * 60_000;
 
+/** A download body larger than the configured cap. */
+export class TooBigError extends Error {
+  constructor(readonly maxBytes: number) {
+    super(`the download is larger than ${maxBytes} bytes`);
+  }
+}
+
+/** Where a release download may redirect to: GitHub's release-asset hosts, over https (not every *.githubusercontent.com: raw. serves repository files). */
+const REDIRECT_HOSTS = ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"];
+export const redirectOk = (u: URL): boolean => u.protocol === "https:" && u.port === "" && u.username === "" && u.password === "" && REDIRECT_HOSTS.includes(u.hostname);
+const MAX_HOPS = 5;
+
+/** fetch that follows redirects itself, so each hop is checked (redirectOk) before it is requested: a redirect off https or off GitHub's hosts is refused. */
+export async function fetchFollowing(url: string, init: RequestInit, doFetch: typeof fetch = fetch): Promise<Response> {
+  let cur = url;
+  for (let hop = 0; hop <= MAX_HOPS; hop++) {
+    const res = await doFetch(cur, { ...init, redirect: "manual" });
+    if (![301, 302, 303, 307, 308].includes(res.status)) return res;
+    await res.body?.cancel().catch(() => undefined);
+    const loc = res.headers.get("location");
+    let next: URL | undefined;
+    try {
+      next = loc ? new URL(loc, cur) : undefined;
+    } catch {
+      next = undefined;
+    }
+    if (!next) throw new Error(`redirect (HTTP ${res.status}) without a usable location`);
+    if (!redirectOk(next)) throw new Error(`redirect to ${next.protocol}//${next.hostname} refused`);
+    cur = next.href;
+  }
+  throw new Error("too many redirects");
+}
+
 export const realAppNet: AppNet = {
   async releases(repo) {
     const res = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=30`, {
@@ -313,10 +369,23 @@ export const realAppNet: AppNet = {
     if (!res.ok) throw new Error(`GitHub releases HTTP ${res.status}`);
     return (await res.json()) as GhRelease[];
   },
-  async download(url, dest) {
-    const res = await fetch(url, { headers: { "user-agent": "oupdate" }, signal: AbortSignal.timeout(DL_TIMEOUT_MS) });
+  async download(url, dest, maxBytes) {
+    const res = await fetchFollowing(url, { headers: { "user-agent": "oupdate" }, signal: AbortSignal.timeout(DL_TIMEOUT_MS) });
     if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
-    await Bun.write(dest, res);
+    if (maxBytes === undefined) return void (await Bun.write(dest, res));
+    const declared = Number(res.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > maxBytes) throw new TooBigError(maxBytes);
+    const out = Bun.file(dest).writer();
+    let n = 0;
+    try {
+      for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+        n += chunk.length;
+        if (n > maxBytes) throw new TooBigError(maxBytes);
+        out.write(chunk);
+      }
+    } finally {
+      await out.end();
+    }
   },
   sha256: (file) =>
     new Promise((resolve, reject) => {

@@ -58,7 +58,7 @@ import { firewallAllow } from "./firewall.ts";
 import { pendingFromOutdated, trackStuck } from "./stuck.ts";
 import { awaitingTapApproval, typeBUpgrades, type TypeBEnv, type TypeBOptions } from "./typeb.ts";
 import { handoff, waiterReport, type DeferredService, type WaiterEnv } from "./waiter.ts";
-import { brewSection, casksSection, appBundlesSection, cleanup, gkEnv, runtimeRestartStep } from "./run-brew.ts";
+import { brewSection, casksSection, appBundlesSection, releaseBinariesSection, cleanup, gkEnv, runtimeRestartStep } from "./run-brew.ts";
 import { releaseChecksSection } from "./run-release.ts";
 import { sweepLockPath } from "./tailscale-sweep.ts";
 import { bunStep, claudeCodeStep, finishRun, npmStep, piPackagesStep, pluginsStep, postUpgradeChecks, staleKegStep } from "./run-steps.ts";
@@ -566,6 +566,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   });
   await step("brew", "deferred casks", () => casksSection(rt));
   await step("brew", "app bundles", () => appBundlesSection(rt));
+  await step("brew", "release binaries", () => releaseBinariesSection(rt));
   await step("brew", "stale-keg check", () => staleKegStep(rt));
   await step("brew", "release checks", () => releaseChecksSection(rt));
   // The keg moved, but the daemon launchd runs may be a pinned copy outside it: report it, never touch it (pinned-daemon.ts).

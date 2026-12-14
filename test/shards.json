@@ -131,6 +131,8 @@
   "test/apply/preflight.test.ts",
   "test/apply/release-checks-invariants.test.ts",
   "test/apply/release-checks.test.ts",
+  "test/apply/releasebin-config.test.ts",
+  "test/apply/releasebin.test.ts",
   "test/apply/stuck.test.ts",
   "test/apply/surface-blob.test.ts",
   "test/apply/surface.test.ts",

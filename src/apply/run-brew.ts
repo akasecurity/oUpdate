@@ -7,6 +7,7 @@ import { busyCheck, isTailscaleCask, recordPath, sameVersion, sweepTurn, type Tu
 import { TAILSCALE } from "./tailscale-verify.ts";
 import { join } from "node:path";
 import { appBundleUpgrade, realAppNet } from "./appbundle.ts";
+import { realBinEnv, releaseBinaryUpgrade, type ReleaseResult } from "./releasebin.ts";
 import { upgradeUnits } from "./dependents.ts";
 import { STUCK_AFTER_RUNS, clearPendingRestart, pendingRestarts, recordPendingRestart, runRestarts, type RestartResult } from "./runtime-restart.ts";
 import type { ApplyConfig, ReleaseCheck } from "./config.ts";
@@ -1044,6 +1045,46 @@ export async function appBundlesSection(rt: RunCtx) {
       b.failed.push(`app:${app.name}`);
     }
     if (res.note) b.appNotes.push(res.note);
+  }
+}
+
+/** The release-binary lane (releasebin.ts): reported like the app bundles, a hold is a flag and a broken step is the failed token bin:<name>. */
+export async function releaseBinariesSection(rt: RunCtx) {
+  const { opts, dryRun, log, b, cfg, now } = rt;
+  if (!cfg.releaseBinaries.length) return;
+  log.push("", "--- release binaries ---");
+  const env = opts.binEnv ?? realBinEnv;
+  // A real run holds <stateDir>/release-binaries.lock: two runs of one host would each stage and rename into the same version directory.
+  // A run that cannot take it skips the lane with a flag (the other run does it); a dry run writes nothing and takes none.
+  const lock = `${cfg.stateDir}/release-binaries.lock`;
+  let held = false;
+  if (!dryRun) {
+    try {
+      held = await rt.ownerLock.take(lock);
+    } catch (e) {
+      log.push(`  release binaries skipped: the lock could not be taken (${e instanceof Error ? e.message : String(e)})`);
+      b.failed.push("bin:lock");
+      return;
+    }
+    if (!held) {
+      log.push("  release binaries skipped: another run of this host holds the release-binaries lock");
+      b.appNotes.push("release binaries skipped: another run holds the lock");
+      return;
+    }
+  }
+  try {
+    for (const rb of cfg.releaseBinaries) {
+      // One entry's unexpected throw is its failure; the entries after it still run.
+      const res = await releaseBinaryUpgrade(env, rb, { dryRun, now }).catch((e): ReleaseResult => ({ status: "failed", note: `${rb.name} failed: ${e instanceof Error ? e.message : String(e)}`, log: [`  ${rb.name}: failed: ${e instanceof Error ? e.message : String(e)}`] }));
+      log.push(...res.log);
+      if (res.status === "upgraded") b.appUpgraded.push(rb.name);
+      // The held name reaches last-run.json (b.appHeld); b.flagged is only read right after the brew step, before this lane runs.
+      if (res.status === "held") b.appHeld.push(rb.name);
+      else if (res.status === "failed") b.failed.push(`bin:${rb.name}`);
+      if (res.note) b.appNotes.push(res.note);
+    }
+  } finally {
+    if (held) await rt.ownerLock.release(lock).catch(() => undefined);
   }
 }
 

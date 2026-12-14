@@ -15,6 +15,7 @@ import { fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture
 import { scripted } from "./helpers.ts";
 import { LOG_STREAM_BYTES } from "../../src/apply/exec.ts";
 import { checkRecordedRemoved } from "../../src/apply/removed-casks.ts";
+import type { BinEnv } from "../../src/apply/releasebin.ts";
 
 const T = "\t";
 // As the previous updater's brew mocks: a core formula, a third-party tap formula, a third-party tap cask.
@@ -33,10 +34,10 @@ const LSOF_NONE = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nlaunchd 1 roo
 /** lsof's header alone: no process listed, so not a complete scan. */
 const LSOF_HEADER = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n";
 
-async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string; health?: NonNullable<Reviewer["health"]>; ownerLock?: { take(path: string): Promise<boolean>; release(path: string): Promise<void> } } = {}) {
+async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string; health?: NonNullable<Reviewer["health"]>; binEnv?: BinEnv; ownerLock?: { take(path: string): Promise<boolean>; release(path: string): Promise<void> } } = {}) {
   const h = fakeHost(script);
   const tb = o.tb ?? fakeTypeB(0);
-  const res = await applyHost(testConfig(o.cfg), h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, ownerLock: o.ownerLock ?? { take: async () => true, release: async () => {} }, now: new Date(2026, 9, 22, 7, 0) });
+  const res = await applyHost(testConfig(o.cfg), h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, ...(o.binEnv ? { binEnv: o.binEnv } : {}), ownerLock: o.ownerLock ?? { take: async () => true, release: async () => {} }, now: new Date(2026, 9, 22, 7, 0) });
   const text = [...res.log, ...res.summary].join("\n");
   return { ...res, ...h, tb, text, brew: brewLine(res.summary), npm: npmLine(res.summary) };
 }
@@ -1574,6 +1575,108 @@ describe("app bundles", () => {
     expect(r.text).toContain("--- app bundles ---");
     expect(r.brew).toContain("app:exampleapp");
     expect(r.rc).toBe(1);
+  });
+});
+
+describe("release binaries", () => {
+  const DIR = "/home.test/.example-engine/bin";
+  const RB = { name: "example-engine", source: { kind: "github" as const, repo: "example-org/example-engine", asset: "^example-engine$" }, install: { shape: "versioned-dir" as const, dir: DIR, binary: "example-engine" }, sha256: { source: "asset-digest" as const }, cooldownDays: 2, maxBytes: 512 * 1024 * 1024 };
+  const BYTES = "new bytes";
+  const digest = `sha256:${new Bun.CryptoHasher("sha256").update(BYTES).digest("hex")}`;
+  const rel = (published: string) => [{ tag_name: "v1.1.0", prerelease: false, draft: false, published_at: published, assets: [{ name: "example-engine", browser_download_url: "https://github.com/example-org/example-engine/releases/download/v1.1.0/example-engine", digest }] }];
+  /** The lane's file operations are the env's: a stub that records the downloads and renames, not the run's fake fs. */
+  const env = (releases: () => Promise<unknown[]>, events: string[] = []): BinEnv => ({
+    releases: releases as BinEnv["releases"], download: async (u) => void events.push(`download ${u}`), sha256: async () => digest.slice(7), size: async () => BYTES.length,
+    exists: async (p) => p === `${DIR}/1.0.0/example-engine`, listDir: async () => ["1.0.0"], mkdir: async () => {}, claim: async () => true, rename: async (a, b) => void events.push(`rename ${a} ${b}`),
+    remove: async () => {}, writeText: async () => {}, chmod: async () => {}, mtimeMs: async () => 0, rmdir: async () => {}, unlink: async () => {},
+  });
+  test("none configured: the phase is silent", async () => {
+    // Fails on: the empty-list return in releaseBinariesSection (run-brew.ts): a header was logged for a host with no binaries.
+    expect((await run(BREW)).text).not.toContain("--- release binaries ---");
+  });
+  test("a newer release past its cooldown is installed beside the old one and named in the brew line; rc 0", async () => {
+    // Fails on: the release-binaries step in run.ts and the upgraded branch of releaseBinariesSection (run-brew.ts): the lane never ran, or its note never reached the summary.
+    const events: string[] = [];
+    const r = await run(BREW, { cfg: { releaseBinaries: [RB] }, binEnv: env(async () => rel("2026-10-01T00:00:00Z"), events) });
+    expect(r.text).toContain("--- release binaries ---");
+    expect(r.brew).toContain("example-engine 1.0.0 -> 1.1.0 installed beside the old version");
+    expect(events).toEqual(["download https://github.com/example-org/example-engine/releases/download/v1.1.0/example-engine", expect.stringMatching(/^rename .*\/\.oupdate-1\.1\.0\.[0-9a-f]{8}\.tmp .*\/1\.1\.0$/)]);
+    expect(r.rc).toBe(0);
+  });
+  test("a release inside its cooldown is a held note, nothing downloaded, rc 0", async () => {
+    // Fails on: the held branch of releaseBinariesSection (run-brew.ts): a hold was dropped from the summary or failed the run.
+    const events: string[] = [];
+    const r = await run(BREW, { cfg: { releaseBinaries: [RB] }, binEnv: env(async () => rel("2026-10-22T06:00:00-07:00"), events) });
+    expect(r.brew).toContain("example-engine 1.1.0 held: ");
+    expect(events).toEqual([]);
+    expect(r.rc).toBe(0);
+  });
+  test("a held entry is recorded as held in last-run.json, an installed one as upgraded", async () => {
+    // Fails on: the b.appHeld push in the held branch of releaseBinariesSection (run-brew.ts): last-run.json lost the held name, so the status line and the next run's report did not show it.
+    const held = await run(BREW, { cfg: { releaseBinaries: [RB] }, binEnv: env(async () => rel("2026-10-22T06:00:00-07:00")) });
+    expect(JSON.parse(held.files.get("/state.test/last-run.json")!).held).toContain("example-engine");
+    const up = await run(BREW, { cfg: { releaseBinaries: [RB] }, binEnv: env(async () => rel("2026-10-01T00:00:00Z")) });
+    const rec = JSON.parse(up.files.get("/state.test/last-run.json")!);
+    expect(rec.upgraded).toContain("example-engine");
+    expect(rec.held ?? []).not.toContain("example-engine");
+  });
+  test("a release list that cannot be read is FAILED bin:<name> and fails the run", async () => {
+    // Fails on: the failed branch of releaseBinariesSection (run-brew.ts): the token was missing and rc stayed 0.
+    const r = await run(BREW, { cfg: { releaseBinaries: [RB] }, binEnv: env(async () => { throw new Error("offline"); }) });
+    expect(r.brew).toContain("bin:example-engine");
+    expect(r.rc).toBe(1);
+  });
+  describe("the release-binaries lock", () => {
+    const LOCK = "/state.test/release-binaries.lock";
+    const lockOf = (events: string[], took = true) => ({ take: async (p: string) => (events.push(`take ${p}`), took), release: async (p: string) => void events.push(`release ${p}`) });
+    test("a real run takes the lock before the lane and releases it after, even when an entry throws", async () => {
+      // Fails on: the take/release around the loop in releaseBinariesSection (run-brew.ts): two runs could install into one directory, or the lock stayed held after a throw.
+      const events: string[] = [];
+      const base = env(async () => rel("2026-10-01T00:00:00Z"), events);
+      const throwing: BinEnv = { ...base, listDir: async () => { events.push("lane"); throw new Error("EACCES"); } };
+      await run(BREW, { cfg: { releaseBinaries: [RB], containers: undefined }, binEnv: throwing, ownerLock: lockOf(events) });
+      const mine = events.filter((e) => e === "lane" || e.endsWith(LOCK));
+      expect(mine).toEqual([`take ${LOCK}`, "lane", `release ${LOCK}`]);
+    });
+    test("a run that cannot take the lock skips the lane with a flag: nothing is read or downloaded, rc 0", async () => {
+      // Fails on: the held branch of the lock take in releaseBinariesSection (run-brew.ts): the lane ran beside the other run.
+      const events: string[] = [];
+      const r = await run(BREW, { cfg: { releaseBinaries: [RB] }, binEnv: env(async () => rel("2026-10-01T00:00:00Z"), events), ownerLock: lockOf(events, false) });
+      expect(r.text).toContain("release binaries skipped: another run of this host holds the release-binaries lock");
+      expect(events.filter((e) => e.startsWith("download") || e.startsWith("rename") || e.startsWith("release "))).toEqual([]);
+      expect(r.rc).toBe(0);
+    });
+    test("a lock take that throws is FAILED bin:lock, not a quiet skip", async () => {
+      // Fails on: the catch around the take in releaseBinariesSection (run-brew.ts): a persistent lock fault skipped the lane every run at rc 0.
+      const r = await run(BREW, { cfg: { releaseBinaries: [RB] }, binEnv: env(async () => rel("2026-10-01T00:00:00Z")), ownerLock: { take: async () => { throw new Error("EIO"); }, release: async () => {} } });
+      expect(r.brew).toContain("bin:lock");
+      expect(r.rc).toBe(1);
+    });
+    test("a dry run takes no lock", async () => {
+      // Fails on: the dryRun guard on the take in releaseBinariesSection (run-brew.ts): a dry run took the lock and could block a real run.
+      const events: string[] = [];
+      await run(BREW, { cfg: { releaseBinaries: [RB] }, binEnv: env(async () => rel("2026-10-01T00:00:00Z")), dryRun: true, ownerLock: lockOf(events) });
+      expect(events.filter((e) => e.endsWith(LOCK))).toEqual([]);
+    });
+  });
+  test("an entry that throws is FAILED bin:<name> and the entries after it still run", async () => {
+    // Fails on: the catch around releaseBinaryUpgrade in releaseBinariesSection (run-brew.ts): one throw skipped the later entries and the step.
+    const events: string[] = [];
+    const good = { ...RB, name: "example-two", install: { ...RB.install, dir: "/home.test/.two/bin" } };
+    const base = env(async () => rel("2026-10-01T00:00:00Z"), events);
+    let first = true;
+    const binEnv: BinEnv = { ...base, listDir: async (d) => { if (first) { first = false; throw new Error("EACCES"); } return base.listDir(d); }, exists: async (p) => p.endsWith("/1.0.0/example-engine") };
+    const r = await run(BREW, { cfg: { releaseBinaries: [RB, good] }, binEnv });
+    expect(r.brew).toContain("bin:example-engine");
+    expect(r.brew).toContain("example-two 1.0.0 -> 1.1.0 installed");
+    expect(r.rc).toBe(1);
+  });
+  test("a dry run downloads and renames nothing and says what it would do", async () => {
+    // Fails on: the dryRun pass-through in releaseBinariesSection (run-brew.ts): a dry run installed.
+    const events: string[] = [];
+    const r = await run(BREW, { cfg: { releaseBinaries: [RB] }, binEnv: env(async () => rel("2026-10-01T00:00:00Z"), events), dryRun: true });
+    expect(r.brew).toContain("example-engine: would install 1.1.0 beside 1.0.0");
+    expect(events).toEqual([]);
   });
 });
 

@@ -171,6 +171,14 @@ describe("the dry run it reuses writes nothing", () => {
     expect(h.writes).toEqual(["/state.test/freshness.json"]); // only the freshness record
     expect(t).toContain("app bundles: not checked in readiness (1 configured");
   });
+  test("a configured release binary is not fetched: no release list read, and the report says it was not checked", async () => {
+    // Fails on: the releaseBinaries clear in readiness (readiness.ts): the dry run read the vendor's release list from a readiness report.
+    const rb = { name: "ex", source: { kind: "github", repo: "owner/ex", asset: "x" }, install: { shape: "versioned-dir", dir: "/d", binary: "ex" }, sha256: { source: "asset-digest" }, cooldownDays: 2 };
+    const { h, t } = await run({}, {}, testConfig({ pinRoots: ["/r"], releaseBinaries: [rb as never] }));
+    expect(t).not.toContain("--- release binaries ---");
+    expect(h.writes).toEqual(["/state.test/freshness.json"]);
+    expect(t).toContain("release binaries: not checked in readiness (1 configured");
+  });
   test("a registry that is not an http(s) URL is not handed to curl (no option injection)", async () => {
     const { h, t, r } = await run({}, {}, testConfig({ pinRoots: ["/r"], npmRegistry: "-o/tmp/x" }));
     expect(h.calls.filter((c) => c.startsWith("curl ") && c.includes("-o/tmp/x"))).toEqual([]);

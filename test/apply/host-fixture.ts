@@ -245,6 +245,7 @@ export function testConfig(over: Partial<ApplyConfig> = {}): ApplyConfig {
     typeBTaps: ["example/svc"],
     upstreamTaps: [],
     appBundles: [],
+    releaseBinaries: [],
     hostPrefixes: [],
     pinRoots: [],
     caskExclude: [],
