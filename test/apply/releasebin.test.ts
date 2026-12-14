@@ -426,6 +426,18 @@ describe("leftovers of a killed run", () => {
     expect(r2.status).toBe("held");
     expect(young.events.filter((e) => e.startsWith("rmdir"))).toEqual([]);
   });
+  test("a dangling symlink named like a version is not an error: the real-directory test runs before the stat that follows links", async () => {
+    // Fails on: the order of the version-sweep condition (releasebin.ts): mtimeMs (stat follows links) ran first and logged "could not clean up" ENOENT on every run.
+    const w = world({ emptyDirs: { [`${DIR}/1.1.0`]: 2 * H } });
+    w.env.mtimeMs = async (p) => {
+      if (p === `${DIR}/1.1.0`) throw new Error("ENOENT: dangling link");
+      return NOW.getTime();
+    };
+    w.env.isRealDir = async (p) => p !== `${DIR}/1.1.0`;
+    const r = await run(w);
+    expect(r.log.join("\n")).not.toContain("could not clean up");
+    expect(w.events.filter((e) => e.startsWith("rmdir") || e.startsWith("unlink"))).toEqual([]);
+  });
   test("a version directory that holds anything without the binary is never removed, however old", async () => {
     // Fails on: the emptiness check and the non-recursive rmdir in the version sweep (releasebin.ts): someone's files in <dir>/<version> were deleted.
     const w = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [`${DIR}/1.1.0/notes.txt`]: "mine" }, ages: { [`${DIR}/1.1.0`]: 99 * 24 * H } });

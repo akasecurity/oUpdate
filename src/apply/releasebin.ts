@@ -111,7 +111,7 @@ export async function releaseBinaryUpgrade(env: BinEnv, rb: ReleaseBinary, o: { 
         if (STAGE_DIR.test(d) && (await env.exists(join(dir, d, STAGE_MARK))) && o.now.getTime() - (await env.mtimeMs(join(dir, d))) > STALE_STAGE_MS) {
           await env.remove(join(dir, d));
           log.push(`  ${rb.name}: removed the stage ${d} a killed run left (older than 1 day)`);
-        } else if (VERSION_DIR.test(d) && o.now.getTime() - (await env.mtimeMs(join(dir, d))) > STALE_EMPTY_VERSION_MS && (await env.isRealDir(join(dir, d)))) {
+        } else if (VERSION_DIR.test(d) && (await env.isRealDir(join(dir, d))) && o.now.getTime() - (await env.mtimeMs(join(dir, d))) > STALE_EMPTY_VERSION_MS) {
           // A symlink named like a version is not ours to empty: readdir and unlink would act on its target. Empty means nothing in it but Finder's .DS_Store side file; anything else (the binary included) is someone's and keeps the directory.
           const inside = await env.listDir(join(dir, d));
           if (inside.every((n) => n === ".DS_Store")) {
