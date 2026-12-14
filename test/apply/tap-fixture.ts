@@ -38,7 +38,7 @@ export const GIT_TIMEOUT_MS = 15_000;
 
 /** brew's own portable Ruby, the one the check runs in production, when this host has it (never run through brew itself). */
 let portableRuby: string | undefined | null = null;
-const portableRubyPath = (): string | undefined => {
+export const portableRubyPath = (): string | undefined => {
   if (portableRuby !== null) return portableRuby;
   // No brew on PATH (a CI runner): Bun.spawnSync throws on a missing executable, so look first and catch.
   let ruby: string | undefined;
