@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import type { GhRelease } from "../../src/apply/appbundle.ts";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TooBigError } from "../../src/apply/appbundle.ts";
@@ -63,6 +63,7 @@ function world(o: { files?: Record<string, string>; releases?: (GhRelease & { pu
       if (o.mtimeThrows) throw new Error("EIO");
       return NOW.getTime() - (o.ages?.[p] ?? empties.get(p) ?? 0);
     },
+    isRealDir: async () => true,
     unlink: async (p) => {
       events.push(`unlink ${p}`);
       if (!files.delete(p)) throw new Error("ENOENT");
@@ -218,6 +219,13 @@ describe("release-binary lane, versioned-dir", () => {
     // Fails on: the entry filter before latestStable in releaseBinaryUpgrade (releasebin.ts): a null entry threw.
     const w = world({ releases: [null as never, { assets: [] } as never, release("v1.1.0")] });
     expect((await run(w)).status).toBe("upgraded");
+  });
+  test("a release whose tag is not a string (an array that prints as a tag) is skipped, never a throw", async () => {
+    // Fails on: the typeof tag_name check in the entry filter of releaseBinaryUpgrade (releasebin.ts): String(["v9.9.9"]) matches the stable-tag pattern, so the entry became the newest release and newer() threw a TypeError.
+    const w = world({ releases: [{ ...release("v1.1.0"), tag_name: ["v9.9.9"] } as never] });
+    const r = await run(w);
+    expect(r.status).toBe("current");
+    expect(w.events).toEqual([]);
   });
   test("a release list that is not a list is failed", async () => {
     // Fails on: the Array.isArray check in releaseBinaryUpgrade (releasebin.ts): the error escaped the lane.
@@ -439,7 +447,45 @@ describe("leftovers of a killed run", () => {
     await run(w);
     expect(w.files.get(stale(".oupdate-1.1.0.mine.tmp/notes"))).toBe("mine");
   });
-  test("the lane's own stage carries the marker while it is staged, and the installed version directory does not", async () => {
+  test("the marker holds the run id that names the stage: the given one, or the random one", async () => {
+    // Fails on: the marker content in releaseBinaryUpgrade (releasebin.ts): the literal "run" was written, so a marker never said which run made the stage.
+    const w = world();
+    await run(w);
+    expect(w.files.has(`${DIR}/1.1.0/.oupdate-stage`)).toBe(false);
+    const written = new Map<string, string>();
+    const w2 = world();
+    const wt = w2.env.writeText;
+    w2.env.writeText = async (p, t) => {
+      written.set(p, t);
+      await wt(p, t);
+    };
+    await releaseBinaryUpgrade(w2.env, rb(), { dryRun: false, now: NOW, stageId: "abc123" });
+    expect(written.get(`${DIR}/.oupdate-1.1.0.abc123.tmp/.oupdate-stage`)).toBe("abc123\n");
+    const w3 = world();
+    const written3 = new Map<string, string>();
+    const wt3 = w3.env.writeText;
+    w3.env.writeText = async (p, t) => {
+      written3.set(p, t);
+      await wt3(p, t);
+    };
+    await releaseBinaryUpgrade(w3.env, rb(), { dryRun: false, now: NOW });
+    const [path, text] = [...written3].find(([p]) => p.endsWith("/.oupdate-stage"))!;
+    const id = /\.oupdate-1\.1\.0\.([0-9a-f]{8})\.tmp\//.exec(path)![1];
+    expect(text).toBe(`${id}\n`);
+  });
+  test("a failed removal of the marker after the rename does not fail or undo the install", async () => {
+    // Fails on: the catch on the post-rename marker removal in releaseBinaryUpgrade (releasebin.ts): a failing removal reached the catch of the install and deleted the installed version.
+    const w = world();
+    const remove = w.env.remove;
+    w.env.remove = async (p) => {
+      if (p === `${DIR}/1.1.0/.oupdate-stage`) throw new Error("EBUSY");
+      await remove(p);
+    };
+    const r = await run(w);
+    expect(r.status).toBe("upgraded");
+    expect(w.files.get(`${DIR}/1.1.0/example-engine`)).toBe(BYTES);
+  });
+  test("the lane's own stage carries the marker until it is renamed, and the installed version directory does not keep it", async () => {
     // Fails on: the marker write and removal in releaseBinaryUpgrade (releasebin.ts): a stage without proof was never swept, or the marker file ended up in the installed version.
     const w = world();
     const seen: boolean[] = [];
@@ -449,9 +495,11 @@ describe("leftovers of a killed run", () => {
       await rename(a, b);
     };
     await run(w);
-    expect(seen).toEqual([false]);
-    expect(w.events.some((e) => e === `remove ${DIR}/.oupdate-1.1.0.s1.tmp/.oupdate-stage`)).toBe(true);
+    // The marker is still in the stage when the rename runs (a kill before it leaves a stage the sweep can prove is ours), and gone from the installed directory after.
+    expect(seen).toEqual([true]);
+    expect(w.events.some((e) => e === `remove ${DIR}/1.1.0/.oupdate-stage`)).toBe(true);
     expect(w.files.has(`${DIR}/1.1.0/.oupdate-stage`)).toBe(false);
+    expect(w.files.get(`${DIR}/1.1.0/example-engine`)).toBe(BYTES);
     const w2 = world();
     const mark = w2.env.writeText;
     let marked = false;
@@ -564,6 +612,33 @@ describe("the sweep on a real directory", () => {
       expect(r.log.join("\n")).toContain("removed the stage .oupdate-1.1.0.link.tmp");
       expect(existsSync(join(dir, ".oupdate-1.1.0.link.tmp"))).toBe(false);
       expect(readFileSync(join(target, "precious"), "utf8")).toBe("keep");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("the version sweep on a real directory", () => {
+  test("a symlink named like a version, pointing at a directory holding only .DS_Store, is left alone with its target", async () => {
+    // Fails on: the isRealDir (lstat) test in the version sweep (releasebin.ts): readdir and unlink followed the link and deleted the target's .DS_Store, then rmdir on the link failed.
+    const root = mkdtempSync(join(tmpdir(), "oupdate-vlink-"));
+    try {
+      const dir = join(root, "bin");
+      const target = join(root, "elsewhere");
+      mkdirSync(join(dir, "1.0.0"), { recursive: true });
+      mkdirSync(target);
+      await realBinEnv.writeText(join(dir, "1.0.0", "example-engine"), "old");
+      await realBinEnv.writeText(join(target, ".DS_Store"), "x");
+      symlinkSync(target, join(dir, "1.1.0"));
+      expect(await realBinEnv.isRealDir(join(dir, "1.1.0"))).toBe(false);
+      expect(await realBinEnv.isRealDir(join(dir, "1.0.0"))).toBe(true);
+      expect(await realBinEnv.isRealDir(join(dir, "absent"))).toBe(false);
+      const later = new Date(Date.now() + 3 * 24 * 3600_000);
+      const env: BinEnv = { ...realBinEnv, releases: async () => [release("v1.0.0")] };
+      const r = await releaseBinaryUpgrade(env, rb({ install: { shape: "versioned-dir", dir, binary: "example-engine" } }), { dryRun: false, now: later });
+      expect(r.log.join("\n")).not.toContain("1.1.0");
+      expect(existsSync(join(target, ".DS_Store"))).toBe(true);
+      expect(lstatSync(join(dir, "1.1.0")).isSymbolicLink()).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

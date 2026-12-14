@@ -220,6 +220,8 @@ describe("appBundleUpgrade", () => {
     ["userinfo", "https://example-org" + AT + "github.com/example-org/example-app/releases/download/v1/e"],
     ["http", "http://github.com/example-org/example-app/releases/download/v1/e"],
     ["a port", "https://github.com:8443/example-org/example-app/releases/download/v1/e"],
+    ["an explicit default port (the parsed form drops it, so the string is not the url fetched)", "https://github.com:443/example-org/example-app/releases/download/v1/e"],
+    ["an uppercase host (the parsed form lowercases it)", "https://GitHub.com/example-org/example-app/releases/download/v1/e"],
     ["another host", "https://evil.example/example-org/example-app/releases/download/v1/e"],
     ["another repo", "https://github.com/example-org/other-app/releases/download/v1/e"],
     ["a repo that only starts the same", "https://github.com/example-org/example-app-fork/releases/download/v1/e"],

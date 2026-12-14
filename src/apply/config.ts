@@ -371,8 +371,8 @@ function releaseBinary(v: unknown, i: number): ReleaseBinary {
   const dir = path(v.install, "dir", iw);
   const binary = str(v.install, "binary", iw);
   if (!dir || !binary) throw new Error(`${iw}: dir and binary are required`);
-  // A dir the lane writes beside: normalized (no "..", ".", "//" or trailing slash) and never the root.
-  if (dir === "/" || posix.normalize(dir) !== dir || dir.endsWith("/")) throw new Error(`${iw}.dir must be a normalized absolute path, not "/" (no "..", "." or "//" segments, no trailing slash)`);
+  // A dir the lane writes beside: normalized (no "..", ".", "//" or trailing slash); the root "/" is refused by the trailing-slash rule.
+  if (posix.normalize(dir) !== dir || dir.endsWith("/")) throw new Error(`${iw}.dir must be a normalized absolute path, not "/" (no "..", "." or "//" segments, no trailing slash)`);
   if (binary.includes("/") || binary === "." || binary === ".." || binary.includes("\0")) throw new Error(`${iw}.binary must be a file name`);
   if (v.install.marker !== undefined && v.install.marker !== "verified") throw new Error(`${iw}.marker must be verified`);
   const shw = `${where}.sha256`;
