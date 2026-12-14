@@ -344,3 +344,55 @@ describe("a piped line reads an expansion in a script word's arguments like the 
     expect(held(line)).toEqual([]);
   });
 });
+
+describe("an env -S, flock -c or sudo option a cluster or a prefix hides still holds the piped line", () => {
+  test.each([
+    // Fails on: wrapperLineWalk and unwrapEvalStage, which read -S only as the whole word or with the string attached (`-S`, `-Sstring`): a cluster ending in S
+    // (-iS, -vS) is a flag group whose last letter takes the string, as the host's env runs `env -iS 'echo ok'`.
+    `env -iS 'node -e "$x"'`,
+    `env -vS 'node -e "$x"'`,
+    `env -iS'node -e "$x"'`,
+    // Fails on: wrapperLineWalk, which returned only the -S string: env appends the words after it as arguments of the command the string names
+    // (`env -S cross-env-shell 'node -e "$x"'` runs cross-env-shell with the line as its argument).
+    `env -P /bin -S cross-env-shell 'node -e "$x"'`,
+    `env -S cross-env-shell 'node -e "$x"'`,
+    // Fails on: the same walks, which knew --split-string, --unset, --chdir and flock's --command only by their full names; GNU getopt_long takes any unique prefix.
+    `env --split 'node -e "$x"'`,
+    `env --split-s 'node -e "$x"'`,
+    `env --un FOO node -e "$x"`,
+    `env --chd /tmp node -e "$x"`,
+    `flock --com 'node -e "$x"' /tmp/l`,
+    `flock --comm='node -e "$x"' /tmp/l`,
+    // Fails on: the sudo option skip, whose value letters (u g h p C D R T U) counted only as a whole word: `-iu root` and `-Eu root` take root as a value.
+    `sudo -iu root node -e "$x"`,
+    `sudo -Eu root node -e "$x"`,
+    `sudo -iu root env -S 'node -e "$x"'`,
+    // Fails on: the sudo value-letter groups when they matched an option with its value ATTACHED: in `sudo -uroot cmd` root is the user and the next word is the
+    // command, but root ends in t (and ubuntu in u), so the skip stepped over the command word. Only the first value letter of a group takes the next word.
+    `sudo -uroot sh -c 'node -e "$x"'`,
+    `sudo -ugit sh -c 'node -e "$x"'`,
+    `sudo -uubuntu sh -c 'node -e "$x"'`,
+    `sudo -uubuntu env -S 'node -e "$x"'`,
+    // The sudo rows below that carry no attached -u value were held at base and stay held (the first-value-letter rule must not release them):
+    `sudo -uroot cross-env-shell 'node -e "$x"'`,
+    `sudo -uroot flock /tmp/l -c 'node -e "$x"'`,
+    `sudo -uhugh env -S 'node -e "$x"'`,
+    `doas -uubuntu node -e "$x"`,
+    `doas -uubuntu env -S 'node -e "$x"'`,
+    `sudo -Hg staff node -e "$x"`,
+    `sudo -nu root node -e "$x"`,
+    `sudo -ED /tmp node -e "$x"`,
+  ])("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  test.each([
+    // Controls that stay released as the unpiped line does: a command that runs nothing of the package.
+    `env -iS 'echo ok'`,
+    `env --split 'echo ok'`,
+    `sudo -iu root echo ok`,
+    `flock --com 'echo ok' /tmp/l`,
+  ])("control: %s", (line) => {
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+});

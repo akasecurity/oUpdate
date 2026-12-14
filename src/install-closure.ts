@@ -13552,14 +13552,34 @@ function bodyEvalsExpansion(text: string, depth: number): boolean {
 }
 // The env options the stage reader (unwrapSink) skips a value for. It stays this narrow: reading -P or -a's value there would step over a
 // wrapper written after them, which the stage reader holds today.
-const ENV_SINK_VALUE_OPT = /^(?:-[uC]|--unset|--chdir)$/;
+// GNU getopt_long takes any unique prefix of a long option, so `--split`, `--un` and `--chd` are the full options: `name` is read when w is "--" and a prefix of it
+// at least `min` letters long, with its `=value` when it has one. A prefix GNU finds ambiguous is read too, which only widens the hold.
+function longOpt(w: string, name: string, min: number): { eq: string | undefined } | undefined {
+  if (!w.startsWith("--")) return undefined;
+  const eq = w.indexOf("=");
+  const n = w.slice(2, eq < 0 ? undefined : eq);
+  if (n.length < min || !name.startsWith(n)) return undefined;
+  return { eq: eq < 0 ? undefined : w.slice(eq + 1) };
+}
+const longTakesNext = (w: string, name: string, min: number): boolean => longOpt(w, name, min)?.eq === undefined && longOpt(w, name, min) !== undefined;
+// env's -S in any spelling: `-S str`, `-Sstr`, a flag group that ends in S or has the string after it (`-iS str`, `-vSstr`, `-0S str`), `--split-string str`, `--split-string=str`
+// and a prefix of it (`--split str`). The string is the word after it unless it is attached; `used` is the number of words the option takes.
+function envSplit(w: string, next: string | undefined): { str: string | undefined; used: 1 | 2 } | undefined {
+  const l = longOpt(w, "split-string", 1);
+  if (l) return l.eq !== undefined ? { str: l.eq, used: 1 } : { str: next, used: 2 };
+  const m = /^-[0iv]*S(.*)$/s.exec(w);
+  if (m) return m[1] ? { str: m[1], used: 1 } : { str: next, used: 2 };
+  return undefined;
+}
+// The env options the stage reader (unwrapSink) skips a value for. It stays this narrow: reading -P or -a's value there would step over a
+// wrapper written after them, which the stage reader holds today.
+const ENV_SINK_VALUE_OPT = { test: (w: string): boolean => /^-[uC]$/.test(w) || longTakesNext(w, "unset", 1) || longTakesNext(w, "chdir", 1) };
 // env's options that take the next word as a value, read by the one-layer wrapper walk: -u NAME and -P PATH
 // (macOS and GNU), -C DIR, --chdir, -a and --argv0 (GNU), also last in a cluster (`-iu NAME`). A value is never an -S word: `env -a -S '...'` reads the
 // -S text, as a reader that does not know -a's value does.
-const ENV_VALUE_OPT = /^(?:-[A-Za-z]*[uCPa]|--unset|--chdir|--argv0)$/;
-const ENV_SPLIT_WORD = /^(?:-S|--split-string)$|^-S.|^--split-string=/;
+const ENV_VALUE_OPT = { test: (w: string): boolean => /^-[A-Za-z]*[uCPa]$/.test(w) || longTakesNext(w, "unset", 1) || longTakesNext(w, "chdir", 1) || w === "--argv0" };
 function envTakesValue(w: string, next: string | undefined): boolean {
-  return ENV_VALUE_OPT.test(w) && !/S/.test(w.slice(1, -1)) && !(next !== undefined && ENV_SPLIT_WORD.test(next));
+  return ENV_VALUE_OPT.test(w) && !/S/.test(w.slice(1, -1)) && !(next !== undefined && envSplit(next, undefined) !== undefined);
 }
 // The text a wrapper outside the shell list runs as a line of its own (the unpiped reader reads it as one): `cross-env-shell [A=1] <line>`, `flock [opts] file -c <line>`
 // (also --command), `env -S <line>` (--split-string). Read from the stage's own words, since stageCommand treats env as a prefix and flock's -c as a flag.
@@ -13585,20 +13605,21 @@ function wrapperLineWalk(stage: StageWord[], oneLayer: boolean): string | undefi
     if (bin === "flock") {
       for (let k = 0; k < rest.length; k++) {
         // `-c` may be one of several short flags (`-nc`); it takes the command string as its value.
-        if (/^(?:-c|--command|-[A-Za-z]+c)$/.test(rest[k]!)) return rest[k + 1];
-        if (rest[k]!.startsWith("--command=")) return rest[k]!.slice(10);
+        if (/^(?:-c|-[A-Za-z]+c)$/.test(rest[k]!) || longTakesNext(rest[k]!, "command", 3)) return rest[k + 1];
+        const lc = longOpt(rest[k]!, "command", 3);
+        if (lc?.eq !== undefined) return lc.eq;
       }
       return undefined;
     }
     if (bin === "env") {
       let k = 0;
       for (; k < rest.length; k++) {
-        if (/^(?:-S|--split-string)$/.test(rest[k]!)) return rest[k + 1];
-        if (rest[k]!.startsWith("--split-string=")) return rest[k]!.slice(15);
-        if (/^-S./.test(rest[k]!)) return rest[k]!.slice(2);
+        // The words after the string are arguments of the command it names: the line is the string and them (`env -S cross-env-shell 'node -e "$x"'`).
+        const sp = envSplit(rest[k]!, rest[k + 1]);
+        if (sp) return sp.str === undefined ? undefined : [sp.str, ...rest.slice(k + sp.used)].join(" ");
         // An option that takes its value as the next word (`-u NAME`, `-C DIR`): the value is no command word. The one-layer walk reads every
-        // value option; the all-layers walk reads env as the stage reader does (only -u and -C take a value), so a word after -P or -a that
-        // is a wrapper (`env -P cross-env-shell ...`) is still read as the command by one of the two walks.
+        // value option; the all-layers walk reads env as the stage reader does (only -u and -C take a value), so a word after -P (BSD and GNU
+        // take a value there) or -a (GNU takes the next word whole, so it is never a command) is read as a possible command by that walk: it holds more, never less.
         if (oneLayer ? envTakesValue(rest[k]!, rest[k + 1]) : ENV_SINK_VALUE_OPT.test(rest[k]!)) {
           k++;
           continue;
@@ -14093,10 +14114,10 @@ const STAGE_PM = /^(?:npm|npx|yarn|pnpm)$/;
 const PM_LOOKUP = new Set(["ls", "list", "view", "info", "config", "outdated", "audit", "help", "prefix", "root", "bin", "whoami", "version", "show", "search"]);
 const STAGE_PREFIX = /^(?:env|command|builtin|exec|nohup|time|nice|sudo|stdbuf|timeout)$/;
 // The flags of a prefix command that take a separate value: that word is not the command.
-const PREFIX_VALUE_FLAG: Record<string, RegExp> = {
+const PREFIX_VALUE_FLAG: Record<string, { test(w: string): boolean }> = {
   nice: /^(?:-n|--adjustment)$/,
-  sudo: /^(?:-u|-g|-h|-p|-C|-D|-R|-T|-U|-r|-t|--user|--group|--host|--prompt|--chdir|--close-from)$/,
-  env: /^(?:-u|-C|--unset|--chdir)$/,
+  sudo: /^(?:-(?:(?![ughpCDRTUrt])[A-Za-z])*[ughpCDRTUrt]|--user|--group|--host|--prompt|--chdir|--close-from)$/,
+  env: ENV_SINK_VALUE_OPT,
   exec: /^-a$/,
   timeout: /^(?:-s|-k|--signal|--kill-after)$/,
   stdbuf: /^(?:-i|-o|-e|--input|--output|--error)$/,
@@ -16585,9 +16606,10 @@ function unwrapSink(w0: string[], once = false): { words: string[]; xargs: boole
       i++;
       while (i < w.length && (w[i]!.startsWith("-") || ASSIGN.test(w[i]!))) {
         // `env -S 'sh -s'` splits its string into the command: the string's words come next.
-        const sv = n === "env" ? (w[i] === "-S" || w[i] === "--split-string" ? w[i + 1] : /^-S./.test(w[i]!) ? w[i]!.slice(2) : w[i]!.startsWith("--split-string=") ? w[i]!.slice(15) : undefined) : undefined;
+        const sp = n === "env" ? envSplit(w[i]!, w[i + 1]) : undefined;
+        const sv = sp?.str;
         if (sv !== undefined) {
-          const used = w[i] === "-S" || w[i] === "--split-string" ? 2 : 1;
+          const used = sp!.used;
           w = [...words(sv), ...w.slice(i + used)];
           i = 0;
           break;
@@ -16597,7 +16619,7 @@ function unwrapSink(w0: string[], once = false): { words: string[]; xargs: boole
     } else if (n === "sudo" || n === "doas") {
       layer = true;
       i++;
-      while (i < w.length && w[i]!.startsWith("-")) i += /^-[ughpCDRTU]$/.test(w[i]!) ? 2 : 1;
+      while (i < w.length && w[i]!.startsWith("-")) i += /^-(?:(?![ughpCDRTU])[A-Za-z])*[ughpCDRTU]$/.test(w[i]!) ? 2 : 1;
     } else if (n === "xargs") {
       xargs = true;
       layer = true;
