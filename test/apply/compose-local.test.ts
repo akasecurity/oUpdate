@@ -38,9 +38,10 @@ const IMAGES: Record<string, Img> = {
  * rollbackUpStarts: a failing rollback up (rollbackUp) has started the old image all the same. afterRollbackUp: a `ps -q` after the
  * second up fails. oneoffs: stopped one-off containers (compose run) of web that `ps -a -q` lists, ids starting with f.
  * probeExits: how many of the service's last containers exit during its first check probe. tms: each call's timeoutMs.
+ * upErr: the stderr of a failing first up (default: a port error).
  * readMin: a `ps -q` or image read given less than this many ms times out, as docker would with so little time.
  */
-function fake(o: { readMin?: number; compose?: number; running?: Record<string, string[]>; pulled?: string; pull?: number; up?: number; upTimeout?: boolean; stopping?: boolean; upRuns?: string; timeout?: string; images?: Record<string, Img>; checks?: (line: string, runs: string | undefined, cid: string) => { rc: number; out: string; timedOut?: boolean }; tag?: number; rollbackUp?: number; rollbackRuns?: string; probeMs?: number; probeSwaps?: string; exited?: number; removed?: number; afterUp?: "fail" | "timeout"; stale?: number; upRecreates?: boolean; config?: Record<string, unknown>; rollbackUpStarts?: boolean; afterRollbackUp?: boolean; oneoffs?: number; probeExits?: number } = {}) {
+function fake(o: { upErr?: string; readMin?: number; compose?: number; running?: Record<string, string[]>; pulled?: string; pull?: number; up?: number; upTimeout?: boolean; stopping?: boolean; upRuns?: string; timeout?: string; images?: Record<string, Img>; checks?: (line: string, runs: string | undefined, cid: string) => { rc: number; out: string; timedOut?: boolean }; tag?: number; rollbackUp?: number; rollbackRuns?: string; probeMs?: number; probeSwaps?: string; exited?: number; removed?: number; afterUp?: "fail" | "timeout"; stale?: number; upRecreates?: boolean; config?: Record<string, unknown>; rollbackUpStarts?: boolean; afterRollbackUp?: boolean; oneoffs?: number; probeExits?: number } = {}) {
   const time = { t: 0 };
   const exited = new Set<string>();
   const calls: string[] = [];
@@ -111,7 +112,7 @@ function fake(o: { readMin?: number; compose?: number; running?: Record<string, 
       if (ups > 1 && o.rollbackUp && !o.rollbackUpStarts) return { rc: o.rollbackUp, out: "", err: "port is already allocated" };
       if (o.stopping) return { rc: 143, out: "", err: "oupdate is stopping: not started" };
       const failUp = ups === 1 && (o.upTimeout || o.up);
-      if (failUp && !o.upRecreates) return o.upTimeout ? { rc: 124, out: "", err: "", timedOut: true } : { rc: o.up!, out: "", err: "port is already allocated" };
+      if (failUp && !o.upRecreates) return o.upTimeout ? { rc: 124, out: "", err: "", timedOut: true } : { rc: o.up!, out: "", err: o.upErr ?? "port is already allocated" };
       // A started service runs what up chose: the pulled image, or (upRuns) another one fetched at up time.
       const cids = bySvc.get(m[1]!) ?? [];
       for (const cid of ups === 1 && o.stale ? cids.slice(0, -o.stale) : cids) containers.set(cid, (ups > 1 ? o.rollbackRuns : undefined) ?? o.upRuns ?? tagged ?? o.pulled ?? NEW);
@@ -175,6 +176,13 @@ describe("composeStep", () => {
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toContain("RUN apk add app=1.4");
     expect(prompts[0]).not.toContain("app=1.3");
+  });
+  test("an up -d that itself ended with 143 and says 'not started' is a failed up, not a stop hold", async () => {
+    // Fails on: the stop test after up in composeStep (compose-local.ts): it matched any stderr containing "not started" and held the service as stopping.
+    const f = fake({ up: 143, upErr: "container web was not started", checks: () => ({ rc: 0, out: "200" }) });
+    const { res } = await step(f, { web: { policy: "auto", rollback: false } });
+    expect(res?.failed).toEqual(["web"]);
+    expect(res?.parts.join("\n")).not.toContain("not started (stopping)");
   });
   test("a service whose image is a digest reference is held before any pull: such a reference cannot be a docker tag target, so a rollback could never run", async () => {
     // Fails on: the digest test beside IMAGE_REF in composeStep (compose-local.ts): the reference passed IMAGE_REF, was pulled and started, and a failed check could only fail its rollback re-tag.

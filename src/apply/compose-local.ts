@@ -25,7 +25,7 @@
 // A new container that is not running after the up is a failed check. A state that cannot be read or written is a FAILED
 // part (stateFailed), and an unread state is never written over. No check: no change.
 
-import type { Exec } from "./exec.ts";
+import { STOPPING_NOT_STARTED, type Exec } from "./exec.ts";
 import type { ApplyFs } from "./fs.ts";
 import type { ImageEvidence } from "../targets/broker/answer.ts";
 import { approvedAnswer, layerDiffs, reviewDiff, structuralHits } from "../targets/compose/evidence.ts";
@@ -369,7 +369,7 @@ export async function composeStep(
         continue;
       }
       const started = await up(name);
-      if (started.rc === 143 && !started.timedOut && started.err.includes("not started")) {
+      if (started.rc === 143 && !started.timedOut && started.err === STOPPING_NOT_STARTED) {
         // The run is stopping: exec started nothing, so the service still runs its old image.
         flags.push(`flag: HELD service ${name}, approved, not started (stopping)`);
         continue;

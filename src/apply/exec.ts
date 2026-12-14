@@ -290,10 +290,12 @@ const text = (c: Capture) => (c.dropped ? `[... ${c.dropped} earlier bytes trunc
  * child could finish and be reaped with no 'exit'/'close' event ever delivered (seen on the first
  * spawn in a process), so a finished command was waited on to its timeout.
  */
+/** The answer of an exec that was not started because the run is stopping (rc 143): the caller tells it from a command that itself ended with 143. */
+export const STOPPING_NOT_STARTED = "oupdate is stopping: not started";
 export const realExec: Exec = async (argv, opts = {}) => {
   // A caller bug, not a runtime condition: said at once, never quietly turned into some other bound.
   if (typeof opts.maxBytes === "number" && (Number.isNaN(opts.maxBytes) || opts.maxBytes < 0)) throw new RangeError(`exec maxBytes must not be negative or NaN, got ${opts.maxBytes}`);
-  if (stopping && !opts.force) return { rc: 143, out: "", err: "oupdate is stopping: not started" };
+  if (stopping && !opts.force) return { rc: 143, out: "", err: STOPPING_NOT_STARTED };
   let p: Bun.Subprocess<"ignore", "pipe", "pipe">;
   try {
     p = Bun.spawn(argv, {
