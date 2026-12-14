@@ -150,6 +150,47 @@ describe("chunkedReview budgetMs", () => {
     expect(res.log).toContain("APPROVE came in after the review time budget ran out: held");
   }, 8000);
 
+  test("a contradictory APPROVE on the re-ask that comes back after the budget ran out is the FLAG with its reason, not a budget stop", async () => {
+    // Fails on: the `!(v.contradictory && !retry)` term of the late-APPROVE check in reviewChunk (verdict.ts): the final attempt's contradictory APPROVE returned UNAVAILABLE before the FLAG branch and its reason was lost.
+    let n = 0;
+    const r = { name: "late", review: async () => (n++, n === 2 && (await Bun.sleep(300)), "APPROVE\nbut do not install this") };
+    const res = await chunkedReview(r, {
+      title: "Type B review", label: "pkgx", upgrade: "1.0 → 1.1", head: "HEAD", tail: "TAIL",
+      diff: genFile("a.py", 20), host: "fixture", notify: () => {}, budgetMs: 150,
+    });
+    expect(n).toBe(2);
+    expect(res.approved).toBe(false);
+    expect(res.reason).toBe("APPROVE (contradictory APPROVE)");
+    expect(res.log).not.toContain("APPROVE came in after the review time budget ran out: held");
+  }, 8000);
+
+  test("a clean APPROVE on the re-ask that comes back after the budget ran out holds on the budget", async () => {
+    // Fails on: the `!retry` term of the late-APPROVE check in reviewChunk (verdict.ts) flipped to skip every re-ask's check (`v.contradictory || !retry`): the late clean APPROVE on the second call landed.
+    let n = 0;
+    const r = { name: "late", review: async () => (n++, n === 2 && (await Bun.sleep(300)), n === 1 ? "APPROVE\nbut do not install this" : "APPROVE\nno attack indicators found") };
+    const res = await chunkedReview(r, {
+      title: "Type B review", label: "pkgx", upgrade: "1.0 → 1.1", head: "HEAD", tail: "TAIL",
+      diff: genFile("a.py", 20), host: "fixture", notify: () => {}, budgetMs: 150,
+    });
+    expect(n).toBe(2);
+    expect(res.approved).toBe(false);
+    expect(res.reason).toBe("review time budget (150 ms) spent: manual review");
+    expect(res.log).toContain("APPROVE came in after the review time budget ran out: held");
+  }, 8000);
+  test("a contradictory APPROVE on the first call that comes back after the budget ran out holds on the budget, with no re-ask", async () => {
+    // Fails on: the `retry` term of the late-APPROVE check in reviewChunk (verdict.ts): the late first answer was taken for a re-ask's FLAG, or asked again with no time left.
+    let n = 0;
+    const r = { name: "late", review: async () => (n++, await Bun.sleep(300), "APPROVE\nbut do not install this") };
+    const res = await chunkedReview(r, {
+      title: "Type B review", label: "pkgx", upgrade: "1.0 → 1.1", head: "HEAD", tail: "TAIL",
+      diff: genFile("a.py", 20), host: "fixture", notify: () => {}, budgetMs: 100,
+    });
+    expect(n).toBe(1);
+    expect(res.approved).toBe(false);
+    expect(res.reason).toBe("review time budget (100 ms) spent: manual review");
+    expect(res.log).toContain("APPROVE came in after the review time budget ran out: held");
+  }, 8000);
+
   test("a wall clock that steps back during a call does not stretch the budget: the late APPROVE holds", async () => {
     // Fails on: the deadline in chunkedReview (chunked.ts) measured on Date.now: the step back reads as an hour left.
     const r = { name: "late", review: async () => (wallClockStepsBack(), await Bun.sleep(300), "APPROVE\nno attack indicators found") };

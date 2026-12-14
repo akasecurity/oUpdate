@@ -182,6 +182,16 @@ describe("a failure that another try cannot fix is not retried, and still names 
     expect(calls.length).toBe(1);
     expect(r.decision).not.toBe("land");
   });
+  test("a non-transient failure that arrives once the read time budget is spent is the budget stop, with the failure named", async () => {
+    // Fails on: the `spent()` check before the non-transient throw in reviewPart (review.ts): a 401 that came after a stalled fallback was reported as a reviewer failure, not a budget cutoff.
+    let n = 0;
+    const r = await run({}, { maxReadMs: 10, reviewer: { name: "cmd", review: async () => (n++, await Bun.sleep(40), Promise.reject(new ReviewerError("401 unauthorized"))) } });
+    expect(reviewerLayer(r).verdict).toBe("stop");
+    expect(reviewerLayer(r).detail).toStartWith("0 of 5 part(s) read, the read time budget of 10 ms ran out");
+    expect(reviewerLayer(r).detail).toContain("401 unauthorized");
+    expect(n).toBe(1);
+    expect(r.decision).not.toBe("land");
+  });
   test("a non-transient failure stays an error under a budget", async () => {
     const r = await run({ 1: "400" }, { maxReadMs: 5000 });
     expect(reviewerLayer(r).verdict).toBe("error");

@@ -2774,7 +2774,11 @@ async function reviewPart(reviewer: Reviewer, prompt: string, i: number, n: numb
   try {
     return await reviewer.review(prompt, cap());
   } catch (e) {
-    if (!transient(e)) throw new Error(`part ${i + 1}/${n} failed: ${msg(e)}`);
+    // A failure that came once the budget was spent (a 401 after a stalled fallback) is the budget stop, with the failure named, not a plain reviewer failure.
+    if (!transient(e)) {
+      if (spent()) return { spent: `part ${i + 1}/${n}: ${msg(e)}` };
+      throw new Error(`part ${i + 1}/${n} failed: ${msg(e)}`);
+    }
     if (spent() || (e as ReviewerError).capped) return { spent: `part ${i + 1}/${n}: ${msg(e)}` };
     first = e;
   }
