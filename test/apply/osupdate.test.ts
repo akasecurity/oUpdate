@@ -224,28 +224,54 @@ describe("osUpdateStep", () => {
     const r = await run(BASE_OTHER, { ...CFG, drainCommand: ["/h.test/bin/drainer", "--flag"] });
     expect(r.calls.filter((c) => c.includes("drainer"))).toEqual(["/h.test/bin/drainer --flag drain hosta --timeout 600", "/h.test/bin/drainer --flag undrain hosta"]);
   });
-  test("20,000 running jobs give a short report: ten named, then 'and N more', the line under 600 characters", async () => {
-    // Fails on: jobsText and the LINE_MAX cut (osupdate.ts): a drain that listed 20,000 jobs produced a 300 KB report and log line.
-    const many = "still running on hosta: 20000\n" + Array.from({ length: 20_000 }, (_, i) => `  r${i}  build ${"x".repeat(60)}`).join("\n") + "\n";
-    const r = await run({ ...BASE, "/opt/example/fleet host drain": { rc: 1, out: many } });
-    expect(r.res!.line.length).toBeLessThanOrEqual(600);
-    expect(r.res!.line).toContain("and 19990 more");
-    expect(r.res!.line).toContain("r0 build");
-    expect(r.res!.line).not.toContain("r10 build");
-    for (const l of r.res!.log) expect(l.length).toBeLessThan(700);
+  test("a busy report names exactly ten jobs and the exact count of the rest, at 10, 11 and 20,000 jobs of 80-character names", async () => {
+    // Fails on: cutting each name before the join in jobsText (osupdate.ts): cutting after it showed six names and a count that hid the rest.
+    for (const n of [10, 11, 20_000]) {
+      const out = `still running on hosta: ${n}\n` + Array.from({ length: n }, (_, i) => `  r${i}  ${"x".repeat(80 - String(i).length - 3)}`).join("\n") + "\n";
+      const r = await run({ ...BASE, "/opt/example/fleet host drain": { rc: 1, out } });
+      const line = r.res!.line;
+      expect(line.length).toBeLessThanOrEqual(600);
+      expect(line.match(/\br\d+ x/g)).toHaveLength(10);
+      expect(line.includes("r9 ")).toBe(true);
+      expect(line.includes("r10 ")).toBe(false);
+      if (n === 10) expect(line).not.toContain("more");
+      else expect(line).toContain(`and ${n - 10} more`);
+      for (const l of r.res!.log) expect(l.length).toBeLessThanOrEqual(600);
+    }
+  });
+  test("every line the step writes is at most 600 characters, a 5,000-character host name and a long command included", async () => {
+    // Fails on: shown(line, LINE_MAX) in done() and the cap in note() (osupdate.ts): a long host name equal to the local one gave a 5,452-character log line.
+    const host = "a".repeat(5000);
+    const long = "/opt/" + "d".repeat(900);
+    const f = fake({ ...BASE, [`${long} host drain`]: { out: `DRAINED ${host}\n` } });
+    const res = await osUpdateStep(f.x, host, { ...CFG, drainCommand: [long, "host"] }, { dryRun: false, platform: "darwin", localHost: host });
+    // the drain ran: the long host reached the log, cut at the cap
+    expect(res!.log.some((l) => l.length === 600)).toBe(true);
+    expect(res!.line.length).toBeLessThanOrEqual(600);
+    for (const l of res!.log) expect(l.length).toBeLessThanOrEqual(600);
+    expect(res!.log.length).toBeGreaterThan(0);
+    const mismatch = await osUpdateStep(fake(BASE).x, host, CFG, { dryRun: true, platform: "darwin", localHost: "hosta" });
+    expect(mismatch!.line.length).toBeLessThanOrEqual(600);
+    const dry = await osUpdateStep(fake(BASE).x, host, CFG, { dryRun: true, platform: "darwin", localHost: host });
+    expect(dry!.line.length).toBeLessThanOrEqual(600);
   });
   test("a drain command that cannot start says why (the errno code only) and the undrain warning does not claim a mark", async () => {
     // Fails on: startFailure and notStarted (osupdate.ts): a missing command read as "drain exited 127" and the warning implied a drain had happened.
-    const r = await run({ ...BASE, "/opt/example/fleet host drain": { rc: 127, out: "" }, "/opt/example/fleet host undrain": { rc: 127 } });
-    expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 pending, drain did not start (not started)");
     const withCode = fake({ ...BASE });
-    const x: Exec = async (argv, o) => (argv.includes("drain") ? { rc: 127, out: "", err: "ENOENT: no such file or directory, posix_spawn '/secret/path/drainer'" } : withCode.x(argv, o));
+    const x: Exec = async (argv, o) => (argv.includes("drain") ? { rc: 127, out: "", err: "ENOENT: no such file or directory, posix_spawn '/secret/path/drainer'", spawnFailed: true } : argv.includes("undrain") ? { rc: 127, out: "", err: "ENOENT", spawnFailed: true } : withCode.x(argv, o));
     const res = await osUpdateStep(x, "hosta", CFG, { dryRun: false, platform: "darwin", localHost: "hosta" });
     expect(res?.line).toBe("macOS Example 27.2.1-24Z99 pending, drain did not start (ENOENT)");
     expect(res?.line).not.toContain("secret");
     expect(res?.log.join("\n")).not.toContain("secret");
-    expect(r.res?.log.join("\n")).toContain("the drain did not start, so no mark was set by this run");
-    expect(r.res?.log.join("\n")).not.toContain("the mark stays");
+    expect(res?.log.join("\n")).toContain("the drain did not start, so no mark was set by this run");
+    expect(res?.log.join("\n")).not.toContain("the mark stays");
+  });
+  test("a drain script that ran and exited 127 is a failed drain, not a drain that did not start", async () => {
+    // Fails on: keying startFailure on spawnFailed (osupdate.ts) instead of rc 127: a started script exiting 127 (command not found inside it) was reported as no mark set.
+    const r = await run({ ...BASE, "/opt/example/fleet host drain": { rc: 127, out: "" }, "/opt/example/fleet host undrain": { rc: 1 } });
+    expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 pending, drain failed (rc 127)");
+    expect(r.res?.log.join("\n")).toContain("the mark stays until it is undrained");
+    expect(r.res?.log.join("\n")).not.toContain("did not start");
   });
   test("the host-name pattern alone refuses a host that equals the local name", async () => {
     // Fails on: !HOST_NAME.test(host) (osupdate.ts): a host argument that looks like an option reached the drain command whenever the local name matched it.
@@ -334,6 +360,23 @@ describe("a stop signal through the real exec", () => {
       }
     }, 20_000);
   }
+  test("realExec marks a command that could not be spawned, and not one that ran and exited 127", async () => {
+    // Fails on: spawnFailed in realExec's catch (exec.ts): a missing command and a script that exits 127 looked the same.
+    const dir = mkdtempSync(join(tmpdir(), "oupdate-spawn-"));
+    try {
+      const missing = await realExec([join(dir, "absent")]);
+      expect(missing.rc).toBe(127);
+      expect(missing.spawnFailed).toBe(true);
+      const script = join(dir, "x127");
+      writeFileSync(script, "#!/bin/sh\nexit 127\n");
+      chmodSync(script, 0o755);
+      const ran = await realExec([script]);
+      expect(ran.rc).toBe(127);
+      expect(ran.spawnFailed).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   test("an undrain that a stop killed is redone by the stop task", async () => {
     // Fails on: the killed() retry in the stop task (osupdate.ts): an undrain SIGKILLed mid-run (rc 137) was never repeated.
     resetStopping();
@@ -370,8 +413,9 @@ describe("apply.osUpdate config", () => {
     // Fails on: drainCommand() in config.ts: a bare name (found on PATH), spaces in a word or an empty list reached the step.
     const parse = (c: unknown) => parseApplyConfig(JSON.stringify({ apply: { stateDir: "/state.test", osUpdate: { drainCommand: c } } }), "hosta");
     expect(parse(["/opt/example/fleet", "host"]).osUpdate.drainCommand).toEqual(["/opt/example/fleet", "host"]);
-    for (const bad of [["drainer", "host"], ["/opt/example/fleet host"], ["/opt/x", "a b"], ["/opt/x", "a\u0000b"], ["/opt/x", "a\u001b[31m"], ["/opt/x\n"], "/opt/x", [1], ["/opt/x", ...Array.from({ length: 64 }, () => "w")]]) expect(() => parse(bad)).toThrow("drainCommand");
+    for (const bad of [["drainer", "host"], ["/opt/example/fleet host"], ["/opt/x", "a b"], ["/opt/x", "a\u0000b"], ["/opt/x", "a\u001b[31m"], ["/opt/x", "a\u009bb"], ["/opt/x", "a\u200bb"], ["/opt/x", "a\ufeffb"], ["/opt/x", "a".repeat(4097)], ["/opt/x\n"], "/opt/x", [1], ["/opt/x", ...Array.from({ length: 64 }, () => "w")]]) expect(() => parse(bad)).toThrow("drainCommand");
     expect(parse([]).osUpdate.drainCommand).toEqual([]);
+    expect(parse(["/opt/x", "a".repeat(4096)]).osUpdate.drainCommand[1]).toHaveLength(4096);
     expect(parse(["/opt/x", ...Array.from({ length: 63 }, () => "w")]).osUpdate.drainCommand).toHaveLength(64);
   });
   test("a given osUpdate keeps the other defaults, maxMinorOnly stays true", () => {

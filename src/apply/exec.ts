@@ -10,6 +10,8 @@ export interface ExecResult {
   timedOut?: boolean;
   /** A stream grew past its bound (and the command was not log-only): the command was stopped, out is empty and rc is OVER_BOUND_RC. Never a partial answer. */
   truncated?: true;
+  /** The command could not be started at all (rc 127 from a failed spawn, not from a program that ran and exited 127). */
+  spawnFailed?: true;
   /** With timedOut or truncated: the pid (and process group) of the command that was signalled, for the caller to see whether it is gone. */
   pid?: number;
 }
@@ -307,7 +309,7 @@ export const realExec: Exec = async (argv, opts = {}) => {
       detached: true,
     } as never) as unknown as Bun.Subprocess<"ignore", "pipe", "pipe">;
   } catch (e) {
-    return { rc: 127, out: "", err: e instanceof Error ? e.message : String(e) };
+    return { rc: 127, out: "", err: e instanceof Error ? e.message : String(e), spawnFailed: true };
   }
   const pid = p.pid;
   live.add(pid);
