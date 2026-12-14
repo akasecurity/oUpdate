@@ -18,7 +18,7 @@ import type { ClaudePluginsConfig } from "./claude-plugins.ts";
 import { DEFAULT_PI_ROOTS, type PiPackagesConfig } from "./extensions/pi.ts";
 import type { PiPinConfig } from "./extensions/pin.ts";
 import { parseFirewallAllow, type FirewallAllow } from "./firewall.ts";
-import { OS_UPDATE_DEFAULTS, type OsUpdateConfig } from "./osupdate.ts";
+import { OS_UPDATE_DEFAULTS, USER_NAME, type OsUpdateConfig } from "./osupdate.ts";
 import { validateReviewerSpec, type ReviewerSpec } from "../adapters/reviewer/spec.ts";
 
 export interface RestartHelper {
@@ -795,6 +795,14 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
   };
 }
 
+/** The authrestart user: a lower-case macOS short name; it later goes into a privileged-helper slot, so anything else is an error. */
+function osUser(v: Obj, w: string): string {
+  const u = str(v, "authrestartUser", w);
+  if (u === undefined) return "";
+  if (!USER_NAME.test(u)) throw new Error(`${w}.authrestartUser must be a lower-case user short name (letters, digits, _ and -, at most 32, not starting with a digit or -)`);
+  return u;
+}
+
 /** apply.osUpdate: every key optional, all off or inert by default (OS_UPDATE_DEFAULTS). */
 function parseOsUpdate(v: unknown, w: string): OsUpdateConfig {
   if (v === undefined) return { ...OS_UPDATE_DEFAULTS, allowLabels: [] };
@@ -804,10 +812,10 @@ function parseOsUpdate(v: unknown, w: string): OsUpdateConfig {
   if (maxMinor !== undefined && typeof maxMinor !== "boolean") throw new Error(`${w}.maxMinorOnly must be true or false`);
   return {
     enabled: flag(v, "enabled", w),
-    drainTimeoutS: posInt(v, "drainTimeoutS", w, 86_400) ?? OS_UPDATE_DEFAULTS.drainTimeoutS,
+    drainTimeoutS: posInt(v, "drainTimeoutS", w, 3600) ?? OS_UPDATE_DEFAULTS.drainTimeoutS,
     maxMinorOnly: maxMinor ?? OS_UPDATE_DEFAULTS.maxMinorOnly,
     allowLabels: list(v, "allowLabels", w) ?? [],
-    authrestartUser: str(v, "authrestartUser", w) ?? "",
+    authrestartUser: osUser(v, w),
   };
 }
 

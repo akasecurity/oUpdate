@@ -55,6 +55,7 @@ import { makeRunRecord } from "./run-record.ts";
 import { PINNED_READ_TIMEOUT_MS, pinnedDaemonNote } from "./pinned-daemon.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { firewallAllow } from "./firewall.ts";
+import { hostname } from "node:os";
 import { osUpdateStep } from "./osupdate.ts";
 import { pendingFromOutdated, trackStuck } from "./stuck.ts";
 import { awaitingTapApproval, typeBUpgrades, type TypeBEnv, type TypeBOptions } from "./typeb.ts";
@@ -146,10 +147,25 @@ export async function applyHost(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts:
     }
   }
   try {
-    return await runApply(cfg, exec, fs, opts, sweepLock);
+    return await osUpdateAfter(cfg, exec, fs, opts, await runApply(cfg, exec, fs, opts, sweepLock));
   } finally {
     if (sweepLock.held) await ownerLock.release(sweepLock.path).catch(() => undefined);
   }
+}
+
+/**
+ * The OS-update step (osupdate.ts) runs last, after the summary and last-run.json are written: a drain can wait for minutes and a restart ends the run.
+ * Its lines follow the summary block, as the policy notes do; a failed token makes the rc 1. Cost of the order: its outcome is in the log and the rc,
+ * not in the summary block, the brew line or last-run.json. Off unless apply.osUpdate.enabled.
+ */
+async function osUpdateAfter(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOptions, res: ApplyResult): Promise<ApplyResult> {
+  if (!cfg.osUpdate.enabled || opts.isStopping?.() || execStopping()) return res;
+  const bin = join(fs.home, ".local", "bin", "drain-tool");
+  const os = await osUpdateStep(exec, cfg.host, cfg.osUpdate, { dryRun: opts.dryRun, platform: process.platform, localHost: opts.localHost ?? hostname().split(".")[0]!, ...((await fs.exists(bin)) ? { bin } : {}) });
+  if (!os) return res;
+  const lines = ["", "--- os update ---", ...os.log, `  os: ${os.line}`];
+  for (const l of lines) opts.onLine?.(l);
+  return { ...res, log: [...res.log, ...lines], rc: os.failed.length ? 1 : res.rc };
 }
 
 async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOptions, sweepLock: { path: string; held: boolean | undefined; why: string }): Promise<ApplyResult> {
@@ -601,16 +617,6 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     if (b.noBrew || !cfg.firewallAllow.length || process.platform !== "darwin") return;
     log.push("", "--- firewall allow ---");
     b.firewall = await firewallAllow({ exec: x, exists: fs.exists, platform: process.platform }, cfg.firewallAllow, { dryRun, log });
-  });
-  // The OS-update step: reads the pending update and drains the host; the install is not built yet (osupdate.ts). Off unless osUpdate.enabled.
-  await step("brew", "os update", async () => {
-    const os = await osUpdateStep(x, host, cfg.osUpdate, { dryRun, platform: process.platform });
-    if (!os) return;
-    log.push("", "--- os update ---", ...os.log, `  os: ${os.line}`);
-    b.appNotes.push(`os: ${os.line}`);
-    b.failed.push(...os.failed);
-    // b.flagged is read right after the brew step, before this one: a hold is a held name (last-run.json), as for the release binaries.
-    if (os.flagged) b.appHeld.push("os-update");
   });
   await step("brew", "stuck tracking", async () => {
     if (dryRun || b.noBrew) return;

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { OS_UPDATE_DEFAULTS, osUpdateStep, parsePendingOs, runningJobs, type OsUpdateConfig } from "../../src/apply/osupdate.ts";
-import type { Exec } from "../../src/apply/exec.ts";
+import { OS_UPDATE_DEFAULTS, osUpdateStep, parsePendingOs, runningJobs, shown, type OsUpdateConfig } from "../../src/apply/osupdate.ts";
+import { resetStopping, runStopTasks, type Exec } from "../../src/apply/exec.ts";
 import { parseApplyConfig } from "../../src/apply/config.ts";
 
 const LISTING = `Software Update Tool
@@ -20,19 +20,21 @@ const CFG: OsUpdateConfig = { ...OS_UPDATE_DEFAULTS, enabled: true, authrestartU
 /** A scripted exec: records every argv; each command answers from `a`, a missing key is rc 0 with no output. */
 function fake(a: Record<string, { rc?: number; out?: string }> = {}) {
   const calls: string[] = [];
-  const x: Exec = async (argv) => {
+  const forced: string[] = [];
+  const x: Exec = async (argv, opts) => {
     const k = argv.join(" ");
     calls.push(k);
+    if (opts?.force) forced.push(k);
     const key = Object.keys(a).find((p) => k.startsWith(p));
     const r = key ? a[key]! : {};
     return { rc: r.rc ?? 0, out: r.out ?? "", err: "" };
   };
-  return { x, calls };
+  return { x, calls, forced };
 }
 const BASE = { "softwareupdate -l": { out: LISTING }, "sw_vers": { out: "27.2\n" }, "drain-tool host drain": { out: "DRAINED hosta\n" } };
-const run = (a: Record<string, { rc?: number; out?: string }>, cfg = CFG, o = { dryRun: false, platform: "darwin" }) => {
+const run = (a: Record<string, { rc?: number; out?: string }>, cfg = CFG, o: { dryRun: boolean; platform: string; localHost?: string; bin?: string } = { dryRun: false, platform: "darwin" }, host = "hosta") => {
   const f = fake(a);
-  return osUpdateStep(f.x, "hosta", cfg, o).then((res) => ({ res, calls: f.calls }));
+  return osUpdateStep(f.x, host, cfg, { localHost: "hosta", ...o }).then((res) => ({ res, calls: f.calls, forced: f.forced }));
 };
 
 describe("parsePendingOs", () => {
@@ -44,6 +46,22 @@ describe("parsePendingOs", () => {
       { label: "Example Shutdown-2.0", version: "2.0", restart: false },
     ]);
     expect(parsePendingOs("No new software available.\n")).toEqual([]);
+  });
+  test("the Action is the field after Size: a title or a longer word does not count", () => {
+    // Fails on: the anchors in parsePendingOs (osupdate.ts): Action: restartless, or a title holding Action: restart, was taken as a restart.
+    const one = (detail: string) => parsePendingOs(`* Label: L\n\t${detail}\n`)[0]!;
+    expect(one("Title: T, Version: 1.0, Size: 1K, Recommended: YES, Action: restartless,").restart).toBe(false);
+    expect(one("Title: T, Action: restart, Version: 1.0, Size: 1K, Recommended: YES,").restart).toBe(false);
+    expect(one("Title: T, Version: 1.0, Size: 1K, Recommended: YES, Action: restart").restart).toBe(true);
+  });
+  test("the version is the Version field before Size, not one inside the title", () => {
+    // Fails on: the Version anchor in parsePendingOs (osupdate.ts): a title holding Version: 27.9 hid the real 28.0.
+    expect(parsePendingOs("* Label: L\n\tTitle: macOS Version: 27.9, Version: 28.0, Size: 1K, Recommended: YES, Action: restart,\n")[0]!.version).toBe("28.0");
+  });
+  test("shown strips control bytes and ANSI and cuts at 80 characters", () => {
+    // Fails on: the strip and the cut in shown (osupdate.ts): a hostile label reached the log with its escapes and its length.
+    expect(shown("a\x1b[31mred\x1b[0m\nb\x07")).toBe("ared b");
+    expect(shown("x".repeat(500))).toHaveLength(80);
   });
   test("runningJobs reads the rid and label pairs after the still-running line", () => {
     // Fails on: the two-space row pattern in runningJobs (osupdate.ts): the busy report named no job.
@@ -135,8 +153,8 @@ describe("osUpdateStep", () => {
       if (k.startsWith("drain-tool host drain")) throw new Error("boom");
       return { rc: 0, out: k.startsWith("softwareupdate") ? LISTING : "27.2\n", err: "" };
     };
-    await expect(osUpdateStep(x, "hosta", CFG, { dryRun: false, platform: "darwin" })).rejects.toThrow("boom");
-    expect(calls).toContain("drain-tool host undrain hosta");
+    await expect(osUpdateStep(x, "hosta", CFG, { dryRun: false, platform: "darwin", localHost: "hosta" })).rejects.toThrow("boom");
+    expect(calls.filter((c) => c === "drain-tool host undrain hosta")).toHaveLength(1);
   });
   test("a failed undrain is os:undrain", async () => {
     // Fails on: the undrain rc check (osupdate.ts): a mark left behind went unreported.
@@ -144,14 +162,100 @@ describe("osUpdateStep", () => {
     expect(r.res?.failed).toEqual(["os:undrain"]);
     expect(r.res?.log.join("\n")).toContain("WARNING drain-tool host undrain hosta exited 1");
   });
+  test("a host that is not this machine is never drained: nothing runs", async () => {
+    // Fails on: the host check in osUpdateStep (osupdate.ts): --host other drained another machine.
+    for (const host of ["other-host", "--timeout", "a b", "hosta;x"]) {
+      const r = await run(BASE, CFG, { dryRun: false, platform: "darwin" }, host);
+      expect(r.res?.line).toContain("host mismatch");
+      expect(r.res?.flagged).toBe(true);
+      expect(r.calls).toEqual([]);
+    }
+  });
+  test("a label and a Version that disagree are refused, and so is a title-hidden major", async () => {
+    // Fails on: the label-major compare and the Version anchor (osupdate.ts): a drain and install for a 28.x label on a 27.2 host.
+    const lbl = "* Label: macOS Tahoe 28.0-1\n\tTitle: T, Version: 27.3, Size: 1K, Recommended: YES, Action: restart,\n";
+    const a = await run({ ...BASE, "softwareupdate -l": { out: lbl } });
+    expect(a.res?.line).toContain("its label (28) and its version (27.3) disagree");
+    expect(a.calls.some((c) => c.startsWith("drain-tool"))).toBe(false);
+    const hidden = "* Label: macOS 28.0-1\n\tTitle: macOS Version: 27.9, Version: 28.0, Size: 1K, Recommended: YES, Action: restart,\n";
+    const b = await run({ ...BASE, "softwareupdate -l": { out: hidden } });
+    expect(b.res?.line).toContain("28.0 is a new major version");
+    expect(b.calls.some((c) => c.startsWith("drain-tool"))).toBe(false);
+  });
+  test("a later minor update is taken when the first is a major one", async () => {
+    // Fails on: the loop over every restart entry (osupdate.ts): only the first entry was looked at and the host stayed unpatched.
+    const both = "* Label: macOS Tahoe 28.0-1\n\tTitle: T, Version: 28.0, Size: 1K, Recommended: YES, Action: restart,\n* Label: macOS Example 27.2.1-24Z99\n\tTitle: T, Version: 27.2.1, Size: 1K, Recommended: YES, Action: restart,\n";
+    const r = await run({ ...BASE, "softwareupdate -l": { out: both } });
+    expect(r.res?.line).toContain("macOS Example 27.2.1-24Z99 pending");
+  });
+  test("an unreadable running version holds the update", async () => {
+    // Fails on: the sw_vers rc check (osupdate.ts): a failed sw_vers with partial output let a major version through.
+    const r = await run({ ...BASE, "sw_vers": { rc: 1, out: "27.2\n" } });
+    expect(r.res?.line).toContain("the running version could not be read");
+    expect(r.calls.some((c) => c.startsWith("drain-tool"))).toBe(false);
+  });
+  test("the dry run refuses what the real run refuses: an empty authrestart user", async () => {
+    // Fails on: the order of the user check and the dryRun return (osupdate.ts): a dry run said would install for a run that would refuse.
+    const r = await run(BASE, { ...CFG, authrestartUser: "" }, { dryRun: true, platform: "darwin" });
+    expect(r.res?.line).toContain("no authrestart user configured");
+  });
+  test("a hostile label is cut and cleaned in the report", async () => {
+    // Fails on: shown() on the label (osupdate.ts): the report line carried a 1 KB label with escapes.
+    const evil = `* Label: macOS 27.2.1-\x1b[31m${"A".repeat(1000)}\n\tTitle: T, Version: 27.2.1, Size: 1K, Recommended: YES, Action: restart,\n`;
+    const r = await run({ ...BASE, "softwareupdate -l": { out: evil } });
+    expect(r.res!.line.length).toBeLessThan(200);
+    expect(r.res!.line).not.toContain("\x1b");
+  });
+  test("the drain-tool binary given is the one that runs", async () => {
+    // Fails on: the bin pass-through (osupdate.ts): a launchd PATH without ~/.local/bin ran nothing.
+    const r = await run(BASE, CFG, { dryRun: false, platform: "darwin", bin: "/h.test/.local/bin/drain-tool" });
+    expect(r.calls.filter((c) => c.includes("drain-tool"))).toEqual(["/h.test/.local/bin/drain-tool host drain hosta --timeout 600", "/h.test/.local/bin/drain-tool host undrain hosta"]);
+  });
+  test("a stop signal during the drain releases the mark once, forced, and the later finally does not repeat it", async () => {
+    // Fails on: onStop and force: true on the undrain (osupdate.ts): an unforced undrain is refused while oupdate stops and the host stayed drained.
+    resetStopping();
+    const calls: string[] = [];
+    const forced: string[] = [];
+    let release!: (v: { rc: number; out: string; err: string }) => void;
+    const x: Exec = async (argv, opts) => {
+      const k = argv.join(" ");
+      calls.push(k);
+      if (opts?.force) forced.push(k);
+      if (k.startsWith("softwareupdate")) return { rc: 0, out: LISTING, err: "" };
+      if (k.startsWith("sw_vers")) return { rc: 0, out: "27.2\n", err: "" };
+      if (k.includes(" drain ")) return new Promise((res) => (release = res));
+      return { rc: 0, out: "", err: "" };
+    };
+    const p = osUpdateStep(x, "hosta", CFG, { dryRun: false, platform: "darwin", localHost: "hosta" });
+    while (!calls.some((c) => c.includes(" drain "))) await new Promise((r) => setTimeout(r, 1));
+    await runStopTasks();
+    expect(forced).toEqual(["drain-tool host undrain hosta"]);
+    release({ rc: 143, out: "", err: "" });
+    await p;
+    expect(calls.filter((c) => c.includes(" undrain "))).toHaveLength(1);
+    expect(forced).toEqual(["drain-tool host undrain hosta"]);
+  });
+  test("the normal undrain is forced too", async () => {
+    // Fails on: force: true in the release call (osupdate.ts): the finally's undrain is refused once a stop begins mid-run.
+    const r = await run(BASE);
+    expect(r.forced).toEqual(["drain-tool host undrain hosta"]);
+  });
   test("no softwareupdate -i, reboot, shutdown or sudo is ever run", async () => {
     // Fails on: any install or restart added before the install helper row is live: the argv list names it.
-    const all = [await run(BASE), await run({ ...BASE, "drain-tool host drain": { rc: 1, out: BUSY } }), await run(BASE, CFG, { dryRun: true, platform: "darwin" })];
-    for (const r of all) for (const c of r.calls) expect(/softwareupdate -i|reboot|shutdown|sudo|fdesetup|credreq/.test(c)).toBe(false);
+    const all = [await run(BASE), await run({ ...BASE, "drain-tool host drain": { rc: 1, out: BUSY } }), await run(BASE, CFG, { dryRun: true, platform: "darwin" }), await run({ ...BASE, "drain-tool host drain": { rc: 2 } }), await run(BASE, { ...CFG, maxMinorOnly: false })];
+    // every call is one of the five literal commands
+    for (const r of all) for (const c of r.calls) expect(/^(softwareupdate -l|sw_vers -productVersion|drain-tool host drain hosta --timeout 600|drain-tool host undrain hosta)$/.test(c)).toBe(true);
+    for (const r of all) for (const c of r.calls) expect(/softwareupdate -i|--install|reboot|shutdown|sudo|fdesetup|credreq/.test(c)).toBe(false);
   });
 });
 
 describe("apply.osUpdate config", () => {
+  test("authrestartUser is a short user name: spaces, shell syntax, options and paths are errors", () => {
+    // Fails on: the USER_NAME pattern in osUser (config.ts): a value with ; $( ) a leading - or a newline reached the helper slot.
+    const parse = (u: string) => parseApplyConfig(JSON.stringify({ apply: { stateDir: "/state.test", osUpdate: { authrestartUser: u } } }), "hosta");
+    for (const bad of ["a b", "a;rm -rf /", "$(id)", "-root", "root\n", "../x", "Root", "1abc", "a".repeat(33)]) expect(() => parse(bad)).toThrow("authrestartUser");
+    for (const ok of ["ops", "_ops", "a-b_c9", "a".repeat(32)]) expect(parse(ok).osUpdate.authrestartUser).toBe(ok);
+  });
   const parse = (osUpdate?: unknown) => parseApplyConfig(JSON.stringify({ apply: { stateDir: "/state.test", ...(osUpdate === undefined ? {} : { osUpdate }) } }), "hosta");
   test("defaults are off, minor-only, 600 s, no labels, no user", () => {
     // Fails on: a default in parseOsUpdate or OS_UPDATE_DEFAULTS (config.ts, osupdate.ts): the step turned on by itself.
@@ -168,5 +272,7 @@ describe("apply.osUpdate config", () => {
     expect(() => parse({ enabled: "yes" })).toThrow("apply.osUpdate.enabled must be true or false");
     expect(() => parse({ drainTimeoutS: 0 })).toThrow("apply.osUpdate.drainTimeoutS");
     expect(() => parse({ maxMinorOnly: 1 })).toThrow("apply.osUpdate.maxMinorOnly must be true or false");
+    expect(() => parse({ drainTimeoutS: 3601 })).toThrow("apply.osUpdate.drainTimeoutS");
+    expect(parse({ drainTimeoutS: 3600 }).osUpdate.drainTimeoutS).toBe(3600);
   });
 });

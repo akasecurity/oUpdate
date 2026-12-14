@@ -2,7 +2,7 @@
 // The install itself goes through the privileged install helper's osupdate row (slots label, user, restart "none"; the authrestart row restarts) and is
 // not built yet: the row is not live. Everything here is off by default (osUpdate.enabled=false) and a dry run only reads.
 
-import type { Exec } from "./exec.ts";
+import { onStop, type Exec } from "./exec.ts";
 
 export interface OsUpdateConfig {
   enabled: boolean;
@@ -19,13 +19,17 @@ export interface OsUpdateConfig {
 export const OS_UPDATE_DEFAULTS: OsUpdateConfig = { enabled: false, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "" };
 
 export interface PendingOs {
+  /** The label as softwareupdate printed it: the key a later install goes by. */
   label: string;
   version: string;
   /** The update says Action: restart. */
   restart: boolean;
 }
 
-/** The updates `softwareupdate -l` lists: a "* Label: <label>" line, then a line with Version and Action. */
+/**
+ * The updates `softwareupdate -l` lists: a "* Label: <label>" line, then a detail line "Title: <t>, Version: <v>, Size: <n>, Recommended: <r>, Action: <a>,".
+ * A title can hold anything, so the fields are read from the end: Version is the one just before the last ", Size:", Action comes after it.
+ */
 export function parsePendingOs(text: string): PendingOs[] {
   const out: PendingOs[] = [];
   const lines = text.split("\n");
@@ -33,12 +37,19 @@ export function parsePendingOs(text: string): PendingOs[] {
     const label = lines[i]!.match(/^\*\s*Label: (.+)$/)?.[1]?.trim();
     if (!label) continue;
     const detail = lines[i + 1] ?? "";
-    out.push({ label, version: detail.match(/Version: ([^,\s]+)/)?.[1] ?? "", restart: /Action: restart/i.test(detail) });
+    const cut = detail.lastIndexOf(", Size:");
+    const head = cut < 0 ? "" : detail.slice(0, cut);
+    const tail = cut < 0 ? "" : detail.slice(cut);
+    out.push({ label, version: head.match(/Version: ([^,\s]+)$/)?.[1] ?? "", restart: /,\s*Action: restart\s*(?:,|$)/i.test(tail) });
   }
   return out;
 }
 
 const major = (v: string) => /^(\d+)/.exec(v)?.[1];
+/** The major of the first dotted number in a label ("macOS Tahoe 28.0-1" is 28), or undefined when it holds none. */
+const labelMajor = (l: string) => /(\d+)\.\d+/.exec(l)?.[1];
+/** A label or job name for the report: control bytes and ANSI escapes out, at most 80 characters. */
+export const shown = (t: string, max = 80) => t.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, max);
 
 /** The `<rid> <label>` pairs `drain-tool host drain` prints under "still running on <host>: N". */
 export function runningJobs(out: string): string[] {
@@ -50,60 +61,94 @@ export function runningJobs(out: string): string[] {
     .slice(1)
     .map((l) => /^\s{2}(\S+)\s{2}(.+)$/.exec(l))
     .filter((m): m is RegExpExecArray => !!m)
-    .map((m) => `${m[1]} ${m[2]!.trim()}`);
+    .map((m) => shown(`${m[1]} ${m[2]}`));
 }
 
 export interface OsUpdateResult {
   /** The report line, after "os: ". */
   line: string;
   log: string[];
-  /** Tokens for the brew line's FAILED part. */
+  /** Tokens that fail the run. */
   failed: string[];
-  /** A hold the operator should see (the brew line is flagged). */
+  /** A hold the operator should see. */
   flagged: boolean;
 }
 
-/** One run of the step. undefined: the step is off, nothing to say. */
-export async function osUpdateStep(x: Exec, host: string, cfg: OsUpdateConfig, o: { dryRun: boolean; platform: string }): Promise<OsUpdateResult | undefined> {
+const HOST_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+/** The authrestart user: a lower-case macOS short name (letters, digits, _ and -, at most 32), never anything a shell or an argv option could read. */
+export const USER_NAME = /^[a-z_][a-z0-9_-]{0,31}$/;
+
+/**
+ * One run of the step, after the run's summary and last-run.json are written. undefined: the step is off, nothing to say.
+ * `bin` is the drain-tool binary (the scheduled job's PATH may not hold ~/.local/bin); `localHost` is this machine's short name: only it is ever drained.
+ */
+export async function osUpdateStep(x: Exec, host: string, cfg: OsUpdateConfig, o: { dryRun: boolean; platform: string; localHost: string; bin?: string }): Promise<OsUpdateResult | undefined> {
   if (!cfg.enabled || o.platform !== "darwin") return undefined;
   const log: string[] = [];
   const done = (line: string, extra: Partial<OsUpdateResult> = {}): OsUpdateResult => ({ line, log, failed: [], flagged: false, ...extra });
+  if (!HOST_NAME.test(host) || host.toLowerCase() !== o.localHost.toLowerCase()) return done(`host mismatch: ${shown(host, 40)} is not this host (${shown(o.localHost, 40)}); nothing done`, { flagged: true });
   const listed = await x(["softwareupdate", "-l"], { soft: true, timeoutMs: 120_000 });
   if (listed.rc !== 0) {
     log.push(`  os update: softwareupdate -l exited ${listed.rc}`);
     return done(`could not list updates (rc ${listed.rc})`, { failed: ["os:list"] });
   }
   const pending = parsePendingOs(listed.out).filter((p) => p.restart && (!cfg.allowLabels.length || cfg.allowLabels.includes(p.label)));
-  const pick = pending[0];
-  if (!pick) return done("none pending");
+  if (!pending.length) return done("none pending");
+  // The first update that passes the major-version rule; when none does, the first one's refusal is the report.
+  let pick: PendingOs | undefined;
+  let refusal: string | undefined;
   if (cfg.maxMinorOnly) {
     const ver = await x(["sw_vers", "-productVersion"], { soft: true, timeoutMs: 20_000 });
     const cur = major(ver.out.trim());
-    if (ver.rc !== 0 || !cur || !major(pick.version)) return done(`${pick.label} not installed: the running or the new version could not be read`, { flagged: true });
-    if (major(pick.version) !== cur) return done(`${pick.label} not installed: ${pick.version} is a new major version (osUpdate.maxMinorOnly)`, { flagged: true });
-  }
-  if (o.dryRun) return done(`would install ${pick.label} after draining ${host}`);
-  if (!cfg.authrestartUser) return done(`${pick.label} pending, no authrestart user configured (osUpdate.authrestartUser)`, { flagged: true });
-  // The drain mark is released on every path: the install is not built, and a later one ends in a restart that clears the mark itself.
+    if (ver.rc !== 0 || !cur) return done(`${shown(pending[0]!.label)} not installed: the running version could not be read`, { flagged: true });
+    for (const p of pending) {
+      const lm = labelMajor(p.label);
+      const why = !major(p.version)
+        ? "its version could not be read"
+        : lm !== undefined && lm !== major(p.version)
+          ? `its label (${lm}) and its version (${p.version}) disagree`
+          : major(p.version) !== cur
+            ? `${p.version} is a new major version (osUpdate.maxMinorOnly)`
+            : undefined;
+      if (!why) {
+        pick = p;
+        break;
+      }
+      refusal ??= `${shown(p.label)} not installed: ${why}`;
+    }
+    if (!pick) return done(refusal!, { flagged: true });
+  } else pick = pending[0]!;
+  const label = shown(pick.label);
+  if (!cfg.authrestartUser) return done(`${label} pending, no authrestart user configured (osUpdate.authrestartUser)`, { flagged: true });
+  if (o.dryRun) return done(`would install ${label} after draining ${host}`);
+  const bin = o.bin ?? "drain-tool";
+  // The mark is released once, whichever comes first: the finally below, or a stop signal (the stop task runs forced, because every unforced command is refused
+  // while oupdate stops). The install is not built: a later one ends in a restart that clears the mark itself.
+  let released: Promise<number> | undefined;
+  const release = () => (released ??= x([bin, "host", "undrain", host], { soft: true, force: true, timeoutMs: 60_000 }).then((r) => r.rc, () => 1));
+  const off = onStop(async (lg) => {
+    if ((await release()) !== 0) lg(`  os update: WARNING ${bin} host undrain ${host} failed on stop; the mark stays until it is undrained or the host restarts`);
+  });
   let res: OsUpdateResult | undefined;
   try {
-    const d = await x(["drain-tool", "host", "drain", host, "--timeout", String(cfg.drainTimeoutS)], { soft: true, timeoutMs: (cfg.drainTimeoutS + 60) * 1000 });
+    const d = await x([bin, "host", "drain", host, "--timeout", String(cfg.drainTimeoutS)], { soft: true, timeoutMs: (cfg.drainTimeoutS + 60) * 1000 });
     if (d.rc === 0 && d.out.includes(`DRAINED ${host}`)) {
-      log.push(`  os update: ${host} drained for ${pick.label}`);
+      log.push(`  os update: ${host} drained for ${label}`);
       // The install call is not built: the osupdate row is not live.
-      res = done(`${pick.label} pending, ${host} drained; the install is not available yet`);
+      res = done(`${label} pending, ${host} drained; the install is not available yet`);
     } else if (d.rc === 1) {
       const jobs = runningJobs(d.out);
       log.push(`  os update: ${host} not drained in ${cfg.drainTimeoutS} s${jobs.length ? `: ${jobs.join(", ")}` : ""}`);
-      res = done(`${pick.label} pending, host busy${jobs.length ? ` (${jobs.join(", ")})` : ""}: not installed`, { flagged: true });
+      res = done(`${label} pending, host busy${jobs.length ? ` (${jobs.join(", ")})` : ""}: not installed`, { flagged: true });
     } else {
-      log.push(`  os update: drain-tool host drain exited ${d.rc}`);
-      res = done(`${pick.label} pending, drain failed (rc ${d.rc})`, { failed: ["os:drain"] });
+      log.push(`  os update: ${bin} host drain exited ${d.rc}`);
+      res = done(`${label} pending, drain failed (rc ${d.rc})`, { failed: ["os:drain"] });
     }
   } finally {
-    const u = await x(["drain-tool", "host", "undrain", host], { soft: true, timeoutMs: 60_000 }).catch(() => ({ rc: 1 }));
-    if (u.rc !== 0) {
-      log.push(`  os update: WARNING drain-tool host undrain ${host} exited ${u.rc}; the mark stays until it is undrained or the host restarts`);
+    off();
+    const rc = await release();
+    if (rc !== 0) {
+      log.push(`  os update: WARNING ${bin} host undrain ${host} exited ${rc}; the mark stays until it is undrained or the host restarts`);
       if (res) res.failed.push("os:undrain");
     }
   }
