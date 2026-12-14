@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { parseHostArgs, hostMain, renderHost } from "../src/host/cli.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 import { readLockInventory, readRegularFile, MAX_LOCK_BYTES } from "../src/host/lock-inventory.ts";
 import { hostReport, type RawProbe } from "../src/host/report.ts";
 import type { Advisory, PackageRef } from "../src/adapters/advisory/osv.ts";
@@ -38,7 +39,7 @@ const flagged = (asked: PackageRef[] = []) => ({
 describe("lockfile inventory", () => {
   test("a repo's bun.lock gives its registry packages, once each (a hoisted copy is one), and skips git and file entries", () => {
     const inv = readLockInventory(["/r/one", "/r/two"], (p) => (p === "/r/one/bun.lock" ? LOCK : OTHER));
-    expect(inv.notes).toEqual([]);
+    expect(inv.notes).toEqual(["one: 1 git, URL or file entries not asked of OSV"]);
     expect(inv.locks.map((l) => l.repo)).toEqual(["one", "two"]);
     expect(inv.locks[0]!.packages).toEqual([{ name: "left-pad", version: "1.3.0" }, { name: "yaml", version: "2.8.1" }]);
     expect(inv.locks[1]!.packages.map((p) => p.name)).toEqual(["left-pad", "yaml", "ms"]);
@@ -61,7 +62,7 @@ describe("lockfile inventory: what is not asked or not said", () => {
     const priv = LOCK.replace('"gitdep"', '"@corp/util": ["@corp/util@1.0.0", "https://npm.corp.example/", {}, "sha512-' + "D".repeat(86) + '=="],\n    "gitdep"');
     const inv = readLockInventory(["/r/one"], () => priv);
     expect(inv.locks[0]!.packages.map((p) => p.name)).toEqual(["left-pad", "yaml"]);
-    expect(inv.notes).toEqual(["one: 1 private-registry package(s) not asked of OSV"]);
+    expect(inv.notes).toEqual(["one: 1 git, URL or file entries not asked of OSV", "one: 1 private-registry package(s) not asked of OSV"]);
   });
   test("when no named repo can be read the lockfiles line still shows", async () => {
     const run: Runner = async () => ({ code: 127, stdout: "" });
@@ -111,6 +112,51 @@ describe("what reaches OSV and the report", () => {
   });
 });
 
+describe("bounds on what a bun.lock can cost or claim", () => {
+  test("a very deep package key with many dependencies reads in well under the sweep's patience", () => {
+    const key = Array.from({ length: 16000 }, () => "a").join("/");
+    const deps = Array.from({ length: 20 }, (_, i) => `"d${i}": "1.0.0"`).join(", ");
+    const lock = `{ "lockfileVersion": 1, "workspaces": { "": { "name": "app" } }, "packages": { "${key}": ["a@1.0.0", "", { "dependencies": { ${deps} } }, "${H("E")}"], "b": ["b@1.0.0", "", {}, "${H("F")}"] } }`;
+    const t = lapTimer();
+    const inv = readLockInventory(["/r/deep"], () => lock);
+    expect(inv.locks[0]!.packages.map((p) => p.name)).toEqual(["a", "b"]);
+    expect(t()).toBeLessThan(2000);
+  }, ROW_TIMEOUT_MS);
+  test("a bun.lock that is not a JSON object is not read, never an empty success", () => {
+    for (const text of ["[]", "null", "42", '"x"', "true"]) {
+      const inv = readLockInventory(["/r/odd"], () => text);
+      expect(inv.locks).toEqual([]);
+      expect(inv.notes).toEqual(["odd: bun.lock not read (NOT_AN_OBJECT)"]);
+    }
+  });
+  test("a name over 214 characters and a version with a leading zero are not asked", () => {
+    const long = "a".repeat(215);
+    const lock = `{ "lockfileVersion": 1, "workspaces": { "": { "name": "app" } }, "packages": {
+      "long": ["${long}@1.0.0", "", {}, "${H("A")}"], "fit": ["${"a".repeat(214)}@1.0.0", "", {}, "${H("B")}"],
+      "z1": ["z1@01.2.3", "", {}, "${H("C")}"], "z2": ["z2@1.02.3", "", {}, "${H("D")}"], "z3": ["z3@1.2.03", "", {}, "${H("E")}"], "zero": ["zero@0.0.0", "", {}, "${H("F")}"] } }`;
+    const inv = readLockInventory(["/r/edge"], () => lock);
+    expect(inv.locks[0]!.packages.map((p) => p.name.length > 20 ? p.name.length : p.name)).toEqual([214, "zero"]);
+    expect(inv.notes).toEqual(["edge: 4 entries whose name or version is not a plain npm name and semver, not asked of OSV"]);
+  });
+  test("a packages field that is not an object is not read; prerelease ids with leading zeros, empty ids and huge numbers are not asked", () => {
+    for (const text of ['{"lockfileVersion":1,"packages":"x"}', '{"lockfileVersion":1,"packages":[]}', '{"lockfileVersion":1,"packages":null}']) {
+      expect(readLockInventory(["/r/p"], () => text).notes).toEqual(["p: bun.lock not read (NOT_AN_OBJECT)"]);
+    }
+    const mk = (v: string) => `{ "lockfileVersion": 1, "workspaces": { "": { "name": "app" } }, "packages": { "x": ["x@${v}", "", {}, "${H("A")}"] } }`;
+    for (const bad of ["1.0.0-01", "1.0.0-rc.01", "1.0.0-alpha..1", "999999999999999999999.0.0", "1.0.0-", "1.0.0+"]) expect(readLockInventory(["/r/v"], () => mk(bad)).locks[0]!.packages).toEqual([]);
+    for (const good of ["0.0.1", "0.10.0", "1.0.0-0", "1.0.0-alpha.10", "1.0.0-x.7.z.92", "1.0.0-0a", "1.0.0-beta+exp.sha.5114f85"]) expect(readLockInventory(["/r/v"], () => mk(good)).locks[0]!.packages.length).toBe(1);
+  });
+  test("git, URL and file dependencies and userinfo tarballs are counted in a note, without the string", () => {
+    const lock = `{ "lockfileVersion": 1, "workspaces": { "": { "name": "app" } }, "packages": {
+      "g": ["g@github:o/r#abc", {}, "abc"], "f": ["f@file:../f", {}], "u": ["u@https://host.example/u-1.0.0.tgz", {}, "${H("A")}"],
+      "t": ["t@1.0.0", "https://user:pw${"@"}registry.example/t/-/t-1.0.0.tgz", {}, "${H("B")}"], "ok": ["ok@1.0.0", "", {}, "${H("C")}"] } }`;
+    const inv = readLockInventory(["/r/src"], () => lock);
+    expect(inv.locks[0]!.packages).toEqual([{ name: "ok", version: "1.0.0" }]);
+    expect(inv.notes).toEqual(["src: 4 git, URL or file entries not asked of OSV"]);
+    expect(inv.notes.join(" ")).not.toMatch(/user|pw|registry\.example|host\.example|github/);
+  });
+});
+
 describe("reading a bun.lock from disk", () => {
   const withDir = (fn: (d: string) => void) => { const d = mkdtempSync(join(tmpdir(), "oup501-")); try { fn(d); } finally { rmSync(d, { recursive: true, force: true }); } };
   test("a symlinked bun.lock is refused and nothing of the target is in the report", () => withDir((d) => {
@@ -123,16 +169,19 @@ describe("reading a bun.lock from disk", () => {
   test("a FIFO named bun.lock is refused at once, not read", () => withDir((d) => {
     const repo = join(d, "app"); mkdirSync(repo);
     expect(Bun.spawnSync(["mkfifo", join(repo, "bun.lock")]).exitCode).toBe(0);
-    const t = performance.now();
-    expect(readLockInventory([repo], readRegularFile).notes).toEqual(["app: bun.lock not read (NOT_REGULAR)"]);
-    expect(performance.now() - t).toBeLessThan(2000);
+    // A child process, so a blocking open fails this row at 2 s instead of hanging the test run.
+    const script = join(d, "read.ts");
+    writeFileSync(script, `import { readLockInventory, readRegularFile } from ${JSON.stringify(join(import.meta.dir, "..", "src", "host", "lock-inventory.ts"))};\nconsole.log(JSON.stringify(readLockInventory([process.argv[2]!], readRegularFile).notes));\n`);
+    const p = Bun.spawnSync([process.execPath, script, repo], { timeout: 2000, stdout: "pipe", stderr: "pipe" });
+    expect(p.exitCode).toBe(0);
+    expect(JSON.parse(p.stdout.toString())).toEqual(["app: bun.lock not read (NOT_REGULAR)"]);
   }));
   test("a bun.lock over the size cap is refused, one at the cap is read", () => withDir((d) => {
     const repo = join(d, "app"); mkdirSync(repo);
     writeFileSync(join(repo, "bun.lock"), " ".repeat(MAX_LOCK_BYTES + 1));
     expect(readLockInventory([repo], readRegularFile).notes).toEqual(["app: bun.lock not read (TOO_LARGE)"]);
     writeFileSync(join(repo, "bun.lock"), LOCK + " ".repeat(MAX_LOCK_BYTES - LOCK.length));
-    expect(readLockInventory([repo], readRegularFile).notes).toEqual([]);
+    expect(readLockInventory([repo], readRegularFile).locks.length).toBe(1);
   }));
   test("a parse error names its class, never the file text", () => withDir((d) => {
     const repo = join(d, "app"); mkdirSync(repo);
