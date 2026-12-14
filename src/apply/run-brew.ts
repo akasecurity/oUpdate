@@ -1,6 +1,7 @@
 // The brew phase's steps of the host apply run (run.ts drives them): the section itself, cleanup, the cask and
 // app-bundle steps, and the brew status line.
 
+import { keptPath, loadKept, saveKept } from "./kept-kegs.ts";
 import { atCaskVersion, BUNDLE_MARK, prefixedCasks, prefixedCompare } from "./cask-prefix.ts";
 import { checkRecordedRemoved, checkRemovedAfterReinstall } from "./removed-casks.ts";
 import { busyCheck, isTailscaleCask, recordPath, sameVersion, sweepTurn, type Turn } from "./tailscale-sweep.ts";
@@ -288,10 +289,7 @@ export async function brewSection(rt: RunCtx) {
         stop.push(n);
       }
     }
-    if (go.length) {
-      b.runtimeSelf.push(...go);
-      rt.installEnv.HOMEBREW_NO_INSTALL_CLEANUP = "1";
-    }
+    if (go.length) b.runtimeSelf.push(...go);
     self.kept = [...formulas].filter((f) => !stop.includes(f));
     self.held = stop;
   }
@@ -684,10 +682,8 @@ async function retryPendingRestarts(rt: RunCtx) {
   } catch (e) {
     log.push(`  FAILED: the pending restart records cannot be read (${e instanceof Error ? e.message : String(e)}) — no install cleanup this run`);
     b.failed.push("pending-restarts-unread");
-    rt.installEnv.HOMEBREW_NO_INSTALL_CLEANUP = "1";
     return;
   }
-  if (names.length) rt.installEnv.HOMEBREW_NO_INSTALL_CLEANUP = "1";
   for (const n of names) {
     log.push(`--- pending restarts of ${n} ---`);
     await settleRestart(rt, n, await runRestarts({ exec: x, fs, stateDir: cfg.stateDir, log }, cfg.restart, n, true));
@@ -725,24 +721,63 @@ export async function runtimeRestartStep(rt: RunCtx) {
   for (const n of new Set(b.runtimeClean)) if (!b.runtimePending.has(n)) log.push(`  cleanup ${n}:`, ...(await x([cfg.brew, "cleanup", n], { ...LOG_ONLY })).out.trimEnd().split("\n").slice(-5));
 }
 
+/** For each kept package, its rack in the Cellar and the keg that is current: the stale-keg check reads a process on another keg of the rack as stale though the keg is on disk. */
+async function recordKeptRacks(rt: RunCtx, kept: string[]) {
+  if (!kept.length) return;
+  const { cfg, x, b, log } = rt;
+  try {
+    const c = await x([cfg.brew, "--cellar"]);
+    const cellar = c.rc === 0 ? c.out.trim() : "";
+    if (!cellar.startsWith("/")) return void log.push("  WARNING: brew --cellar is unreadable — the kept kegs are not recorded for the stale-keg check");
+    for (const k of kept) {
+      const v = (await brewView(x, cfg.brew, k))?.current;
+      if (v) b.keptRacks.set(`${cellar}/${k}`, `${cellar}/${k}/${v}`);
+      else log.push(`  WARNING: ${k}: its current keg is unreadable — a process on its kept old keg is not reported as stale`);
+    }
+  } catch (e) {
+    log.push(`  WARNING: the kept kegs are not recorded for the stale-keg check (${e instanceof Error ? e.message : String(e)})`);
+  }
+}
+
 export async function cleanup(rt: RunCtx) {
-  const { log, x, quarantined, rcPending, rcBroken, cfg } = rt;
+  const { log, x, quarantined, rcPending, rcBroken, cfg, fs, dryRun, b } = rt;
   log.push("--- brew cleanup ---");
   // A quarantined service's reviewed keg, and a formula whose release check has not decided (its
   // previous keg is the rollback): clean everything else by name.
   // A risky package (tailscale) is never cleaned: its previous keg stays after a pass until the next verified upgrade replaces it with the then-previous one.
   // A runtime formula the updater runs under is cleaned by runtimeRestartStep once its restarts are done, and never before.
-  const skip = [...new Set([...rt.b.runtimeSelf.map(last), ...rt.b.runtimePending, ...(quarantined ? [quarantined.name] : []), ...rcPending.keys(), ...rcBroken, ...cfg.riskyKeepPrevious.map(last)])];
+  // A package whose restart was not made cleanly keeps its old keg (a process may still run from it); when the restart step did not finish, every upgraded package does.
+  // That holds across runs: the kept set is a record in the state dir, so a later run with nothing to upgrade does not clean it away either.
+  const earlier = await loadKept(fs, cfg.stateDir);
+  if (earlier === undefined) {
+    log.push(`  FAILED: the kept-kegs record ${keptPath(cfg.stateDir)} cannot be read — no cleanup this run (an old keg a process runs from would be lost); fix its permissions or delete it`);
+    b.failed.push("kept-kegs-unread");
+    return;
+  }
+  const now = b.restartStepDone ? [...b.keepKegs] : b.upgraded.map(last);
+  let kept = [...new Set([...earlier.filter((n) => !b.keptClean.has(n)), ...now])];
+  const skip = [...new Set([...kept, ...rt.b.runtimeSelf.map(last), ...rt.b.runtimePending, ...(quarantined ? [quarantined.name] : []), ...rcPending.keys(), ...rcBroken, ...cfg.riskyKeepPrevious.map(last)])];
   if (skip.length) {
     const fl = await x([cfg.brew, "list", "--formula", "--full-name"]);
     const cl = await x([cfg.brew, "list", "--cask"]);
+    // A package brew no longer lists has no keg left to keep: it leaves the record (the lists are trusted only when both were read).
+    if (fl.rc === 0 && cl.rc === 0) {
+      const installed = new Set([...words(fl.out), ...words(cl.out)].map(last));
+      const gone = kept.filter((n) => !installed.has(n) && !now.includes(n));
+      if (gone.length) log.push(`  kept old kegs of packages brew no longer lists: ${gone.join(" ")} — dropped from the record`);
+      kept = kept.filter((n) => !gone.includes(n));
+    }
+    if (!dryRun && (kept.length || earlier.length)) await saveKept(fs, cfg.stateDir, kept, log);
+    await recordKeptRacks(rt, kept);
     const keep = [...words(fl.out), ...words(cl.out)].filter((n) => !skip.includes(last(n)));
+    for (const k of kept) log.push(`  ${k}: ${now.includes(k) ? "its restart was not made cleanly" : "kept by an earlier run"} — cleanup skips ${k} (its old keg stays; a process may still run from it)`);
     if (quarantined) log.push(`  ${quarantined.name} quarantined — cleanup skips ${quarantined.name}`);
     for (const f of rcPending.keys()) log.push(`  ${f}: release check pending — cleanup skips ${f} (its previous keg is the rollback)`);
     for (const f of rcBroken) log.push(`  ${f}: release check record unreadable — cleanup skips ${f}`);
     if (keep.length) log.push(...(await x([cfg.brew, "cleanup", ...keep], { ...LOG_ONLY })).out.trimEnd().split("\n").slice(-5));
     return;
   }
+  if (!dryRun && earlier.length) await saveKept(fs, cfg.stateDir, [], log);
   log.push(...(await x([cfg.brew, "cleanup"], { ...LOG_ONLY })).out.trimEnd().split("\n").slice(-5));
 }
 
@@ -1037,8 +1072,6 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
     if (turn.go) {
       keep.push(n);
       sweepGated.set(last(n), version!);
-      // A release check keeps the previous keg: no install cleanup for this run (also set at the start of the run on every host with a risky list).
-      rt.installEnv.HOMEBREW_NO_INSTALL_CLEANUP = "1";
       continue;
     }
     log.push(`  holding ${last(n)} (tailscale sweep: ${turn.why})`);

@@ -2553,6 +2553,14 @@ describe("a check whose owner is left unloaded on purpose (ownerUnloaded: upgrad
     expect(r.notices().some((n) => n.includes("⚠️"))).toBe(false);
     expect(r.files.has(PENDING)).toBe(false);
   });
+  test("a formula upgraded unchecked keeps its old keg: the run's cleanup leaves it out, since a process may still run from it", async () => {
+    // Fails on: `rcUnchecked.has(k)` in the keepKegs loop (run.ts): the unchecked formula was not restarted, yet the cleanup deleted its old keg.
+    const r = await rcRun({ cfg: cfgOf([A]), ...owners({ [A]: { state: "unloaded" } }) });
+    const cleanups = r.calls.filter((c) => c.startsWith("brew cleanup"));
+    expect(cleanups.length).toBeGreaterThan(0);
+    expect(cleanups.every((c) => !c.split(" ").includes("gadget"))).toBe(true);
+    expect(r.res.log.some((l) => l.includes("cleanup skips gadget"))).toBe(true);
+  });
   test("right before the upgrade the owner probes are the last calls: nothing runs between the last print and brew upgrade", async () => {
     const r = await rcRun({ cfg: cfgOf([A]), ...owners({ [A]: { state: "unloaded" } }) });
     const up = r.calls.indexOf("brew upgrade example/tap/gadget");

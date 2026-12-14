@@ -146,6 +146,34 @@ describe("lsofMaps bound", () => {
 });
 
 describe("staleKegCheck: detection", () => {
+  test("another user's process on a kept old keg that is still on disk is a holder: the kept record is not dropped on a scan that cannot see it through lsof", async () => {
+    // Fails on: the isKept test in otherUsersStale (kegs.ts): the keg is on disk, so the ps fallback skipped the process of a root daemon and the kept record was dropped.
+    const psAll = `  30   502 ${CELLAR}/svc/1.0/bin/svc serve`;
+    const { env } = fakeEnv({ lsof: [lsofLine("5", "/usr/lib/libSystem.B.dylib")], dirs: [`${CELLAR}/svc/1.0`, `${CELLAR}/svc/2.0`], psAll });
+    const v = await staleKegCheck(env, { ...opts().o, keptRacks: new Map([[`${CELLAR}/svc`, `${CELLAR}/svc/2.0`]]) });
+    expect(v.holders?.has("svc")).toBe(true);
+    expect(v.log).toContain("  STALE KEG: svc — pid 30 (uid 502) still running from 1.0, the old keg kept because its restart was not made cleanly; another user's process: not restarted here, restart it as that user");
+    const plain = await staleKegCheck(fakeEnv({ lsof: [lsofLine("5", "/usr/lib/libSystem.B.dylib")], dirs: [`${CELLAR}/svc/1.0`, `${CELLAR}/svc/2.0`], psAll }).env, opts().o);
+    expect(plain.holders?.has("svc")).toBe(false);
+  });
+  test("a root daemon started from the opt path of a kept package is a holder though its command names no keg", async () => {
+    // Fails on: the opt-path match in otherUsersStale (kegs.ts): launchd starts <prefix>/opt/<pkg>/bin/..., which after the upgrade is the new keg; the command never named the kept one and the record was dropped under the daemon.
+    const psAll = "  30     0 /brew/opt/svc/bin/svc serve\n  31     0 /brew/opt/other/bin/other run";
+    const dirs = [`${CELLAR}/svc/1.0`, `${CELLAR}/svc/2.0`, `${CELLAR}/other/1.0`];
+    const kept = { ...opts().o, keptRacks: new Map([[`${CELLAR}/svc`, `${CELLAR}/svc/2.0`]]) };
+    const v = await staleKegCheck(fakeEnv({ lsof: [lsofLine("5", "/usr/lib/libSystem.B.dylib")], dirs, psAll }).env, kept);
+    expect([...(v.holders ?? [])]).toEqual(["svc"]);
+    expect(v.note).toBe("");
+    expect(v.log.join("\n")).toContain("kept keg: svc — pid 30 (uid 0) runs from /brew/opt/svc");
+    // no kept rack: the same ps line holds nothing
+    expect([...((await staleKegCheck(fakeEnv({ lsof: [lsofLine("5", "/usr/lib/libSystem.B.dylib")], dirs, psAll }).env, opts().o)).holders ?? [])]).toEqual([]);
+  });
+  test("a scan that could not read other users' processes says so (blind), and one that read them does not", async () => {
+    // Fails on: the blind flag from otherUsersStale (kegs.ts): a failed ps read as no other user's process.
+    const lsof = [lsofLine("5", "/usr/lib/libSystem.B.dylib")];
+    expect((await staleKegCheck(fakeEnv({ lsof, dirs: [] }).env, opts().o)).blind).toBe(true);
+    expect((await staleKegCheck(fakeEnv({ lsof, dirs: [], psAll: "" }).env, opts().o)).blind).toBeUndefined();
+  });
   test("another user's process on a deleted keg (lsof cannot list it) is named in the note, never restarted", async () => {
     // Fails on: staleKegCheck reading only lsof's maps, which list no process of another user: the note stayed empty.
     const psAll = [

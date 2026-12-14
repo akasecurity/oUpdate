@@ -293,6 +293,17 @@ export function newBrewState(dryRun: boolean) {
     /** Formulae named bun held because this process is that Homebrew binary. */
     selfBun: [] as string[],
     /** With config `restart`: the formulae the updater runs under that this run may upgrade (not held), and those whose restarts are still pending ("<formula> (<why>)", read by the summary). */
+    /**
+     * Upgraded packages whose old keg the end-of-run cleanup leaves: brew's own cleanup is off for every upgrade (HOMEBREW_NO_INSTALL_CLEANUP), so the old keg
+     * stays until the restarts are done, and a package whose restart was not made cleanly (failed, handed to its owner, deferred, held, skipped or not reached) keeps it.
+     */
+    keepKegs: new Set<string>(),
+    /** Upgraded packages whose restart this run was made cleanly: they leave the kept-kegs record. */
+    keptClean: new Set<string>(),
+    /** The restart step ran to its end: only then is a package's restart outcome known (an upgraded package is otherwise kept). */
+    restartStepDone: false,
+    /** The kept kegs' racks (Cellar/<package>) with the keg that is current: a process on any other keg of the rack is stale though the keg is on disk. */
+    keptRacks: new Map<string, string>(),
     runtimeSelf: [] as string[],
     runtimeNotes: [] as string[],
     runtimePending: new Set<string>(),

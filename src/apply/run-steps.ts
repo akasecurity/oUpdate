@@ -5,6 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { userInfo } from "node:os";
 import { groupAlive, isStopping as execStopping, LOG_ONLY } from "./exec.ts";
 import { containersLane } from "./containers.ts";
+import { loadKept, saveKept } from "./kept-kegs.ts";
 import { composeChecksStore, composeStep, keptFailureParts } from "./compose-local.ts";
 import { claudePluginsLane, type PluginLaneResult } from "./claude-plugins.ts";
 import { piPackagesLane } from "./extensions/pi.ts";
@@ -142,6 +143,7 @@ export async function staleKegStep(rt: RunCtx): Promise<void> {
       return [n, mine.length ? `owner restart for the release check: ${mine.map((q) => q.label).join(" ")}` : ""].filter(Boolean).join(", ");
     },
     releaseRacks: racks,
+    keptRacks: b.keptRacks,
     // Only what brew upgraded unchecked this run, whatever came after (a planned one held or failed is an ordinary package).
     leavePkgs: new Set([...rt.rcUnchecked].filter(([, u]) => u.ran).map(([f]) => f)),
     // A run without the sweep lock leaves the risky packages to the run that has it (their owners are its to restart or roll back).
@@ -157,6 +159,20 @@ export async function staleKegStep(rt: RunCtx): Promise<void> {
   if (st.rcScanned) st.rcScannedRacks = racks;
   st.rcUnresolved = s.unresolved;
   st.rcReported = s.reported ?? new Set();
+  // A kept old keg stays only while a process still runs from it: a complete scan that finds none on any other keg of the package's rack lets the next run's cleanup have it.
+  // Only a package whose rack was recorded this run can be judged (without the rack a process on its kept keg reads as healthy), and only by a scan that saw every user's processes.
+  if (!dryRun && s.scanned !== false && scanOut.clean === true && !s.blind) {
+    const kept = await loadKept(fs, cfg.stateDir);
+    if (kept?.length) {
+      const judged = (k: string) => [...b.keptRacks.keys()].some((r) => basename(r) === k);
+      const held = (k: string) => !judged(k) || !!s.holders?.has(k);
+      const still = kept.filter(held);
+      if (still.length !== kept.length) {
+        log.push(`  kept old kegs no process runs from now: ${kept.filter((k) => !held(k)).join(" ")} — the next run's cleanup takes them`);
+        await saveKept(fs, cfg.stateDir, still, log);
+      }
+    }
+  }
 }
 
 /** The npm phase; its status text, "" when the step stopped before it could say. */

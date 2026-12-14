@@ -1645,9 +1645,9 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     expect(guarded.brew).not.toContain("brew cleanup");
     expect(guarded.brew.filter((l) => l.startsWith("brew cleanup")).every((l) => !l.split(" ").includes("tailscale"))).toBe(true);
     expect(guarded.brew.some((l) => l.startsWith("brew cleanup"))).toBe(true);
-    // With no risky list nothing is protected: brew's cleanup stays as it was.
+    // With no risky list nothing is left out of the run's own cleanup, but install cleanup is still off for every upgrade: the old keg stays until the restarts are done.
     const free = await run({ host: "host-h", dry: false, formulas: "good-a", risky: [], builtin: false });
-    expect(up(free)).toEqual([undefined]);
+    expect(up(free)).toEqual(["1"]);
     expect(free.brew).toContain("brew cleanup");
   });
   test("a tailscaleSweepRead that is not set upgrades nothing on a host that is not first, in a real run too; the first host goes", async () => {
