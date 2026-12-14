@@ -260,6 +260,7 @@ export function testConfig(over: Partial<ApplyConfig> = {}): ApplyConfig {
     riskyKeepPrevious: [],
     tailscaleCanaryOrder: ["host-a", "host-b", "host-c", "host-d", "host-e", "host-f", "host-g"],
     firewallAllow: [],
+    osUpdate: { enabled: false, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "" },
     ...over,
   };
 }

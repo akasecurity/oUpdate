@@ -18,6 +18,7 @@ import type { ClaudePluginsConfig } from "./claude-plugins.ts";
 import { DEFAULT_PI_ROOTS, type PiPackagesConfig } from "./extensions/pi.ts";
 import type { PiPinConfig } from "./extensions/pin.ts";
 import { parseFirewallAllow, type FirewallAllow } from "./firewall.ts";
+import { OS_UPDATE_DEFAULTS, type OsUpdateConfig } from "./osupdate.ts";
 import { validateReviewerSpec, type ReviewerSpec } from "../adapters/reviewer/spec.ts";
 
 export interface RestartHelper {
@@ -235,6 +236,8 @@ export interface ApplyConfig {
   npmRegistry: string;
   /** macOS only: apps kept allowed through the application firewall after each upgrade (firewall.ts). [] (the default) is off. */
   firewallAllow: FirewallAllow[];
+  /** The OS-update step (osupdate.ts); off by default. */
+  osUpdate: OsUpdateConfig;
   caps?: Caps;
   /** A time budget, in ms, for one update's whole review (every chunk and retry): a reviewer upstream that stalls costs at most this, and the update holds. Unset (the default): no budget, each call is bounded by the reviewer's own timeout only. */
   reviewBudgetMs?: number;
@@ -255,7 +258,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "bun", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "claudePlugins", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "caps",
+  "caskExclude", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "claudePlugins", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "osUpdate", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
 
@@ -787,7 +790,24 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     ...(a.reviewBudgetMs !== undefined ? { reviewBudgetMs: posInt(a, "reviewBudgetMs", w, 2147483647) } : {}),
     npmRegistry: str(a, "npmRegistry", w) ?? DEFAULTS.npmRegistry,
     firewallAllow: parseFirewallAllow(a.firewallAllow, `${w}.firewallAllow`),
+    osUpdate: parseOsUpdate(a.osUpdate, `${w}.osUpdate`),
     caps,
+  };
+}
+
+/** apply.osUpdate: every key optional, all off or inert by default (OS_UPDATE_DEFAULTS). */
+function parseOsUpdate(v: unknown, w: string): OsUpdateConfig {
+  if (v === undefined) return { ...OS_UPDATE_DEFAULTS, allowLabels: [] };
+  if (!isObj(v)) throw new Error(`${w} must be an object`);
+  for (const k of Object.keys(v)) if (!["enabled", "drainTimeoutS", "maxMinorOnly", "allowLabels", "authrestartUser"].includes(k)) throw new Error(`${w}: unknown key ${k}`);
+  const maxMinor = v.maxMinorOnly;
+  if (maxMinor !== undefined && typeof maxMinor !== "boolean") throw new Error(`${w}.maxMinorOnly must be true or false`);
+  return {
+    enabled: flag(v, "enabled", w),
+    drainTimeoutS: posInt(v, "drainTimeoutS", w, 86_400) ?? OS_UPDATE_DEFAULTS.drainTimeoutS,
+    maxMinorOnly: maxMinor ?? OS_UPDATE_DEFAULTS.maxMinorOnly,
+    allowLabels: list(v, "allowLabels", w) ?? [],
+    authrestartUser: str(v, "authrestartUser", w) ?? "",
   };
 }
 

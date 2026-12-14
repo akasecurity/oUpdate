@@ -126,6 +126,7 @@
   "test/apply/kegs.test.ts",
   "test/apply/live-restart.test.ts",
   "test/apply/npm.test.ts",
+  "test/apply/osupdate.test.ts",
   "test/apply/pinned-daemon.test.ts",
   "test/apply/policy.test.ts",
   "test/apply/preflight.test.ts",
