@@ -1,6 +1,7 @@
 // `oupdate host --readiness`: the read-only "latest-readiness" report of one host (OUP-302 phase 0).
 // The apply dry run is reused as it is; only exec and the file system are scripted (fakeHost).
 import { describe, expect, test } from "bun:test";
+import { ROW_TIMEOUT_MS, lapTimer } from "../machine-speed.ts";
 import { applyHost } from "../../src/apply/run.ts";
 import { parseHostCommand } from "../../src/host/cli.ts";
 import { hasError, npmQuiet, readiness } from "../../src/host/readiness.ts";
@@ -572,9 +573,9 @@ describe("fifth amend: forged lines, open OSC, survivors, lows", () => {
   });
   test("df with a very long digit-run line is read in linear time", async () => {
     const row = `/dev/d ${"9".repeat(60000)} 1 1 x`;
-    const t0 = performance.now();
+    const t0 = lapTimer();
     const { t } = await run({}, { "df -k -- /brew": { rc: 0, out: `${HDR}${row}\n` } });
-    expect(performance.now() - t0).toBeLessThan(500);
+    expect(t0()).toBeLessThan(500);
     expect(t).toContain("disk: not checked");
   });
   test.each([["403 Forbidden"], ["0 updates available"], ["12 apps (1 -> 2"], ["12 apps 1 -> 2)"]])("a mas stdout line %j is not an app row", async (line) => {
@@ -650,9 +651,9 @@ describe("fifth amend: forged lines, open OSC, survivors, lows", () => {
   });
   test("a 6 KB mas row of many ( and -> with no closing is refused in linear time (the old pattern was cubic: 1029 ms)", async () => {
     const line = `1 a${"(x -> ".repeat(1000)}y`;
-    const t0 = performance.now();
+    const t0 = lapTimer();
     const { t } = await run({}, { "mas outdated": { rc: 0, out: `${line}\n` } });
-    expect(performance.now() - t0).toBeLessThan(50);
+    expect(t0()).toBeLessThan(50);
     expect(t).toContain("mas: not checked — mas outdated printed text that is not an app list");
   });
   test("a mas row with nested parentheses is not an app row", async () => {
@@ -685,13 +686,13 @@ describe("fifth amend: forged lines, open OSC, survivors, lows", () => {
         if (where === "cask") ans["brew outdated --cask --greedy-auto-updates --verbose"] = { rc: 0, out: `${line}\n` };
         if (where === "df") ans["df -k -- /brew"] = { rc: 0, out: `H\n${line}\n` };
         if (where === "npm") ans["npm outdated -g --json"] = { rc: 1, out: JSON.stringify({ [line]: { current: line, latest: line } }) };
-        const t0 = performance.now();
+        const t0 = lapTimer();
         const { r } = await run({}, ans);
-        const ms = performance.now() - t0;
+        const ms = t0();
         expect(ms).toBeLessThan(budget);
         expect(r.lines.every((l) => [...l].length <= 401)).toBe(true);
       }
-    });
+    }, ROW_TIMEOUT_MS);
   });
   test("a mas line over 200 characters is not an app row, one under is", async () => {
     const long = await run({}, { "mas outdated": { rc: 0, out: `1 ${"a".repeat(200)} (1 -> 2)\n` } });
@@ -851,10 +852,10 @@ describe("fifth amend: forged lines, open OSC, survivors, lows", () => {
     expect(t).toContain("mas: not checked — mas outdated printed text that is not an app list");
   });
   test.each([["spaces", " ".repeat(1000000)], ["lines of spaces", " \n".repeat(500000)], ["npm repeated", "npm ".repeat(250000)], ["==> repeated", "==> ".repeat(250000)], ["ESC runs", "\u001b[".repeat(500000)]])("1 MB of %s on stderr is classified in bounded time", async (_n, err) => {
-    const t0 = performance.now();
+    const t0 = lapTimer();
     await run({}, { "brew outdated --formula --verbose": { rc: 0, out: "", err }, "npm outdated -g --json": { rc: 0, out: "{}", err } });
-    expect(performance.now() - t0).toBeLessThan(3000);
-  });
+    expect(t0()).toBeLessThan(3000);
+  }, ROW_TIMEOUT_MS);
   test.each([
     ["an OSC title with spaces", "\u001b]0;brew out\u0007Error: x"],
     ["an OSC title ended by ST", "\u001b]0;a b\u001b\\Error: x"],
@@ -969,18 +970,18 @@ describe("fifth amend: forged lines, open OSC, survivors, lows", () => {
     expect(r.rc).toBe(0);
   });
   test("a 1 MB heading line full of ( is classified in bounded time", async () => {
-    const t0 = performance.now();
+    const t0 = lapTimer();
     await run({}, { "brew outdated --formula --verbose": { rc: 0, out: `==> ${"a (".repeat(333333)}\n` } });
-    expect(performance.now() - t0).toBeLessThan(3000);
-  });
+    expect(t0()).toBeLessThan(3000);
+  }, ROW_TIMEOUT_MS);
   test.each([["U+009D runs", (n: number) => "\u009d".repeat(n)], ["U+009D then a letter", (n: number) => "\u009da".repeat(n / 2)], ["U+009D then a space", (n: number) => "\u009d ".repeat(n / 2)], ["ESC ] runs", (n: number) => "\u001b]".repeat(n / 2)], ["U+009B runs", (n: number) => "\u009b".repeat(n)]])("hasError on %s grows linearly (4x the text takes under 9x the time)", (_n, mk) => {
     const best = (n: number) => {
       const text = mk(n);
       let m = Infinity;
       for (let i = 0; i < 3; i++) {
-        const t0 = performance.now();
+        const t0 = lapTimer();
         hasError(text);
-        m = Math.min(m, performance.now() - t0);
+        m = Math.min(m, t0());
       }
       return m;
     };
@@ -1001,10 +1002,10 @@ describe("fifth amend: forged lines, open OSC, survivors, lows", () => {
     expect(r.rc).toBe(1);
   });
   test.each([["OSC open without end", "\u001b]0;".repeat(200000)], ["CSI runs", "\u001b[1;".repeat(300000)], ["charset escapes", "\u001b(".repeat(500000)], ["C1 runs", "\u009b".repeat(1000000)], ["spaces then Error", `${" ".repeat(1000000)}x`]])("1 MB of %s on stderr is classified in bounded time", async (_n, err) => {
-    const t0 = performance.now();
+    const t0 = lapTimer();
     await run({}, { "brew outdated --formula --verbose": { rc: 0, out: "", err }, "npm outdated -g --json": { rc: 0, out: "{}", err } });
-    expect(performance.now() - t0).toBeLessThan(3000);
-  });
+    expect(t0()).toBeLessThan(3000);
+  }, ROW_TIMEOUT_MS);
   test("npmQuiet forwards every other option and the caller's env cannot turn the notifier back on", async () => {
     let got: Parameters<Exec>[1];
     const base: Exec = async (_a, o) => ((got = o), { rc: 0, out: "", err: "" });
@@ -1046,9 +1047,9 @@ describe("fifth amend: forged lines, open OSC, survivors, lows", () => {
   });
   test("8000 distinct brew rows are listed in bounded time", async () => {
     const out = Array.from({ length: 8000 }, (_, i) => `pkg${i} (1.0) < 2.0`).join("\n");
-    const t0 = performance.now();
+    const t0 = lapTimer();
     const { t } = await run({}, { "brew outdated --formula --verbose": { rc: 0, out } });
-    expect(performance.now() - t0).toBeLessThan(1500);
+    expect(t0()).toBeLessThan(1500);
     expect(t).toContain("brew formulae outdated (8000):");
   });
   test("npm entries: one-sided versions show ? for the missing one, an entry with neither is a failure", async () => {
