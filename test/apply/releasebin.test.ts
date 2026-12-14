@@ -219,6 +219,13 @@ describe("release-binary lane, versioned-dir", () => {
     const w = world({ releases: [null as never, { assets: [] } as never, release("v1.1.0")] });
     expect((await run(w)).status).toBe("upgraded");
   });
+  test("a release whose tag is not a string (an array that prints as a tag) is skipped, never a throw", async () => {
+    // Fails on: the typeof tag_name check in the entry filter of releaseBinaryUpgrade (releasebin.ts): String(["v9.9.9"]) matches the stable-tag pattern, so the entry became the newest release and newer() threw a TypeError.
+    const w = world({ releases: [{ ...release("v1.1.0"), tag_name: ["v9.9.9"] } as never] });
+    const r = await run(w);
+    expect(r.status).toBe("current");
+    expect(w.events).toEqual([]);
+  });
   test("a release list that is not a list is failed", async () => {
     // Fails on: the Array.isArray check in releaseBinaryUpgrade (releasebin.ts): the error escaped the lane.
     const w = world({ releases: {} as never });
