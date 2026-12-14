@@ -192,6 +192,15 @@ describe("owner waiter: a command job", () => {
     expect(w.calls).not.toContain(ARGV.join(" "));
     expect(w.outcome()).toEqual([`no longer running: ${GLOB} (pid 20)`]);
   });
+  test("a command job's last idle sample comes before its last pid read, which is the last call before the argv", async () => {
+    // Fails on owner-waiter.ts commandJob() (the final check() moved ahead of the idle sample `idleNow`): the pid read ran first and a connection taken after it, or a pid that changed after it, went unseen.
+    const TS = `${CELLAR}/tailscale/1.0`;
+    const w = env({ old: TS, busyRc: 0 });
+    w.queue(job({ keg: TS }));
+    expect(await runOwnerWaiter(w.env, { ...opts, staleOwners: [{ command: GLOB, restart: ARGV }], busyGate: ["/x/busy"] })).toBe(0);
+    const after = w.calls.slice(w.calls.indexOf("/x/busy") + 1, w.calls.indexOf(ARGV.join(" "))).map((c) => (c.includes("-iTCP") ? "idle" : c.startsWith("ps -o uid") ? "uid" : c.startsWith("ps") ? "ps" : "maps"));
+    expect(after).toEqual(["idle", "ps", "uid", "maps"]);
+  });
   test("a command job that took a connection while the busy check ran is waited on again before its argv", async () => {
     // Fails on owner-waiter.ts commandJob() (no idle sample after an asked gate): an orphan of the tailscale keg that went active during the check had its argv run.
     const TS = `${CELLAR}/tailscale/1.0`;
