@@ -653,6 +653,46 @@ describe("a cask with a running process is deferred (oupdate#4)", () => {
     expect(out).not.toContain("zq10x");
     expect(out).toContain("&Expires=1 more");
   });
+  test("a scheme-less //user:password@host drops its credentials, in a capped line too", async () => {
+    // Fails on: the scheme-less credentials mask and the "//" capped stop in failureTail (run-brew.ts): scrub reads "://" only, so the credentials of "//user:pass@host" reached the log.
+    expect(await failedTail("fetching //oauth2:zq11x@example.test/app.dmg\nurl=//u:zq12x@h/x and (//u2:zq13x@h2)\n")).toEqual([
+      "    brew: fetching //example.test/app.dmg",
+      "    brew: url=//h/x and (//h2)",
+    ]);
+    const [capped] = await failedTail(`${"a".repeat(150)} //user:${"P".repeat(2000)}@example.test/x\n`);
+    expect(capped).toBe(`    brew: ${"a".repeat(150)} //…`);
+  });
+  test("a password that holds an @ is dropped to the last @ of the authority", async () => {
+    // Fails on: the `[^\s/]*@` of the scheme-less mask (run-brew.ts): stopping at the first "@" left the end of the password in the log.
+    expect(await failedTail("fetch //u:p@zq9x@host/x\n")).toEqual(["    brew: fetch //host/x"]);
+  });
+  test("the scheme-less mask is linear on uncapped lines", async () => {
+    // Fails on: the bounded `[^\s/]*` of the scheme-less mask (run-brew.ts): a backtracking form such as `(?:[^\s/]|[^\s/])*` made a run of "a" with no "@" take exponential time.
+    const t0 = performance.now();
+    await failedTail(`${` //${"a".repeat(1990)}\n`.repeat(500)} //${"a".repeat(30)}\n`);
+    expect(performance.now() - t0).toBeLessThan(2000);
+  });
+  test("chained credentials are dropped one after the other", async () => {
+    // Fails on: "@" in the boundary set of the scheme-less mask (run-brew.ts): the first match used up the lead-in of the next one.
+    expect(await failedTail("//a:zq15x@//b:zq16x@h\nx //a@//b:zq17x@h\nhttps://a:zq18x@//b:zq19x@h\n")).toEqual([
+      "    brew: ////h",
+      "    brew: x ////h",
+      "    brew: https:////h",
+    ]);
+  });
+  test.each([[" "], ['"'], ["'"], ["("], ["["], ["{"], ["="], [","], [";"], ["<"], [">"], ["`"], ["|"], [")"], ["]"], ["}"], ["!"], ["*"], ["\\"], ["/"]])("a scheme-less //user:password@host after %j drops its credentials", async (c) => {
+    // Fails on: a character missing from the boundary set of the scheme-less mask (run-brew.ts): that lead-in let the credentials through.
+    expect(await failedTail(`a${c}//u:zq14x@h/x\n`)).toEqual([`    brew: a${c}//h/x`]);
+  });
+  test("a // that carries no credentials is left as written", async () => {
+    // Fails on: the boundary and `[^\s/]*@` of the scheme-less mask (run-brew.ts): a path or comment with "//" lost text it should keep.
+    expect(await failedTail("see //example.test/path for details\nx//y@z kept\n// plain comment\nsee //h.test/a@b here\n")).toEqual([
+      "    brew: see //example.test/path for details",
+      "    brew: x//y@z kept",
+      "    brew: // plain comment",
+      "    brew: see //h.test/a@b here",
+    ]);
+  });
   test("prose about a digest or a signature is not masked, only Digest username= and signature=<v>", async () => {
     // Fails on: the Digest and signature masks in failureTail (run-brew.ts): "digest mismatch" and "invalid signature: ..." were rewritten and their reason lost.
     expect(await failedTail("SHA256 digest mismatch for /tmp/app.dmg\ninvalid signature: code object is not signed\n")).toEqual([
