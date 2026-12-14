@@ -16,7 +16,7 @@
 // nothing more is started and nothing is claimed repaired. A command that times out inside the repair keeps
 // the note: it says so. A dry run reinstalls nothing and says what it would do.
 
-import { LOG_ONLY } from "./exec.ts";
+import { LOG_ONLY, STOPPING_NOT_STARTED } from "./exec.ts";
 import { linkageFindings, undeclaredOnly } from "./kegs.ts";
 import { key, pinFilter } from "./pins.ts";
 import { findCheck } from "./release-checks.ts";
@@ -111,7 +111,7 @@ export async function linkageRepair(rt: RunCtx, bad: string[], note: string): Pr
         }
         log.push(`  linkage: brew reinstall --formula --build-from-source ${n}`);
         const r = await x([cfg.brew, "reinstall", "--formula", "--build-from-source", n], { env: installEnv, timeoutMs: cfg.upgradeTimeoutMs, soft: true, ...LOG_ONLY });
-        if (r.rc === 143 && r.err.includes("not started")) {
+        if (r.rc === 143 && r.err === STOPPING_NOT_STARTED) {
           stoppedNames.push(n); // the run is stopping: it never started
           continue;
         }

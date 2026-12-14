@@ -1,7 +1,7 @@
 // The small file-system surface of the host apply, so a run can be scripted in tests.
 
 import { execFile } from "node:child_process";
-import { accessSync, appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, closeSync, constants, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { homedir } from "node:os";
 import { readPinFiles, type PinFile } from "./pins.ts";
@@ -124,8 +124,24 @@ export const realFs: ApplyFs = {
   writeFile: async (p, text) => {
     mkdirSync(dirname(p), { recursive: true });
     const tmp = `${p}.new.${process.pid}`;
-    writeFileSync(tmp, text);
+    // The new file is flushed before it takes the old one's name, and the rename after: a crash leaves the old file or the new one, never an empty one. (fsync is not F_FULLFSYNC on macOS: this does not claim to survive a power cut.)
+    const fd = openSync(tmp, "w");
+    try {
+      writeFileSync(fd, text);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(tmp, p);
+    let dir: number | undefined;
+    try {
+      dir = openSync(dirname(p), "r");
+      fsyncSync(dir);
+    } catch {
+      // A directory that cannot be synced (a file system without it) is no failure of the write.
+    } finally {
+      if (dir !== undefined) closeSync(dir);
+    }
   },
   remove: async (p) => rmSync(p, { force: true }),
   appendFile: async (p, text) => {
