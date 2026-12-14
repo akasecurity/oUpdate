@@ -456,6 +456,13 @@ describe("leftovers of a killed run", () => {
     await run(bare);
     expect(bare.files.has(`${DIR}/1.1.0/.oupdate-stage`)).toBe(true);
   });
+  test("a young stage holding the binary and its marker keeps the marker: only a version directory is cleaned", async () => {
+    // Fails on: the VERSION_DIR test of the marker removal (releasebin.ts): a live run's stage lost its marker, and an unmarked stage stays forever.
+    const stage = `${DIR}/.oupdate-1.1.0.live.tmp`;
+    const w = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [`${stage}/example-engine`]: "new", [`${stage}/.oupdate-stage`]: "r\n" }, releases: [] });
+    await run(w);
+    expect(w.files.has(`${stage}/.oupdate-stage`)).toBe(true);
+  });
   test("a version directory that holds anything without the binary is never removed, however old", async () => {
     // Fails on: the emptiness check and the non-recursive rmdir in the version sweep (releasebin.ts): someone's files in <dir>/<version> were deleted.
     const w = world({ files: { [`${DIR}/1.0.0/example-engine`]: "old", [`${DIR}/1.1.0/notes.txt`]: "mine" }, ages: { [`${DIR}/1.1.0`]: 99 * 24 * H } });
