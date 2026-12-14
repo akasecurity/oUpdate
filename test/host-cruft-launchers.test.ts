@@ -1,6 +1,7 @@
 // `host --cruft-count` (OUP-372): a program, an env word or an argument string that runs another program is counted, not skipped as a binary or adopted.
 import { describe, expect, test } from "bun:test";
 import { cruftCount } from "../src/host/cruft.ts";
+import { lapTimer } from "./machine-speed.ts";
 
 const owned = "#!/opt/x/tool\n# owner: me\n";
 const ELF = "\u0000ELF";
@@ -430,14 +431,14 @@ describe("a line with many words or a long PATH is judged in bounded time (OUP-3
   // cap, or the verdict on a command that is missing, can count the line.
   const run = async (line: string, dirs?: number) => {
     let calls = 0;
-    const t = Date.now();
+    const t = lapTimer();
     const n = await count({
       argv: [OWN],
       head: () => `#!/usr/bin/env /usr/bin/true ${line}\n# owner: me\n`,
       ...(dirs ? { env: { PATH: Array(dirs).fill("/bin").join(":") } } : {}),
       missing: (q) => (calls++, /\/a\d*$/.test(q)),
     });
-    return { n, calls, ms: Date.now() - t };
+    return { n, calls, ms: t() };
   };
   const words = (k: number) => Array.from({ length: k }, (_, i) => `a${i}`).join(" ");
   test("49,000 repeated PATH dirs and 232 distinct words: one dir is looked at (232 lookups, adopted), in under 1 s", async () => {
