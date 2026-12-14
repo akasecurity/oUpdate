@@ -16,7 +16,8 @@ const STATE = "/state.test";
 const STAGE = `${STATE}/pi-pin-stage/pins.json-example-ext`;
 const OLDSTAGE = `${STAGE}.old`;
 const BUNDLES = `${STATE}/reviewed/pi-package`;
-const bundle = (v: string) => `${BUNDLES}/example-ext@${v}`;
+const bundleName = (v: string) => `example-ext@${v}`;
+const bundle = (v: string) => `${BUNDLES}/${bundleName(v)}`;
 const backupOf = (path: string) => `${STATE}/pin-backup/${createHash("sha256").update(path).digest("hex").slice(0, 16)}-${path.split("/").at(-1)}`;
 const BACKUP = backupOf(FILE);
 const NPMRC = "legacy-peer-deps=true\n";
@@ -503,7 +504,7 @@ describe("OUP-547", () => {
       const r = await w.go();
       expect(r.updated).toHaveLength(1);
       expect(w.files.get(FILE)).toBe(pinFile("npm:example-ext@0.49.0"));
-      expect([...w.files.keys()].filter((k) => k.startsWith(`${b49}/example-ext@0.49.0.tmp.t1`) || k.startsWith(`${b49}.tmp.t1`))).toEqual([]);
+      expect([...w.files.keys()].filter((k) => k.startsWith(`${b49}/${bundleName("0.49.0")}.tmp.t1`) || k.startsWith(`${b49}.tmp.t1`))).toEqual([]);
     }
   });
 
@@ -669,7 +670,7 @@ describe("OUP-550", () => {
     const dead = `${b49}.tmp.99999-${uuid("a")}`;
     const live = `${b49}.tmp.4242-${uuid("b")}`;
     const other = `${b49}.tmp.by-hand`;
-    const another = `${BUNDLES}/example-ext@0.50.0.tmp.99999-${uuid("c")}`;
+    const another = `${BUNDLES}/${bundleName("0.50.0")}.tmp.99999-${uuid("c")}`;
     // A pid followed by anything but one id, or an id with more after it, is no name this lane gave.
     const keep = `${b49}.tmp.123-keep`;
     const tail = `${b49}.tmp.123-${uuid("d")}x`;
