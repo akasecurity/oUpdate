@@ -33,8 +33,8 @@ const LINE_CAP = 2000;
 const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?)/g;
 const SECRET_WORDS = "token|secret|passw(?:or)?d|api[_-]?key|authorization";
 const SECRET_NAME = `(?:${SECRET_WORDS})`;
-// Where a line that the cap cut stops: its first URL or secret word. The cap can remove the "@" that ends a URL's credentials or the quote that closes a secret's value, which the masks need to see; nothing after these points is shown.
-const CAPPED_STOP = new RegExp(`://|${SECRET_WORDS}|signature`, "i");
+// Where a line that the cap cut stops: its first URL (or "//") or secret word. The cap can remove the "@" that ends a URL's credentials or the quote that closes a secret's value, which the masks need to see; nothing after these points is shown.
+const CAPPED_STOP = new RegExp(`//|${SECRET_WORDS}|signature`, "i");
 // A name before the secret word is at most 64 characters: an unbounded run makes the scan quadratic on "a-a-a-...".
 const NAME_LEAD = "[\\w-]{0,64}";
 const QUOTED = `"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'`;
@@ -66,6 +66,8 @@ export function failureTail(text: string): string[] {
     })
     .map((clean) => {
       const masked = scrub(clean)
+        // A scheme-less "//user:pass@host" (scrub reads "://" only): the credentials before the "@" go.
+        .replace(/(?<=^|[\s"'`()/\[\]{}=,;<>@|!*\\])\/\/[^\s/]*@/g, "//")
         .replace(/\b(Bearer|Basic)\s+\S+/gi, "$1 …")
         .replace(/\bDigest\s+username=.*$/i, "Digest …")
         .replace(/\b(Authorization|Set-Cookie|Cookie)\s*:.*$/i, "$1: …")
