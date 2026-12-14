@@ -542,6 +542,144 @@ describe("a cask with a running process is deferred (oupdate#4)", () => {
     expect(r.calls).not.toContain("brew upgrade --cask --greedy other");
     expect(r.brew).toContain("casks held (running): other");
   });
+  const failedTail = async (err: string) => {
+    const r = await run({ ...base, lsof: [LSOF_NONE], answers: { "brew upgrade --cask --greedy app": { rc: 1, out: "", err } } });
+    const lines = r.text.split("\n");
+    const at = lines.findIndex((l) => l === "  app: upgrade FAILED");
+    expect(at).toBeGreaterThanOrEqual(0);
+    return lines.slice(at + 1).filter((l) => l.startsWith("    brew: "));
+  };
+  test("a failed cask upgrade logs the last 5 non-empty lines of brew's stderr, each cut at 200 characters", async () => {
+    // Fails on: the err tail after `upgrade FAILED` in the cask upgrade and failureTail (run-brew.ts): the log said FAILED and nothing of why, or all of a long output.
+    const tail = await failedTail(["Error: first (dropped by the bound)", "", "a", "b", "", "c", "x".repeat(400), "Error: example-tool: cask upgrade failed", ""].join("\n"));
+    expect(tail).toEqual(["    brew: a", "    brew: b", "    brew: c", `    brew: ${"x".repeat(200)}`, "    brew: Error: example-tool: cask upgrade failed"]);
+  });
+  test("the logged tail of a failed cask upgrade has credentials, bearer values and token-like values masked", async () => {
+    // Fails on: the masking in failureTail (run-brew.ts): a URL password, a bearer value, a key=value secret or a bare token reached the log.
+    const tail = (await failedTail(["dropped", "==> Downloading https://user:hunter2@example.test/app.dmg", "Authorization: Bearer abcdef0123456789abcdef", "password: hunter3", "env has ghp_0123456789abcdefghij set", "Error: example-tool failed"].join("\n"))).join("\n");
+    expect(tail).toContain("https://example.test/app.dmg");
+    expect(tail).toContain("brew: Error: example-tool failed");
+    for (const secret of ["hunter2", "hunter3", "abcdef0123456789", "ghp_0123"]) expect(tail).not.toContain(secret);
+  });
+  test("a line redrawn with carriage returns logs the text after the last one, not the progress frames", async () => {
+    // Fails on: the carriage-return split in failureTail (run-brew.ts): 60 progress frames filled the 200 characters and hid the real error.
+    const frames = Array.from({ length: 60 }, (_, i) => `\r${"#".repeat(i)} ${i}%`).join("");
+    expect(await failedTail(`${frames}\rError: SHA256 mismatch\r\n`)).toEqual(["    brew: Error: SHA256 mismatch"]);
+  });
+  test("the logged tail drops terminal escapes and control characters, trims, and cuts by code point", async () => {
+    // Fails on: the ANSI and stripTerminal calls, the trim, and the code-point cut in failureTail (run-brew.ts).
+    expect(await failedTail("\u001b[31mError:\u001b[0m\tbad‮ name​\n   padded   \n")).toEqual(["    brew: Error: bad name", "    brew: padded"]);
+    const [cut] = await failedTail("😀".repeat(201));
+    expect(cut).toBe(`    brew: ${"😀".repeat(200)}`);
+  });
+  test("the logged tail masks a JSON secret, a cookie, a --token flag and a bare bearer value", async () => {
+    // Fails on: each mask in failureTail (run-brew.ts).
+    const cases: [string, ...string[]][] = [
+      ['{"access_token": "zq1x qq9y", "ok": 1}', "zq1x", "qq9y"],
+      ["Cookie: session=zq2x; other=zq2y", "zq2x"],
+      ["Set-Cookie: session=zq3x; Path=/", "zq3x"],
+      ["curl --token zq4x https://example.test/app.dmg", "zq4x"],
+      ["--api-key zq5x", "zq5x"],
+      ["Bearer zq6x", "zq6x"],
+      ["Authorization: Bearer zq7x", "zq7x"],
+      ["client_secret='zq8x'", "zq8x"],
+    ];
+    for (const [line, ...secrets] of cases) {
+      const [out] = await failedTail(`${line}\n`);
+      expect(out).toBeDefined();
+      for (const secret of secrets) expect(out).not.toContain(secret);
+      expect(out).toContain("…");
+    }
+    expect(await failedTail("Bearer zq6x")).toEqual(["    brew: Bearer …"]);
+    expect(await failedTail("curl --token zq4x https://example.test/app.dmg")).toEqual(["    brew: curl --token … https://example.test/app.dmg"]);
+  });
+  test("an Authorization header, a Digest value and a Signature are masked to the end of the line", async () => {
+    // Fails on: the Authorization, Digest and signature masks in failureTail (run-brew.ts): `Authorization: token <v>` masked only the scheme word.
+    const cases: [string, ...string[]][] = [
+      ["Authorization: token zq1a rest zq1b", "zq1a", "zq1b"],
+      ['Digest username="zq3a", response="zq3b"', "zq3a", "zq3b"],
+      ["x-amz Signature=zq4a&other=1", "zq4a"],
+    ];
+    for (const [line, ...secrets] of cases) {
+      const [out] = await failedTail(`${line}\n`);
+      for (const secret of secrets) expect(out).not.toContain(secret);
+      expect(out).toContain("…");
+    }
+  });
+  test("a JSON secret with an escaped quote is masked whole", async () => {
+    // Fails on: the QUOTED alternative in failureTail (run-brew.ts): the value stopped at the escaped quote and its rest was logged.
+    const [out] = await failedTail('{"access_token": "aa\\"zq5a-rest", "ok": 1}\n');
+    expect(out).not.toContain("zq5a");
+    expect(out).not.toContain("rest");
+  });
+  test("a secret that starts before the 200-character cut and runs past it is masked, not cut open", async () => {
+    // Fails on: masking after the cut in failureTail (run-brew.ts): the cut left "password=zq6x..." with its value.
+    const [out] = await failedTail(`${"a".repeat(170)} password=${"zq6x".repeat(20)}\n`);
+    expect(out).not.toContain("zq6x");
+    expect(out).toContain("password=…");
+    // A token whose first characters sit before the cut and are too few to match on their own.
+    const [tok] = await failedTail(`${"a".repeat(191)} ghp_${"zq7x".repeat(5)}\n`);
+    expect(tok).not.toContain("zq7x");
+  });
+  test("a line the cap cut shows nothing after its first URL or secret word", async () => {
+    // Fails on: the capped-line stop in cleanFrame (run-brew.ts): the cap removed the "@" or the closing quote the masks look for, so the start of the secret was logged.
+    const [url] = await failedTail(`${"a".repeat(150)} https://oauth2:${"P".repeat(2000)}@example.test/x\n`);
+    expect(url).not.toContain("PPPP");
+    expect(url).toContain("https://…");
+    const [json] = await failedTail(`{"password": "${"zq8x ".repeat(600)}"}\n`);
+    expect(json).not.toContain("zq8x");
+    // A line under the cap keeps its text after a URL.
+    expect(await failedTail("download https://example.test/app.dmg failed\n")).toEqual(["    brew: download https://example.test/app.dmg failed"]);
+  });
+  test("the cap boundary: 2001 code points is capped, 2000 is not", async () => {
+    // Fails on: `cps.length > LINE_CAP` in cleanFrame (run-brew.ts): at 2001 the cut drops the "@" that ends the credentials, so the line must count as capped; at 2000 scrub sees the "@" and removes them.
+    const [over] = await failedTail(`https://oauth2:${"P".repeat(1985)}@\n`);
+    expect(`https://oauth2:${"P".repeat(1985)}@`.length).toBe(2001);
+    expect(over).toBe("    brew: https://…");
+    const [at] = await failedTail(`https://oauth2:${"P".repeat(1983)}@h\n`);
+    expect(`https://oauth2:${"P".repeat(1983)}@h`.length).toBe(2000);
+    expect(at).toBe("    brew: https://h");
+  });
+  test("a capped line stops after a secret word in any letter case", async () => {
+    // Fails on: the "i" flag of CAPPED_STOP in run-brew.ts: `Password=` and `Authorization=` did not stop the capped line, so the rest of their value was logged.
+    for (const word of ["Password", "Authorization", "TOKEN"]) {
+      const [out] = await failedTail(`${word}=${"zq9x ".repeat(600)}\n`);
+      expect(out).not.toContain("zq9x");
+    }
+  });
+  test("a signature value ends at the next &, the rest of the line is kept", async () => {
+    // Fails on: the `[^&\s]+` value of the signature mask in run-brew.ts: a wider value also hid the parameter after it.
+    const [out] = await failedTail("x-amz Signature=zq10x&Expires=1 more\n");
+    expect(out).not.toContain("zq10x");
+    expect(out).toContain("&Expires=1 more");
+  });
+  test("prose about a digest or a signature is not masked, only Digest username= and signature=<v>", async () => {
+    // Fails on: the Digest and signature masks in failureTail (run-brew.ts): "digest mismatch" and "invalid signature: ..." were rewritten and their reason lost.
+    expect(await failedTail("SHA256 digest mismatch for /tmp/app.dmg\ninvalid signature: code object is not signed\n")).toEqual([
+      "    brew: SHA256 digest mismatch for /tmp/app.dmg",
+      "    brew: invalid signature: code object is not signed",
+    ]);
+  });
+  test("a last frame that is blank after cleaning does not hide the real error", async () => {
+    // Fails on: the last-non-empty-frame loop in failureTail (run-brew.ts): a progress bar that ends with a clear-line took the blank frame.
+    expect(await failedTail("Error: real\r \r\n")).toEqual(["    brew: Error: real"]);
+    expect(await failedTail("Error: real\r\u001b[K")).toEqual(["    brew: Error: real"]);
+  });
+  test("a huge line of hyphen runs is cut and masked in bounded time", async () => {
+    // Fails on: the line cap and the bounded name lead in failureTail (run-brew.ts): `[\w-]*` before a secret word was quadratic on "a-a-a-..." and hung the run on 1 MiB of stderr (130 KiB took over 20 s; the bound here is generous, capped input takes milliseconds).
+    for (const unit of ["a-", "-"]) {
+      const t = performance.now();
+      const tail = await failedTail(`${unit.repeat(65_536)}\nError: end\n`);
+      expect(tail.at(-1)).toBe("    brew: Error: end");
+      expect(performance.now() - t).toBeLessThan(5000);
+    }
+  });
+  test("a cask upgrade that succeeds logs no brew stderr tail", async () => {
+    // Fails on: the `upgrade FAILED` guard around failureTail (run-brew.ts): a warning on stderr of a good upgrade was logged as a failure's tail.
+    const r = await run({ ...base, lsof: [LSOF_NONE], answers: { "brew upgrade --cask --greedy app": { rc: 0, out: "", err: "Warning: noisy but fine" } } });
+    expect(r.text).not.toContain("    brew: ");
+    expect(r.text).not.toContain("Warning: noisy");
+  });
   test("a listed cask whose upgrade fails reports FAILED and no kept-running line", async () => {
     const r = await run({ ...base, lsof: [RUN, LSOF_NONE], upgradeRc: { "--cask --greedy app": 1 } }, { cfg: { inPlaceCasks: ["app"] } });
     expect(r.text).toContain("app: upgrade FAILED");
