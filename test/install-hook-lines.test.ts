@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
-import { installView } from "../src/install-closure.ts";
+import { installView, scanWork } from "../src/install-closure.ts";
 import { ROW_TIMEOUT_MS, lapTimer } from "./machine-speed.ts";
 
 const enc = new TextEncoder();
@@ -187,23 +187,21 @@ describe("an install hook of several lines: every line the shell runs is read", 
       expect(big, `${what}: ${big.toFixed(0)} ms`).toBeLessThan(10_000);
     }
   }, ROW_TIMEOUT_MS);
-  test("the narrow read of a hook that widens costs a fraction of the wide read, not the same again", () => {
-    // Fails on: the shared results of shellStages and logicalLines, whose results the wide and the narrow read of installView share: unshared, the narrow read repeats the cut of the 200000-character line and the ratio is 1.7 to 2.
-    // On build the ratio was 1.69 to 1.99 before and 1.10 to 1.16 after; the bound is 1.5.
+  test("the narrow read of a hook that widens cuts no line the wide read already cut", () => {
+    // Fails on: the shared results of shellStages and logicalLines, whose results the wide and the narrow read of installView share: unshared, the narrow read repeats the cut of the
+    // 200000-character line. A count of cuts, not a time: a ratio of two timings failed on a loaded shard (1.35 s) though the sharing held.
     const f = map({ "package.json": pj({ postinstall: `x${"(".repeat(200000)}\n${P}\n${B}` }), "README.md": "a", "sub/x.js": "changed()", "other/y.js": "changed()" });
-    const med = (run: () => void) => {
-      const t: number[] = [];
-      for (let i = 0; i < 7; i++) {
-        const t0 = lapTimer();
-        run();
-        t.push(t0());
-      }
-      return t.sort((a, b) => a - b)[3]!;
+    const cuts = (run: () => void) => {
+      scanWork.lines = 0;
+      scanWork.stages = 0;
+      run();
+      return { ...scanWork };
     };
-    installView(f);
-    const wide = med(() => installView(f, { narrow: false }));
-    const both = med(() => installView(f));
-    expect(both / wide, `${wide.toFixed(0)} ms wide, ${both.toFixed(0)} ms with the narrow read`).toBeLessThan(1.5);
+    expect(installView(f).narrow, "the fixture widens, so there is a narrow read to count").toBeDefined();
+    const wide = cuts(() => installView(f, { narrow: false }));
+    const both = cuts(() => installView(f));
+    expect(wide.lines + wide.stages, "the wide read cuts something").toBeGreaterThan(0);
+    expect(both).toEqual(wide);
   }, ROW_TIMEOUT_MS);
   test("the lines one read shares are not carried to the next: a changed hook changes the view", () => {
     const a = installView(map({ "package.json": pj({ postinstall: "node a.js" }), "a.js": "1", "b.js": "1" }));

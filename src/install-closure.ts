@@ -13197,6 +13197,8 @@ function noteUnparsedMake(ctx: Ctx, text: string): void {
 // The logical lines of a body: what the shell reads as one command line. A newline inside quotes, a substitution or
 // after a backslash does not end one; a comment is dropped; the text of a heredoc is skipped up to its terminator.
 // An unclosed quote, substitution or heredoc takes the rest of the body.
+/** Test seam, no effect on any result: how many times an install view cut a line into logical lines or stages instead of reading the shared result (a count of work, for a test that must not depend on a clock). */
+export const scanWork = { lines: 0, stages: 0 };
 function logicalLines(text: string, heredocs?: string[], capped?: { hit: boolean }): string[] {
   // The same text read again (the narrow read of an install view repeats the wide read's lines) gives the same lines: the result depends on the text alone.
   // The cap flag is always computed, so a call that does not ask for it and one that does share one table entry.
@@ -13209,6 +13211,7 @@ function logicalLines(text: string, heredocs?: string[], capped?: { hit: boolean
   }
   const hds: string[] = [];
   const cap = { hit: false };
+  scanWork.lines++;
   const out = withScanBudget(() => logicalLinesAt(text, hds, cap));
   heredocs?.push(...hds);
   if (capped && cap.hit) capped.hit = true;
@@ -14208,6 +14211,7 @@ function shellStages(line: string): StageFeed {
   const memo = scanMemo();
   const hit = memo?.stages.get(line);
   if (hit) return hit;
+  scanWork.stages++;
   const r = withScanBudget(() => shellStagesAt(line));
   if (memo && memo.stages.size < SCAN_MEMO_MAX) memo.stages.set(line, r);
   return r;
