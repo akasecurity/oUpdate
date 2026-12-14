@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { shellBodies } from "../src/install-closure.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
 
 // Every reader of a shell's code (the unpiped dispatch, the stage dispatch of a piped or replayed line, the depth cut) picks the body with one
@@ -91,4 +92,39 @@ describe("a piped line of sh -c nested past the stage reader's cut still holds",
     `${nest("node .", 6)} > /dev/null`,
     `true && ${nest("node .", 6)} | cat`,
   ])("%s", (line) => expect(moved({ postinstall: line })).toBe(true));
+});
+
+describe("the -c body is picked by an option walk from the first word", () => {
+  // Fails on: shellBodies' option reading. zsh takes the letters after an o as the option's name (`-ocbases`, `-xocshnullglob`): they are no flag
+  // group with a value word, and a name with a c in it is no -c; the old pick took the next word as -ocbases' value and the body was never run.
+  test.each([`zsh -c -ocbases -o pipefail 'npm run a'`, `zsh -ochaselinks -o pipefail -c 'npm run a'`])("piped: %s", (line) => {
+    expect(moved({ postinstall: `${line} | cat`, a: "node ." })).toBe(true);
+    expect(same({ postinstall: `${line} | cat`, a: "node ." })).toBe(false);
+  });
+  test.each([`zsh -c -ocbases -o pipefail 'npm run a'`, `zsh -ochaselinks -o pipefail -c 'npm run a'`, `zsh -xocshnullglob -c 'npm run a'`])("unpiped: %s", (line) => {
+    expect(moved({ postinstall: line, a: "node ." })).toBe(true);
+    expect(same({ postinstall: line, a: "node ." })).toBe(false);
+  });
+  // Fails on: the zsh option reading when it took a capital O like o. In zsh -O is a plain flag (no value, no name): -Oc, -xOc and -cO run the body.
+  test.each([`zsh -Oc 'npm run a'`, `zsh -xOc 'npm run a'`, `zsh -Ocochaselinks 'npm run a'`, `zsh -cO 'npm run a'`, `zsh -c -O 'npm run a'`])("zsh -O is no option with a value: %s", (line) => {
+    for (const l of [line, `${line} | cat`]) {
+      expect(moved({ postinstall: l, a: "node ." })).toBe(true);
+      expect(same({ postinstall: l, a: "node ." })).toBe(false);
+    }
+  });
+});
+
+describe("shellBodies, the option-aware pick a reader that runs the body takes", () => {
+  test("zsh: the letters after an o are the option's name, and a name with a c in it is no -c", () => {
+    expect(shellBodies(["zsh", "-c", "-ocbases", "-o", "pipefail", "BODY"], true)).toEqual(["BODY"]);
+    expect(shellBodies(["zsh", "-ochaselinks", "-o", "pipefail", "-c", "BODY"], true)).toEqual(["BODY"]);
+    expect(shellBodies(["zsh", "-xocshnullglob", "-c", "BODY"], true)).toEqual(["BODY"]);
+    expect(shellBodies(["zsh", "-ocbases", "script.sh"], true)).toEqual([]);
+    for (const ws of [["zsh", "-Oc", "BODY"], ["zsh", "-xOc", "BODY"], ["zsh", "-Ocochaselinks", "BODY"], ["zsh", "-cO", "BODY"], ["zsh", "-c", "-O", "BODY"]]) expect(shellBodies(ws, true)).toEqual(["BODY"]);
+    expect(shellBodies(["bash", "-O", "extglob", "-c", "BODY"], true)).toEqual(["BODY"]);
+  });
+  test("bash: --init-file and --rcfile take the next word whole, even one that looks like a flag group", () => {
+    expect(shellBodies(["bash", "--init-file", "-cO", "-o", "pipefail", "-c", "BODY"], true)).toEqual(["BODY"]);
+    expect(shellBodies(["bash", "--rcfile", "-cO", "-c", "BODY"], true)).toEqual(["BODY"]);
+  });
 });
