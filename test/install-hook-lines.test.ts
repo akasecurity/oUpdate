@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { installView } from "../src/install-closure.ts";
+import { ROW_TIMEOUT_MS, lapTimer } from "./machine-speed.ts";
 
 const enc = new TextEncoder();
 const map = (f: Record<string, string>): FileMap => new Map(Object.entries(f).map(([k, v]) => [k, enc.encode(v)]));
@@ -144,7 +145,7 @@ describe("an install hook of several lines: every line the shell runs is read", 
     });
     expect(big / Math.max(small, 20), `${small.toFixed(0)} ms -> ${big.toFixed(0)} ms`).toBeLessThan(7);
     expect(big, `${big.toFixed(0)} ms`).toBeLessThan(10_000);
-  }, 60_000);
+  }, ROW_TIMEOUT_MS);
   test("a shift in arithmetic is not a heredoc; a backslash in a double-quoted delimiter stays", () => {
     // the twins of the first three hold on their own (a line with << is read as a whole), so has()
     expect(has(`(( 1 << EOF )) && echo $(date)\n${P}\nEOF`)).toBe(true);
@@ -185,7 +186,7 @@ describe("an install hook of several lines: every line the shell runs is read", 
       expect(big / Math.max(small, 20), `${what}: ${small.toFixed(0)} ms -> ${big.toFixed(0)} ms`).toBeLessThan(7);
       expect(big, `${what}: ${big.toFixed(0)} ms`).toBeLessThan(10_000);
     }
-  }, 60_000);
+  }, ROW_TIMEOUT_MS);
   test("the narrow read of a hook that widens costs a fraction of the wide read, not the same again", () => {
     // Fails on: the shared results of shellStages and logicalLines, whose results the wide and the narrow read of installView share: unshared, the narrow read repeats the cut of the 200000-character line and the ratio is 1.7 to 2.
     // On build the ratio was 1.69 to 1.99 before and 1.10 to 1.16 after; the bound is 1.5.
@@ -193,9 +194,9 @@ describe("an install hook of several lines: every line the shell runs is read", 
     const med = (run: () => void) => {
       const t: number[] = [];
       for (let i = 0; i < 7; i++) {
-        const t0 = performance.now();
+        const t0 = lapTimer();
         run();
-        t.push(performance.now() - t0);
+        t.push(t0());
       }
       return t.sort((a, b) => a - b)[3]!;
     };
@@ -248,7 +249,7 @@ describe("an install hook of several lines: every line the shell runs is read", 
     expect(has(`${lines}\n${P}`)).toBe(true);
     expect(has(`sh -c '${lines.replace(/'/g, "")}\n${P}'`)).toBe(true);
     expect(performance.now() - t).toBeLessThan(5000);
-  });
+  }, ROW_TIMEOUT_MS);
 });
 
 // A compound command's keywords and the test and assignment builtins run nothing: a package that did not change never
