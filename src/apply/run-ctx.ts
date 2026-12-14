@@ -5,6 +5,7 @@ import type { RunRecord } from "./run-record.ts";
 import type { FreshCollector } from "./freshness.ts";
 import { realpathSync } from "node:fs";
 import type { AppNet } from "./appbundle.ts";
+import type { BinEnv } from "./releasebin.ts";
 import type { Reviewer } from "../review.ts";
 import type { ApplyConfig } from "./config.ts";
 import { groupAlive, liveHelperFor, type Exec } from "./exec.ts";
@@ -44,6 +45,8 @@ export interface ApplyOptions {
   typeB?: { upgrades: typeof typeBUpgrades; awaiting: typeof awaitingTapApproval };
   /** The app-bundle phase's network and file operations. */
   appNet?: AppNet;
+  /** The release-binary phase's release list, downloads and file operations (default: real). */
+  binEnv?: BinEnv;
   /** Starts the owner restart waiter (`oupdate host --stale-owners-waiter`), set by the CLI; absent: staleOwners jobs are queued, not started. */
   ownerWaiterArgv?: string[];
   /** The clock and health fetch of a release check's inline owner restart (default: real). */
