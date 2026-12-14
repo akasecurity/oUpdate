@@ -17,30 +17,40 @@ export const SHAPES: [string, (n: number) => string][] = [
   ["60,000 sibling closes with calls", () => 'a[f("x")]'.repeat(60_000)],
   ["an opener run", (n) => "x[" + '"['.repeat(n / 2)],
 ];
+// The smaller of the wall time and the CPU time since the call (as lapTimer in machine-speed.ts, which is not imported here: it times a workload on load):
+// load from another job stretches the wall time, a collector or compiler thread stretches the CPU time, and a read that does more work stretches both.
+const lap = (): (() => number) => {
+  const w = performance.now();
+  const c = process.cpuUsage();
+  return () => {
+    const d = process.cpuUsage(c);
+    return Math.min(performance.now() - w, (d.user + d.system) / 1000);
+  };
+};
 const key = (src: string) => IC.dangerousStringUse(src) || IC.processHazard(src);
 const stat = (src: string) => IC.provablyStatic(src);
 const fastest = (f: () => unknown) => {
   let best = Infinity;
   for (let i = 0; i < 3; i++) {
-    const t = performance.now();
+    const t = lap();
     f();
-    best = Math.min(best, performance.now() - t);
+    best = Math.min(best, t());
   }
   return best;
 };
 const once = (src: string) => {
   const time = (f: () => unknown) => {
-    const t0 = performance.now();
+    const t0 = lap();
     f();
-    return performance.now() - t0;
+    return t0();
   };
   return { key: time(() => key(src)), stat: time(() => stat(src)) };
 };
 const both = (src: string) => ({ key: fastest(() => key(src)), stat: fastest(() => stat(src)) });
 const time = (f: () => unknown) => {
-  const t = performance.now();
+  const t = lap();
   f();
-  return performance.now() - t;
+  return t();
 };
 /**
  * Both sizes timed back to back in turns (small, large, small, large, ...) and the best of each kept, so a stretch of load on the machine falls on

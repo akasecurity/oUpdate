@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { classifyJs, provablyStatic, scannerFaultCount, setJsScanSteps } from "../src/install-closure.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { allowFaults } from "./fault-guard.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -233,31 +234,31 @@ test("8,000 fixed arrays each indexed by its own length are read from one index,
   let src = "";
   for (let n = 0; n < 8000; n++) src += `const a${n} = [() => 1]; a${n}[a${n}.length - 1]();\n`;
   const before = scannerFaultCount();
-  const t = performance.now();
+  const t = lapTimer();
   expect(provablyStatic(src)).toBe(true);
   expect(scannerFaultCount() - before).toBe(0);
-  expect(performance.now() - t).toBeLessThan(10_000); // a rescan per name took seconds; the bound only catches that
-});
+  expect(t()).toBeLessThan(10_000); // a rescan per name took seconds; the bound only catches that
+}, ROW_TIMEOUT_MS);
 
 // Parameter spans are indexed: a use asks one binary search, not every span (300,000 arrows each with a parameter i).
 test("300,000 arrows with a parameter named like a counter read under the step budget and stay static", () => {
   const src = "const a = [() => 1];\nfor (let i = 0; i < 1; i++) a[i]();\n" + "(i)=>0;".repeat(300_000);
   const before = scannerFaultCount();
-  const t = performance.now();
+  const t = lapTimer();
   expect(provablyStatic(src)).toBe(true);
   expect(scannerFaultCount() - before).toBe(0);
-  expect(performance.now() - t).toBeLessThan(10_000); // a scan of every span per use took minutes; the bound only catches that
-});
+  expect(t()).toBeLessThan(10_000); // a scan of every span per use took minutes; the bound only catches that
+}, ROW_TIMEOUT_MS);
 
 // Every level of the binding climb is charged, also when its brackets are adjacent: a deep group around many uses trips the
 // budget (and holds) instead of running uncharged.
 test("a counter used 2,000 times inside 100,000 groups is charged per level and ends", () => {
   allowFaults(); // the budget trip is the point: it reads as a hold
   const src = "const a = [() => 1];\nlet i = 0;\n" + "(".repeat(100_000) + "i,".repeat(2000) + "0" + ")".repeat(100_000) + ";\na[i]();\n";
-  const t = performance.now();
+  const t = lapTimer();
   expect(provablyStatic(src)).toBe(false);
-  expect(performance.now() - t).toBeLessThan(10_000);
-});
+  expect(t()).toBeLessThan(10_000);
+}, ROW_TIMEOUT_MS);
 
 // A name many counters start from is read once: its value's trailing blanks are not walked again per counter.
 test("4,000 counters declared from one name set before 8 MB of blanks read under the step budget and stay static", () => {
@@ -274,9 +275,9 @@ const fast = (src: string) => {
   setJsScanSteps(40 * src.length);
   try {
     const before = scannerFaultCount();
-    const t = performance.now();
+    const t = lapTimer();
     const v = provablyStatic(src);
-    return { v, faults: scannerFaultCount() - before, ms: performance.now() - t };
+    return { v, faults: scannerFaultCount() - before, ms: t() };
   } finally {
     setJsScanSteps(undefined);
   }
@@ -286,13 +287,13 @@ test("a 4 MB method name before a list of a counter's name is walked with a boun
   expect(r.v).toBe(true);
   expect(r.faults).toBe(0);
   expect(r.ms).toBeLessThan(10_000); // the old walk was uncharged (about 23 s)
-});
+}, ROW_TIMEOUT_MS);
 test("300 counters read main's counter reading once, under the step budget", () => {
   const src = Array.from({ length: 300 }, (_, i) => `let c${i} = 0; c${i}++;`).join("\n") + "\nconst a = [() => 1];\n" + Array.from({ length: 300 }, (_, i) => `a[c${i}]();`).join("\n") + "\n" + "x;".repeat(200_000);
   const r = fast(src);
   expect(r.v).toBe(true);
   expect(r.faults).toBe(0); // the old reading charged the whole file per name and tripped the budget
-});
+}, ROW_TIMEOUT_MS);
 
 // Walking the nested function heads of a text for the returns of an outer function is linear in steps.
 

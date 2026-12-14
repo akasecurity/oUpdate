@@ -24,9 +24,9 @@ const scaling = (n: number, run: (n: number) => void): [number, number] => {
   const median = (size: number) => {
     const t: number[] = [];
     for (let i = 0; i < 3; i++) {
-      const t0 = performance.now();
+      const t0 = lapTimer();
       run(size);
-      t.push(performance.now() - t0);
+      t.push(t0());
     }
     return t.sort((a, b) => a - b)[1]!;
   };
@@ -204,7 +204,7 @@ describe("an install hook of several lines: every line the shell runs is read", 
     const wide = med(() => installView(f, { narrow: false }));
     const both = med(() => installView(f));
     expect(both / wide, `${wide.toFixed(0)} ms wide, ${both.toFixed(0)} ms with the narrow read`).toBeLessThan(1.5);
-  });
+  }, ROW_TIMEOUT_MS);
   test("the lines one read shares are not carried to the next: a changed hook changes the view", () => {
     const a = installView(map({ "package.json": pj({ postinstall: "node a.js" }), "a.js": "1", "b.js": "1" }));
     const b = installView(map({ "package.json": pj({ postinstall: "node b.js" }), "a.js": "1", "b.js": "1" }));
@@ -244,11 +244,11 @@ describe("an install hook of several lines: every line the shell runs is read", 
   });
   test("many unreadable lines and nested bodies stay fast and still read the payload", () => {
     const lines = Array.from({ length: 500 }, (_, i) => (i % 2 ? `echo $(date ${i})` : `echo ${i} > f${i}`)).join("\n");
-    const t = performance.now();
+    const t = lapTimer();
     expect(has(`${P}\n${lines}`)).toBe(true);
     expect(has(`${lines}\n${P}`)).toBe(true);
     expect(has(`sh -c '${lines.replace(/'/g, "")}\n${P}'`)).toBe(true);
-    expect(performance.now() - t).toBeLessThan(5000);
+    expect(t()).toBeLessThan(5000);
   }, ROW_TIMEOUT_MS);
 });
 

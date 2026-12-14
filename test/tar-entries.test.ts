@@ -7,6 +7,7 @@ import { hasZipEnd, recordPaths, zipNameNotes } from "../src/zip-names.ts";
 import { markLink, prepass, tarNoteEntries } from "../src/prepass.ts";
 import { carriedNote } from "../src/review.ts";
 import { loadArtifacts, type ReviewArgs } from "../src/cli.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 // ustar members, including two entries with one name. npm keeps the earlier
 // regular file and skips a link; the entry list is what we hold on.
@@ -466,7 +467,7 @@ describe("carried tar notes after review (each lets a new or changed note pass i
     expect(r.holds).toContain("unreadable tar entry names (bsdtar has no UTF-8 locale)");
     // The escapes are read back to the name's bytes, so the note is on the right name; the listing still holds.
     expect(r.carried).toEqual(["non-ascii x-1.0.1/pkg/\u00e9.py"]);
-  });
+  }, ROW_TIMEOUT_MS);
 
   // Codex round 8: an inner "./" or a repeated "/" is collapsed on disk, so the member is found and the twin seen.
   for (const [label, a] of [["an inner ./", "one/Dir/./\u00e9.py"], ["a repeated /", "one/Dir//\u00e9.py"]] as const) {
@@ -1233,9 +1234,9 @@ describe("carried tar notes after review (each lets a new or changed note pass i
       writeFileSync(p, zipBytes(files));
       const tree = new Map<string, Uint8Array>(files.map((e) => [e.name, new TextEncoder().encode(e.data)] as const));
       const names = files.map((e) => e.name);
-      const t0 = performance.now();
+      const t0 = lapTimer();
       const notes = zipNameNotes(p, names, tree).length;
-      return { notes, ms: performance.now() - t0 };
+      return { notes, ms: t0() };
     };
     run(500);
     const small = run(2000);
@@ -1246,7 +1247,7 @@ describe("carried tar notes after review (each lets a new or changed note pass i
     // 4x the rows: linear is about 4x, a quadratic is about 16x
     expect(big.ms / small.ms).toBeLessThan(6);
     expect(big.ms).toBeLessThan(20_000);
-  });
+  }, ROW_TIMEOUT_MS);
 
   test("a RECORD over the row cap holds with its distinct paths counted once, and repeats do not reach it", () => {
     const many = Array.from({ length: 10_001 }, (_, i) => `pkg/m${i}.py,,\n`).join("");
