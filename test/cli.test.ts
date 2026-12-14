@@ -7,6 +7,17 @@ import { pypiRegistry } from "../src/adapters/ecosystem/pypi.ts";
 import { prepass } from "../src/prepass.ts";
 
 describe("parseReviewArgs", () => {
+  test("a wrong number of arguments says the review usage, not the gate's", () => {
+    // Fails on: cli.ts parseReviewArgs's argument-count error, which printed the gate usage first.
+    let msg = "";
+    try {
+      parseReviewArgs(["npm", "left-pad", "1.0.0"]);
+    } catch (e) {
+      msg = (e as Error).message;
+    }
+    expect(msg.startsWith("usage: oupdate review <npm|pypi> <name> <from> <to>")).toBe(true);
+    expect(msg).not.toContain("oupdate gate");
+  });
   test("positional eco name from to, with defaults", () => {
     const a = parseReviewArgs(["pypi", "litellm", "1.106.2", "1.107.0"]);
     expect(a).toMatchObject({ eco: "pypi", name: "litellm", from: "1.106.2", to: "1.107.0", cooldownDays: 2 });

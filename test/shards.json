@@ -144,6 +144,7 @@
   "test/clientkeys.test.ts",
   "test/corepack-npm-exec-run-s.test.ts",
   "test/dataset.test.ts",
+  "test/docs-keys.test.ts",
   "test/ecosystem-cargo-once.test.ts",
   "test/gate-exit.test.ts",
   "test/gate-waiver-regate.test.ts",
