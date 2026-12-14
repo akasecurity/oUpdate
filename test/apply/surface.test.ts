@@ -179,6 +179,15 @@ describe("typeBReview with upstreamTaps", () => {
     expect(v.rc).toBe(1);
     expect(v.pin).toBeUndefined();
   });
+  test("a listed tap moving from a source archive to an unmarked release asset is held, never approved as upstream source", async () => {
+    // The asset name carries no platform marker, so it may be a prebuilt binary: it takes the source-to-prebuilt hold too.
+    const unmarked = "https://github.com/example/tool/releases/download/v1.1/tool-1.1-bin.tar.gz";
+    const f = fixture({ oldUrl: SOURCE("1.0"), newUrl: unmarked, after: release() });
+    const v = await typeBReview(f.env, scripted([], APPROVE).r, "tool", TAP, o([TAP]).opts);
+    expect(v.rc).toBe(1);
+    expect(v.log.join("\n")).toContain("artifact kind changed source→prebuilt");
+    expect(v.pin).toBeUndefined();
+  });
   test("a listed tap whose release is still a prebuilt download keeps the formula-only path", async () => {
     const v = await typeBReview(fixture().env, scripted([], APPROVE).r, "tool", TAP, o([TAP]).opts);
     expect(v).toMatchObject({ rc: 0, kind: "formula-only, prebuilt" });
