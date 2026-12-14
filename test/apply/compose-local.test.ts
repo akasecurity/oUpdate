@@ -722,6 +722,16 @@ describe("composeStep", () => {
       expect(res?.checks?.[0]?.check).toContain("inspect returned no image id");
       expect(res?.checks?.[0]?.check).not.toContain("a container runs ,");
     });
+    test("a kept failure of a service that stays listed but lost its check stays FAILED (kept) until the entry is cleared", async () => {
+      // Fails on: the `!s.check` branch of the kept-failure read in composeStep (compose-local.ts): it deleted the entry, so rc 0 and the failed image unreported.
+      const store = memStore({ web: kept(NEW) });
+      const f = fake({ running: { web: [NEW], db: [OLD] }, checks: oldOnly });
+      const { res } = await step(f, { web: { policy: "auto" } }, { store });
+      expect(res?.failed).toEqual(["web"]);
+      expect(res?.parts).toEqual([`FAILED (kept): service web failed its check on ${NEW}; no longer checked (check removed); ${CLEAR("web")}`]);
+      expect(store.data.web).toEqual(kept(NEW));
+      expect(f.calls.some((c) => c.startsWith("docker compose up") || c.startsWith("docker tag"))).toBe(false);
+    });
     test("an up -d that fails after it started the new image is a failed checked update: rolled back", async () => {
       // Fails on: the failed up -d branch in composeStep (compose-local.ts): FAILED with nothing kept and no rollback.
       const f = fake({ checks: oldOnly, up: 1, upRecreates: true });
@@ -826,7 +836,7 @@ describe("composeStep", () => {
       const cases: [string, Record<string, ServiceConfig>, boolean][] = [
         ["pinned", { web: { policy: "pinned", pin: NEW } }, true],
         ["auto with a check", { web: { policy: "auto", check, rollback: false } }, true],
-        ["auto with no check", { web: { policy: "auto" } }, false],
+        ["auto with no check", { web: { policy: "auto" } }, true],
       ];
       for (const [why, services, reported] of cases) {
         const store = memStore({ web: kept(NEW) });

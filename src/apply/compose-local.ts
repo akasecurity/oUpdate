@@ -230,8 +230,6 @@ export async function composeStep(
   };
   const shown = (r: { imgs: string[]; err?: string }) => r.err ?? (r.imgs.length ? [...new Set(r.imgs)].join(", ") : "no container");
   const up = (name: string) => exec(["docker", "compose", "up", "-d", "--no-deps", "--pull", "never", name], { cwd: c.composeDir, soft: true, timeoutMs: UP_TIMEOUT_MS });
-  // A service's kept failure, unless it is an auto service with no check (that clears it).
-  const keptOf = (name: string, s: ServiceConfig) => (s.policy === "auto" && !s.check ? undefined : kept[name]);
   // A kept failure no longer applies once the service runs neither the image that failed nor the pulled one.
   const onKept = (prior: FailedCheck, running: Set<string>) => running.has(prior.image) || running.has(prior.pulled);
   const check = (name: string, chk: ServiceCheck, replicas: number, image: string) => runCheck(chk, name, replicas, image, { run: (argv, timeoutMs) => exec(argv, { cwd: c.composeDir, soft: true, timeoutMs }), sleep, clock, stopping });
@@ -248,7 +246,7 @@ export async function composeStep(
     for (const [name, s] of listed.sort(([a], [b]) => a.localeCompare(b))) {
       const svc = services[name];
       if (!svc) {
-        const k = keptOf(name, s);
+        const k = kept[name];
         if (k) {
           failed.push(name);
           // Never cleared here: a service missing from one run's compose config (an inactive profile, a missing override) may still run the failed image.
@@ -266,7 +264,7 @@ export async function composeStep(
         running.add(img);
       }
       if (s.policy === "pinned") {
-        const k = keptOf(name, s);
+        const k = kept[name];
         // As for auto: the entry clears only when the service runs one image and it is neither kept id; none or mixed stays FAILED.
         if (k && (running.size !== 1 || onKept(k, running))) {
           failed.push(name);
@@ -286,8 +284,12 @@ export async function composeStep(
       // auto
       // A service kept as failed: read before anything else, FAILED until it runs that image alone and passes, or runs another image.
       const prior = kept[name];
-      if (prior && !s.check) await keep(name, undefined);
-      else if (prior && running.size !== 1) {
+      if (prior && !s.check) {
+        // The check was taken away from a service that failed it: still FAILED, like a service that is no longer checked at all, until the entry is cleared.
+        failed.push(name);
+        failures.push(`FAILED (kept): service ${name} failed its check on ${prior.image}; no longer checked (check removed); ${clearHow(name)}`);
+        continue;
+      } else if (prior && running.size !== 1) {
         failed.push(name);
         failures.push(`FAILED: service ${name} failed its check on ${prior.image} and now runs ${running.size ? [...running].join(", ") : "no container"}`);
         continue;
@@ -477,7 +479,7 @@ export async function composeStep(
     if (!(e instanceof Skip)) throw e;
     // A service kept as failed that this run did not reach is still failed: never a flag at rc 0.
     for (const [name, s] of listed) {
-      const k = keptOf(name, s);
+      const k = kept[name];
       if (!k || failed.includes(name)) continue;
       failed.push(name);
       failures.push(`FAILED: service ${name} failed its check on ${k.image} and was not checked again: ${e.message}`);
