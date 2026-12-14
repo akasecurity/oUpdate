@@ -446,6 +446,32 @@ describe("leftovers of a killed run", () => {
     await run(w);
     expect(w.files.get(stale(".oupdate-1.1.0.mine.tmp/notes"))).toBe("mine");
   });
+  test("the marker holds the run id that names the stage: the given one, or the random one", async () => {
+    // Fails on: the marker content in releaseBinaryUpgrade (releasebin.ts): the literal "run" was written, so a marker never said which run made the stage.
+    const w = world();
+    await run(w);
+    expect(w.files.has(`${DIR}/1.1.0/.oupdate-stage`)).toBe(false);
+    const written = new Map<string, string>();
+    const w2 = world();
+    const wt = w2.env.writeText;
+    w2.env.writeText = async (p, t) => {
+      written.set(p, t);
+      await wt(p, t);
+    };
+    await releaseBinaryUpgrade(w2.env, rb(), { dryRun: false, now: NOW, stageId: "abc123" });
+    expect(written.get(`${DIR}/.oupdate-1.1.0.abc123.tmp/.oupdate-stage`)).toBe("abc123\n");
+    const w3 = world();
+    const written3 = new Map<string, string>();
+    const wt3 = w3.env.writeText;
+    w3.env.writeText = async (p, t) => {
+      written3.set(p, t);
+      await wt3(p, t);
+    };
+    await releaseBinaryUpgrade(w3.env, rb(), { dryRun: false, now: NOW });
+    const [path, text] = [...written3].find(([p]) => p.endsWith("/.oupdate-stage"))!;
+    const id = /\.oupdate-1\.1\.0\.([0-9a-f]{8})\.tmp\//.exec(path)![1];
+    expect(text).toBe(`${id}\n`);
+  });
   test("a failed removal of the marker after the rename does not fail or undo the install", async () => {
     // Fails on: the catch on the post-rename marker removal in releaseBinaryUpgrade (releasebin.ts): a failing removal reached the catch of the install and deleted the installed version.
     const w = world();

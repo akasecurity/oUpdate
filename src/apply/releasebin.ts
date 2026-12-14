@@ -156,11 +156,12 @@ export async function releaseBinaryUpgrade(env: BinEnv, rb: ReleaseBinary, o: { 
   if (asset.size !== undefined && (!Number.isFinite(asset.size) || asset.size < 0)) return held("the asset's listed size is not a number");
   if (typeof asset.size === "number" && asset.size > rb.maxBytes) return held(`the asset is ${asset.size} bytes, over the ${rb.maxBytes} byte cap`);
   // A stage name no other run shares, so a leftover or a concurrent run's stage is never reused or merged.
-  const stage = join(dirname(dest), `.oupdate-${version}.${o.stageId ?? randomBytes(4).toString("hex")}.tmp`);
+  const runId = o.stageId ?? randomBytes(4).toString("hex");
+  const stage = join(dirname(dest), `.oupdate-${version}.${runId}.tmp`);
   let claimed = false;
   try {
     await env.mkdir(stage);
-    await env.writeText(join(stage, STAGE_MARK), `${o.stageId ?? "run"}\n`);
+    await env.writeText(join(stage, STAGE_MARK), `${runId}\n`);
     const file = join(stage, binary);
     try {
       await env.download(asset.browser_download_url, file, rb.maxBytes);
