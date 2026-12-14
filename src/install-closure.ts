@@ -13648,22 +13648,44 @@ function shellCBody(after: string[], values: (w: string) => number = shellOptVal
 // one (past option words, the values of o and O, of mksh's and ksh's -T and of --rcfile and --init-file, and a `--` or a lone `-`), the
 // first word after the code word that is no option, and the word right after it (`sh -c -o 'body'` gives -o no value in the first two).
 // `aware` returns the option-aware pick alone, for a reader that runs the body (another pick may be an option's value, which runs nothing).
-function shellBodies(ws: string[], aware = false): string[] | undefined {
+export function shellBodies(ws: string[], aware = false): string[] | undefined {
   const bin = foldedBin(ws[0]!);
   if (!SHELL_RUNNER.test(bin) && bin !== "fish") return undefined;
+  // zsh reads the letters after an o in a flag group as the option's name (`-ocbases`, `-xocshnullglob`): the group's flags end at that letter,
+  // and only an o that ends the group takes the next word; a capital O is a plain flag there (`-Oc`, `-cO`). Every other shell takes a word for each o or O.
+  const zsh = (w: string): { flags: string; values: number } | undefined => {
+    if (bin !== "zsh" || !/^[-+][A-Za-z]+$/.test(w)) return undefined;
+    const at = w.slice(1).search(/o/);
+    return at < 0 ? { flags: w, values: 0 } : { flags: w.slice(0, at + 2), values: at === w.length - 2 ? 1 : 0 };
+  };
   const values = (w: string): number =>
-    /^--(?:rcfile|init-file)$/.test(w) ? 1 : shellOptValues(w) + (/^m?ksh$/.test(bin) && /^[-+][A-Za-z]+$/.test(w) ? (w.match(/T/g)?.length ?? 0) : 0);
-  for (let c = 1; c < ws.length; c++) {
-    const w = ws[c]!;
-    if (bin === "fish" && w.startsWith("--command=")) return [w.slice(10)];
-    if (!/^-[A-Za-z]*c[A-Za-z]*$/.test(w) && !(bin === "fish" && w === "--command")) continue;
+    /^--(?:rcfile|init-file)$/.test(w) ? 1 : (zsh(w)?.values ?? shellOptValues(w)) + (/^m?ksh$/.test(bin) && /^[-+][A-Za-z]+$/.test(w) ? (w.match(/T/g)?.length ?? 0) : 0);
+  const isCode = (w: string): boolean => /^-[A-Za-z]*c[A-Za-z]*$/.test(zsh(w)?.flags ?? w) || (bin === "fish" && w === "--command");
+  const picksAt = (c: number): string[] => {
     // The code word's own o, O or T letters take the first words after it as values (`bash -co pipefail 'body'`, `mksh -cT /dev/tty1 'body'`).
     const after = ws.slice(c + 1);
-    const body = shellCBody(after.slice(values(w)), values);
+    const body = shellCBody(after.slice(values(ws[c]!)), values);
     const picks = new Set(aware ? [body] : [body, after.find((x) => !x.startsWith("-") || x === "-"), after[0]]);
     return [...picks].filter((b): b is string => b !== undefined);
+  };
+  // The option walk, from the first word on: past each option word and its value words (`-o pipefail`, `--rcfile f`, a value that may look like
+  // a flag group) to the first code word. It stops at the first word that is no option (a script file).
+  let walked = -1;
+  for (let c = 1; c < ws.length; c++) {
+    const w = ws[c]!;
+    if (isCode(w) || (bin === "fish" && w.startsWith("--command="))) {
+      walked = c;
+      break;
+    }
+    if (!/^[-+]/.test(w)) break;
+    c += values(w);
   }
-  return [];
+  // The first word that looks like a code word anywhere, as every pick did before the walk: a reader that holds on any pick still sees it.
+  const first = ws.findIndex((w, c) => c > 0 && (isCode(w) || (bin === "fish" && w.startsWith("--command="))));
+  const at = walked >= 0 ? walked : first;
+  if (at < 0) return [];
+  const read = (c: number): string[] => (bin === "fish" && ws[c]!.startsWith("--command=") ? [ws[c]!.slice(10)] : picksAt(c));
+  return aware || first === at || first < 0 ? read(at) : [...new Set([...read(at), ...read(first)])];
 }
 function nestedEvalsExpansion(text: string, depth = 0): boolean {
   const { stages, bodies } = shellStages(text);
