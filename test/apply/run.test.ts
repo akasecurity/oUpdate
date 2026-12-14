@@ -1860,6 +1860,8 @@ describe("release binaries", () => {
     const binEnv: BinEnv = { ...base, listDir: async (d) => { if (first) { first = false; throw new Error("EACCES"); } return base.listDir(d); }, exists: async (p) => p.endsWith("/1.0.0/example-engine") };
     const r = await run(BREW, { cfg: { releaseBinaries: [RB, good] }, binEnv });
     expect(r.brew).toContain("bin:example-engine");
+    expect(r.brew).toContain("example-engine failed: EACCES");
+    expect(r.text).toContain("  example-engine: failed: EACCES");
     expect(r.brew).toContain("example-two 1.0.0 -> 1.1.0 installed");
     expect(r.rc).toBe(1);
   });
