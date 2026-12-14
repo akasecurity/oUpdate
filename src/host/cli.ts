@@ -53,7 +53,10 @@ export function parseHostArgs(argv: string[]): HostArgs {
     else if (FLAGS.has(a)) {
       const v = argv[++i];
       if (v === undefined) throw new Error(`${a} needs a value`);
-      if (a === "--repo") repos.push(v);
+      if (a === "--repo") {
+        if (!v.trim()) throw new Error("--repo needs a folder, not an empty value");
+        repos.push(v);
+      }
       else flags.set(a, v);
     } else throw new Error(`unknown flag ${a}`);
   }
