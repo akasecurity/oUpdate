@@ -1049,6 +1049,12 @@ export async function appBundlesSection(rt: RunCtx) {
 }
 
 /** The release-binary lane (releasebin.ts): reported like the app bundles, a hold is a flag and a broken step is the failed token bin:<name>. */
+/** What an entry that threw is: failed (FAILED bin:<name>), with the error as its note. */
+const thrownEntry = (name: string, e: unknown): ReleaseResult => {
+  const why = e instanceof Error ? e.message : String(e);
+  return { status: "failed", note: `${name} failed: ${why}`, log: [`  ${name}: failed: ${why}`] };
+};
+
 export async function releaseBinariesSection(rt: RunCtx) {
   const { opts, dryRun, log, b, cfg, now } = rt;
   if (!cfg.releaseBinaries.length) return;
@@ -1075,7 +1081,7 @@ export async function releaseBinariesSection(rt: RunCtx) {
   try {
     for (const rb of cfg.releaseBinaries) {
       // One entry's unexpected throw is its failure; the entries after it still run.
-      const res = await releaseBinaryUpgrade(env, rb, { dryRun, now }).catch((e): ReleaseResult => ({ status: "failed", note: `${rb.name} failed: ${e instanceof Error ? e.message : String(e)}`, log: [`  ${rb.name}: failed: ${e instanceof Error ? e.message : String(e)}`] }));
+      const res = await releaseBinaryUpgrade(env, rb, { dryRun, now }).catch((e) => thrownEntry(rb.name, e));
       log.push(...res.log);
       if (res.status === "upgraded") b.appUpgraded.push(rb.name);
       // The held name reaches last-run.json (b.appHeld); b.flagged is only read right after the brew step, before this lane runs.
