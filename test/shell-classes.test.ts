@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { flagBody, LIMITS, MAX_LEN, type ClassName } from "../src/shell-classes.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 const classes = (body: string): ClassName[] => [...new Set(flagBody(body).map((h) => h.cls))].sort();
 const enc = new TextEncoder();
@@ -100,12 +101,12 @@ describe("shell classes", () => {
   });
 
   test("many heredoc openers do not rescan: each search starts after the last terminator", () => {
-    const t = performance.now();
+    const t = lapTimer();
     expect(classes("cat " + "<<E ".repeat(100) + "\n" + "\n".repeat(5000) + "E\n")).toEqual(["heredoc"]); // 100 openers, one terminator
     expect(classes("cat <<E\n".repeat(100) + "\n".repeat(5000) + "E\n")).toEqual([]); // one heredoc whose body holds the rest
     expect(classes("cat <<E <<E\na\nE\nb\nE\n")).toEqual([]);
-    expect(performance.now() - t).toBeLessThan(1000);
-  });
+    expect(t()).toBeLessThan(1000);
+  }, ROW_TIMEOUT_MS);
 
   test("a heredoc, here-string or redirect into an interpreter with a flag", () => {
     for (const c of ["node --no-warnings <<E\nx\nE\n", "python3 -u <<E\nprint(1)\nE\n", "node --input-type=module <<< 'x'"]) expect(classes(c), c).toEqual(["heredoc"]);
@@ -331,18 +332,18 @@ describe("shell classes: review part 3", () => {
   test("nested substitutions stay linear in the body length", () => {
     let inner = "echo a";
     for (let d = 0; d < 5; d++) inner = "echo $(" + inner + " ; " + "echo b ".repeat(300) + ")";
-    const t = performance.now(); flagBody(inner); flagBody("cat <<EOF\n" + "$(echo $(echo $(echo $(echo x))))\n".repeat(550) + "EOF");
-    expect(performance.now() - t).toBeLessThan(1000);
-  });
+    const t = lapTimer(); flagBody(inner); flagBody("cat <<EOF\n" + "$(echo $(echo $(echo $(echo x))))\n".repeat(550) + "EOF");
+    expect(t()).toBeLessThan(1000);
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("shell classes: review of fcdb6a0", () => {
   const F: ClassName[] = ["interp-flag"];
   test("one budget for the whole call: a body of many unclosed quote lines fails closed and fast", () => {
-    const t = performance.now();
+    const t = lapTimer();
     expect(classes("'" + "\n''".repeat(6600))).toEqual(["unparsed"]);
-    expect(performance.now() - t).toBeLessThan(1000);
-  });
+    expect(t()).toBeLessThan(1000);
+  }, ROW_TIMEOUT_MS);
   test("writes of an earlier stage are known to the substitutions and subshells of the next", () => {
     expect(classes("cat evil > b.js && (node b.js)")).toEqual(["writer-exec"]);
     expect(classes("cat t > b.js; echo $(node b.js)")).toEqual(["writer-exec"]);
@@ -572,10 +573,10 @@ describe("shell classes: review of d6a40bd", () => {
     is(["writer-exec"], ["ruby -i -e 1 a.rb && ruby a.rb"]);
   });
   test("L13: a long arithmetic text is linear", () => {
-    const t = performance.now();
+    const t = lapTimer();
     flagBody("((" + "a".repeat(19996) + "))");
-    expect(performance.now() - t).toBeLessThan(1000);
-  });
+    expect(t()).toBeLessThan(1000);
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("shell classes: review of 04ced3f", () => {
@@ -918,12 +919,12 @@ describe("shell classes: review of 7960377 (H1-H10, N1-N7)", () => {
 
 describe("shell classes: long words stay linear", () => {
   test("arithmetic, let, braces and ${ } over 20 000 characters", () => {
-    const t = performance.now();
+    const t = lapTimer();
     for (const b of ["((" + "a".repeat(19996) + "))", "let " + "a".repeat(19990), "node " + "{{a".repeat(6000), "node " + "${x:-" + "a".repeat(19990) + "}", "x=$((" + "a+".repeat(9990) + "1))", "echo " + "a=".repeat(9990)]) {
       expect(flagBody(b).some((h) => h.why.startsWith("the reader failed"))).toBe(false);
     }
-    expect(performance.now() - t).toBeLessThan(1000);
-  });
+    expect(t()).toBeLessThan(1000);
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("shell classes: review of 32f9b2f (C1-C3 and the low items)", () => {
@@ -990,11 +991,11 @@ describe("shell classes: bounded work", () => {
   ];
   for (const [name, input, want] of inputs) {
     test(`${name}: the result, within a generous bound`, () => {
-      const t = performance.now();
+      const t = lapTimer();
       const got = [...new Set(flagBody(input).map((h) => h.cls))].sort();
       expect(got).toEqual(want);
-      expect(performance.now() - t).toBeLessThan(1000);
-    });
+      expect(t()).toBeLessThan(1000);
+    }, ROW_TIMEOUT_MS);
   }
 
   test("random inputs finish within a generous bound each and do not throw", () => {
@@ -1004,11 +1005,11 @@ describe("shell classes: bounded work", () => {
     for (let i = 0; i < 400; i++) {
       let s = "";
       for (let k = rnd(60); k > 0; k--) s += alphabet[rnd(alphabet.length)];
-      const t = performance.now();
+      const t = lapTimer();
       expect(flagBody(s).some((h) => h.why.startsWith("the reader failed")), JSON.stringify(s)).toBe(false); // flagBody catches everything, so a failure shows as this hit
-      expect(performance.now() - t, JSON.stringify(s)).toBeLessThan(1000);
+      expect(t(), JSON.stringify(s)).toBeLessThan(1000);
     }
-  });
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("shell classes: an outside write is the whole word, a prefix plus a literal tail", () => {
