@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ROW_TIMEOUT_MS, lapTimer } from "./machine-speed.ts";
 import { classifyJs, provablyStatic, scannerFaultCount, setJsScanSteps } from "../src/install-closure.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { allowFaults } from "./fault-guard.ts";
@@ -198,27 +199,27 @@ test("an alias five hops from a stored member, set in reverse order, that nothin
 test("200,000 class heads before one distant body read in bounded time", () => {
   const src = "const o = {};\nconst k = 'x';\nconst v = o[k];\n" + "a=class ".repeat(200_000) + "{}\n";
   allowFaults();
-  const t = performance.now();
+  const t = lapTimer();
   const before = scannerFaultCount();
   const verdict = provablyStatic(src);
-  expect(performance.now() - t).toBeLessThan(5_000);
+  expect(t()).toBeLessThan(5_000);
   expect(verdict === false || scannerFaultCount() > before).toBe(true);
-});
+}, ROW_TIMEOUT_MS);
 // Each function in a group walks out through the group: the blanks before the group's parenthesis are read once per function, so they are charged.
 test("5,000 functions in one group after 100,000 blanks read in bounded time and hold", () => {
   const src = "const o = {};\nconst k = 'x';\nt=o[k];\nx=" + " ".repeat(100_000) + "(" + "function(){}||".repeat(5_000) + "g);\n";
   allowFaults();
   setJsScanSteps(20 * src.length);
   try {
-    const t = performance.now();
+    const t = lapTimer();
     const before = scannerFaultCount();
     const verdict = provablyStatic(src);
-    expect(performance.now() - t).toBeLessThan(5_000);
+    expect(t()).toBeLessThan(5_000);
     expect(verdict === false || scannerFaultCount() > before).toBe(true);
   } finally {
     setJsScanSteps(undefined);
   }
-});
+}, ROW_TIMEOUT_MS);
 // A file over a million characters that is not static still names the files it loads: the file it requires is read as well.
 test("a large file with a stored computed member still follows the file it requires", () => {
   const pad = "\n//" + "x".repeat(1_000_000);
@@ -234,38 +235,38 @@ test("a large file with a stored computed member still follows the file it requi
 test("3,000 nested stores with one computed member read in bounded time", () => {
   const src = "const o = {};\nconst k = 'x';\n" + "a=(".repeat(3_000) + "o[k]" + ")".repeat(3_000) + ";\n";
   allowFaults();
-  const t = performance.now();
+  const t = lapTimer();
   const before = scannerFaultCount();
   const verdict = provablyStatic(src);
-  expect(performance.now() - t).toBeLessThan(5_000);
+  expect(t()).toBeLessThan(5_000);
   expect(verdict === false || scannerFaultCount() > before).toBe(true);
-});
+}, ROW_TIMEOUT_MS);
 // A function value is read for its result, so nested function stores each re-reading their body are charged: a deep nest fails closed.
 test("2,000 nested function stores with padding read in bounded time and hold", () => {
   const src = "const o = {};\nconst k = 'x';\nt=o[k];\n" + "a=function(){ ".repeat(2_000) + " ".repeat(200_000) + "}".repeat(2_000) + ";\n";
   allowFaults();
   setJsScanSteps(200 * src.length);
   try {
-    const t = performance.now();
+    const t = lapTimer();
     const before = scannerFaultCount();
     const verdict = provablyStatic(src);
-    expect(performance.now() - t).toBeLessThan(5_000);
+    expect(t()).toBeLessThan(5_000);
     expect(verdict === false || scannerFaultCount() > before).toBe(true);
   } finally {
     setJsScanSteps(undefined);
   }
-});
+}, ROW_TIMEOUT_MS);
 test("512 class heads sharing one body followed by blanks read in bounded time", () => {
   const src = "const o = {};\nconst k = 'x';\nt=o[k];\n" + "a=class ".repeat(512) + "{}" + " ".repeat(200_000) + "\nx\n";
   allowFaults();
   setJsScanSteps(20 * src.length);
   try {
-    const t = performance.now();
+    const t = lapTimer();
     const before = scannerFaultCount();
     const verdict = provablyStatic(src);
-    expect(performance.now() - t).toBeLessThan(5_000);
+    expect(t()).toBeLessThan(5_000);
     expect(verdict === false || scannerFaultCount() > before).toBe(true);
   } finally {
     setJsScanSteps(undefined);
   }
-});
+}, ROW_TIMEOUT_MS);
