@@ -446,7 +446,19 @@ describe("leftovers of a killed run", () => {
     await run(w);
     expect(w.files.get(stale(".oupdate-1.1.0.mine.tmp/notes"))).toBe("mine");
   });
-  test("the lane's own stage carries the marker while it is staged, and the installed version directory does not", async () => {
+  test("a failed removal of the marker after the rename does not fail or undo the install", async () => {
+    // Fails on: the catch on the post-rename marker removal in releaseBinaryUpgrade (releasebin.ts): a failing removal reached the catch of the install and deleted the installed version.
+    const w = world();
+    const remove = w.env.remove;
+    w.env.remove = async (p) => {
+      if (p === `${DIR}/1.1.0/.oupdate-stage`) throw new Error("EBUSY");
+      await remove(p);
+    };
+    const r = await run(w);
+    expect(r.status).toBe("upgraded");
+    expect(w.files.get(`${DIR}/1.1.0/example-engine`)).toBe(BYTES);
+  });
+  test("the lane's own stage carries the marker until it is renamed, and the installed version directory does not keep it", async () => {
     // Fails on: the marker write and removal in releaseBinaryUpgrade (releasebin.ts): a stage without proof was never swept, or the marker file ended up in the installed version.
     const w = world();
     const seen: boolean[] = [];
@@ -456,9 +468,11 @@ describe("leftovers of a killed run", () => {
       await rename(a, b);
     };
     await run(w);
-    expect(seen).toEqual([false]);
-    expect(w.events.some((e) => e === `remove ${DIR}/.oupdate-1.1.0.s1.tmp/.oupdate-stage`)).toBe(true);
+    // The marker is still in the stage when the rename runs (a kill before it leaves a stage the sweep can prove is ours), and gone from the installed directory after.
+    expect(seen).toEqual([true]);
+    expect(w.events.some((e) => e === `remove ${DIR}/1.1.0/.oupdate-stage`)).toBe(true);
     expect(w.files.has(`${DIR}/1.1.0/.oupdate-stage`)).toBe(false);
+    expect(w.files.get(`${DIR}/1.1.0/example-engine`)).toBe(BYTES);
     const w2 = world();
     const mark = w2.env.writeText;
     let marked = false;

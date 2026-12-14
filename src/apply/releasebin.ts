@@ -184,7 +184,6 @@ export async function releaseBinaryUpgrade(env: BinEnv, rb: ReleaseBinary, o: { 
     await env.chmod(file, 0o755);
     if (marker) await env.writeText(`${file}.verified`, `${got} ${bytes}\n`);
     // The version directory is made by mkdir (atomic, fails when it exists), then the stage is renamed onto that empty directory.
-    await env.remove(join(stage, STAGE_MARK));
     claimed = await env.claim(dest);
     if (!claimed) {
       await env.remove(stage);
@@ -196,6 +195,9 @@ export async function releaseBinaryUpgrade(env: BinEnv, rb: ReleaseBinary, o: { 
     if (claimed) await env.remove(dest).catch(() => undefined);
     return done("failed", `${rb.name} ${version} failed: ${msg(e)}`);
   }
+  // The stage keeps its marker until the rename has succeeded: a kill before it leaves a marked stage the sweep can remove (an unmarked one would stay
+  // forever). The marker comes out of the installed directory now; a kill right here leaves one harmless file beside the binary, and a failure of this removal is not the install's.
+  await env.remove(join(dest, STAGE_MARK)).catch(() => undefined);
   return done("upgraded", `${rb.name} ${installed} -> ${version} installed beside the old version`);
 }
 
