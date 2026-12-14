@@ -294,7 +294,9 @@ export async function composeStep(
       } else if (prior && !onKept(prior, running)) await keep(name, undefined);
       else if (prior && s.check) {
         if (o.dryRun) {
-          notes.push(`dry run: service ${name} still runs ${[...running][0]}, which failed its check`);
+          // Still failed: a dry run does not check it again, and does not turn it into a note.
+          failed.push(name);
+          failures.push(`FAILED: service ${name} still runs ${[...running][0]}, which failed its check (dry run: not checked again)`);
           continue;
         }
         const result = await check(name, s.check, Math.max(prior.replicas, ps.length), [...running][0]!);

@@ -705,6 +705,14 @@ describe("composeStep", () => {
       expect(res?.failed).toEqual([]);
       expect(res?.parts).toEqual(["dry run: would pull service web"]);
     });
+    test("a dry run reports a kept failure still on its failed image as FAILED, not as a note", async () => {
+      // Fails on: the dry-run branch of the kept-failure re-check in composeStep (compose-local.ts): it was a note, so the dry run of a failed service looked fine.
+      const store = memStore({ web: kept(NEW) });
+      const { res } = await step(fake({ running: { web: [NEW], db: [OLD] }, checks: oldOnly }), http({ rollback: false }), { store, dryRun: true });
+      expect(res?.failed).toEqual(["web"]);
+      expect(res?.parts).toEqual([`FAILED: service web still runs ${NEW}, which failed its check (dry run: not checked again)`]);
+      expect(store.data.web).toEqual(kept(NEW));
+    });
     test("an up -d that fails after it started the new image is a failed checked update: rolled back", async () => {
       // Fails on: the failed up -d branch in composeStep (compose-local.ts): FAILED with nothing kept and no rollback.
       const f = fake({ checks: oldOnly, up: 1, upRecreates: true });
