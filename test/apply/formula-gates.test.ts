@@ -1,8 +1,9 @@
 // The deterministic formula gates, ported from the previous updater's helpers.
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { artifactKind, formulaDeps, formulaUrls, linkTarget, loadsOtherFiles, namedTapFiles, namesFile, otherTapFiles, dynamicPath, portableRuby, rubyCode, supportFilesChanged, urlOrigin } from "../../src/apply/formula-gates.ts";
-import { realRuby } from "./tap-fixture.ts";
+import { cleanupFixtures, realRuby } from "./tap-fixture.ts";
 
+afterAll(cleanupFixtures);
 const codeOf = async (text: string) => {
   const c = await rubyCode(text, realRuby);
   return "code" in c ? c.code : undefined;
@@ -156,6 +157,21 @@ describe("loadsOtherFiles", () => {
     `    bin.install @tap.path/"bin/x"`, `    p @path`, `    p ::Tap.fetch("me/t").path`, `    p Formula["me/t/y"].path`,
     `    p Formulary.factory(n).path`, `    p send(:tap)`, `    m = method(:path)`, `    p instance_variable_get(:@tap)`,
     `    x.tap(&blk)`, `    x.tap &blk`, `    p Formula["me/t/y"]\n      .path`,
+    // Fails on: loadsOtherFiles, which read send, __send__ and public_send only with a literal method name: a name held in a variable or built at run time loads the same file.
+    `    m = "lo" + "ad"\n    send(m, "x.rb")`, `    Kernel.send(%w[lo ad].join, "x.rb")`, `    __send__(meth, f)`,
+    // Fails on: the computed-name rule, which let a name that BEGINS with a literal through (`send("lo" + "ad", f)`); only one lone literal followed by a comma or a closing paren is a literal name.
+    `    send("lo" + "ad", f)`, `    send('lo'+'ad', f)`, `    send("lo" "ad", f)`, `    send("daol".reverse, f)`, `    send("#{"lo"}ad", f)`, `    send(:"lo#{}ad", f)`,
+    `    Kernel.public_send("lo".+("ad"), f)`, `    Kernel.__send__ "lo"+"ad", f`, `    Kernel.send :"lo#{}ad", f`,
+    // Fails on: the same rule for method( and its kin: a method object of a computed name is called the same way.
+    `    Kernel.method(m).call(f)`, `    Kernel.public_method(m)`, `    Kernel.method("lo" + "ad").call(f)`, `    singleton_class.instance_method("lo" + "ad").bind_call(Kernel, f)`,
+    // Fails on: the to_proc rule, which knew a bare `:load.to_proc` only.
+    `    :"load".to_proc.call(Kernel, f)`, `    "load".to_sym.to_proc.call(Kernel, f)`, `    [:load].map(&:to_proc)[0].call(Kernel, f)`, `    %i[load].map(&:to_proc)[0].call(Kernel, f)`,
+    // Fails on: the brew --repo rule, which read the plain spelling only: quoting and a split string spell the same command.
+    `    system "ruby $(brew --re""po)/x.rb"`, `    system "ruby $(brew\${IFS}--repo)/x.rb"`, `    system "ruby $(brew --re" + "po)/x.rb"`,
+    // Fails on: the same function, which looked for a load only as a word: `:load.to_proc.call(Kernel, f)` calls Kernel.load (public), as the host's Ruby does.
+    `    :load.to_proc.call(Kernel, "x.rb")`, `    :require.to_proc.call(Kernel, "x")`,
+    // Fails on: the same function, which saw a tap path only by name: a subprocess string that asks brew for the repository reaches the tap through the shell.
+    `    system "ruby $(brew --repo me/t)/lib/x.rb"`, `    system "sh", "-c", "ruby $(brew --repo me/t)/x.rb"`,
   ]) {
     test(`reads other files: ${line.trim()}`, async () => expect(await reads(`class Tool < Formula\n${line}\nend`)).toBe(true));
   }
@@ -164,10 +180,19 @@ describe("loadsOtherFiles", () => {
     `    bin.install "load"`, `    inreplace "lib/path.c", "a", "b"`, `    system "./configure", "--load"`, `    system bin/"jq", "eval"`,
     `  desc "a tap. helper"`, `    s = File.dirname(x)`, `    s = File.expand_path("../x", x)`, `    CoreTap.instance.x`,
     `    args.tap(&:freeze)`, `    x.tap do |y| y end`, `    x.tap { |y| y }`, `    a = { path: "x" }`, `  # load the tap.path helpers`, `  def caveats\n    <<~EOS\n      To load tool at login, run tap.path's script\n    EOS\n  end`,
+    `    p x.send("to_s")`, `    p x.send(:to_s, 1)`, `    send :puts, "x"`, `    x.method(:name)`, `    p x.public_send(:size)`,
+    `  desc "send the report"`, `    send_notification`, `    bin.install "send"`, `    p x.send(:to_s)`,
     `    Dir["*"].each { |f| p f.path }`, `    Dir["*"].each { |f| p f\n      .path }`, `    Dir["*"].each { |f| p f&.path }`, `  desc "send tap info"`, `    x.tap &:freeze`,
   ]) {
     test(`does not read other files: ${line.trim()}`, async () => expect(await reads(`class Tool < Formula\n${line}\nend`)).toBe(false));
   }
+  test("a send, then many spaces and a colon, is read in linear time", async () => {
+    // Fails on: the send readers' `\\s*\\(?\\s*` pair, which split the spaces n ways: 4.8 s at 64K spaces, minutes at a megabyte.
+    const text = `class Tool < Formula\n  send${" ".repeat(65536)}:\nend`;
+    const t0 = performance.now();
+    loadsOtherFiles(text);
+    expect(performance.now() - t0).toBeLessThan(500);
+  });
   test("an ordinary formula does not", async () => {
     expect(await reads(`class Tool < Formula\n  url "${PREBUILT}"\n  def install\n    bin.install "tool"\n  end\n  def post_install\n    (var/"tool").mkpath\n  end\nend`)).toBe(false);
   });
@@ -337,5 +362,37 @@ describe("namesFile, otherTapFiles and namedTapFiles", () => {
     const others = otherTapFiles(changed, "Formula/tool.rb", text);
     expect(others).toEqual(["Formula/helper.rb", "Formula/helpers/post.sh", "util/foo.go"]);
     expect(namedTapFiles([...others, "scripts/post.sh", "docs/run.sh.md"], text)).toEqual(["Formula/helper.rb", "scripts/post.sh"]);
+  });
+});
+
+describe("loadsOtherFiles: computed names the first reading let through", () => {
+  const R = String.raw;
+  const held = [
+    // Fails on: the lone-literal rule when a NEWLINE ended the literal: a leading-dot line continues the expression (`send("daol"\n .reverse, f)`).
+    "    send(\"daol\"\n      .reverse, f)", "    Kernel.send \"daol\"\n      .reverse, f", "    send(\"daol\" # c\n      .reverse, f)", "    send(:daol\n      .to_s.reverse, f)",
+    "    Kernel.method(\"daol\"\n      .reverse).call(f)", "    send(\"daol\"\n      &.reverse, f)",
+    // Fails on: the same rule for a literal with an escape: the lexer blanks string contents, so the backslash was never seen (`"lo\x61d"` is load).
+    R`    send("lo\x61d", f)`, R`    send("\x6coad", f)`, R`    send("lo\141d", f)`, R`    Kernel.send "lo\u{61}d", f`, R`    __send__(:"\x6c\x6f\x61\x64", f)`,
+    R`    public_send("lo\x61d", f)`, R`    Kernel.method("lo\x61d")`, R`    Kernel.public_method("lo\x61d")`, R`    singleton_class.instance_method("lo\x61d")`,
+    R`    :"lo\x61d".to_proc.call(Kernel, f)`, R`    "lo\x61d".to_sym.to_proc.call(Kernel, f)`,
+    // Fails on: ARG_START, which needed a space or a paren after the dispatch word: `send"lo"+"ad", f` is a call too, and the lookahead skipped `send:"..."`.
+    `    send"lo"+"ad", f`, `    send'lo'+'ad', f`, `    Kernel.send"daol".reverse, f`, `    Kernel.send:"lo#{}ad", f`, `    Kernel.__send__"lo"+"ad", f`, `    Kernel.public_send"lo"+"ad", f`,
+    R`    send"lo\x61d", f`,
+    // Fails on: the brew rule, which read the plain spelling: quote pairs inside a word, a wide gap, a line continuation and the case of a case-insensitive file system.
+    `    system "ruby $(br""ew --repo)/x.rb"`, `    system "ruby $(brew --r""epo)/x.rb"`, `    system "ruby $(brew --rep""o)/x.rb"`, `    system "ruby $(brew${" ".repeat(66)}--repo)/x.rb"`,
+    `    system "ruby $(BREW --repo)/x.rb"`, `    system <<~EOS\n      ruby $(brew \\\n      --repo)/x.rb\n    EOS`,
+  ];
+  test.each(held)("reads other files: %s", async (line) => expect(await reads(`class Tool < Formula\n${line}\nend`)).toBe(true));
+  test.each([`    p x.send("to_s")\n    p y.send(:size)`, `    p x.send("to_s") # note\n    p 1`, `    p x.method(:name)\n    p 2`])("control: %s", async (line) => {
+    expect(await reads(`class Tool < Formula\n${line}\nend`)).toBe(false);
+  });
+  test("a load word, many spaces and no to_proc is read in linear time, in code and in a comment", async () => {
+    // Fails on: the to_proc reader's `\\s*\\]?\\s*`, which split the spaces two ways: 3.8 s at 64K spaces, a minute at 256K.
+    for (const text of [`class Tool < Formula\n  x = "load"${" ".repeat(65536)}\n  y = 1\nend`, `class Tool < Formula\n  # load${" ".repeat(65536)}x\nend`]) {
+      const code = await codeOf(text);
+      const t0 = performance.now();
+      loadsOtherFiles(text, code);
+      expect(performance.now() - t0).toBeLessThan(500);
+    }
   });
 });
