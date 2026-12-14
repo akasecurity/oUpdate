@@ -79,7 +79,7 @@ export const realFs: ApplyFs = {
   isExecutable: async (p) => {
     try {
       accessSync(p, constants.X_OK);
-      return !statSync(p).isDirectory();
+      return statSync(p).isFile();
     } catch {
       return false;
     }

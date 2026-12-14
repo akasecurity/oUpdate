@@ -30,3 +30,23 @@ describe("realFs.writeFile", () => {
     expect(readdirSync(dir)).toEqual(["state.json"]);
   });
 });
+
+describe("realFs.isExecutable", () => {
+  test("a regular file with an execute bit is executable, a directory, a pipe and a missing path are not", () => {
+    const bin = join(dir, "tool");
+    nodeFs.writeFileSync(bin, "#!/bin/sh\n");
+    nodeFs.chmodSync(bin, 0o755);
+    const plain = join(dir, "plain");
+    nodeFs.writeFileSync(plain, "x");
+    nodeFs.chmodSync(plain, 0o644);
+    const pipe = join(dir, "pipe");
+    Bun.spawnSync(["mkfifo", pipe]);
+    nodeFs.chmodSync(pipe, 0o755);
+    const link = join(dir, "link");
+    nodeFs.symlinkSync(bin, link);
+    return Promise.all([realFs.isExecutable(bin), realFs.isExecutable(link), realFs.isExecutable(plain), realFs.isExecutable(dir), realFs.isExecutable(pipe), realFs.isExecutable(join(dir, "none"))]).then((got) =>
+      // Fails on: the stat check, which only left a directory out: a named pipe with an execute bit counted as a program.
+      expect(got).toEqual([true, true, false, false, false, false]),
+    );
+  });
+});
