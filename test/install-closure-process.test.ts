@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { hasUnbounded, processHazard, provablyStatic, scannerFaultCount } from "../src/install-closure.ts";
 import { allowFaults } from "./fault-guard.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
-import { scaled } from "./machine-speed.ts";
+import { ROW_TIMEOUT_MS, lapTimer, scaled } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -512,9 +512,9 @@ for (const [label, pre] of [
 test("scanning a 200 KB run of block comments, line comments and from/import words finishes quickly (round 17)", () => {
   const runs = ["/**/".repeat(50_000), "//".repeat(100_000), "from /*".repeat(30_000) + "*/", "import /**/ ".repeat(20_000), "// from \"x\"\n".repeat(15_000)];
   for (const body of runs) {
-    const t0 = performance.now();
+    const t0 = lapTimer();
     held(`const p = require("process");\n${body}\nexports.main = () => p.cwd()\n`);
-    expect(performance.now() - t0).toBeLessThan(scaled(1000));
+    expect(t0()).toBeLessThan(scaled(1000));
   }
 });
 
@@ -529,7 +529,7 @@ for (const [label, call] of [
     const pre = `var v = require("node:process"); ${call}; exports.main = () => v.exit(0)\n`;
     const rel = (ver: string, evil: string) => release(ver, pre).set("preinstall/evil.js", enc(evil));
     expect(holds(rel("1.0.0", "module.exports = 1\n"), rel("1.0.1", "module.exports = 2\n"))).toContain("file preinstall/evil.js");
-  });
+  }, ROW_TIMEOUT_MS);
 }
 
 // Followed, not widened: the target is outside the hook's directory, so only following the load reaches it.
@@ -1183,9 +1183,9 @@ test("a 1 MB minified hook with 100k brackets and 10k process.env mentions is sc
   for (let i = 0; i < 10000; i++) hook += `f(a[${i}],{b:[(${i})]},process.env.X${i});`;
   while (hook.length < 1_000_000) hook += "g(h({a:[1,(2)]}));";
   const rel = (v: string) => release(v, hook);
-  const started = performance.now();
+  const started = lapTimer();
   holds(rel("1.0.0"), rel("1.0.1"));
-  expect(performance.now() - started).toBeLessThan(4000);
+  expect(started()).toBeLessThan(4000);
 });
 
 const withThrowOn = (marker: string, fn: () => void) => {
@@ -1216,7 +1216,7 @@ for (const [label, marker, verdict, pre, normal] of [
     expect(scannerFaultCount()).toBeGreaterThan(before);
     // The next ordinary scan works.
     expect(verdict(pre)).toBe(normal);
-  });
+  }, ROW_TIMEOUT_MS);
 }
 
 // Round 28l: a fault inside the closure walk is a hold, never a narrow closure, through the whole prepass.
@@ -1567,9 +1567,9 @@ for (const [label, make] of [
 ] as const) {
   test(`2 MB of ${label} is scanned in linear time`, () => {
     const text = make();
-    const t0 = performance.now();
+    const t0 = lapTimer();
     provablyStatic(text);
-    expect(performance.now() - t0).toBeLessThan(4000);
+    expect(t0()).toBeLessThan(4000);
   }, 60000);
 }
 // The walk back over a computed method name is bounded, so nested names never rescan one another (this took seconds at a depth of
@@ -1582,9 +1582,9 @@ for (const [label, n, limit, make] of [
 ] as const) {
   test(`${label} are scanned in linear time`, () => {
     const text = make(n);
-    const t0 = performance.now();
+    const t0 = lapTimer();
     provablyStatic(text);
-    expect(performance.now() - t0).toBeLessThan(limit);
+    expect(t0()).toBeLessThan(limit);
   }, 120000);
 }
 // A computed method name longer than the walk is not read as a method head: its body is a block (a hold, never a miss).

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { classifyJs, holdsWriteSpawn, installView } from "../src/install-closure.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
-import { scaled } from "./machine-speed.ts";
+import { lapTimer, scaled, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 // OUP-334: a file that writes to a loader surface (a start file or .bin through any file-system binding, a PATH write, a prototype write on a module root)
 // and starts a process or loads code is held, whatever the spelling. The hold is its own record (wsFiles): the other files of the package are files the release
@@ -197,9 +197,9 @@ describe("the rule adds its own hold and leaves the other readings alone", () =>
 const fastest = (f: () => void): number => {
   let best = Infinity;
   for (let i = 0; i < 3; i++) {
-    const t = performance.now();
+    const t = lapTimer();
     f();
-    best = Math.min(best, performance.now() - t);
+    best = Math.min(best, t());
   }
   return best;
 };
@@ -238,16 +238,16 @@ describe("a long run of word characters costs linear time", () => {
     ["a long default import name", (n: number) => `import ${"a".repeat(n)} from "node:module";\n`],
   ])("%s", (_n, make) => {
     for (const n of [64000, 256000]) {
-      const t = performance.now();
+      const t = lapTimer();
       classifyJs("lib/x.js", make(n));
-      const ms = performance.now() - t;
+      const ms = t();
       expect(ms, `${n} chars: ${ms.toFixed(0)} ms`).toBeLessThan(scaled(1000));
     }
   }, 30_000);
   test("a hook file with a long hex string through the whole view", () => {
-    const t = performance.now();
+    const t = lapTimer();
     installView(files({ "package.json": JSON.stringify({ name: "p", version: "1", scripts: { postinstall: "node lib/x.js" } }), "lib/x.js": `const b = Buffer.from("${"ab".repeat(32000)}", "hex");\nexecSync(process.argv[2]);\n` }));
-    expect(performance.now() - t).toBeLessThan(scaled(1000));
+    expect(t()).toBeLessThan(scaled(1000));
   }, 30_000);
 });
 
@@ -265,15 +265,15 @@ describe("a record on one side only holds", () => {
 
 describe("the module receiver and the inline fs load read the file once", () => {
   test("160,000 spaces after a literal fs load", () => {
-    const t = performance.now();
+    const t = lapTimer();
     classifyJs("lib/x.js", `require("fs")${" ".repeat(160000)};\nconst r = require.resolve(x);`);
-    expect(performance.now() - t).toBeLessThan(scaled(1000));
-  });
+    expect(t()).toBeLessThan(scaled(1000));
+  }, ROW_TIMEOUT_MS);
   test("20,000 bindings of the module builtin", () => {
     const body = Array.from({ length: 20000 }, (_, i) => `const m${i}=require("module");`).join("\n");
-    const t = performance.now();
+    const t = lapTimer();
     classifyJs("lib/x.js", body);
-    expect(performance.now() - t).toBeLessThan(scaled(1000));
+    expect(t()).toBeLessThan(scaled(1000));
   }, 30_000);
   test("55,000 bindings of the module builtin keep main's glob detail", () => {
     const big = Array.from({ length: 55000 }, (_, i) => `const m${i}=require("module");`).join("\n");

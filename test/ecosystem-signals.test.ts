@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { corpusPair } from "../acceptance/synthetic/corpus.ts";
 import { cargoBuildScript, ecosystemSignals, permissionsRemoved, workflowTriggers, workflowWriteGrants } from "../src/ecosystem-signals.ts";
 import { LARGE_FILE_BYTES, markLink, prepass, type FileMap } from "../src/prepass.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -295,9 +296,9 @@ describe("review fixes, round 4", () => {
 
 describe("cost on hostile input stays linear", () => {
   const timed = (label: string, f: () => unknown) => {
-    const t = performance.now();
+    const t = lapTimer();
     f();
-    const ms = performance.now() - t;
+    const ms = t();
     expect(ms, `${label}: ${ms.toFixed(0)} ms`).toBeLessThan(1000);
   };
   const wf = (src: string) => files({ ".github/workflows/x.yml": src });
@@ -308,7 +309,7 @@ describe("cost on hostile input stays linear", () => {
     expect(() => Bun.YAML.parse(a)).toThrow();
     timed("on: [push + 40,000 lines", () => ecosystemSignals(empty, wf(a)));
     timed("x: [ x 20,000", () => ecosystemSignals(empty, wf("x: [\n".repeat(20_000))));
-  });
+  }, ROW_TIMEOUT_MS);
 
   test("a join stops at an indent-0 line and after 200 lines", () => {
     expect([...workflowTriggers("x: [\non: pull_request_target\n")]).toEqual(["pull_request_target"]);
@@ -320,15 +321,15 @@ describe("cost on hostile input stays linear", () => {
   test("a long run of letters in a flow permissions value, and a Go file of blank lines, are read once", () => {
     timed("permissions: { + 200,000 letters", () => ecosystemSignals(empty, wf("permissions: {" + "a".repeat(200_000) + "\n")));
     timed("2,000,000 blank lines of Go", () => ecosystemSignals(files({ "main.go": "package main\n" }), files({ "main.go": "package main\n" + "\n".repeat(2_000_000) + "func main() {}\n" })));
-  });
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("review fixes, round 6", () => {
   const wf = (src: string) => files({ [WF]: src });
   const timed = (label: string, f: () => unknown) => {
-    const t = performance.now();
+    const t = lapTimer();
     f();
-    const ms = performance.now() - t;
+    const ms = t();
     expect(ms, `${label}: ${ms.toFixed(0)} ms`).toBeLessThan(1000);
   };
 
@@ -337,7 +338,7 @@ describe("review fixes, round 6", () => {
     expect(src.length).toBeGreaterThan(4_000_000);
     timed("3000 nested permissions keys", () => ecosystemSignals(files({}), files({ "action.yml": src })));
     expect([...workflowWriteGrants("jobs:\n  a:\n    permissions:\n      contents: write\n      issues: read\n    runs-on: x\n  b:\n    x: [\n")]).toEqual(["contents write"]);
-  });
+  }, ROW_TIMEOUT_MS);
 
   test("a build script many manifests share is compared and reported once", () => {
     const script = "fn main() {}\n" + "// pad\n".repeat(150_000);
@@ -352,7 +353,7 @@ describe("review fixes, round 6", () => {
     timed("1000 manifests sharing a 1 MB script", () => expect(ecosystemSignals(o, files(nu))).toEqual([]));
     nu["shared/gen.rs"] = script + "// changed\n";
     expect(ecosystemSignals(o, files(nu)).map((x) => [x.kind, x.path])).toEqual([["rust-build-script-changed", "shared/gen.rs"]]);
-  });
+  }, ROW_TIMEOUT_MS);
 
   test("an old workflow write-all does not cover a job that had its own narrower block", () => {
     const old = "on: push\npermissions: write-all\njobs:\n  x:\n    permissions:\n      contents: read\n  y:\n    runs-on: z\n";
@@ -400,10 +401,10 @@ describe("review fixes, round 8", () => {
   });
 
   test("CRLF comment lines between import and ( are read in linear time", () => {
-    const t = performance.now();
+    const t = lapTimer();
     ecosystemSignals(files({}), files({ "main.go": "package main\nimport" + "//a\r\n".repeat(40) + "x\n" }));
-    expect(performance.now() - t).toBeLessThan(1000);
-  });
+    expect(t()).toBeLessThan(1000);
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("guard: every line reader stays linear on 1 MB of repeated input", () => {
@@ -428,12 +429,12 @@ describe("guard: every line reader stays linear on 1 MB of repeated input", () =
     for (const [name, pattern] of Object.entries(PATTERNS)) {
       test(`${entry}: ${name}`, () => {
         for (const [i, src] of wrap(fill(pattern)).entries()) {
-          const t = performance.now();
+          const t = lapTimer();
           ecosystemSignals(files({ [path]: "" }), files({ [path]: src }));
-          const ms = performance.now() - t;
+          const ms = t();
           expect(ms, `${entry} ${name} form ${i}: ${ms.toFixed(0)} ms`).toBeLessThan(1000);
         }
-      });
+      }, ROW_TIMEOUT_MS);
     }
   }
 });
@@ -711,9 +712,9 @@ describe("a list-form Cargo build key raises soft signals", () => {
     const time = (n: number) => {
       const body = `[package]\nbuild = [\n${'  "a.rs", # c\n'.repeat(n)}\nbroken = [\n`;
       const f = { "Cargo.toml": body, "a.rs": "1" };
-      const t = performance.now();
+      const t = lapTimer();
       ecosystemSignals(files({ "Cargo.toml": "[package]\n" }), files(f));
-      return performance.now() - t;
+      return t();
     };
     time(1000);
     const small = Math.max(time(20_000), 1);
@@ -721,5 +722,5 @@ describe("a list-form Cargo build key raises soft signals", () => {
     // 8x the input: linear is about 8x; a quadratic reader would be about 64x.
     expect(big / small, `${small.toFixed(0)} ms -> ${big.toFixed(0)} ms`).toBeLessThan(24);
     expect(big).toBeLessThan(5000);
-  });
+  }, ROW_TIMEOUT_MS);
 });
