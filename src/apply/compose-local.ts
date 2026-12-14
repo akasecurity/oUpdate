@@ -558,6 +558,7 @@ async function probe(chk: ServiceCheck, name: string, replicas: number, image: s
         const r = await run(["docker", "inspect", "--format", "{{.Image}}", id], budget());
         if (r.rc !== 0 || r.timedOut) return { ok: false, why: "container images could not be read" };
         const img = r.out.trim();
+        if (!img) return { ok: false, why: "inspect returned no image id" };
         if (img !== image) return { ok: false, why: `a container runs ${img}, not ${image}` };
       }
     }

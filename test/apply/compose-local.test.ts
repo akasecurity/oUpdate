@@ -38,10 +38,11 @@ const IMAGES: Record<string, Img> = {
  * rollbackUpStarts: a failing rollback up (rollbackUp) has started the old image all the same. afterRollbackUp: a `ps -q` after the
  * second up fails. oneoffs: stopped one-off containers (compose run) of web that `ps -a -q` lists, ids starting with f.
  * probeExits: how many of the service's last containers exit during its first check probe. tms: each call's timeoutMs.
+ * emptyInspect: `docker inspect --format {{.Image}}` answers rc 0 with no output once a check probe has run.
  * upErr: the stderr of a failing first up (default: a port error).
  * readMin: a `ps -q` or image read given less than this many ms times out, as docker would with so little time.
  */
-function fake(o: { upErr?: string; readMin?: number; compose?: number; running?: Record<string, string[]>; pulled?: string; pull?: number; up?: number; upTimeout?: boolean; stopping?: boolean; upRuns?: string; timeout?: string; images?: Record<string, Img>; checks?: (line: string, runs: string | undefined, cid: string) => { rc: number; out: string; timedOut?: boolean }; tag?: number; rollbackUp?: number; rollbackRuns?: string; probeMs?: number; probeSwaps?: string; exited?: number; removed?: number; afterUp?: "fail" | "timeout"; stale?: number; upRecreates?: boolean; config?: Record<string, unknown>; rollbackUpStarts?: boolean; afterRollbackUp?: boolean; oneoffs?: number; probeExits?: number } = {}) {
+function fake(o: { emptyInspect?: boolean; upErr?: string; readMin?: number; compose?: number; running?: Record<string, string[]>; pulled?: string; pull?: number; up?: number; upTimeout?: boolean; stopping?: boolean; upRuns?: string; timeout?: string; images?: Record<string, Img>; checks?: (line: string, runs: string | undefined, cid: string) => { rc: number; out: string; timedOut?: boolean }; tag?: number; rollbackUp?: number; rollbackRuns?: string; probeMs?: number; probeSwaps?: string; exited?: number; removed?: number; afterUp?: "fail" | "timeout"; stale?: number; upRecreates?: boolean; config?: Record<string, unknown>; rollbackUpStarts?: boolean; afterRollbackUp?: boolean; oneoffs?: number; probeExits?: number } = {}) {
   const time = { t: 0 };
   const exited = new Set<string>();
   const calls: string[] = [];
@@ -79,6 +80,7 @@ function fake(o: { upErr?: string; readMin?: number; compose?: number; running?:
       const extra = m[1] && m[2] === "web" ? Array.from({ length: o.oneoffs ?? 0 }, (_, i) => `f${i}`.padEnd(12, "0")) : [];
       return ok([...(bySvc.get(m[2]!) ?? []).filter((cid) => m![1] || !exited.has(cid)), ...extra].join("\n") + "\n");
     }
+    if (o.emptyInspect && probes > 0 && /^docker inspect --format \{\{\.Image\}\} /.test(line)) return ok("");
     if ((m = /^docker inspect --format \{\{\.Image\}\} (\S+)$/.exec(line))) return containers.has(m[1]!) ? ok(`${containers.get(m[1]!)}\n`) : { rc: 1, out: "", err: "no such container" };
     if ((m = /^docker compose pull --quiet (\S+)$/.exec(line))) return { rc: o.pull ?? 0, out: "", err: o.pull ? "pull access denied" : "" };
     if (line === `docker image inspect --format {{.Id}} ${A}`) return ok(`${o.pulled ?? NEW}\n`);
@@ -712,6 +714,13 @@ describe("composeStep", () => {
       expect(res?.failed).toEqual(["web"]);
       expect(res?.parts).toEqual([`FAILED: service web still runs ${NEW}, which failed its check (dry run: not checked again)`]);
       expect(store.data.web).toEqual(kept(NEW));
+    });
+    test("an inspect that answers rc 0 with no image id says so, not 'a container runs , not ...'", async () => {
+      // Fails on: the empty-id test in probe's floor (compose-local.ts): the reason read "a container runs , not <image>".
+      const f = fake({ checks: () => ({ rc: 0, out: "200" }), emptyInspect: true });
+      const { res } = await step(f, http({ rollback: false }));
+      expect(res?.checks?.[0]?.check).toContain("inspect returned no image id");
+      expect(res?.checks?.[0]?.check).not.toContain("a container runs ,");
     });
     test("an up -d that fails after it started the new image is a failed checked update: rolled back", async () => {
       // Fails on: the failed up -d branch in composeStep (compose-local.ts): FAILED with nothing kept and no rollback.
