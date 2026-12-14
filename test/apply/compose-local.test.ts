@@ -184,6 +184,16 @@ describe("composeStep", () => {
     expect(res?.failed).toEqual(["web"]);
     expect(res?.parts.join("\n")).not.toContain("not started (stopping)");
   });
+  test("a kept failure whose image now passes its check is cleared, with the passing re-check recorded", async () => {
+    // Fails on: the passing branch of the kept-failure re-check in composeStep (compose-local.ts): `keep(name, undefined)` after a pass, or the `result !== "passed"` test.
+    const store = memStore({ web: { was: OLD, pulled: NEW, image: OLD, replicas: 1, check: "failed: http status 503" } });
+    const f = fake({ running: { web: [OLD], db: [OLD] }, pulled: OLD, checks: () => ({ rc: 0, out: "200" }) });
+    const { res } = await step(f, { web: { policy: "auto", check: { kind: "http", url: "http://localhost:8080/health", status: 200, timeoutMs: 2000 }, rollback: true } }, { store });
+    expect(res?.checks?.map((c) => [c.service, c.check])).toEqual([["web", "passed"]]);
+    expect(res?.lines).toContain("compose: web still on the image that failed its check, check passed");
+    expect(res?.failed).toEqual([]);
+    expect(store.data.web).toBeUndefined();
+  });
   test("a service whose image is a digest reference is held before any pull: such a reference cannot be a docker tag target, so a rollback could never run", async () => {
     // Fails on: the digest test beside IMAGE_REF in composeStep (compose-local.ts): the reference passed IMAGE_REF, was pulled and started, and a failed check could only fail its rollback re-tag.
     const digest = `registry.example/team/app-a@sha256:${"a".repeat(64)}`;
