@@ -529,6 +529,17 @@ describe("composeStep", () => {
       const full: FailedCheckStore = { load: async () => ({}), save: async () => { throw new Error("disk full"); } };
       const w = await step(mk(), two, { store: full });
       expect(w.res?.parts.filter((p) => p.includes("could not be written"))).toEqual(["FAILED: compose failed-check state could not be written: disk full"]);
+      // Fails on: `stateFailed = true` in save() (compose-local.ts): a write that failed was only listed, and the step did not report its state as failed.
+      expect(w.res?.stateFailed).toBe(true);
+    });
+    test("a kept failure is written once: the closing save writes nothing when the entry was already saved", async () => {
+      // Fails on: `keptChanged = false` after a successful write in save() (compose-local.ts): the closing save wrote the same state again.
+      const store = memStore();
+      let saves = 0;
+      const counting: FailedCheckStore = { load: async () => ({}), save: async (m) => { saves++; await store.save(m); } };
+      const { res } = await step(fake({ checks: oldOnly }), { web: { policy: "auto", check: { kind: "http", url: "http://localhost:8080/health", status: 200, timeoutMs: 2000 }, rollback: false } }, { store: counting });
+      expect(res?.failed).toEqual(["web"]);
+      expect(saves).toBe(1);
     });
     test("a kept failure of a service that is now report-only or no longer listed is still FAILED, and is not checked or rolled back", async () => {
       // Fails on: the `listed` filter and the early return in composeStep (compose-local.ts): a kept entry of a report-only or removed service was never visited, so the run was rc 0 with its failed image unreported.
