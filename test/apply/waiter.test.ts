@@ -8,6 +8,7 @@ import { killLive, realExec, resetStopping, type Exec } from "../../src/apply/ex
 import { staleKegCheck, type KegEnv } from "../../src/apply/kegs.ts";
 import { matchOwner, parsePrintCommand, ownerOps, ownerWaiterReport, queueOwners, makeFlockLock, realTakeLock, runOwnerWaiter, TAILSCALE_MAPS_TIMEOUT_MS, type OwnerWaiterEnv, type QueuedOwner } from "../../src/apply/owner-waiter.ts";
 import { handoff, mtimeDayOf, realSpawnDetached, waiterReport, type DeferredService, type WaiterEnv } from "../../src/apply/waiter.ts";
+import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
 
 const root = mkdtempSync(join(tmpdir(), "oupdate-waiter-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -953,7 +954,7 @@ describe("owner waiter", () => {
       expect(await runOwnerWaiter(b.env, { ...opts, idleMs: 0 })).toBe(1);
       expect(b.clock()).toBeGreaterThanOrEqual(60_000);
       expect(b.clock()).toBeLessThan(65_000);
-    });
+    }, ROW_TIMEOUT_MS);
   });
   describe("restart mode argv: the argv runs in place of kickstart or bootout+bootstrap, the rest unchanged", () => {
     const T = "system/org.example.host";

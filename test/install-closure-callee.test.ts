@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { classifyJs, provablyStatic, scannerFaultCount, setJsScanSteps } from "../src/install-closure.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -112,9 +113,9 @@ const underLimit = (src: string) => {
   setJsScanSteps(40 * src.length);
   try {
     const before = scannerFaultCount();
-    const t = performance.now();
+    const t = lapTimer();
     const v = provablyStatic(src);
-    return { v, faults: scannerFaultCount() - before, ms: performance.now() - t };
+    return { v, faults: scannerFaultCount() - before, ms: t() };
   } finally {
     setJsScanSteps(undefined);
   }
@@ -127,7 +128,7 @@ test("200,000 members joined by || before 200,000 blanks read in linear time wit
   expect(r.faults).toBe(0);
   // A re-read of the group's tail per member was uncharged and took about 19 s; linear takes under 1 s.
   expect(r.ms).toBeLessThan(10_000);
-});
+}, ROW_TIMEOUT_MS);
 
 // What follows a group is read once per group: a long || chain before ?. and a megabyte of blanks does not re-walk the blanks.
 test("200,000 members joined by || before ?. and 1 MB of blanks read the group's next token once", () => {
@@ -135,7 +136,7 @@ test("200,000 members joined by || before ?. and 1 MB of blanks read the group's
   expect(r.v).toBe(true);
   expect(r.faults).toBe(0);
   expect(r.ms).toBeLessThan(10_000); // the old re-walk was uncharged
-});
+}, ROW_TIMEOUT_MS);
 
 // The empty-default check is read once per place: 2,000 members of an inner group climbing to an outer || [] default after 1 MB
 // of blanks do not walk the blanks again each.

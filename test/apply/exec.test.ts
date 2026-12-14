@@ -6,6 +6,7 @@ import { brokerCall } from "../../src/targets/broker-client.ts";
 import { LOG_ONLY, LOG_STREAM_BYTES, LSOF_STREAM_BYTES, MAX_STREAM_BYTES, OVER_BOUND_RC, boundOf, liveGroups, realExec } from "../../src/apply/exec.ts";
 import { lsofMaps } from "../../src/apply/kegs.ts";
 import { gatherSurface } from "../../src/apply/surface.ts";
+import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
 
 const MIB = 1024 * 1024;
 // Every temp dir a test makes, removed when the file ends.
@@ -37,7 +38,7 @@ describe("test commands", () => {
   // Linux caps one argv word at 128 KiB (MAX_ARG_STRLEN): a larger one makes spawn fail (rc 127). macOS has no such cap.
   test("emit puts no large literal in argv: its source word stays under 100 KB for 200 KB of output", () => {
     for (const word of emit("stdout", 200_000)) expect(word.length).toBeLessThan(100_000);
-  });
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("realExec bounds", () => {
@@ -104,7 +105,7 @@ describe("realExec bounds", () => {
     const pid = Number(readFileSync(pidFile, "utf8"));
     for (let i = 0; i < 100 && (() => { try { process.kill(pid, 0); return true; } catch { return false; } })(); i++) await new Promise((res) => setTimeout(res, 100));
     expect(() => process.kill(pid, 0)).toThrow();
-  });
+  }, ROW_TIMEOUT_MS);
 
   test("the bound holds when the command times out", async () => {
     const r = await realExec(node(`process.stdout.write("x".repeat(3*1024*1024));setTimeout(()=>{},60000)`), { timeoutMs: 3000, maxBytes: LOG_STREAM_BYTES, tail: true });

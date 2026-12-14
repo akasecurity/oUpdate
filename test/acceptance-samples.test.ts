@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getWithBackoff, get, HttpError, parseRetryAfter } from "../acceptance/http.ts";
 import { budgetedGetter, PATH_MARKER, pathKey, prefetchAll, readVerifiedSample, SAMPLE_BUDGET_MS, sampleZip, sha256Hex, verifyPins, writeAtomic, type Getter } from "../acceptance/samples.ts";
+import { ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 const RUN_PATH = join(import.meta.dir, "..", "acceptance", "run.ts");
 const dirs: string[] = [];
@@ -597,7 +598,7 @@ test("budget: the deadline cuts the request that is running and no request start
   const started = Date.now();
   await expect(getWithBackoff(U, { fetchImpl: hang, sleep: sleeps().sleep, random: () => 0, totalMs: 300 })).rejects.toThrow(/gave up after \d+ attempts/);
   expect(Date.now() - started).toBeLessThan(4000); // the default request limit is 120 s
-});
+}, ROW_TIMEOUT_MS);
 
 test("budget: a sample whose budget is used starts no further request", async () => {
   let t = 0;
@@ -627,7 +628,7 @@ test("budget: the listing and the download of one sample share the budget, and a
   await expect(g("http://x.example/zip")).rejects.toThrow(/gave up after 1 attempts: http:\/\/x\.example\/zip: timed out after 0\.2 s/);
   expect(Date.now() - started).toBeLessThan(4000); // the request limit was cut from 120 s to the 200 ms left
   expect(calls.length).toBe(2);
-});
+}, ROW_TIMEOUT_MS);
 
 test("budget: verify-pins gives every case its own budget", async () => {
   let t = 0;

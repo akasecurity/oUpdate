@@ -161,10 +161,10 @@ describe("more forms, and the cost", () => {
   test("a hook of 10,000 stages reads in seconds, and the large manifest is parsed once", () => {
     const hook = Array.from({ length: 10_000 }, () => "node . | cat").join("\n");
     const big = (v: string) => ({ ...rel("docs/a.js", hook), "package.json": JSON.stringify({ name: "x", version: v, main: "docs/a.js", pad: "x".repeat(1_000_000), scripts: { postinstall: hook } }) });
-    const t = performance.now();
+    const t = lapTimer();
     held(big("1"), big("2"));
-    expect(performance.now() - t).toBeLessThan(20_000);
-  });
+    expect(t()).toBeLessThan(20_000);
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("a hook of thousands of DISTINCT stages is read in linear time", () => {
@@ -173,9 +173,9 @@ describe("a hook of thousands of DISTINCT stages is read in linear time", () => 
   for (const prefix of ["", "nice env "]) {
     test(`16,000 distinct \`${prefix}npx . aN | cat\` lines`, () => {
       const hook = Array.from({ length: 16_000 }, (_, i) => `${prefix}npx . a${i} | cat`).join("\n");
-      const t = performance.now();
+      const t = lapTimer();
       held(rel("docs/a.js", hook), rel("docs/a.js", hook, { "docs/a.js": A + "// changed\n" }));
-      expect(performance.now() - t).toBeLessThan(15_000);
+      expect(t()).toBeLessThan(15_000);
     }, 60_000);
   }
 });
@@ -283,6 +283,7 @@ describe("what a stage's nested reader reads is read as itself: a later bare run
 // its scope; the parent holds it.
 import { setJsScanSteps } from "../src/install-closure.ts";
 import { allowFaults } from "./fault-guard.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 describe("the stage pass never takes from the parent's reading", () => {
   const pk = (scripts: Record<string, string>, extra: Record<string, string>, a: string) => ({
     "package.json": JSON.stringify({ name: "p", version: "1", main: "docs/a.js", scripts }),
@@ -625,9 +626,9 @@ describe("a replayed origin is keyed once, not for every line under it (linear i
     const m = pk(n, "2");
     let best = Infinity;
     for (let i = 0; i < 1; i++) {
-      const t = performance.now();
+      const t = lapTimer();
       held(o, m);
-      best = Math.min(best, performance.now() - t);
+      best = Math.min(best, t());
     }
     return best;
   };

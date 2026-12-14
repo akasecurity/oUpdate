@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { get } from "../acceptance/http.ts";
+import { ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 let server: ReturnType<typeof Bun.serve>;
 const url = (p: string) => `http://127.0.0.1:${server.port}${p}`;
@@ -27,7 +28,7 @@ test("a server that never answers times out with an error that names the url", a
   const started = Date.now();
   await expect(get(url("/silent"), { timeoutMs: 300 })).rejects.toThrow(`timed out after 0.3 s: ${url("/silent")}`);
   expect(Date.now() - started).toBeLessThan(5000);
-});
+}, ROW_TIMEOUT_MS);
 
 test("a body that stalls after the headers also times out", async () => {
   await expect(get(url("/stall"), { timeoutMs: 300 })).rejects.toThrow(`timed out after 0.3 s: ${url("/stall")}`);

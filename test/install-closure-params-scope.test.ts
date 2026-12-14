@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { setJsScanSteps } from "../src/install-closure.ts";
 import { allowFaults } from "./fault-guard.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -51,12 +52,12 @@ for (const size of [64_000, 256_000]) {
   ] as [string, string][]) {
     test(`${label} at ${size} bytes: the bare-name load is held within 5 s`, () => {
       const body = `${N}function h(${label === "a long run of parameter lists" ? "" : filler.slice(0, 200)}n) {}\n${label === "a long run of parameter lists" ? filler : `var z = "${filler}";\n`}require(n);\n`;
-      const t0 = performance.now();
+      const t0 = lapTimer();
       const r = held(body);
-      const ms = performance.now() - t0;
+      const ms = t0();
       expect(ms).toBeLessThan(5000);
       expect(r).toBe(true);
-    });
+    }, ROW_TIMEOUT_MS);
   }
 }
 

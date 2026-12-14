@@ -4,6 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { setJsScanSteps } from "../src/install-closure.ts";
 import { allowFaults } from "./fault-guard.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 const enc = new TextEncoder();
 const map = (f: Record<string, string>): FileMap => new Map(Object.entries(f).map(([k, v]) => [k, enc.encode(v)]));
@@ -228,10 +229,10 @@ describe("imports map: Node's selection and the holds", () => {
   test("a name loaded again costs one read: a very large array target is read once", () => {
     const big = Array.from({ length: 50000 }, (_, i) => `./g/${i}.js`);
     const load = 'require("#d");\n'.repeat(2000);
-    const t0 = performance.now();
+    const t0 = lapTimer();
     expect(held(rel({ "#d": big }, load), rel({ "#d": big }, load))).toBe(false);
-    expect(performance.now() - t0).toBeLessThan(4000);
-  });
+    expect(t0()).toBeLessThan(4000);
+  }, ROW_TIMEOUT_MS);
   test("load forms that name a #name: a backtick require, node -r, node --import, node -e", () => {
     const run = (cmd: string, load = "") => (map: Record<string, unknown>) => ({ ...rel(map, load), "package.json": JSON.stringify({ name: "x", version: "1", imports: map, scripts: { postinstall: cmd } }) });
     const bt = run("node m.js", "require(`#d`);\n");

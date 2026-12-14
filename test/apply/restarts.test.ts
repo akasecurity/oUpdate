@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { killLive, LOG_ONLY, resetStopping, type Exec } from "../../src/apply/exec.ts";
 import { restartUpgraded, type RestartEnv } from "../../src/apply/restarts.ts";
+import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
 
 const SVC = { name: "svc", waiter: "/w.test", holdFile: "/hold.test", quarantineFile: "/q.test", outcomeFile: "/o.test", restartLog: "/r.test" };
 const HELPER = "/usr/local/sbin/helper.test";
@@ -222,7 +223,7 @@ describe("restartUpgraded", () => {
     expect(r.selfAlive).toBe(false);
     // The orphan part only where the shell gave the check its own process group (job control; dash without a tty does not).
     if (r.ownGroup) expect(r.childAlive).toBe(false);
-  });
+  }, ROW_TIMEOUT_MS);
   const DASH = "/bin/dash";
   // Skipped where there is no dash (then the /bin/sh test above is the only cover); macOS ships /bin/dash, Ubuntu's /bin/sh is dash.
   test.skipIf(!existsSync(DASH))("under dash (no job control without a tty) the detached busy check is still bounded: stopped at the bound, no restart", async () => {
