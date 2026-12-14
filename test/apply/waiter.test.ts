@@ -596,11 +596,12 @@ describe("owner waiter", () => {
     expect(idle31).toBeLessThan(kick);
     expect(w.calls.filter((c) => c === "/x/busy").length).toBe(2);
   });
-  test("a custom-label job whose maps cannot be read (lsof fails, times out, or answers rc 0 with an empty, headerless, cut-off or bounded scan) counts as running Tailscale: held on a busy host; the read is bounded", async () => {
+  test("a custom-label job whose maps cannot be read (lsof fails, times out, or answers rc 0 with an empty, headerless, process-less, mangled-row, cut-off or bounded scan) counts as running Tailscale: held on a busy host; the read is bounded", async () => {
     // Fails on owner-waiter.ts runsTailscale `if (lsofIncomplete(r) !== undefined) return true;` (flipped to false, or back to rc/timedOut only): a supervisor whose maps could not be read was kickstarted on a busy host.
     const row = `bun 20 u txt REG 1,4 1 2 ${KEG}/bin/bun`;
     for (const answer of [{ rc: 1, out: "", err: "lsof: failed" }, { rc: 0, out: "", err: "", timedOut: true }, { rc: 0, out: "", err: "" }, { rc: 0, out: `${row}\n`, err: "" },
-      { rc: 0, out: `${LSOF_HEAD}${row}`, err: "" }, { rc: 0, out: `${LSOF_HEAD}${row}\n`, err: "", truncated: true as const }, { rc: 0, out: `${LSOF_HEAD}${row}\n`, err: "lsof: WARNING\n" }]) {
+      { rc: 0, out: `${LSOF_HEAD}${row}`, err: "" }, { rc: 0, out: `${LSOF_HEAD}${row}\n`, err: "", truncated: true as const }, { rc: 0, out: `${LSOF_HEAD}${row}\n`, err: "lsof: WARNING\n" },
+      { rc: 0, out: LSOF_HEAD, err: "" }, { rc: 0, out: `${LSOF_HEAD}not an lsof row\n`, err: "" }, { rc: 0, out: `${LSOF_HEAD}bun 20 u txt\n`, err: "" }, { rc: 0, out: `${LSOF_HEAD}${row}\nbun x u txt REG 1,4 1 2 ${KEG}/bin/bun\n`, err: "" }]) {
       const w = owEnv({});
       const inner = w.env.exec;
       const bounds: (number | undefined)[] = [];
