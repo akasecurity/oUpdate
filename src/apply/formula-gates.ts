@@ -291,18 +291,55 @@ export function dynamicPath(text: string, code: string = text): boolean {
   return (
     /__dir__|HOMEBREW_(LIBRARY|REPOSITORY)|TAP_DIRECTORY/.test(text) ||
     /(^|[/"'])Taps($|[/"'])/m.test(text) ||
-    /(__send__|public_send|send|method)\s*(\(\s*:?["']?|:["']?|["'])(path|tap)\b(?![?!])|instance_variable_get\s*\(?\s*:?["']?@(path|tap)\b/.test(text) ||
+    /(__send__|public_send|send|method)\s*(\(\s*:?["']?|:["']?|["'])(path|tap)\b(?![?!])|instance_variable_get\s*(?:\(\s*)?:?["']?@(path|tap)\b/.test(text) ||
     /__FILE__|(?<!\w)Tap(\.|::)/.test(code) ||
     PATH_OR_TAP.test(code)
   );
 }
+
+const SEND_WORD = /(?<![\w$@])(?:__send__|public_send|send|method|public_method|instance_method|public_instance_method)\b(?![?!])/g;
+// What follows the word: a paren, spaces, or a quote or colon right against it (`send"lo"+"ad", f`, `Kernel.send:"lo#{}ad", f`).
+const ARG_START = /\(\s*|\s+|(?=["':])/y;
+// One symbol or string in the code (its contents are blanked), with no escape or interpolation marker.
+const LITERAL = /:\w+[?!=]?|:"[^"\\#]*"|"[^"\\#]*"|'[^'\\]*'/y;
+/**
+ * Whether a send, __send__, public_send or method( (and public_method, instance_method) in the code takes a name that is not one lone literal: its first
+ * argument is an expression, so it can build "load". A lone literal is one symbol or string whose original text has no backslash (`"lo\x61d"` is load),
+ * followed by a comma, a closing paren or brace, a semicolon, or the end of the line when the next line does not continue the expression with a leading dot
+ * (`send("daol"\n  .reverse, f)`). The code and the text must line up (the lexer keeps the length); when they do not, every send counts.
+ */
+export function computedName(code: string, text: string = code): boolean {
+  const aligned = text.length === code.length;
+  for (const m of code.matchAll(SEND_WORD)) {
+    ARG_START.lastIndex = m.index + m[0].length;
+    if (!ARG_START.test(code)) continue;
+    const a = ARG_START.lastIndex;
+    if (a >= code.length) continue;
+    LITERAL.lastIndex = a;
+    if (!LITERAL.test(code)) return true;
+    const b = LITERAL.lastIndex;
+    if (!aligned || text.slice(a, b).includes("\\")) return true;
+    let k = b;
+    while (code[k] === " " || code[k] === "\t") k++;
+    const c = code[k];
+    if (c === undefined) continue;
+    if (c === "," || c === ")" || c === "}" || c === ";") continue;
+    if (c !== "\n" && c !== "\r") return true;
+    while (k < code.length && /\s/.test(code[k]!)) k++;
+    if (code[k] === "." || (code[k] === "&" && code[k + 1] === ".")) return true;
+  }
+  return false;
+}
+/** The text with the spellings of a word that hide it from a regex undone: line continuations and empty quote pairs (br""ew, --r""epo). */
+const unhide = (t: string): string => t.replace(/\\\r?\n/g, "").replace(/(["'])\1/g, "");
 
 /**
  * A formula that reads other files makes the changed tap files part of it. Read on its code (rubyCode; the raw text when that
  * fails, which fails closed), never inside a string or a comment: loading Ruby (require, load, autoload, eval, *_eval), reading
  * a file (IO/File reads, Pathname), and finding files by its own location (dynamicPath). File.dirname and File.expand_path
  * count only through what they are given (__dir__, __FILE__, a path or tap call). Always on the raw text: send, __send__,
- * public_send or method( of a load (by symbol, quoted symbol or string). Dir[...] and Dir.glob are not counted: in a formula
+ * public_send or method( of a load (by symbol, quoted symbol or string), a send of a name that is no literal, `:load.to_proc`, and
+ * `brew --repo` in a subprocess string. Dir[...] and Dir.glob are not counted: in a formula
  * they list the build or staging directory (bin.install Dir["*"]); one aimed at the tap needs one of the forms above.
  */
 export function loadsOtherFiles(text: string, code: string = text): boolean {
@@ -311,6 +348,15 @@ export function loadsOtherFiles(text: string, code: string = text): boolean {
       code,
     ) ||
     dynamicPath(text, code) ||
-    /(__send__|public_send|send|method)\s*\(?\s*:?["']?(require_relative|require|autoload|load|eval|instance_eval|class_eval|module_eval)\b/.test(text)
+    /(__send__|public_send|send|method)\s*(?:\(\s*)?:?["']?(require_relative|require|autoload|load|eval|instance_eval|class_eval|module_eval)\b/.test(text) ||
+    // A method name that is no lone literal (send(m, f), send("lo" + "ad", f), Kernel.method(m)): any send or method( whose first argument is not one symbol or string
+    // followed by a comma or a closing paren (a local variable's name is blanked in the code, so the argument shows as a comma).
+    computedName(code, text) ||
+    // :load.to_proc, :"load".to_proc, "load".to_sym.to_proc, [:load].map(&:to_proc) and any quoted or bracketed literal before .to_proc ("lo\x61d".to_sym.to_proc):
+    // Kernel.load is public, so the proc of a load symbol loads a file.
+    /(?:require_relative|require|autoload|load|eval|instance_eval|class_eval|module_eval)["']?\s*(?:\]\s*)?(?:\.\s*to_sym\s*)?\.\s*to_proc\b|["'\]]\s*(?:\.\s*to_sym\s*)?\.\s*to_proc\b|&:to_proc\b/.test(text) ||
+    // A subprocess string that asks brew for the repository reaches the tap through the shell: `ruby $(brew --repo me/t)/lib/x.rb`, also quoted (br""ew --r""epo), continued
+    // over a line, in any case, or split: "brew", then within 200 characters "--re" and "po".
+    /\bbrew\b[^\n]{0,200}--re[^\n]{0,6}po/i.test(unhide(text))
   );
 }

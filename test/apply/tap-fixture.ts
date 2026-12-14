@@ -1,6 +1,6 @@
 // A real git tap per test case, with brew faked through FormulaEnv. The package is
 // example/tool/tool (the source fixtures' own tap, renamed).
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BrewFormulaInfo } from "../../src/apply/formula.ts";
@@ -36,9 +36,26 @@ end
 /** A fixture git call that outlives this is killed and reported, so a hang is a named failure and not a blank answer. */
 export const GIT_TIMEOUT_MS = 15_000;
 
-/** A real Ruby for the Ripper program: the host's ruby. Never brew (a `brew ruby` would turn on brew's developer mode). */
+/** brew's own portable Ruby, the one the check runs in production, when this host has it (never run through brew itself). */
+let portableRuby: string | undefined | null = null;
+const portableRubyPath = (): string | undefined => {
+  if (portableRuby !== null) return portableRuby;
+  // No brew on PATH (a CI runner): Bun.spawnSync throws on a missing executable, so look first and catch.
+  let ruby: string | undefined;
+  if (Bun.which("brew")) {
+    try {
+      const repo = Bun.spawnSync(["brew", "--repository"], { stdout: "pipe", stderr: "ignore" });
+      if (repo.exitCode === 0) ruby = join(repo.stdout.toString().trim(), "Library", "Homebrew", "vendor", "portable-ruby", "current", "bin", "ruby");
+    } catch {
+      ruby = undefined;
+    }
+  }
+  portableRuby = ruby && existsSync(ruby) ? ruby : undefined;
+  return portableRuby;
+};
+/** A real Ruby for the Ripper program: brew's portable Ruby when the host has it, else the host's ruby. Never brew (a `brew ruby` would turn on brew's developer mode). */
 export const realRuby = async (program: string, stdin: string) => {
-  const ruby = Bun.which("ruby");
+  const ruby = portableRubyPath() ?? Bun.which("ruby");
   if (!ruby) throw new Error("these tests need a ruby on PATH");
   const p = Bun.spawn([ruby, "--disable-gems", "-e", program], { stdin: new TextEncoder().encode(stdin), stdout: "pipe", stderr: "ignore" });
   const out = await new Response(p.stdout).text();
