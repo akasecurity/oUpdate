@@ -29,6 +29,7 @@ import { ownerDir, realHttpStatus, realReleaseLock, realTakeLock, runOwnerWaiter
 import { realFs } from "../apply/fs.ts";
 import { appRoot, parseLaunchdArgs, type LaunchdArgs } from "./launchd.ts";
 import { HOST_OK, outcomeLines, type Read } from "./outcome.ts";
+import { readLockInventory, readRegularFile } from "./lock-inventory.ts";
 import { DEFAULT_COMPAT } from "../targets/compat.ts";
 
 export interface HostArgs {
@@ -36,20 +37,24 @@ export interface HostArgs {
   state: string;
   /** The previous updater's run log; absent: no comparison. */
   prevLog?: string;
+  /** Repo folders whose bun.lock packages join the advisory lookup; named on the command line, never discovered. */
+  repos?: string[];
 }
 
-const FLAGS = new Set(["--host", "--state", "--prev-log"]);
+const FLAGS = new Set(["--host", "--state", "--prev-log", "--repo"]);
 
 export function parseHostArgs(argv: string[]): HostArgs {
   const flags = new Map<string, string>();
   let reportOnly = false;
+  const repos: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--report-only") reportOnly = true;
     else if (FLAGS.has(a)) {
       const v = argv[++i];
       if (v === undefined) throw new Error(`${a} needs a value`);
-      flags.set(a, v);
+      if (a === "--repo") repos.push(v);
+      else flags.set(a, v);
     } else throw new Error(`unknown flag ${a}`);
   }
   if (!reportOnly) throw new Error("host runs report-only for now: pass --report-only");
@@ -58,6 +63,7 @@ export function parseHostArgs(argv: string[]): HostArgs {
     host: flags.get("--host") ?? hostname().split(".")[0]!,
     state: flags.get("--state")!,
     ...(flags.has("--prev-log") ? { prevLog: flags.get("--prev-log")! } : {}),
+    ...(repos.length ? { repos } : {}),
   };
 }
 
@@ -70,6 +76,11 @@ export function renderHost(r: HostReport, streak: number, name: string = DEFAULT
   }
   if (c?.held.onlyInventory.length) lines.push(`  outdated, not held by ${name}: ${c.held.onlyInventory.join(" ")}`);
   if (c?.held.onlyPrevious.length) lines.push(`  held by ${name}, not outdated now: ${c.held.onlyPrevious.join(" ")}`);
+  if (r.lockAsked) {
+    const keys = new Set(r.lockfiles.flatMap((l) => l.packages.map((p) => `${p.name}@${p.version}`)));
+    const hit = new Set((r.advisories ?? []).filter((a) => keys.has(`${a.pkg.name}@${a.pkg.version}`)).map((a) => `${a.pkg.name}@${a.pkg.version}`));
+    lines.push(`  lockfiles: ${r.lockfiles.length} of ${r.lockAsked} repos read, ${keys.size} packages, ${r.advisories === null ? "advisories unknown" : `${hit.size} with advisories`}`);
+  }
   for (const a of r.advisories ?? []) lines.push(`  ${a.malicious ? "MALICIOUS" : a.severity} ${a.pkg.name}@${a.pkg.version}: ${a.id} ${a.summary}`);
   for (const n of r.notes) lines.push(`  note: ${n}`);
   return lines.join("\n");
@@ -82,7 +93,8 @@ export async function hostMain(a: HostArgs, deps: { run: Runner; feed: AdvisoryF
   const prev = existsSync(inv) ? (JSON.parse(readFileSync(inv, "utf8")) as { inventory: Item[] }).inventory : undefined;
   const prevLog = a.prevLog !== undefined && existsSync(a.prevLog) ? readFileSync(a.prevLog, "utf8") : "";
   const name = deps.previousUpdater ?? DEFAULT_COMPAT.previousUpdater;
-  const report = await hostReport({ host: a.host, raw: await probeHost(deps.run), prevLog, prev, feed: deps.feed, now: deps.now, previousUpdater: name });
+  const lock = readLockInventory(a.repos ?? [], readRegularFile);
+  const report = await hostReport({ host: a.host, raw: await probeHost(deps.run), prevLog, prev, feed: deps.feed, now: deps.now, previousUpdater: name, lockfiles: lock.locks, lockAsked: (a.repos ?? []).length, lockNotes: lock.notes });
   writeFileSync(join(reports, `${report.date}.json`), JSON.stringify(report, null, 2) + "\n");
   writeFileSync(inv, JSON.stringify({ date: report.date, inventory: report.inventory }, null, 2) + "\n");
   const past = readdirSync(reports)
