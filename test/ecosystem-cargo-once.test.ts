@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { ecosystemSignals } from "../src/ecosystem-signals.ts";
 import type { FileMap } from "../src/prepass.ts";
+import { ROW_TIMEOUT_MS, lapTimer } from "./machine-speed.ts";
 
 const enc = new TextEncoder();
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc.encode(v)]));
@@ -359,9 +360,9 @@ describe("cost stays linear in the size of the manifests", () => {
   const best = (f: () => unknown, runs = 3) => {
     let m = Infinity;
     for (let i = 0; i < runs; i++) {
-      const t = performance.now();
+      const t = lapTimer();
       f();
-      m = Math.min(m, performance.now() - t);
+      m = Math.min(m, t());
     }
     return m;
   };
@@ -453,5 +454,5 @@ describe("cost stays linear in the size of the manifests", () => {
     const label = `${t1.toFixed(0)} -> ${t2.toFixed(0)} ms`;
     expect(t2 / Math.max(t1, 0.1), label).toBeLessThan(8);
     expect(t2, label).toBeLessThan(6000);
-  });
+  }, ROW_TIMEOUT_MS);
 });

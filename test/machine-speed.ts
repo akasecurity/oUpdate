@@ -20,3 +20,25 @@ const workload = (): number => {
 const factor = Math.min(CAP, Math.max(1, Math.min(...Array.from({ length: 7 }, workload)) / REFERENCE_MS));
 /** A millisecond bound of at most 1000, stretched for a slower machine (by at most 3 times). */
 export const scaled = (ms: number): number => ms * factor;
+
+/** CPU milliseconds this process has used (user plus system). Background threads (the collector, the compiler) add to it, so it can read above the wall time. */
+export const cpuNow = (): number => {
+  const u = process.cpuUsage();
+  return (u.user + u.system) / 1000;
+};
+/**
+ * Starts a stopwatch for a read; calling the result gives the milliseconds since, as the smaller of the wall time and the CPU time. Load from another job
+ * stretches the wall time (the process waits for a core) but not the CPU time; the collector's and compiler's threads stretch the CPU time but not the wall
+ * time. A read that truly does more work is slower on both, so a bound on this reading keeps its catch and drops each clock's noise.
+ * A wait (a sleep, a timer, I/O) is invisible to it: the CPU time stays near zero while the wall time runs (500 ms of sleep reads about 0.4 ms), so a row
+ * that must catch a regression that waits cannot use it (the FIFO row of the cruft test keeps the wall clock for that). The async rows that use it run
+ * against fakes that resolve at once, so a regression there is work, not a wait.
+ */
+export const lapTimer = (): (() => number) => {
+  const w = performance.now();
+  const c = cpuNow();
+  return () => Math.min(performance.now() - w, cpuNow() - c);
+};
+
+/** The per-row timeout of a row whose bound is a few seconds: the gate runs the shards without --timeout, so bun's 5 s default would end such a row on its own clock. */
+export const ROW_TIMEOUT_MS = 60_000;

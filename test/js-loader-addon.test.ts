@@ -3,6 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { allowFaults } from "./fault-guard.ts";
+import { ROW_TIMEOUT_MS, lapTimer } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const holds = (old: FileMap, now: FileMap) => prepass("npm", old, now).hard.some((s) => s.kind === "install-script");
@@ -52,20 +53,20 @@ describe("a long text beside a loader call is read in linear time", () => {
     const loader = `import { createRequire } from "node:module";\n${"a".repeat(300_000)}\nfoo("bindings");\n`;
     const a = release("1.0.0", 2, "requires", loader, "docs/note.txt");
     const b = release("1.0.1", 2, "requires", loader, "docs/note.txt");
-    const t = performance.now();
+    const t = lapTimer();
     holds(a, b);
-    expect(performance.now() - t).toBeLessThan(5000);
-  });
+    expect(t()).toBeLessThan(5000);
+  }, ROW_TIMEOUT_MS);
   // Measured, not a fix: many nested createRequire( calls read through argsOf must not be quadratic.
   test("20000 nested createRequire( calls finish fast", () => {
     allowFaults();
     const loader = `${"createRequire(".repeat(20_000)}x${")".repeat(20_000)}\nfoo("bindings");\n`;
     const a = release("1.0.0", 2, "requires", loader, "docs/note.txt");
     const b = release("1.0.1", 2, "requires", loader, "docs/note.txt");
-    const t = performance.now();
+    const t = lapTimer();
     holds(a, b);
-    expect(performance.now() - t).toBeLessThan(20000);
-  });
+    expect(t()).toBeLessThan(20000);
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("a loader call reaches the compiled addon, at every chain length", () => {
@@ -94,9 +95,9 @@ describe("a long run of spaces after import or from does not stall the reader", 
   const read = (loader: string): number => {
     const a = release("1.0.0", 2, "requires", loader, "docs/note.txt");
     const b = release("1.0.1", 2, "requires", loader, "docs/note.txt");
-    const t = performance.now();
+    const t = lapTimer();
     expect(holds(a, b)).toBe(false);
-    return performance.now() - t;
+    return t();
   };
   const spaces = " ".repeat(200_000);
   for (const word of ["import", "from", "require"])
@@ -106,7 +107,7 @@ describe("a long run of spaces after import or from does not stall the reader", 
       for (let i = 0; i < 3; i++) plain = Math.min(plain, read(`x${spaces}x\n"bindings"\n`));
       const long = read(`${word}${spaces}x\n"bindings"\n`);
       expect(long).toBeLessThan(plain * 40 + 400);
-    }, 60_000);
+    }, ROW_TIMEOUT_MS);
 });
 
 describe("controls that held before still hold", () => {
@@ -191,9 +192,9 @@ describe("native libraries beside the addon are held, and a long repeated direct
   for (const word of ["build/", "lib/"])
     test(`${word} repeated 20000 times then a name finishes fast`, () => {
       const f = `${word.repeat(20000)}x`;
-      const t = performance.now();
+      const t = lapTimer();
       held(3, "requires", BIND, "docs/note.txt", { [f]: "t" });
-      expect(performance.now() - t).toBeLessThan(1500);
+      expect(t()).toBeLessThan(1500);
     });
 });
 
@@ -233,10 +234,10 @@ describe("a call on a name bound to createRequire(...) or to require reaches the
     const loader = `${Array.from({ length: 100_000 }, (_, i) => `a${i}=require;`).join("")}\nfoo("bindings");\n`;
     const a = release("1.0.0", 2, "requires", loader, "docs/note.txt");
     const b = release("1.0.1", 2, "requires", loader, "docs/note.txt");
-    const t = performance.now();
+    const t = lapTimer();
     holds(a, b);
-    expect(performance.now() - t).toBeLessThan(20000);
-  });
+    expect(t()).toBeLessThan(20000);
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("the pkg-prebuilds and node-pre-gyp loaders read the directories they search", () => {
@@ -332,9 +333,9 @@ describe("binary.module_path names the directory of the addons the loader reads"
     const many = Object.fromEntries(Array.from({ length: 3000 }, (_, i) => [`p${i}/q/r.node`, "bin"]));
     const a = withBinary(release("1.0.0", 3, "requires", BIND, "docs/note.txt", many), { module_path: path });
     const b = withBinary(release("1.0.1", 3, "requires", BIND, "docs/note.txt", many), { module_path: path });
-    const t = performance.now();
+    const t = lapTimer();
     holds(a, b);
-    expect(performance.now() - t).toBeLessThan(2000);
+    expect(t()).toBeLessThan(2000);
   });
   test("a module_path of 20000 templates and a 3000-level file path finishes fast", () => {
     allowFaults();
@@ -342,8 +343,8 @@ describe("binary.module_path names the directory of the addons the loader reads"
     const f = `${"d/".repeat(3000)}a.node`;
     const a = withBinary(release("1.0.0", 3, "requires", BIND, "docs/note.txt", { [f]: "bin" }), { module_path: path });
     const b = withBinary(release("1.0.1", 3, "requires", BIND, "docs/note.txt", { [f]: "bin" }), { module_path: path });
-    const t = performance.now();
+    const t = lapTimer();
     holds(a, b);
-    expect(performance.now() - t).toBeLessThan(2000);
+    expect(t()).toBeLessThan(2000);
   });
 });

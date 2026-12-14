@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { classifyJs } from "../src/install-closure.ts";
 import { allowFaults } from "./fault-guard.ts";
-import { scaled } from "./machine-speed.ts";
+import { lapTimer, scaled } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -40,9 +40,9 @@ for (const [label, body, main, type] of [
 // The rebuild check reads the text once per name, not once per assignment: a file of many assignments is classified in a bounded time.
 test("a file with thousands of __dirname assignments is classified in a bounded time", () => {
   const body = `import path from "node:path";\nimport { fileURLToPath } from "node:url";\n${`__dirname = path.dirname(fileURLToPath(import.meta.url));\n`.repeat(4000)}`;
-  const t = performance.now();
+  const t = lapTimer();
   classifyJs("a.js", body);
-  expect(performance.now() - t).toBeLessThan(scaled(500));
+  expect(t()).toBeLessThan(scaled(500));
 });
 
 // The runtime's own values are no rebind.
@@ -54,9 +54,9 @@ for (const rhs of ["import.meta.dirname", "import.meta.filename"])
 // Distinct spellings of one rebuild, and distinct module aliases, each read the text again unless the reads are kept by what they name.
 const HEAD = `import path from "node:path";\nimport { fileURLToPath } from "node:url";\n`;
 const timed = (body: string): number => {
-  const t = performance.now();
+  const t = lapTimer();
   classifyJs("a.js", body);
-  return performance.now() - t;
+  return t();
 };
 test("4,000 assignments that differ only in spacing are classified in a bounded time", () => {
   const lines = Array.from({ length: 4000 }, (_, i) => `__dirname = path . dirname(${" ".repeat(i % 97)}fileURLToPath(import.meta.url)${" ".repeat(i % 89)});\n`);

@@ -34,7 +34,7 @@ const never = serve(() => new Promise<Response>(() => {}));
 /** Sends the headers and half a body, then nothing. */
 const stall = serve(() => new Response(new ReadableStream({ start(c) { c.enqueue(enc.encode('{"dist-tags":')); } }), { headers: { "content-type": "application/json" } }));
 const packument = JSON.stringify({ "dist-tags": { latest: "2.8.3" }, time: {}, versions: {}, pad: "x".repeat(200) });
-const slowButSteady = serve(() => trickle(packument, 8, 100, { "content-type": "application/json" })); // about 800 ms in total, never 300 ms quiet
+const slowButSteady = serve(() => trickle(packument, 16, 50, { "content-type": "application/json" })); // about 800 ms in total, never 300 ms quiet
 
 const refusal = async (p: Promise<unknown>) => p.then(() => { throw new Error("resolved"); }, (e: Error) => e.message);
 const quiet = new RegExp(`^timed out after ${MS} ms without data: `);
@@ -82,7 +82,7 @@ describe("forge requests do not hang", () => {
     const stalled = giteaForge({ endpoint: `${stall}/api/v1`, token: "t", login: "bot", timeoutMs: MS });
     expect(await refusal(stalled.openPulls("o/r"))).toMatch(quiet);
     const pulls = JSON.stringify(Array.from({ length: 3 }, () => ({ number: 1, user: { login: "x" }, head: { ref: "r", sha: "h", repo: { full_name: "o/r" } }, base: { sha: "b", repo: { full_name: "o/r" } } })));
-    const steady = serve(() => trickle(pulls, 8, 100, { "content-type": "application/json" }));
+    const steady = serve(() => trickle(pulls, 16, 50, { "content-type": "application/json" }));
     const ok = giteaForge({ endpoint: `${steady}/api/v1`, token: "t", login: "bot", timeoutMs: MS });
     expect((await ok.openPulls("o/r")).length).toBe(3);
   });
@@ -102,7 +102,7 @@ describe("image registry requests do not hang", () => {
 describe("a download has its own, longer limit", () => {
   const tar = "t".repeat(400);
   test("a download that keeps arriving is read in full though it takes longer than the limit", async () => {
-    const steady = serve(() => trickle(tar, 8, 100));
+    const steady = serve(() => trickle(tar, 16, 50));
     const t = Date.now();
     const bytes = await fetchVerified(fetch, steady, undefined, MS);
     expect(new TextDecoder().decode(bytes)).toBe(tar);
@@ -381,7 +381,7 @@ describe("a call has a limit in total, however steadily data arrives", () => {
       // the request is cut at 400 ms; a download of the same shape (about 800 ms) is not
       expect(await refusal(npmRegistry({ base: slowButSteady, timeoutMs: 5000 }).latest("yaml"))).toMatch(whole(400));
       const tar = "t".repeat(64);
-      const steady = serve(() => trickle(tar, 8, 100));
+      const steady = serve(() => trickle(tar, 16, 50));
       expect(new TextDecoder().decode(await fetchVerified(fetch, steady, undefined, 5000))).toBe(tar);
       process.env.OUPDATE_DOWNLOAD_TOTAL_MS = "400";
       expect(await refusal(fetchVerified(fetch, steady, undefined, 5000))).toMatch(whole(400));

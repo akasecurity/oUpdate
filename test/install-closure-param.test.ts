@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { lapTimer } from "./machine-speed.ts";
 import { prepass } from "../src/prepass.ts";
 
 // OUP-456: a load of a parameter or catch binding (require(n)) is held when a same-file call site, read one level, passes it a value that is not a
@@ -71,9 +72,9 @@ for (const [label, body] of RELEASED) test(`${label} is released`, () => expect(
 test("30000 loads of distinct callback parameters are read in bounded time", () => {
   // Fails on: a whole-file scan per distinct loaded name in paramRead (quadratic; the budget never trips because only matches were charged).
   const body = Array.from({ length: 30000 }, (_, i) => `[1].map(a${i} => require(a${i}));\n`).join("");
-  const t0 = performance.now();
+  const t0 = lapTimer();
   held(body);
-  expect(performance.now() - t0).toBeLessThan(15_000);
+  expect(t0()).toBeLessThan(15_000);
 }, 30_000);
 
 // OUP-520: an exported loader is called by any file that requires it, with values the read of its own file does not see: a literal relative load of

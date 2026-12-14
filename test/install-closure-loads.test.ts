@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ROW_TIMEOUT_MS, lapTimer } from "./machine-speed.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -120,11 +121,11 @@ test("200 reassignments between names finish in bounded time, in a small file an
   const body = `let p = "./lib/a";\n` + Array.from({ length: 200 }, (_, i) => `p = q${i}; q${i} = p;\n`).join("") + `require(p);\n`;
   const big = body + "// " + "x".repeat(1_100_000) + "\n";
   for (const hook of [body, big]) {
-    const t0 = performance.now();
+    const t0 = lapTimer();
     holds(nested("1.0.0", hook, "scripts/evil.js"), nested("1.0.1", hook, "scripts/evil.js"));
-    expect(performance.now() - t0).toBeLessThan(4000);
+    expect(t0()).toBeLessThan(4000);
   }
-});
+}, ROW_TIMEOUT_MS);
 
 const ATOB = `atob("Li9ldmlsLmpz")`;
 const ATOB_X = `atob("Li4veC9ldmlsLmpz")`;
@@ -191,17 +192,17 @@ for (const [label, hook, changed, layout] of third) {
 // Cost bounds: generous, since the point is a file that took seconds (or never ended) before. Main takes tens of milliseconds.
 test("1000 loader aliases in a file over 1 MB are read in bounded time", () => {
   const code = Array.from({ length: 1000 }, (_, i) => `const a${i} = require;\n`).join("") + `const pad = "${"x".repeat(1_050_000)}";\na999(process.argv[2]);\n`;
-  const t0 = performance.now();
+  const t0 = lapTimer();
   holds(nested("1.0.0", code, "scripts/evil.js"), nested("1.0.1", code, "scripts/evil.js"));
-  expect(performance.now() - t0).toBeLessThan(5000);
-});
+  expect(t0()).toBeLessThan(5000);
+}, ROW_TIMEOUT_MS);
 
 test("3000 functions of the same name in a file over 1 MB are read in bounded time", () => {
   const code = Array.from({ length: 3000 }, (_, i) => `function t(e) { return e + ${i} }\n`).join("") + `function u(e) { require(e) }\nu(${BX});\nconst pad = "${"x".repeat(1_050_000)}";\n`;
-  const t0 = performance.now();
+  const t0 = lapTimer();
   holds(nested("1.0.0", code, "scripts/evil.js"), nested("1.0.1", code, "scripts/evil.js"));
-  expect(performance.now() - t0).toBeLessThan(5000);
-});
+  expect(t0()).toBeLessThan(5000);
+}, ROW_TIMEOUT_MS);
 
 // Fourth review batch. BX is "../x/evil.js"; R is a restricting load, so the hook folder floor cannot hide the gap.
 const CP = `const cp = require("child_process"); `;
@@ -236,10 +237,10 @@ test("an exported function that requires its parameter and is only exported does
 
 test("30000 distinct named functions in a file of about 1 MB are read in bounded time", () => {
   const code = Array.from({ length: 30000 }, (_, i) => `function f${i}(e) { return e }\n`).join("") + `function u(e) { require(e) }\nu(${BX});\nconst pad = "${"x".repeat(250_000)}";\n`;
-  const t0 = performance.now();
+  const t0 = lapTimer();
   holds(nested("1.0.0", code, "x/evil.js"), nested("1.0.1", code, "x/evil.js"));
   // 15 s: a hook with a widening line gets a second (narrow) read, so this takes about twice what it did (2 s on build); a quadratic scan takes minutes.
-  expect(performance.now() - t0).toBeLessThan(15_000);
+  expect(t0()).toBeLessThan(15_000);
   // bun's default test timeout is 5 s; this read took 5.2 s on a CI runner. The test gets twice the bound above, so the bound is what fails.
 }, 30_000);
 
@@ -272,17 +273,17 @@ for (const [label, hook] of [
 
 test("2000 createRequire calls in a file of about 1 MB are read in bounded time", () => {
   const code = CR + Array.from({ length: 2000 }, (_, i) => `const r${i} = createRequire(__filename);\n`).join("") + `const pad = "${"x".repeat(950_000)}";\nr7(${BX});\n`;
-  const t0 = performance.now();
+  const t0 = lapTimer();
   holds(nested("1.0.0", code, "x/evil.js"), nested("1.0.1", code, "x/evil.js"));
-  expect(performance.now() - t0).toBeLessThan(5000);
-});
+  expect(t0()).toBeLessThan(5000);
+}, ROW_TIMEOUT_MS);
 
 test("5000 nested calls in a file of about 1 MB are read in bounded time", () => {
   const code = `${"f(".repeat(5000)}1${")".repeat(5000)};\nconst pad = "${"x".repeat(950_000)}";\nrequire(${BX});\n`;
-  const t0 = performance.now();
+  const t0 = lapTimer();
   holds(nested("1.0.0", code, "x/evil.js"), nested("1.0.1", code, "x/evil.js"));
-  expect(performance.now() - t0).toBeLessThan(5000);
-});
+  expect(t0()).toBeLessThan(5000);
+}, ROW_TIMEOUT_MS);
 
 // A loader handed on any way but an immediate call (the enumerated family of the fo16 probe, trimmed).
 const LOADER_VALUES: [string, string][] = [
@@ -356,10 +357,10 @@ test("a wrapped createRequire assignment is a loader: its call with a built path
 
 test("40000 createRequire aliases in a file of about 1 MB are read in bounded time", () => {
   const code = CR + Array.from({ length: 40000 }, (_, i) => `const a${i} = createRequire(f);\n`).join("") + `a7(${BX});\n`;
-  const t0 = performance.now();
+  const t0 = lapTimer();
   holds(nested("1.0.0", code, "x/evil.js"), nested("1.0.1", code, "x/evil.js"));
   // 15 s: a hook with a widening line gets a second (narrow) read, so this takes about twice what it did (2 s on build); a quadratic scan takes minutes.
-  expect(performance.now() - t0).toBeLessThan(15_000);
+  expect(t0()).toBeLessThan(15_000);
 }, 60_000);
 
 // Seventh review batch: loaders reached through a destructuring key, a computed key, an export, a default value.

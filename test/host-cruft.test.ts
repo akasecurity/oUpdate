@@ -9,6 +9,7 @@ import { realFs } from "../src/apply/fs.ts";
 import { parseApplyConfig } from "../src/apply/config.ts";
 import { CRUFT_BACKUP_PREFIXES, cruftCount, cruftLines, launchScript, plistLaunch, safeName, sourceProblem } from "../src/host/cruft.ts";
 import { parseHostCommand } from "../src/host/cli.ts";
+import { ROW_TIMEOUT_MS, lapTimer } from "./machine-speed.ts";
 
 /** The real path of a file: the system interpreter dirs answer with the path itself, so no fixture depends on what the host links /bin/sh, /bin/bash or /usr/bin/env to (dash on Linux, a real binary on macOS). Everything else is the real lookup. */
 const SYSTEM_BIN = /^(?:\/bin|\/usr\/bin|\/usr\/local\/bin|\/opt\/homebrew\/bin)\//;
@@ -298,9 +299,9 @@ describe("cruft count", () => {
   test("the encoding declaration is matched in bounded time on a crafted full-size plist", () => {
     // Many UTF-8 encoding attributes and no "?>": an unbounded [^>?]* pair retries the whole tail from each one (quadratic).
     const raw = `<?xml${' encoding="utf-8"'.repeat(Math.floor((256 * 1024 - 8) / 17))}`;
-    const t0 = performance.now();
+    const t0 = lapTimer();
     expect(sourceProblem(raw)).toBe("plist encoding");
-    expect(performance.now() - t0).toBeLessThan(500);
+    expect(t0()).toBeLessThan(500);
     expect(sourceProblem('<?xml version="1.0" encoding="UTF-8"?>\n<plist/>')).toBeUndefined();
   });
   test("the encoding declaration bounds are exact: 8 spaces around = and a 256-character tail pass, 9 and 257 do not", () => {
@@ -779,7 +780,7 @@ describe("the real plutil read (OUP-349)", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, ROW_TIMEOUT_MS);
   (have ? test : test.skip)("plutil keeps a NUL and a hex reference that libxpc reads differently: both are counted, and a relative -x.plist needs the --", async () => {
     const root = mkdtempSync(join(tmpdir(), "oupdate-cruft-nul-"));
     const cwd = process.cwd();
@@ -827,9 +828,9 @@ describe("the real plutil read (OUP-349)", () => {
     }
   });
   test("a malformed version ending in a dot is rejected in linear time", () => {
-    const t = Date.now();
+    const t = lapTimer();
     expect(launchScript({ argv: [`/usr/bin/python3${"1".repeat(40)}.`, "/opt/a.sh"] })).toEqual({ script: `/usr/bin/python3${"1".repeat(40)}.`, shebang: true });
-    expect(Date.now() - t).toBeLessThan(50);
+    expect(t()).toBeLessThan(50);
   });
 });
 
