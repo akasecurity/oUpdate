@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { parseBunLock } from "../src/lockfile/bunlock.ts";
 import { diffLocks } from "../src/lockdiff.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 const LOCK = `{
   "lockfileVersion": 2,
@@ -150,4 +151,74 @@ test("a workspace folder named like a package does not take that package's neste
   const got = Object.fromEntries(parseBunLock(lock).map((p) => [`${p.name}@${p.version}`, p.descriptors]));
   expect(got["json5@2.2.3"]).toEqual(["json5@^2.0.0 [config]"]);
   expect(got["json5@1.0.2"]).toEqual(["json5@^1.0.0"]);
+});
+
+describe("parseBunLock descriptors: which entry a dependency lands on", () => {
+  const H = (c: string) => "sha512-" + c.repeat(86) + "==";
+  const e = (spec: string, c: string, deps: Record<string, string> = {}) => [spec, "", { dependencies: deps }, H(c)];
+  const lock = (packages: Record<string, unknown>) => `{ "lockfileVersion": 1, "workspaces": { "": { "name": "app" } }, "packages": ${JSON.stringify(packages)} }`;
+  const descOf = (pkgs: ReturnType<typeof parseBunLock>, name: string, version: string) => pkgs.find((p) => p.name === name && p.version === version)?.descriptors;
+  test("the copy nested nearest to the dependent wins, then each parent up to the top", () => {
+    const pkgs = parseBunLock(lock({
+      a: e("a@1.0.0", "A", { c: "^1" }), "a/b": e("b@1.0.0", "B", { c: "^2", d: "^1" }), "a/b/c": e("c@2.0.0", "C"), "a/c": e("c@1.5.0", "D"), c: e("c@1.0.0", "E"), d: e("d@1.0.0", "F"),
+    }));
+    expect(descOf(pkgs, "c", "2.0.0")).toEqual(["c@^2"]);
+    expect(descOf(pkgs, "c", "1.5.0")).toEqual(["c@^1"]);
+    expect(descOf(pkgs, "c", "1.0.0")).toBeUndefined();
+    expect(descOf(pkgs, "d", "1.0.0")).toEqual(["d@^1"]);
+  });
+  test("a scoped name is one step: a dependent under @s/p does not see a copy under @s alone", () => {
+    const pkgs = parseBunLock(lock({
+      "@s/p": e("@s/p@1.0.0", "A", { q: "^1" }), q: e("q@1.0.0", "C"), "@s/q": e("@s/q@1.0.0", "D"),
+    }));
+    expect(descOf(pkgs, "q", "1.0.0")).toEqual(["q@^1"]);
+    expect(descOf(pkgs, "@s/q", "1.0.0")).toBeUndefined();
+  });
+  test("odd keys resolve as they always did: a leading slash is no top level, a lone scope ends a base, a dependency name with a slash", () => {
+    const at = (packages: Record<string, unknown>, name: string, version: string) => descOf(parseBunLock(lock(packages)), name, version);
+    expect(at({ x: e("x@1.0.0", "A", { d: "^1" }), "/d": e("d@9.0.0", "B"), d: e("d@1.0.0", "C") }, "d", "9.0.0")).toBeUndefined();
+    expect(at({ x: e("x@1.0.0", "A", { d: "^1" }), "/d": e("d@9.0.0", "B"), d: e("d@1.0.0", "C") }, "d", "1.0.0")).toEqual(["d@^1"]);
+    expect(at({ "a/@s": e("s@1.0.0", "A", { d: "^1" }), "a/@s/d": e("d@1.0.0", "B") }, "d", "1.0.0")).toEqual(["d@^1"]);
+    expect(at({ x: e("x@1.0.0", "A", { "y/z": "^1" }), "y/z": e("z@1.0.0", "B") }, "z", "1.0.0")).toEqual(["y/z@^1"]);
+  });
+  test("the same answers when the key is deep enough that the lookup goes by candidate keys: nearest parent, whole-segment parents, scoped ends", () => {
+    const seg = Array.from({ length: 3000 }, (_, i) => `p${i}`);
+    const deep = seg.join("/");
+    const key = `${deep}/@s/p`;
+    const pkgs = parseBunLock(lock({
+      [key]: e("p@1.0.0", "A", { d: "^1" }), d: e("d@1.0.0", "B"), "q0/q1/d": e("d@3.0.0", "D"), "p0/p1/p/d": e("d@4.0.0", "E"),
+      [`${deep}/@s/d`]: e("d@5.0.0", "F"), [`${key}x/d`]: e("d@6.0.0", "G"), "p0/d": e("d@2.0.0", "C"),
+    }));
+    expect(descOf(pkgs, "d", "2.0.0")).toEqual(["d@^1"]);
+    for (const v of ["1.0.0", "3.0.0", "4.0.0", "5.0.0", "6.0.0"]) expect(descOf(pkgs, "d", v)).toBeUndefined();
+  });
+  test("an entry that is an object with a \"0\" field reads as it always did, not dropped", () => {
+    const pkgs = parseBunLock(`{ "lockfileVersion": 1, "workspaces": { "": { "name": "app" } }, "packages": { "k": { "0": "a@1.0.0" } } }`);
+    expect(pkgs.map((p) => `${p.name}@${p.version}`)).toEqual(["a@1.0.0"]);
+  });
+  test("many entries that each depend on a name that has many nested copies resolve within a bound", () => {
+    const packages: Record<string, unknown> = { x: e("x@1.0.0", "A") };
+    for (let i = 0; i < 30000; i++) { packages[`k${i}`] = e(`k${i}@1.0.0`, "B", { x: "1" }); packages[`k${i}/x`] = e(`x@2.0.${i}`, "C"); }
+    const t = lapTimer();
+    const pkgs = parseBunLock(lock(packages));
+    expect(descOf(pkgs, "x", "2.0.7")).toEqual(["x@1"]);
+    expect(t()).toBeLessThan(2000);
+  }, ROW_TIMEOUT_MS);
+  test("one deep entry that asks for 20000 scoped names that share a last segment, among 20000 other scoped copies of it, resolves within a bound", () => {
+    const packages: Record<string, unknown> = { x: e("x@1.0.0", "A") };
+    for (let j = 0; j < 20000; j++) packages[`@ffffffffff${j}/x`] = e(`x@2.0.${j}`, "B");
+    const deps = Object.fromEntries(Array.from({ length: 20000 }, (_, j) => [`@s${j}/x`, "1"]));
+    packages[Array.from({ length: 1000 }, () => "a").join("/")] = e("a@1.0.0", "C", deps);
+    const t = lapTimer();
+    parseBunLock(lock(packages));
+    expect(t()).toBeLessThan(2000);
+  }, ROW_TIMEOUT_MS);
+  test("a package key 100000 segments deep, with 2000 dependencies that exist, resolves within a bound", () => {
+    const key = Array.from({ length: 100000 }, () => "a").join("/");
+    const deps = Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`d${i}`, "1.0.0"]));
+    const t = lapTimer();
+    const pkgs = parseBunLock(lock({ [key]: e("a@1.0.0", "A", deps), ...Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`d${i}`, e(`d${i}@1.0.0`, "B")])) }));
+    expect(descOf(pkgs, "d0", "1.0.0")).toEqual(["d0@1.0.0"]);
+    expect(t()).toBeLessThan(2000);
+  }, ROW_TIMEOUT_MS);
 });

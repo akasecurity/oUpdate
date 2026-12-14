@@ -39,7 +39,7 @@ const flagged = (asked: PackageRef[] = []) => ({
 describe("lockfile inventory", () => {
   test("a repo's bun.lock gives its registry packages, once each (a hoisted copy is one), and skips git and file entries", () => {
     const inv = readLockInventory(["/r/one", "/r/two"], (p) => (p === "/r/one/bun.lock" ? LOCK : OTHER));
-    expect(inv.notes).toEqual(["one: 1 git, URL or file entries not asked of OSV"]);
+    expect(inv.notes).toEqual(["one: 1 git, URL, file or non-semver entries not asked of OSV"]);
     expect(inv.locks.map((l) => l.repo)).toEqual(["one", "two"]);
     expect(inv.locks[0]!.packages).toEqual([{ name: "left-pad", version: "1.3.0" }, { name: "yaml", version: "2.8.1" }]);
     expect(inv.locks[1]!.packages.map((p) => p.name)).toEqual(["left-pad", "yaml", "ms"]);
@@ -62,7 +62,7 @@ describe("lockfile inventory: what is not asked or not said", () => {
     const priv = LOCK.replace('"gitdep"', '"@corp/util": ["@corp/util@1.0.0", "https://npm.corp.example/", {}, "sha512-' + "D".repeat(86) + '=="],\n    "gitdep"');
     const inv = readLockInventory(["/r/one"], () => priv);
     expect(inv.locks[0]!.packages.map((p) => p.name)).toEqual(["left-pad", "yaml"]);
-    expect(inv.notes).toEqual(["one: 1 git, URL or file entries not asked of OSV", "one: 1 private-registry package(s) not asked of OSV"]);
+    expect(inv.notes).toEqual(["one: 1 git, URL, file or non-semver entries not asked of OSV", "one: 1 private-registry package(s) not asked of OSV"]);
   });
   test("when no named repo can be read the lockfiles line still shows", async () => {
     const run: Runner = async () => ({ code: 127, stdout: "" });
@@ -112,6 +112,33 @@ describe("what reaches OSV and the report", () => {
   });
 });
 
+describe("what the sweep counts and how it labels repos", () => {
+  const mk = (extra: string) => `{ "lockfileVersion": 1, "workspaces": { "": { "name": "app" } }, "packages": { "ok": ["ok@1.0.0", "", {}, "${H("A")}"]${extra ? ", " + extra : ""} } }`;
+  test("a version over 256 characters is not asked and is counted with the other non-semver entries", () => {
+    const inv = readLockInventory(["/r/long"], () => mk(`"lv": ["lv@1.0.0-${"a".repeat(251)}", "", {}, "${H("B")}"], "fit": ["fit@1.0.0-${"a".repeat(250)}", "", {}, "${H("C")}"]`));
+    expect(inv.locks[0]!.packages.map((p) => p.name)).toEqual(["ok", "fit"]);
+    expect(inv.notes).toEqual(["long: 1 entries whose name or version is not a plain npm name and semver, not asked of OSV"]);
+  });
+  test("entries the parser cannot read at all are counted in a note", () => {
+    const inv = readLockInventory(["/r/skip"], () => mk(`"a": [5], "b": ["nover"], "c": ["@nover"], "d": [{"x": 1}]`));
+    expect(inv.locks[0]!.packages.map((p) => p.name)).toEqual(["ok"]);
+    expect(inv.notes).toEqual(["skip: 4 entries not recognized as name@version, not asked of OSV"]);
+  });
+  test("a version the parser files as file (v1.0.0, 1.0) is counted under the non-semver label", () => {
+    const inv = readLockInventory(["/r/v"], () => mk(`"v": ["v@v1.0.0", "", {}, "${H("B")}"], "w": ["w@1.0", "", {}, "${H("C")}"]`));
+    expect(inv.notes).toEqual(["v: 2 git, URL, file or non-semver entries not asked of OSV"]);
+  });
+  test("the same folder name twice and a dot are labeled by folder name only, told apart", () => {
+    const here = process.cwd().split("/").pop()!;
+    const inv = readLockInventory(["/r/one/app", "/r/two/app", "."], () => mk(""));
+    expect(inv.locks.map((l) => l.repo)).toEqual(["app", "app#2", here]);
+    const fail = readLockInventory(["/r/one/app", "/r/two/app", "/x/."], () => { throw Object.assign(new Error("x"), { code: "ENOENT" }); });
+    expect(fail.notes).toEqual(["app: bun.lock not read (ENOENT)", "app#2: bun.lock not read (ENOENT)", "x: bun.lock not read (ENOENT)"]);
+    expect(JSON.stringify([inv, fail])).not.toContain("/r/");
+    expect(readLockInventory(["/a/app", "/b/app", "/c/app#2"], () => mk("")).locks.map((l) => l.repo)).toEqual(["app", "app#2", "app#2#2"]);
+  });
+});
+
 describe("bounds on what a bun.lock can cost or claim", () => {
   test("a very deep package key with many dependencies reads in well under the sweep's patience", () => {
     const key = Array.from({ length: 16000 }, () => "a").join("/");
@@ -152,7 +179,7 @@ describe("bounds on what a bun.lock can cost or claim", () => {
       "t": ["t@1.0.0", "https://user:pw${"@"}registry.example/t/-/t-1.0.0.tgz", {}, "${H("B")}"], "ok": ["ok@1.0.0", "", {}, "${H("C")}"] } }`;
     const inv = readLockInventory(["/r/src"], () => lock);
     expect(inv.locks[0]!.packages).toEqual([{ name: "ok", version: "1.0.0" }]);
-    expect(inv.notes).toEqual(["src: 4 git, URL or file entries not asked of OSV"]);
+    expect(inv.notes).toEqual(["src: 4 git, URL, file or non-semver entries not asked of OSV"]);
     expect(inv.notes.join(" ")).not.toMatch(/user|pw|registry\.example|host\.example|github/);
   });
 });
@@ -219,6 +246,8 @@ describe("oupdate host --repo", () => {
     expect(parseHostArgs(["--report-only", "--state", "s", "--host", "h", "--repo", "/a", "--repo", "/b"]).repos).toEqual(["/a", "/b"]);
     expect(parseHostArgs(["--report-only", "--state", "s", "--host", "h"])).toEqual({ host: "h", state: "s" });
     expect(() => parseHostArgs(["--report-only", "--state", "s", "--repo"])).toThrow(/--repo needs a value/);
+    expect(() => parseHostArgs(["--report-only", "--state", "s", "--repo", ""])).toThrow(/--repo needs a folder/);
+    expect(() => parseHostArgs(["--report-only", "--state", "s", "--repo", "  "])).toThrow(/--repo needs a folder/);
   });
   test("hostMain reads each repo's bun.lock and lists the lockfile package with an advisory", async () => {
     const root = mkdtempSync(join(tmpdir(), "oup501-"));
