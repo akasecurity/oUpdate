@@ -50,7 +50,7 @@ export interface FormulaReviewArgs {
   tap: string;
   oldVer: string;
   newVer: string;
-  artifact: "prebuilt" | "source";
+  artifact: "prebuilt" | "source" | "unknown";
   /** The tap's git checkout and its HEAD, read before the review starts. */
   tapDir: string;
   head: string;
@@ -93,6 +93,8 @@ const ARTIFACT_LINE = {
   upstream:
     "Artifact: built from source, and this tap IS the upstream project repository. The release's source diff is too large to read; the supply-chain surface of it follows the formula. Review the formula and that surface, nothing else.",
   source: "Artifact: built from source (the upstream source diff is reviewed separately; review only the formula here).",
+  unknown:
+    "Artifact: a release asset whose kind is not known (a prebuilt download or a source archive): review the formula as for a PREBUILT download, where the url points and what the install/post_install/service sections do, and also as a source build (the upstream source diff is reviewed separately).",
 };
 
 export const FORMULA_TAIL = `Check for these explicit attack indicators only:
@@ -266,7 +268,7 @@ export async function formulaReview(env: FormulaEnv, r: Reviewer, a: FormulaRevi
 
   // Artifact kind and source repo, against every top-level url of the installed formula.
   const oldUrls = oldText ? formulaUrls(oldText) : [];
-  if (a.artifact === "prebuilt") {
+  if (a.artifact !== "source") {
     if (!oldUrls.length) {
       if (oldText) return gate("cannot read the installed formula's url — manual review", true);
       return gate(`cannot establish the installed artifact kind (${wholeNote || "no installed formula text to compare"}) — manual review`);

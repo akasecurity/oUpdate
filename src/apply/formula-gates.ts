@@ -53,9 +53,23 @@ export function formulaDeps(text: string): string[] {
   return [...out].sort();
 }
 
-/** prebuilt or source for a formula url; anything unknown is source (and so also needs the source review). */
-export function artifactKind(url: string): "prebuilt" | "source" {
-  if (url.includes("/releases/download/")) return "prebuilt";
+/**
+ * prebuilt, source or unknown for a formula url, read from the asset name (query and fragment dropped, percent-escapes decoded).
+ * A release asset (/releases/download/) is source when its name says src or source, prebuilt when it carries a whole-word platform
+ * or arch marker or is a dmg or pkg, and otherwise unknown: it may be either, so a reader gives it the prebuilt-only checks and the
+ * source review both, and never the upstream-tap approval. Any other url is source unless its extension says prebuilt.
+ */
+export function artifactKind(url: string): "prebuilt" | "source" | "unknown" {
+  if (url.includes("/releases/download/")) {
+    let asset = (url.split(/[?#]/)[0] ?? "").split("/").pop() ?? "";
+    try {
+      asset = decodeURIComponent(asset);
+    } catch {}
+    asset = asset.toLowerCase();
+    if (/(^|[^a-z0-9])(src|sources?)([^a-z0-9]|$)/.test(asset)) return "source";
+    if (/(^|[^a-z0-9])(darwin|macos|mac|osx|arm64|aarch64|x86[_-]?64|x64|amd64|intel)([^a-z0-9]|$)/.test(asset) || /\.(dmg|pkg)$/.test(asset)) return "prebuilt";
+    return "unknown";
+  }
   if (/(\.tar\.gz|\.tar\.xz|\.tgz|\.git)$/.test(url) || url.includes("/archive/")) return "source";
   if (/(\.zip|\.dmg|\.pkg)$/.test(url) || url.includes(".bottle")) return "prebuilt";
   return "source";
