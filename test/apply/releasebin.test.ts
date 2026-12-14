@@ -673,6 +673,22 @@ describe("the version sweep on a real directory", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+  test("a marker that is a directory is left with its contents: the sweep says it could not clean up", async () => {
+    // Fails on: unlink (not remove) for the marker in the version sweep (releasebin.ts): remove is recursive and deleted a directory named like the marker with the user's file in it.
+    const root = mkdtempSync(join(tmpdir(), "oupdate-mdir-"));
+    try {
+      const dir = join(root, "bin");
+      mkdirSync(join(dir, "1.0.0", ".oupdate-stage"), { recursive: true });
+      await realBinEnv.writeText(join(dir, "1.0.0", "example-engine"), "old");
+      await realBinEnv.writeText(join(dir, "1.0.0", ".oupdate-stage", "mine.txt"), "keep");
+      const env: BinEnv = { ...realBinEnv, releases: async () => [release("v1.0.0")] };
+      const r = await releaseBinaryUpgrade(env, rb({ install: { shape: "versioned-dir", dir, binary: "example-engine" } }), { dryRun: false, now: new Date() });
+      expect(readFileSync(join(dir, "1.0.0", ".oupdate-stage", "mine.txt"), "utf8")).toBe("keep");
+      expect(r.log.join("\n")).toContain("could not clean up 1.0.0");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("the real file operations", () => {
