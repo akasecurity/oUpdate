@@ -7,7 +7,7 @@ import { join } from "node:path";
  * One entry of a tree: a regular file with its bytes and mode, a directory below the top with its mode, or a symlink with its
  * target (never followed). A mode is the real permission bits with setuid, setgid and sticky (mode & 0o7777).
  */
-export type TreeEntry = { kind: "file"; mode: number; bytes: Uint8Array } | { kind: "dir"; mode: number } | { kind: "link"; target: string };
+export type TreeEntry = { kind: "file"; mode: number; bytes: Uint8Array } | { kind: "dir"; mode: number } | { kind: "link"; target: string; /** The target as the bytes the link holds (a target need not be valid UTF-8, and then `target` cannot tell two of them apart). */ raw?: Uint8Array };
 
 /** A directory's files, subdirectories and symlinks by relative path, its own top directory as "." (see TreeSide for what is left out). */
 export type Tree = { ok: true; files: Map<string, TreeEntry> } | { ok: false; why: string };
@@ -74,7 +74,10 @@ export function readTreeAt(dir: string, side: TreeSide = "candidate"): Tree {
         }
         else if (st.isSymbolicLink()) {
           if (files.size >= TREE_MAX_FILES) throw new Error(`more than ${TREE_MAX_FILES} files or ${TREE_MAX_BYTES} bytes`);
-          files.set(r, { kind: "link", target: readlinkSync(full) });
+          {
+            const raw = readlinkSync(full, "buffer");
+            files.set(r, { kind: "link", target: raw.toString("utf8"), raw: new Uint8Array(raw) });
+          }
         } else if (st.isFile()) {
           bytes += st.size;
           if (files.size >= TREE_MAX_FILES || bytes > TREE_MAX_BYTES) throw new Error(`more than ${TREE_MAX_FILES} files or ${TREE_MAX_BYTES} bytes`);

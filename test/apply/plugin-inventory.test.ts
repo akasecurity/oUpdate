@@ -31,7 +31,7 @@ const opts = { host: "host-a", claude: [CL], codex: [] as string[], ownOwners: [
 describe("Claude inventory", () => {
   test("a plugin line has its id, version, a 12-character sha, and its scope; a marketplace line has its source and whether it is ours", async () => {
     const lines = await inventoryLines(tree(base), opts);
-    expect(lines[0]).toBe("host host-a");
+    expect(lines[0]).toBe("host host-a kind=plugins");
     expect(lines).toContain(`claude ${CL} plugin example-plugin@example-market 1.2.0 ${SHA.slice(0, 12)} scope=user`);
     expect(lines).toContain(`claude ${CL} plugin other-plugin@local-market 0.1.0 - scope=project`);
     expect(lines).toContain(`claude ${CL} market example-market source=github:example-org/example-market own=yes`);
@@ -121,7 +121,7 @@ describe("oupdate host --plugin-inventory", () => {
     const out: string[] = [];
     const rc0 = await pluginInventoryMain(parseHostCommand(["--plugin-inventory"]) as never, { fs: tree({}), hostname: "host-z.example", home: "/h", out: (l) => out.push(l) });
     expect(rc0).toBe(0);
-    expect(out).toEqual(["host host-z", "claude /h/.claude unreadable plugins/installed_plugins.json", "claude /h/.claude unreadable plugins/known_marketplaces.json", "codex /h/.codex unreadable plugins/cache", "codex /h/.codex unreadable .tmp/plugins.sha", "end 4"]);
+    expect(out).toEqual(["host host-z kind=plugins", "claude /h/.claude unreadable plugins/installed_plugins.json", "claude /h/.claude unreadable plugins/known_marketplaces.json", "codex /h/.codex unreadable plugins/cache", "codex /h/.codex unreadable .tmp/plugins.sha", "end 4"]);
     const files: Record<string, string> = { f1: out.join("\n"), f2: "host host-y\nclaude /x unreadable plugins/installed_plugins.json" };
     const cmp: string[] = [];
     const rc = await pluginInventoryMain(parseHostCommand(["--plugin-inventory", "--compare", "f1", "f2"]) as never, { fs: tree({}), read: (f) => files[f], out: (l) => cmp.push(l) });

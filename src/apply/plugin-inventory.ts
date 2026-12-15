@@ -32,7 +32,7 @@ const sha12 = (s: string | undefined) => (s && /^[0-9a-f]{12,64}$/i.test(s.trim(
  * (a real backslash-zero prints \\0).
  */
 const ESCAPE = /^[\\\s\p{Cf}\u0000-\u001f\u007f-\u009f\u2028\u2029|]$/u;
-const oneWord = (s: string): string => {
+export const oneWord = (s: string): string => {
   if (!s) return "\\0";
   let out = "";
   for (const c of s) {
@@ -113,7 +113,7 @@ async function codexLines(fs: InvFs, dir: string): Promise<string[]> {
 
 /** One host's report lines, the first being `host <name>` and the last `end <n>`, n the number of lines between. */
 export async function inventoryLines(fs: InvFs, o: InvOpts): Promise<string[]> {
-  const out = [`host ${oneWord(o.host)}`];
+  const out = [`host ${oneWord(o.host)} kind=plugins`];
   for (const p of o.claude) out.push(...(await claudeLines(fs, p.replace(/\/+$/, ""), o.ownOwners)));
   for (const d of o.codex) out.push(...(await codexLines(fs, d.replace(/\/+$/, ""))));
   // The last line counts the lines between: a report cut short, or two joined, does not match it.
@@ -121,18 +121,24 @@ export async function inventoryLines(fs: InvFs, o: InvOpts): Promise<string[]> {
   return out;
 }
 
-interface Parsed { host?: string; unreadable: string[]; rows: Map<string, string> }
+interface Parsed { host?: string; kind?: string; skillsRows?: boolean; pluginRows?: boolean; unreadable: string[]; rows: Map<string, string> }
 
 function parseReport(text: string): Parsed {
   const r: Parsed = { unreadable: [], rows: new Map() };
+  const labels = new Map<string, string>();
+  const rowKeys = new Set<string>();
+  const dirState = new Map<string, string>();
   let seen = 0;
   let end: number | undefined;
   for (const raw of text.split("\n")) {
     const line = raw.trim();
     if (!line) continue;
     const w = line.split(/\s+/);
-    if (w[0] === "host" && w.length === 2) {
-      if (r.host === undefined) r.host = w[1];
+    if (w[0] === "host" && (w.length === 2 || (w.length === 3 && /^kind=(skills|plugins)$/.test(w[2]!)))) {
+      if (r.host === undefined) {
+        r.host = w[1];
+        r.kind = w[2]?.slice(5);
+      }
       else r.unreadable.push("a second host line (two reports in one file)");
       continue;
     }
@@ -142,7 +148,28 @@ function parseReport(text: string): Parsed {
       continue;
     }
     seen++;
-    if ((w[0] === "claude" || w[0] === "codex") && w[2] === "unreadable") r.unreadable.push(w.slice(3).join(" "));
+    if (w[0] === "skills" && w[1] !== undefined && w[2] !== "unreadable") {
+      // One row per folder and name, and one folder per label: a repeated or label-sharing row (a hand-edited or joined report) would merge into one and hide a difference.
+      const label = folderLabel(w[1]!);
+      if (labels.has(label) && labels.get(label) !== w[1]) r.unreadable.push(`two folders with the same label (${oneWord(label)})`);
+      labels.set(label, w[1]!);
+      const key = w[2] === "skill" || w[2] === "notskill" ? `${w[1]}/${w[3]}` : w[1]!;
+      if (rowKeys.has(key)) r.unreadable.push(`a repeated row (${oneWord(line.slice(0, 40))})`);
+      rowKeys.add(key);
+      // One folder is empty, absent or has rows, never two of those.
+      const state = w[2] === "skill" || w[2] === "notskill" ? "rows" : w[2]!;
+      if (dirState.has(w[1]!) && dirState.get(w[1]!) !== state) r.unreadable.push(`a folder that is both ${dirState.get(w[1]!)} and ${state} (${oneWord(w[1]!.slice(0, 40))})`);
+      dirState.set(w[1]!, state);
+    }
+    if (w[0] === "skills") r.skillsRows = true;
+    else if (w[0] === "claude" || w[0] === "codex") r.pluginRows = true;
+    if (w[0] === "skills" && (w[2] === "skill" || w[2] === "notskill")) add(r.rows, `skills ${folderLabel(w[1]!)}/`, "present"); // the folder itself: absent or empty on another host is a difference too
+    if ((w[0] === "claude" || w[0] === "codex" || w[0] === "skills") && w[2] === "unreadable") r.unreadable.push(w.slice(3).join(" "));
+    else if (w[0] === "skills" && w[2] === "skill" && w.length === 7 && w[4]!.startsWith("tree=") && w[5]!.startsWith("files=") && w[6]!.startsWith("version=")) add(r.rows, `skills ${folderLabel(w[1]!)}/${w[3]}`, `${w[4]} ${w[5]} ${w[6]}`);
+    else if (w[0] === "skills" && w[2] === "skill" && w.length === 6 && w[4]!.startsWith("link=") && w[5] === "kind=symlink") add(r.rows, `skills ${folderLabel(w[1]!)}/${w[3]}`, `${w[4]} ${w[5]}`);
+    else if (w[0] === "skills" && w[2] === "notskill" && w.length === 4) add(r.rows, `skills ${folderLabel(w[1]!)}/${w[3]}`, "notskill");
+    else if (w[0] === "skills" && w[2] === "notskill" && w.length === 6 && w[4]!.startsWith("tree=") && w[5]!.startsWith("files=")) add(r.rows, `skills ${folderLabel(w[1]!)}/${w[3]}`, `notskill ${w[4]} ${w[5]}`);
+    else if (w[0] === "skills" && (w[2] === "absent" || w[2] === "empty") && w.length === 3) add(r.rows, `skills ${folderLabel(w[1]!)}/`, w[2]);
     else if (w[0] === "claude" && w[2] === "plugin" && w.length === 7) add(r.rows, `claude ${w[3]}`, `${w[4]} ${w[5]} ${w[6]}`);
     else if (w[0] === "claude" && w[2] === "market" && w.length === 6) add(r.rows, `claude market ${w[3]}`, `${w[4]} ${w[5]}`);
     else if (w[0] === "codex" && w[2] === "plugin" && w.length === 5) add(r.rows, `codex ${w[3]}`, `${w[4]} -`);
@@ -152,10 +179,19 @@ function parseReport(text: string): Parsed {
   if (end !== seen) r.unreadable.push(end === undefined ? "no end line: the report is truncated" : `the end line says ${end} lines, ${seen} found: the report is truncated or joined`);
   return r;
 }
+/** The last two path steps of a report's folder (`.claude/skills`): the same folder on another host has another home, so the whole path is not the key. */
+export const folderLabel = (dir: string) => dir.split("/").filter(Boolean).slice(-2).join("/");
 const add = (m: Map<string, string>, k: string, v: string) => m.set(k, m.has(k) ? [...new Set([...m.get(k)!.split(" | "), v])].sort().join(" | ") : v);
 
 /** What differs between hosts' reports (a name and the report text each). rc 1 when a report has an unreadable line or no host line, or fewer than two reports are given. */
-export function pluginDrift(reports: { name: string; text: string }[]): { lines: string[]; rc: number } {
+export function pluginDrift(reports: { name: string; text: string }[], kind: "plugins" | "skills" = "plugins"): { lines: string[]; rc: number } {
+  const r = drift(reports, kind);
+  // Controls as \xNN, format characters (a bidi override, a zero-width space) as \u{HEX}: nothing in a report reorders or hides what the terminal shows.
+  return { lines: r.lines.map((l) => l.replace(/[\u0000-\u001f\u007f-\u009f\p{Cf}]/gu, (c) => { const cp = c.codePointAt(0)!; return cp < 0x100 ? `\\x${cp.toString(16).padStart(2, "0")}` : `\\u{${cp.toString(16)}}`; })), rc: r.rc };
+}
+
+/** A report with no kind is a plugins report (older reports have none); a skills report always names its kind, so a skills report never passes as plugins and the other way round. */
+function drift(reports: { name: string; text: string }[], kind: "plugins" | "skills"): { lines: string[]; rc: number } {
   const lines: string[] = [];
   let rc = 0;
   const hosts: { host: string; rows: Map<string, string> }[] = [];
@@ -171,6 +207,12 @@ export function pluginDrift(reports: { name: string; text: string }[]): { lines:
       rc = 1;
       continue;
     }
+    if ((p.kind ?? "plugins") !== kind) {
+      lines.push(`unreadable ${p.host} is a ${p.kind ?? "plugins (no kind)"} report, not a ${kind} report`);
+      rc = 1;
+      continue;
+    }
+    if (kind === "plugins" ? p.skillsRows : p.pluginRows) p.unreadable.push(`${kind === "plugins" ? "skills" : "plugin"} rows in a ${kind} report`);
     for (const u of p.unreadable) {
       lines.push(`unreadable ${p.host} ${u}`);
       rc = 1;
@@ -185,7 +227,7 @@ export function pluginDrift(reports: { name: string; text: string }[]): { lines:
   for (const k of keys) {
     const vals = hosts.map((h) => h.rows.get(k));
     if (new Set(vals).size === 1) continue;
-    lines.push(`drift ${k}: ${hosts.map((h, i) => `${h.host} ${vals[i] ?? "absent"}`).join(" | ")}`);
+    lines.push(`drift ${k}: ${hosts.map((h, i) => `${h.host} ${vals[i] ?? (kind === "skills" ? "no row" : "absent")}`).join(" | ")}`);
   }
   return { lines, rc };
 }
