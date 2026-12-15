@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
-import { sudoOpt, sudoLookupDir, wrapperValueOpt } from "../src/install-closure.ts";
+import { sudoOpt, sudoLookupDir, wrapperValueOpt, wrapStepCount } from "../src/install-closure.ts";
 
 // A line with a pipe after it holds what the same line without the pipe holds: a wrapper around `node -e "$x"` and an expansion in a script word's arguments
 // were read by the unpiped reader only. The controls are piped lines that release, as the unpiped form does: they stay released.
@@ -681,5 +681,139 @@ describe("OUP-578: env --unset in the shell reader, any prefix, read as GNU env 
     'env -i -u --un --un "$x" cat README.md',
   ])("%s holds, piped", (line) => {
     expect(held(`${line} | cat`).length).toBeGreaterThan(0);
+  });
+});
+
+describe("OUP-583 D: a script path behind timeout, nice and the other wrappers the sink reader did not step", () => {
+  // unwrapSink stepped command, builtin, exec, nohup, time, env and cross-env, sudo, doas and xargs; behind timeout, nice, stdbuf, ionice, setsid, chrt, caffeinate and arch
+  // it only looked for a later shell or interpreter word, so `timeout 5 ./sub/x.js "$x"` was not read as a script path with an expansion argument and the piped line released.
+  // Fails on: unwrapSink's wrapper step (the closing block "A wrapper this does not name").
+  const wr = ["timeout 5", "timeout -s KILL 5", "timeout -sKILL 5", "timeout --signal=KILL 5", "timeout -k 2 5", "timeout -k2 5", "timeout --kill-after=2 5", "timeout --foreground 5", "timeout -v 5s", "nice", "nice -n 5", "nice -n5", "nice -5", "nice --adjustment=5", "stdbuf -o0", "stdbuf -oL -e0", "stdbuf -i 0", "ionice -c 3", "ionice -c3", "ionice -n 4", "ionice -c 2 -n 7", "setsid", "setsid -w", "setsid --fork", "chrt 1", "chrt -f 1", "chrt --fifo 1", "caffeinate", "caffeinate -i", "caffeinate -t 5", "arch", "timeout 5 nice -n 5", "nice timeout 5", "sudo -u root timeout 5", "timeout 5 env"];
+  const quoted = (body: string) => [`sh -c '${body}'`, `sh -c "${body.replace(/"/g, '\\"').replace(/\$/g, "\\$")}"`, `sh -c $'${body}'`];
+  test.each(wr.flatMap((w) => [`sh -c '${w} ./sub/x.js "$x"'`, `${w} ./sub/x.js "$x"`]))("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  test.each(["timeout 5", "nice -n 5", "stdbuf -o0"].flatMap((w) => quoted(`${w} ./sub/x.js "$x"`)))("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  // Nested bodies and a heredoc body.
+  test.each([
+    `sh -c 'sh -c '\\''timeout 5 ./sub/x.js "$x"'\\'''`,
+    `sh -c 'sh -c '\\''sh -c '\\\\'\\''nice ./sub/x.js "$x"'\\\\'\\'''\\'''`,
+    `sh <<'X'\ntimeout 5 ./sub/x.js "$x"\nX`,
+  ])("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  // An option the table does not know stops the step, and the line is read as before (the sink-word search): nothing that could be the command is skipped.
+  // An unresolved operand is no silent value: `timeout "$x" ./sub/x.js` and `nice -n "$x" ./sub/x.js` are read like an unresolved command word.
+  // The unresolved value is no command: the piped line holds at least the file the command names (the unpiped line holds every file, as it does for any unresolved word).
+  test.each(['timeout "$x" ./sub/x.js', 'nice -n "$x" ./sub/x.js', 'chrt "$x" ./sub/x.js', `sh -c 'timeout "$x" ./sub/x.js'`, `sh -c 'nice -n "$x" ./sub/x.js'`])("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toContain("file sub/x.js");
+  });
+  // A step past an unknown option would take the word after it as timeout's duration or the value of the option: `timeout --bogus sh -c ...` would then run no shell.
+  // Fails on: a step that skips an option the table does not know.
+  test.each([`timeout --bogus sh -c 'node -e "$x"'`, `nice --bogus sh -c 'node -e "$x"'`, `stdbuf -q sh -c 'node -e "$x"'`, `chrt --bogus sh -c 'node -e "$x"'`].flatMap((l) => [l, `sh -c '${l.replace(/'/g, "'\\''")}'`]))("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  // chrt, ionice and setsid are read by the taint walk from the same table (no second list): the nested lines hold.
+  test.each([`sh -c 'chrt "$x" ./sub/x.js'`, `sh -c 'chrt 1 "$x" ./sub/x.js'`, `sh -c 'ionice -c "$x" ./sub/x.js'`, `sh -c 'setsid "$x" ./sub/x.js'`, `sh -c 'ionice -c 3 "$x" ./sub/x.js'`])("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toContain("file sub/x.js");
+  });
+  test.each(["timeout --nosuch 5 ./sub/x.js", "nice -z ./sub/x.js", "stdbuf -q ./sub/x.js"].flatMap((l) => [l, `sh -c '${l}'`]))("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  // Controls: the same wrappers around a plain command with an expansion stay released, as the unpiped line reads them.
+  test.each(wr.flatMap((w) => [`sh -c '${w} echo "$a"' | cat`, `${w} echo "$a" | cat`]))("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+  // Work, not time: a line of nested sh -c bodies, three wrappers in each, steps wrappers a bounded number of times more than the body one level up (the run: 1.5x to 2.3x per level
+  // for depth 1 to 4, 3x is the bound), and a hostile line costs at most twice its harmless pair for every wrapper.
+  test("nested bodies step wrappers a bounded number of times per level", () => {
+    const steps = (hook: string): number => {
+      const before = wrapStepCount();
+      held(`${hook} | cat`);
+      return wrapStepCount() - before;
+    };
+    const nest = (b: string): string => `sh -c '${b.replace(/'/g, "'\\''")}'`;
+    let body = `timeout 5 nice -n 5 stdbuf -o0 ./sub/x.js "$x"`;
+    const counts: number[] = [];
+    for (let d = 1; d <= 4; d++) {
+      body = nest(body);
+      counts.push(steps(body));
+    }
+    for (let d = 1; d < counts.length; d++) expect(counts[d]!).toBeLessThanOrEqual(3 * counts[d - 1]!);
+    expect(counts[0]!).toBeGreaterThan(0);
+  });
+  test.each(["timeout 5", "nice -n 5", "stdbuf -o0", "ionice -c 3", "setsid", "chrt 1", "caffeinate", "arch"])("%s: the hostile line steps at most twice what the harmless one does", (w) => {
+    const steps = (hook: string): number => {
+      const before = wrapStepCount();
+      held(`${hook} | cat`);
+      return wrapStepCount() - before;
+    };
+    const harmless = steps(`${w} echo "$a"`);
+    expect(harmless).toBeGreaterThan(0);
+    expect(steps(`${w} ./sub/x.js "$x"`)).toBeLessThanOrEqual(2 * harmless); // the run: exactly 2x (the line is read twice)
+  });
+});
+
+describe("OUP-583 D: the wrapper table reads the spellings the real tools take", () => {
+  // util-linux chrt takes no priority with -o, -b, -i or -d: the word after is the command. timeout -fs KILL 5 takes KILL as the signal, so $x is the command.
+  // Fails on: the digits step of chrt's operand, the cluster step of timeout's short options (sf and sv).
+  test.each([
+    'echo "$x" | chrt -o bash -s',
+    'echo "$x" | chrt --other bash -s',
+    'echo "$x" | chrt -b bash -s',
+    "timeout -fs KILL 5 $x | cat",
+    "sh -c 'timeout -fs KILL 5 $x' | cat",
+    "timeout -vk2 5 $x | cat",
+    "timeout --sig KILL 5 $x | cat",
+    'chrt 1 sh -c "$x" | cat',
+    'chrt -f 1 eval "$x" | cat',
+    'chrt -o node -e "$x" | cat',
+    'chrt -o sh -c "$x" | cat',
+    'ionice -t sh -c "$x" | cat',
+  ])("%s holds, piped", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // An unresolved value or operand of a table wrapper is no word to skip: the line holds. Fails on: the open-value, open-operand and open-option checks of wrapStep, and the nothing-after check.
+  test.each(["timeout -s $s 5 true | cat", "timeout $d true | cat", "timeout -s$s 5 true | cat", "arch -arch $a true | cat", "chrt -Z true | cat"])("%s holds, piped", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // `--` ends the options of the wrapper: timeout -- 5 $x runs $x after the duration. Fails on: the `--` step of wrapStep.
+  test.each([
+    "timeout -- 5 $x | cat",
+    "timeout -f -- 5 $x | cat",
+    "timeout -s KILL -- 5 $x | cat",
+    "timeout --fore -- 5 $x | cat",
+    "echo a | timeout -- 5 $x",
+    "y=$(timeout -- 5 $x) | cat",
+    "sh -c 'nice -- ./sub/x.js \"$x\"' | cat",
+  ])("%s holds, piped", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // The shell reader and the stage reader read a wrapper's options with the same table (clusters, a unique long prefix, arch's value options): the body or the code after them is read.
+  // Fails on: the table step of the shell reader (src/shell-classes.ts) and of stageCommand.
+  test.each([
+    'timeout -fs KILL 5 sh -c "$x" | cat',
+    'timeout --sig KILL 5 sh -c "$x" | cat',
+    'timeout --k 2 5 sh -c "$x" | cat',
+    'caffeinate -it 5 sh -c "$x" | cat',
+    'arch -d X -arm64 sh -c "$x" | cat',
+    'timeout -fs KILL 5 node -e "$x" | cat',
+    'timeout --sig KILL 5 node -e "$x" | cat',
+    'nice --adj 5 sh -c "$x" | cat',
+    'stdbuf --out L sh -c "$x" | cat',
+    'chrt 1 sh -c "$x" | cat',
+    'chrt -o sh -c "$x" | cat',
+    'ionice -t sh -c "$x" | cat',
+  ])("%s holds, piped", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
   });
 });
