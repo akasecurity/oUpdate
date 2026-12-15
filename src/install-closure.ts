@@ -11976,7 +11976,7 @@ function commandIndex(words: string[], at: number, end: number): { k: number; op
             continue;
           }
         }
-        if (WRAPPER_VALUE_OPTS[wrapper]!.has(o)) k++;
+        if (wrapperValueOpt(wrapper, o)) k++;
       }
       k += WRAPPER_OPERANDS[wrapper] ?? 0;
     } else return done(k);
@@ -12266,7 +12266,7 @@ function commandWordsOf(ws: string[]): string[] {
       const o = ws[k++]!;
       if (o === "--") break;
       if (wrapperLookup(wrapper, o)) return [];
-      if (takes.has(o)) k++;
+      if (wrapperValueOpt(wrapper, o)) k++;
     }
     k += WRAPPER_OPERANDS[wrapper] ?? 0;
   }
@@ -12332,6 +12332,38 @@ function scriptSets(ctx: Ctx): Set<string>[] {
   if (ctx.inSelf && ctx.realSets) out.push(ctx.seen, ctx.seenNoHooks, ...(ctx.selfMarks ? [ctx.selfMarks.seen, ctx.selfMarks.seenNoHooks] : []));
   return out;
 }
+// sudo's options, read once for every reader (getopt_long): a short cluster runs to the first letter that takes a value, which is the rest of the word
+// (`-uroot`, `-ua root` is -u with the value a) or the next word; a long name may be any unique prefix of the table (`--us`, `--login`), with `=value`
+// attached. An ambiguous prefix is read as no value (the next word then stays a possible command: it holds more). The value letters and names are
+// sudo's documented synopsis; this host's sudo accepts -T -U -D -C -p -h and the long user, group, host, prompt, close-from, chdir, other-user and
+// command-timeout, and prints usage for -a -c -r -t and their long names (not built in).
+const SUDO_SHORT_VALUE: Record<string, string> = { a: "auth-type", c: "login-class", C: "close-from", D: "chdir", g: "group", h: "host", p: "prompt", R: "chroot", r: "role", T: "command-timeout", t: "type", U: "other-user", u: "user" };
+const SUDO_LONG_VALUE = Object.values(SUDO_SHORT_VALUE);
+const SUDO_LONG_OTHER = ["askpass", "background", "bell", "edit", "help", "list", "login", "non-interactive", "preserve-env", "preserve-groups", "remove-timestamp", "reset-timestamp", "set-home", "shell", "stdin", "validate", "version"];
+export function sudoOpt(w: string): { kind: "none" | "next" | "attached"; name?: string } {
+  if (!w.startsWith("-") || w === "-" || w === "--") return { kind: "none" };
+  if (w.startsWith("--")) {
+    const eq = w.indexOf("=");
+    const n = w.slice(2, eq < 0 ? undefined : eq);
+    const all = [...SUDO_LONG_VALUE, ...SUDO_LONG_OTHER];
+    const hit = all.includes(n) ? [n] : all.filter((x) => x.startsWith(n));
+    const name = hit.length === 1 ? hit[0] : undefined;
+    if (!name) return { kind: "none" };
+    return SUDO_LONG_VALUE.includes(name) ? { kind: eq < 0 ? "next" : "attached", name } : { kind: "none", name };
+  }
+  for (let c = 1; c < w.length; c++) {
+    const name = SUDO_SHORT_VALUE[w[c]!];
+    if (name) return { kind: c + 1 < w.length ? "attached" : "next", name };
+  }
+  return { kind: "none" };
+}
+// The sudo option whose value is where the command is looked up (-R DIR, -D DIR): an unresolved value there is no harmless word.
+export const sudoLookupDir = (w: string): boolean => {
+  const o = sudoOpt(w);
+  return o.kind === "next" && (o.name === "chroot" || o.name === "chdir");
+};
+// Does this wrapper's option take the next word as its value? sudo through sudoOpt, the others by their lists.
+export const wrapperValueOpt = (wrapper: string, o: string): boolean => (wrapper === "sudo" ? sudoOpt(o).kind === "next" : WRAPPER_VALUE_OPTS[wrapper]!.has(o));
 function wrapperLookup(wrapper: string, o: string): boolean {
   const l = Object.hasOwn(WRAPPER_LOOKUP, wrapper) ? WRAPPER_LOOKUP[wrapper]! : undefined;
   if (!l || !o.startsWith("-") || o === "-") return false;
@@ -12351,7 +12383,7 @@ const WRAPPER_VALUE_OPTS: Record<string, Set<string>> = {
   time: new Set(["-f", "--format", "-o", "--output"]),
   nice: new Set(["-n", "--adjustment"]),
   timeout: new Set(["-s", "--signal", "-k", "--kill-after"]),
-  sudo: new Set(["-u", "--user", "-g", "--group", "-C", "--close-from", "-D", "--chdir", "-h", "--host", "-p", "--prompt", "-r", "--role", "-t", "--type", "-U", "--other-user", "-T", "--command-timeout"]),
+  sudo: new Set(), // its options are read by sudoOpt, which every reader shares (wrapperValueOpt)
   xargs: new Set(["-I", "-L", "-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars", "-d", "--delimiter", "-E", "-a", "--arg-file"]),
   stdbuf: new Set(["-i", "-o", "-e"]),
   setsid: new Set(),
@@ -14121,7 +14153,7 @@ const STAGE_PREFIX = /^(?:env|command|builtin|exec|nohup|time|nice|sudo|stdbuf|t
 // The flags of a prefix command that take a separate value: that word is not the command.
 const PREFIX_VALUE_FLAG: Record<string, { test(w: string): boolean }> = {
   nice: /^(?:-n|--adjustment)$/,
-  sudo: /^(?:-(?:(?![ughpCDRTUrt])[A-Za-z])*[ughpCDRTUrt]|--user|--group|--host|--prompt|--chdir|--close-from)$/,
+  sudo: { test: (w: string): boolean => sudoOpt(w).kind === "next" },
   env: ENV_STAGE_VALUE_OPT,
   exec: /^-a$/,
   timeout: /^(?:-s|-k|--signal|--kill-after)$/,
@@ -14597,8 +14629,8 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
         h++;
         while (h < words.length && (words[h]!.t.startsWith("-") || ASSIGN.test(words[h]!.t))) {
           const flag = words[h]!.t;
-          // env -P DIR: an unresolved DIR is where the command is looked up, read like an unresolved command word.
-          h += takes && takes.test(flag) && !(pre === "env" && /P$/.test(flag) && (words[h + 1]?.sub || words[h + 1]?.v)) ? 2 : 1;
+          // env -P DIR and sudo -R / -D DIR: an unresolved DIR is where the command is looked up, read like an unresolved command word.
+          h += takes && takes.test(flag) && !((pre === "env" ? /P$/.test(flag) : pre === "sudo" && sudoLookupDir(flag)) && (words[h + 1]?.sub || words[h + 1]?.v)) ? 2 : 1;
         }
         if (timed && h < words.length && /^[0-9.]+[smhd]?$/.test(words[h]!.t)) h++;
       } else break;
@@ -16626,7 +16658,7 @@ function unwrapSink(w0: string[], once = false): { words: string[]; xargs: boole
     } else if (n === "sudo" || n === "doas") {
       layer = true;
       i++;
-      while (i < w.length && w[i]!.startsWith("-")) i += /^-(?:(?![ughpCDRTU])[A-Za-z])*[ughpCDRTU]$/.test(w[i]!) ? 2 : 1;
+      while (i < w.length && w[i]!.startsWith("-")) i += (n === "sudo" ? sudoOpt(w[i]!).kind === "next" : /^-(?:(?![ughpCDRTU])[A-Za-z])*[ughpCDRTU]$/.test(w[i]!)) ? 2 : 1;
     } else if (n === "xargs") {
       xargs = true;
       layer = true;
@@ -17452,7 +17484,7 @@ function dispatchText(ctx: Ctx, cmd: string): void {
           continue;
         }
         if (wrapperLookup(cur, w)) look = true;
-        else if (Object.hasOwn(WRAPPER_VALUE_OPTS, cur) && WRAPPER_VALUE_OPTS[cur]!.has(w)) o++;
+        else if (Object.hasOwn(WRAPPER_VALUE_OPTS, cur) && wrapperValueOpt(cur, w)) o++;
       }
       const run = () => dispatch(ctx, inner.map((a) => reQuote(ctx, a)).join(" "));
       if (look) underLookup(ctx, run);
