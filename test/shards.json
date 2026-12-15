@@ -338,6 +338,7 @@
   "test/targets/run.test.ts",
   "test/install-closure-param.test.ts",
   "test/reviewer-key.test.ts",
-  "test/setup.test.ts"
+  "test/setup.test.ts",
+  "test/deploy.test.ts"
  ]
 }
