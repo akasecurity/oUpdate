@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import type { Exec, ExecResult } from "../../src/apply/exec.ts";
 import { parseHostCommand, sweepReadMain } from "../../src/host/cli.ts";
 import { parseSweepList, recordName, recordText, readSweep, sweepTurn, turnFor } from "../../src/apply/tailscale-sweep.ts";
-import { recordStatus, sshArgv, sweepReadLines, validHostName, validStateDir, validVersion } from "../../src/apply/tailscale-sweep-read.ts";
+import { MAX_HOSTS, shown, recordStatus, sshArgv, sweepReadLines, validHostName, validStateDir, validVersion } from "../../src/apply/tailscale-sweep-read.ts";
 
 const V = "1.80.2";
 const STATE = "/var/oupdate";
@@ -162,5 +162,90 @@ describe("oupdate host --sweep-read", () => {
     expect(bad.calls.length).toBe(0);
     expect(out.length).toBe(1);
     expect(calls.length).toBe(2);
+  });
+});
+
+describe("OUP-576 minors", () => {
+  test("more than 64 hosts is refused before anything runs; 64 is read", async () => {
+    const names = Array.from({ length: 65 }, (_, i) => `h${i}`);
+    const a = fake({});
+    await expect(sweepReadLines(a.exec, names, STATE, V)).rejects.toThrow(/at most 64 hosts/);
+    expect(a.calls.length).toBe(0);
+    const b = fake({});
+    await sweepReadLines(b.exec, names.slice(0, 64), STATE, V);
+    expect(b.calls.length).toBe(64);
+    expect(MAX_HOSTS).toBe(64);
+    const c = fake({});
+    await sweepReadLines(c.exec, [...names.slice(0, 64), "h0"], STATE, V);
+    expect(c.calls.length).toBe(64);
+  });
+  test("an address in hex, octal-looking or short form is not a host name; a name with those digits and a letter label is", () => {
+    for (const h of ["0x7f.1", "0x7f000001", "0X7F.0.0.1", "0x.1", "1.0x2", "127.1", "0177.0.0.1", "2130706433", "host.0x7f", "host.0x", "0X7F", "0X7F.1"]) expect(validHostName(h), h).toBe(false);
+    for (const h of ["0x7f.example", "host.0x7f.example", "a0x7f", "x1.2.example"]) expect(validHostName(h), h).toBe(true);
+  });
+  test("a name of digits and hyphens only is not a host name (it needs a letter)", () => {
+    for (const h of ["1-2", "0-0", "9-9-9", "1--2", "10-1"]) expect(validHostName(h), h).toBe(false);
+  });
+  test("a host named twice in another letter case is read once, at its first spelling; the cap counts it once", async () => {
+    const { exec, calls } = fake({ "host-a": res({ out: rec("host-a") }) });
+    expect(await sweepReadLines(exec, ["host-a", "HOST-A", "Host-A"], STATE, V)).toEqual([`host-a ${V}`]);
+    expect(calls.length).toBe(1);
+    const names = Array.from({ length: 64 }, (_, i) => `h${i}`);
+    const c = fake({});
+    await sweepReadLines(c.exec, [...names, "H0"], STATE, V);
+    expect(c.calls.length).toBe(64);
+  });
+  test("a name shown in a message has DEL, C1 controls and the line separators written out", () => {
+    expect(shown("a\x7fb\x85c\u2028d\u2029e\x9f")).toBe('"a\\u007fb\\u0085c\\u2028d\\u2029e\\u009f"');
+    expect(shown("plain")).toBe('"plain"');
+  });
+  test("a host named twice is read once and printed once, at its first place", async () => {
+    const { exec, calls } = fake({ "host-a": res({ out: rec("host-a") }), "host-b": res({ out: rec("host-b", "failed") }) });
+    const lines = await sweepReadLines(exec, ["host-a", "host-b", "host-a"], STATE, V);
+    expect(lines).toEqual([`host-a ${V}`, `host-b ${V} failed`]);
+    expect(calls.length).toBe(2);
+  });
+  test("a refused host name is named with the rule on stderr, exit 2, nothing run (underscore and digit-only names are the live cases)", async () => {
+    for (const h of ["host_a", "12345", "0x7f.1"]) {
+      const { exec, calls } = fake({});
+      const c = parseHostCommand(["--sweep-read", "--hosts", `host-a,${h}`, "--state", STATE, V]);
+      if (c.mode !== "sweep-read") throw new Error("mode");
+      const errs: string[] = [];
+      const orig = console.error;
+      console.error = (m: string) => void errs.push(String(m));
+      try {
+        expect(await sweepReadMain(c, { exec }), h).toBe(2);
+      } finally {
+        console.error = orig;
+      }
+      expect(calls.length, h).toBe(0);
+      expect(errs.join("\n"), h).toContain(JSON.stringify(h));
+      expect(errs.join("\n"), h).toMatch(/no underscore.*not numeric/);
+    }
+  });
+  test("the 253-character total limit: 253 of valid labels passes, 254 does not", () => {
+    const l = "a".repeat(63);
+    const n253 = `${l}.${l}.${l}.${"a".repeat(61)}`;
+    expect(n253.length).toBe(253);
+    expect(validHostName(n253)).toBe(true);
+    expect(validHostName(`${n253}a`)).toBe(false);
+  });
+  test("a record cut at the byte cap gives no line even with rc 0 and a whole-looking text", async () => {
+    const { exec } = fake({ "host-a": res({ out: rec("host-a"), truncated: true }) });
+    expect(await sweepReadLines(exec, ["host-a"], STATE, V)).toEqual([]);
+  });
+  test("through the CLI: an empty entry in --hosts exits 2 with nothing run", async () => {
+    for (const hosts of ["host-a,,host-b", "host-a,", ",host-a"]) {
+      const { exec, calls } = fake({});
+      const c = parseHostCommand(["--sweep-read", "--hosts", hosts, "--state", STATE, V]);
+      if (c.mode !== "sweep-read") throw new Error("mode");
+      const out: string[] = [];
+      expect(await sweepReadMain(c, { exec, out: (l) => out.push(l) }), hosts).toBe(2);
+      expect(calls.length + out.length, hosts).toBe(0);
+    }
+  });
+  test("a record of the asked host but another release gives no line, and a failed one of another release does not hide a verified one", async () => {
+    const { exec } = fake({ "host-a": res({ out: rec("host-a", "failed", "1.78.0") }), "host-b": res({ out: rec("host-b", "verified", "1.78.0") }) });
+    expect(await sweepReadLines(exec, ["host-a", "host-b"], STATE, V)).toEqual([]);
   });
 });
