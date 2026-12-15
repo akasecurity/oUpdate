@@ -11,7 +11,50 @@ const rel = (v: string, body: string) =>
 const held = (body: string) => prepass("npm", rel("1.0.0", body), rel("1.0.1", body)).hard.some((s) => s.kind === "install-script");
 const D = `decodeURIComponent("..%2Fdocs%2Fevil.js")`;
 
+const chain = (n: number, call: string): string => `function g0(n) { return require(n); }\n${Array.from({ length: n }, (_, i) => `function g${i + 1}(m${i}) { return g${i}(m${i}); }\n`).join("")}g${n}(${call});\n`;
+// A diamond: every level calls the one below it twice, so the unmemoized read grows as 2^levels.
+const diamond = (n: number, call: string): string => `function g0(n) { return require(n); }\n${Array.from({ length: n }, (_, i) => `function g${i + 1}(m${i}) { g${i}(m${i}); g${i}(m${i}); }\n`).join("")}g${n}(${call});\n`;
+
 const HELD: [string, string][] = [
+  // A value that names a parameter is read through that parameter's own calls.
+  ["a parameter in an array receiver of a callback", `function f(p) { [p].forEach((n) => require(n)); }\nf(${D});\n`],
+  ["a parameter as the value of Promise.resolve", `function f(p) { Promise.resolve(p).then((s) => require(s)); }\nf(${D});\n`],
+  ["a template of a parameter in a promise (the nx shim) called with a decoded path", `function f(pluginName) { return Promise.resolve(\`\${pluginName}\`).then(s => require(s)); }\nf(${D});\n`],
+  ["a parameter forwarded two wrappers into a callback receiver", `function f(p) { [p].forEach((n) => require(n)); }\nfunction g(q) { f(q); }\ng(${D});\n`],
+  ["a parameter in the argument of Array.from", `function f(p) { Array.from(p).forEach((n) => require(n)); }\nf(${D});\n`],
+  ["an array literal in the argument of Array.from", `Array.from([${D}]).forEach((n) => require(n));\n`],
+  ["a wrapper chain 4,000 deep (held without a scanner fault)", chain(4000, D)],
+  ["a wrapper chain 63 deep", chain(63, D)],
+  ["a wrapper chain 64 deep", chain(64, D)],
+  ["a wrapper chain 65 deep", chain(65, D)],
+  // The depth cap is 64 names: a literal chain past it is held (over-hold), up to it is read to its end and released.
+  ["a literal at the foot of a wrapper chain 64 deep (past the cap)", chain(64, '"./a.js"')],
+  // The other words of the receiver element are read with the parameter taken for a literal; a word inside a quoted string is no name.
+  ["a parameter plus a decoded path in a receiver element", `function f(p) { [p + ${D}].forEach((n) => require(n)); }\nf("./");\n`],
+  ["a parameter in a template with a decoded path in a promise", `function f(p) { Promise.resolve(\`\${p}\${${D}}\`).then((s) => require(s)); }\nf("./");\n`],
+  ["a parameter or a decoded path in a receiver element", `function f(p) { [p || ${D}].forEach((n) => require(n)); }\nf("./a.js");\n`],
+  ["a callback parameter named like the end of the decoded string", `[${D}].forEach((js) => require(js));\n`],
+  // A name bound by a value in scope is read by that value, not by an unrelated function's parameter of the same name.
+  ["a const holding a decoded path beside a function parameter of the same name", `function u(p) { return p; }\nu("./a.js");\nconst p = ${D};\n[p].forEach((n) => require(n));\n`],
+  // A name a loop or a destructuring binds has a value here (the plain load path's `bound` guard): it is read by that value, not by the same-named parameter of an unrelated function. Fails on: the `bound` guard of iterVal.
+  ["a for-of variable over a decoded path beside a function parameter of the same name", `function u(p) { return p; }\nu("./a.js");\nfor (const p of [${D}]) { [p].forEach((n) => require(n)); }\n`],
+  ["an object-destructured const beside a function parameter of the same name", `function u(p) { return p; }\nu("./a.js");\nconst { p } = process.env;\n[p].forEach((n) => require(n));\n`],
+  ["an array-destructured const holding a decoded path beside a function parameter of the same name", `function u(p) { return p; }\nu("./a.js");\nconst [p] = [${D}];\n[p].forEach((n) => require(n));\n`],
+  ["a var holding a decoded path beside a function parameter of the same name", `function u(p) { return p; }\nu("./a.js");\nvar p = ${D};\nPromise.resolve(p).then((s) => require(s));\n`],
+  // A callback given to an array or promise method reads the values of the receiver.
+  ["a forEach callback over an array holding a decoded path", `[${D}].forEach((n) => require(n));\n`],
+  ["a map callback function over an array holding a decoded path", `[${D}].map(function (n) { return require(n); });\n`],
+  ["a callback over an array with one decoded path among literals", `["./a.js", ${D}].forEach((n) => require(n));\n`],
+  ["a single-name arrow callback over an array holding a decoded path", `[${D}].some(n => require(n));\n`],
+  ["a reduce callback reading the element at its second place", `[${D}].reduce((acc, n) => require(n), 0);\n`],
+  ...["filter", "every", "find", "flatMap"].map((m): [string, string] => [`a ${m} callback over an array holding a decoded path`, `[${D}].${m}((n) => require(n));\n`]),
+  ["a then callback of Promise.resolve of a decoded path", `Promise.resolve(${D}).then((s) => require(s));\n`],
+  ["a forEach callback over a Set of a decoded path", `new Set([${D}]).forEach((n) => require(n));\n`],
+  // OUP-516: a wrapper that forwards its own parameter to the loader is read through its own calls (a value two calls away holds).
+  ["a wrapper forwarding its parameter", `function g(n) { return require(n); }\nfunction h(m) { return g(m); }\nh(${D});\n`],
+  ["an arrow wrapper forwarding its parameter", `const g = (n) => require(n);\nconst h = (m) => g(m);\nh(${D});\n`],
+  ["two wrappers deep", `function g(n) { return require(n); }\nfunction h(m) { return g(m); }\nfunction k(q) { return h(q); }\nk(${D});\n`],
+  ["a method wrapper forwarding its parameter", `function g(n) { return require(n); }\nconst o = { h(m) { g(m); } };\no.h(${D});\n`],
   ["a function parameter", `function g(n) { return require(n); }\ng(${D});\n`],
   ["an arrow parameter", `const g = (n) => require(n);\ng(${D});\n`],
   ["a single-name arrow parameter", `const g = n => require(n);\ng(${D});\n`],
@@ -52,9 +95,23 @@ const HELD: [string, string][] = [
   ["the __esModule marker inside a with block", `function g(n) { return require(n); }\nexports.h = g;\nconst o = { Object: { defineProperty(e) { e.h(${D}); } } };\nwith (o) { Object.defineProperty(exports, \"__esModule\", { value: true }); }\n`],
 ];
 const RELEASED: [string, string][] = [
+  ["a literal at the foot of a wrapper chain 63 deep", chain(63, '"./a.js"')],
+  ["a parameter plus a literal in a receiver element, called with a literal", `function f(p) { [p + "x"].forEach((n) => require(n)); }\nf("./a.js");\n`],
+  ["a word inside a quoted string that is a parameter's name is no name", `function f(p) { [p + "p"].forEach((n) => require(n)); }\nf("./a.js");\n`],
+  ["a word inside a single-quoted string that is a parameter's name is no name", `function f(p) { [p + 'p'].forEach((n) => require(n)); }\nf("./a.js");\n`],
+  ["a parameter in an array receiver of a callback, called with a literal", `function f(p) { [p].forEach((n) => require(n)); }\nf("./a.js");\n`],
+  ["a parameter forwarded two wrappers into a callback receiver, called with a literal", `function f(p) { [p].forEach((n) => require(n)); }\nfunction g(q) { f(q); }\ng("./a.js");\n`],
+  ["two wrappers calling each other, a literal at the outside call", `function g(n) { return require(n); }\nfunction h(m) { g(m); k(m); }\nfunction k(q) { h(q); }\nh("./a.js");\n`],
+  ["a three-function cycle over a wrapper, a literal at the outside call", `function g(n) { return require(n); }\nfunction p(x) { g(x); q(x); }\nfunction q(y) { r(y); }\nfunction r(z) { p(z); }\nq("./a.js");\n`],
+  ["a 22-level diamond of wrappers called with a literal (read once per name)", diamond(22, '"./a.js"')],
+  ["a callback over an array of literals", `["./a.js", "./a.js"].forEach((n) => require(n));\n`],
+  ["a then callback of Promise.resolve of a literal", `Promise.resolve("./a.js").then((s) => require(s));\n`],
+  ["a reduce callback whose accumulator is loaded", `[${D}].reduce((acc, n) => require(acc), 0);\n`],
+  ["a wrapper called with a literal", `function g(n) { return require(n); }\nfunction h(m) { return g(m); }\nh("./a.js");\n`],
+  ["a chain of wrappers, a literal at the only outside call", `function g(n) { return require(n); }\nfunction h(m) { return g(m); }\nfunction k(q) { return h(q); }\nk("./a.js");\n`],
+  ["a wrapper that is never called", `function g(n) { return require(n); }\nfunction h(m) { return g(m); }\n`],
   ["an exported helper with no call here", `exports.g = function (n) { return require(n); };\n`],
   ["a template of a parameter in a promise (the nx shim)", `function f(pluginName) { return Promise.resolve(\`\${pluginName}\`).then(s => require(s)); }\nf("x");\n`],
-  ["a value two calls away (one level is read)", `function g(n) { return require(n); }\nfunction h(m) { return g(m); }\nh(${D});\n`],
   ["a literal at the only call site", `function g(n) { return require(n); }\ng("./a.js");\n`],
   ["a catch binding with no throw here", `try { foo(); } catch (n) { require(n); }\n`],
   ["a callback parameter", `[1].forEach((n) => require(n));\n`],
