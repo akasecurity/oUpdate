@@ -365,7 +365,7 @@ describe("a lookup covers the whole command it looks up", () => {
     expect(signal({ bin: { tool: "bin/cli" }, scripts: { postinstall: "node hook.js" } }, { "hook.js": `require("child_process").execSync(${JSON.stringify(cmd)});\n` })).toBe(0);
   });
   const evil = 'require("child_process").spawnSync("node", ["./docs/evil.js"]);\n';
-  test.each(["sudo -k tool", "sudo --reset-timestamp tool", "sudo -uwill tool", "sudo -p -l tool"])("%j runs the command: the bin is read", (cmd) => {
+  test.each(["sudo -k tool", "sudo --reset-timestamp tool", "sudo -uwill tool", "sudo -p -l tool", "sudo -cl tool", "sudo -al tool"])("%j runs the command: the bin is read", (cmd) => {
     expect(reaches({ bin: { tool: "bin/x.js" }, scripts: { postinstall: cmd } }, { "bin/x.js": evil })).toBe(true);
     expect(reaches({ bin: { tool: "bin/x.js" }, scripts: { postinstall: "node hook.js" } }, { "bin/x.js": evil, "hook.js": `require("child_process").execSync(${JSON.stringify(cmd)});\n` })).toBe(true);
   });

@@ -518,3 +518,168 @@ describe("sudo's options are read from one table, by every reader", () => {
     expect(held('sudo -k node -e "$x" | cat')).toEqual(held('sudo -k node -e "$x"'));
   });
 });
+
+describe("OUP-578: env --unset, the directory env -P looks the command up in, sudo's one table in the shell reader, attached sudo directory values", () => {
+  // BSD env reads --unset and --un as no-value options (`env --unset sh -c ...` runs sh), GNU env takes NAME after --unset: the word after it is skipped only when
+  // it is not a shell, an interpreter or a wrapper word, so the line holds under both readings.
+  // Fails on: the long unset value skip in the stage reader's prefix loop, which skipped sh and released the line.
+  test.each([
+    `env --unset sh -c 'node -e "$x"'`,
+    `env --un sh -c 'node -e "$x"'`,
+    `nohup env --unset sh -c 'node -e "$x"'`,
+    `env --unset FOO node -e "$x"`,
+    `env --unset=FOO sh -c 'node -e "$x"'`,
+  ])("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  test.each([`env --unset FOO echo "$a" | cat`, `env --un FOO echo "$a" | cat`])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+  // env -P DIR runs the command found in DIR (`env -P d cat README.md` runs d/cat; the value may also be attached: -Pd, -iPd): a value that is relative, attached
+  // or unresolved is a directory of the package or of the shell, so the command is read like an unresolved word, piped and unpiped alike.
+  // Fails on: the -P value handling of the unpiped command index and of the taint walk, which read cat as the command.
+  const pLines = ['env -P"$x" cat README.md', 'env -iP"$x" cat README.md', "env -Pd cat README.md", "env -iPd cat README.md", "env -P d cat README.md", "env -P bin cat README.md", "env -P ./bin cat README.md", "env -P node_modules/.bin cat README.md", "env -P . cat README.md", 'env -P "$x" cat README.md'];
+  test.each(pLines.flatMap((l) => [l, `nohup ${l}`, `sudo ${l}`]))("%s holds, piped too", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  test.each(["env -P /usr/bin cat README.md", "env -iP /usr/bin cat README.md", "env -P/usr/bin cat README.md"])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+    expect(held(`${line} | cat`)).toEqual([]);
+  });
+  // The shell reader (shell-classes.ts) read sudo's options from a list of its own: `sudo -Hu root sh -c "$x"` skipped no value, read root as the command.
+  // Fails on: WRAP.sudo in shell-classes.ts.
+  test.each(["-Hu root", "-Eu root", "-nHu root", "--us root", "--prompt p", "--chroot /r", "--close-from 5", "--command-timeout 5", "--gro g", "-a bsd", "-c cls", "--role r"].map((o) => `sudo ${o} sh -c "$x"`))("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  // An attached sudo directory value is as unresolved as a separate one: `sudo -R"$x" echo ok` looks echo up under $x.
+  // Fails on: sudoLookupDir, which read only the next word.
+  test.each(['sudo -R"$x" echo ok', 'sudo --chroot="$x" echo ok', "sudo --chdir=$x echo ok", 'sudo -D"$(pwd)" echo ok'])("%s holds, piped too", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  // The value options C and the cluster with several prefix letters before the value letter: a lone -C and `-ivC` take the next word.
+  // Fails on: dropping C from the value class, or the star of the prefix letters, in ENV_STAGE_VALUE_OPT.
+  test.each([`sudo -u root env -C '$x' sh -c 'node -e "$y"'`, `env -ivC $x $y`, `env -C /tmp env -S 'node -e "$x"'`, `env -ivC /tmp env -S 'node -e "$x"'`])("%s", (line) => {
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  // env --unset WORD, WORD a shell, an interpreter or a wrapper: BSD env runs WORD and GNU env unsets it and runs what follows. Each reading runs a command with the
+  // expansion, so the line holds piped and unpiped alike. `--u` takes its value on BSD too (one reading). A plain NAME or a harmless command is released.
+  // Fails on: the second (GNU) reading shellStages adds for the stage; the SINK_WORD or WRAP_BINS half of envUnsetNamesCommand; the `--un` minimum.
+  test.each([
+    'env --u sh node -e "$x"',
+    'env --un sh node -e "$x"',
+    'env --unset sh node -e "$x"',
+    `env --unset node sh -c 'node -e "$x"'`,
+    'env --unset nohup node -e "$x"',
+    'env --unset \\sh node -e "$x"',
+    'nohup sudo -B env --un sh -C/tmp -u. node -e "$x"',
+  ])("%s holds, piped too", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`).length).toBeGreaterThan(0);
+  });
+  // Only the BSD reading holds these: GNU env unsets the word and runs what follows, which is harmless alone (`echo "$x"`, `5 node -e ...` names no command) but is run by the
+  // wrapper or interpreter word when BSD env runs it. Fails on: dropping the WRAP_BINS half (timeout, nice), the SINK_WORD half (node).
+  test.each(['env --unset timeout 5 node -e "$x"', 'env --unset nice -n 5 node -e "$x"', 'env --unset node echo "$x"'])("%s holds, piped too", (line) => {
+    expect(held(`${line} | cat`).length).toBeGreaterThan(0);
+  });
+  // `--u` takes its value on BSD env too (a single reading), so the word after it is only a name: no command runs. Fails on: the --un minimum of envUnsetNamesCommand.
+  test.each(['env --u node echo "$x"'])("%s is released, piped", (line) => {
+    expect(held(`${line} | cat`)).toEqual([]);
+  });
+  test.each(["env --unset FOO cat README.md", "env --unset sh cat README.md"])("%s is released, piped too", (line) => {
+    expect(held(line)).toEqual([]);
+    expect(held(`${line} | cat`)).toEqual([]);
+  });
+  // sudo's -c and -a take a value, so `-cl` is -c with the value l (not the list option): the command after it runs.
+  // Fails on: the sudo value letters of WRAPPER_LOOKUP (the old list had no a and no c).
+  test.each(['sudo -cl node -e "$x"', 'sudo -al node -e "$x"'])("%s holds, piped too", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`).length).toBeGreaterThan(0);
+  });
+});
+
+describe("OUP-578: env --unset in the shell reader, any prefix, read as GNU env and as BSD env", () => {
+  // The shell reader read the exact word --unset only, and only as GNU env does. GNU takes NAME for --u, --un, --uns, --unse and --unset; BSD takes none for all but --u.
+  // Fails on: the ENV_UNSET prefix pattern (--un ... --unse), the bsdUnsetStages reading (--unset timeout 5 ...), the --un minimum of ENV_UNSET_BSD_NONE (--u takes its value on both).
+  test.each([
+    'env --un sh sh -c "$x"',
+    'env --un FOO sh -c "$x"',
+    'env --unset timeout 5 sh -c "$x"',
+    'env --unse /bin/sh sh -c "$x"',
+    'env --uns sh sh -c "$x"',
+    'env --un \\sh sh -c "$x"',
+    'env --un python3 sh -c "$x"',
+    'env --u sh sh -c "$x"',
+    'env --unset sh sh -c "$x"',
+    'env --un node -e "$x"',
+  ])("%s holds, piped too", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`).length).toBeGreaterThan(0);
+  });
+  test.each(["env --un FOO cat README.md", "env --un sh cat README.md"])("%s is released, piped too", (line) => {
+    expect(held(line)).toEqual([]);
+    expect(held(`${line} | cat`)).toEqual([]);
+  });
+  // `--u` takes its value on BSD env too, so the word after it is a name and not the command (the unpiped reader holds more, which is not read here).
+  // Fails on: the --un minimum of ENV_UNSET_BSD_NONE.
+  test.each(['env --u timeout 5 sh -c "$x"', 'env --u sh echo "$x"'])("%s is released, piped", (line) => {
+    expect(held(`${line} | cat`)).toEqual([]);
+  });
+  // BSD reads `--un` as `-i -u n`, so what follows is an ordinary option run (`-u FOO sh -c ...` runs sh), and the GNU reading takes `-u` as the name and runs FOO; an expansion after the
+  // option is a command word BSD runs. Every --un-or-longer option gets both stages, whatever the next word is. Fails on: the BSD stage being added only for some next words.
+  test.each([
+    'env --un -u FOO sh -c "$x"',
+    'env --uns -u FOO bash -c "$x"',
+    'env --unse -u FOO timeout 5 sh -c "$x"',
+    'env --un -u FOO -u BAR sh -c "$x"',
+    '/usr/bin/env --un -u PATH sh -c "$x"',
+    'env --unset -u FOO sh -c "$x"',
+    'env --un "$x" cat README.md',
+    'env --uns "$x" cat README.md',
+    'env --unse "$x" cat README.md',
+    'env --unset "$x" cat README.md',
+    "env --un $x",
+    "env --un sh$x -c 1",
+    "env -i --un \"$x\" cat README.md",
+    'sudo env --un "$x" cat README.md',
+    'echo a | env --un -u FOO sh -c "$x"',
+  ])("%s holds, piped too", (line) => {
+    expect(held(`${line} | cat`).length).toBeGreaterThan(0);
+  });
+  // A second --un-or-longer behind an option that takes a value is dropped too: left in, the GNU reading lets it take the next word (`"$x"` or `timeout`) as its NAME.
+  // Fails on: dropping the first such word only.
+  const longLine = `env ${"-u A --un ".repeat(1000)}sh -c "$x"`;
+  test.each([
+    'env --unse -i --un "$x" cat README.md',
+    'env --unset -i --un timeout 5 sh -c "$x"',
+    'env --un -u A --un timeout 5 sh -c "$x"',
+    'env --un -u A --un "$x" cat README.md',
+    'sudo env --unset -i --un "$x" cat README.md',
+    'echo a | env --un -u A --un "$x" cat README.md',
+    'env --un -u A --un "$x"',
+    'env --un -i --un "$x" cat README.md',
+    'env --un - --unse "$x" cat README.md',
+    'env "--un" - --unse "$x" cat README.md',
+    "env '--un' -u A '--un' \"$x\" cat README.md",
+    longLine,
+  ])("%s holds, piped", (line) => {
+    expect(held(`${line} | cat`).length).toBeGreaterThan(0);
+  });
+  // An option of BSD env that takes a value keeps the word after it, even when that word is a --un-or-longer spelling: `-u --un` unsets a name called --un, and the word after it is the
+  // command. Fails on: dropping every --un* word, and on the value flag of the walk (-u, --u).
+  test.each([
+    'env --un -u --unset timeout 5 sh -c "$x"',
+    'env --un -u --un "$x" cat README.md',
+    'sudo env --un -u --un "$x" cat README.md',
+    'echo a | env --un -u --un "$x" cat README.md',
+    'env --u --un --un timeout 5 sh -c "$x"',
+    'env --u --unset --un "$x" cat README.md',
+    'env --un --u --uns timeout 5 sh -c "$x"',
+    'env -i -u --un --un "$x" cat README.md',
+  ])("%s holds, piped", (line) => {
+    expect(held(`${line} | cat`).length).toBeGreaterThan(0);
+  });
+});
