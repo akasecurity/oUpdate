@@ -134,10 +134,31 @@ describe("report", () => {
     // Fails on: the pin value match in the pin adapter (pin.ts): a pin not read, or a dry run that stages.
     const w = world({ dryRun: true });
     const r = await w.go();
-    expect(r.rows).toEqual(["pins.json: 0 current; example-ext 0.48.0 -> 0.49.0 behind (dry run)"]);
+    expect(r.rows).toEqual(["pins.json: 0 current; example-ext 0.48.0 -> 0.49.0 behind (dry run); would write bundle of example-ext@0.48.0"]);
     expect(r.seen).toEqual([{ kind: "pi-package", name: "pins.json:example-ext", from: "0.48.0", to: "0.49.0" }]);
     expect(w.writes).toEqual([]);
     expect(w.calls.filter((c) => /^(npm (install|ci)|mv|mkdir|rm)/.test(c))).toEqual([]);
+  });
+
+  test("a dry run says what the real run does with a pin's current version: would write its bundle, or the bundle is present; it writes nothing", async () => {
+    // Fails on: prepare in the pin adapter (pin.ts), which says nothing in a dry run, so a current pin with no bundle left the pi pins section empty.
+    const none = world({ dryRun: true, latest: "0.48.0" });
+    const r = await none.go();
+    expect(r.rows).toEqual(["pins.json: 1 current; would write bundle of example-ext@0.48.0"]);
+    expect(none.writes).toEqual([]);
+    expect(none.calls.filter((c) => /^(npm (install|ci)|mv|mkdir|rm)/.test(c))).toEqual([]);
+    const has = world({ dryRun: true, latest: "0.48.0", bundles: ["0.48.0"] });
+    expect((await has.go()).rows).toEqual(["pins.json: 1 current; example-ext@0.48.0 bundle present"]);
+    expect(has.writes).toEqual([]);
+    // Only the version in use counts: a bundle of another version is no bundle of this pin.
+    expect((await world({ dryRun: true, latest: "0.48.0", bundles: ["0.49.0"] }).go()).rows).toEqual(["pins.json: 1 current; would write bundle of example-ext@0.48.0"]);
+  });
+
+  test("a dry run with review off, or a pin that is unknown, says nothing about a bundle: the real run writes none", async () => {
+    // Fails on: the review and bad-pin conditions around the dry-run bundle rows in prepare (pin.ts).
+    expect((await world({ dryRun: true, latest: "0.48.0", review: false }).go()).rows.join(" ")).not.toContain("bundle");
+    const bad = await world({ text: pinFile("npm:example-ext@^0.48.0"), dryRun: true }).go();
+    expect(bad.rows.join(" ")).not.toContain("bundle");
   });
 
   test("a value that is not exactly npm:<name>@x.y.z, a missing key and a name that differs from the configured one are unknown", async () => {

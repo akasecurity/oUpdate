@@ -312,7 +312,16 @@ export function pinAdapter(cfg: PiPinConfig, o: { npm: string; registry: string;
         }
       }
       const screen = (p: PinItem): Screen | undefined => (p.bad ? { unknown: p.bad } : undefined);
-      return { screen };
+      // A dry run of a lane that reviews says what the real run does with each pin's current version: write its bundle, or find it there. Nothing is written.
+      const trailing: string[] = [];
+      if (env.dryRun && o.review) {
+        for (const p of items) {
+          if (p.bad) continue;
+          const has = (await env.readText(join(bundleDir(p.id, p.version), "tree.sha256")).catch(() => undefined)) !== undefined;
+          trailing.push(has ? `${p.id}@${p.version} bundle present` : `would write bundle of ${p.id}@${p.version}`);
+        }
+      }
+      return { screen, trailing };
     },
     async latest(p, _ctx, h) {
       const l = await registryLatest(h, [o.npm], p.id, p.version, o.registry);
