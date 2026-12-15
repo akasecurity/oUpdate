@@ -8526,18 +8526,22 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean; exp?: 
   const KEY4 = new RegExp(String.raw`[{,]\s*(?:(${NAME})\s*:\s*)?$`, "u");
   const heldArg = (x: string | undefined): boolean => {
     if (x === undefined) return false;
-    if (/^[A-Za-z_$][\w$]*$/.test(x) && !lostPattern && !inits.has(x) && !bound.has(x)) return false;
+    if (/^[A-Za-z_$][\w$]*$/.test(x) && !lostPattern && !inits.has(x) && !bound.has(x)) return paramHeld(x); // a wrapper forwarding its own parameter: read through the calls of the wrapper
     const s0 = spent;
     const r = !ok(x, 0);
     xs4 += spent - s0;
     spent = s0;
     return r;
   };
+  let paramDepth = 0;
   const paramHeld = (n: string): boolean => {
     const memo = paramMemo.get(n);
     if (memo !== undefined) return memo;
+    if (paramDepth >= 64) return true; // a chain of wrappers this deep is held, not read to its end
     paramMemo.set(n, false);
+    paramDepth++;
     const r = paramRead(n);
+    paramDepth--;
     paramMemo.set(n, r);
     return r;
   };
@@ -8794,7 +8798,39 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean; exp?: 
         }
       }
       void end;
-      return !(o >= 0 && B[o] === "(" && /[\w$)\]]/.test(B[skipBack(o) - 1] ?? ""));
+      if (!(o >= 0 && B[o] === "(" && /[\w$)\]]/.test(B[skipBack(o) - 1] ?? ""))) return true;
+      return iterHeld(o, pos);
+    };
+    // A callback given to an array or promise method reads the values of the receiver: `[x].forEach((n) => require(n))` loads x. Held when the receiver is an array literal,
+    // `Promise.resolve(x)`, `new Set(x)` or `Array.from(x)` whose element or argument is a value a load would hold; the callback is the first argument, and a reduce callback reads its element at the second place.
+    // A value that names a parameter is read through that parameter's own calls, and its other words are read as they are with the parameter taken for a literal: `function f(p) { Promise.resolve(`${p}`).then((s) => require(s)) } f("x")`
+    // is released, f(<dynamic>) holds, and `[p + <dynamic>]` holds whatever f is called with. A name bound by a value here (an init, a binding) is read by that value, as the load of a bare name reads it, and a word inside a quoted string is no name.
+    const iterVal = (x: string): boolean => {
+      const named = new Set<string>();
+      const masked = x.replace(/(["'])(?:\\.|(?!\1)[^\\])*\1|(?<![\w$.])[A-Za-z_$][\w$]*/g, (m) => {
+        if (!(params.has(m) || otherNew.has(m)) || inits.has(m) || bound.has(m)) return m;
+        named.add(m);
+        return '""';
+      });
+      return [...named].some((q) => paramHeld(q)) || heldArg(masked);
+    };
+    const iterHeld = (open: number, pos: number): boolean => {
+      const m = /\.\s*(forEach|map|filter|some|every|find|flatMap|reduce|then)\s*$/.exec(B.slice(skipBack(open) > 30 ? skipBack(open) - 30 : 0, skipBack(open)));
+      if (!m) return false;
+      if (pos !== (m[1]!.startsWith("reduce") ? 1 : 0)) return false;
+      const dot = skipBack(open) - m[0].length;
+      const e = skipBack(dot);
+      if (B[e - 1] === "]") {
+        const k = openBack(e - 1);
+        return k >= 0 && elems(text.slice(k, e)).some((x) => iterVal(x.trim()));
+      }
+      if (B[e - 1] === ")") {
+        const k = openBack(e - 1);
+        if (k < 0 || !/(?<![\w$.])(?:Promise\s*\.\s*resolve|new\s+Set|Array\s*\.\s*from)\s*$/.test(B.slice(k > 30 ? k - 30 : 0, k))) return false;
+        const a = list(text.slice(k + 1, e - 1))[0] ?? "";
+        return iterVal(a.trim());
+      }
+      return false;
     };
     // Parameter lists: the (...) before an arrow or a body, by the names they bind.
     if (binders4 === undefined) {
