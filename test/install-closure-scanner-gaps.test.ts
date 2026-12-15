@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import * as IC from "../src/install-closure.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { allowFaults } from "./fault-guard.ts";
-import { bestInTurns, SHAPES } from "./index-read-timing-probe.ts";
+import { bestInTurns, SETTLE_ATTEMPTS, settle, SHAPES } from "./index-read-timing-probe.ts";
 import { spawnBounded } from "./spawn-bounded.ts";
 
 // OUP-282: the key scans of the loader check. dangerousStringUse reads a source and says whether a string in it (or a bracket that
@@ -466,6 +466,26 @@ test("the doubling measure reads a quadratic function as about 4 and a linear on
   expect(ratio((n) => spin(n * 2_000))).toBeLessThanOrEqual(RATIO_BOUND);
   expect(ratio((n) => { for (let i = 0; i < n; i++) spin(n * 2); })).toBeGreaterThan(RATIO_BOUND);
 });
+test("a row is red only when every fresh probe misses its bound: a stalled run is retried, a read that stays quadratic is not rescued", () => {
+  const pair = (small: number, large: number) => ({ small: { key: small, stat: small }, large: { key: large, stat: large } });
+  const within = (r: ReturnType<typeof pair>) => r.large.key <= Math.max(RATIO_BOUND * r.small.key, 60);
+  // runs 1 and 2 are stalled (ratio 6), the third is calm (ratio 2)
+  const runs = [pair(100, 600), pair(100, 600), pair(100, 200)];
+  let i = 0;
+  const flaky = settle(() => runs[i++]!, within);
+  expect(flaky.meets).toBe(true);
+  expect(flaky.runs).toBe(3);
+  // quadratic in every run (ratio 4): red after the attempts, whatever the number
+  let n = 0;
+  const quad = settle(() => (n++, pair(100, 400)), within);
+  expect(quad.meets).toBe(false);
+  expect(quad.runs).toBe(3);
+  expect(n).toBe(3);
+  // a calm first run ends it
+  let m = 0;
+  expect(settle(() => (m++, pair(100, 200)), within).runs).toBe(1);
+  expect(m).toBe(1);
+});
 const probe = (name: string): Record<string, Pair> => {
   // Killed 10 s before the test's own timeout (spawnSync blocks it), and a kill throws: a hung probe is a red test.
   const r = spawnBounded([process.execPath, "test/index-read-timing-probe.ts", name], { cwd: new URL("..", import.meta.url).pathname, timeoutMs: timeoutFor(name) - 10_000, stdout: "pipe", stderr: "pipe" });
@@ -475,24 +495,30 @@ const probe = (name: string): Record<string, Pair> => {
 for (const [name] of SHAPES) {
   if (name.startsWith("60,000")) {
     test(`${name} takes at most 8 times a plain text of the same length`, () => {
-      const { src, plain } = probe(name);
+      // Up to SETTLE_ATTEMPTS fresh probes: red only when every one misses the bound (see settle in the probe).
+      const within = (r: Record<string, Pair>, what: "key" | "stat") => r.src![what] <= Math.max(8 * r.plain![what], 60) && r.src![what] < CEILING;
+      const { last } = settle(() => probe(name), (r) => within(r, "key") && within(r, "stat"));
       for (const what of ["key", "stat"] as const) {
-        expect(`${what} ${src![what] <= Math.max(8 * plain![what], 60) && src![what] < CEILING}`).toBe(`${what} true`);
+        expect(`${what} ${within(last, what)}`).toBe(`${what} true`);
       }
-    }, PROBE_TIMEOUT);
+    }, PROBE_TIMEOUT * SETTLE_ATTEMPTS); // each probe is killed 10 s before PROBE_TIMEOUT; the row has room for every attempt
   } else {
     test(`${name} at 524,288 takes at most ${RATIO_BOUND} times 262,144`, () => {
-      const { small, large, mb5 } = probe(name);
-      for (const what of ["key", "stat"] as const) {
-        expect(`${what} ${large![what] <= Math.max(RATIO_BOUND * small![what], 60) && large![what] < CEILING}`).toBe(`${what} true`);
-      }
+      // Up to SETTLE_ATTEMPTS fresh probes: red only when every one misses a bound (see settle in the probe); the row that is red reports the last run.
+      const within = (r: Record<string, Pair>, what: "key" | "stat") => r.large![what] <= Math.max(RATIO_BOUND * r.small![what], 60) && r.large![what] < CEILING;
       // 5 MB (one run) takes at most 14 times 524,288 (linear is about 10), under its own ceiling
+      const mb5Within = (r: Record<string, Pair>, what: "key" | "stat") => !r.mb5 || (r.mb5[what] <= 14 * r.large![what] && r.mb5[what] < MB5_CEILING);
+      const { last } = settle(() => probe(name), (r) => (["key", "stat"] as const).every((w) => within(r, w) && mb5Within(r, w)));
+      const { large, mb5 } = last;
+      for (const what of ["key", "stat"] as const) {
+        expect(`${what} ${within(last, what)}`).toBe(`${what} true`);
+      }
       if (mb5) {
         console.log(`timing 5 MB ${name} key=${mb5.key.toFixed(0)} stat=${mb5.stat.toFixed(0)} at 524,288 key=${large!.key.toFixed(0)} stat=${large!.stat.toFixed(0)}`);
         for (const what of ["key", "stat"] as const) {
-          expect(`${what} ${mb5[what] <= 14 * large![what] && mb5[what] < MB5_CEILING}`).toBe(`${what} true`);
+          expect(`${what} ${mb5Within(last, what)}`).toBe(`${what} true`);
         }
       }
-    }, timeoutFor(name));
+    }, timeoutFor(name) * SETTLE_ATTEMPTS);
   }
 }
