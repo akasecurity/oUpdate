@@ -89,10 +89,19 @@ const CROSS_HELD: [string, Record<string, string>][] = [
   ["a sibling loading a directory's index", { "lib/m.js": `require("./x").h(${D});\n`, "lib/x/index.js": LOADER }],
   ["a sibling calling a loader exported in a module.exports object", { "lib/m.js": `const { g } = require("./x.js");\ng(${D});\n`, "lib/x.js": `function g(n) { return require(n); }\nmodule.exports = { g };\n` }],
   ["a sibling in another directory", { "lib/m.js": `require("../src/x.js").h(${D});\n`, "src/x.js": LOADER }],
+  // An exported loader that is no named function declaration (an anonymous function or an arrow assigned to an export) or an ES module export.
+  ["a sibling calling an anonymous function assigned to an export", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": `exports.h = function (n) { return require(n); };\n` }],
+  ["a sibling calling an arrow assigned to an export", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": `exports.h = (n) => require(n);\n` }],
+  ["a sibling requiring a function assigned to module.exports", { "lib/m.js": `require("./x.js")(${D});\n`, "lib/x.js": `module.exports = function (n) { return require(n); };\n` }],
+  ["an importer of an ES module named export function", { "lib/m.mjs": `import { g } from "./x.mjs";\ng(${D});\n`, "lib/x.mjs": `export function g(n) { return import(n); }\n` }],
+  ["an importer of an ES module default export function", { "lib/m.mjs": `import g from "./x.mjs";\ng(${D});\n`, "lib/x.mjs": `export default function g(n) { return import(n); }\n` }],
+  ["an importer of an ES module exported arrow", { "lib/m.mjs": `import { g } from "./x.mjs";\ng(${D});\n`, "lib/x.mjs": `export const g = (n) => import(n);\n` }],
 ];
-for (const [label, extra] of CROSS_HELD) test(`${label} holds`, () => expect(heldSet(extra)).toBe(true));
+for (const [label, extra] of CROSS_HELD) test(`${label} holds`, () => expect(heldSet(extra, Object.keys(extra).find((k) => /\/m\.(?:c?js|mjs)$/.test(k)))).toBe(true));
 const CROSS_RELEASED: [string, Record<string, string>][] = [
   ["an exported loader no other file requires", { "lib/m.js": "require(\"./a.js\");\n", "lib/x.js": LOADER }],
+  ["an exported anonymous loader no other file requires", { "lib/m.js": "require(\"./a.js\");\n", "lib/x.js": `exports.h = function (n) { return require(n); };\n` }],
+  ["an ES module export no other file imports", { "lib/m.js": "require(\"./a.js\");\n", "lib/x.js": `export function g(n) { return import(n); }\n` }],
   ["an exported loader beside a sibling that requires a file with a longer name", { "lib/m.js": "require(\"./xy.js\");\n", "lib/xy.js": "module.exports = 2;\n", "lib/x.js": LOADER }],
 ];
 for (const [label, extra] of CROSS_RELEASED) test(`${label} is released`, () => expect(heldSet(extra, "lib/x.js")).toBe(false));

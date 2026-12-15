@@ -7345,6 +7345,7 @@ function classifyJsScan(fromKey: string, source: string): JsTier {
       tier.all = true;
       heldAll = true;
     }
+    if (cls.expOnly) late.exp = true;
   } finally {
     cls = undefined;
   }
@@ -10658,8 +10659,8 @@ function bindingsOf(name: string): string[] {
 
 // One classify call's view of the file: the path-module names, and the bindings it has already read. A name is read once,
 // a name met again while it is being read counts for nothing more, and past this many names the answer is the package.
-type FnDef = { fname?: string; alias?: string; params: string[]; kind: "named" | "export" | "anon" | "method"; destructured: string };
-type ClsCtx = { text: string; raw: string; mods: Set<string>; fns: Set<string>; bind: Map<string, string[]>; memo: Map<string, JsEffect>; visiting: Set<string>; steps: number; fold?: Map<string, FoldKind>; foldSteps?: number; quoted?: Set<string>; defs?: FnDef[]; refs?: Map<string, { calls: string[]; other: boolean; exported: boolean }>; defSteps: number };
+type FnDef = { fname?: string; alias?: string; params: string[]; kind: "named" | "export" | "anon" | "method"; destructured: string; esm?: boolean };
+type ClsCtx = { text: string; raw: string; mods: Set<string>; fns: Set<string>; bind: Map<string, string[]>; memo: Map<string, JsEffect>; visiting: Set<string>; steps: number; fold?: Map<string, FoldKind>; foldSteps?: number; quoted?: Set<string>; expOnly?: boolean; defs?: FnDef[]; refs?: Map<string, { calls: string[]; other: boolean; exported: boolean }>; defSteps: number };
 let cls: ClsCtx | undefined;
 const BIND_STEPS = 200;
 const WIDE: JsEffect = { t: "pkg", tests: true, flows: true };
@@ -10743,7 +10744,7 @@ function fnDefs(): FnDef[] {
     // `const go = function inner(x) {}` is reached as go; a bare `function go(x) {}` as go.
     // The inner name is a second way in: its recursive calls are calls of this function too.
     if (m[1] && own.kind === "named") defs.push({ fname: own.fname, alias: m[1], params, kind: "named", destructured });
-    else if (m[1]) defs.push({ fname: m[1], params, kind: "named", destructured }); // export function go: its own direct calls are read
+    else if (m[1]) defs.push({ fname: m[1], params, kind: "named", destructured, esm: /\bexport\s+(?:default\s+)?(?:async\s+)?$/.test(heads(m.index ?? 0)) }); // export function go: its own direct calls are read
     else defs.push({ ...own, params, destructured });
   }
   // (params) => and name =>: for the parenthesized form the list is found by matching the ) backwards.
@@ -10771,6 +10772,8 @@ function fnDefs(): FnDef[] {
     }
     const { params, destructured } = parse(list);
     defs.push({ ...stored(/\basync\s+$/.test(text.slice(Math.max(0, start - 8), start)) ? start - 6 : start), params, destructured });
+    const last = defs[defs.length - 1]!;
+    if (last.kind === "named" && /\bexport\s+(?:const|let|var)\s+[\w$]+\s*=\s*(?:async\s*)?$/.test(heads(start))) last.esm = true;
   }
   for (const m of text.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(/g)) {
     if (/^(?:if|for|while|switch|catch|with|function|return|else|do)$/.test(m[1]!)) continue;
@@ -10855,6 +10858,7 @@ function paramEffect(fromKey: string, name: string, depth: number): JsEffect {
     }
     if (def.kind === "export") {
       if (callsOwnExport()) effects.push(WIDE);
+      else c.expOnly = true; // released only because nothing here calls the export: a file that requires this one is read in widenJsScan
       continue;
     }
     if (def.kind === "anon" || !def.fname) {
@@ -10864,6 +10868,7 @@ function paramEffect(fromKey: string, name: string, depth: number): JsEffect {
     const key = `${def.fname}:${at}`;
     if (done.has(key)) continue;
     done.add(key);
+    if (def.esm) c.expOnly = true; // an ES module export: a file that imports this one can call it with any value
     const refs = refsOf(def.fname);
     const inner = def.alias ? refsOf(def.alias) : { calls: [] as string[], other: false, exported: false };
     if (refs.other || inner.other) {
