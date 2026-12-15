@@ -21,7 +21,7 @@ import type { Forge } from "./adapters/forge/types.ts";
 import { BOT_LOGINS, PRIVATE_REGISTRY_DEFAULT, PRIVATE_REGISTRY_POLICIES, gateExitCode, gatePendingLine, runGate, type PrivateRegistryPolicy } from "./gate.ts";
 import { lockKind } from "./lockfile/index.ts";
 import type { LockedFile } from "./lockfile/types.ts";
-import { parseHostCommand, hostMain, applyMain, ownerWaiterMain, readinessMain, sweepReadMain, pluginInventoryMain, cruftMain, outcomeMain, firewallGrantMain } from "./host/cli.ts";
+import { parseHostCommand, hostMain, applyMain, ownerWaiterMain, readinessMain, sweepReadMain, pluginInventoryMain, skillsInventoryMain, cruftMain, outcomeMain, firewallGrantMain } from "./host/cli.ts";
 import { launchdPlist } from "./host/launchd.ts";
 import { killLive, realExec } from "./apply/exec.ts";
 import { realFs } from "./apply/fs.ts";
@@ -621,6 +621,10 @@ if (import.meta.main) {
       if (hc.mode === "cruft") process.exit(await cruftMain(hc, { fs: realFs }));
       if (hc.mode === "readiness") process.exit(await readinessMain(hc, { exec: realExec, fs: realFs }));
       if (hc.mode === "sweep-read") process.exit(await sweepReadMain(hc, { exec: realExec }));
+      if (hc.mode === "skills-inventory") {
+        const { realSkillsFs, readReportFile } = await import("./apply/skills-fs.ts");
+        process.exit(await skillsInventoryMain(hc, { fs: realSkillsFs, read: readReportFile }));
+      }
       if (hc.mode === "plugin-inventory") {
         const { readFileSync, readdirSync, statSync } = await import("node:fs");
         // Regular files only: a FIFO or device at a report or plugin file path would block the read for good.

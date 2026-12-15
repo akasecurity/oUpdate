@@ -32,6 +32,7 @@ import { HOST_OK, outcomeLines, type Read } from "./outcome.ts";
 import { readLockInventory, readRegularFile } from "./lock-inventory.ts";
 import { sweepReadLines } from "../apply/tailscale-sweep-read.ts";
 import { inventoryLines, pluginDrift, type InvFs } from "../apply/plugin-inventory.ts";
+import { skillsLines, type SkillsFs } from "../apply/skills-inventory.ts";
 import { DEFAULT_COMPAT } from "../targets/compat.ts";
 
 export interface HostArgs {
@@ -118,6 +119,7 @@ export type HostCommand =
   | { mode: "readiness"; config: string; host?: string }
   | { mode: "cruft"; config: string; host?: string }
   | { mode: "sweep-read"; hosts: string[]; state: string; version: string }
+  | { mode: "skills-inventory"; dirs: string[]; host?: string; compare: string[] }
   | { mode: "plugin-inventory"; claude: string[]; codex: string[]; ownOwners: string[]; host?: string; compare: string[] }
   | { mode: "outcome"; config: string; host?: string; previous?: string }
   | { mode: "launchd"; args: LaunchdArgs };
@@ -130,7 +132,7 @@ export const defaultConfigPath = () => join(homedir(), ".config", "oupdate", "co
  */
 export function parseHostCommand(argv: string[]): HostCommand {
   const has = (f: string) => argv.includes(f);
-  const modes = ["--report-only", "--apply", "--gatekeeper-approve", "--gatekeeper-revert", "--launchd-plist", "--stale-owners-waiter", "--readiness", "--cruft-count", "--outcome-count", "--sweep-read", "--plugin-inventory"].filter(has);
+  const modes = ["--report-only", "--apply", "--gatekeeper-approve", "--gatekeeper-revert", "--launchd-plist", "--stale-owners-waiter", "--readiness", "--cruft-count", "--outcome-count", "--sweep-read", "--plugin-inventory", "--skills-inventory"].filter(has);
   if (modes.length > 1) throw new Error(`host takes one of ${modes.join(", ")}`);
   if (modes[0] === "--launchd-plist") return { mode: "launchd", args: parseLaunchdArgs(argv) };
   if (!modes.length || modes[0] === "--report-only") {
@@ -139,6 +141,7 @@ export function parseHostCommand(argv: string[]): HostCommand {
   }
   if (modes[0] === "--sweep-read") return parseSweepRead(argv);
   if (modes[0] === "--plugin-inventory") return parsePluginInventory(argv);
+  if (modes[0] === "--skills-inventory") return parseSkillsInventory(argv);
   let config: string | undefined;
   let host: string | undefined;
   let cask: string | undefined;
@@ -220,6 +223,44 @@ function parsePluginInventory(argv: string[]): Extract<HostCommand, { mode: "plu
   if (comparing && (c.claude.length || c.codex.length || c.ownOwners.length || c.host)) throw new Error("--compare takes only report files");
   if (comparing && !c.compare.length) throw new Error("--compare needs report files");
   return c;
+}
+
+/** `host --skills-inventory [--dir DIR]... [--host NAME]` (default ~/.claude/skills, ~/.codex/skills, ~/.agents/skills) or `--skills-inventory --compare FILE FILE...`: apply/skills-inventory.ts. */
+function parseSkillsInventory(argv: string[]): Extract<HostCommand, { mode: "skills-inventory" }> {
+  const c: Extract<HostCommand, { mode: "skills-inventory" }> = { mode: "skills-inventory", dirs: [], compare: [] };
+  let comparing = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    const value = () => {
+      const v = argv[++i];
+      if (v === undefined || v.startsWith("--")) throw new Error(`${a} needs a value`);
+      return v;
+    };
+    if (a === "--skills-inventory") continue;
+    if (a === "--compare") comparing = true;
+    else if (a === "--dir") c.dirs.push(value());
+    else if (a === "--host") c.host = value();
+    else if (a.startsWith("--")) throw new Error(`unknown flag ${a}`);
+    else if (comparing) c.compare.push(a);
+    else throw new Error(`unexpected argument ${a}`);
+  }
+  if (comparing && (c.dirs.length || c.host)) throw new Error("--compare takes only report files");
+  if (comparing && !c.compare.length) throw new Error("--compare needs report files");
+  return c;
+}
+
+/** `host --skills-inventory`: prints the report, or with --compare the drift (exit 1 when a report is unreadable). Reads files only. */
+export async function skillsInventoryMain(c: Extract<HostCommand, { mode: "skills-inventory" }>, deps: { fs: SkillsFs; read?: (file: string) => string | undefined; hostname?: string; home?: string; out?: (line: string) => void }): Promise<number> {
+  const out = deps.out ?? ((x: string) => console.log(x));
+  if (c.compare.length) {
+    const r = pluginDrift(c.compare.map((f) => ({ name: f, text: deps.read?.(f) ?? "" })), "skills");
+    for (const l of r.lines) out(l);
+    return r.rc;
+  }
+  const home = deps.home ?? homedir();
+  const lines = await skillsLines(deps.fs, { host: c.host ?? (deps.hostname ?? hostname()).split(".")[0]!, dirs: c.dirs.length ? c.dirs : [join(home, ".claude", "skills"), join(home, ".codex", "skills"), join(home, ".agents", "skills")] });
+  for (const l of lines) out(l);
+  return 0;
 }
 
 /** `host --plugin-inventory`: prints the report, or with --compare the drift (exit 1 when a report is unreadable). Reads files only. */

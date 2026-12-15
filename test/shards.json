@@ -140,6 +140,7 @@
   "test/apply/tailscale-sweep.test.ts",
   "test/apply/tailscale-sweep-read.test.ts",
   "test/apply/plugin-inventory.test.ts",
+  "test/apply/skills-inventory.test.ts",
   "test/apply/typeb.test.ts",
   "test/apply/verdict.test.ts",
   "test/apply/waiter.test.ts",

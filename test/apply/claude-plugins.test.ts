@@ -494,7 +494,7 @@ describe("apply", () => {
       symlinkSync("../.in_use/x", join(root, "hooks", "run"));
       const t = readTreeAt(root);
       if (!t.ok) throw new Error(t.why);
-      expect(t.files.get(".in_use")).toEqual({ kind: "link", target: ".." });
+      expect(t.files.get(".in_use")).toMatchObject({ kind: "link", target: ".." }); // a link also carries its raw bytes (OUP-482)
       expect(linkEscapes(t.files, "hooks/run")).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
