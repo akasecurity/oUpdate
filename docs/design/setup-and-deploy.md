@@ -146,6 +146,10 @@ What the path needs, listed for the owner and not asked here:
 3. **A release workflow and a signing step** (attestation or a signature key): the first release asset the project publishes.
 4. **Only if a cask or `.app` is wanted later:** an Apple Developer ID identity and notarization. This design does not need them: a formula installs a command-line tool and a LaunchDaemon plist is printed, not installed.
 
+### 1.3 The daemon trial (a documented step, not run by the build)
+
+The throwaway-keychain check in 1.2 emulates the locked state. The trial on a real LaunchDaemon needs root on one host and is done by that host's owner, after S1 lands, in this order: (1) `oupdate setup --key keychain` as the job's user; (2) install the printed plist as a LaunchDaemon with `UserName` set to that user and run it once with `launchctl kickstart`; (3) read the job log: the expected result is `api key: Keychain item ... cannot be read (exit 152 ...)`; (4) switch the config to `apiKeyFile` with `oupdate setup --key file:PATH --key-stdin` and kickstart again: the expected result is a review that reaches the model. A different result on step 3 (a daemon that does read the Keychain) changes the table in 1.2, not the code.
+
 ## 5. Slices, tests, and what stays outside this design
 
 | slice | content | outward step |

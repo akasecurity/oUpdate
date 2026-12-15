@@ -609,6 +609,17 @@ if (import.meta.main) {
     if (cmd === "waive") process.exit(waiveMain(parseWaiveArgs(rest), { out: (l) => console.log(l), now: new Date() }));
     if (cmd === "image") process.exit(await imageMain(rest));
     if (cmd === "targets") process.exit(await targetsCli(rest));
+    if (cmd === "setup") {
+      const { parseSetupArgs, setupMain, realAddKeychainItem, realDeleteKeychainItem } = await import("./setup-cli.ts");
+      const tty = !!process.stdin.isTTY;
+      const ask = tty
+        ? async (q: string) => {
+            const rl = (await import("node:readline")).createInterface({ input: process.stdin, output: process.stdout });
+            return await new Promise<string>((res) => rl.question(q, (x) => (rl.close(), res(x))));
+          }
+        : undefined;
+      process.exit(await setupMain(parseSetupArgs(rest), { out: (l) => console.log(l), ...(ask ? { ask, addKeychainItem: realAddKeychainItem, deleteKeychainItem: realDeleteKeychainItem } : {}), stdin: () => Bun.stdin.text() }));
+    }
     if (cmd === "firewall-grant") process.exit(await firewallGrantMain(rest, { exec: realExec }));
     if (cmd === "host") {
       const hc = parseHostCommand(rest);
@@ -643,7 +654,7 @@ if (import.meta.main) {
       console.log(text);
       process.exit(0);
     }
-    if (cmd !== "review") throw new Error(`${REVIEW_USAGE}\n       oupdate verdicts --verdict-dir DIR [--forget <key>|<eco>:<name>@<from>><to>]\n       oupdate waive add|list|remove --state-dir DIR ...\n       oupdate image <old-ref> <new-ref> [--platform linux/amd64] [--reviewer JSON] [--second-reviewer JSON] [--now ISO] [--json FILE]\n       oupdate targets --apply [--dry-run] --config FILE [--target ID]...\n       oupdate targets parity --record FILE --script-log FILE --date YYYY-MM-DD --ledger FILE [--target ID]\n       oupdate firewall-grant [--config FILE] [--user NAME]`);
+    if (cmd !== "review") throw new Error(`${REVIEW_USAGE}\n       oupdate verdicts --verdict-dir DIR [--forget <key>|<eco>:<name>@<from>><to>]\n       oupdate waive add|list|remove --state-dir DIR ...\n       oupdate image <old-ref> <new-ref> [--platform linux/amd64] [--reviewer JSON] [--second-reviewer JSON] [--now ISO] [--json FILE]\n       oupdate targets --apply [--dry-run] --config FILE [--target ID]...\n       oupdate targets parity --record FILE --script-log FILE --date YYYY-MM-DD --ledger FILE [--target ID]\n       oupdate firewall-grant [--config FILE] [--user NAME]\n       oupdate setup [--provider ID] [--model NAME] [--key keychain|file:PATH|env|none] [--dry-run] [--list]`);
     const args = parseReviewArgs(rest);
     const r = await runReview(args);
     if (args.json) writeFileSync(args.json, JSON.stringify(r, null, 2) + "\n");

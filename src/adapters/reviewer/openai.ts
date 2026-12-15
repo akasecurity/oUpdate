@@ -5,6 +5,7 @@ import { hasDuplicateKey } from "./json-keys.ts";
 import { checkBaseUrl, checkExpectHeaders, checkReviewerName, checkServedByHeader, loopbackHost, loopbackName, type HostLookup } from "./config-rules.ts";
 import { parseVerdict, ReviewerError, type Reviewer } from "../../review.ts";
 import { scrub } from "../../scrub-url.ts";
+import { keyLabel, readApiKey } from "./key.ts";
 export { scrub };
 
 export interface OpenAIReviewerConfig {
@@ -12,6 +13,10 @@ export interface OpenAIReviewerConfig {
   baseUrls: string[];
   model: string;
   apiKeyEnv?: string;
+  /** The key in a macOS Keychain item (`security find-generic-password -s service -a account -w`); at most one of apiKeyEnv, apiKeyKeychain and apiKeyFile. */
+  apiKeyKeychain?: { service: string; account: string };
+  /** The key in a file (absolute path, a regular file owned by the user with mode 600 or stricter). */
+  apiKeyFile?: string;
   maxTokens?: number;
   timeoutMs?: number;
   extraBody?: Record<string, unknown>;
@@ -78,7 +83,8 @@ async function withinCap<T>(p: Promise<T>, ms: number | undefined): Promise<T | 
 // timeout, or a 502/503/504 that outlasts the retries. Anything that answers (a 2xx, a 4xx, a wrong server, a base the key or
 // headers may not be sent to) counts as reachable here, so review() runs and reports its own trouble.
 async function probeOutage(cfg: OpenAIReviewerConfig): Promise<string | undefined> {
-  const key = cfg.apiKeyEnv ? process.env[cfg.apiKeyEnv] : undefined;
+  const { key, problem } = readApiKey(cfg);
+  if (problem) return `api key: ${problem}`;
   const hasHeaders = !!cfg.headers && Object.keys(cfg.headers).length > 0;
   const errors: string[] = [];
   for (const [i, base] of cfg.baseUrls.entries()) {
@@ -133,7 +139,8 @@ async function probeOutage(cfg: OpenAIReviewerConfig): Promise<string | undefine
  * failure or timeout, "base skipped" for a base this adapter will not send the key to. Never throws: a hold stays a hold.
  */
 export async function probeHealth(cfg: OpenAIReviewerConfig): Promise<{ model: string; status: string } | undefined> {
-  const key = cfg.apiKeyEnv ? process.env[cfg.apiKeyEnv] : undefined;
+  const { key, problem } = readApiKey(cfg);
+  if (problem) return { model: cfg.model, status: `api key: ${problem}` };
   const hasHeaders = !!cfg.headers && Object.keys(cfg.headers).length > 0;
   const seen: string[] = [];
   for (const base of cfg.baseUrls) {
@@ -236,7 +243,8 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
     async review(prompt, opts) {
       served = undefined;
       unverified = false;
-      const key = cfg.apiKeyEnv ? process.env[cfg.apiKeyEnv] : undefined;
+      const { key, problem } = readApiKey(cfg);
+      if (problem) throw new ReviewerError(`api key: ${problem}`);
       const errors: string[] = [];
       // The call's failure is transient only when every base failed in a way another try can get past: a 5xx or 408, or a
       // network error or timeout. Anything else on any base vetoes a retry: a bad base URL, a skipped base, a redirect,
@@ -294,7 +302,7 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
           continue;
         }
         if (key && !safe) {
-          fail(base, `skipped, the ${cfg.apiKeyEnv} key is not sent over plain http to a non-loopback host (use https)`);
+          fail(base, `skipped, the ${keyLabel(cfg)} key is not sent over plain http to a non-loopback host (use https)`);
           continue;
         }
         // Configured headers often carry a credential too (an api-key header), so they follow the same rule.
