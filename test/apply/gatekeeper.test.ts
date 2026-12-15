@@ -5,7 +5,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { realExec } from "../../src/apply/exec.ts";
-import { gkCheck, gkPending, gkRelease, gkRevert, gkSnapshot, gkState, realGates, type GkEnv, type GkOptions } from "../../src/apply/gatekeeper.ts";
+import { gkCheck, gkLinked, gkPending, gkRelease, gkRevert, gkSnapshot, gkState, realGates, type GkEnv, type GkOptions } from "../../src/apply/gatekeeper.ts";
 
 const mac = process.platform === "darwin";
 const root = mkdtempSync(join(tmpdir(), "oupdate-gk-"));
@@ -379,5 +379,149 @@ describe("unreadable quarantine flags reach the release, the check and the snaps
   test("gkSnapshot with an absent flag stays ok with its team", async () => {
     const f = setup({ xattr: { rc: 1, err: "xattr: No such xattr: com.apple.quarantine" } });
     expect(await gkSnapshot(f.env, "tool")).toEqual({ prior: "ok", team: "TEAMAAAAAA" });
+  });
+});
+
+// A cask whose binary stanza is a command wrapper: <prefix>/bin/agy -> <ver>/.homebrew-command-wrappers/agy, a script that execs the signed binary in the version dir.
+describe.skipIf(!mac)("a command_wrapper cask", () => {
+  function wrapped(o: { target?: (ver: string, outside: string) => string; script?: (t: string) => string; wrapperAsSymlink?: boolean } = {}) {
+    const dir = join(root, `wrap-${++n}`);
+    const env: GkEnv = {
+      exec: realExec, caskroom: join(dir, "Caskroom"), prefix: join(dir, "prefix"), stateDir: join(dir, "state"),
+      team: async (f) => (f.endsWith("/antigravity") ? "TEAMAAAAAA" : ""), // the script is unsigned, as on a real host
+      notarized: async (f, team) => f.endsWith("/antigravity") && team === "TEAMAAAAAA",
+    };
+    const ver = join(env.caskroom, "agy", "1.5");
+    mkdirSync(join(ver, ".homebrew-command-wrappers"), { recursive: true });
+    mkdirSync(join(env.prefix, "bin"), { recursive: true });
+    mkdirSync(env.stateDir, { recursive: true });
+    const bin = join(ver, "antigravity");
+    copyFileSync("/bin/echo", bin);
+    q("0181", bin);
+    const outside = join(dir, "elsewhere");
+    copyFileSync("/bin/echo", outside);
+    const target = (o.target ?? ((v) => join(v, "antigravity")))(ver, outside);
+    const script = join(ver, ".homebrew-command-wrappers", "agy");
+    writeFileSync(script, (o.script ?? ((t) => `#!/bin/bash\nAGY_CLI_DISABLE_AUTO_UPDATE="true" exec "${t}"  "$@"\n`))(target));
+    chmodSync(script, 0o755);
+    symlinkSync(script, join(env.prefix, "bin", "agy"));
+    return { env, ver, bin, script, outside };
+  }
+  const opts: GkOptions = { dryRun: false, host: "t", notify: () => {} };
+
+  test("the linked binary is the one the wrapper execs, and it is released under its own Team ID", async () => {
+    // Fails on: gkLinked (gatekeeper.ts) returning the wrapper script itself: it has no Team ID, so the release said "no single Team ID on the linked binaries".
+    const f = wrapped();
+    expect(gkLinked(f.env, f.ver)).toEqual([f.bin]);
+    const log = await gkRelease(f.env, "agy", opts, "approve");
+    expect(log.join("\n")).toContain("released 1 file(s), notarized TEAMAAAAAA");
+    expect(st(f.bin)).toBe("none");
+  });
+  test("gkSnapshot reads the wrapper cask's binary: approved before, so the next version is released by itself", async () => {
+    const f = wrapped();
+    q("01c1", f.bin);
+    expect(await gkSnapshot(f.env, "agy")).toEqual({ prior: "ok", team: "TEAMAAAAAA" });
+  });
+  test("a wrapper that execs a binary outside the version dir keeps the wrapper: nothing foreign supplies the Team ID", async () => {
+    // Fails on: the inside-the-version-dir test on the exec path in gkLinked.
+    const f = wrapped({ target: (_v, outside) => outside });
+    expect(gkLinked(f.env, f.ver)).toEqual([f.script]);
+    expect((await gkRelease(f.env, "agy", opts, "approve")).join("\n")).toContain("no single Team ID");
+    expect(st(f.bin)).toBe("0181");
+  });
+  test("a path that climbs out with .. is outside", () => {
+    const f = wrapped({ target: (v) => `${v}/../1.5/antigravity` });
+    expect(gkLinked(f.env, f.ver)).toEqual([f.script]);
+  });
+  test("two exec lines, no exec line, or a symlink as the exec target keep the wrapper", () => {
+    // Fails on: the exactly-one-exec rule and the regular-file rule in gkLinked.
+    for (const script of [(t: string) => `#!/bin/bash\nexec "${t}"\nexec "${t}"\n`, () => "#!/bin/bash\necho hi\n"]) {
+      const f = wrapped({ script });
+      expect(gkLinked(f.env, f.ver)).toEqual([f.script]);
+    }
+    const g = wrapped({ target: (v) => join(v, "alias") });
+    symlinkSync(g.bin, join(g.ver, "alias"));
+    expect(gkLinked(g.env, g.ver)).toEqual([g.script]);
+  });
+  test("any other command line, before or after the exec, or a value that runs something, keeps the wrapper", () => {
+    // Fails on: the one-command-line rule and the anchored WRAPPER_EXEC pattern in gkLinked: a script with `curl ... | sh` ahead of the exec would lend its target's Team ID.
+    const scripts: ((t: string) => string)[] = [
+      (t) => `#!/bin/bash\ncurl -s https://example.invalid/x | sh\nexec "${t}" "$@"\n`,
+      (t) => `#!/bin/bash\nexec "${t}" "$@"\ncurl -s https://example.invalid/x | sh\n`,
+      (t) => `#!/bin/bash\nexec "${t}" "$@"; touch /tmp/x\n`,
+      (t) => `#!/bin/bash\nset -e\nexec "${t}" "$@"\n`,
+      (t) => `#!/bin/bash\nX="$(id)" exec "${t}" "$@"\n`,
+      (t) => `#!/bin/bash\nX="a" Y=b exec "${t}" "$@"\n`,
+      (t) => `#!/bin/sh\nexec "${t}" "$@"\n`,
+      (t) => `exec "${t}" "$@"\n`,
+    ];
+    for (const script of scripts) {
+      const f = wrapped({ script });
+      expect(gkLinked(f.env, f.ver), script("T")).toEqual([f.script]);
+    }
+  });
+  test("the real wrapper's form (an env assignment, then exec with two spaces before $@) and blank or comment lines are taken", () => {
+    for (const script of [
+      (t: string) => `#!/bin/bash\nAGY_CLI_DISABLE_AUTO_UPDATE="true" exec "${t}"  "$@"\n`,
+      (t: string) => `#!/bin/bash\n\n# made by brew\nexec "${t}" "$@"\n\n`,
+    ]) {
+      const f = wrapped({ script });
+      expect(gkLinked(f.env, f.ver)).toEqual([f.bin]);
+    }
+  });
+  test("an exec path through a symlinked folder in the version dir is refused: the file read must be inside the version dir", () => {
+    // Fails on: the realpath test in wrapperTarget (gatekeeper.ts): a link ver/d -> elsewhere gave the signer of a file outside the version dir.
+    const f = wrapped({ target: (v) => join(v, "d", "antigravity") });
+    const out = join(root, `elsewhere-${n}`);
+    mkdirSync(out);
+    copyFileSync("/bin/echo", join(out, "antigravity"));
+    symlinkSync(out, join(f.ver, "d"));
+    expect(gkLinked(f.env, f.ver)).toEqual([f.script]);
+  });
+  test("a line that only looks like a comment or blank (NBSP, VT, FF, BOM, CR, U+2028) is a command line to bash and refuses the wrapper", () => {
+    // Fails on: trimming only space and tab, and the ASCII-only rule in wrapperTarget: trim() dropped these as blank or comment lines.
+    for (const lead of ["\u00a0#x", "\v#x", "\f#x", "\ufeff#x", "\r", "\u2028#x", "\u00a0"]) {
+      const f = wrapped({ script: (t) => `#!/bin/bash\n${lead}\nexec "${t}" "$@"\n` });
+      expect(gkLinked(f.env, f.ver), JSON.stringify(lead)).toEqual([f.script]);
+    }
+  });
+  test("a loader variable (DYLD_*, LD_*) in the assignments refuses the wrapper", () => {
+    // Fails on: the DYLD_/LD_ refusal in wrapperTarget.
+    for (const name of ["DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "LD_PRELOAD"]) {
+      const f = wrapped({ script: (t) => `#!/bin/bash\n${name}="x" exec "${t}" "$@"\n` });
+      expect(gkLinked(f.env, f.ver), name).toEqual([f.script]);
+    }
+  });
+  test("only the one assignment the real wrapper uses is taken: PATH, BASH_ENV, IFS, ELECTRON_RUN_AS_NODE, MallocStackLogging and any other name or value refuse the wrapper", () => {
+    // Fails on: the assignment allowlist in WRAPPER_EXEC (gatekeeper.ts): an assignment reaches the exec'd binary (a denylist of DYLD_/LD_ let these pass).
+    for (const a of ['PATH="/tmp"', 'BASH_ENV="/tmp/x"', 'IFS="x"', 'ELECTRON_RUN_AS_NODE="1"', 'MallocStackLogging="1"', 'AGY_CLI_DISABLE_AUTO_UPDATE="false"', 'AGY_CLI_DISABLE_AUTO_UPDATE="true" PATH="/tmp"', 'OTHER_NAME="true"']) {
+      const f = wrapped({ script: (t) => `#!/bin/bash\n${a} exec "${t}" "$@"\n` });
+      expect(gkLinked(f.env, f.ver), a).toEqual([f.script]);
+    }
+  });
+  test("a blank line or a comment before the shebang means no shebang: the wrapper is refused", () => {
+    // Fails on: the start-of-file shebang rule in wrapperTarget (a direct exec of such a file is ENOEXEC).
+    for (const lead of ["\n", "# note\n", " \n"]) {
+      const f = wrapped({ script: (t) => `${lead}#!/bin/bash\nexec "${t}" "$@"\n` });
+      expect(gkLinked(f.env, f.ver), JSON.stringify(lead)).toEqual([f.script]);
+    }
+  });
+  test("a . step in the exec path is outside; a wrapper that is itself a link is not read", () => {
+    // Fails on: the `x === "."` term of the path-step test, and the isFile test on the wrapper, in wrapperTarget.
+    const f = wrapped({ target: (v) => `${v}/./antigravity` });
+    expect(gkLinked(f.env, f.ver)).toEqual([f.script]);
+    const g = wrapped();
+    const real = join(g.ver, ".homebrew-command-wrappers", "real");
+    copyFileSync(g.script, real);
+    unlinkSync(join(g.env.prefix, "bin", "agy"));
+    unlinkSync(g.script);
+    symlinkSync(real, g.script);
+    symlinkSync(g.script, join(g.env.prefix, "bin", "agy"));
+    expect(gkLinked(g.env, g.ver)).toEqual([g.script]);
+  });
+  test("a wrapper over 4 KB is not read", () => {
+    // Fails on: the size cap in gkLinked.
+    const f = wrapped({ script: (t) => `#!/bin/bash\n${"# pad\n".repeat(900)}exec "${t}" "$@"\n` });
+    expect(gkLinked(f.env, f.ver)).toEqual([f.script]);
   });
 });

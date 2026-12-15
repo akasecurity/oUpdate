@@ -7,7 +7,7 @@
 // accepts it as notarized Developer ID code of that team. Every removal is logged so revert can
 // put it back. The check then reports whatever is still waiting on a prompt.
 
-import { lstatSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Exec } from "./exec.ts";
@@ -95,6 +95,36 @@ export async function gkState(env: GkEnv, file: string): Promise<"approved" | "n
   return /^[0-9a-fA-F]{1,4}$/.test(flags) && (Number.parseInt(flags, 16) & 0x40) !== 0 ? "approved" : "pending";
 }
 
+/**
+ * The only wrapper form taken: the shebang, then one line `[AGY_CLI_DISABLE_AUTO_UPDATE="true" ]exec "<abs path>" "$@"`, as brew writes a command wrapper. An assignment reaches
+ * the exec'd binary (PATH, BASH_ENV, IFS, DYLD_*, ...), so only the one the real wrappers use is allowed (the one distinct assignment in every command wrapper read on the fleet).
+ * Any other command line, before or after the exec, refuses it.
+ */
+const WRAPPER_EXEC = /^(?:AGY_CLI_DISABLE_AUTO_UPDATE="true" )?exec "([^"\\$`\n]+)" +"\$@"$/;
+
+/**
+ * A brew command wrapper (`bin/x` -> <ver>/.homebrew-command-wrappers/x, a script that execs the signed binary): the binary it execs, when it is a plain regular file
+ * inside the version dir (no `..`, not a link); undefined for anything else, so the wrapper itself stays the linked file and lends no Team ID to a foreign binary.
+ */
+function wrapperTarget(file: string, ver: string): string | undefined {
+  try {
+    const st = lstatSync(file);
+    if (!st.isFile() || st.size > 4096) return undefined;
+    const text = readFileSync(file, "utf8");
+    // Printable ASCII, space, tab and newline only: any other character (NBSP, VT, FF, BOM, CR, U+2028) is one trim() would drop but bash would not.
+    if (/[^\x20-\x7e\t\n]/.test(text) || !text.startsWith("#!/bin/bash\n")) return undefined;
+    const ls = text.split("\n").map((l) => l.replace(/^[ \t]+|[ \t]+$/g, "")).filter((l) => l && !(l.startsWith("#") && !l.startsWith("#!")));
+    if (ls[0] !== "#!/bin/bash" || ls.length !== 2) return undefined;
+    const m = WRAPPER_EXEC.exec(ls[1]!);
+    const bin = m?.[1];
+    if (!bin || !bin.startsWith(`${ver}/`) || bin.split("/").some((x) => x === ".." || x === ".")) return undefined;
+    // A folder on the way may be a link: the file read must be the one inside the version dir.
+    return lstatSync(bin).isFile() && realpathSync(bin).startsWith(`${realpathSync(ver)}/`) ? bin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The targets of <prefix>/bin symlinks that point into the version dir. */
 export function gkLinked(env: GkEnv, ver: string): string[] {
   const bin = join(env.prefix, "bin");
@@ -110,7 +140,7 @@ export function gkLinked(env: GkEnv, ver: string): string[] {
     try {
       if (!lstatSync(l).isSymbolicLink()) continue;
       const t = readlinkSync(l);
-      if (t.startsWith(`${ver}/`)) out.push(t);
+      if (t.startsWith(`${ver}/`)) out.push(wrapperTarget(t, ver) ?? t);
     } catch {
       // unreadable link
     }
