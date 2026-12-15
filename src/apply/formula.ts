@@ -9,6 +9,7 @@
 
 import type { Reviewer } from "../review.ts";
 import { chunkedReview, type Caps } from "./chunked.ts";
+import { astHolds, readDecision } from "./formula-ast.ts";
 import { artifactKind, brewLoads, formulaDeps, formulaUrls, isFormulaFile, linkTarget, loadsOtherFiles, namedTapFiles, otherTapFiles, rubyCode, supportFilesChanged, underRoot, urlOrigin, type RubyRun } from "./formula-gates.ts";
 import { gatherSurface, gitFailed, type Git, type Surface } from "./surface.ts";
 import { tapIn } from "./taps.ts";
@@ -255,10 +256,14 @@ export async function formulaReview(env: FormulaEnv, r: Reviewer, a: FormulaRevi
     const rawNote = why ? ` (the formula's raw text was read: ${why})` : "";
     if (why) log.push(`${a.pkg}: formula code not read by Ruby (${why}); its raw text is read`);
     const others = otherTapFiles(changed, rbPath, ftext, code);
-    if (others.length && loadsOtherFiles(ftext, code)) {
-      return gate(
+    // The regex reader decides as before; the formula's own parse (formula-ast.ts) only adds holds, and Ruby that cannot parse it holds (readDecision).
+    if (others.length) {
+      const d = readDecision(ftext, code, await astHolds(ftext, env.ruby));
+      if (d?.kind === "legacy") return gate(
         `formula loads other tap files (require/load/*eval/send/__dir__/__FILE__/IO|File reads/Pathname/the tap's path) and other tap files changed — manual review: ${others.join(" ")}${rawNote}`,
       );
+      if (d?.kind === "parsed") return gate(`formula loads or runs a file it does not name (parsed: ${d.why}) and other tap files changed — manual review: ${others.join(" ")}`);
+      if (d?.kind === "failed") return gate(`formula could not be parsed by Ruby (${d.why}) and other tap files changed — manual review: ${others.join(" ")}${rawNote}`);
     }
     const named = namedTapFiles(others, ftext);
     if (named.length) return gate(`formula names changed tap files — manual review: ${named.join(" ")}`);

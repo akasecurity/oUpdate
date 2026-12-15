@@ -1,0 +1,322 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { MAX_FORMULA_BYTES, RUBY_AST_HOLD, astHolds, readDecision } from "../../src/apply/formula-ast.ts";
+import { loadsOtherFiles, rubyCode } from "../../src/apply/formula-gates.ts";
+import { cleanupFixtures, portableRubyPath, realRuby } from "./tap-fixture.ts";
+
+afterAll(cleanupFixtures);
+const dir = mkdtempSync(join(tmpdir(), "oupdate-ast-"));
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+const held = async (text: string) => {
+  const r = await astHolds(`class Tool < Formula\n${text}\nend\n`, realRuby);
+  if ("why" in r) throw new Error(`unexpected why: ${r.why}`);
+  return r.holds.length > 0;
+};
+
+// The oracle: real Ruby loads or evals the spelling, and a flag file says whether it did. One process per corpus; one fork per spelling.
+const PROBE = String.raw`require "json"
+list = JSON.parse(STDIN.read)
+Dir.chdir(ARGV[0])
+list.each_with_index do |code, i|
+  pid = fork do
+    ENV["PROBE_I"] = i.to_s
+    $stderr.reopen("/dev/null"); $stdout.reopen("/dev/null")
+    b = TOPLEVEL_BINDING
+    Object.const_set(:HOMEBREW_BREW_FILE, ARGV[0] + "/bin/brew")
+    b.local_variable_set(:f, File.expand_path("x.rb")); b.local_variable_set(:m, ARGV[1]); b.local_variable_set(:meth, ARGV[1].to_sym)
+    begin; b.eval(code, "probe", 1); rescue Exception; end
+    exit!(0)
+  end
+  Process.wait(pid)
+end
+puts Dir.glob("flag_*").map { |n| n.sub("flag_", "").to_i }.sort.to_json
+`;
+const loadedBy = async (spellings: string[], word: string): Promise<Set<number>> => {
+  const ruby = portableRubyPath() ?? Bun.which("ruby")!;
+  const work = mkdtempSync(join(dir, "probe-"));
+  mkdirSync(join(work, "lib"));
+  const flag = `File.write("flag_#{ENV["PROBE_I"]}", "1")\n`;
+  writeFileSync(join(work, "x.rb"), flag);
+  writeFileSync(join(work, "lib", "x.rb"), flag);
+  writeFileSync(join(work, "benchmark.rb"), flag);
+  const sh = `#!/bin/sh\nprintf 1 > "flag_$PROBE_I"\n`;
+  writeFileSync(join(work, "x.sh"), sh, { mode: 0o755 });
+  writeFileSync(join(work, "lib", "x.sh"), sh, { mode: 0o755 });
+  const bin = join(work, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "brew"), `#!/bin/sh\necho "${work}"\n`, { mode: 0o755 });
+  Bun.spawnSync(["ln", "-s", ruby, join(bin, "ruby")]);
+  const progs = spellings.map((s) => s.replaceAll("WORD", word));
+  const p = Bun.spawn([ruby, "--disable-gems", "-e", PROBE, work, word], {
+    stdin: new TextEncoder().encode(JSON.stringify(progs)),
+    stdout: "pipe",
+    stderr: "ignore",
+    env: { PATH: `${bin}:/usr/bin:/bin`, HOME: work },
+  });
+  const out = await new Response(p.stdout).text();
+  await p.exited;
+  return new Set(JSON.parse(out.trim().split("\n").at(-1)!) as number[]);
+};
+
+// Spellings of one dispatch word: NAME builds "WORD" (load, require or eval) any way a formula could; CALL dispatches it.
+const names = (w: string) => {
+  const a = w.slice(0, 2), b = w.slice(2);
+  const hex = `${w.slice(0, 2)}\\x${w.charCodeAt(2).toString(16)}${w.slice(3)}`;
+  const oct = `${w.slice(0, 2)}\\${w.charCodeAt(2).toString(8).padStart(3, "0")}${w.slice(3)}`;
+  return [
+    `"${a}" + "${b}"`, `'${a}'+'${b}'`, `"${a}" "${b}"`, `"${[...w].reverse().join("")}".reverse`, `"#{"${a}"}${b}"`, `%w[${a} ${b}].join`, `"${hex}"`, `"${oct}"`,
+    `["${a}","${b}"].join`, `"${w.toUpperCase()}".downcase`, `"${a}#{}${b}"`, `"${w}".to_sym`, `"${w}".intern`, `"${a}#{}${b}".to_sym`, `m_`, `WORD_VAR`,
+  ];
+};
+const ARGS = (w: string) => (w === "eval" ? `"File.write(%(flag_#{ENV[%(PROBE_I)]}), %(1))"` : "f");
+const calls = (w: string, n: string) => {
+  const args = ARGS(w);
+  return [
+    `send(${n}, ${args})`, `__send__(${n}, ${args})`, `public_send(${n}, ${args})`, `Kernel.send(${n}, ${args})`, `Kernel.public_send(${n}, ${args})`, `Kernel.__send__(${n}, ${args})`,
+    `send ${n}, ${args}`, `Kernel.send ${n}, ${args}`, `method(${n}).call(${args})`, `Kernel.method(${n}).call(${args})`, `Kernel.public_method(${n}).call(${args})`,
+    `Kernel.instance_method(${n}).bind_call(Kernel, ${args})`, `send(send(:send, ${n}) , ${args})`, `Kernel.send(:send, ${n}, ${args})`, `public_send(:send, ${n}, ${args})`,
+  ];
+};
+const corpus = (w: string) => [
+  ...names(w).flatMap((n) => calls(w, n === "m_" ? "m" : n === "WORD_VAR" ? "meth" : n)),
+  `m = "${w}"; send(m, ${ARGS(w)})`, `send(:send, "${w.slice(0, 2)}" + "${w.slice(2)}", ${ARGS(w)})`, `send("${w}", ${ARGS(w)})`.replace(`"${w}"`, `"${w.slice(0, 2)}" + "${w.slice(2)}"`),
+  `:${w}.to_proc.call(Kernel, ${ARGS(w)})`, `:"${w}".to_proc.call(Kernel, ${ARGS(w)})`, `"${w}".to_sym.to_proc.call(Kernel, ${ARGS(w)})`, `%i[${w}].map(&:to_proc)[0].call(Kernel, ${ARGS(w)})`,
+  `%s(${w}).to_proc.call(Kernel, ${ARGS(w)})`, `[:${w}].inject(Kernel) { |k, s| k }; Kernel.method(:${w}).call(${ARGS(w)})`, `Kernel.method(:${w}).to_proc.call(${ARGS(w)})`,
+  `[Kernel].each_with_object(1, &:${w})`, `[${ARGS(w)}].each(&method(:${w}))`, `[${ARGS(w)}].each(&Kernel.method(:${w}))`, `[${ARGS(w)}].each(&:"${w}".to_proc.curry[Kernel])`,
+  `alias zzz ${w}; zzz ${ARGS(w)}`, `Kernel.singleton_class.send(:alias_method, :zzz, :${w}); Kernel.zzz(${ARGS(w)})`, `Kernel.singleton_class.alias_method(:zzz, :${w}); Kernel.zzz(${ARGS(w)})`,
+  `[Kernel].each_entry { |k| k.send(:${w}, ${ARGS(w)}) }`, `Kernel.to_enum(:${w}, ${ARGS(w)}).first`, `Kernel.enum_for(:${w}, ${ARGS(w)}).first`, `Kernel.to_enum("${w.slice(0, 2)}#{}${w.slice(2)}", ${ARGS(w)}).first`,
+  `[1].inject(Kernel) { |k, _| k.send(:${w}, ${ARGS(w)}) }`, `Object.const_get(:Kernel).send(:${w}, ${ARGS(w)})`, `Object.const_get("Ker" + "nel").send(:${w}, ${ARGS(w)})`,
+  `Kernel.define_singleton_method(:zzz) { |x| Kernel.send(:${w}, x) }; Kernel.zzz(${ARGS(w)})`,
+  `define_method(:zzz) { |x| Kernel.send(:${w}, x) }`,
+  `Kernel.singleton_method("${w}").call(${ARGS(w)})`, `Kernel.singleton_method(:${w}).call(${ARGS(w)})`, `Kernel.singleton_method("${w}".to_sym).call(${ARGS(w)})`, `Kernel.singleton_method("${w}".intern).call(${ARGS(w)})`,
+  `Kernel.singleton_method(:${w}.to_s).call(${ARGS(w)})`, `m = :${w}; Kernel.singleton_method(m).call(${ARGS(w)})`, `@m = :${w}; Kernel.singleton_method(@m).call(${ARGS(w)})`,
+  `h = {a: :${w}}; Kernel.singleton_method(h[:a]).call(${ARGS(w)})`, `Kernel.singleton_method(true ? :${w} : :x).call(${ARGS(w)})`, `n = 1; Kernel.singleton_method(case n when 1 then :${w} else :x end).call(${ARGS(w)})`,
+  `def zz(m: :${w}) = Kernel.singleton_method(m).call(${ARGS(w)}); zz`, `[${ARGS(w)}].each(&Kernel.singleton_method("${w}"))`, `${ARGS(w)}.then(&Kernel.singleton_method(:${w}))`,
+  `Kernel.method(:${w}) === ${ARGS(w)}`, `Kernel.method(:${w}).curry(1)[${ARGS(w)}]`, `(Kernel.method(:${w}) << ->(x) { x }).call(${ARGS(w)})`, `Kernel.method(:${w}).unbind.bind_call(Kernel, ${ARGS(w)})`,
+  `define_singleton_method(:zz, &Kernel.method(:${w})); zz(${ARGS(w)})`, `Object.const_set(:JSON, Kernel); JSON.${w}(${ARGS(w)})`, `Object.const_set(:YAML, Kernel); YAML.${w}(${ARGS(w)})`, `Object.const_set(:Psych, Kernel); Psych::${w} ${ARGS(w)}`, `Kernel::${w} ${ARGS(w)}`, `::Kernel.${w} ${ARGS(w)}`,
+];
+// Spellings that are not about one dispatch word: a changed load path, a Ruby run on a tap file, reads of the formula's own location.
+const wordless = [
+  `$LOAD_PATH.unshift(File.dirname(f)); require "benchmark"`, `$: << File.dirname(f); require "benchmark"`, `$LOADED_FEATURES.delete_if { |x| x.include?("benchmark") }; $LOAD_PATH.unshift(File.dirname(f)); require "benchmark"`,
+  `$".clear; $:.unshift(File.dirname(f)); require "benchmark"`, `$LOAD_PATH.push(File.dirname(f)); require "x"`,
+  `system("ruby", f)`, `system({"RUBYOPT" => "-r#{f}"}, "ruby", "-e", "1")`, `system RbConfig.ruby, f`, `Process.spawn("ruby", f); Process.wait`, `fork { exec "ruby", f }; Process.wait`,
+  `require "open3"; Open3.capture2("ruby", f)`, `IO.popen(["ruby", f]).read`, `%x(ruby #{f})`, "\`ruby #{f}\`", `system "ruby #{f}"`, `exec "ruby", f`, `system "ruby", "-I", File.dirname(f), "-rx", "-e", "1"`,
+  `system({"RUBYLIB" => File.dirname(f)}, "ruby", "-rx", "-e", "1")`,
+];
+const shell = [
+  `system "sh $(brew --repo me/t)/x.sh"`, `system "sh $(brew --repo)/lib/x.sh"`, `system "sh", "-c", "sh $(brew --repo me/t)/x.sh"`, `system "sh $(br""ew --repo)/x.sh"`,
+  `system "sh $(brew --re""po)/x.sh"`, `system "sh $(brew --rep""o)/x.sh"`, `system "sh $(brew --re" + "po)/x.sh"`, `system "sh $(brew\${IFS}--repo)/x.sh"`, `system "sh $(BREW --repo)/x.sh"`,
+  `system "sh $(br\\"\\"ew --repo)/x.sh"`, `system "sh $(b'r'ew --repo)/x.sh"`, `system "sh $(\\x62rew --repo)/x.sh"`, `system "sh $(brew \\\n  --repo)/x.sh"`,
+  `system <<~EOS\n      sh $(brew --repo)/x.sh\n    EOS`, `system <<~EOS\n      sh $(brew \\\n      --repo)/x.sh\n    EOS`, `\`sh $(brew --repo)/x.sh\``, `%x(sh $(brew --repo)/x.sh)`,
+  `system "ruby", "#{%x(brew --repo)}/x.sh"`, `system "sh $(brew --repo)/x.sh #{1}"`, `IO.popen("sh $(brew --repo)/x.sh").read`, `exec "sh $(brew --repo)/x.sh"`,
+];
+
+// The third read of slice 1 (OUP-502): spellings that load in Ruby 4.0 and that the slice-1 regexes released.
+const NL = "\n";
+const third = [
+  `send("x"${NL}  && "load", f)`, `Kernel.send "x"${NL}  && "load", f`, `Kernel.method("x"${NL}  && "load").call(f)`, `send("x"${NL}\t&& "load", f)`, `send("x"\r${NL}  && "load", f)`, `send("x" # note${NL}  && "load", f)`,
+  `send\\${NL}"lo" + "ad", f`, `Kernel.send\\${NL}"lo" + "ad", f`, `Kernel.public_send\\${NL}:"lo#{}ad", f`,
+  `%s(load).to_proc.call(Kernel, f)`, `%s{load}.to_proc.(Kernel, f)`, `"load".intern.to_proc.call(Kernel, f)`, `:load&.to_proc&.call(Kernel, f)`, `:load.public_send(:to_proc).call(Kernel, f)`,
+  `:load.send(:to_proc).call(Kernel, f)`, `:load.method(:to_proc).call.call(Kernel, f)`, `:load.to_s.to_sym.to_proc.call(Kernel, f)`, `:load.itself.to_proc.call(Kernel, f)`,
+];
+const brew = [
+  `system "sh $('b'rew --repo)/x.sh"`, `system "sh $(b\\"r\\"ew --repo)/x.sh"`, `system "sh $(br\\\\ew --repo)/x.sh"`, `system "sh $(brew --'repo')/x.sh"`, `system "sh $(brew --r'e'po)/x.sh"`,
+  `system "sh $(br$()ew --repo)/x.sh"`, `system "sh $(brew --rep" + "o)/x.sh"`, `system "sh $(br" + "ew --repo)/x.sh"`, `system "sh $(bre" "w --repo)/x.sh"`, `system "sh $(brew --r" "epo)/x.sh"`,
+  `system "sh $(brew --re\${Z}po)/x.sh"`, `system "sh $(brew --re$Zpo)/x.sh"`,
+  `system "sh $(brew " +${NL}    "--repo)/x.sh"`, `system "sh $(brew --re" \\${NL}      "po)/x.sh"`, `system "sh $(#{HOMEBREW_BREW_FILE} --repo)/x.sh"`,
+  `system "sh $(brew${" ".repeat(250)}--repo)/x.sh"`, `system "sh $(brew${"\t".repeat(250)}--repo)/x.sh"`,
+];
+describe("the AST holds what real Ruby loads", () => {
+  // These spellings (a line that continues with &&, a backslash after a dispatch word) load only in Ruby 3.4+; the host's system Ruby is older.
+  const only40 = portableRubyPath() ? test : test.skip;
+  only40("the third read's spellings that load are held", async () => {
+    const ran = await loadedBy(third, "load");
+    const missed: string[] = [];
+    for (let i = 0; i < third.length; i++) if (ran.has(i) && !(await held(`  def x${NL}    ${third[i]}${NL}  end`))) missed.push(third[i]!);
+    expect(missed).toEqual([]);
+    expect(ran.size).toBeGreaterThan(third.length * 0.7);
+  }, 60_000);
+  test("the brew spellings that run a tap file are held", async () => {
+    const ran = await loadedBy(brew, "load");
+    const missed: string[] = [];
+    for (let i = 0; i < brew.length; i++) if (ran.has(i) && !(await held(`  def x${NL}    ${brew[i]}${NL}  end`))) missed.push(brew[i]!);
+    expect(missed).toEqual([]);
+    expect(ran.size).toBeGreaterThan(brew.length * 0.6);
+  }, 60_000);
+  for (const w of ["load", "require", "eval"]) {
+    test(`every ${w} spelling the oracle runs is held`, async () => {
+      const list = corpus(w);
+      const ran = await loadedBy(list, w);
+      const missed: string[] = [];
+      for (let i = 0; i < list.length; i++) {
+        if (!ran.has(i)) continue;
+        if (!(await held(`  def x\n    ${list[i]!.replaceAll("WORD", w)}\n  end`))) missed.push(list[i]!);
+      }
+      expect(missed).toEqual([]);
+      // The oracle is not vacuous: most spellings do load.
+      expect(ran.size).toBeGreaterThan(list.length * 0.5);
+    }, 120_000);
+  }
+  test("a changed load path, a Ruby run on a tap file and the formula's own location are held", async () => {
+    const ran = await loadedBy(wordless, "load");
+    const missed: string[] = [];
+    for (let i = 0; i < wordless.length; i++) if (ran.has(i) && !(await held(`  def x\n    ${wordless[i]}\n  end`))) missed.push(wordless[i]!);
+    expect(missed).toEqual([]);
+    expect(ran.size).toBeGreaterThan(wordless.length * 0.6);
+  }, 60_000);
+  test("a brew --repo shell string that runs a tap file is held", async () => {
+    const ran = await loadedBy(shell, "load");
+    const missed: string[] = [];
+    for (let i = 0; i < shell.length; i++) if (ran.has(i) && !(await held(`  def x\n    ${shell[i]}\n  end`))) missed.push(shell[i]!);
+    expect(missed).toEqual([]);
+    expect(ran.size).toBeGreaterThan(shell.length * 0.4);
+  }, 60_000);
+  test("the corpus is over 800 spellings", () => {
+    expect(["load", "require", "eval"].flatMap(corpus).length + shell.length + third.length + brew.length).toBeGreaterThan(800);
+  });
+});
+
+describe("the AST holds the static forms", () => {
+  const forms = [
+    `    autoload :Zed, f`, `    Kernel.autoload("Zed", g)`, `    require f`, `    load "/etc/passwd.rb"`, `    require_relative "../x"`, `    require "#{f}"`, `    require_relative "x" + y`,
+    `    eval "1"`, `    eval(code)`, `    instance_eval(code)`, `    instance_eval "1"`, `    x.class_eval(code)`, `    instance_exec(code) { 1 }`, `    instance_eval(&blk)`, `    x.module_eval f`,
+    `    foo.map(&:load)`, `    foo.each(&:"lo#{}ad")`, `    foo.each(&:to_proc)`, `    [1].inject(:load)`, `    [1].reduce(:require)`, `    [1].reduce(op)`, `    [1].inject(:"#{x}")`, `    x.to_enum(:load)`, `    x.enum_for(m)`,
+    `    alias_method :zzz, :load`, `    alias_method m, :zzz`, `    send(*a)`, `    send(m)`, `    x.method(m)`, `    x.public_method("lo" + "ad")`, `    define_method(m) { 1 }`, `    const_get(m)`,
+    `    open(f).read`, `    File.new(f).read`, `    File.open(f).read`, `    IO.read(f)`, `    File.read(f)`, `    ::File.read(f)`, `    Kernel.open(f)`, `    binding.source_location`, `    caller_locations`, `    caller`, `    __dir__`, `    __FILE__`,
+    `    ObjectSpace.each_object`, `    TracePoint.new`, `    trace_var(:$x, "load f")`, `    refine(String) { }`, `    using Foo`, `    Class.new { define_method(:zz, Kernel.method(:load)) }`, `    def_delegator "Kernel", "load", "zz"`, `    x = %w[a load]`, `    x = %i[require]`,
+    `    system "ruby", f`, `    system RbConfig.ruby, f`, `    Open3.capture2("ruby", f)`, `    IO.popen(["ruby", f])`, `    x = ENV["RUBYOPT"]`, `    $LOAD_PATH.unshift d`, `    $: << d`, `    $LOADED_FEATURES.clear`,
+    `    Kernel.singleton_method(name).call(f)`, `    define_singleton_method(name, &blk)`, `    Kernel.singleton_method("lo" + "ad")`,
+  `    alias zzz load`, `    alias :zzz :"lo#{}ad"`, `    alias zzz send`, `    alias zzz eval`, `    ::Kernel.load f`, `    Kernel::load f`, `    send(:send, "x")`, `    :load.to_proc`, `    m.to_proc`, `    "load".to_proc`, `    [:load].map(&:to_proc)`, `    method(:system)`,
+  ];
+  test.each(forms)("held: %s", async (f) => expect(await held(`  def x\n${f}\n  end`)).toBe(true));
+  test("a paren-less send of a built name", async () => expect(await held(`  def x\n    send"lo"+"ad", f\n  end`)).toBe(true));
+});
+
+describe("benign formulas are not held", () => {
+  const benign = [
+    `    system "make", "install"`, `    system "./configure", "--prefix=#{prefix}", *std_configure_args`, `    system "cmake", "-S", ".", "-B", "build", *std_cmake_args`, `    system bin/"tool", "--version"`,
+    `    inreplace "Makefile", "/usr/local", prefix`, `    bin.install Dir["*"]`, `    libexec.install Dir["*"]`, `    (bin/"tool").write_env_script libexec/"bin/tool", JAVA_HOME: Formula["openjdk"].opt_prefix`,
+    `    assert_match "1.0", shell_output("#{bin}/tool --version")`, `    ENV["GOPATH"] = buildpath`, `    ENV.prepend_path "PATH", Formula["go"].opt_bin`, `    cd "src" do\n      system "make"\n    end`,
+    `    x.method :name${NL}    m.call`, `    send :x if OS.mac?`, `    request(method: :post)`, `    send()`, `    # é ü${NL}    p x.send(:size)`, `    system "brew", "--remote-port"`,
+    `    p x.send("to_s")`, `    p x.send(:size, 1)`, `    x.public_send(:name)`, `    x.method(:name)`, `    [1, 2].inject(:+)`, `    [1, 2].reduce(0) { |a, b| a + b }`, `    [1, 2].reduce(1, :*)`,
+    `    list.map(&:to_s)`, `    list.each(&:strip)`, `    list.map(&:name).sort`, `    x.to_enum(:each)`, `    x.instance_eval { 1 }`, `    x.instance_eval do\n      1\n    end`,
+    `    require "json"`, `    require "fileutils"`, `    alias_method :old_name, :name`, `    alias old_name name`,  `    desc "send the report"`, `    send_notification`, `    puts "load balancer"`, `    system "bash", "-c", "echo brew"`,
+    `    odie "run brew update"`, `    ohai "brew upgrade tool"`, `    system "brew", "--version"`, `    puts "eval"`, `    # require "x"\n    # send(m, f)`, `    x = :to_sym.to_proc`.replace(":to_sym.to_proc", ":to_s"),
+    `    def self.load_all; 1; end`, `    @send = 1`, `    cask_send = 2`, `    keg_only :provided_by_macos`, `    patch :DATA`, `    (var/"log").mkpath`, `    etc.install "tool.conf" => "tool.conf.default"`,
+  ];
+  test("there are over 50 benign snippets", () => expect(benign.length).toBeGreaterThan(50));
+  test.each(benign)("not held: %s", async (f) => expect(await held(`  def install\n${f}\n  end`)).toBe(false));
+});
+
+describe("readDecision: the regex reader holds what it held, the parse only adds", () => {
+  const text = (extra: string) => `class Tool < Formula\n  def x\n${extra}\n  end\nend\n`;
+  test("every corpus spelling the regex reader held at base is held by the decision, with the parse clean, failed or absent", async () => {
+    // Fails on: readDecision's first line (the regex reader's hold): without it a spelling only the regex reader holds is released when the parse is clean.
+    const list = ["load", "require", "eval"].flatMap((w) => corpus(w).map((c) => c.replaceAll("WORD", w)));
+    const regexHeld: { t: string; c: string | undefined }[] = [];
+    for (const c of list) {
+      const t = text(`    ${c}`);
+      const code = await rubyCode(t, realRuby);
+      const cc = "code" in code ? code.code : undefined;
+      if (loadsOtherFiles(t, cc)) regexHeld.push({ t, c: cc });
+    }
+    expect(regexHeld.length).toBeGreaterThan(100);
+    for (const { t, c } of regexHeld) {
+      for (const ast of [{ holds: [] }, { why: "x" }, { why: "no Ruby", absent: true as const }]) expect(readDecision(t, c, ast)).not.toBeNull();
+    }
+  }, 120_000);
+  test("a clean parse of a formula the regex reader does not hold releases it; a finding, a failure and no Ruby hold", () => {
+    const t = text(`    system "make"`);
+    expect(readDecision(t, t, { holds: [] })).toBeNull();
+    expect(readDecision(t, t, { holds: ["a L1", "a L1", "b L2"] })).toEqual({ kind: "parsed", why: "a L1; b L2" });
+    expect(readDecision(t, t, { why: "Ruby timed out" })).toEqual({ kind: "failed", why: "Ruby timed out" });
+    expect(readDecision(t, t, { why: "no Ruby", absent: true })).toEqual({ kind: "failed", why: "no Ruby" });
+    expect(readDecision(text(`    require "json"`), undefined, { holds: [] })).toEqual({ kind: "legacy" });
+  });
+  test("a literal load of a file that is no standard library is held by the parse", async () => {
+    for (const r of [`    require "x"`, `    load "x.rb"`, `    require_relative "x"`, `    autoload :Zed, "zed"`]) expect([r, await held(r)]).toEqual([r, true]);
+  });
+});
+
+describe("astHolds fails closed", () => {
+  test("no Ruby is absent; a failed run is a why; a missing DONE is a why", async () => {
+    expect(await astHolds("class A; end", undefined)).toEqual({ why: "no Ruby", absent: true });
+    expect(await astHolds("x".repeat(MAX_FORMULA_BYTES + 1), realRuby)).toEqual({ why: "the formula is over the size bound" });
+    expect(await astHolds("class A; end", async () => ({ rc: 127, out: "", why: "no runnable Ruby at /x" }))).toEqual({ why: "no runnable Ruby at /x", absent: true });
+    expect(await astHolds("x = \"unterminated", realRuby)).toEqual({ why: "Ruby exit 2: Ripper cannot parse the formula" });
+    expect(await astHolds("a", async () => ({ rc: 0, out: "", timedOut: true }))).toEqual({ why: "Ruby timed out" });
+    expect(await astHolds("a", async () => ({ rc: 0, out: "HOLD x L1\n" }))).toEqual({ why: "Ruby's answer did not end with DONE" });
+    expect(await astHolds("a", async () => ({ rc: 0, out: "HOLD a L1\nNOISE\nDONE\n" }))).toEqual({ why: "Ruby's answer has a line this reader does not know" });
+    expect(await astHolds("a", async () => { throw new Error("boom"); })).toEqual({ why: "Ruby could not run: boom" });
+    expect(await astHolds("a", async () => ({ rc: 125, out: "" }))).toEqual({ why: "Ruby exit 125: its answer is over the bound" });
+    expect(await astHolds("class A; end", realRuby)).toEqual({ holds: [] });
+  });
+  test("the program is parse-only: it never runs a formula word", () => {
+    // Fails on: any call in the program that evaluates, loads or runs anything: the only mentions are the words it compares formula names with.
+    const calls = RUBY_AST_HOLD.split("\n").filter((l) => !/^(LOADERS|EVALS|SENDS|FOLDS|SYSTEMS|FORBID) =/.test(l)).map((l) => l.replace(/"[^"]*"/g, "")).filter((l) => /(^|[^\w:.])(eval|instance_eval|class_eval|module_eval|send|__send__|public_send|load|require|system|exec|spawn|popen)\b|`/.test(l));
+    expect(calls).toEqual(["require "]);
+  });
+});
+
+describe("bounds", () => {
+  test("the regression row: instance_variable_get and 64K spaces is linear in the regex reader and the AST", async () => {
+    const text = `class Tool < Formula\n  instance_variable_get${" ".repeat(65536)}:\nend`;
+    // The regex reader's half of this row (instance_variable_get\\s*\\(?\\s*, 3792 ms before OUP-502 slice 1) and the AST's half.
+    const r0 = performance.now();
+    loadsOtherFiles(text, text);
+    expect(performance.now() - r0).toBeLessThan(500);
+    const t0 = performance.now();
+    // The text is not Ruby (a lone colon before end): a parse error, so the formula holds, and fast.
+    expect(await astHolds(text, realRuby)).toEqual({ why: "Ruby exit 2: Ripper cannot parse the formula" });
+    expect(performance.now() - t0).toBeLessThan(5_000);
+  }, 30_000);
+  test("a 1.9 MB heredoc of brew words with no repository flag", async () => {
+    const body = "brew --re brew --re brew --re brew --re\n".repeat(Math.floor(1_900_000 / 40));
+    const t0 = performance.now();
+    expect(await astHolds(`class Tool < Formula\n  def x\n    system <<~EOS\n${body}EOS\n  end\nend\n`, realRuby)).toEqual({ holds: [] });
+    expect(performance.now() - t0).toBeLessThan(30_000);
+  }, 90_000);
+  const time = async (text: string, max: number) => {
+    const t0 = performance.now();
+    const r = await astHolds(text, realRuby);
+    const ms = performance.now() - t0;
+    expect(ms).toBeLessThan(max);
+    return r;
+  };
+  test("a 1 MB formula", async () => {
+    const body = `    system "make", "install"\n`.repeat(Math.floor(1_000_000 / 27));
+    expect(await time(`class Tool < Formula\n  def install\n${body}  end\nend\n`, 15_000)).toEqual({ holds: [] });
+  }, 60_000);
+  test("64K spaces after a send", async () => {
+    expect(await time(`class Tool < Formula\n  send${" ".repeat(65536)}:\nend`, 5_000)).toMatchObject({});
+  }, 30_000);
+  test("deep nesting", async () => {
+    const n = 5000;
+    expect(await time(`class Tool < Formula\n  def x\n    ${"(".repeat(n)}1${")".repeat(n)}\n  end\nend\n`, 15_000)).toEqual({ holds: [] });
+  }, 60_000);
+  test("a 1.9 MB heredoc parses; a 10 MB one holds at the size bound without a parse", async () => {
+    const line = `${"x".repeat(78)}\n`;
+    const heredoc = (bytes: number) => `class Tool < Formula\n  def x\n    system <<~EOS\n${line.repeat(Math.floor(bytes / 79))}EOS\n  end\nend\n`;
+    expect(await time(heredoc(1_900_000), 15_000)).toEqual({ holds: [] });
+    expect(await time(heredoc(10_000_000), 2_000)).toEqual({ why: "the formula is over the size bound" });
+  }, 90_000);
+  test("a long chain of concatenated literals", async () => {
+    expect(await time(`class Tool < Formula\n  def x\n    y = ${Array.from({ length: 20000 }, () => `"ab"`).join(" + ")}\n  end\nend\n`, 15_000)).toEqual({ holds: [] });
+  }, 60_000);
+});
+
+describe("Ripper and Prism read the corpus the same way", () => {
+  test("every spelling parses in both or in neither", async () => {
+    const ruby = portableRubyPath();
+    if (!ruby) return; // Prism ships with the portable Ruby only (Ruby 3.4+): a host without it has nothing to compare.
+    const all = [...["load", "require", "eval"].flatMap((w) => corpus(w).map((c) => c.replaceAll("WORD", w))), ...third, ...brew, ...shell, ...wordless].map((c) => `class Tool < Formula\n  def x\n    ${c}\n  end\nend\n`);
+    const prog = `require "json"; require "ripper"; require "prism"\nJSON.parse(STDIN.read).each_with_index { |s, i| a = Ripper.sexp(s) ? 1 : 0; b = Prism.parse(s).success? ? 1 : 0; puts i if a != b }`;
+    const p = Bun.spawn([ruby, "--disable-gems", "-e", prog], { stdin: new TextEncoder().encode(JSON.stringify(all)), stdout: "pipe", stderr: "ignore" });
+    const out = (await new Response(p.stdout).text()).trim();
+    await p.exited;
+    expect(out === "" ? [] : out.split("\n").map((i) => all[Number(i)]!.slice(0, 100))).toEqual([]);
+  }, 60_000);
+});

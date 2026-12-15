@@ -5,8 +5,10 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FORMULA_TAIL, SURFACE_TAIL, formulaReview, VERDICT_CONTRACT, type FormulaEnv } from "../../src/apply/formula.ts";
+import { RUBY_AST_HOLD } from "../../src/apply/formula-ast.ts";
+import { loadsOtherFiles } from "../../src/apply/formula-gates.ts";
 import { scripted } from "./helpers.ts";
-import { APPROVE, cleanupFixtures, fixture, git, GIT_TIMEOUT_MS, mustGit, OFFICIAL, OTHER, PREBUILT, rb, SOURCE, TAP, type Fx } from "./tap-fixture.ts";
+import { APPROVE, cleanupFixtures, fixture, git, GIT_TIMEOUT_MS, mustGit, OFFICIAL, OTHER, PREBUILT, rb, realRuby, SOURCE, TAP, type Fx } from "./tap-fixture.ts";
 
 afterAll(cleanupFixtures);
 
@@ -132,7 +134,7 @@ describe("formulaReview", () => {
   });
   for (const [label, extra] of [
     ["require_relative", `  require_relative "helper"`],
-    ["Kernel.require", `  Kernel.require "json"`],
+    ["Kernel.require of a file that is no standard library", `  Kernel.require "tool_helper"`],
     ["instance_eval IO.read", `  instance_eval IO.read("#{__FILE__}/../x.rb")`],
     ["File.readlines", `  LIST = File.readlines(buildpath/"x")`],
     ["Pathname", `  HELPER = Pathname.new("x")`],
@@ -170,6 +172,41 @@ describe("formulaReview", () => {
     expect(v).toMatchObject({ rc: 1, calls: 0 });
     expect(v.reason).toStartWith("formula loads other tap files");
     expect(v.reason).toEndWith("manual review: util/foo.go (the formula's raw text was read: Ruby exit 1)");
+  });
+  describe("the formula's own parse (OUP-574)", () => {
+    const util2 = (t: string) => { mkdirSync(join(t, "util")); writeFileSync(join(t, "util/foo.go"), "package util\n"); };
+    const run = async (extra: string, ruby: FormulaEnv["ruby"]) => {
+      const fx = fixture({ oldExtra: extra, newExtra: extra, after: util2 });
+      const { r } = scripted([], APPROVE);
+      const env: FormulaEnv = { ...fx.env, ruby };
+      return formulaReview(env, r, { pkg: "tool", tap: TAP, oldVer: "1.0", newVer: "1.1", artifact: "prebuilt", tapDir: fx.tap, head: fx.head, newUrl: PREBUILT("1.1"), officialTaps: OFFICIAL, host: "fixture", notify: () => {} });
+    };
+    const built = `  def caveats\n    Kernel.singleton_method(name).call("x.rb")\n  end`;
+    test("a load through a built name the regex reader releases is held by the parse, and says it was parsed", async () => {
+      // Fails on: the wiring in formulaReview: without the astHolds call this formula is released with the other tap file unreviewed.
+      // The premise: the regex reader (with OUP-502 slice 1's rules) releases a singleton_method of a computed name.
+      expect(loadsOtherFiles(`class Tool < Formula\n${built}\nend\n`)).toBe(false);
+      const v = await run(built, realRuby);
+      expect(v).toMatchObject({ rc: 1, calls: 0 });
+      expect(v.reason).toStartWith("formula loads or runs a file it does not name (parsed: computed-name L");
+      expect(v.reason).toEndWith("and other tap files changed — manual review: util/foo.go");
+    });
+    test("a parse that fails holds; no Ruby at all holds too; a formula the regex reader holds keeps its old message", async () => {
+      const failing: FormulaEnv["ruby"] = async (program, stdin) => (program === RUBY_AST_HOLD ? { rc: 2, out: "" } : realRuby(program, stdin));
+      const v = await run(`  def caveats\n    bin.install "tool"\n  end`, failing);
+      expect(v).toMatchObject({ rc: 1, calls: 0 });
+      expect(v.reason).toBe("formula could not be parsed by Ruby (Ruby exit 2: Ripper cannot parse the formula) and other tap files changed — manual review: util/foo.go");
+      const absent: FormulaEnv["ruby"] = async (program, stdin) => (program === RUBY_AST_HOLD ? { rc: 127, out: "", why: "no runnable Ruby at /x" } : realRuby(program, stdin));
+      const noRuby = await run(`  def caveats\n    bin.install "tool"\n  end`, absent);
+      expect(noRuby).toMatchObject({ rc: 1, calls: 0 });
+      expect(noRuby.reason).toStartWith("formula could not be parsed by Ruby (no runnable Ruby at /x)");
+      // Fails on: readDecision's regex line: a require the regex reader holds is held with its old message, with or without Ruby.
+      for (const ruby of [absent, realRuby]) {
+        const withRequire = await run(`  def caveats\n    require "json"\n  end`, ruby);
+        expect(withRequire).toMatchObject({ rc: 1, calls: 0 });
+        expect(withRequire.reason).toStartWith("formula loads other tap files");
+      }
+    });
   });
   test("R4 a formula that names scripts/setup.sh in its text, and only that file changed → FLAG, names changed tap files", async () => {
     const extra = `  def caveats\n    system "scripts/setup.sh"\n  end`;

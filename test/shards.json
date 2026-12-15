@@ -232,6 +232,7 @@
   "test/apply/dependents-unit.test.ts",
   "test/apply/firewall.test.ts",
   "test/apply/formula-gates.test.ts",
+  "test/apply/formula-ast.test.ts",
   "test/apply/last-run.test.ts",
   "test/apply/launchd.test.ts",
   "test/apply/outcome.test.ts",
