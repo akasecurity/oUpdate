@@ -24,7 +24,7 @@ const command = {
   workRoot: "/tmp/oupdate-review",
 };
 
-const OPENAI_VALID = "type, name, baseUrls, model, apiKeyEnv, maxTokens, timeoutMs, extraBody, headers, expectHeaders, retryDelaysMs, servedByHeader";
+const OPENAI_VALID = "type, name, baseUrls, model, apiKeyEnv, apiKeyKeychain, apiKeyFile, maxTokens, timeoutMs, extraBody, headers, expectHeaders, retryDelaysMs, servedByHeader";
 const COMMAND_VALID = "type, name, argv, timeoutMs, workRoot";
 
 const keysOf = (v: object) => Object.keys(v).sort();

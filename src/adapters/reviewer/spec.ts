@@ -12,10 +12,23 @@ const isStrMap = (v: unknown): v is Record<string, string> => !!v && typeof v ==
 
 // Same refusal as apply/config.ts and targets/strict.ts. expectHeaders and retryDelaysMs are accepted ahead of the code that reads them, so that merge does not refuse a config that already sets them.
 const COMMAND_KEYS = ["type", "name", "argv", "timeoutMs", "workRoot"];
-const OPENAI_KEYS = ["type", "name", "baseUrls", "model", "apiKeyEnv", "maxTokens", "timeoutMs", "extraBody", "headers", "expectHeaders", "retryDelaysMs", "servedByHeader"];
+const OPENAI_KEYS = ["type", "name", "baseUrls", "model", "apiKeyEnv", "apiKeyKeychain", "apiKeyFile", "maxTokens", "timeoutMs", "extraBody", "headers", "expectHeaders", "retryDelaysMs", "servedByHeader"];
 
 function refuseUnknown(o: Record<string, unknown>, block: string, keys: readonly string[]): void {
   for (const k of Object.keys(o)) if (!keys.includes(k)) throw new Error(`${block}: unknown key ${k} (valid keys: ${keys.join(", ")})`);
+}
+
+const PLAIN = /^[^\u0000-\u001f\u007f]+$/;
+/** At most one key source; a Keychain item is {service, account} of plain text, a key file an absolute path. */
+function checkKeySources(o: Record<string, unknown>): void {
+  const set = ["apiKeyEnv", "apiKeyKeychain", "apiKeyFile"].filter((k) => o[k] !== undefined);
+  if (set.length > 1) throw new Error(`openai reviewer: ${set.join(" and ")} are both set; use one key source`);
+  const k = o.apiKeyKeychain;
+  if (k !== undefined) {
+    const ok = !!k && typeof k === "object" && !Array.isArray(k) && Object.keys(k).sort().join() === "account,service" && [(k as any).service, (k as any).account].every((v) => typeof v === "string" && v.length > 0 && v.length <= 200 && PLAIN.test(v));
+    if (!ok) throw new Error("openai reviewer apiKeyKeychain must be {service, account}: two non-empty plain strings of at most 200 characters");
+  }
+  if (o.apiKeyFile !== undefined && (typeof o.apiKeyFile !== "string" || !o.apiKeyFile.startsWith("/") || !PLAIN.test(o.apiKeyFile) || o.apiKeyFile.length > 1000)) throw new Error("openai reviewer apiKeyFile must be an absolute path");
 }
 
 export function validateReviewerSpec(v: unknown): ReviewerSpec {
@@ -39,6 +52,7 @@ export function validateReviewerSpec(v: unknown): ReviewerSpec {
     if (o.expectHeaders !== undefined && !isStrMap(o.expectHeaders)) throw new Error("openai reviewer expectHeaders must be an object of string to string");
     checkExpectHeaders(o.expectHeaders as Record<string, string> | undefined);
     checkServedByHeader(o.servedByHeader);
+    checkKeySources(o);
     return o as unknown as ReviewerSpec;
   }
   throw new Error(`reviewer type must be command or openai, got ${String(o.type)}`);

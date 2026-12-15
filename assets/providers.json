@@ -1,0 +1,13 @@
+{
+  "provenance": "The record shape (id, name, apiBase, env, doc) follows the provider.toml convention of the models.dev project (name, env list, API base URL); only the shape is copied, no data or code is taken. Each apiBase is the provider's own OpenAI-compatible chat-completions base as its documentation names it; check a row against the doc link before changing it.",
+  "providers": [
+    { "id": "openai", "name": "OpenAI", "apiBase": "https://api.openai.com/v1", "env": ["OPENAI_API_KEY"], "doc": "https://platform.openai.com/docs/api-reference/chat", "models": [] },
+    { "id": "google", "name": "Google Gemini (OpenAI compatibility)", "apiBase": "https://generativelanguage.googleapis.com/v1beta/openai", "env": ["GEMINI_API_KEY"], "doc": "https://ai.google.dev/gemini-api/docs/openai", "models": [] },
+    { "id": "mistral", "name": "Mistral", "apiBase": "https://api.mistral.ai/v1", "env": ["MISTRAL_API_KEY"], "doc": "https://docs.mistral.ai/api/", "models": [] },
+    { "id": "groq", "name": "Groq", "apiBase": "https://api.groq.com/openai/v1", "env": ["GROQ_API_KEY"], "doc": "https://console.groq.com/docs/openai", "models": [] },
+    { "id": "openrouter", "name": "OpenRouter", "apiBase": "https://openrouter.ai/api/v1", "env": ["OPENROUTER_API_KEY"], "doc": "https://openrouter.ai/docs/api-reference/overview", "models": [] },
+    { "id": "together", "name": "Together AI", "apiBase": "https://api.together.xyz/v1", "env": ["TOGETHER_API_KEY"], "doc": "https://docs.together.ai/docs/openai-api-compatibility", "models": [] },
+    { "id": "ollama", "name": "Ollama (a server on this Mac)", "apiBase": "http://127.0.0.1:11434/v1", "env": [], "doc": "https://github.com/ollama/ollama/blob/main/docs/openai.md", "models": [], "local": true },
+    { "id": "lmstudio", "name": "LM Studio (a server on this Mac)", "apiBase": "http://127.0.0.1:1234/v1", "env": [], "doc": "https://lmstudio.ai/docs/app/api/endpoints/openai", "models": [], "local": true }
+  ]
+}
