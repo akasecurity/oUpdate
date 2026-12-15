@@ -519,6 +519,30 @@ describe.skipIf(!mac)("a command_wrapper cask", () => {
     symlinkSync(g.script, join(g.env.prefix, "bin", "agy"));
     expect(gkLinked(g.env, g.ver)).toEqual([g.script]);
   });
+  test("a binary named with $, a backtick or a backslash is not taken: bash would expand it", () => {
+    // Fails on: the `$`, backtick and backslash in the path class of WRAPPER_EXEC (gatekeeper.ts): a file literally named ver/$(x) was accepted and bash runs command x.
+    for (const name of ["$(x)", "`x`", "a\\b", "${x}"]) {
+      const f = wrapped({ target: (v) => join(v, name) });
+      copyFileSync("/bin/echo", join(f.ver, name));
+      expect(gkLinked(f.env, f.ver), name).toEqual([f.script]);
+    }
+  });
+  test("a link into a sibling folder named like the version dir plus a suffix is outside it", () => {
+    // Fails on: the `/` after realpathSync(ver) in wrapperTarget (gatekeeper.ts): <ver>-evil starts with the text of <ver>.
+    const f = wrapped({ target: (v) => join(v, "d", "antigravity") });
+    const evil = `${f.ver}-evil`;
+    mkdirSync(evil);
+    copyFileSync("/bin/echo", join(evil, "antigravity"));
+    symlinkSync(evil, join(f.ver, "d"));
+    expect(gkLinked(f.env, f.ver)).toEqual([f.script]);
+  });
+  test("an invalid UTF-8 byte in the wrapper is refused, though it decodes to a path that exists", () => {
+    // Fails on: the printable-ASCII class on the wrapper text in wrapperTarget (gatekeeper.ts): the byte decoded to U+FFFD, a file of that name in the version dir was accepted, and bash looks for another file.
+    const f = wrapped({ target: (v) => join(v, "\ufffd") });
+    copyFileSync("/bin/echo", join(f.ver, "\ufffd"));
+    writeFileSync(f.script, Buffer.concat([Buffer.from(`#!/bin/bash\nexec "${f.ver}/`), Buffer.from([0xff]), Buffer.from('" "$@"\n')]));
+    expect(gkLinked(f.env, f.ver)).toEqual([f.script]);
+  });
   test("a wrapper over 4 KB is not read", () => {
     // Fails on: the size cap in gkLinked.
     const f = wrapped({ script: (t) => `#!/bin/bash\n${"# pad\n".repeat(900)}exec "${t}" "$@"\n` });
