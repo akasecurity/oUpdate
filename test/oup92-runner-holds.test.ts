@@ -1451,6 +1451,24 @@ describe("round 37: an unknown command in front of a package runner", () => {
     }
   });
 
+  // A wrapper option spelling the table reads as the real tool does (clusters, a unique long prefix, a value attached or in the next word) steps to the runner behind it; one it does not know
+  // is stepped as a flag, so the runner is still dispatched. Fails on: the cluster step of wrapStep (sf and sv), the lenient step of an unknown word, the unique-prefix step of the long options, the lenient step of stripWrapper.
+  test("1b. wrapper options in the spellings the real tools accept, and one the table does not know", () => {
+    const heads = [
+      "arch -64", "arch -arch=arm64", "arch -c -arm64", "arch -e X=1 -arm64", "arch -d X -arm64",
+      "timeout -fv 5", "timeout -fs KILL 5", "timeout --fore 5", "timeout -vk2 5", "timeout --sig KILL 5", "timeout --kill-after=2 5",
+      "caffeinate -it 5", "setsid -fw", "ionice --class 3", "ionice -c 3 -n 7", "nice --adj=5", "nice -n 5", "stdbuf -oL", "chrt -o", "chrt --other", "chrt -b", "chrt 1", "chrt -f 1",
+      "timeout --bogus 5", "arch --bogus", "nice --bogus", "chrt --bogus 1", "timeout -Z 5", "chrt -Z 1", "arch -Z", "ionice -Z", "chrt -Z",
+    ];
+    for (const h of heads) {
+      expect(withScripts(`${h} npm run setup`), `${h} npm run setup`).toBe(true);
+      expect(withScripts(`${h} npm start`, "start"), `${h} npm start`).toBe(true);
+      expect(withScripts(`sh -c '${h} npm run setup'`), `sh -c '${h} npm run setup'`).toBe(true);
+      expect(withScripts(`y=$(${h} npm run setup)`), `y=$(${h} npm run setup)`).toBe(true);
+      expect(withScripts(`${h} npm run setup | cat`), `${h} npm run setup | cat`).toBe(true);
+    }
+  });
+
   test("2. plain commands with the word npm as an argument are not wrappers", () => {
     expect(held({ postinstall: "echo npm run setup", setup: "node test/setup.js" }, { "test/setup.js": "1\n" }, { "test/setup.js": "evil()\n" })).toBe(false);
   });

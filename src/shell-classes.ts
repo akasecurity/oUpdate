@@ -1,4 +1,5 @@
 import { sudoOpt } from "./sudo-opts.ts";
+import { WRAP_STEP, wrapStep } from "./wrap-step.ts";
 // Classes of install-script shell forms that run code the scan cannot name from the text. `flagBody(text)` reads one
 // shell body and returns one hit per class it finds; the caller reads every file of the package for each hit, as it
 // does for an unrecognised runner. It never removes a widening, it only adds one, and it never dispatches.
@@ -528,6 +529,7 @@ const WRAP: Record<string, { val: string[]; dur?: boolean }> = {
   builtin: { val: [] },
   nice: { val: ["-n", "--adjustment"] },
   ionice: { val: ["-c", "-n", "-p", "-P", "-u", "-t"] },
+  chrt: { val: [], dur: true },
   timeout: { val: ["-s", "-k", "--signal", "--kill-after"], dur: true },
   sudo: { val: [] }, // its options are read by sudoOpt (src/sudo-opts.ts), the table every reader shares
   doas: { val: ["-u", "-C"] },
@@ -982,7 +984,14 @@ function walk(text: string, depth: number, hits: Hit[], parent: State): void {
       const name = BASE(w[0]!.text);
       wrapped = true;
       let k = 1;
-      for (; k < w.length; k++) {
+      // timeout, nice, stdbuf, ionice, setsid, chrt, caffeinate and arch: the options and operands are read with the table the install closure reads (an option it does not know is read as before the table).
+      let tabled = false;
+      if (Object.hasOwn(WRAP_STEP, name)) {
+        const texts = w.map((x) => x.text);
+        const j = wrapStep(name, texts, 1);
+        if (j !== undefined) { k = j; tabled = true; }
+      }
+      if (!tabled) for (; k < w.length; k++) {
         if (name === "command" && /^-[pvV]*[vV][pvV]*$/.test(w[k]!.text)) { lookup = true; break; } // command -v node: a lookup, nothing runs
         const t = w[k]!.text;
         if (name === "coproc" && k === 1 && w[2]?.text === "{") { k = 2; break; } // coproc NAME { ...; }
@@ -1004,7 +1013,7 @@ function walk(text: string, depth: number, hits: Hit[], parent: State): void {
         else if (name === "env" && t.startsWith("-S") && t.length > 2) nested(t.slice(2));
         else if (name === "env" && t.startsWith("-C") && t.length > 2) stageCwd = true;
       }
-      if (spec.dur && k < w.length) k++;
+      if (spec.dur && !tabled && k < w.length) k++;
       const w0 = w;
       w = w.slice(k);
       while (w.length && !w[0]!.q && (w[0]!.text === "{" || w[0]!.text === "!")) w = w.slice(1); // time { cmd; }

@@ -3,6 +3,8 @@
 // or more keys than the star walk is allowed to touch.
 import { flagBody } from "./shell-classes.ts";
 import { sudoOpt, sudoLookupDir, sudoLookupDirAttached, SUDO_SHORT_VALUE } from "./sudo-opts.ts";
+import { WRAP_STEP, wrapStep } from "./wrap-step.ts";
+export { wrapStepCount } from "./wrap-step.ts";
 export { sudoOpt, sudoLookupDir };
 import { gypCommands, starMatch, STAR_KEY_MAX, STAR_PATTERN_MAX, STAR_TEXT_MAX, surfaceCap, type FileMap } from "./prepass.ts";
 
@@ -13472,6 +13474,15 @@ function stageCommand(words: string[], assigns?: string[]): string[] {
         while (q < words.length && words[q]!.startsWith("-")) if (/^-[A-Za-z]*[vV][A-Za-z]*$/.test(words[q++]!)) return [];
       }
       h++;
+      // timeout, nice, stdbuf and the other wrappers of the table: its options and operands, read as the other readers read them (an option it does not know is read as before the table).
+      if (Object.hasOwn(WRAP_STEP, bin)) {
+        const j = wrapStep(bin, words, h);
+        if (j !== undefined) {
+          h = j;
+          while (h < words.length && ASSIGN.test(words[h]!)) h++; // an assignment after a wrapper is a command word, not the setting
+          continue;
+        }
+      }
       const takes = PREFIX_VALUE_FLAG[bin];
       while (h < words.length && (words[h]!.startsWith("-") || ASSIGN.test(words[h]!))) {
         const x = words[h]!;
@@ -13560,7 +13571,7 @@ function stageEvalsExpansion(stage: StageWord[]): boolean {
 const EVAL_BODY_DEPTH = 6;
 function bodyEvalsExpansion(text: string, depth: number): boolean {
   if (depth > EVAL_BODY_DEPTH) return /\b(?:node|nodejs|bun)\b/.test(text);
-  return shellStages(text).stages.some(stageEvalsExpansion) || nestedEvalsExpansion(text, depth);
+  return shellStages(text).stages.some(stageEvalsExpansion) || nestedEvalsExpansion(text, depth) || stageHazard(text, depth + 1, undefined, false).hit;
 }
 // GNU getopt_long takes any unique prefix of a long option, so `--split`, `--un` and `--chd` are the full options: `name` is read when w is "--" and a prefix of it
 // at least `min` letters long, with its `=value` when it has one. A prefix GNU finds ambiguous is read too, which only widens the hold.
@@ -14630,16 +14641,27 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
         if (ASSIGN.test(w.t) && (taints(w) || armed(w))) tainted.add(assignName(w));
         if (ASSIGN.test(w.t)) assign(w);
         h++;
-      } else if (!w.sub && !w.v && STAGE_PREFIX.test(binName(w.t))) {
+      } else if (!w.sub && !w.v && (STAGE_PREFIX.test(binName(w.t)) || Object.hasOwn(WRAP_STEP, binName(w.t)))) {
         const pre = binName(w.t);
         const timed = pre === "timeout";
         const takes = PREFIX_VALUE_FLAG[pre];
         h++;
+        if (!STAGE_PREFIX.test(pre) || pre === "timeout") {
+          // timeout, chrt, ionice, setsid, caffeinate and arch: read with the table (the same step as unwrapSink); an option it does not know, or an unresolved value, holds the line.
+          const j = wrapStep(pre, words.map((x) => x.t), h);
+          if (j === undefined) {
+            if (h < words.length) widen(true);
+            break;
+          }
+          h = j;
+          continue;
+        }
         while (h < words.length && (words[h]!.t.startsWith("-") || ASSIGN.test(words[h]!.t))) {
           const flag = words[h]!.t;
           const next = words[h + 1];
           // env -P DIR and sudo -R / -D DIR: an unresolved DIR is where the command is looked up, read like an unresolved command word.
-          const skip = !!takes && takes.test(flag) && !((pre === "env" ? /P$/.test(flag) : pre === "sudo" && sudoLookupDir(flag)) && (next?.sub || next?.v));
+          // An unresolved value of nice -n and the like is no word to skip silently: it is read like an unresolved command word.
+          const skip = !!takes && takes.test(flag) && !((pre === "env" ? /P$/.test(flag) : pre === "sudo" ? sudoLookupDir(flag) : true) && (next?.sub || next?.v));
           // sudo -R"$x", --chroot=$x: the value is attached to the word, which is itself unresolved.
           if (pre === "sudo" && sudoLookupDirAttached(flag) && (words[h]!.sub || words[h]!.v)) widen(true);
           h += skip ? 2 : 1;
@@ -16676,6 +16698,13 @@ function unwrapSink(w0: string[], once = false): { words: string[]; xargs: boole
       layer = true;
       i++;
       while (i < w.length && w[i]!.startsWith("-")) i += /^-[IiLnPsdEaJ]$/.test(w[i]!) ? 2 : 1;
+    } else if (Object.hasOwn(WRAP_STEP, n)) {
+      // timeout, nice, stdbuf, ionice, setsid, chrt, caffeinate, arch run the word after their own options and operands: step past them with the table. An option the
+      // table does not know, or an unresolved value or operand, stops the step: the line is read from this wrapper on, as before (nothing that could be the command is skipped).
+      const j = wrapStep(n, w, i + 1);
+      if (j === undefined) break;
+      layer = true;
+      i = j;
     } else break;
   }
   let ws = w.slice(i);
@@ -16730,6 +16759,13 @@ const WRAPPER_SPEC: Record<string, { value: RegExp; operands: number }> = {
 function stripWrapper(w: string[]): string[] | undefined {
   const spec = WRAPPER_SPEC[runnerName((w[0] ?? "").replace(/^\\+/, ""))];
   if (!spec) return undefined;
+  // The wrappers of WRAP_STEP are read with that table. An option it does not know (or an unresolved value) is stepped as one word, as before the table, and the reading goes on
+  // with the words behind it: this reader dispatches the command it finds, so a runner after an option the table lacks is still dispatched.
+  const stepName = runnerName((w[0] ?? "").replace(/^\\+/, ""));
+  if (Object.hasOwn(WRAP_STEP, stepName)) {
+    const j = wrapStep(stepName, w, 1) ?? wrapStep(stepName, w, 1, true);
+    if (j !== undefined) return w.slice(j);
+  }
   let i = 1;
   let operands = spec.operands;
   while (i < w.length && w[i]!.startsWith("-") && w[i] !== "--") {
