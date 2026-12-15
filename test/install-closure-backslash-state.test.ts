@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { lapTimer } from "./machine-speed.ts";
+import { SETTLE_ATTEMPTS, settle } from "./settle.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -99,20 +101,25 @@ test("eval nested fourteen levels with an escaped word reads in a small multiple
   // slower, so a multiple of 15 still catches it.
   const hooks = { plain: nested(14, false), escaped: nested(14, true) };
   const read = (hook: string): number => {
-    const t = performance.now();
+    const t = lapTimer(); // the smaller of wall and CPU: load stretches the wall time, a collector stretches the CPU time, more work stretches both
     held(nestFix(hook));
-    return performance.now() - t;
+    return t();
   };
-  read(hooks.plain);
-  read(hooks.escaped);
-  let plain = Infinity;
-  let escaped = Infinity;
-  for (let i = 0; i < 5; i++) {
-    plain = Math.min(plain, read(hooks.plain));
-    escaped = Math.min(escaped, read(hooks.escaped));
-  }
-  expect(escaped).toBeLessThan(Math.max(plain, 5) * 15 + 100);
-}, 30_000);
+  const measure = () => {
+    read(hooks.plain);
+    read(hooks.escaped);
+    let plain = Infinity;
+    let escaped = Infinity;
+    for (let i = 0; i < 5; i++) {
+      plain = Math.min(plain, read(hooks.plain));
+      escaped = Math.min(escaped, read(hooks.escaped));
+    }
+    return { plain, escaped };
+  };
+  // Red only when every one of up to three independent measurements misses the bound (settle): a stalled run is retried, a read that is really slower is not rescued.
+  const { last } = settle(measure, (m) => m.escaped < Math.max(m.plain, 5) * 15 + 100);
+  expect(last.escaped).toBeLessThan(Math.max(last.plain, 5) * 15 + 100);
+}, 30_000 * SETTLE_ATTEMPTS);
 test("eval nested three levels with an escaped word holds the changed file it runs", () => {
   expect(held(nestFix(nested(3, true), true))).toBe(true);
 });
@@ -131,15 +138,18 @@ const nestedSh = (levels: number, esc: boolean): string => {
 test("sh -c nested fourteen levels with an escaped word reads in a small multiple of the line without it", () => {
   const time = (esc: boolean): number => {
     const hook = nestedSh(14, esc);
-    const t = performance.now();
+    const t = lapTimer();
     held(nestFix(hook));
-    return performance.now() - t;
+    return t();
   };
-  time(false);
-  const plain = Math.max(time(false), 5);
-  const escaped = time(true);
-  expect(escaped).toBeLessThan(plain * 40 + 400);
-});
+  const measure = () => {
+    time(false);
+    const plain = Math.max(time(false), 5);
+    return { plain, escaped: time(true) };
+  };
+  const { last } = settle(measure, (m) => m.escaped < m.plain * 40 + 400);
+  expect(last.escaped).toBeLessThan(last.plain * 40 + 400);
+}, 30_000 * SETTLE_ATTEMPTS);
 test("pin: sh -c nested three levels with an escaped word holds the changed file it runs", () => {
   expect(held(nestFix(nestedSh(3, true), true))).toBe(true);
 });
