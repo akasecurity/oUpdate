@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { sudoOpt, sudoLookupDir, wrapperValueOpt } from "../src/install-closure.ts";
 
 // A line with a pipe after it holds what the same line without the pipe holds: a wrapper around `node -e "$x"` and an expansion in a script word's arguments
 // were read by the unpiped reader only. The controls are piped lines that release, as the unpiped form does: they stay released.
@@ -439,5 +440,81 @@ describe("a piped env reads the value of -P, -a and an option cluster ending in 
     'env -iu FOO flock /tmp/l cat "$a" | cat',
   ])("control: %s stays released", (line) => {
     expect(held(line)).toEqual([]);
+  });
+});
+
+describe("a piped sudo reads the value of every option that takes one, the one reader for all its spellings", () => {
+  // sudo -a TYPE, -c CLASS, -r ROLE, -t TYPE, -R DIR, -T N, -U USER and the long names take the next word, or the rest of the word, as a value: `-ua root`
+  // is -u with the value a, so root is the command. A value letter inside a cluster takes the rest of the word. Long names may be any unique prefix.
+  // Fails on: the sudo value lists of each reader (PREFIX_VALUE_FLAG.sudo, unwrapSink's sudo loop, WRAPPER_VALUE_OPTS.sudo), which lacked a and c, the
+  // long names auth-type, login-class, chroot, command-timeout and other-user, and any prefix; the value was read as the command and the line released.
+  const sudoOpts = [
+    "-a bsd", "-absd", "-c cls", "-ccls", "-ac", "-ua", "-ta", "-ra", "-r role", "-t type", "-T 5", "-U u", "-D /tmp", "-R /r", "-uroot -r role",
+    "--auth-type bsd", "--auth-type=bsd", "--auth bsd", "--login-class cls", "--login-c cls", "--role r", "--role=r", "--ro r", "--type t", "--command-timeout 5",
+    "--command 5", "--other-user u", "--chroot /r", "--us root", "--user root", "--user=root", "--chdir /tmp", "--close-from 5", "--prompt p", "--host h", "--group g",
+  ];
+  const sudoLines = sudoOpts.flatMap((o) => [`sudo ${o} node -e "$x"`, `sudo ${o} env -S 'node -e "$x"'`, `sh -c 'sudo ${o} node -e "$x"'`]);
+  test.each(sudoLines)("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  // The command is looked up under -R and -D: an unresolved value there is read like an unresolved command word, never skipped.
+  // Fails on: the value skip in the taint walk's prefix loop.
+  const dirVals = ['"$x"', "$x", '"${x}"', '"$(pwd)"'];
+  test.each(["", "nohup ", "timeout 5 "].flatMap((p) => ["-R", "-D", "--chroot", "--chdir"].flatMap((o) => dirVals.map((v) => `${p}sudo ${o} ${v} echo ok`))))("%s holds, piped too", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  // The lookups and the plain value options release as the unpiped line reads them: nothing runs for -l, -V, -K, -h, and an unresolved user is no command.
+  test.each([
+    'sudo -a bsd -l echo "$a" | cat',
+    'sudo -ac cls -V echo "$a" | cat',
+    'sudo -r role -l echo "$a" | cat',
+    'sudo --role r --list echo "$a" | cat',
+    'sudo --lis echo "$a" | cat',
+    'sudo --vers echo "$a" | cat',
+    'sudo -u "$x" echo ok | cat',
+    'sudo -a bsd echo "$a" | cat',
+    'sudo -ac cls echo "$a" | cat',
+    'sudo --role r echo "$a" | cat',
+  ])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+});
+
+describe("sudo's options are read from one table, by every reader", () => {
+  // The five readers (stage reader, unwrapSink, command index, command words, dispatch) read sudo's options through sudoOpt and wrapperValueOpt, and none
+  // keeps a list of its own, so one table of rows is the whole contract: kind says whether the option takes the next word, the rest of the word, or no value.
+  // Fails on: any row the table reads differently (a letter or a name dropped, the first-value-letter rule, the unique-prefix rule).
+  const rows: [string, "next" | "attached" | "none", string?][] = [
+    ["-u", "next", "user"], ["-uroot", "attached", "user"], ["-ua", "attached", "user"], ["-a", "next", "auth-type"], ["-absd", "attached", "auth-type"],
+    ["-ac", "attached", "auth-type"], ["-c", "next", "login-class"], ["-ta", "attached", "type"], ["-r", "next", "role"], ["-t", "next", "type"], ["-R", "next", "chroot"],
+    ["-D", "next", "chdir"], ["-C", "next", "close-from"], ["-T", "next", "command-timeout"], ["-U", "next", "other-user"], ["-g", "next", "group"], ["-p", "next", "prompt"],
+    ["-h", "next", "host"], ["-Hu", "next", "user"], ["-Eu", "next", "user"], ["-nHu", "next", "user"], ["-HuA", "attached", "user"],
+    ["-l", "none"], ["-V", "none"], ["-K", "none"], ["-k", "none"], ["-i", "none"], ["-H", "none"], ["-n", "none"], ["-S", "none"], ["-ES", "none"],
+    ["--user", "next", "user"], ["--user=root", "attached", "user"], ["--us", "next", "user"], ["--auth", "next", "auth-type"], ["--auth-type", "next", "auth-type"],
+    ["--login-class", "next", "login-class"], ["--login-c", "next", "login-class"], ["--login", "none", "login"], ["--role", "next", "role"], ["--ro=r", "attached", "role"],
+    ["--type", "next", "type"], ["--command-timeout", "next", "command-timeout"], ["--command", "next", "command-timeout"], ["--other-user", "next", "other-user"],
+    ["--chroot", "next", "chroot"], ["--chdir", "next", "chdir"], ["--ch", "none"], ["--close-from", "next", "close-from"], ["--host", "next", "host"], ["--h", "none"],
+    ["--help", "none", "help"], ["--he", "none", "help"], ["--list", "none", "list"], ["--lis", "none", "list"], ["--l", "none"], ["--ver", "none", "version"],
+    ["--preserve-env=A", "none", "preserve-env"], ["--rem", "none", "remove-timestamp"], ["--re", "none"], ["--nonsense", "none"], ["--", "none"], ["-", "none"], ["x", "none"],
+  ];
+  test.each(rows.map((r) => [r.join(" "), r[0], r[1], r[2] ?? ""] as const))("%s", (_t, w, kind, name) => {
+    const o = sudoOpt(w);
+    expect(o.kind).toBe(kind);
+    if (name) expect(o.name).toBe(name);
+    expect(wrapperValueOpt("sudo", w)).toBe(kind === "next");
+  });
+  test("only -R, -D and their long names look the command up under their value", () => {
+    expect(["-R", "-D", "--chroot", "--chdir", "--chr", "-u", "-r", "-Ru", "-uR", "--role"].map(sudoLookupDir)).toEqual([true, true, true, true, true, false, false, false, false, false]);
+  });
+  // Real sudo (1.9.17): `-h` alone prints the help, `-h WORD true` reads WORD as a host and errors (nothing runs); -K, -V and -v with words after print usage, -k runs
+  // the command. So -h with a following word is a value option here, and none of -h, -K, -V releases a command that would run: they only look it up.
+  test.each(['sudo -h host echo "$a" | cat', 'sudo -K echo "$a" | cat', 'sudo -V echo "$a" | cat'])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+  test('sudo -k runs its command: `sudo -k node -e "$x" | cat` holds as the unpiped line does', () => {
+    expect(held('sudo -k node -e "$x"').length).toBeGreaterThan(0);
+    expect(held('sudo -k node -e "$x" | cat')).toEqual(held('sudo -k node -e "$x"'));
   });
 });
