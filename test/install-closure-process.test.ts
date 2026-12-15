@@ -1202,8 +1202,8 @@ const withThrowOn = (marker: string, fn: () => void) => {
 };
 for (const [label, marker, verdict, pre, normal] of [
   ["the static check", "worker_threads", held, 'exports.main = () => 1\n', false],
-  ["the hazard scan", String.raw`require\s*\.\s*resolve`, widensAll, 'exports.main = (x) => require(x)\n', false],
-  ["the unbounded scan", String.raw`constructor\s*(?:\?\.|\.)\s*constructor`, widensAll, 'exports.main = (x) => require(x)\n', false],
+  ["the hazard scan", String.raw`require\s*\.\s*resolve`, widensAll, 'exports.main = () => { const g = (n) => require(n); return g("../scripts/preinstall-entry.js") }\n', false],
+  ["the unbounded scan", String.raw`constructor\s*(?:\?\.|\.)\s*constructor`, widensAll, 'exports.main = () => { const g = (n) => require(n); return g("../scripts/preinstall-entry.js") }\n', false],
 ] as const) {
   test(`a fault in ${label} widens the closure and is counted (round 28k)`, () => {
     allowFaults();
