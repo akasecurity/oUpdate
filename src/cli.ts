@@ -21,7 +21,7 @@ import type { Forge } from "./adapters/forge/types.ts";
 import { BOT_LOGINS, PRIVATE_REGISTRY_DEFAULT, PRIVATE_REGISTRY_POLICIES, gateExitCode, gatePendingLine, runGate, type PrivateRegistryPolicy } from "./gate.ts";
 import { lockKind } from "./lockfile/index.ts";
 import type { LockedFile } from "./lockfile/types.ts";
-import { parseHostCommand, hostMain, applyMain, ownerWaiterMain, readinessMain, sweepReadMain, cruftMain, outcomeMain, firewallGrantMain } from "./host/cli.ts";
+import { parseHostCommand, hostMain, applyMain, ownerWaiterMain, readinessMain, sweepReadMain, pluginInventoryMain, cruftMain, outcomeMain, firewallGrantMain } from "./host/cli.ts";
 import { launchdPlist } from "./host/launchd.ts";
 import { killLive, realExec } from "./apply/exec.ts";
 import { realFs } from "./apply/fs.ts";
@@ -621,6 +621,13 @@ if (import.meta.main) {
       if (hc.mode === "cruft") process.exit(await cruftMain(hc, { fs: realFs }));
       if (hc.mode === "readiness") process.exit(await readinessMain(hc, { exec: realExec, fs: realFs }));
       if (hc.mode === "sweep-read") process.exit(await sweepReadMain(hc, { exec: realExec }));
+      if (hc.mode === "plugin-inventory") {
+        const { readFileSync, readdirSync, statSync } = await import("node:fs");
+        // Regular files only: a FIFO or device at a report or plugin file path would block the read for good.
+        const regular = (p: string) => { try { return statSync(p).isFile(); } catch { return false; } };
+        const fs = { readFile: async (p: string) => { try { return regular(p) ? readFileSync(p, "utf8") : undefined; } catch { return undefined; } }, listDir: async (p: string) => { try { return statSync(p).isDirectory() ? readdirSync(p) : undefined; } catch { return undefined; } } };
+        process.exit(await pluginInventoryMain(hc, { fs, read: (f) => { try { return regular(f) ? readFileSync(f, "utf8") : undefined; } catch { return undefined; } } }));
+      }
       // A target plugin may keep an older deployment's updater name in the run header (targets/compat.ts).
       const compat = (await loadRegistry()).compat;
       const named = compat.previousUpdater ? { previousUpdater: compat.previousUpdater } : {};
