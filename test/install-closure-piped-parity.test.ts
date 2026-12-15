@@ -396,3 +396,48 @@ describe("an env -S, flock -c or sudo option a cluster or a prefix hides still h
     expect(held(`${line} | cat`)).toEqual(held(line));
   });
 });
+
+describe("a piped env reads the value of -P, -a and an option cluster ending in u, C, P or a", () => {
+  // The host's env takes the next word as the value of `-iu NAME` and `-P PATH` (GNU env also of -a NAME); the unpiped line reads it that way.
+  // Fails on: ENV_SINK_VALUE_OPT, which matched only the lone -u and -C, so the value word was read as the command and the line released.
+  test.each([
+    'env -iu FOO node -e "$x"',
+    'env -P /usr/bin node -e "$x"',
+    'env -iP /usr/bin node -e "$x"',
+    'env -iu FOO -P /bin node -e "$x"',
+    'env -a name node -e "$x"',
+    'env -ia name node -e "$x"',
+    `env -iu FOO env -S 'node -e "$x"'`,
+    'env -vu NAME node -e "$x"',
+    `env -P /bin env -S 'node -e "$x"'`,
+    `env -iu FOO flock /tmp/l -c 'node -e "$x"'`,
+  ])("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  // A value letter inside a cluster takes the rest of the word (`-uP` is -u with the value P) or the next word, so the word after it is the command:
+  // the host's env runs `env -uP sh -c 'echo ok-ran-sh'`, `-uu`, `-ua`, `-iuP` and `-uC` the same, and `-Pu`, `-PP` look `sh` up as the command.
+  // Fails on: a class that lets a value letter sit mid-cluster, which reads sh as the value and releases the line.
+  test.each(["-uP", "-ua", "-uu", "-uC", "-iuP", "-Pu", "-PP", "-au", "-aiu"])("env %s sh -c holds, piped too", (opts) => {
+    const line = `env ${opts} sh -c 'node -e "$x"'`;
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  // An unresolved value after -P is the directory the host's env looks the command up in (`env -P pdir echo ok` runs pdir/echo), so it is read like an
+  // unresolved command word, under any launcher in front. Fails on: the -P value skip in the taint walk's prefix loop, which read `echo` as the command.
+  const pvals = ['"$x"', "$x", '"${x}"', '"$HOME"', '"$(pwd)"'];
+  const pre = ["", "nohup ", "sudo ", "timeout 5 ", "command ", "nice ", "exec "];
+  test.each(pre.flatMap((p) => pvals.map((v) => `${p}env -P ${v} echo ok`)))("%s holds, piped too", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  test.each([
+    'env -iu FOO echo "$a" | cat',
+    'env -P /usr/bin echo "$a" | cat',
+    'env -ia name echo "$a" | cat',
+    'env -vu NAME echo "$a" | cat',
+    'env -iu FOO flock /tmp/l cat "$a" | cat',
+  ])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+});

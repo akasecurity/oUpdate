@@ -13553,8 +13553,6 @@ function bodyEvalsExpansion(text: string, depth: number): boolean {
   if (depth > EVAL_BODY_DEPTH) return /\b(?:node|nodejs|bun)\b/.test(text);
   return shellStages(text).stages.some(stageEvalsExpansion) || nestedEvalsExpansion(text, depth);
 }
-// The env options the stage reader (unwrapSink) skips a value for. It stays this narrow: reading -P or -a's value there would step over a
-// wrapper written after them, which the stage reader holds today.
 // GNU getopt_long takes any unique prefix of a long option, so `--split`, `--un` and `--chd` are the full options: `name` is read when w is "--" and a prefix of it
 // at least `min` letters long, with its `=value` when it has one. A prefix GNU finds ambiguous is read too, which only widens the hold.
 function longOpt(w: string, name: string, min: number): { eq: string | undefined } | undefined {
@@ -13574,9 +13572,13 @@ function envSplit(w: string, next: string | undefined): { str: string | undefine
   if (m) return m[1] ? { str: m[1], used: 1 } : { str: next, used: 2 };
   return undefined;
 }
-// The env options the stage reader (unwrapSink) skips a value for. It stays this narrow: reading -P or -a's value there would step over a
-// wrapper written after them, which the stage reader holds today.
+// The env options the all-layers wrapper walk skips a value for. It stays this narrow (-u and -C): reading -P or -a's
+// value there would step over a wrapper written after them, which that walk holds today (`env -P cross-env-shell '...'`).
 const ENV_SINK_VALUE_OPT = { test: (w: string): boolean => /^-[uC]$/.test(w) || longTakesNext(w, "unset", 1) || longTakesNext(w, "chdir", 1) };
+// The options the stage reader skips a value for: also -P PATH (BSD) and -a NAME (GNU), alone or last in a cluster of the no-value flags 0, i and v (`-iu NAME`,
+// `-iP PATH`). The first value letter in a cluster takes the rest of the word or the next word, so `-uP sh -c ...` runs sh and `-Pu` is no value form here.
+// --argv0 is not read (BSD env has no such option, and a word after it stays a possible command).
+const ENV_STAGE_VALUE_OPT = { test: (w: string): boolean => /^-[0iv]*[uCPa]$/.test(w) || longTakesNext(w, "unset", 1) || longTakesNext(w, "chdir", 1) };
 // env's options that take the next word as a value, read by the one-layer wrapper walk: -u NAME and -P PATH
 // (macOS and GNU), -C DIR, --chdir, -a and --argv0 (GNU), also last in a cluster (`-iu NAME`). A value is never an -S word: `env -a -S '...'` reads the
 // -S text, as a reader that does not know -a's value does.
@@ -13621,7 +13623,7 @@ function wrapperLineWalk(stage: StageWord[], oneLayer: boolean): string | undefi
         const sp = envSplit(rest[k]!, rest[k + 1]);
         if (sp) return sp.str === undefined ? undefined : [sp.str, ...rest.slice(k + sp.used)].join(" ");
         // An option that takes its value as the next word (`-u NAME`, `-C DIR`): the value is no command word. The one-layer walk reads every
-        // value option; the all-layers walk reads env as the stage reader does (only -u and -C take a value), so a word after -P (BSD and GNU
+        // value option; the all-layers walk reads only -u and -C (the stage reader also reads -P and -a, ENV_STAGE_VALUE_OPT), so a word after -P (BSD and GNU
         // take a value there) or -a (GNU takes the next word whole, so it is never a command) is read as a possible command by that walk: it holds more, never less.
         if (oneLayer ? envTakesValue(rest[k]!, rest[k + 1]) : ENV_SINK_VALUE_OPT.test(rest[k]!)) {
           k++;
@@ -14120,7 +14122,7 @@ const STAGE_PREFIX = /^(?:env|command|builtin|exec|nohup|time|nice|sudo|stdbuf|t
 const PREFIX_VALUE_FLAG: Record<string, { test(w: string): boolean }> = {
   nice: /^(?:-n|--adjustment)$/,
   sudo: /^(?:-(?:(?![ughpCDRTUrt])[A-Za-z])*[ughpCDRTUrt]|--user|--group|--host|--prompt|--chdir|--close-from)$/,
-  env: ENV_SINK_VALUE_OPT,
+  env: ENV_STAGE_VALUE_OPT,
   exec: /^-a$/,
   timeout: /^(?:-s|-k|--signal|--kill-after)$/,
   stdbuf: /^(?:-i|-o|-e|--input|--output|--error)$/,
@@ -14595,7 +14597,8 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
         h++;
         while (h < words.length && (words[h]!.t.startsWith("-") || ASSIGN.test(words[h]!.t))) {
           const flag = words[h]!.t;
-          h += takes && takes.test(flag) ? 2 : 1;
+          // env -P DIR: an unresolved DIR is where the command is looked up, read like an unresolved command word.
+          h += takes && takes.test(flag) && !(pre === "env" && /P$/.test(flag) && (words[h + 1]?.sub || words[h + 1]?.v)) ? 2 : 1;
         }
         if (timed && h < words.length && /^[0-9.]+[smhd]?$/.test(words[h]!.t)) h++;
       } else break;
