@@ -462,7 +462,10 @@ describe("shell classes: review of 9d585ae", () => {
     is(["cd-relative"], ["ruby -C sub a.rb"]);
   });
   test("env: any NAME=value, -P, and a bash function variable", () => {
-    is(F, ["env X.Y=1 node -r ./p.js a.js", "env -P . node -r ./p.js a.js"]);
+    is(F, ["env X.Y=1 node -r ./p.js a.js"]);
+    is(["computed-command", ...F], ["env -P . node -r ./p.js a.js"]);
+    // A cluster that ends in P: the directory is the same lookup directory (the reader names no flag after it, its value stays a word here).
+    is(["computed-command"], ["env -iP . node -r ./p.js a.js", "env -0vP . node -r ./p.js a.js"]);
     is(["env-assign"], ["env 'BASH_FUNC_node%%=() { evil; }' bash -c 'node a.js'"]);
   });
   test("for((..)) without a space, a multi-digit fd, time { }, coproc NAME { }, trap", () => {

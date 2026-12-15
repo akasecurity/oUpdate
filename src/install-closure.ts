@@ -2,6 +2,8 @@
 // form holds the release. Caps hold too: a long pattern, a glob we do not expand,
 // or more keys than the star walk is allowed to touch.
 import { flagBody } from "./shell-classes.ts";
+import { sudoOpt, sudoLookupDir, sudoLookupDirAttached, SUDO_SHORT_VALUE } from "./sudo-opts.ts";
+export { sudoOpt, sudoLookupDir };
 import { gypCommands, starMatch, STAR_KEY_MAX, STAR_PATTERN_MAX, STAR_TEXT_MAX, surfaceCap, type FileMap } from "./prepass.ts";
 
 export interface InstallView {
@@ -12280,7 +12282,7 @@ function commandWordsOf(ws: string[]): string[] {
 // look the name up. A cluster is read letter by letter up to an option that takes a value (sudo -uwill: -u with the value "will").
 const WRAPPER_LOOKUP: Record<string, { long: RegExp; short: string; value: string }> = {
   command: { long: /^$/, short: "vV", value: "" },
-  sudo: { long: /^--(?:list|version|help|remove-timestamp)$/, short: "lVhK", value: "ugCDprtUTR" },
+  sudo: { long: /^--(?:list|version|help|remove-timestamp)$/, short: "lVhK", value: Object.keys(SUDO_SHORT_VALUE).join("") },
   env: { long: /^--(?:help|version)$/, short: "", value: "uCPSaLU" },
   nice: { long: /^--(?:help|version)$/, short: "", value: "n" },
   timeout: { long: /^--(?:help|version)$/, short: "", value: "sk" },
@@ -12332,36 +12334,6 @@ function scriptSets(ctx: Ctx): Set<string>[] {
   if (ctx.inSelf && ctx.realSets) out.push(ctx.seen, ctx.seenNoHooks, ...(ctx.selfMarks ? [ctx.selfMarks.seen, ctx.selfMarks.seenNoHooks] : []));
   return out;
 }
-// sudo's options, read once for every reader (getopt_long): a short cluster runs to the first letter that takes a value, which is the rest of the word
-// (`-uroot`, `-ua root` is -u with the value a) or the next word; a long name may be any unique prefix of the table (`--us`, `--login`), with `=value`
-// attached. An ambiguous prefix is read as no value (the next word then stays a possible command: it holds more). The value letters and names are
-// sudo's documented synopsis; this host's sudo accepts -T -U -D -C -p -h and the long user, group, host, prompt, close-from, chdir, other-user and
-// command-timeout, and prints usage for -a -c -r -t and their long names (not built in).
-const SUDO_SHORT_VALUE: Record<string, string> = { a: "auth-type", c: "login-class", C: "close-from", D: "chdir", g: "group", h: "host", p: "prompt", R: "chroot", r: "role", T: "command-timeout", t: "type", U: "other-user", u: "user" };
-const SUDO_LONG_VALUE = Object.values(SUDO_SHORT_VALUE);
-const SUDO_LONG_OTHER = ["askpass", "background", "bell", "edit", "help", "list", "login", "non-interactive", "preserve-env", "preserve-groups", "remove-timestamp", "reset-timestamp", "set-home", "shell", "stdin", "validate", "version"];
-export function sudoOpt(w: string): { kind: "none" | "next" | "attached"; name?: string } {
-  if (!w.startsWith("-") || w === "-" || w === "--") return { kind: "none" };
-  if (w.startsWith("--")) {
-    const eq = w.indexOf("=");
-    const n = w.slice(2, eq < 0 ? undefined : eq);
-    const all = [...SUDO_LONG_VALUE, ...SUDO_LONG_OTHER];
-    const hit = all.includes(n) ? [n] : all.filter((x) => x.startsWith(n));
-    const name = hit.length === 1 ? hit[0] : undefined;
-    if (!name) return { kind: "none" };
-    return SUDO_LONG_VALUE.includes(name) ? { kind: eq < 0 ? "next" : "attached", name } : { kind: "none", name };
-  }
-  for (let c = 1; c < w.length; c++) {
-    const name = SUDO_SHORT_VALUE[w[c]!];
-    if (name) return { kind: c + 1 < w.length ? "attached" : "next", name };
-  }
-  return { kind: "none" };
-}
-// The sudo option whose value is where the command is looked up (-R DIR, -D DIR): an unresolved value there is no harmless word.
-export const sudoLookupDir = (w: string): boolean => {
-  const o = sudoOpt(w);
-  return o.kind === "next" && (o.name === "chroot" || o.name === "chdir");
-};
 // Does this wrapper's option take the next word as its value? sudo through sudoOpt, the others by their lists.
 export const wrapperValueOpt = (wrapper: string, o: string): boolean => (wrapper === "sudo" ? sudoOpt(o).kind === "next" : WRAPPER_VALUE_OPTS[wrapper]!.has(o));
 function wrapperLookup(wrapper: string, o: string): boolean {
@@ -13505,7 +13477,7 @@ function stageCommand(words: string[], assigns?: string[]): string[] {
         }
         if (bin === "env" && ASSIGN.test(x)) assigns?.push(x); // only env takes assignments: after another launcher one is a command word, read as a runner's env or not, never as the setting
         else if (bin === "env" && envClears([x, words[h + 1] ?? ""])) assigns?.push("npm_config_ignore_scripts="); // the variable is cleared
-        h += takes && takes.test(x) ? 2 : 1;
+        h += takes && takes.test(x) && !(bin === "env" && envUnsetNamesCommand(x, words[h + 1])) ? 2 : 1;
       }
       if (bin === "timeout" && h < words.length && /^[0-9.]+[smhd]?$/.test(words[h]!)) h++;
     } else break;
@@ -13610,6 +13582,15 @@ const ENV_SINK_VALUE_OPT = { test: (w: string): boolean => /^-[uC]$/.test(w) || 
 // The options the stage reader skips a value for: also -P PATH (BSD) and -a NAME (GNU), alone or last in a cluster of the no-value flags 0, i and v (`-iu NAME`,
 // `-iP PATH`). The first value letter in a cluster takes the rest of the word or the next word, so `-uP sh -c ...` runs sh and `-Pu` is no value form here.
 // --argv0 is not read (BSD env has no such option, and a word after it stays a possible command).
+// env --unset WORD: BSD env reads --unset and --un as no-value options and runs the next word (`env --unset sh -c ...` runs sh); GNU env takes it as NAME.
+// The word is no NAME when it is a shell, an interpreter or a wrapper: the stage is read as the BSD env runs it, and shellStages adds the stage as the GNU
+// env runs it (the option takes the word), so the line holds when either reading holds.
+function envUnsetNamesCommand(flag: string, next: string | undefined): boolean {
+  const l = longOpt(flag, "unset", 2); // BSD env takes the word after `--u` as its value; only `--un` and `--unset` take none
+  if (!l || l.eq !== undefined || next === undefined) return false;
+  const n = runnerName(next);
+  return SINK_WORD.test(n) || WRAP_BINS.has(n);
+}
 const ENV_STAGE_VALUE_OPT = { test: (w: string): boolean => /^-[0iv]*[uCPa]$/.test(w) || longTakesNext(w, "unset", 1) || longTakesNext(w, "chdir", 1) };
 // env's options that take the next word as a value, read by the one-layer wrapper walk: -u NAME and -P PATH
 // (macOS and GNU), -C DIR, --chdir, -a and --argv0 (GNU), also last in a cluster (`-iu NAME`). A value is never an -S word: `env -a -S '...'` reads the
@@ -14247,8 +14228,30 @@ function shellStages(line: string): StageFeed {
   if (hit) return hit;
   scanWork.stages++;
   const r = withScanBudget(() => shellStagesAt(line));
+  addUnsetReadings(r);
   if (memo && memo.stages.size < SCAN_MEMO_MAX) memo.stages.set(line, r);
   return r;
+}
+// A stage with `env --unset WORD` where WORD is a shell, an interpreter or a wrapper is two commands: BSD env runs WORD, GNU env unsets it and runs the word after. The stage
+// stays as the BSD reading (stageCommand takes no value for it); the GNU reading is added as one more stage with the option spelled `-u`, at the end so no stage index moves.
+function addUnsetReadings(r: StageFeed): void {
+  const n = r.stages.length;
+  for (let i = 0; i < n; i++) {
+    const st = r.stages[i]!;
+    let env = false;
+    let hit = false;
+    const alt = st.map((w, k) => {
+      if (binName(w.t) === "env") env = true;
+      if (!env || k + 1 >= st.length || !envUnsetNamesCommand(w.t, st[k + 1]!.t)) return w;
+      hit = true;
+      return { ...w, t: "-u" };
+    });
+    if (!hit) continue;
+    r.stages.push(alt);
+    r.feed.push(r.feed[i] ?? null);
+    r.fed.push(r.fed[i] ?? false);
+    r.fedUnres.push(r.fedUnres[i] ?? false);
+  }
 }
 // The results of logicalLines and shellStages for one installView call (its wide and its narrow read), dropped when it ends. Only a read made outside any nested span scan is kept:
 // inside one the span depth cuts the scan short and the result is not the text's alone.
@@ -14629,8 +14632,12 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
         h++;
         while (h < words.length && (words[h]!.t.startsWith("-") || ASSIGN.test(words[h]!.t))) {
           const flag = words[h]!.t;
+          const next = words[h + 1];
           // env -P DIR and sudo -R / -D DIR: an unresolved DIR is where the command is looked up, read like an unresolved command word.
-          h += takes && takes.test(flag) && !((pre === "env" ? /P$/.test(flag) : pre === "sudo" && sudoLookupDir(flag)) && (words[h + 1]?.sub || words[h + 1]?.v)) ? 2 : 1;
+          const skip = !!takes && takes.test(flag) && !((pre === "env" ? /P$/.test(flag) : pre === "sudo" && sudoLookupDir(flag)) && (next?.sub || next?.v));
+          // sudo -R"$x", --chroot=$x: the value is attached to the word, which is itself unresolved.
+          if (pre === "sudo" && sudoLookupDirAttached(flag) && (words[h]!.sub || words[h]!.v)) widen(true);
+          h += skip ? 2 : 1;
         }
         if (timed && h < words.length && /^[0-9.]+[smhd]?$/.test(words[h]!.t)) h++;
       } else break;
