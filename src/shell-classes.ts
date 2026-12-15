@@ -1,3 +1,4 @@
+import { sudoOpt } from "./sudo-opts.ts";
 // Classes of install-script shell forms that run code the scan cannot name from the text. `flagBody(text)` reads one
 // shell body and returns one hit per class it finds; the caller reads every file of the package for each hit, as it
 // does for an unrecognised runner. It never removes a widening, it only adds one, and it never dispatches.
@@ -497,10 +498,29 @@ function parse(text: string, depth: number): Stage[] {
   return stages;
 }
 
+// The stage read as BSD env runs `env --un WORD ...` (no value: WORD is the command or an option), added at the end as a stage of its own with every such option left out (a second one behind a value option would take the next word in the GNU reading) and nothing of the
+// stage's assignments, writes or substitutions (the first reading has those). The reading of the walk below is GNU's, where the option takes WORD.
+function bsdUnsetStages(stages: Stage[]): void {
+  const n = stages.length;
+  for (let i = 0; i < n; i++) {
+    const st = stages[i]!;
+    // Walk the words as BSD env reads its options: -u NAME and --u NAME keep the word after it, whatever that word is; only a --un-or-longer word in option position is dropped.
+    let valueNext = false;
+    let dropped = false;
+    const words = st.words.filter((w) => {
+      if (valueNext) { valueNext = false; return true; }
+      if (ENV_UNSET_BSD_NONE.test(w.text)) { dropped = true; return false; }
+      valueNext = w.text === "-u" || w.text === "--u";
+      return true;
+    });
+    if (!dropped) continue;
+    stages.push({ ...st, words, assigns: [], writes: [], varWrites: [], clobber: [], reads: [], subs: [], hereSubs: [], loops: [] });
+  }
+}
 const COPIES = new Set(["cp", "mv", "ln", "install", "tee"]);
 // Wrappers that run the command behind them, with the options that take a value (the next word, or attached).
 const WRAP: Record<string, { val: string[]; dur?: boolean }> = {
-  env: { val: ["-u", "-C", "-P", "--unset", "--chdir"] },
+  env: { val: ["-u", "-C", "-P", "--chdir"] }, // --unset and its prefixes: see ENV_UNSET
   nohup: { val: [] },
   time: { val: ["-o", "-f", "--output", "--format"] },
   exec: { val: ["-a"] },
@@ -509,7 +529,7 @@ const WRAP: Record<string, { val: string[]; dur?: boolean }> = {
   nice: { val: ["-n", "--adjustment"] },
   ionice: { val: ["-c", "-n", "-p", "-P", "-u", "-t"] },
   timeout: { val: ["-s", "-k", "--signal", "--kill-after"], dur: true },
-  sudo: { val: ["-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-r", "-t", "-U", "--user", "--group", "--host", "--chdir"] },
+  sudo: { val: [] }, // its options are read by sudoOpt (src/sudo-opts.ts), the table every reader shares
   doas: { val: ["-u", "-C"] },
   stdbuf: { val: ["-i", "-o", "-e", "--input", "--output", "--error"] },
   setsid: { val: [] },
@@ -519,6 +539,10 @@ const WRAP: Record<string, { val: string[]; dur?: boolean }> = {
   coproc: { val: [] },
   caffeinate: { val: ["-t", "-w"] },
 };
+// env --unset NAME and its prefixes (--u, --un, --uns, --unse): GNU env takes the next word as NAME. BSD env takes it for --u only; --un and longer take none there, so
+// `env --un sh -c ...` runs sh. A stage with such an option is read both ways (see bsdUnsetStages).
+const ENV_UNSET = /^--u(?:n(?:s(?:e(?:t)?)?)?)?$/;
+const ENV_UNSET_BSD_NONE = /^--un(?:s(?:e(?:t)?)?)?$/;
 const INTERP = /^(?:node|nodejs|bun|deno|python\d*(?:\.\d+)?|ruby\d*(?:\.\d+)?|perl\d*(?:\.\d+)?|php\d*(?:\.\d+)?|lua\d*(?:\.\d+)?)$/;
 const SHELL = /^(?:sh|bash|zsh|dash|ksh|ash)$/;
 const PM = /^(?:npm|yarn|pnpm|bun|npx|pnpx|bunx|corepack)$/;
@@ -904,6 +928,7 @@ function walk(text: string, depth: number, hits: Hit[], parent: State): void {
     if (called) for (const n of called) out.push(n);
     return out;
   };
+  bsdUnsetStages(stages);
   for (const st of stages) {
     // a loop's second pass reads what its first pass set: those names are not known inside it
     for (const id of st.loops) {
@@ -969,7 +994,13 @@ function walk(text: string, depth: number, hits: Hit[], parent: State): void {
         if (name === "env" && t.startsWith("--split-string=")) { nested(t.slice(15)); continue; }
         if (name === "env" && (t === "-C" || t === "--chdir" || t.startsWith("--chdir="))) stageCwd = true;
         if (name === "sudo" && (t === "-D" || t === "--chdir" || t.startsWith("--chdir=") || (t.startsWith("-D") && t.length > 2))) stageCwd = true;
-        if (spec.val.includes(t)) k++;
+        // env -P DIR looks the command up in DIR first (BSD env: `env -P d cat` runs d/cat; the value may be attached: -Pd): a DIR that is not an absolute literal
+        // path is a directory of the package or one an expansion builds, so the command word cannot be named.
+        if (name === "env") {
+          const pv = /^-[0iv]*P$/.test(t) ? w[k + 1] : /^-[0iv]*P./.test(t) ? { text: t.replace(/^-[0iv]*P/, ""), plain: w[k]!.plain } : undefined;
+          if (pv && (!pv.plain || !pv.text.startsWith("/"))) hit("computed-command", "env -P looks the command up in a directory that is not an absolute path");
+        }
+        if (name === "sudo" ? sudoOpt(t).kind === "next" : name === "env" ? ENV_UNSET.test(t) || spec.val.includes(t) : spec.val.includes(t)) k++;
         else if (name === "env" && t.startsWith("-S") && t.length > 2) nested(t.slice(2));
         else if (name === "env" && t.startsWith("-C") && t.length > 2) stageCwd = true;
       }
