@@ -1,4 +1,4 @@
-import { sudoOpt } from "./sudo-opts.ts";
+import { sudoOpt, sudoLookupValue, sudoValueUnresolved } from "./sudo-opts.ts";
 import { WRAP_STEP, wrapStep } from "./wrap-step.ts";
 // Classes of install-script shell forms that run code the scan cannot name from the text. `flagBody(text)` reads one
 // shell body and returns one hit per class it finds; the caller reads every file of the package for each hit, as it
@@ -1008,6 +1008,12 @@ function walk(text: string, depth: number, hits: Hit[], parent: State): void {
         if (name === "env") {
           const pv = /^-[0iv]*P$/.test(t) ? w[k + 1] : /^-[0iv]*P./.test(t) ? { text: t.replace(/^-[0iv]*P/, ""), plain: w[k]!.plain } : undefined;
           if (pv && (!pv.plain || !pv.text.startsWith("/"))) hit("computed-command", "env -P looks the command up in a directory that is not an absolute path");
+        }
+        // sudo -R DIR (--chroot) looks the command up under DIR, and the value of -D is a directory too (either may be attached): see sudoLookupValue.
+        if (name === "sudo") {
+          const lv = sudoLookupValue(t);
+          const v = lv?.kind === "next" ? w[k + 1] : lv ? { text: lv.text, plain: w[k]!.plain } : undefined;
+          if (lv && v && sudoValueUnresolved(lv.name, v.text, v.plain)) hit("computed-command", "sudo -R or -D names a directory that is not a resolved path");
         }
         if (name === "sudo" ? sudoOpt(t).kind === "next" : name === "env" ? ENV_UNSET.test(t) || spec.val.includes(t) : spec.val.includes(t)) k++;
         else if (name === "env" && t.startsWith("-S") && t.length > 2) nested(t.slice(2));

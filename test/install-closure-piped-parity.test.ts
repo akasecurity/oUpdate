@@ -560,6 +560,22 @@ describe("OUP-578: env --unset, the directory env -P looks the command up in, su
     expect(held(line).length).toBeGreaterThan(0);
     expect(held(`${line} | cat`)).toEqual(held(line));
   });
+  // OUP-585: sudo -R DIR looks the command up under DIR, so an attached expansion or a DIR that is no absolute literal path holds, unpiped and piped alike; -D DIR runs the command in DIR, which does
+  // not move its lookup, so only an expansion in it holds. Fails on: the sudo -R / -D value in the shell reader (shell-classes.ts), which read the next word of -R and -D and not an attached value, and the
+  // relative literal -R DIR in both readers.
+  test.each([
+    'sudo -D"$x" cat README.md', 'sudo -R"$x" cat README.md', 'sudo --chroot="$x" cat README.md', "sudo --chdir=$x cat README.md", 'sudo -D $x cat README.md', 'sudo -nD"$x" cat README.md',
+    "sudo -R d cat README.md", "sudo -Rd cat README.md", "sudo --chroot=d cat README.md", "sudo --chroot d cat README.md", "sudo -R ./bin cat README.md", "sudo -nR d cat README.md", "sudo -u root -R d cat README.md", 'sudo -R "d" cat README.md', "sudo -R bin cat README.md",
+  ])("%s holds, piped too", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  test.each([
+    "sudo -R /abs cat README.md", "sudo -R/abs cat README.md", "sudo --chroot=/abs cat README.md", "sudo -D d cat README.md", "sudo -D/x cat README.md", "sudo --chdir=d cat README.md", "sudo -nD d cat README.md", 'cat -n"$x" README.md', 'sudo -u root cat README.md',
+  ])("control: %s stays released, piped too", (line) => {
+    expect(held(line)).toEqual([]);
+    expect(held(`${line} | cat`)).toEqual([]);
+  });
   // The value options C and the cluster with several prefix letters before the value letter: a lone -C and `-ivC` take the next word.
   // Fails on: dropping C from the value class, or the star of the prefix letters, in ENV_STAGE_VALUE_OPT.
   test.each([`sudo -u root env -C '$x' sh -c 'node -e "$y"'`, `env -ivC $x $y`, `env -C /tmp env -S 'node -e "$x"'`, `env -ivC /tmp env -S 'node -e "$x"'`])("%s", (line) => {
