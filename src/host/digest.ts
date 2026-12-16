@@ -340,31 +340,51 @@ function readLine(text: string, lane: string, o: Out) {
   for (const g of groups) g.part.on(g.text.match(g.part.re)!, o, lane);
 }
 
+/** How one extension lane's summary row is worded: the Claude plugins and the Pi packages (the settings lane and the pin lane, one row each) share the row grammar (extensions/lane.ts). */
+interface RowKind {
+  /** The summary row's label and the prefix of the digest lines. */
+  row: string;
+  eco: string;
+  /** The held item's kind, and the word in "read the <word> diff". */
+  kind: string;
+  word: string;
+  /** The lane's restart parts, each with what the digest says of it (the Pi row carries the settings lane's and the pin lane's). */
+  restart: Record<string, string>;
+  /** A part that is a note: a file the lane reads is not there, or what a dry run would write. */
+  missing?: RegExp;
+  /** A part that says nothing new (a dry run found the pin's bundle there). */
+  quiet?: RegExp;
+}
+const PLUGIN_ROW: RowKind = { row: "plugins", eco: "claude-plugin", kind: "Claude Code plugin", word: "plugin", restart: { "restart sessions to apply": "restart Claude Code sessions to load the updated plugins" } };
+const PI_ROW: RowKind = { row: "pi-packages", eco: "pi-package", kind: "Pi package", word: "package", restart: { "reload needed": "reload Pi sessions to load the updated packages", "new pin applies at the next launch": "new pin applies at the next launch" }, missing: /^no \S.*$|^would write bundle of \S+@\S+$/, quiet: /^\S+@\S+ bundle present$/ };
+
 const PLUGIN_UPDATED = /^(\S+) (\S+) -> (\S+) updated$/;
 const PLUGIN_HELD = /^(\S+) (\S+) -> (\S+) held \((.*)\) waive sha256 ([0-9a-f]{64})$/;
-/** One plugins row (claude-plugins.ts), "<profile>: part; part": updates, holds with the waiver that clears them, failures and notes. */
-function pluginRow(row: string, o: Out) {
+/** One extension lane row (claude-plugins.ts, pi.ts), "<label>: part; part": updates, holds with the waiver that clears them, failures and notes. */
+function laneRow(row: string, o: Out, k: RowKind) {
   const at = row.indexOf(": ");
   const label = one(at < 0 ? row : row.slice(0, at));
   const parts = at < 0 ? [] : row.slice(at + 2).split("; ");
-  if (at < 0) o.waiting.push(`plugins: ${one(row)}`);
+  if (at < 0) o.waiting.push(`${k.row}: ${one(row)}`);
   for (const part of parts) {
     const t = part.trim();
     const up = t.match(PLUGIN_UPDATED);
     const held = t.match(PLUGIN_HELD);
-    if (up) o.updated.push(`plugins (${label}): ${one(up[1]!)} ${one(up[2]!)} -> ${one(up[3]!)}`);
+    if (up) o.updated.push(`${k.row} (${label}): ${one(up[1]!)} ${one(up[2]!)} -> ${one(up[3]!)}`);
     else if (held) {
       const [, id, , to, why, hash] = held;
-      o.held.push(`${one(id!)} (${label}, Claude Code plugin): ${one(why!)}`);
+      o.held.push(`${one(id!)} (${label}, ${k.kind}): ${one(why!)}`);
       o.waiting.push(
         SAFE_NAME.test(id!) && SAFE_NAME.test(to!)
-          ? `${one(id!)} (${label}): read the plugin diff in the run log; to take it, \`oupdate waive add --state-dir <apply.stateDir> --eco claude-plugin --name ${id} --version ${to} --sha256 ${hash} --reason <why> --who <you>\`, and the next run updates it`
-          : `${one(id!)} (${label}): read the plugin diff in the run log; its name has unusual characters, see the run log for the waiver`,
+          ? `${one(id!)} (${label}): read the ${k.word} diff in the run log; to take it, \`oupdate waive add --state-dir <apply.stateDir> --eco ${k.eco} --name ${id} --version ${to} --sha256 ${hash} --reason <why> --who <you>\`, and the next run updates it`
+          : `${one(id!)} (${label}): read the ${k.word} diff in the run log; its name has unusual characters, see the run log for the waiver`,
       );
     } else if (/^\d+ current$|^\S+ \S+ -> \S+ behind\b/.test(t)) continue; // the Behind block lists what is behind
-    else if (/^\S+ unknown \(|^\d+ project-scope not checked$|^no plugins\/installed_plugins\.json$/.test(t)) o.notes.push(`plugins (${label}): ${one(t)}`);
-    else if (t === "restart sessions to apply") o.notes.push(`plugins (${label}): restart Claude Code sessions to load the updated plugins`);
-    else o.waiting.push(`plugins (${label}): ${one(t)}`);
+    else if (/^\S+ unknown \(|^\d+ project-scope not checked$|^no plugins\/installed_plugins\.json$/.test(t)) o.notes.push(`${k.row} (${label}): ${one(t)}`);
+    else if (Object.hasOwn(k.restart, t)) o.notes.push(`${k.row} (${label}): ${k.restart[t]}`);
+    else if (k.quiet?.test(t)) continue;
+    else if (k.missing?.test(t)) o.notes.push(`${k.row} (${label}): ${one(t)}`);
+    else o.waiting.push(`${k.row} (${label}): ${one(t)}`);
   }
 }
 
@@ -420,7 +440,8 @@ export function renderDigest(a: DigestInput): string {
     if (/^STALE |^flag: /.test(text)) o.waiting.push(`containers: ${text}`);
     else if (/age unknown/.test(text)) o.notes.push(`containers: ${text}`);
   }
-  for (const row of run.plugins) pluginRow(row, o);
+  for (const row of run.plugins) laneRow(row, o, PLUGIN_ROW);
+  for (const row of run.pi) laneRow(row, o, PI_ROW);
   // The reviewer health line (reviewer-health.ts): the reviewer cannot answer, so every review holds; only the reader can fix its config.
   for (const t of run.reviewer) o.waiting.push(`reviewer: ${one(t)}`);
   // oUpdate's own config backup cleanup (backups.ts): a note; a delete that failed waits on the reader.

@@ -518,6 +518,40 @@ describe("renderDigest: summary parts", () => {
     );
     expect(section(d, "Notes")).toBe("- plugins (profile-a): three@example-mkt unknown (npm source not handled)\n- plugins (profile-a): restart Claude Code sessions to load the updated plugins");
   });
+  test("the pi-packages rows read like the plugins rows: '1 current' is nothing, updates, holds with the pi waiver, failures and notes, never unrecognized", () => {
+    // Fails on: piRow handling in renderDigest (digest.ts) and RunBlock.pi (prev-log.ts): every pi-packages row was shown as an unrecognized line.
+    const quiet = digest(`${QUIET}  mas:  not checked — the App Store phase is not in oupdate\n  pi-packages: config.json: 1 current\n`);
+    expect(quiet).not.toContain("unrecognized");
+    expect(section(quiet, "Waiting on you")).toBe("Nothing waits on you.");
+    const row = "agent-a: 2 current; one 1.0.0 -> 1.1.0 updated; two 2.0.0 -> 2.1.0 held (review FLAG: quoted line) waive sha256 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff; three FAILED (npm install rc=1); four unknown (not an npm entry); 1 project-scope not checked; reload needed";
+    const d = digest(`${QUIET}  mas:  not checked — the App Store phase is not in oupdate\n  pi-packages: ${row}\n`);
+    expect(d).not.toContain("unrecognized");
+    expect(section(d, "Updated")).toBe("- pi-packages (agent-a): one 1.0.0 -> 1.1.0");
+    expect(section(d, "Held")).toBe("- two (agent-a, Pi package): review FLAG: quoted line");
+    expect(section(d, "Waiting on you")).toBe(
+      "- two (agent-a): read the package diff in the run log; to take it, `oupdate waive add --state-dir <apply.stateDir> --eco pi-package --name two --version 2.1.0 --sha256 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff --reason <why> --who <you>`, and the next run updates it\n- pi-packages (agent-a): three FAILED (npm install rc=1)",
+    );
+    expect(section(d, "Notes")).toBe("- pi-packages (agent-a): four unknown (not an npm entry)\n- pi-packages (agent-a): 1 project-scope not checked\n- pi-packages (agent-a): reload Pi sessions to load the updated packages");
+    // The pin lane's rows (extensions/pin.ts) share the line: a pin bump is an update and its restart part a note, a missing file a note, a held bump holds with the waiver, a refused verdict store waits.
+    const pin = digest(`${QUIET}  pi-packages: pins.json: 1 current\n  pi-packages: pins.json: @example/ext 1.0.0 -> 1.1.0 updated; new pin applies at the next launch\n  pi-packages: settings.json: no settings.json\n  pi-packages: other.json: no other.json\n`);
+    expect(pin).not.toContain("unrecognized");
+    expect(section(pin, "Updated")).toBe("- pi-packages (pins.json): @example/ext 1.0.0 -> 1.1.0");
+    expect(section(pin, "Waiting on you")).toBe("Nothing waits on you.");
+    expect(section(pin, "Notes")).toBe("- pi-packages (pins.json): new pin applies at the next launch\n- pi-packages (settings.json): no settings.json\n- pi-packages (other.json): no other.json");
+    // A dry run of a pin lane that reviews adds what the real run would do with each pin's bundle (pin.ts prepare): one found there says nothing, one it would write is a note.
+    const dry = digest(`${QUIET}  pi-packages: pins.json: 2 current; @example/ext@1.0.0 bundle present; would write bundle of @example/other@2.0.0\n  pi-packages: agent-a: 1 current; one 1.0.0 -> 1.1.0 behind (dry run)\n`);
+    expect(dry).not.toContain("unrecognized");
+    expect(section(dry, "Waiting on you")).toBe("Nothing waits on you.");
+    expect(section(dry, "Notes")).toBe("- pi-packages (pins.json): would write bundle of @example/other@2.0.0");
+    const held = digest(`${QUIET}  pi-packages: pins.json: @example/ext 1.0.0 -> 1.1.0 held (review FLAG: quoted line) waive sha256 ${"e".repeat(64)}\n  pi-packages: pi-package-verdicts.json: FAILED (pi-package-verdicts.json is not a verdict list, fix it or remove it by hand, nothing was checked or written)\n`);
+    expect(section(held, "Held")).toBe("- @example/ext (pins.json, Pi package): review FLAG: quoted line");
+    expect(section(held, "Waiting on you")).toContain("--eco pi-package --name @example/ext --version 1.1.0");
+    expect(section(held, "Waiting on you")).toContain("- pi-packages (pi-package-verdicts.json): FAILED (pi-package-verdicts.json is not a verdict list");
+    expect(held).not.toContain("unrecognized");
+    // A row with no ": " is shown, not dropped; the plugins rows keep their own wording.
+    expect(section(digest(`${QUIET}  pi-packages: FAILED\n`), "Waiting on you")).toBe("- pi-packages: FAILED");
+    expect(section(digest(`${QUIET}  plugins: p: restart sessions to apply\n`), "Notes")).toBe("- plugins (p): restart Claude Code sessions to load the updated plugins");
+  });
   test("summaryLines: a bun row after the plugins rows, only when given", () => {
     // Fails on: the bun row in summaryLines (run-steps.ts): the bun lane's status was dropped.
     expect(summaryLines("studio", false, "b", "n", "m", undefined, undefined, undefined, ["p1: 1 current"], "upgraded: @example/cli").slice(-2)).toEqual(["  plugins: p1: 1 current", "  bun:  upgraded: @example/cli"]);
