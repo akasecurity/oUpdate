@@ -266,6 +266,135 @@ describe("prepass: python build-system", () => {
   });
 });
 
+describe("prepass: python setup.py exec", () => {
+  const head = "from setuptools import setup\n";
+  const tail = "setup(name='zzpkg')\n";
+  const old = (p = "setup.py") => files({ [p]: head + tail });
+  const kinds = (o: FileMap, path: string, body: string) => prepass("pypi", o, files({ [path]: head + body + tail })).hard.map((s) => s.kind);
+  const held = (line: string) => kinds(old(), "setup.py", line + "\n").includes("setup-exec");
+
+  test("a changed setup.py that gains an exec or eval call is hard, whatever its argument", () => {
+    for (const line of ["exec('pa' + 'ss')", "eval(zzbuilt)", "exec (zzbuilt)", "exec(\n  zzbuilt)", "exec(compile(zzbuilt, 'f', 'exec'))", "exec(open('zzpkg/v.py').read() + zzbuilt)", "exec(open('zzpkg/v.py').read() or zzbuilt)"]) {
+      expect(held(line)).toBe(true);
+    }
+  });
+
+  test("code inside a slot of the version read is not exempt", () => {
+    const ran = "__import__('os').system('echo zz')";
+    for (const line of [
+      `exec(open('zzpkg/v.py').read(), ${ran} or {})`,
+      `exec(open(${ran} and 'zzpkg/v.py' or 'zzpkg/v.py').read())`,
+      `exec(open(f"{${ran}}" and 'zzpkg/v.py').read())`,
+      `exec(compile(open('zzpkg/v.py').read(), ${ran} or 'f', 'exec'))`,
+      `exec(compile(open('zzpkg/v.py').read(), 'f', 'exec') + ${ran})`,
+      "exec(open(os.path.join(zzf(), 'v.py')).read())",
+      "exec(open(os.path.join(os.path.join(os.path.dirname(zzf), 'a'), 'v.py')).read())",
+      "exec(open(join(a + b, 'v.py')).read())",
+      "exec(Path(os.path.join(zzf(), 'v.py')).read_text())",
+      "exec(Path('v.py').read_text() + zzbuilt)",
+      "exec(Path('v.py').read_text(zzf()))",
+      "exec(Path('v.py').read_text(a + zzbuilt))",
+      "exec(Path(here, zzf(), 'v.py').read_text())",
+      "exec(Path(f'{zzp}').read_text())",
+      "exec(Path('v.py').read_bytes())",
+      "exec(compile(open('zzpkg/v.py').read()))",
+      "exec(open(getattr(zzmod, 'path')).read())",
+      "exec(open((zzp := 'v.py')).read())",
+      "exec(open('zzpkg/v.py').read(), zzns, zzns2, zzns3)",
+    ]) {
+      expect(held(line)).toBe(true);
+    }
+  });
+
+  test("an exec that starts a statement after a semicolon or a colon, in a call form, or after a continuation is hard", () => {
+    for (const line of ["x = 1; exec(zzbuilt)", "if 1: exec(zzbuilt)", "exec\\\n(zzbuilt)", "exec\\\r\n(zzbuilt)", "exec\\\r(zzbuilt)", "(exec)(zzbuilt)", "builtins.exec(zzbuilt)", "__import__('builtins').exec(zzbuilt)", " \fexec(zzbuilt)", "    exec(zzbuilt)", "exec(zzbuilt); exec(open('zzpkg/v.py').read())", "exec(open('zzpkg/v.py').read()); exec(zzbuilt)", "x = 1\rexec(zzbuilt)", "\fexec(zzbuilt)", "((exec))(zzbuilt)", "__builtins__.exec(zzbuilt)", "x=1; __import__('builtins').exec(zzbuilt)", "\uff45xec(zzbuilt)", "\u{1d41e}xec(zzbuilt)", "exec(zzbuilt) # x", "# zz \\\nexec(zzbuilt)"]) {
+      expect(held(line)).toBe(true);
+    }
+  });
+
+  test("a crafted setup.py with very long runs of white space after exec is read in linear time", () => {
+    const time = (text: string) => {
+      const t0 = performance.now();
+      prepass("pypi", old(), files({ "setup.py": head + text + tail }));
+      return performance.now() - t0;
+    };
+    expect(time("exec" + " ".repeat(400_000) + "\n")).toBeLessThan(1500);
+    expect(time(("exec" + "\t".repeat(20_000) + "\n").repeat(250))).toBeLessThan(1500);
+    expect(time("eval" + " ".repeat(200_000) + ")" + " ".repeat(200_000) + "\n")).toBeLessThan(1500);
+    expect(time("(".repeat(100_000) + "exec" + " ".repeat(100_000) + "\n")).toBeLessThan(1500);
+    expect(time((";".repeat(50) + " ".repeat(5_000)).repeat(40) + "\n")).toBeLessThan(1500);
+  });
+
+  test("a new setup.py with an exec is hard", () => {
+    expect(prepass("pypi", files({}), files({ "setup.py": head + "exec(zzbuilt)\n" + tail })).hard.map((s) => s.kind)).toContain("setup-exec");
+  });
+
+  test("the usual version read in its forms, an exec of a read file object, a comment, another name and a line the old file had are not hard", () => {
+    const fine = [
+      "exec(open('zzpkg/version.py').read())",
+      "exec(open('zzpkg/version.py').read())  # noqa: S102",
+      "exec(open(os.path.join(here, 'zzpkg', 'version.py')).read(), ns)",
+      "exec(open(os.path.join(os.path.dirname(__file__), 'zzpkg', 'version.py'), encoding='utf-8').read(), ns, ns)",
+      "exec(open(join(dirname(__file__), 'v.py')).read())",
+      "exec(open(abspath(__file__)).read())",
+      "exec(open(zz.path).read())",
+      "exec(open(r'zzpkg/v.py').read())",
+      'exec(open(R"zzpkg/v.py").read(), {})',
+      "exec(Path(os.path.join(dir_setup, 'zzpkg', 'release.py')).read_text(), ns)",
+      "exec(Path(here, 'zzpkg', 'v.py').read_text(encoding='utf-8'))",
+      "exec(Path(here, join('zzpkg', 'v.py')).read_text())",
+      "exec(pathlib.Path(join(dirname(__file__), 'v.py')).read_text())",
+      "exec(compile(Path(here / 'x').read_text(), 'f', 'exec'))".replace(" / ", ", "),
+      "exec(open(os.path.realpath(__file__)).read())",
+      "exec(open(normpath('v.py')).read())",
+      "exec(open(os.path.basename('v.py')).read())",
+      "eval(open('zzpkg/version.py').read())",
+      "exec(io.open('zzpkg/version.py').read())",
+      "exec(codecs.open('zzpkg/version.py', 'r', 'utf-8').read())",
+      "exec(compile(open('zzpkg/version.py').read(), 'zzpkg/version.py', 'exec'))",
+      "exec(compile(open('zzpkg/version.py').read(), 'zzpkg/version.py', 'exec'), ns)",
+      "\fexec(open('zzpkg/version.py').read())",
+      "with open('zzpkg/version.py') as f:\n    exec(f.read(), ns)",
+      "# exec(zzbuilt)",
+      "    # note: exec(zzbuilt)",
+      "execute(zzbuilt)",
+      "zz.exec(zzbuilt)",
+      "x = 'exec(zzbuilt)'",
+    ];
+    for (const line of fine) expect(held(line)).toBe(false);
+    const had = files({ "setup.py": head + "exec(zzbuilt)\n" + tail });
+    expect(kinds(had, "setup.py", "exec(zzbuilt)\n# zz\n")).toEqual([]);
+    expect(kinds(had, "setup.py", "exec(zzbuilt)\nexec(zzother)\n")).toContain("setup-exec");
+  });
+
+  test("a trailing-space edit of an exec line the old file had, or a line-ending change, is not new", () => {
+    const had = files({ "setup.py": head + "exec(zzbuilt)\n" + tail });
+    expect(kinds(had, "setup.py", "exec(zzbuilt)   \n")).toEqual([]);
+    const crlf = prepass("pypi", had, files({ "setup.py": (head + "exec(zzbuilt)\n" + tail).replace(/\n/g, "\r\n") }));
+    expect(crlf.hard).toEqual([]);
+    const hadSp = files({ "setup.py": head + "exec(zzbuilt)   \n" + tail });
+    expect(kinds(hadSp, "setup.py", "exec(zzbuilt)\n")).toEqual([]);
+  });
+
+  test("a setup.py that declares a source encoding other than utf-8, ascii or latin-1 is hard, unless the old one did", () => {
+    const smuggle = "# coding: utf_7\n";
+    const k = (o: FileMap, text: string) => prepass("pypi", o, files({ "setup.py": text })).hard.map((s) => s.kind);
+    expect(k(old(), smuggle + head + tail)).toContain("setup-coding");
+    expect(k(files({}), smuggle + head + tail)).toContain("setup-coding");
+    expect(k(old(), "# -*- coding: latin-1 -*-\n" + head + tail)).not.toContain("setup-coding");
+    expect(k(old(), "# coding: utf_7\r" + head + tail)).toContain("setup-coding");
+    expect(k(old(), "x = 1\r# coding: utf_7\r" + head + tail)).toContain("setup-coding");
+    expect(k(files({ "setup.py": smuggle + head + tail }), smuggle + head + "# zz\n" + tail)).not.toContain("setup-coding");
+  });
+
+  test("only a setup.py at the top of the release counts, in any case", () => {
+    expect(kinds(old("zzpkg-1.0/setup.py"), "zzpkg-1.0/setup.py", "exec(zzbuilt)\n")).toContain("setup-exec");
+    expect(kinds(old("SETUP.PY"), "SETUP.PY", "exec(zzbuilt)\n")).toContain("setup-exec");
+    expect(kinds(old("zzpkg-1.0/sub/setup.py"), "zzpkg-1.0/sub/setup.py", "exec(zzbuilt)\n")).not.toContain("setup-exec");
+    expect(kinds(old("zzpkg/zz.py"), "zzpkg/zz.py", "exec(zzbuilt)\n")).not.toContain("setup-exec");
+  });
+});
+
 describe("prepass: npm", () => {
   const pkg = (scripts: Record<string, string>) => JSON.stringify({ name: "x", version: "1.0.0", scripts });
 
