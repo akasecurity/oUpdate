@@ -518,6 +518,40 @@ describe("renderDigest: summary parts", () => {
     );
     expect(section(d, "Notes")).toBe("- plugins (profile-a): three@example-mkt unknown (npm source not handled)\n- plugins (profile-a): restart Claude Code sessions to load the updated plugins");
   });
+  test("a pi-packages failure whose reason carries '; ' is one Waiting item, and a damaged shared verdicts file seen by both pi lanes is shown once", () => {
+    // Fails on: laneRow (digest.ts) splitting a FAILED (...) part on the "; " inside its parentheses (lane.ts refuse() prints "<why>; fix it or remove it by hand; nothing was checked or written"), and pushing the settings lane's row and the pin lane's identical row twice.
+    const reason = "FAILED (pi-package-verdicts.json is not a verdict list; fix it or remove it by hand; nothing was checked or written)";
+    const d = digest(`${QUIET}  pi-packages: pi-package-verdicts.json: ${reason}\n  pi-packages: pi-package-verdicts.json: ${reason}\n`);
+    expect(d).not.toContain("unrecognized");
+    expect(section(d, "Waiting on you")).toBe(`- pi-packages (pi-package-verdicts.json): ${reason}`);
+    // The continuations the producers print after a raw "; ": pin.ts's "move <dir> away and run again", the rollback's "could not be removed" item.
+    const two = digest(`${QUIET}  pi-packages: agent-a: one FAILED (could not write the bundle of 1.1.0: npm ci rc=1: x; move /p/q away and run again); two FAILED (npm install rc=1)\n`);
+    expect(section(two, "Waiting on you")).toBe("- pi-packages (agent-a): one FAILED (could not write the bundle of 1.1.0: npm ci rc=1: x; move /p/q away and run again)\n- pi-packages (agent-a): two FAILED (npm install rc=1)");
+    const rb = digest(`${QUIET}  pi-packages: agent-a: one FAILED (the new copy failed review, rolled back to 1.0.0; /a/b could not be removed (rm rc=1): remove it by hand)\n`);
+    expect(section(rb, "Waiting on you")).toBe("- pi-packages (agent-a): one FAILED (the new copy failed review, rolled back to 1.0.0; /a/b could not be removed (rm rc=1): remove it by hand)");
+    // A continuation-looking fragment after a part whose parenthesis is closed is its own fragment.
+    const cl = digest(`${QUIET}  pi-packages: agent-a: one FAILED (rc=1); fix it or remove it by hand\n`);
+    expect(section(cl, "Waiting on you")).toBe("- pi-packages (agent-a): one FAILED (rc=1)\n- pi-packages (agent-a): fix it or remove it by hand");
+    // An unknown continuation is never swallowed: it shows as its own fragment (still Waiting), and the update after it stays an update.
+    const inv = digest(`${QUIET}  pi-packages: agent-a: one FAILED (a (b; an invented continuation; two 2.0.0 -> 2.1.0 updated\n`);
+    expect(section(inv, "Updated")).toBe("- pi-packages (agent-a): two 2.0.0 -> 2.1.0");
+    expect(section(inv, "Waiting on you")).toBe("- pi-packages (agent-a): one FAILED (a (b\n- pi-packages (agent-a): an invented continuation");
+  });
+  test("a FAILED reason with a '(' that never closes does not swallow the parts after it: an update, a hold with its waiver and a restart note stay their own items", () => {
+    // Fails on: parenParts (digest.ts) joining every later fragment into an open FAILED (...) part, so the updated part left Updated, the held part lost its waiver line and the restart note was lost.
+    const sha = "f".repeat(64);
+    const d = digest(`${QUIET}  pi-packages: agent-a: one FAILED (npm said: ENOENT (no such file; three 3.0.0 -> 3.1.0 held (review FLAG: x) waive sha256 ${sha}; four FAILED (npm said: x (y; two 2.0.0 -> 2.1.0 updated; five FAILED (npm said: z (w; reload needed; six FAILED (rc=1); a plain note; seven FAILED (g (h; auto-update on: a, b (report only); eight FAILED (i (j; auto-update turned off: a, b; marketplace mk FAILED (refresh k); 3 local-scope not checked; nine unknown (l (m; ten FAILED (n (o; auto-update on: 2 FAILED (p)\n`);
+    expect(section(d, "Updated")).toBe("- pi-packages (agent-a): two 2.0.0 -> 2.1.0");
+    expect(section(d, "Held")).toBe("- three (agent-a, Pi package): review FLAG: x");
+    const w = section(d, "Waiting on you");
+    expect(w).toContain("--eco pi-package --name three --version 3.1.0");
+    for (const f of ["one FAILED (npm said: ENOENT (no such file", "four FAILED (npm said: x (y", "five FAILED (npm said: z (w", "six FAILED (rc=1)", "a plain note", "auto-update on: a, b (report only)", "auto-update turned off: a, b", "marketplace mk FAILED (refresh k)", "3 local-scope not checked", "auto-update on: 2 FAILED (p)"]) expect(w).toContain(`- pi-packages (agent-a): ${f}`);
+    expect(section(d, "Notes")).toBe("- pi-packages (agent-a): reload Pi sessions to load the updated packages\n- pi-packages (agent-a): nine unknown (l (m");
+    expect(d).not.toContain("unrecognized");
+    // lane.ts prints "(msg)" before "; fix it ...": a closed inner pair does not end the reason.
+    const r = "FAILED (pi-package-verdicts.json cannot be read (EACCES: permission denied); fix it or remove it by hand; nothing was checked or written)";
+    expect(section(digest(`${QUIET}  pi-packages: pi-package-verdicts.json: ${r}\n`), "Waiting on you")).toBe(`- pi-packages (pi-package-verdicts.json): ${r}`);
+  });
   test("the pi-packages rows read like the plugins rows: '1 current' is nothing, updates, holds with the pi waiver, failures and notes, never unrecognized", () => {
     // Fails on: piRow handling in renderDigest (digest.ts) and RunBlock.pi (prev-log.ts): every pi-packages row was shown as an unrecognized line.
     const quiet = digest(`${QUIET}  mas:  not checked — the App Store phase is not in oupdate\n  pi-packages: config.json: 1 current\n`);
