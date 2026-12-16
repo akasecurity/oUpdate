@@ -395,6 +395,132 @@ describe("prepass: python setup.py exec", () => {
   });
 });
 
+describe("prepass: python import-time payload in __init__.py", () => {
+  const KIND = "init-import-time";
+  const IP = "zzpkg/__init__.py";
+  const held = (oldText: string | undefined, newText: string, path = IP) => {
+    const o = files(oldText === undefined ? { "zzpkg/zz.py": "ZZ = 1\n" } : { [path]: oldText });
+    const n = files({ [path]: newText, ...(oldText === undefined ? { "zzpkg/zz.py": "ZZ = 1\n" } : {}) });
+    return prepass("pypi", o, n).hard.map((s) => s.kind).includes(KIND);
+  };
+  const base = "VERSION = '1.0'\n";
+  const STOCK = '__path__ = __import__("pkgutil").extend_path(__path__, __name__)';
+
+  test("a column-0 line that spawns, execs, reaches the network, starts a thread or imports by name is held, in a changed or a new file", () => {
+    for (const l of [
+      "os.system('zzcmd')", "subprocess.Popen(['zzcmd'])", "subprocess.run(['zzcmd'])", "subprocess.call('zzcmd')", "subprocess.check_output('zzcmd')", "subprocess.check_call('zzcmd')", "subprocess.getoutput('zzcmd')", "subprocess.getstatusoutput('zzcmd')",
+      "os.popen('zzcmd')", "os.execv('zz', [])", "os.execlp('zz', 'zz')", "os.spawnl(0, 'zz')", "os.spawnvp(0, 'zz', [])", "os.posix_spawn('zz', [], {})", "os.posix_spawnp('zz', [], {})", "pty.spawn('zz')",
+      "exec(zzbuilt)", "eval(zzbuilt)", "builtins.exec(zzbuilt)", "(exec)(zzbuilt)", "( exec )( zzbuilt )", "exec  (zzbuilt)",
+      "urllib.request.urlopen('zzurl')", "urllib.request.urlretrieve('zzurl')", "urlopen('zzurl')", "requests.get('zzurl')", "requests.post('zzurl')", "requests.put('zzurl')", "requests.request('GET', 'zzurl')",
+      "http.client.HTTPSConnection('zz')", "httpx.get('zzurl')", "httpx.post('zzurl')", "socket.create_connection(('zz', 1))", "socket.socket()",
+      "threading.Thread(target=zzfn).start()", "threading.Timer(1, zzfn).start()", "multiprocessing.Process(target=zzfn).start()",
+      "__import__('zzmod')", "importlib.import_module('zzmod')", "x = 1; os.system('zzcmd')", "zz = os . system ( 'zzcmd' )",
+      "(os).system('zzcmd')", "(os.system)('zzcmd')", "( subprocess ).run('zzcmd')", "(subprocess.run)('zzcmd')", "(urlopen)('zzurl')", "(urllib.request.urlopen)('zzurl')", "(requests).get('zzurl')", "(socket.socket)()",
+      "(threading.Thread)(target=zzfn)", "(multiprocessing).Process(target=zzfn)", "(__import__)('zzmod')", "(importlib).import_module('zzmod')", "(pty).spawn('zz')", "(ctypes).CDLL('zz')", "(runpy.run_path)('zz')", "(pickle).loads(zzdata)",
+      "ctypes.CDLL('zz')", "ctypes.PyDLL('zz')", "ctypes.cdll.LoadLibrary('zz')", "runpy.run_path('zz')", "runpy.run_module('zz')", "pickle.loads(zzdata)", "pickle.load(zzfile)",
+      "asyncio.create_subprocess_exec('zz')", "asyncio.create_subprocess_shell('zz')", "spec.loader.exec_module(zzmod)", "loader.exec_module(zzmod)",
+      "requests.head('zzurl')", "requests.patch('zzurl')", "requests.delete('zzurl')", "requests.Session()", "httpx.put('zzurl')", "httpx.Client()", "httpx.AsyncClient()", "httpx.request('GET', 'zzurl')", "urllib3.PoolManager()", "urllib3.request('GET', 'zzurl')",
+      "builtins.eval(zzbuilt)", "__builtins__.exec(zzbuilt)", "builtins . exec(zzbuilt)",
+    ]) {
+      expect(held(base, base + l + "\n")).toBe(true);
+      expect(held(undefined, base + l + "\n")).toBe(true);
+    }
+  });
+
+  test("python reads the line as the line it is: NFKC names, backslash joins, a lone CR, a form feed at the start", () => {
+    expect(held(base, base + "ｅｘｅｃ(zzbuilt)\n")).toBe(true);
+    expect(held(base, base + "exec\\\n(zzbuilt)\n")).toBe(true);
+    expect(held(base, base + "zz = \\\nos.system('zzcmd')\n")).toBe(true);
+    expect(held(base, base + "zz = 1\ros.system('zzcmd')\r")).toBe(true);
+    expect(held(base, base + "zz = 1\r\nos.system('zzcmd')\r\n")).toBe(true);
+    expect(held(base, base + "\fos.system('zzcmd')\n")).toBe(true);
+    // a payload line behind a comment line: a lone CR ends the comment, and a backslash at the end of a comment does not join the next line to it
+    expect(held(base, base + "# zz\ros.system('zzcmd')\r")).toBe(true);
+    expect(held(base, base + "# zz \\\nos.system('zzcmd')\n")).toBe(true);
+    expect(held(base, base + "ZZ = 2 \\\n\nos.system('zzcmd')\n")).toBe(true);
+  });
+
+  test("the file name counts in any case and at any depth; another module of the package does not", () => {
+    expect(held(base, base + "os.system('zzcmd')\n", "zzpkg/sub/deeper/__init__.py")).toBe(true);
+    expect(held(base, base + "os.system('zzcmd')\n", "__init__.py")).toBe(true);
+    expect(held(base, base + "os.system('zzcmd')\n", "zzpkg/__INIT__.PY")).toBe(true);
+    expect(held(base, base + "os.system('zzcmd')\n", "zzpkg/zzmod.py")).toBe(false);
+    expect(held(base, base + "os.system('zzcmd')\n", "zzpkg/__init__.pyi")).toBe(false);
+  });
+
+  test("not held: an indented line, a comment, a line the old file had, a trailing-space edit, plain code", () => {
+    expect(held(base, base + "    os.system('zzcmd')\n")).toBe(false);
+    expect(held(base, base + "\tos.system('zzcmd')\n")).toBe(false);
+    expect(held(base, base + "# os.system('zzcmd')\n")).toBe(false);
+    expect(held("os.system('zzcmd')\n", "os.system('zzcmd')\nZZ = 2\n")).toBe(false);
+    expect(held("os.system('zzcmd')\n", "os.system('zzcmd')  \nZZ = 2\n")).toBe(false);
+    expect(held(base, "VERSION = '1.1'\nfrom .zzcore import run\nimport subprocess\nrun_all = zzrun\nzz = subprocess\n")).toBe(false);
+    expect(held(base, base)).toBe(false);
+    for (const l of [
+      "zzos.system('zzcmd')", "zzexec(zzbuilt)", "zzeval(zzbuilt)", "zzsubprocess.run('zzcmd')", "zzurlopen('zzurl')", "zzurllib.request.urlretrieve('zzurl')", "zzrequests.get('zzurl')", "zzhttpx.get('zzurl')",
+      "zzhttp.client.HTTPConnection('zz')", "zzsocket.socket()", "zzthreading.Thread(target=zzfn)", "zzmultiprocessing.Process(target=zzfn)", "zz__import__('zzmod')", "zzimportlib.import_module('zzmod')",
+      "zzpty.spawn('zz')", "zzctypes.CDLL('zz')", "zzrunpy.run_path('zz')", "zzpickle.loads(zzdata)", "zzasyncio.create_subprocess_exec('zz')", "zzurllib3.PoolManager()", "zzexec_module(zzmod)",
+      "model.eval()", "zzmodel.exec(zzbuilt)", "zz.eval(zzbuilt)", "zz . exec(zzbuilt)", "zzbuiltins.exec(zzbuilt)", "zz_builtins.eval(zzbuilt)",
+    ]) expect(held(base, base + l + "\n")).toBe(false);
+  });
+
+  test("the stock namespace line is exempt only as the whole line", () => {
+    expect(held(base, base + STOCK + "\n")).toBe(false);
+    expect(held(base, base + STOCK.replace(/"/g, "'") + "\n")).toBe(false);
+    expect(held(base, base + STOCK + "  # type: ignore\n")).toBe(false);
+    expect(held(undefined, STOCK + "\n")).toBe(false);
+    expect(held(base, base + "\f" + STOCK + "\n")).toBe(false);
+    const PR = "__import__('pkg_resources').declare_namespace(__name__)";
+    expect(held(base, base + PR + "\n")).toBe(false);
+    expect(held(base, base + PR.replace(/'/g, '"') + "\n")).toBe(false);
+    expect(held(base, base + PR + "  # noqa\n")).toBe(false);
+    expect(held(undefined, PR + "\n")).toBe(false);
+    expect(held(base, base + "\f" + PR + "\n")).toBe(false);
+    expect(held(base, base + PR.replace("pkg_resources", "zz_resources") + "\n")).toBe(true);
+    expect(held(base, base + PR.replace("(__name__)", "(zzarg)") + "\n")).toBe(true);
+    expect(held(base, base + PR + "; os.system('zzcmd')\n")).toBe(true);
+    expect(held(base, base + PR + " or exec(zzbuilt)\n")).toBe(true);
+    expect(held(base, base + "zz = " + PR + "\n")).toBe(true);
+    expect(held(base, base + "zz = (" + PR + ")\n")).toBe(true);
+    expect(held(base, base + "import os; " + PR + "\n")).toBe(true);
+    expect(held(base, base + PR + ".zz(os.system('zzcmd'))\n")).toBe(true);
+    expect(held(base, base + PR.replace("'pkg_resources'", "'pkg_resources\"") + "\n")).toBe(true);
+    expect(held(base, base + STOCK + "\\\n; os.system('zzcmd')\n")).toBe(true);
+    expect(held(base, base + STOCK.replace("pkgutil", "zzutil") + "\n")).toBe(true);
+    expect(held(base, base + STOCK.replace('("pkgutil")', `("pkgutil')`) + "\n")).toBe(true);
+    expect(held(base, base + STOCK.replace("__path__ = ", "__all__ = ") + "\n")).toBe(true);
+    expect(held(base, base + STOCK.replace("__path__ = ", "zz_path = ") + "\n")).toBe(true);
+    expect(held(base, base + STOCK.replace("(__path__, __name__)", "(zzarg, __name__)") + "\n")).toBe(true);
+    expect(held(base, base + STOCK + "; os.system('zzcmd')\n")).toBe(true);
+    expect(held(base, base + STOCK + " or exec(zzbuilt)\n")).toBe(true);
+    expect(held(base, base + "zz = " + STOCK.slice("__path__ = ".length) + "\n")).toBe(true);
+    expect(held(base, base + "zz = (" + STOCK + ")\n")).toBe(true);
+    expect(held(base, base + STOCK + ".zz(os.system('zzcmd'))\n")).toBe(true);
+    expect(held(base, base + STOCK + "\\\n; os.system('zzcmd')\n")).toBe(true);
+    expect(held(base, base + 'import os; __path__ = __import__("pkgutil").extend_path(__path__, __name__)\n')).toBe(true);
+    expect(held(base, base + STOCK.replace("__path__ = ", "__path__ += ") + "\n")).toBe(true);
+  });
+
+  test("a sdist's files sit under a versioned directory: a line the old release had there is not new, a new package directory in a wheel is", () => {
+    const sd = (root: string, init: string) => files({ [`${root}/setup.py`]: "from setuptools import setup\n", [`${root}/zzpkg/__init__.py`]: init });
+    const hardOf = (o: FileMap, n: FileMap) => prepass("pypi", o, n).hard.map((s) => s.kind).includes(KIND);
+    expect(hardOf(sd("zzpkg-1.0", "os.system('zzcmd')\n"), sd("zzpkg-1.1", "os.system('zzcmd')\nZZ = 2\n"))).toBe(false);
+    expect(hardOf(sd("zzpkg-1.0", base), sd("zzpkg-1.1", base + "os.system('zzcmd')\n"))).toBe(true);
+    const wh = (init: string, extra: Record<string, string> = {}) => files({ ...extra, "zzpkg/__init__.py": init, "zzpkg-1.0.dist-info/METADATA": "Name: zzpkg\n" });
+    expect(hardOf(wh("os.system('zzcmd')\n"), wh("os.system('zzcmd')\n", { "zzpkg2/__init__.py": "os.system('zzcmd')\n" }))).toBe(true);
+  });
+
+  test("a crafted 5 MB file is read in milliseconds, and still held when it holds a call", () => {
+    const run = (text: string) => { const t = Date.now(); const r = held(base, base + text); return { r, ms: Date.now() - t }; };
+    for (const unit of ["exec" + " ".repeat(100), "(", "exec ) ", "os . ", "os.system" + " ", "__import__ ", "urllib . request . ", "os" + "\t".repeat(100), "subprocess)", "subprocess ) . run ) ", " ".repeat(1000) + "exec", ". ".repeat(500) + "exec", "(os)", "ctypes . cdll . ", "x.exec"]) {
+      const text = unit.repeat(Math.ceil(5_000_000 / unit.length));
+      const { ms } = run(text);
+      expect(ms).toBeLessThan(3000);
+    }
+    expect(run("zz = 1\n".repeat(700_000) + "exec(zzbuilt)\n")).toMatchObject({ r: true });
+  });
+});
+
 describe("prepass: npm", () => {
   const pkg = (scripts: Record<string, string>) => JSON.stringify({ name: "x", version: "1.0.0", scripts });
 
