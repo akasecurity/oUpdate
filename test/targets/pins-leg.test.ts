@@ -61,10 +61,19 @@ interface Opts {
   npmReviewFor?: Record<string, ReviewResult | Error>;
   /** Another pins file in the same repo, same prefix. */
   pinsPath?: string;
+  /** GitHub artifact attestations per asset sha256 hex; absent is a source with no lookup. */
+  attest?: (sha256: string) => number;
+  /** published_at of the tool release. */
+  toolPublished?: string;
+  /** A second github-release group (same repo and release, its own pins), to show one rate limit stops the lookups of the whole run. */
+  tool2?: boolean;
+  /** Counts the attestation lookups. */
+  asked?: string[];
 }
 
 function setup(o: Opts = {}) {
-  const pins = o.pins ?? (o.platform ? `${PINS}CLI_PLAT_X64=${SRI("P")}\n` : PINS);
+  const pins0 = o.pins ?? (o.platform ? `${PINS}CLI_PLAT_X64=${SRI("P")}\n` : PINS);
+  const pins = o.tool2 ? `${pins0}TOOL2_VERSION=2.0.0\nTOOL2_SHA256=${"c".repeat(64)}\n` : pins0;
   const pinsPath = o.pinsPath ?? LEG.pinsPath;
   const { exec, calls } = fakeExec([
     gitRule(["show", `${BASE}:${pinsPath}`], { rc: o.showRc ?? 0, out: o.showRc ? "" : pins, err: o.showRc ? "fatal: path not in tree" : "" }),
@@ -89,8 +98,8 @@ function setup(o: Opts = {}) {
   };
   const tag = o.toolTag ?? "v2.0.0";
   const v = tag.slice(1);
-  const rel: DatedRelease = { tag_name: tag, prerelease: false, draft: false, published_at: OLD_PUB, assets: [{ name: `tool_${v}_linux_amd64.tar.gz`, browser_download_url: `https://github.com/example/tool/releases/download/${tag}/tool_${v}_linux_amd64.tar.gz`, digest: `sha256:${"9".repeat(64)}` }] };
-  const github: GithubSource = { releases: async () => [rel] };
+  const rel: DatedRelease = { tag_name: tag, prerelease: false, draft: false, published_at: o.toolPublished ?? OLD_PUB, assets: [{ name: `tool_${v}_linux_amd64.tar.gz`, browser_download_url: `https://github.com/example/tool/releases/download/${tag}/tool_${v}_linux_amd64.tar.gz`, digest: `sha256:${"9".repeat(64)}` }, { name: `tool2_${v}.tar.gz`, browser_download_url: `https://github.com/example/tool/releases/download/${tag}/tool2_${v}.tar.gz`, digest: `sha256:${"8".repeat(64)}` }] };
+  const github: GithubSource = { releases: async () => [rel], ...(o.attest ? { attestations: async (_repo: string, hex: string) => (o.asked?.push(hex), o.attest!(hex)) } : {}) };
   const oci: OciSource = { index: async () => ({ digest: IMG, images: [], created: new Date(OLD_PUB) }) };
   const snapshot: SnapshotSource = { exists: async () => true };
   const docker: DockerIndexSource = { listing: async () => { throw new Error("no docker group in this leg"); } };
@@ -117,7 +126,8 @@ function setup(o: Opts = {}) {
     ? { ...LEG, fixed: o.onlyPlatform ? [...LEG.fixed, "CLI_INTEGRITY"] : LEG.fixed, groups: LEG.groups.map((g): PinGroup => (g.source === "npm" ? { ...g, integrity: o.onlyPlatform ? plat : { ...g.integrity, ...plat } } : g)) }
     : LEG;
   const base = o.toolPropose === false ? { ...base0, groups: base0.groups.map((g): PinGroup => (g.source === "github-release" && g.name === "tool" ? { ...g, propose: false, note: "coupled" } : g)) } : base0;
-  const leg0 = o.push ? { ...base, push: true } : base;
+  const base2 = o.tool2 ? { ...base, groups: [...base.groups, { source: "github-release", name: "tool2", repo: "example/tool", tag: "v{v}", versionKey: "TOOL2_VERSION", assets: { TOOL2_SHA256: "tool2_{v}.tar.gz" }, propose: true } as PinGroup] } : base;
+  const leg0 = o.push ? { ...base2, push: true } : base2;
   const leg = pinsPath === leg0.pinsPath ? leg0 : { ...leg0, pinsPath };
   const reach: OpenReach = { kind: "git", exec, repo: "/repo", remote: "origin", base: "main", baseSha: BASE };
   const run = () => pinBumpRunner(deps)(leg, { target: TARGET, reach, dryRun: o.dryRun ?? false, now: NOW });
@@ -279,6 +289,54 @@ describe("pin-bump leg", () => {
     expect(s.prompts).toHaveLength(0);
     expect(s.verbs()).toEqual(["show", "show-ref", ...VERIFY]);
     expect(TROUBLE_WORDS.test(r.summary)).toBe(false);
+  });
+
+  // OUP-595: a dropped artifact attestation goes to the reviewer as a soft signal; it holds nothing by itself.
+  test("a github asset that lost its attestation reaches the reviewer as a soft signal and the bump is still proposed on APPROVE", async () => {
+    const s = setup({ toolTag: "v2.1.0", attest: (hex) => (hex === "b".repeat(64) ? 1 : 0) });
+    const r = await s.run();
+    expect(s.prompts).toHaveLength(1);
+    expect(s.prompts[0]).toContain("soft signal: attestation-dropped: tool_2.1.0_linux_amd64.tar.gz had a GitHub artifact attestation at 2.0.0 and has none at 2.1.0");
+    expect(s.prompts[0]).toContain("context for your judgment, not an indicator by itself");
+    expect(r.trouble).toBe(false);
+    expect(s.verbs()).toContain("update-ref");
+  });
+
+  test("the same bump with the attestation kept has no soft signal line", async () => {
+    const s = setup({ toolTag: "v2.1.0", attest: () => 1 });
+    await s.run();
+    expect(s.prompts).toHaveLength(1);
+    expect(s.prompts[0]).not.toContain("attestation-dropped");
+  });
+
+  test("a group still inside the cooldown or not proposed costs no attestation lookup", async () => {
+    const held: string[] = [];
+    const sh = setup({ toolTag: "v2.1.0", attest: () => 1, asked: held, toolPublished: new Date(NOW.getTime() - 3_600_000).toISOString() });
+    await sh.run();
+    expect(held).toEqual([]);
+    const np: string[] = [];
+    await setup({ toolTag: "v2.1.0", toolPropose: false, attest: () => 1, asked: np }).run();
+    expect(np).toEqual([]);
+    const ok: string[] = [];
+    await setup({ toolTag: "v2.1.0", attest: () => 1, asked: ok }).run();
+    expect(ok.length).toBeGreaterThan(0);
+  });
+
+  test("a rate-limited lookup leaves the bump a normal proposal, not trouble", async () => {
+    const asked: string[] = [];
+    const s = setup({ toolTag: "v2.1.0", attest: () => { throw new Error("GitHub attestations HTTP 403"); }, asked });
+    const r = await s.run();
+    expect(asked).toHaveLength(1);
+    expect(s.prompts[0]).toContain("attestation not checked: rate limited");
+    expect(r.trouble).toBe(false);
+  });
+
+  test("one rate limit stops the attestation lookups of every group in the run", async () => {
+    const asked: string[] = [];
+    const s = setup({ toolTag: "v2.1.0", tool2: true, attest: () => { throw new Error("GitHub attestations HTTP 429"); }, asked });
+    const r = await s.run();
+    expect(asked).toHaveLength(1);
+    expect(r.trouble).toBe(false);
   });
 
   test("a newer value in a propose:false group is reported, not proposed, not trouble", async () => {

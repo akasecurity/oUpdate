@@ -508,7 +508,7 @@ The pin-bump leg proposes a bump of an image's pins file and never applies it. I
 - It fetches the base branch of the `git` reach and reads `pinsPath` at that commit, never from the clone's checkout.
 - It checks each group of keys against its source:
   - `npm`: dist-tags.latest and each tarball's sha512 integrity.
-  - `github-release`: the newest stable tag fitting `tag`, and each asset's published sha256 digest, which must be on the project's own release path.
+  - `github-release`: the newest stable tag fitting `tag`, and each asset's published sha256 digest, which must be on the project's own release path. When the pinned asset's hash had a GitHub artifact attestation (read unauthenticated from the repository's attestations endpoint, so it counts against the same rate limit as the release list) and the new asset has none, the reviewer gets a `soft signal: attestation-dropped` line; it never holds a bump, changes the cooldown or fails the group, and a lookup that fails is a "not checked" line. Limit: a compromise that publishes through the project's own release workflow passes this check, as it passes the digest check.
   - `oci-index`: the Docker Hub index digest under the pinned tag, with every manifest and config checked against its digest. An optional apt snapshot id is taken as the first midnight UTC after the newest image build, and only once that snapshot is published.
 - It holds each newer value for `cooldownDays` (default 2).
 - npm bumps also go through the release artifact review (advisory, pre-pass and reviewer). Then the pins diff and its evidence go to the configured reviewer.

@@ -32,6 +32,7 @@ Each changed value was read by a program from the source named in the evidence. 
 2. A hash or integrity value that changes while its group's version stays the same (an image digest under a fixed tag is the exception: it moves when the tag is rebuilt, and its apt snapshot id moves with it).
 3. Evidence that names a source other than the package's own registry entry, the project's own release, or the image's own repository.
 Ordinary version, hash and digest bumps with none of these are APPROVE.
+An evidence line that starts with \`soft signal:\` is context for your judgment, not an indicator by itself: a program noticed a change on the publisher side (for example an artifact attestation that the previous release had and this one lacks). One alone does not make a bump a FLAG.
 
 ${VERDICT_CONTRACT}
 
