@@ -563,15 +563,21 @@ describe("OUP-578: env --unset, the directory env -P looks the command up in, su
   // OUP-585: sudo -R DIR looks the command up under DIR, so an attached expansion or a DIR that is no absolute literal path holds, unpiped and piped alike; -D DIR runs the command in DIR, which does
   // not move its lookup, so only an expansion in it holds. Fails on: the sudo -R / -D value in the shell reader (shell-classes.ts), which read the next word of -R and -D and not an attached value, and the
   // relative literal -R DIR in both readers.
+  // OUP-585 slice 2: BSD env reads a word of option letters as a cluster in which a second dash (`--iP`) is the same no-value flag as i, and the first value letter (u C P S) takes the rest of the word or
+  // the next one. Run on this host's env: `env --P d cat`, `--iP d cat`, `--Pd cat`, `-ivu x -P d cat` and `-iP /usr/bin -P d cat` run d/cat; `-iu d sh -c ...` runs sh with d the unset name; `--S"x"` splits x.
+  // Fails on: the P, S and u cluster reads of the env branch in shell-classes.ts (value letters were read only alone), and bsdUnsetStages, which kept the value of `-u` and `--u` only.
   test.each([
     'sudo -D"$x" cat README.md', 'sudo -R"$x" cat README.md', 'sudo --chroot="$x" cat README.md', "sudo --chdir=$x cat README.md", 'sudo -D $x cat README.md', 'sudo -nD"$x" cat README.md',
     "sudo -R d cat README.md", "sudo -Rd cat README.md", "sudo --chroot=d cat README.md", "sudo --chroot d cat README.md", "sudo -R ./bin cat README.md", "sudo -nR d cat README.md", "sudo -u root -R d cat README.md", 'sudo -R "d" cat README.md', "sudo -R bin cat README.md",
+    "env --P d cat README.md", "env --iP d cat README.md", "env --Pd cat README.md", "env -ivu x -P bin cat README.md", "env -iP /usr/bin -P d cat README.md", "env -ivP /usr/bin -iP ./bin cat README.md", "env -P /usr/bin -P d cat README.md",
+    'env -iu d sh -c "$x"', 'env -ivu d sh -c "$x"', 'env --S"$x" cat README.md', 'env -iS "$x"', 'env --iS "$x"', 'env -vS"$x"', `env -iS 'node -e "$x"'`, `env --iS 'node -e "$x"'`, `env -vS'node -e "$x"'`, 'env --un -iu --un "$x" cat README.md', 'env --un -ivu --un "$x" cat README.md',
   ])("%s holds, piped too", (line) => {
     expect(held(line).length).toBeGreaterThan(0);
     expect(held(`${line} | cat`)).toEqual(held(line));
   });
   test.each([
     "sudo -R /abs cat README.md", "sudo -R/abs cat README.md", "sudo --chroot=/abs cat README.md", "sudo -D d cat README.md", "sudo -D/x cat README.md", "sudo --chdir=d cat README.md", "sudo -nD d cat README.md", 'cat -n"$x" README.md', 'sudo -u root cat README.md',
+    "env -iP /usr/bin cat README.md", "env --P /usr/bin cat README.md", "env --iP /usr/bin cat README.md", "env -ivu x -P /usr/bin cat README.md", "env -iu d cat README.md", "env -ivu d cat README.md", "env --P/x cat README.md", "env -iP/x cat README.md",
   ])("control: %s stays released, piped too", (line) => {
     expect(held(line)).toEqual([]);
     expect(held(`${line} | cat`)).toEqual([]);
