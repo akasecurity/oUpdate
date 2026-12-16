@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { prepass, starMatch, STAR_PATTERN_MAX, type FileMap } from "../src/prepass.ts";
+import { buildSystemHolds, isDirectReference, MAX_PYPROJECT_CHARS } from "../src/build-system.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -122,6 +123,146 @@ describe("prepass: python", () => {
     expect(note.hard).toEqual([]);
     const bare = prepass("pypi", files({ "sitecustomize.py": "X = 1" }), files({ "sitecustomize.py": "X = 1\n# a note\n" }));
     expect(bare.hard).toEqual([]);
+  });
+});
+
+describe("prepass: python build-system", () => {
+  const pp = (bs: string) => files({ "pyproject.toml": `[project]\nname = 'zzpkg'\n${bs}` });
+  const std = "[build-system]\nrequires = ['setuptools']\nbuild-backend = 'setuptools.build_meta'\n";
+  const hardKinds = (o: string, n: string) => prepass("pypi", pp(o), pp(n)).hard.map((s) => s.kind);
+
+  test("a new in-tree backend-path is hard", () => {
+    const n = "[build-system]\nrequires = ['setuptools']\nbuild-backend = 'zz_backend'\nbackend-path = ['_build']\n";
+    expect(hardKinds(std, n)).toContain("build-backend-path");
+  });
+
+  test("a build-backend that changed is hard", () => {
+    const n = "[build-system]\nrequires = ['setuptools']\nbuild-backend = 'zz_backend'\n";
+    expect(hardKinds(std, n)).toContain("build-backend-changed");
+  });
+
+  test("a build-requires entry that is a direct URL or VCS reference is hard, new in this release", () => {
+    for (const r of ["zzdep @ http://localhost:9/zzdep.tar.gz", "zzdep@https://localhost:9/z.whl", "git+https://localhost:9/zzdep.git", "file:///tmp/zzdep", "./vendored/zzdep"]) {
+      const n = `[build-system]\nrequires = ['setuptools', '${r}']\nbuild-backend = 'setuptools.build_meta'\n`;
+      expect(hardKinds(std, n)).toContain("build-requires-url");
+    }
+  });
+
+  test("the same backend, the same requires and the same backend-path are not hard, nor are a version pin and a new plain requirement", () => {
+    const same = "[build-system]\nrequires = ['zzdep @ http://localhost:9/zzdep.tar.gz']\nbuild-backend = 'zz_backend'\nbackend-path = ['_build']\n";
+    expect(hardKinds(same, same + "[tool.zz]\nk = 1\n")).toEqual([]);
+    const plain = "[build-system]\nrequires = ['setuptools>=61', 'wheel', 'zzdep>=1.2; python_version >= \"3.9\"']\nbuild-backend = 'setuptools.build_meta'\n";
+    expect(hardKinds(std, plain)).toEqual([]);
+  });
+
+  test("a requires or backend-path written as a dotted key, a multi-line array or a single-quoted string is read the same", () => {
+    const n = "build-system.requires = [\n  'setuptools',\n  \"zzdep @ http://localhost:9/z.tgz\",\n]\nbuild-system.build-backend = 'zz_backend'\nbuild-system.backend-path = ['_build']\n";
+    const k = prepass("pypi", files({ "pyproject.toml": std }), files({ "pyproject.toml": n })).hard.map((s) => s.kind);
+    expect(k).toEqual(expect.arrayContaining(["build-requires-url", "build-backend-changed", "build-backend-path"]));
+  });
+
+  test("a new pyproject.toml with a backend-path or a URL requirement is hard; one with a plain backend is not", () => {
+    const hard = prepass("pypi", files({}), pp("[build-system]\nrequires = ['zzdep @ http://localhost:9/z.tgz']\nbuild-backend = 'zz_backend'\nbackend-path = ['_build']\n")).hard.map((s) => s.kind);
+    expect(hard).toEqual(expect.arrayContaining(["build-requires-url", "build-backend-path"]));
+    expect(prepass("pypi", files({}), pp(std)).hard).toEqual([]);
+  });
+
+  test("a pyproject.toml that cannot be read, or is over the size cap, holds when it changed", () => {
+    expect(hardKinds(std, "[build-system\nrequires = [")).toContain("build-system-unreadable");
+    expect(hardKinds(std, std.replace("requires = ['setuptools']", "requires = 5"))).toContain("build-system-unreadable");
+    const pad = (n: number) => `\n# ${"x".repeat(n)}\n`;
+    expect(hardKinds(std, std + pad(MAX_PYPROJECT_CHARS))).toContain("build-system-unreadable");
+    expect(hardKinds(std, std + pad(MAX_PYPROJECT_CHARS - 1000))).toEqual([]);
+    // a file of exactly the cap is read, and a build-backend that is not a string is unreadable
+    const exact = std + "\n#" + "x".repeat(MAX_PYPROJECT_CHARS - std.length - 2);
+    expect(exact.length).toBe(MAX_PYPROJECT_CHARS);
+    expect(buildSystemHolds(std, exact)).toEqual([]);
+    expect(buildSystemHolds(std, exact + "x").map((h) => h.kind)).toEqual(["build-system-unreadable"]);
+    expect(hardKinds(std, std.replace("build-backend = 'setuptools.build_meta'", "build-backend = 5"))).toContain("build-system-unreadable");
+    // many ordinary tables are well under the cap and are read
+    expect(hardKinds(std, std + Array.from({ length: 5000 }, (_, i) => `[tool.z${i}]\nk = 1\n`).join(""))).toEqual([]);
+  });
+
+  test("an old pyproject.toml over the cap does not hold a release whose new one is readable and unchanged in entries, and a new entry in it still holds", () => {
+    const bigOld = std + "\n# " + "x".repeat(MAX_PYPROJECT_CHARS) + "\n";
+    expect(hardKinds(bigOld, std + "[tool.zz]\nk = 1\n")).toEqual([]);
+    const withUrl = std.replace("['setuptools']", "['setuptools', 'zzdep @ http://localhost:9/z.tgz']");
+    expect(hardKinds(bigOld, withUrl)).toContain("build-requires-url");
+    // the backend-changed hold needs the old value, which an unread old file does not give
+    expect(hardKinds(bigOld, std.replace("setuptools.build_meta", "zz_backend"))).not.toContain("build-backend-changed");
+  });
+
+  test("a backend-path or requires written as a lone string is read as one entry, not as nothing", () => {
+    const n = "[build-system]\nrequires = 'zzdep @ http://localhost:9/z.tgz'\nbuild-backend = 'setuptools.build_meta'\nbackend-path = '.'\n";
+    expect(hardKinds(std, n)).toEqual(expect.arrayContaining(["build-backend-path", "build-requires-url"]));
+  });
+
+  test("a requirement with extras after a space, hg/svn/bzr and bare https references, an absolute path and upper case are direct references", () => {
+    for (const r of ["zzdep [x] @ https://localhost:9/z.tgz", "zzdep[x]@https://localhost:9/z.tgz", "hg+https://localhost:9/z", "svn+https://localhost:9/z", "bzr+https://localhost:9/z", "https://localhost:9/z.whl", "/opt/zzdep", "../zzdep", "GIT+HTTPS://localhost:9/z", "FILE:///tmp/z"]) {
+      expect(isDirectReference(r)).toBe(true);
+    }
+    for (const r of ["zzdep>=1.0", "zzdep[x]>=1.0", "zzdep; python_version >= '3.9'", "zzdep==1.0 --hash=sha256:ab"]) expect(isDirectReference(r)).toBe(false);
+  });
+
+  test("a build-backend that stays the same module is not hard, with or without :__legacy__ or a missing key", () => {
+    const leg = std.replace("setuptools.build_meta'", "setuptools.build_meta:__legacy__'");
+    expect(hardKinds(std, leg)).toEqual([]);
+    expect(hardKinds(leg, std)).toEqual([]);
+    expect(hardKinds("[build-system]\nrequires = ['setuptools']\n", std)).toEqual([]);
+    expect(hardKinds(std, "[build-system]\nrequires = ['setuptools']\n")).toEqual([]);
+  });
+
+  test("a build-backend named setuptools.<other> is hard whether or not the old file had a backend, and a swap away from setuptools is hard", () => {
+    const evil = std.replace("setuptools.build_meta", "setuptools.zzevil");
+    expect(hardKinds("", evil)).toContain("build-backend-changed");
+    expect(hardKinds("[build-system]\nrequires = ['setuptools']\n", evil)).toContain("build-backend-changed");
+    expect(hardKinds(std, evil)).toContain("build-backend-changed");
+    const hatch = "[build-system]\nrequires = ['hatchling']\nbuild-backend = 'hatchling.build'\n";
+    expect(hardKinds(hatch, std)).toContain("build-backend-changed");
+    expect(hardKinds(hatch, hatch.replace("hatchling.build", "flit_core.buildapi"))).toContain("build-backend-changed");
+  });
+
+  test("a build-system with no backend after a custom one is not a backend swap to a named module", () => {
+    const custom = "[build-system]\nrequires = ['zz']\nbuild-backend = 'zz_backend'\n";
+    expect(hardKinds(custom, "[build-system]\nrequires = ['zz']\n")).toEqual([]);
+  });
+
+  test("with two old directories holding a pyproject.toml the new one is not paired with either", () => {
+    const old = files({ "zzpkg-1.0/pyproject.toml": std, "other/pyproject.toml": std });
+    const n = files({ "zzpkg-1.1/pyproject.toml": std.replace("setuptools.build_meta", "zz_backend") });
+    expect(prepass("pypi", old, n).hard.map((s) => s.kind)).not.toContain("build-backend-changed");
+  });
+
+  test("a backend-path that is the same path written another way is not new", () => {
+    const a = "[build-system]\nrequires = ['zz']\nbuild-backend = 'zz_backend'\nbackend-path = ['_b']\n";
+    for (const w of ["./_b", "_b/", "./_b/", "_b/."]) expect(hardKinds(a, a.replace("'_b'", `'${w}'`))).toEqual([]);
+    expect(hardKinds(a, a.replace("'_b'", "'_c'"))).toContain("build-backend-path");
+  });
+
+  test("a file named PYPROJECT.TOML is read like pyproject.toml, at depth 2 and not at depth 3", () => {
+    const url = "[build-system]\nrequires = ['zzdep @ http://localhost:9/z.tgz']\n";
+    const k = (path: string) => prepass("pypi", files({ [path]: std }), files({ [path]: url })).hard.map((s) => s.kind);
+    expect(k("PYPROJECT.TOML")).toContain("build-requires-url");
+    expect(k("pkg-1.0/pyproject.toml")).toContain("build-requires-url");
+    expect(k("pkg-1.0/sub/pyproject.toml")).not.toContain("build-requires-url");
+  });
+
+  test("an sdist whose versioned top directory changed is compared with the old pyproject.toml, not read as a new file", () => {
+    const old = files({ "zzpkg-1.0/pyproject.toml": std, "zzpkg-1.0/a.py": "x = 1\n" });
+    const same = files({ "zzpkg-1.1/pyproject.toml": std + "[tool.zz]\nk = 1\n", "zzpkg-1.1/a.py": "x = 1\n" });
+    expect(prepass("pypi", old, same).hard).toEqual([]);
+    const evil = files({ "zzpkg-1.1/pyproject.toml": std.replace("setuptools.build_meta", "zz_backend"), "zzpkg-1.1/a.py": "x = 1\n" });
+    expect(prepass("pypi", old, evil).hard.map((s) => s.kind)).toContain("build-backend-changed");
+  });
+
+  test("a pyproject.toml that gains a setuptools [build-system], or is new with a plain custom backend, is not hard", () => {
+    expect(hardKinds("", std)).toEqual([]);
+    expect(prepass("pypi", files({}), pp("[build-system]\nrequires = ['zzbackend']\nbuild-backend = 'zz_backend'\n")).hard).toEqual([]);
+  });
+
+  test("an unchanged pyproject.toml, and a setuptools backend that stays, are not hard", () => {
+    expect(prepass("pypi", pp(std), pp(std)).hard).toEqual([]);
+    expect(hardKinds(std, std.replace("setuptools'", "setuptools>=61'"))).toEqual([]);
   });
 });
 
