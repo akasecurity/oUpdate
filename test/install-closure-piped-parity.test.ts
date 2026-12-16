@@ -582,6 +582,22 @@ describe("OUP-578: env --unset, the directory env -P looks the command up in, su
     expect(held(line)).toEqual([]);
     expect(held(`${line} | cat`)).toEqual([]);
   });
+  // OUP-585 slice 3: sudo -s / --shell and -i / --login run a shell, so the words after the options are shell text and a shell with none reads its standard input; BSD env runs the word after --un and --unset
+  // (`env --unset sh` is sh). Fails on: the sudoShell read and the BSD reading of `env --unset WORD` in stageHazard (install-closure.ts): the stage's command was taken as sudo's own, or as consumed by the option.
+  test.each([
+    'echo "$x" | sudo -s', 'echo "$x" | sudo -i', 'echo "$x" | sudo --shell', 'echo "$x" | sudo --login', 'echo "$x" | sudo -sH', 'echo "$x" | sudo -u root -s', 'echo "$x" | sudo --sh',
+    'echo "$x" | env --unset sh', 'echo "$x" | env --un sh', 'echo "$x" | env --unse bash', 'echo "$x" | sudo env --unset sh',
+    'sudo -s cat "$x" | cat', 'sudo -i cat "$x" | cat', 'sudo --shell cat "$x" | cat', 'sudo --login cat "$x" | cat', 'sudo -sH cat "$x" | cat', 'sudo -u root -s cat "$x" | cat',
+  ])("%s holds, piped too", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`).length).toBeGreaterThan(0);
+  });
+  test.each([
+    "echo a | sudo -s", "sudo -s cat README.md | cat", "sudo -i cat README.md | cat", 'echo "$x" | sudo cat README.md', 'echo "$x" | env --unset FOO cat README.md', 'echo "$x" | sudo -u s cat README.md', 'echo "$x" | sudo -us cat README.md',
+    "sudo -us cat README.md | cat", 'echo "$x" | sudo -u root cat README.md', 'sudo -us cat "$y" | cat', 'echo "$x" | sudo --s cat README.md', 'echo "$x" | sudo --li', 'echo "$x" | sudo --l', 'echo "$x" | sudo -u i',
+  ])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
   // The value options C and the cluster with several prefix letters before the value letter: a lone -C and `-ivC` take the next word.
   // Fails on: dropping C from the value class, or the star of the prefix letters, in ENV_STAGE_VALUE_OPT.
   test.each([`sudo -u root env -C '$x' sh -c 'node -e "$y"'`, `env -ivC $x $y`, `env -C /tmp env -S 'node -e "$x"'`, `env -ivC /tmp env -S 'node -e "$x"'`])("%s", (line) => {
