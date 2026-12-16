@@ -47,3 +47,17 @@ export function sudoLookupValue(w: string): { name: "chroot" | "chdir"; kind: "n
 }
 /** Is this value (as the reader sees it: its text, and whether it is a plain literal) one the reader cannot name a lookup directory from? */
 export const sudoValueUnresolved = (name: "chroot" | "chdir", text: string, plain: boolean): boolean => !plain || (name === "chroot" && !text.startsWith("/"));
+// sudo -s / --shell and -i / --login run a shell: with no command it reads its standard input, with one it runs the command as shell text. The letters s and i count while no value letter
+// came before them in the cluster (`-sH`, `-Es`; in `-us` the s is the value of -u).
+export function sudoShellFlag(w: string): boolean {
+  if (!w.startsWith("-") || w === "-" || w === "--") return false;
+  if (w.startsWith("--")) {
+    const name = sudoOpt(w).name; // shell or login, spelled out or as a prefix no other long name shares
+    return name === "shell" || name === "login";
+  }
+  for (let c = 1; c < w.length; c++) {
+    if (SUDO_SHORT_VALUE[w[c]!]) return false;
+    if (w[c] === "s" || w[c] === "i") return true;
+  }
+  return false;
+}

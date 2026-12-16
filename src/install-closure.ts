@@ -2,7 +2,7 @@
 // form holds the release. Caps hold too: a long pattern, a glob we do not expand,
 // or more keys than the star walk is allowed to touch.
 import { flagBody } from "./shell-classes.ts";
-import { sudoOpt, sudoLookupDir, sudoLookupDirAttached, SUDO_SHORT_VALUE } from "./sudo-opts.ts";
+import { sudoOpt, sudoLookupDir, sudoLookupDirAttached, sudoShellFlag, SUDO_SHORT_VALUE } from "./sudo-opts.ts";
 import { WRAP_STEP, wrapStep } from "./wrap-step.ts";
 export { wrapStepCount } from "./wrap-step.ts";
 export { sudoOpt, sudoLookupDir };
@@ -14671,6 +14671,7 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
   const holdsUnresolved = (st: StageWord[]): boolean => st.some((w) => w.sub || w.v);
   stages.forEach((words, at) => {
     let h = 0;
+    let sudoShell = false;
     while (h < words.length) {
       const w = words[h]!;
       if (ASSIGN.test(w.t) || STAGE_KEYWORD.test(w.t)) {
@@ -14697,7 +14698,9 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
           const next = words[h + 1];
           // env -P DIR and sudo -R / -D DIR: an unresolved DIR is where the command is looked up, read like an unresolved command word.
           // An unresolved value of nice -n and the like is no word to skip silently: it is read like an unresolved command word.
-          const skip = !!takes && takes.test(flag) && !((pre === "env" ? /P$/.test(flag) : pre === "sudo" ? sudoLookupDir(flag) : true) && (next?.sub || next?.v));
+          // env --unset WORD, WORD a shell, an interpreter or a wrapper: BSD env takes no value and runs WORD (the stage added with `-u` is the GNU reading), so this stage keeps WORD as its command.
+          const skip = !!takes && takes.test(flag) && !((pre === "env" ? /P$/.test(flag) : pre === "sudo" ? sudoLookupDir(flag) : true) && (next?.sub || next?.v)) && !(pre === "env" && envUnsetNamesCommand(flag, next?.t));
+          if (pre === "sudo" && sudoShellFlag(flag)) sudoShell = true;
           // sudo -R"$x", --chroot=$x: the value is attached to the word, which is itself unresolved.
           if (pre === "sudo" && sudoLookupDirAttached(flag) && (words[h]!.sub || words[h]!.v)) widen(true);
           h += skip ? 2 : 1;
@@ -14708,6 +14711,14 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
     const head = words[h];
     // Arithmetic evaluates a substituted value, and a value like a[$(cmd)] runs the command.
     if (words.some((w) => w.ar || w.an.some(isHot))) widen(true);
+    // sudo -s and -i run a shell: its text is the words after the options, and with none it reads its standard input, as `sh` does.
+    if (sudoShell) {
+      if (words.slice(h).some((w) => w.sub || w.v)) widen(true);
+      else if (!head) {
+        const f = feed[at];
+        if ((f ? stages.slice(f[0], f[1]).some(holdsUnresolved) : false) || (fed[at] && fedUnres[at])) widen(true);
+      }
+    }
     if (!head) return; // only assignments: what their substitutions hold is read as bodies
     if (head.sub || head.v) {
       // An unresolved command word may be any runner; a path word keeps the directory-scoped read.
