@@ -172,7 +172,7 @@ function startupLines(text: string): string[] {
   return text.split(STARTUP_BREAK).map((l) => l.trimEnd());
 }
 
-/** A coding cookie (PEP 263) in the first two lines that names an encoding other than utf-8, ascii or latin-1: another codec can decode a payload inside a comment. Covers only those two lines and only sitecustomize.py/usercustomize.py. */
+/** A coding cookie (PEP 263) in the first two lines that names an encoding other than utf-8, ascii or latin-1: another codec can decode a payload inside a comment. Covers only those two lines; used for sitecustomize.py, usercustomize.py and setup.py. */
 function oddCoding(text: string): boolean {
   for (const l of text.split(/\r\n|[\n\r]/).slice(0, 2)) {
     const m = /^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)/.exec(l);
@@ -203,6 +203,36 @@ export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 function addedLines(oldText: string | undefined, newText: string): string[] {
   const before = new Set((oldText ?? "").split("\n"));
   return newText.split("\n").filter((l) => !before.has(l));
+}
+
+/** Python source lines end at CR, LF or CRLF; a form feed at the start of a line is not indentation. */
+const SOURCE_BREAK = /\r\n|[\n\r]/;
+/**
+ * An exec or eval call that starts a statement: at the start of a line (any indentation, form feeds too), or after a `;` or a `:` (`x = 1; exec(..)`, `if 1: exec(..)`).
+ * Also `(exec)(..)` with any number of wrapping parentheses, `builtins.exec(..)`, `__builtins__.exec(..)` and `__import__('builtins').exec(..)`. A line whose first character is `#` is a comment.
+ * Written so that no two `\s*` are separated by something optional: the match time is linear in the line (a quadratic one stalls the review on a crafted file).
+ */
+const EXEC_CALL_RE = /(?:^|[;:])[ \t\f]*(?:\(\s*)*(?:(?:__builtins__|builtins)[ \t]*\.[ \t]*)?(?:exec|eval)\s*(?:\)\s*)*\(|(?:^|[;:])[ \t\f]*__import__\s*\(\s*['"]builtins['"]\s*\)\s*\.\s*(?:exec|eval)\s*\(/;
+// The exempt version read is built from slots that hold only a string literal (no f-string), a plain or dotted name, `{}`, or a path call: join, dirname, abspath, realpath, normpath
+// or basename (with or without `os.path.`) over such atoms, at most two calls deep inside open(..). No `+`, no `and`/`or`, no other call, so no code runs inside the slot.
+const ATOM = String.raw`(?:[A-Za-z_]\w*\s*=\s*)?(?:[rR]?'[^'\\\n]*'|[rR]?"[^"\\\n]*"|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*|\{\})`;
+const PATH_FN = String.raw`(?:os\.path\.)?(?:join|dirname|abspath|realpath|normpath|basename)`;
+const PATH0 = String.raw`${PATH_FN}\(\s*${ATOM}(?:\s*,\s*${ATOM})*\s*\)`;
+const PATH1 = String.raw`${PATH_FN}\(\s*(?:${ATOM}|${PATH0})(?:\s*,\s*(?:${ATOM}|${PATH0}))*\s*\)`;
+const READ = String.raw`(?:(?:io\.|codecs\.)?open\(\s*(?:${ATOM}|${PATH1})(?:\s*,\s*${ATOM})*\s*\)\s*\.read\(\)|(?:pathlib\.)?Path\(\s*(?:${ATOM}|${PATH1})(?:\s*,\s*(?:${ATOM}|${PATH0}))*\s*\)\s*\.read_text\((?:\s*${ATOM}(?:\s*,\s*${ATOM})*)?\s*\))`;
+const VERSION_READ_RE = new RegExp(
+  String.raw`^[ \t\f]*(?:exec|eval)\(\s*(?:${READ}|compile\(\s*${READ}(?:\s*,\s*${ATOM})+\s*\)|[A-Za-z_]\w*\.read\(\))(?:\s*,\s*${ATOM}){0,2}\s*\)[ \t]*(?:#.*)?$`,
+);
+/** Lines of the text as python reads them, and again with each backslash continuation joined (`exec\` + newline + `(x)` is one line); trailing white space does not count. */
+function sourceLines(text: string): string[] {
+  // python reads identifiers in NFKC, so a fullwidth or math-bold `exec` is the name exec
+  const t = text.normalize("NFKC");
+  const lines = (x: string) => x.split(SOURCE_BREAK).map((l) => l.trimEnd());
+  return [...lines(t), ...lines(t.replace(/\\(?:\r\n|[\n\r])/g, ""))];
+}
+function setupExecLines(oldText: string | undefined, newText: string): string[] {
+  const had = new Set(sourceLines(oldText ?? ""));
+  return sourceLines(newText).filter((l) => !had.has(l) && !/^[ \t\f]*#/.test(l) && EXEC_CALL_RE.test(l) && !VERSION_READ_RE.test(l));
 }
 
 const HOOK_BINS = new Set(["node", "nodejs", "npm", "npx", "echo", "sh", "bash", "run", "run-s", "run-p", "run-script", "npm-run-all", "yarn", "pnpm", "bun"]);
@@ -1275,6 +1305,15 @@ export function prepass(eco: Ecosystem, oldFiles: FileMap, newFiles: FileMap): P
       // An sdist's files sit under one versioned directory that differs per release: pair by the path without it when the path itself is not in the old release.
       const prev = oldFiles.get(p) ?? oldFiles.get(oldPyprojectKey(p, oldFiles) ?? "");
       for (const h of buildSystemHolds(prev ? dec.decode(prev) : undefined, dec.decode(newFiles.get(p)!))) hard.push({ kind: h.kind, path: p, detail: h.detail });
+    }
+    for (const p of [...added, ...changed]) {
+      if (basename(p).toLowerCase() !== "setup.py" || p.split("/").length > 2) continue;
+      const before = oldFiles.has(p) ? dec.decode(oldFiles.get(p)!) : undefined;
+      const text = dec.decode(newFiles.get(p)!);
+      const gained = setupExecLines(before, text);
+      if (gained.length) hard.push({ kind: "setup-exec", path: p, detail: `setup.py gained an exec or eval call: ${gained[0]!.trim().slice(0, 200)}` });
+      // another source encoding can turn a comment into code
+      if (oddCoding(text) && !(before !== undefined && oddCoding(before))) hard.push({ kind: "setup-coding", path: p, detail: "setup.py declares a source encoding other than utf-8, ascii or latin-1, which can turn a comment into code" });
     }
     for (const p of [...added, ...changed]) {
       const b = basename(p);
