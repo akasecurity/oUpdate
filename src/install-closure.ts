@@ -14700,7 +14700,8 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
           // An unresolved value of nice -n and the like is no word to skip silently: it is read like an unresolved command word.
           // env --unset WORD, WORD a shell, an interpreter or a wrapper: BSD env takes no value and runs WORD (the stage added with `-u` is the GNU reading), so this stage keeps WORD as its command.
           const skip = !!takes && takes.test(flag) && !((pre === "env" ? /P$/.test(flag) : pre === "sudo" ? sudoLookupDir(flag) : true) && (next?.sub || next?.v)) && !(pre === "env" && envUnsetNamesCommand(flag, next?.t));
-          if (pre === "sudo" && sudoShellFlag(flag)) sudoShell = true;
+          // An option word the line cannot resolve (`sudo -"$f"`) can be -s or -i, which run a shell: it reads like those flags, so a shell fed by a pipe, or text with an expansion, holds as the bare line does.
+          if (pre === "sudo" && (sudoShellFlag(flag) || (flag.startsWith("-") && (words[h]!.sub || words[h]!.v)))) sudoShell = true;
           // sudo -R"$x", --chroot=$x: the value is attached to the word, which is itself unresolved.
           if (pre === "sudo" && sudoLookupDirAttached(flag) && (words[h]!.sub || words[h]!.v)) widen(true);
           h += skip ? 2 : 1;
