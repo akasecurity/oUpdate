@@ -51,6 +51,78 @@ describe("prepass: python", () => {
     expect(r.hard).toEqual([]);
     expect(r.soft.map((s) => s.kind)).toContain("startup-hook-changed");
   });
+
+  test("an existing .pth that gains an import line is hard: site runs every line that starts with import", () => {
+    const old = files({ "zz.pth": "# nothing\n./zzpkg\n" });
+    const next = files({ "zz.pth": "# nothing\n./zzpkg\nimport os; os.system('true')\n" });
+    const r = prepass("pypi", old, next);
+    expect(r.hard.map((s) => s.kind)).toContain("startup-hook-exec-added");
+    expect(r.hard.find((s) => s.kind === "startup-hook-exec-added")?.path).toBe("zz.pth");
+  });
+
+  test("an import line that begins with a tab is run by site too", () => {
+    const r = prepass("pypi", files({ "zz.pth": "./zzpkg\n" }), files({ "zz.pth": "./zzpkg\nimport\tos\n" }));
+    expect(r.hard.map((s) => s.kind)).toContain("startup-hook-exec-added");
+  });
+
+  test("an existing .pth whose import line is unchanged and whose path line changed stays soft", () => {
+    const old = files({ "zz.pth": "./zzpkg\nimport zzpkg.boot\n" });
+    const next = files({ "zz.pth": "./zzpkg2\nimport zzpkg.boot\n" });
+    const r = prepass("pypi", old, next);
+    expect(r.hard).toEqual([]);
+    expect(r.soft.map((s) => s.kind)).toContain("startup-hook-changed");
+  });
+
+  test("a .pth that gains only a comment or a path line stays soft", () => {
+    const r = prepass("pypi", files({ "zz.pth": "./zzpkg\n" }), files({ "zz.pth": "./zzpkg\n# import os\n./other\nos.system('true')\n" }));
+    expect(r.hard).toEqual([]);
+  });
+
+  test("a .pth line that follows a lone CR, a form feed or a Unicode line separator is a line python runs", () => {
+    for (const sep of ["\r", "\v", "\f", "\x1c", "\x85", "\u2028", "\u2029"]) {
+      const r = prepass("pypi", files({ "zz.pth": "./zzpkg\n" }), files({ "zz.pth": `./zzpkg${sep}import os; os.system('true')\n` }));
+      expect(r.hard.map((s) => s.kind)).toContain("startup-hook-exec-added");
+    }
+  });
+
+  test("a sitecustomize comment line that a lone CR ends is followed by a code line", () => {
+    const r = prepass("pypi", files({ "sitecustomize.py": "X = 1\n" }), files({ "sitecustomize.py": "X = 1\n# note\ros.system('true')\n" }));
+    expect(r.hard.map((s) => s.kind)).toContain("startup-hook-exec-added");
+  });
+
+  test("a changed sitecustomize.py with a coding cookie other than utf-8, ascii or latin-1 is hard", () => {
+    const old = files({ "sitecustomize.py": "X = 1\n" });
+    const utf7 = prepass("pypi", old, files({ "sitecustomize.py": "# -*- coding: utf-7 -*-\nX = 1\n# x +AAo-os.system('true')\n" }));
+    expect(utf7.hard.map((s) => s.kind)).toContain("startup-hook-coding");
+    const second = prepass("pypi", old, files({ "sitecustomize.py": "#!/usr/bin/env python\n# vim: set fileencoding=utf_7 :\nX = 1\n" }));
+    expect(second.hard.map((s) => s.kind)).toContain("startup-hook-coding");
+    for (const ok of ["utf-8", "UTF8", "utf_8", "ascii", "latin-1", "latin_1", "iso-8859-1", "utf-8-sig"]) {
+      expect(prepass("pypi", old, files({ "sitecustomize.py": `# coding: ${ok}\nX = 1\n` })).hard).toEqual([]);
+    }
+    expect(prepass("pypi", old, files({ "sitecustomize.py": "X = 1\n\n\n# coding: utf-7\n" })).hard).toEqual([]);
+  });
+
+  test("a CRLF or trailing-space edit of an unchanged import line stays soft; an edit of its content is hard", () => {
+    const old = files({ "zz.pth": "import zzpkg.boot\n" });
+    expect(prepass("pypi", old, files({ "zz.pth": "import zzpkg.boot  \r\n" })).hard).toEqual([]);
+    expect(prepass("pypi", old, files({ "zz.pth": "import zzpkg.boot2\n" })).hard.map((s) => s.kind)).toContain("startup-hook-exec-added");
+  });
+
+  test("a .pth line with a leading space, or a path that begins with the word import, is not run by site", () => {
+    const old = files({ "zz.pth": "./zzpkg\n" });
+    expect(prepass("pypi", old, files({ "zz.pth": "./zzpkg\n import os\n" })).hard).toEqual([]);
+    expect(prepass("pypi", old, files({ "zz.pth": "./zzpkg\nimportlib_zz\nimport_dir\n" })).hard).toEqual([]);
+  });
+
+  test("a changed sitecustomize.py that gains a code line is hard; a gained comment is not", () => {
+    const old = files({ "sitecustomize.py": "X = 1\n" });
+    const code = prepass("pypi", old, files({ "sitecustomize.py": "X = 1\nos.system('true')\n" }));
+    expect(code.hard.map((s) => s.kind)).toContain("startup-hook-exec-added");
+    const note = prepass("pypi", old, files({ "sitecustomize.py": "X = 1\n# a note\n   \n\t# indented note\n" }));
+    expect(note.hard).toEqual([]);
+    const bare = prepass("pypi", files({ "sitecustomize.py": "X = 1" }), files({ "sitecustomize.py": "X = 1\n# a note\n" }));
+    expect(bare.hard).toEqual([]);
+  });
 });
 
 describe("prepass: npm", () => {
