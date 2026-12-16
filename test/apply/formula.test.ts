@@ -188,7 +188,8 @@ describe("formulaReview", () => {
       expect(loadsOtherFiles(`class Tool < Formula\n${built}\nend\n`)).toBe(false);
       const v = await run(built, realRuby);
       expect(v).toMatchObject({ rc: 1, calls: 0 });
-      expect(v.reason).toStartWith("formula loads or runs a file it does not name (parsed: computed-name L");
+      // The follow-up's own rule for a file-reading receiver (Kernel.singleton_method) names this line first.
+      expect(v.reason).toStartWith("formula loads or runs a file it does not name (parsed: file-method L7)");
       expect(v.reason).toEndWith("and other tap files changed — manual review: util/foo.go");
     });
     test("a parse that fails holds; no Ruby at all holds too; a formula the regex reader holds keeps its old message", async () => {

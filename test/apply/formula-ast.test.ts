@@ -80,7 +80,21 @@ const calls = (w: string, n: string) => {
     `Kernel.instance_method(${n}).bind_call(Kernel, ${args})`, `send(send(:send, ${n}) , ${args})`, `Kernel.send(:send, ${n}, ${args})`, `public_send(:send, ${n}, ${args})`,
   ];
 };
+// A symbol built any way but spelled out, handed to a dispatcher as a block argument (&s): Symbol#to_proc calls Kernel.<name>(arg).
+const builders = (w: string) => {
+  const a = w.slice(0, 2), b = w.slice(2);
+  return [
+    `("${a}" + "${b}").to_sym`, `"${[...w].reverse().join("")}".reverse.to_sym`, `%w[${a} ${b}].join.to_sym`, `[${[...w].map((c) => c.charCodeAt(0)).join(",")}].pack("c*").to_sym`,
+    `ENV.fetch("NOPE_X", "${a}#{}${b}").to_sym`, `<<~E.strip.to_sym\n      ${w}\n    E`, `Kernel.methods.grep(/^${w}$/).first`,
+  ];
+};
+const dispatchers = (w: string, S: string) => [
+  `[Kernel].each_with_object(${ARGS(w)}, &${S})`, `[${ARGS(w)}].inject(::Kernel, &${S})`, `proc(&${S}).call(Kernel, ${ARGS(w)})`, `lambda(&${S}).call(Kernel, ${ARGS(w)})`,
+  `define_singleton_method(:zz, &${S}); zz(Kernel, ${ARGS(w)})`, `Enumerator.new { |y| y << Kernel }.each_with_object(${ARGS(w)}, &${S})`,
+];
+const blockArgs = (w: string) => builders(w).flatMap((bld) => [...dispatchers(w, "s").map((d) => `s = ${bld}; ${d}`), ...dispatchers(w, "(" + bld + ")")]);
 const corpus = (w: string) => [
+  ...blockArgs(w),
   ...names(w).flatMap((n) => calls(w, n === "m_" ? "m" : n === "WORD_VAR" ? "meth" : n)),
   `m = "${w}"; send(m, ${ARGS(w)})`, `send(:send, "${w.slice(0, 2)}" + "${w.slice(2)}", ${ARGS(w)})`, `send("${w}", ${ARGS(w)})`.replace(`"${w}"`, `"${w.slice(0, 2)}" + "${w.slice(2)}"`),
   `:${w}.to_proc.call(Kernel, ${ARGS(w)})`, `:"${w}".to_proc.call(Kernel, ${ARGS(w)})`, `"${w}".to_sym.to_proc.call(Kernel, ${ARGS(w)})`, `%i[${w}].map(&:to_proc)[0].call(Kernel, ${ARGS(w)})`,
@@ -105,6 +119,10 @@ const wordless = [
   `system("ruby", f)`, `system({"RUBYOPT" => "-r#{f}"}, "ruby", "-e", "1")`, `system RbConfig.ruby, f`, `Process.spawn("ruby", f); Process.wait`, `fork { exec "ruby", f }; Process.wait`,
   `require "open3"; Open3.capture2("ruby", f)`, `IO.popen(["ruby", f]).read`, `%x(ruby #{f})`, "\`ruby #{f}\`", `system "ruby #{f}"`, `exec "ruby", f`, `system "ruby", "-I", File.dirname(f), "-rx", "-e", "1"`,
   `system({"RUBYLIB" => File.dirname(f)}, "ruby", "-rx", "-e", "1")`,
+  `RubyVM::InstructionSequence.compile_file(f).eval`,
+  `system "env ruby #{f}"`, `system "sh -c 'ruby #{f}'"`, `system "cd / && ruby #{f}"`, `system(%w[ru by].join, f)`, `system("ybur".reverse, f)`, `g = "ruby"; system g, f`, `g = "ruby"; IO.popen([g, f]).read`,
+  `g = "ruby"; fork { Process.exec(g, f) }; Process.wait`, `system({"RU" + "BYOPT" => "-r#{f}"}, "ruby", "-e", "1")`, `system({"BASH_ENV" => File.expand_path("x.sh")}, "bash", "-c", "true")`,
+  `system ENV.fetch("NOPE_RUBY", "ruby"), f`,
 ];
 const shell = [
   `system "sh $(brew --repo me/t)/x.sh"`, `system "sh $(brew --repo)/lib/x.sh"`, `system "sh", "-c", "sh $(brew --repo me/t)/x.sh"`, `system "sh $(br""ew --repo)/x.sh"`,
@@ -188,7 +206,13 @@ describe("the AST holds the static forms", () => {
     `    open(f).read`, `    File.new(f).read`, `    File.open(f).read`, `    IO.read(f)`, `    File.read(f)`, `    ::File.read(f)`, `    Kernel.open(f)`, `    binding.source_location`, `    caller_locations`, `    caller`, `    __dir__`, `    __FILE__`,
     `    ObjectSpace.each_object`, `    TracePoint.new`, `    trace_var(:$x, "load f")`, `    refine(String) { }`, `    using Foo`, `    Class.new { define_method(:zz, Kernel.method(:load)) }`, `    def_delegator "Kernel", "load", "zz"`, `    x = %w[a load]`, `    x = %i[require]`,
     `    system "ruby", f`, `    system RbConfig.ruby, f`, `    Open3.capture2("ruby", f)`, `    IO.popen(["ruby", f])`, `    x = ENV["RUBYOPT"]`, `    $LOAD_PATH.unshift d`, `    $: << d`, `    $LOADED_FEATURES.clear`,
+    `    Kernel.to_enum(*n, "w").next`, `    Kernel.enum_for(*n, :w).first`, `    Kernel.send(*m, "x.rb")`, `    Kernel.public_send(*m, "x.rb")`, `    Kernel.__send__(*m, "x.rb")`, `    Kernel.define_singleton_method(*n, "x")`,
+    `    require *x, "json"`, `    require "json", *x`,
+    `    IO.sysopen(f)`, `    IO.sysread(f)`, `    IO.pread(f)`, `    IO.copy_stream(f, g)`, `    system({"RUBY_GC" => "1"}, "make")`, `    system({"ENV" => "1"}, "make")`, `    x = "BASH_ENV=/tmp/e"`, `    puts $!`,
     `    Kernel.singleton_method(name).call(f)`, `    define_singleton_method(name, &blk)`, `    Kernel.singleton_method("lo" + "ad")`,
+  `    begin; raise "x"; rescue; $!.backtrace[0]; end`, `    $@[0]`, `    Thread.current.backtrace`, `    Thread.current.backtrace_locations`, `    HOMEBREW_PREFIX/"Library"`, `    ENV["HOMEBREW_PREFIX"] + "/Library"`, `    File.dirname($0)`, `    $PROGRAM_NAME`,
+    `    File.public_method(:binread)`, `    IO.for_fd(IO.sysopen(f)).read`, `    File.method(:read).call(f)`, `    x.each(&blk)`, `    proc(&s)`, `    RubyVM::InstructionSequence.compile_file(f)`, `    system g, f`, `    IO.popen(g)`, `    Process.exec(g)`, `    system "cd / && make"`, `    system "env ruby x"`,
+  `    system foo/"x", "a"`, `    system "#{foo}/tool"`, `    system bin/"../x"`, `    system({k => "1"}, "make")`, `    system({"LD_PRELOAD" => "x"}, "make")`, `    system({"SHELLOPTS" => "x"}, "make")`, `    system({"DYLD_LIBRARY_PATH" => "x"}, "make")`, `    system("make", *a, "ruby")`,
   `    alias zzz load`, `    alias :zzz :"lo#{}ad"`, `    alias zzz send`, `    alias zzz eval`, `    ::Kernel.load f`, `    Kernel::load f`, `    send(:send, "x")`, `    :load.to_proc`, `    m.to_proc`, `    "load".to_proc`, `    [:load].map(&:to_proc)`, `    method(:system)`,
   ];
   test.each(forms)("held: %s", async (f) => expect(await held(`  def x\n${f}\n  end`)).toBe(true));
@@ -276,7 +300,7 @@ describe("bounds", () => {
   test("a 1.9 MB heredoc of brew words with no repository flag", async () => {
     const body = "brew --re brew --re brew --re brew --re\n".repeat(Math.floor(1_900_000 / 40));
     const t0 = performance.now();
-    expect(await astHolds(`class Tool < Formula\n  def x\n    system <<~EOS\n${body}EOS\n  end\nend\n`, realRuby)).toEqual({ holds: [] });
+    expect(await astHolds(`class Tool < Formula\n  def x\n    ohai <<~EOS\n${body}EOS\n  end\nend\n`, realRuby)).toEqual({ holds: [] });
     expect(performance.now() - t0).toBeLessThan(30_000);
   }, 90_000);
   const time = async (text: string, max: number) => {
@@ -299,19 +323,26 @@ describe("bounds", () => {
   }, 60_000);
   test("a 1.9 MB heredoc parses; a 10 MB one holds at the size bound without a parse", async () => {
     const line = `${"x".repeat(78)}\n`;
-    const heredoc = (bytes: number) => `class Tool < Formula\n  def x\n    system <<~EOS\n${line.repeat(Math.floor(bytes / 79))}EOS\n  end\nend\n`;
+    const heredoc = (bytes: number) => `class Tool < Formula\n  def x\n    ohai <<~EOS\n${line.repeat(Math.floor(bytes / 79))}EOS\n  end\nend\n`;
     expect(await time(heredoc(1_900_000), 15_000)).toEqual({ holds: [] });
     expect(await time(heredoc(10_000_000), 2_000)).toEqual({ why: "the formula is over the size bound" });
   }, 90_000);
+  test("501 real findings are over the bound: the answer is a hold, not a truncated list", async () => {
+    // Fails on: the 500-finding bound in the program (note lambda): without it the answer is a long list that the walk never refused.
+    const text = `class Tool < Formula\n  def x\n${"    Kernel.send(m, f)\n".repeat(501)}  end\nend\n`;
+    expect(await astHolds(text, realRuby)).toEqual({ why: "Ruby exit 125: its answer is over the bound" });
+    const edge = await astHolds(text.replace("    Kernel.send(m, f)\n", ""), realRuby);
+    expect("holds" in edge && edge.holds.length).toBe(500);
+  }, 30_000);
   test("a long chain of concatenated literals", async () => {
     expect(await time(`class Tool < Formula\n  def x\n    y = ${Array.from({ length: 20000 }, () => `"ab"`).join(" + ")}\n  end\nend\n`, 15_000)).toEqual({ holds: [] });
   }, 60_000);
 });
 
 describe("Ripper and Prism read the corpus the same way", () => {
-  test("every spelling parses in both or in neither", async () => {
-    const ruby = portableRubyPath();
-    if (!ruby) return; // Prism ships with the portable Ruby only (Ruby 3.4+): a host without it has nothing to compare.
+  // Prism ships with the portable Ruby only (Ruby 3.4+): a host without it has nothing to compare, and says so as a skip.
+  (portableRubyPath() ? test : test.skip)("every spelling parses in both or in neither", async () => {
+    const ruby = portableRubyPath()!;
     const all = [...["load", "require", "eval"].flatMap((w) => corpus(w).map((c) => c.replaceAll("WORD", w))), ...third, ...brew, ...shell, ...wordless].map((c) => `class Tool < Formula\n  def x\n    ${c}\n  end\nend\n`);
     const prog = `require "json"; require "ripper"; require "prism"\nJSON.parse(STDIN.read).each_with_index { |s, i| a = Ripper.sexp(s) ? 1 : 0; b = Prism.parse(s).success? ? 1 : 0; puts i if a != b }`;
     const p = Bun.spawn([ruby, "--disable-gems", "-e", prog], { stdin: new TextEncoder().encode(JSON.stringify(all)), stdout: "pipe", stderr: "ignore" });
