@@ -7,6 +7,7 @@ import { treeSha256V1 } from "../../src/apply/extensions/bundle.ts";
 import { treeHash } from "../../src/apply/extensions/lane.ts";
 import { piPinLane, type PiPinEnv } from "../../src/apply/extensions/pin.ts";
 import { noteFreshness } from "../../src/apply/run-steps.ts";
+import { renderDigest } from "../../src/host/digest.ts";
 import type { Exec } from "../../src/apply/exec.ts";
 import type { TreeEntry } from "../../src/apply/tree.ts";
 
@@ -578,7 +579,7 @@ describe("OUP-547", () => {
     // Fails on: the symlink check at inventory: the link replaced by a copy that drops the target's mode and place.
     const w = world({ bundles: ["0.48.0"], linkTo: "/real.test/pins.json" });
     const r = await w.go();
-    expect(r.rows[0]).toContain("pi.package unknown (pins.json is a symlink, so it is never rewritten; name the file it points to)");
+    expect(r.rows[0]).toContain("pi.package unknown (pins.json is a symlink, so it is never rewritten, name the file it points to)");
     expect(w.writes).not.toContain(FILE);
     expect(w.calls.filter((c) => c.startsWith("npm "))).toEqual([]);
   });
@@ -792,5 +793,48 @@ describe("config", () => {
     expect(() => parseApplyConfig(cfg({ "pi-pin": { pins: [{ file: "/a.json", key: "k", extra: 1 }] } }), "hosta")).toThrow("apply.extensions.pi-pin.pins[0]: unknown key extra");
     expect(() => parseApplyConfig(cfg({ "pi-pin": { pins: [{ file: "/a.json", key: "k" }], afterWrite: [] } }), "hosta")).toThrow("apply.extensions.pi-pin.afterWrite must be a non-empty list of strings");
     expect(() => parseApplyConfig(cfg({ "pi-pin": { pins: [{ file: "/a.json", key: "k" }], nope: 1 } }), "hosta")).toThrow("apply.extensions.pi-pin: unknown key nope");
+  });
+});
+
+// What the pin lane prints reaches the run digest as parts split on "; ": a raw "; ", a parenthesis or a newline in what a producer prints splits or breaks the row (OUP-600).
+const pinDigest = (rows: string[]) => renderDigest({ host: "studio", date: "2026-11-03", log: `=== studio summary ===\n  brew: nothing to update\n  npm:  nothing to update\n${rows.map((r) => `  pi-packages: ${r}\n`).join("")}` });
+const part = (d: string, title: string) => d.split(`## ${title}\n`)[1]?.split("\n\n")[0]?.trimEnd() ?? "";
+describe("what the pin lane prints reads back whole in the run digest", () => {
+  test("a pin file that is a symlink is one Note, and no stray Waiting line", async () => {
+    // Fails on: the symlink reason in pin.ts, which printed "...never rewritten; name the file it points to)": the digest split it at the "; ", the first half a Note, the second a Waiting line of its own.
+    const w = world({ bundles: ["0.48.0"], linkTo: "/real.test/pins.json" });
+    const r = await w.go();
+    const d = pinDigest(r.rows);
+    expect(part(d, "Waiting on you")).toBe("Nothing waits on you.");
+    expect(d).toContain("pi.package unknown (pins.json is a symlink, so it is never rewritten, name the file it points to)");
+  });
+  const script = "node a.js; (echo x\nnode b.js";
+  test("control: an install script with a '; ', a '(' and a newline already holds a bump as one item with one waiver line (the update path encodes the whole reason)", async () => {
+    // Probed, not changed: the update path of a held bump already passes the whole reason through partText.
+    const w = world({ bundles: ["0.48.0"], trees: { "0.49.0": treeOf("0.49.0", { "example-ext/package.json": pkg("example-ext", "0.49.0", { postinstall: script }) }) } });
+    const r = await w.go();
+    expect(r.held).toEqual(["pins.json:example-ext"]);
+    expect(r.rows.join("\n").split("\n")).toHaveLength(1);
+    const d = pinDigest(r.rows);
+    expect(part(d, "Held").split("\n")).toHaveLength(1);
+    expect(part(d, "Waiting on you").split("\n")).toHaveLength(1);
+    expect(part(d, "Waiting on you")).toContain("waive add");
+  });
+  test("the same script in the bundle of the current pin is two whole FAILED items, none split", async () => {
+    // Fails on: the same body printed raw into the FAILED (the pinned ... is held (...)) reason of the baseline.
+    const w = world({ trees: { "0.48.0": treeOf("0.48.0", { "example-ext/package.json": pkg("example-ext", "0.48.0", { postinstall: script }) }) } });
+    const r = await w.go();
+    expect(r.rows.join("\n").split("\n")).toHaveLength(1);
+    const d = pinDigest(r.rows);
+    // two FAILED parts (the bundle could not be written, and the pinned version is held), each one whole item
+    const waiting = part(d, "Waiting on you").split("\n");
+    expect(waiting).toHaveLength(2);
+    for (const l of waiting) expect(l.startsWith("- pi-packages (pins.json): example-ext FAILED (")).toBe(true);
+  });
+  test("a hold reason keeps its own words: a plain script prints as before", async () => {
+    // Control: the encoding changes only what it must (the part text of the body), not the reason around it.
+    const w = world({ bundles: ["0.48.0"], trees: { "0.49.0": treeOf("0.49.0", { "example-ext/package.json": pkg("example-ext", "0.49.0", { postinstall: "node x.js" }) }) } });
+    const r = await w.go();
+    expect(r.rows[0]).toMatch(/held \(new or changed install script: example-ext\/package\.json postinstall: node x\.js\) waive sha256 [0-9a-f]{64}/);
   });
 });
