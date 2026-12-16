@@ -598,6 +598,27 @@ describe("OUP-578: env --unset, the directory env -P looks the command up in, su
   ])("control: %s stays released", (line) => {
     expect(held(line)).toEqual([]);
   });
+  // OUP-598: BSD env (getopt string -0C:iP:S:u:v on this host) takes no value for --un and --unset and runs the next word, so `env --un /bin/sh` is /bin/sh reading its standard input, as `env --un sh` is; its -C
+  // (also in a cluster, and with a second dash: --C, --iC, -0C) takes the next word as the directory, whatever it looks like. Each row is released on the base and held after (real env, a fake sh by absolute path:
+  // it runs on every row). Fails on: the path word of stageHazard (install-closure.ts) being read as a package file when it is an absolute path to a system runner.
+  test.each([
+    'echo "$x" | env --un /bin/sh', 'echo "$x" | env --unset /bin/sh', 'echo "$x" | env --unset /usr/bin/bash', 'echo "$x" | env --uns /bin/dash', 'echo "$x" | env --un /usr/local/bin/node',
+    'echo "$x" | env --un --C --unset /bin/sh', 'echo "$x" | env --un --iC --unset /bin/sh', 'echo "$x" | env --un -0C --unset /bin/sh', 'echo "$x" | env --un -P --unset /bin/sh',
+  ])("%s holds", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // An absolute path whose basename is a runner name takes the runner's reading, which looks at the script word and the code flag: a substitution in a later operand held as a path word and must still hold.
+  // Fails on: dropping the `systemRunner && rest.some(taints)` hold after the path word in stageHazard.
+  test.each([
+    '/abs/pkg/sh script.sh "$(cmd)" | cat', '/abs/pkg/node a.js "$(cmd)" | cat', 'echo a | /abs/pkg/bash a.sh "$(cmd)"', 'echo a | env --un /abs/pkg/sh a.sh "$(cmd)"',
+  ])("%s holds, as the path word did", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  test.each([
+    'echo "$x" | env --un ./sh', 'echo "$x" | env --un /bin/cat', 'echo "$x" | env --un /bin/sh README.md', 'echo "$x" | env -u d /bin/cat README.md', 'echo "$x" | env --un -0C /tmp /bin/cat',
+  ])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
   // The value options C and the cluster with several prefix letters before the value letter: a lone -C and `-ivC` take the next word.
   // Fails on: dropping C from the value class, or the star of the prefix letters, in ENV_STAGE_VALUE_OPT.
   test.each([`sudo -u root env -C '$x' sh -c 'node -e "$y"'`, `env -ivC $x $y`, `env -C /tmp env -S 'node -e "$x"'`, `env -ivC /tmp env -S 'node -e "$x"'`])("%s", (line) => {

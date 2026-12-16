@@ -14818,11 +14818,15 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
     // A command that `hash -p` bound runs the path it was bound to: its arguments can name a package file.
     if (!path && isHot("\u0001" + name) && rest.some((w) => w.sub || w.v || /[\/.]/.test(w.t))) widen(true);
     if (arithOnly) return;
-    if (path) {
+    // An absolute path to a system runner (`/bin/sh`, `/usr/bin/bash`) is that runner: `env --un /bin/sh` runs it on its standard input as `env --un sh` does.
+    const systemRunner = path && head.t.startsWith("/") && STAGE_RUNNER.test(name);
+    if (path && !systemRunner) {
       // A path word is a file of the package: it may run what its argument names.
       if (rest.some(taints)) widen(true);
       return;
     }
+    // The runner's reading below looks at the script word and the code flag only: a substitution in a later operand held as a path word and still holds.
+    if (systemRunner && rest.some(taints)) widen(true);
     if (STAGE_RUNNER.test(name)) {
       const spec = runnerFlags(name);
       let q = 0;
