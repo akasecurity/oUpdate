@@ -2,6 +2,7 @@
 // Hard signals hold an update no matter what a model reviewer says; soft
 // signals are handed to the reviewer as pointers. It reads bytes only.
 
+import { buildSystemHolds } from "./build-system.ts";
 import { dependencySignals, isNpmManifest } from "./dependency-signals.ts";
 import { ecosystemSignals } from "./ecosystem-signals.ts";
 import { installView, otherInstallEntry, prepareInert, runsRejected } from "./install-closure.ts";
@@ -1151,6 +1152,14 @@ const ALWAYS_HOLD_NOTE = new Set(["duplicate path", "case-fold", "unreadable tar
 
 const BUILD_INCLUDE_RE = /^\s*(data|data-files|data_files|include|force-include|shared-data|package-data|package_data)\s*=/;
 
+/** The old release's pyproject.toml at the same place under a different first directory (`pkg-1.0/pyproject.toml` for `pkg-1.1/pyproject.toml`), when there is exactly one. */
+function oldPyprojectKey(p: string, oldFiles: FileMap): string | undefined {
+  const parts = p.split("/");
+  if (parts.length !== 2) return undefined;
+  const same = [...oldFiles.keys()].filter((k) => k.split("/").length === 2 && k.split("/")[1]!.toLowerCase() === parts[1]!.toLowerCase());
+  return same.length === 1 ? same[0] : undefined;
+}
+
 export function prepass(eco: Ecosystem, oldFiles: FileMap, newFiles: FileMap): PrepassResult {
   const hard: Signal[] = [];
   const soft: Signal[] = [];
@@ -1236,6 +1245,12 @@ export function prepass(eco: Ecosystem, oldFiles: FileMap, newFiles: FileMap): P
     }
     for (const p of changed) {
       if (isPythonStartupHook(p)) soft.push({ kind: "startup-hook-changed", path: p, detail: "existing startup hook changed" });
+    }
+    for (const p of [...added, ...changed]) {
+      if (basename(p).toLowerCase() !== "pyproject.toml" || p.split("/").length > 2) continue;
+      // An sdist's files sit under one versioned directory that differs per release: pair by the path without it when the path itself is not in the old release.
+      const prev = oldFiles.get(p) ?? oldFiles.get(oldPyprojectKey(p, oldFiles) ?? "");
+      for (const h of buildSystemHolds(prev ? dec.decode(prev) : undefined, dec.decode(newFiles.get(p)!))) hard.push({ kind: h.kind, path: p, detail: h.detail });
     }
     for (const p of [...added, ...changed]) {
       const b = basename(p);
