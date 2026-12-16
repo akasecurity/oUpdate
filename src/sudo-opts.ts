@@ -34,3 +34,16 @@ export const sudoLookupDirAttached = (w: string): boolean => {
   const o = sudoOpt(w);
   return o.kind === "attached" && (o.name === "chroot" || o.name === "chdir");
 };
+// The value of that option as the word gives it: the next word's place (`next`), or the text attached to the option word (`-Rd`, `-nD/x`, `--chroot=d`). The value of -R is the root the
+// command is looked up under, so one that is not an absolute literal path is a directory of the package or one an expansion builds, and the command word cannot be named (the same rule as
+// env -P). The value of -D is the directory it runs in; the command is still found on the path, so a literal -D value is no lookup directory, and only an expansion in it is unresolved.
+export function sudoLookupValue(w: string): { name: "chroot" | "chdir"; kind: "next" } | { name: "chroot" | "chdir"; kind: "attached"; text: string } | undefined {
+  const o = sudoOpt(w);
+  if (o.kind === "none" || (o.name !== "chroot" && o.name !== "chdir")) return undefined;
+  if (o.kind === "next") return { name: o.name, kind: "next" };
+  if (w.startsWith("--")) return { name: o.name, kind: "attached", text: w.slice(w.indexOf("=") + 1) };
+  for (let c = 1; c < w.length; c++) if (SUDO_SHORT_VALUE[w[c]!]) return { name: o.name, kind: "attached", text: w.slice(c + 1) };
+  return undefined;
+}
+/** Is this value (as the reader sees it: its text, and whether it is a plain literal) one the reader cannot name a lookup directory from? */
+export const sudoValueUnresolved = (name: "chroot" | "chdir", text: string, plain: boolean): boolean => !plain || (name === "chroot" && !text.startsWith("/"));
