@@ -1197,6 +1197,82 @@ const ALWAYS_HOLD_NOTE = new Set(["duplicate path", "case-fold", "unreadable tar
 
 const BUILD_INCLUDE_RE = /^\s*(data|data-files|data_files|include|force-include|shared-data|package-data|package_data)\s*=/;
 
+/**
+ * Import-time payload in an `__init__.py` (python runs it when anything imports the package): an added line that starts at column 0 (a form feed at the start is not indentation)
+ * and spawns a process, runs exec or eval, opens a connection, starts a thread or imports by name. Lines are read as python reads them: NFKC names, a backslash continuation joined, a lone CR a line end.
+ * The only exemptions are the two stock namespace lines (pkgutil's extend_path and pkg_resources' declare_namespace), each matched as the whole line. Not covered: an indented line, an aliased or getattr-reached call, and a payload in another module the `__init__` imports.
+ * Each pattern has only literal characters between its `\s*` runs (and `(?:\s*\))*` starts every repeat with its own `\s*`), so match time is linear in the line.
+ */
+const INIT_BREAK = /\r\n|[\n\r]/;
+/** `a.b.c(` as a call, with any wrapping parentheses after a name: `(os).system(`, `(os.system)(`, `os . system ( `. Every `\s*` sits next to a literal, so the match time is linear in the line. */
+const WRAP = String.raw`(?:\s*\))*`;
+const callOf = (chain: string) => String.raw`${chain}${WRAP}\s*\(`;
+const dotted = (...parts: string[]) => parts.join(String.raw`${WRAP}\s*\.\s*`);
+const NOT_WORD = String.raw`(?<!\w)`;
+const INIT_CALLS: [string, RegExp][] = [
+  ["spawn", new RegExp(NOT_WORD + "(?:" + [
+    callOf(dotted("subprocess", "(?:Popen|run|call|check_output|check_call|getoutput|getstatusoutput)")),
+    callOf(dotted("os", "(?:system|popen|exec[lv]p?e?|spawn[lv]p?e?|posix_spawnp?)")),
+    callOf(dotted("pty", "spawn")),
+    callOf(dotted("asyncio", "create_subprocess_(?:exec|shell)")),
+  ].join("|") + ")")],
+  // a name after a dot (`model.eval()`) is a method of something else; only the builtins module prefix counts
+  ["exec", new RegExp("(?<![\\w.][ \\t]*)" + callOf("(?:exec|eval)") + "|" + NOT_WORD + "(?:" + [
+    callOf(dotted("(?:__builtins__|builtins)", "(?:exec|eval)")),
+    callOf(dotted("runpy", "run_(?:path|module)")),
+    callOf(dotted("pickle", "loads?")),
+    callOf(dotted("ctypes", "(?:CDLL|PyDLL|WinDLL|OleDLL)")),
+    callOf(dotted("ctypes", "cdll", "LoadLibrary")),
+  ].join("|") + ")|(?<![\\w])" + callOf("exec_module"))],
+  ["network", new RegExp(NOT_WORD + "(?:" + [
+    callOf(dotted("urllib", "request", String.raw`\w+`)),
+    callOf("urlopen"),
+    callOf(dotted("requests", "(?:get|post|put|patch|delete|head|request|Session)")),
+    callOf(dotted("http", "client", String.raw`\w+`)),
+    callOf(dotted("httpx", "(?:get|post|put|patch|delete|head|request|Client|AsyncClient)")),
+    callOf(dotted("urllib3", String.raw`\w+`)),
+    callOf(dotted("socket", "(?:socket|create_connection)")),
+  ].join("|") + ")")],
+  ["thread", new RegExp(NOT_WORD + "(?:" + [
+    callOf(dotted("threading", "(?:Thread|Timer)")),
+    callOf(dotted("multiprocessing", "Process")),
+  ].join("|") + ")")],
+  ["dynimport", new RegExp(NOT_WORD + "(?:" + [callOf("__import__"), callOf(dotted("importlib", "import_module"))].join("|") + ")")],
+];
+const STOCK_NAMESPACE_LINES = [
+  /^__path__ = __import__\((["'])pkgutil\1\)\.extend_path\(__path__, __name__\)[ \t]*(?:#.*)?$/,
+  /^__import__\((["'])pkg_resources\1\)\.declare_namespace\(__name__\)[ \t]*(?:#.*)?$/,
+];
+function initLines(text: string): string[] {
+  const t = text.normalize("NFKC");
+  const lines = (x: string) => x.split(INIT_BREAK).map((l) => l.trimEnd());
+  return [...lines(t), ...lines(t.replace(/\\(?:\r\n|[\n\r])/g, ""))];
+}
+function initImportTimeLines(oldText: string | undefined, newText: string): { kind: string; line: string }[] {
+  const had = new Set(initLines(oldText ?? ""));
+  const out: { kind: string; line: string }[] = [];
+  for (const l of initLines(newText)) {
+    if (had.has(l)) continue;
+    const c = l.replace(/^\f+/, "");
+    if (c === "" || c[0] === " " || c[0] === "\t" || c[0] === "#") continue;
+    if (STOCK_NAMESPACE_LINES.some((re) => re.test(c))) continue;
+    const hit = INIT_CALLS.find(([, re]) => re.test(l));
+    if (hit) out.push({ kind: hit[0], line: l });
+  }
+  return out;
+}
+/** The old release's file at the same place under a different first directory (an sdist: `pkg-1.0/pkg/__init__.py` for `pkg-1.1/pkg/__init__.py`), only when each release is one directory deep from a single root and the path under it has exactly one match. */
+function oldUnderOtherRoot(p: string, oldFiles: FileMap, newFiles: FileMap): string | undefined {
+  const root = (m: FileMap) => {
+    const roots = new Set([...m.keys()].map((k) => (k.includes("/") ? k.slice(0, k.indexOf("/")) : "")));
+    return roots.size === 1 && !roots.has("") ? [...roots][0]! : undefined;
+  };
+  const ro = root(oldFiles), rn = root(newFiles);
+  if (ro === undefined || rn === undefined || ro === rn || !p.startsWith(rn + "/")) return undefined;
+  const k = ro + p.slice(rn.length);
+  return oldFiles.has(k) ? k : undefined;
+}
+
 /** The old release's pyproject.toml at the same place under a different first directory (`pkg-1.0/pyproject.toml` for `pkg-1.1/pyproject.toml`), when there is exactly one. */
 function oldPyprojectKey(p: string, oldFiles: FileMap): string | undefined {
   const parts = p.split("/");
@@ -1299,6 +1375,12 @@ export function prepass(eco: Ecosystem, oldFiles: FileMap, newFiles: FileMap): P
       if (gained.length) hard.push({ kind: "startup-hook-exec-added", path: p, detail: `existing startup hook gained a line that runs at startup: ${gained[0]!.trim().slice(0, 200)}` });
       else if (!basename(p).endsWith(".pth") && oddCoding(text)) hard.push({ kind: "startup-hook-coding", path: p, detail: "changed startup code declares a source encoding other than utf-8, ascii or latin-1, which can turn a comment into code" });
       else soft.push({ kind: "startup-hook-changed", path: p, detail: "existing startup hook changed" });
+    }
+    for (const p of [...added, ...changed]) {
+      if (basename(p).toLowerCase() !== "__init__.py") continue;
+      const prev = oldFiles.get(p) ?? oldFiles.get(oldUnderOtherRoot(p, oldFiles, newFiles) ?? "");
+      const gained = initImportTimeLines(prev ? dec.decode(prev) : undefined, dec.decode(newFiles.get(p)!));
+      if (gained.length) hard.push({ kind: "init-import-time", path: p, detail: `__init__.py gained a column-0 line that runs at import (${gained[0]!.kind}): ${gained[0]!.line.trim().slice(0, 200)}` });
     }
     for (const p of [...added, ...changed]) {
       if (basename(p).toLowerCase() !== "pyproject.toml" || p.split("/").length > 2) continue;
