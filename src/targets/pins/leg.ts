@@ -15,7 +15,7 @@ import { groupKeys, type NpmGroup, type PinBumpLeg, type PinGroup } from "./conf
 import type { Discovery } from "./discovery.ts";
 import { parsePins, pinValues, pinsDiff, renderPins, setPins, type PinsFile } from "./file.ts";
 import { discoverDocker, type DockerIndexSource } from "./docker.ts";
-import { discoverGithub, type GithubSource } from "./github.ts";
+import { discoverGithub, type AttestGate, type AttestRun, type GithubSource } from "./github.ts";
 import { discoverNpm, npmSpec, type NpmSource } from "./npm.ts";
 import { discoverOci, type SnapshotSource } from "./oci.ts";
 import { askCommit, branchExists, branchHolds, branchName, proposeBranch, proposalText, type ProposeResult } from "./propose.ts";
@@ -72,9 +72,9 @@ export interface PinLegDeps {
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-function discover(g: PinGroup, cur: Map<string, string>, s: PinSources): Promise<Discovery> {
+function discover(g: PinGroup, cur: Map<string, string>, s: PinSources, gate: AttestGate, run: AttestRun): Promise<Discovery> {
   if (g.source === "npm") return discoverNpm(g, cur, s.npm);
-  if (g.source === "github-release") return discoverGithub(g, cur, s.github);
+  if (g.source === "github-release") return discoverGithub(g, cur, s.github, gate, run);
   if (g.source === "docker-static") return discoverDocker(g, cur, s.docker);
   return discoverOci(g, cur, s.oci, s.snapshot);
 }
@@ -106,6 +106,7 @@ export function pinBumpRunner(deps: PinLegDeps): LegRunner<PinBumpLeg> {
     const notProposed: string[] = [];
     const flagged: string[] = [];
     const errors: string[] = [];
+    const attestRun: AttestRun = { limited: false };
 
     for (const g of leg.groups) {
       const missing = groupKeys(g).filter((k) => !cur.has(k));
@@ -116,7 +117,7 @@ export function pinBumpRunner(deps: PinLegDeps): LegRunner<PinBumpLeg> {
       }
       let d: Discovery;
       try {
-        d = await discover(g, cur, deps.sources);
+        d = await discover(g, cur, deps.sources, { now: ctx.now, cooldownDays: leg.cooldownDays }, attestRun);
       } catch (e) {
         d = { state: "error", group: g.name, why: msg(e) };
       }
