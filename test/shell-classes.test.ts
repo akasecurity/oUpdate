@@ -464,8 +464,10 @@ describe("shell classes: review of 9d585ae", () => {
   test("env: any NAME=value, -P, and a bash function variable", () => {
     is(F, ["env X.Y=1 node -r ./p.js a.js"]);
     is(["computed-command", ...F], ["env -P . node -r ./p.js a.js"]);
-    // A cluster that ends in P: the directory is the same lookup directory (the reader names no flag after it, its value stays a word here).
-    is(["computed-command"], ["env -iP . node -r ./p.js a.js", "env -0vP . node -r ./p.js a.js"]);
+    // A cluster that ends in P: the directory is the same lookup directory, and its value is skipped like -P's, so the interpreter flag behind it is read too.
+    is(["computed-command", ...F], ["env -iP . node -r ./p.js a.js", "env -0vP . node -r ./p.js a.js", "env --P . node -r ./p.js a.js", "env --iP . node -r ./p.js a.js"]);
+    // The -S string of a cluster (`-iS`, `--iS`, `--S` with the string attached) is read like -S's: the interpreter flag inside it is found.
+    is(F, ["env -iS 'node -r ./p.js a.js'", "env --iS 'node -r ./p.js a.js'", "env --S'node -r ./p.js a.js'", "env -vS'node -r ./p.js a.js'", "env -ivu x -S 'node -r ./p.js a.js'"]);
     is(["env-assign"], ["env 'BASH_FUNC_node%%=() { evil; }' bash -c 'node a.js'"]);
   });
   test("for((..)) without a space, a multi-digit fd, time { }, coproc NAME { }, trap", () => {

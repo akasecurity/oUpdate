@@ -511,7 +511,7 @@ function bsdUnsetStages(stages: Stage[]): void {
     const words = st.words.filter((w) => {
       if (valueNext) { valueNext = false; return true; }
       if (ENV_UNSET_BSD_NONE.test(w.text)) { dropped = true; return false; }
-      valueNext = w.text === "-u" || w.text === "--u";
+      valueNext = /^-[0iv-]*u$/.test(w.text); // -u, --u and a cluster that ends in u (-iu, -ivu) take the next word
       return true;
     });
     if (!dropped) continue;
@@ -999,14 +999,17 @@ function walk(text: string, depth: number, hits: Hit[], parent: State): void {
         if (t === "--") { k++; break; }
         if (name === "env" && t === "-") continue; // env - : an empty environment, the command follows
         if (!t.startsWith("-") || t === "-") break;
-        if (name === "env" && (t === "-S" || t === "--split-string")) { if (w[k + 1]) { if (!w[k + 1]!.plain) hit("computed-command", "env -S runs text built by an expansion"); nested(w[k + 1]!.text); } k++; continue; }
+        // BSD env reads a word of option letters as a cluster in which `-` (a second dash, as in `--iP`) is the same no-value flag as 0, i and v, and the first value letter (u C P S a) takes the rest of
+        // the word or, last in the word, the next one: `env --P d cat`, `-iP d`, `-ivu x -P d cat`, `--S"$x" cat` and `-iS 'cmd'` all run what the plain forms run.
+        const cl = name === "env" ? /^-[0iv-]*([uCPSa])([^]*)$/.exec(t) : null;
+        if (name === "env" && (t === "-S" || t === "--split-string" || (cl && cl[1] === "S" && cl[2] === ""))) { if (w[k + 1]) { if (!w[k + 1]!.plain) hit("computed-command", "env -S runs text built by an expansion"); nested(w[k + 1]!.text); } k++; continue; }
         if (name === "env" && t.startsWith("--split-string=")) { nested(t.slice(15)); continue; }
-        if (name === "env" && (t === "-C" || t === "--chdir" || t.startsWith("--chdir="))) stageCwd = true;
+        if (name === "env" && (t === "--chdir" || t.startsWith("--chdir=") || cl?.[1] === "C")) stageCwd = true;
         if (name === "sudo" && (t === "-D" || t === "--chdir" || t.startsWith("--chdir=") || (t.startsWith("-D") && t.length > 2))) stageCwd = true;
         // env -P DIR looks the command up in DIR first (BSD env: `env -P d cat` runs d/cat; the value may be attached: -Pd): a DIR that is not an absolute literal
         // path is a directory of the package or one an expansion builds, so the command word cannot be named.
-        if (name === "env") {
-          const pv = /^-[0iv]*P$/.test(t) ? w[k + 1] : /^-[0iv]*P./.test(t) ? { text: t.replace(/^-[0iv]*P/, ""), plain: w[k]!.plain } : undefined;
+        if (cl && cl[1] === "P") {
+          const pv = cl[2] === "" ? w[k + 1] : { text: cl[2]!, plain: w[k]!.plain };
           if (pv && (!pv.plain || !pv.text.startsWith("/"))) hit("computed-command", "env -P looks the command up in a directory that is not an absolute path");
         }
         // sudo -R DIR (--chroot) looks the command up under DIR, and the value of -D is a directory too (either may be attached): see sudoLookupValue.
@@ -1015,9 +1018,8 @@ function walk(text: string, depth: number, hits: Hit[], parent: State): void {
           const v = lv?.kind === "next" ? w[k + 1] : lv ? { text: lv.text, plain: w[k]!.plain } : undefined;
           if (lv && v && sudoValueUnresolved(lv.name, v.text, v.plain)) hit("computed-command", "sudo -R or -D names a directory that is not a resolved path");
         }
-        if (name === "sudo" ? sudoOpt(t).kind === "next" : name === "env" ? ENV_UNSET.test(t) || spec.val.includes(t) : spec.val.includes(t)) k++;
-        else if (name === "env" && t.startsWith("-S") && t.length > 2) nested(t.slice(2));
-        else if (name === "env" && t.startsWith("-C") && t.length > 2) stageCwd = true;
+        if (name === "sudo" ? sudoOpt(t).kind === "next" : name === "env" ? ENV_UNSET.test(t) || spec.val.includes(t) || (cl !== null && cl[1] !== "S" && cl[2] === "") : spec.val.includes(t)) k++;
+        else if (cl && cl[1] === "S") nested(cl[2]!);
       }
       if (spec.dur && !tabled && k < w.length) k++;
       const w0 = w;

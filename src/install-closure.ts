@@ -13624,7 +13624,7 @@ const longTakesNext = (w: string, name: string, min: number): boolean => longOpt
 function envSplit(w: string, next: string | undefined): { str: string | undefined; used: 1 | 2 } | undefined {
   const l = longOpt(w, "split-string", 1);
   if (l) return l.eq !== undefined ? { str: l.eq, used: 1 } : { str: next, used: 2 };
-  const m = /^-[0iv]*S(.*)$/s.exec(w);
+  const m = /^-[0iv-]*S(.*)$/s.exec(w); // a second dash is a no-value flag of the cluster for BSD env (`--iS str`, `--Sstr`)
   if (m) return m[1] ? { str: m[1], used: 1 } : { str: next, used: 2 };
   return undefined;
 }
