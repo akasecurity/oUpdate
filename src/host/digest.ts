@@ -360,11 +360,33 @@ const PI_ROW: RowKind = { row: "pi-packages", eco: "pi-package", kind: "Pi packa
 
 const PLUGIN_UPDATED = /^(\S+) (\S+) -> (\S+) updated$/;
 const PLUGIN_HELD = /^(\S+) (\S+) -> (\S+) held \((.*)\) waive sha256 ([0-9a-f]{64})$/;
+/**
+ * The pieces a reason carries after a raw "; " (pin.ts "; move <dir> away and run again", lane.ts "; fix it or remove it by hand; nothing was checked or written)" and
+ * the rollback's "<file> could not be removed (rm rc=1): remove it by hand"). A closed set: any other fragment is a part of its own, so a producer's new part can only
+ * ever show as an extra fragment (still Waiting), never be swallowed into a failure.
+ */
+const REASON_CONTINUATION = /^(?:fix it or remove it by hand$|nothing was checked or written\)?$|move \S.* away and run again\)?$|\S.* could not be removed \(rm [^)]*\): remove it by hand\)?$)/;
+/** The row's parts split on "; ". A FAILED (...) part with an open parenthesis takes the next fragment only when it is one of those known continuations. */
+function parenParts(text: string): string[] {
+  const count = (s: string, c: string) => s.split(c).length - 1;
+  const out: string[] = [];
+  let open = false;
+  for (const frag of text.split("; ")) {
+    if (open && REASON_CONTINUATION.test(frag.trim())) {
+      out[out.length - 1] += `; ${frag}`;
+      open = count(out.at(-1)!, "(") > count(out.at(-1)!, ")");
+    } else {
+      out.push(frag);
+      open = (/ FAILED \(|^FAILED \(/.test(frag)) && count(frag, "(") > count(frag, ")");
+    }
+  }
+  return out;
+}
 /** One extension lane row (claude-plugins.ts, pi.ts), "<label>: part; part": updates, holds with the waiver that clears them, failures and notes. */
 function laneRow(row: string, o: Out, k: RowKind) {
   const at = row.indexOf(": ");
   const label = one(at < 0 ? row : row.slice(0, at));
-  const parts = at < 0 ? [] : row.slice(at + 2).split("; ");
+  const parts = at < 0 ? [] : parenParts(row.slice(at + 2));
   if (at < 0) o.waiting.push(`${k.row}: ${one(row)}`);
   for (const part of parts) {
     const t = part.trim();
@@ -384,7 +406,11 @@ function laneRow(row: string, o: Out, k: RowKind) {
     else if (Object.hasOwn(k.restart, t)) o.notes.push(`${k.row} (${label}): ${k.restart[t]}`);
     else if (k.quiet?.test(t)) continue;
     else if (k.missing?.test(t)) o.notes.push(`${k.row} (${label}): ${one(t)}`);
-    else o.waiting.push(`${k.row} (${label}): ${one(t)}`);
+    else {
+      // The settings lane and the pin lane both say a damaged shared verdicts file: once is enough.
+      const w = `${k.row} (${label}): ${one(t)}`;
+      if (!o.waiting.includes(w)) o.waiting.push(w);
+    }
   }
 }
 
