@@ -166,6 +166,21 @@ function isPythonStartupHook(path: string): boolean {
   return b.endsWith(".pth") || b === "sitecustomize.py" || b === "usercustomize.py";
 }
 
+/** The line breaks python reads in a startup file: CR, LF, CRLF and, since 3.12, form feed, vertical tab, the information separators, NEL and the Unicode separators. */
+const STARTUP_BREAK = /\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/;
+function startupLines(text: string): string[] {
+  return text.split(STARTUP_BREAK).map((l) => l.trimEnd());
+}
+
+/** A coding cookie (PEP 263) in the first two lines that names an encoding other than utf-8, ascii or latin-1: another codec can decode a payload inside a comment. Covers only those two lines and only sitecustomize.py/usercustomize.py. */
+function oddCoding(text: string): boolean {
+  for (const l of text.split(/\r\n|[\n\r]/).slice(0, 2)) {
+    const m = /^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)/.exec(l);
+    if (m && !/^(utf-?8(-sig)?|ascii|us-ascii|latin-?1|iso-?8859-?1|l1)$/i.test(m[1]!.replace(/_/g, "-"))) return true;
+  }
+  return false;
+}
+
 // True when a symlink at `path` with this target resolves above the package root (or is absolute).
 function linkEscapes(path: string, target: string): boolean {
   if (target.startsWith("/") || /^[A-Za-z]:/.test(target)) return true;
@@ -1244,7 +1259,16 @@ export function prepass(eco: Ecosystem, oldFiles: FileMap, newFiles: FileMap): P
       if (isPythonStartupHook(p)) hard.push({ kind: "startup-hook", path: p, detail: "new interpreter startup hook (.pth / sitecustomize / usercustomize)" });
     }
     for (const p of changed) {
-      if (isPythonStartupHook(p)) soft.push({ kind: "startup-hook-changed", path: p, detail: "existing startup hook changed" });
+      if (!isPythonStartupHook(p)) continue;
+      const before = oldFiles.has(p) ? dec.decode(oldFiles.get(p)!) : undefined;
+      const text = dec.decode(newFiles.get(p)!);
+      // site runs a .pth line that starts with "import" plus a space or tab; sitecustomize and usercustomize are code, so a gained line that is not a comment runs at startup.
+      // Lines end at every break python reads (a lone CR, form feed, the Unicode separators), and a line compares without its trailing white space.
+      const had = new Set(startupLines(before ?? ""));
+      const gained = startupLines(text).filter((l) => !had.has(l) && (basename(p).endsWith(".pth") ? /^import[ \t]/.test(l) : l.trim() !== "" && !l.trimStart().startsWith("#")));
+      if (gained.length) hard.push({ kind: "startup-hook-exec-added", path: p, detail: `existing startup hook gained a line that runs at startup: ${gained[0]!.trim().slice(0, 200)}` });
+      else if (!basename(p).endsWith(".pth") && oddCoding(text)) hard.push({ kind: "startup-hook-coding", path: p, detail: "changed startup code declares a source encoding other than utf-8, ascii or latin-1, which can turn a comment into code" });
+      else soft.push({ kind: "startup-hook-changed", path: p, detail: "existing startup hook changed" });
     }
     for (const p of [...added, ...changed]) {
       if (basename(p).toLowerCase() !== "pyproject.toml" || p.split("/").length > 2) continue;
