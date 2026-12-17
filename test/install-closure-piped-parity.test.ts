@@ -908,3 +908,16 @@ describe("OUP-597: an unnamed command word with an unresolved variable operand h
     expect(held(line).length).toBeGreaterThan(0);
   });
 });
+
+describe("OUP-599: an unresolved sudo option word reads like -s or -i", () => {
+  // `sudo -"$f"` can be `sudo -s` or `sudo -i`, which run a shell (sudo 1.9 manual, -s and -i: with no command the shell reads its standard input, with one the words are concatenated into its -c text). No sudo runs on the hosts here: the ground truth is the manual, not a run.
+  // The bare lines held; the piped ones released. Fails on: the unresolved-flag clause of the sudoShell read in stageHazard (install-closure.ts).
+  test.each(['echo "$x" | sudo -"$f"', 'echo a | sudo -"$f" cat "$y"', 'echo "$x" | sudo -"$f"x', 'echo "$x" | sudo -"$f" -u root', 'echo a | sudo -"$(c)" cat "$y"',
+    // $f can be u or g: sudo then takes `cat` as the user or group and runs the next word as the command, a changed file of the package here. Held on the base too (the literal file word holds): kept as held.
+    'echo "$x" | sudo -"$f" cat sub/x.js', 'sudo -"$f" cat sub/x.js'])("%s holds", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  test.each(['echo "$x" | sudo -"$f" cat README.md', 'echo "$x" | sudo -u root cat README.md', 'echo "$x" | sudo -u "$f" cat README.md', 'echo a | sudo -"$f"', 'sudo -"$f" cat README.md', 'echo a | sudo FOO="$x" cat README.md', 'echo "$x" | sudo FOO="$y"'])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+});
