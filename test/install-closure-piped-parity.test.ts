@@ -946,3 +946,33 @@ describe("OUP-601: a shell read by its upper-case name, by a relative path to th
     expect(held(line)).toEqual([]);
   });
 });
+
+describe("OUP-605: a launcher named by a path outside the system's bin directories is a file of the package, so its unresolved operand holds piped", () => {
+  // The stage loop walks a launcher (nohup, env, sudo, nice, timeout, chrt, arch ...) by its base name, so `./nohup cat "$x"` read as `nohup cat "$x"` and the plain cat behind it released the piped line, though `./nohup` is a file of the package that may run what its argument names (the same line with no pipe holds). The walk stays as it was (`/usr/local/bin/sudo -s` still reads its options), and the path word is also held as an unnamed command word when it is not in one of the system's standard bin directories: /bin, /sbin, /usr/bin, /usr/sbin, /usr/local/bin, /usr/local/sbin, /opt/homebrew/bin, /opt/homebrew/sbin.
+  // Fails on: pathLauncher in stageHazard (install-closure.ts), the front loop's path test and the hold it adds after the cheap tests.
+  const DIRS = ["./", "sub/", "node_modules/.bin/", "/opt/x/", "../", "/tmp/pkg/"];
+  const LAUNCHED = ['nohup cat "$x"', 'env cat "$x"', 'sudo cat "$x"', 'nice cat "$x"', 'timeout 5 cat "$x"', 'time cat "$x"', 'exec cat "$x"', 'command cat "$x"', 'chrt 1 cat "$x"', 'arch -arm64 cat "$x"', 'stdbuf -o0 cat "$x"', 'setsid cat "$x"'];
+  test.each(DIRS.flatMap((d) => LAUNCHED.map((l) => `echo "$x" | ${d}${l}`)))("%s holds", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // /local/bin and /local/sbin are no standard directories (only usr/local/... is): a path word there is a file of the package.
+  test.each(['echo "$x" | /local/bin/nohup cat "$x"', 'echo "$x" | /local/sbin/sudo cat "$x"', 'echo "$x" | /local/bin/env cat "$x"'])("%s holds", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // The same line with no pipe held on the parent: named, not changed.
+  test.each(['./nohup cat "$x"', 'sub/sudo cat "$x"', '/opt/x/nice cat "$x"', './env cat "$x"'])("unpiped %s held before too", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // The walk is kept: these held on the parent (the launcher's own option, read from the path word) and still hold.
+  const WALKED = ['sudo -s', 'sudo -i', 'sudo -E -s', 'env --unset bash', 'env -i --unset sh', 'timeout --foo 5 sh x.sh', 'chrt 1', 'arch -arm64'];
+  test.each(["/usr/local/bin/", "/opt/homebrew/bin/", "./", "node_modules/.bin/", "/opt/x/", "/usr/bin/"].flatMap((d) => WALKED.map((l) => `echo "$x" | ${d}${l}`)))("%s holds as on the parent", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  test.each([
+    ...["/usr/bin/", "/bin/", "/usr/local/bin/", "/opt/homebrew/bin/", "/sbin/", "/usr/sbin/", "/usr/local/sbin/", "/opt/homebrew/sbin/"].flatMap((d) => ['nohup cat "$x"', 'env cat "$x"', 'nice cat "$x"', 'timeout 5 cat "$x"', 'sudo cat "$x"'].map((l) => `echo "$x" | ${d}${l}`)),
+    'echo "$x" | nohup cat "$x"', 'echo "$x" | env cat "$x"', 'echo "$x" | ./nohup cat', 'echo "$x" | ./env cat README.md', 'echo "$x" | sub/sudo cat README.md', 'echo "$x" | ./timeout 5 cat README.md',
+    'x=$(./nohup echo "$y")', 'x=$(sub/env cat "$f")',
+  ])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+});
