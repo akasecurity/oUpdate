@@ -42,8 +42,11 @@ export function bsdtarEnv(): Record<string, string | undefined> {
 }
 
 // `localeLost`: bsdtar ran under the C locale, so the names it printed are octal escapes, not the member names.
-function run(args: string[]): { text: string; localeLost: boolean } {
-  const p = Bun.spawnSync(["bsdtar", ...args], { stdout: "pipe", stderr: "pipe", env: bsdtarEnv() });
+function run(args: string[], maxOutBytes?: number): { text: string; localeLost: boolean } {
+  const p = Bun.spawnSync(["bsdtar", ...args], { stdout: "pipe", stderr: "pipe", env: bsdtarEnv(), ...(maxOutBytes !== undefined ? { maxBuffer: maxOutBytes } : {}) });
+  // A listing of millions of entries (a small gzip of empty headers) is stopped at the cap, not held whole. A plain error, never a
+  // size error: the names were not read, so an unsafe member behind the cap cannot be ruled out, and the archive always holds.
+  if (maxOutBytes !== undefined && p.exitedDueToMaxBuffer) throw new Error(`bsdtar ${args[0]} listing is over the ${maxOutBytes} byte cap`);
   const err = new TextDecoder().decode(p.stderr);
   if (p.exitCode !== 0) throw new Error(`bsdtar ${args[0]} failed: ${err.trim()}`);
   // One char per byte: bsdtar can print a name's lead byte raw and escape the rest (a format character), so the text
@@ -334,26 +337,36 @@ export function markUnstored(notes: readonly TarNote[], unstored: ReadonlySet<st
   return [...notes.map((n) => (n.raw?.some((r) => unstored.has(r)) ? { ...n, collided: true } : n)), ...own];
 }
 
-export async function readArtifact(path: string, opts: { passphrase?: string; maxBytes?: number; maxEntries?: number } = {}): Promise<FileMap> {
+/** A size limit of readArtifact (entries, declared bytes, unpacked bytes) or of a caller's own download: tell it from any other error by type, never by its text, which can carry a member name the package's author chose. */
+export class ArtifactCapError extends Error {}
+
+export async function readArtifact(path: string, opts: { passphrase?: string; maxBytes?: number; maxEntries?: number; maxListBytes?: number } = {}): Promise<FileMap> {
   const maxBytes = opts.maxBytes ?? MAX_TOTAL_BYTES;
   const maxEntries = opts.maxEntries ?? MAX_ENTRIES;
   // Before anything is written: the entry count and the sum of declared sizes (fifth column with numeric owners).
-  const listed = run(["-tv", "--numeric-owner", "-f", path]);
+  const maxList = opts.maxListBytes ?? Math.max(8_000_000, maxEntries * 256);
+  const listed = run(["-tv", "--numeric-owner", "-f", path], maxList);
   const listing = listed.text.split("\n").filter(Boolean);
-  if (listing.length > maxEntries) throw new Error(`artifact has ${listing.length} entries, over the ${maxEntries} cap: ${path}`);
-  let declared = 0;
-  for (const l of listing) {
-    const m = /^\S+\s+\d+\s+\d+\s+\d+\s+(\d+)\s/.exec(l);
-    if (!m) throw new Error(`unreadable entry size in ${path}: ${l.slice(0, 200)}`);
-    declared += Number(m[1]);
-  }
-  if (declared > maxBytes) throw new Error(`artifact declares ${declared} bytes, over the ${maxBytes} cap: ${path}`);
+  // The errors that are always an attack come before any size check: a hostile member must not hide behind an oversize archive
+  // (a caller may treat a size error as "too large", not as a hold for good).
+  // The names alone: a subset of the -tv text above, which is already bounded.
   const names = run(["-tf", path]);
   const listedNames = names.text.split("\n").filter(Boolean);
   const members = listedNames.map(unescapeMember);
   for (const m of members) {
     if (isUnsafeMember(m)) throw new Error(`unsafe member in ${path}: ${m}`);
   }
+  // Only a file, a directory, a symlink and a hard link may appear (type letters -, d, l, h). A FIFO, device, socket, door, whiteout
+  // or an unknown type is refused: bsdtar sniffs the format from the bytes, so a ".tgz" can really be a zip with a socket mode.
+  if (listing.some((l) => !"-dlh".includes(l[0] ?? "?"))) throw new Error(`special file in ${path}`);
+  if (listing.length > maxEntries) throw new ArtifactCapError(`artifact has ${listing.length} entries, over the ${maxEntries} cap: ${path}`);
+  let declared = 0;
+  for (const l of listing) {
+    const m = /^\S+\s+\d+\s+\d+\s+\d+\s+(\d+)\s/.exec(l);
+    if (!m) throw new Error(`unreadable entry size in ${path}: ${l.slice(0, 200)}`);
+    declared += Number(m[1]);
+  }
+  if (declared > maxBytes) throw new ArtifactCapError(`artifact declares ${declared} bytes, over the ${maxBytes} cap: ${path}`);
   const dir = mkdtempSync(join(tmpdir(), "oupdate-unpack-"));
   try {
     run(["-xf", path, "-C", dir, "--no-same-owner", "--no-same-permissions", ...(opts.passphrase ? ["--passphrase", opts.passphrase] : [])]);
@@ -366,13 +379,13 @@ export async function readArtifact(path: string, opts: { passphrase?: string; ma
         if (st.isDirectory()) walk(r);
         else if (st.isFile()) {
           total += st.size;
-          if (total > maxBytes) throw new Error(`artifact over ${maxBytes} bytes unpacked: ${path}`);
+          if (total > maxBytes) throw new ArtifactCapError(`artifact over ${maxBytes} bytes unpacked: ${path}`);
           out.set(r, new Uint8Array(readFileSync(join(dir, r))));
         } else if (st.isSymbolicLink()) {
           // Not followed: the entry is its target, which is what pip writes for a wheel's symlink entry.
           const bytes = markLink(new Uint8Array(readlinkSync(join(dir, r), { encoding: "buffer" })));
           total += bytes.length;
-          if (total > maxBytes) throw new Error(`artifact over ${maxBytes} bytes unpacked: ${path}`);
+          if (total > maxBytes) throw new ArtifactCapError(`artifact over ${maxBytes} bytes unpacked: ${path}`);
           out.set(r, bytes);
         } else throw new Error(`special file in ${path}: ${r}`);
       }

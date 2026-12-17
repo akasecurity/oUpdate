@@ -234,6 +234,14 @@ export interface ApplyConfig {
    */
   upgradeTimeoutMs: number;
   npmRegistry: string;
+  /**
+   * Days an added dependency that npm-newdep.ts cannot read (binary bytes, an install script, too large) waits after its version
+   * was published before the update goes on: default 7, 0 is no wait. One that is read and passes goes at once; one that is not a
+   * registry version range (git, URL, alias, tag) or could not be fetched or checked is held whatever its age.
+   */
+  npmNewDependencyDays: number;
+  /** Set when the file's npmNewDependencyDays was not a whole number of days from 0 to 36500: the default is used, and the run's log says so. */
+  npmNewDependencyDaysNote?: string;
   /** macOS only: apps kept allowed through the application firewall after each upgrade (firewall.ts). [] (the default) is off. */
   firewallAllow: FirewallAllow[];
   /** The OS-update step (osupdate.ts); off by default. */
@@ -254,11 +262,12 @@ export const DEFAULTS = {
   timeoutMs: 45 * 60_000,
   upgradeTimeoutMs: 20 * 60_000,
   npmRegistry: "https://registry.npmjs.org",
+  npmNewDependencyDays: 7,
 };
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "bun", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "freshness", "claudePlugins", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "osUpdate", "caps",
+  "caskExclude", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "npmNewDependencyDays", "freshness", "claudePlugins", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "osUpdate", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
 
@@ -304,6 +313,17 @@ function posInt(o: Obj, k: string, where: string, max = Number.MAX_SAFE_INTEGER)
   if (v === undefined) return undefined;
   if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > max) throw new Error(`${where}.${k} must be a positive integer${max < Number.MAX_SAFE_INTEGER ? ` of at most ${max}` : ""}`);
   return v;
+}
+
+/**
+ * npmNewDependencyDays: a whole number of days, 0 to 36500. A bad value is the default (7), never "no wait", and the note says so:
+ * the key only ever makes the run slower to trust something, so a typo must not turn the wait off or stop the run.
+ */
+function newDepDays(o: Obj, where: string): { npmNewDependencyDays: number; npmNewDependencyDaysNote?: string } {
+  const v = o.npmNewDependencyDays;
+  if (v === undefined) return { npmNewDependencyDays: DEFAULTS.npmNewDependencyDays };
+  if (typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 36500) return { npmNewDependencyDays: v };
+  return { npmNewDependencyDays: DEFAULTS.npmNewDependencyDays, npmNewDependencyDaysNote: `${where}.npmNewDependencyDays must be a whole number of days from 0 to 36500: using the default ${DEFAULTS.npmNewDependencyDays} (got ${JSON.stringify(v)?.slice(0, 40) ?? "nothing"})` };
 }
 
 function service(v: unknown, i: number): DeferredService {
@@ -789,6 +809,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     upgradeTimeoutMs: posInt(a, "upgradeTimeoutMs", w, 2147483647) ?? DEFAULTS.upgradeTimeoutMs,
     ...(a.reviewBudgetMs !== undefined ? { reviewBudgetMs: posInt(a, "reviewBudgetMs", w, 2147483647) } : {}),
     npmRegistry: str(a, "npmRegistry", w) ?? DEFAULTS.npmRegistry,
+    ...newDepDays(a, w),
     firewallAllow: parseFirewallAllow(a.firewallAllow, `${w}.firewallAllow`),
     osUpdate: parseOsUpdate(a.osUpdate, `${w}.osUpdate`),
     caps,

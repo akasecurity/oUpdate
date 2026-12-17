@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, symlinkSync, linkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { readArtifact, normalizePaths, mergeArtifactPair } from "../src/artifact.ts";
+import { ArtifactCapError, readArtifact, normalizePaths, mergeArtifactPair } from "../src/artifact.ts";
 import { prepass, markLink, type FileMap } from "../src/prepass.ts";
 
 const root = mkdtempSync(join(tmpdir(), "oupdate-artifact-"));
@@ -129,6 +129,17 @@ describe("readArtifact: size before unpacking", () => {
   test("an archive declaring more bytes than the cap holds before anything is unpacked", async () => {
     const f = await pack("big", "tgz", { "a.txt": "x".repeat(100) });
     await expect(readArtifact(f, { maxBytes: 50 })).rejects.toThrow(/declares .* bytes/);
+  });
+
+  test("a listing longer than its byte cap is refused outright (an error, not a size error), before it is held whole in memory", async () => {
+    // A small gzip of empty headers can list millions of lines: the listing is read to a byte cap, not to its end. The names are
+    // not read at that point, so an unsafe member behind the cap cannot be ruled out: it always holds, never "too large".
+    const f = await pack("longlist", "tgz", Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`dir/a-fairly-long-member-name-${i}.txt`, "x"])));
+    const err = await readArtifact(f, { maxListBytes: 300 }).then(() => undefined, (e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(ArtifactCapError);
+    expect(String(err)).toMatch(/listing.*over the 300 byte cap/);
+    expect((await readArtifact(f)).size).toBe(30);
   });
 
   test("an archive with more entries than the cap holds", async () => {

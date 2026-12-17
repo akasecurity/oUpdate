@@ -359,15 +359,16 @@ describe("npmSection: an added dependency is read", () => {
   const ADDED = JSON.stringify({ dependencies: { fresh: "^1.0.0" } });
   // What `npm install -g --dry-run --json -- tool@1.1.0` prints: the entries npm would add, each with its path.
   const DRY = (...e: [string, string, string?][]) => JSON.stringify({ add: e.map(([name, version, path]) => ({ name, version, path: path ?? `/g/lib/node_modules/tool/node_modules/${name}` })), change: [] });
-  const run = async (newDep: NpmOptions["newDep"], over: Parameters<typeof host>[0] = {}, bundled = "", dry: { out?: string; rc?: number } = {}) => {
+  const run = async (newDep: NpmOptions["newDep"], over: Parameters<typeof host>[0] = {}, bundled = "", dry: { out?: string; rc?: number } = {}, age: { days?: number; now?: number; time?: { out?: string; rc?: number } } = {}) => {
     const h = host({ outdated: [JSON.stringify({ tool: { current: "1.0.0", latest: "1.1.0" } }), "{}"], ...over, deps: over.deps ?? ADDED, oldDeps: over.oldDeps ?? "" });
     const drys: string[] = [];
-    const exec: Exec = async (argv, ...rest) => (argv[5] === "bundleDependencies" ? { rc: 0, out: bundled, err: "" } : argv.includes("--dry-run") ? (drys.push(argv.join(" ")), { rc: dry.rc ?? 0, out: dry.out ?? DRY(["fresh", "1.2.0"]), err: "" }) : h.exec(argv, ...rest));
-    const q = opts({ newDep });
+    const times: string[] = [];
+    const exec: Exec = async (argv, ...rest) => (argv[1] === "view" && argv.at(-1) === "time" ? (times.push(argv.join(" ")), { rc: age.time?.rc ?? (age.time ? 0 : 1), out: age.time?.out ?? "", err: "" }) : argv[5] === "bundleDependencies" ? { rc: 0, out: bundled, err: "" } : argv.includes("--dry-run") ? (drys.push(argv.join(" ")), { rc: dry.rc ?? 0, out: dry.out ?? DRY(["fresh", "1.2.0"]), err: "" }) : h.exec(argv, ...rest));
+    const q = opts({ newDep, ...("days" in age ? { newDepDays: age.days } : {}), ...(age.now !== undefined ? { now: () => age.now! } : {}) });
     const seen: string[] = [];
     const reviewer = scripted([APPROVE]);
     const res = await npmSection(exec, reviewer.r, { ...q.o, newDep: newDep && (async (n, r) => (seen.push(`${n}@${r}`), newDep(n, r))) });
-    return { res, seen, drys, notices: q.notices, calls: h.calls, prompts: reviewer.prompts };
+    return { res, seen, drys, times, notices: q.notices, calls: h.calls, prompts: reviewer.prompts };
   };
   // Captured from npm 12.2.3 (`npm install -g --prefix <throwaway> --dry-run --json --ignore-scripts -- semver@7.5.4` with semver 7.2.3 installed).
   const REAL_DRY = `{
@@ -497,5 +498,129 @@ describe("npmSection: an added dependency is read", () => {
     const { res, seen } = await run(undefined);
     expect(seen).toEqual([]);
     expect(res.status).not.toMatch(/FLAGGED|ERROR/);
+  });
+
+  // `npm view --json -- yallist time` (npm 12.2.3), trimmed to a few of its entries: yallist 4.0.0 was published 2019-09-30T20:08:08.970Z.
+  const YALLIST_TIME = `[
+  {
+    "modified": "2024-04-09T19:21:45.008Z",
+    "created": "2015-12-18T08:02:25.789Z",
+    "1.0.0": "2015-12-18T08:02:25.789Z",
+    "3.1.1": "2019-09-30T20:07:18.343Z",
+    "4.0.0": "2019-09-30T20:08:08.970Z",
+    "5.0.0": "2024-04-09T19:21:44.844Z"
+  }
+]
+`;
+  const PUBLISHED = Date.parse("2019-09-30T20:08:08.970Z");
+  const DAY = 86_400_000;
+  const YALLIST = { deps: JSON.stringify({ dependencies: { yallist: "^4.0.0" } }), landedDeps: { yallist: "4.0.0" } };
+  const BINARY = async (_n: string, v: string) => ({ kind: "unscannable" as const, version: v, why: `yallist@${v} carries a file with binary bytes the reviewer cannot read: build.node` });
+  const ageRun = (newDep: NpmOptions["newDep"], now: number, days: number | undefined, time: { out?: string; rc?: number } | null = { out: YALLIST_TIME }, over: Parameters<typeof host>[0] = YALLIST) =>
+    run(newDep, over, "", { out: DRY(["yallist", "4.0.0"]) }, { ...(days === undefined ? {} : { days }), now, ...(time ? { time } : {}) });
+  const installed = (r: { calls: string[] }) => r.calls.some((c) => c.startsWith("npm install") && !c.includes("--dry-run"));
+
+  test("an unscannable dependency published 7 days ago or more is let through, and the reviewer is told it was not read", async () => {
+    const r = await ageRun(BINARY, PUBLISHED + 8 * DAY, undefined);
+    expect(r.times).toEqual(["npm view --json -- yallist time"]);
+    expect(r.res.status).toBe("upgraded: tool");
+    expect(installed(r)).toBe(true);
+    const text = r.prompts.join("\n");
+    expect(text).toContain("yallist@4.0.0 was not read");
+    expect(text).toContain("carries a file with binary bytes");
+    expect(text).toContain("published 2019-09-30");
+    expect(text).toContain("let through after 7 days");
+  });
+  test("one younger than that holds, and the hold names the day it clears", async () => {
+    const r = await ageRun(BINARY, PUBLISHED + 3 * DAY, undefined);
+    expect(r.res.status).toMatch(/FLAGGED.*added dependency the reviewer cannot read.*carries a file with binary bytes.*held until 2019-10-07 \(UTC\), 7 days after it was published 2019-09-30/);
+    expect(installed(r)).toBe(false);
+  });
+  test("the day is counted to the millisecond: at 7 days it is through, a millisecond before it holds", async () => {
+    expect((await ageRun(BINARY, PUBLISHED + 7 * DAY, 7)).res.status).toBe("upgraded: tool");
+    expect((await ageRun(BINARY, PUBLISHED + 7 * DAY - 1, 7)).res.status).toMatch(/FLAGGED.*held until 2019-10-07/);
+  });
+  test("the days come from the config: 30 holds what 7 lets through; 0 lets an unscannable one through at once", async () => {
+    expect((await ageRun(BINARY, PUBLISHED + 8 * DAY, 30)).res.status).toMatch(/FLAGGED.*held until 2019-10-30/);
+    const zero = await ageRun(BINARY, PUBLISHED + 1000, 0);
+    expect(zero.res.status).toBe("upgraded: tool");
+    expect(zero.prompts.join("\n")).toContain("let through after 0 days");
+  });
+  test("a publish time that is missing, unreadable or in the future holds, whatever the days", async () => {
+    const future = { out: JSON.stringify([{ "4.0.0": new Date(PUBLISHED + 40 * DAY).toISOString() }]) };
+    for (const [time, now] of [
+      [{ out: YALLIST_TIME.replace('"4.0.0"', '"4.0.1"') }, PUBLISHED + 99 * DAY],
+      [{ rc: 1 }, PUBLISHED + 99 * DAY],
+      [{ out: "nope" }, PUBLISHED + 99 * DAY],
+      [null, PUBLISHED + 99 * DAY],
+      [future, PUBLISHED + DAY],
+    ] as [{ out?: string; rc?: number } | null, number][]) {
+      for (const days of [7, 0]) {
+        const r = await ageRun(BINARY, now, days, time);
+        expect(r.res.status).toMatch(/FLAGGED.*added dependency the reviewer cannot read.*(no publish time|in the future)/);
+        expect(installed(r)).toBe(false);
+      }
+    }
+  });
+  test("what could not be fetched or checked holds whatever its age, and is not asked for its publish time", async () => {
+    for (const why of ["yallist@4.0.0: integrity mismatch: the bytes are sha512-x, the registry lists sha512-y", "yallist@4.0.0: download 404", "yallist@4.0.0: tarball not from the registry: https://x.example/y.tgz"]) {
+      const r = await ageRun(async () => ({ kind: "unread", why }), PUBLISHED + 900 * DAY, 7);
+      expect(r.res.status).toMatch(/FLAGGED.*could not read.*added dependency yallist@4\.0\.0/);
+      expect(r.times).toEqual([]);
+      expect(installed(r)).toBe(false);
+    }
+  });
+  test("a spec that is not a registry range never clears by age: its publish time is not even asked for", async () => {
+    const r = await ageRun(BINARY, PUBLISHED + 900 * DAY, 0, { out: YALLIST_TIME }, { deps: JSON.stringify({ dependencies: { yallist: "github:attacker/yallist" } }), landedDeps: { yallist: "4.0.0" } });
+    expect(r.res.status).toMatch(/FLAGGED.*not a plain registry version range/);
+    expect(r.times).toEqual([]);
+    expect(installed(r)).toBe(false);
+  });
+  test("a dependency the reader passes is allowed at once: no wait, no publish time asked for", async () => {
+    const r = await ageRun(async (_n, v) => ({ kind: "scannable", version: v, files: 1, paths: ["package.json"] }), PUBLISHED + 1, 7);
+    expect(r.res.status).toBe("upgraded: tool");
+    expect(r.times).toEqual([]);
+  });
+  test("one held dependency holds the whole batch, a let-through one beside it does not", async () => {
+    const r = await run(async (n, v) => (n === "yallist" ? BINARY(n, v) : { kind: "scannable", version: v, files: 1, paths: ["package.json"] }), { deps: JSON.stringify({ dependencies: { yallist: "^4.0.0", fresh: "^1.0.0" } }), landedDeps: { yallist: "4.0.0", fresh: "1.2.0" } }, "", { out: DRY(["yallist", "4.0.0"], ["fresh", "1.2.0"]) }, { now: PUBLISHED + DAY, time: { out: YALLIST_TIME } });
+    expect(r.res.status).toMatch(/FLAGGED.*held until 2019-10-07/);
+    expect(installed(r)).toBe(false);
+  });
+  // Real npm 12.2.3 output (throwaway prefix, semver 7.2.3 with lru-cache 6.0.0 and yallist 4.0.0 already nested under it,
+  // `npm install -g --dry-run --json --ignore-scripts -- semver@7.5.4`): a dependency already in the tree is listed as a change
+  // with the same version on both sides, not as an addition. (Trimmed to the entries under the parent.)
+  const REAL_PRESENT = JSON.stringify({
+    add: [],
+    change: [
+      { from: { name: "semver", version: "7.2.3", path: "/private/tmp/cap562d.vNzs/lib/node_modules/semver" }, to: { name: "semver", version: "7.5.4", path: "/private/tmp/cap562d.vNzs/lib/node_modules/semver" } },
+      { from: { name: "yallist", version: "4.0.0", path: "/private/tmp/cap562d.vNzs/lib/node_modules/semver/node_modules/yallist" }, to: { name: "yallist", version: "4.0.0", path: "/private/tmp/cap562d.vNzs/lib/node_modules/semver/node_modules/yallist" } },
+      { from: { name: "lru-cache", version: "6.0.0", path: "/private/tmp/cap562d.vNzs/lib/node_modules/semver/node_modules/lru-cache" }, to: { name: "lru-cache", version: "6.0.0", path: "/private/tmp/cap562d.vNzs/lib/node_modules/semver/node_modules/lru-cache" } },
+    ],
+  });
+  const withSemver = async (over: Parameters<typeof host>[0]) => {
+    const h = host({ outdated: [JSON.stringify({ semver: { current: "7.2.3", latest: "7.5.4" } }), "{}"], oldDeps: "", ...over });
+    const exec: Exec = async (argv, ...rest) => (argv[5] === "bundleDependencies" ? { rc: 0, out: "", err: "" } : argv.includes("--dry-run") ? { rc: 0, out: REAL_PRESENT, err: "" } : h.exec(argv, ...rest));
+    const seen: string[] = [];
+    const q = opts({ newDep: async (n, v) => (seen.push(`${n}@${v}`), { kind: "scannable", version: v, files: 1, paths: ["package.json"] }) });
+    return { res: await npmSection(exec, scripted([APPROVE]).r, q.o), seen };
+  };
+  test("a dependency already in the tree that the parent now declares is read at the version npm keeps (real dry-run: a change with the same version)", async () => {
+    const r = await withSemver({ deps: JSON.stringify({ dependencies: { "lru-cache": "^6.0.0" } }), landedDeps: { "lru-cache": "6.0.0" } });
+    expect(r.seen).toEqual(["lru-cache@6.0.0"]);
+    expect(r.res.status).toBe("upgraded: semver");
+  });
+  test("one that moved from a peer dependency to a dependency is read like any other addition", async () => {
+    const r = await withSemver({ deps: JSON.stringify({ dependencies: { yallist: "^4.0.0" } }), oldPeers: JSON.stringify({ yallist: "^4.0.0" }), landedDeps: { yallist: "4.0.0" } });
+    expect(r.seen).toEqual(["yallist@4.0.0"]);
+    expect(r.res.status).toBe("upgraded: semver");
+  });
+  test("a let-through dependency is checked after the install like a read one: a different version landing is flagged", async () => {
+    const r = await ageRun(BINARY, PUBLISHED + 9 * DAY, 7, { out: YALLIST_TIME }, { deps: YALLIST.deps, landedDeps: { yallist: "4.0.1" } });
+    expect(r.res.status).toMatch(/FLAGGED — tool installed yallist 4\.0\.1, read 4\.0\.0/);
+  });
+  test("a too-large dependency waits out the same days", async () => {
+    const big = async (_n: string, v: string) => ({ kind: "unscannable" as const, version: v, why: "yallist@4.0.0 is too large to read (the tarball is 30000000 bytes, over the 20000000 cap)" });
+    expect((await ageRun(big, PUBLISHED + DAY, 7)).res.status).toMatch(/FLAGGED.*too large to read.*held until 2019-10-07/);
+    expect((await ageRun(big, PUBLISHED + 9 * DAY, 7)).res.status).toBe("upgraded: tool");
   });
 });
