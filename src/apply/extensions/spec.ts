@@ -113,7 +113,7 @@ export function installHookHold(old: Map<string, TreeEntry>, now: Map<string, Tr
     if (!scripts || typeof scripts !== "object") continue;
     for (const k of hooks) {
       const body = (scripts as Record<string, unknown>)[k];
-      if (typeof body === "string") return `new or changed install script: ${path} ${k}: ${body.slice(0, 200)}`;
+      if (typeof body === "string") return `new or changed install script: ${path} ${k}: ${partText(body)}`; // a part of a digest row: no "; ", no newline
     }
   }
   return undefined;

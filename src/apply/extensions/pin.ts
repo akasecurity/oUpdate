@@ -293,7 +293,7 @@ export function pinAdapter(cfg: PiPinConfig, o: { npm: string; registry: string;
       for (const pin of cfg.pins.filter((x) => expand(x.file) === root)) {
         const v = dotGet(j, pin.key);
         const m = typeof v === "string" ? PIN.exec(v) : null;
-        if (linked) items.push({ id: pin.key, version: "", installPath: root, pin, bad: `${pin.key} unknown (${basename(root)} is a symlink, so it is never rewritten; name the file it points to)` });
+        if (linked) items.push({ id: pin.key, version: "", installPath: root, pin, bad: `${pin.key} unknown (${basename(root)} is a symlink, so it is never rewritten, name the file it points to)` });
         else if (!canonical) items.push({ id: pin.key, version: "", installPath: root, pin, bad: `${pin.key} unknown (${basename(root)} is not two-space JSON with a trailing newline, so it is never rewritten)` });
         else if (m && NAME_OK.test(m[1]!) && (!pin.name || pin.name === m[1])) items.push({ id: m[1]!, version: m[2]!, installPath: root, pin });
         else items.push({ id: pin.key, version: "", installPath: root, pin, bad: `${pin.key} unknown (value is not ${nameWant(pin)})` });
