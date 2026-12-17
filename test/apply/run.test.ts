@@ -1035,6 +1035,15 @@ describe("the run: failures, timeouts and the summary", () => {
     expect(r.brew).not.toContain("version:");
   });
 
+  test("an update that adds a dependency has it read through the npm view (the run wires the reader)", async () => {
+    // Fails on: the newDep option in run-steps.ts: the added dependency was only shown, never read.
+    const r = await run({ npmOutdated: JSON.stringify({ tool: { current: "1.0.0", latest: "9.9.9" } }), npmNewDeps: JSON.stringify({ dependencies: { fresh: "^1.0.0" } }) });
+    expect(r.calls).toContain("npm install -g --dry-run --json --ignore-scripts -- tool@9.9.9");
+    expect(r.calls).toContain("npm view --json -- fresh@1.2.0 version dist.tarball dist.integrity");
+    expect(r.npm).toMatch(/FLAGGED.*added dependency fresh@1\.2\.0/);
+    expect(r.calls.some((c) => c.startsWith("npm install") && !c.includes("--dry-run"))).toBe(false);
+  });
+
   test("a timeout marks the brew phase failed and the run goes on: later steps, npm, summary, rc 1", async () => {
     const r = await run({ ...BREW, formulas: "good-a", timeout: ["brew upgrade good-a"] });
     expect(r.brew).toMatch(/^ {2}brew: FAILED: good-a; /);

@@ -8,7 +8,7 @@ import { parsePrevSummary } from "../../src/host/prev-log.ts";
 const APPROVE = "APPROVE\nno attack indicators found";
 const OUTDATED = JSON.stringify({ tool: { current: "1.0.0", wanted: "1.1.0", latest: "1.1.0" }, "@scope/b": { current: "2.0.0", latest: "3.0.0" } });
 
-function host(o: { outdated?: string[]; outdatedRc?: number; scripts?: string; oldScripts?: string; tarball?: string; updateRc?: Record<string, number>; installs?: Record<string, string>; deps?: string; oldDeps?: string; depsRc?: number; peers?: string; oldPeers?: string; peersRc?: number } = {}) {
+function host(o: { outdated?: string[]; outdatedRc?: number; scripts?: string; oldScripts?: string; tarball?: string; updateRc?: Record<string, number>; installs?: Record<string, string>; deps?: string; oldDeps?: string; depsRc?: number; peers?: string; oldPeers?: string; peersRc?: number; landedDeps?: Record<string, string>; lsAllRc?: number } = {}) {
   const installed = new Map<string, string>();
   const calls: string[] = [];
   const outdated = [...(o.outdated ?? [OUTDATED, "{}"])];
@@ -20,10 +20,10 @@ function host(o: { outdated?: string[]; outdatedRc?: number; scripts?: string; o
       return { rc: o.outdatedRc ?? (out === "{}" ? 0 : 1), out, err: "" };
     }
     // The installed versions in OUTDATED are 1.0.0 and 2.0.0; their scripts default to the new ones (no hook change).
-    if (argv[1] === "view" && argv[3] === "scripts") return { rc: 0, out: (/@(1|2)\.0\.0$/.test(argv[2]!) ? o.oldScripts ?? o.scripts : o.scripts) ?? "", err: "" };
+    if (argv[1] === "view" && argv[3] === "scripts") return { rc: 0, out: (/@(1|2)\.0\.0$|@7\.2\.3$/.test(argv[2]!) ? o.oldScripts ?? o.scripts : o.scripts) ?? "", err: "" };
     // The registry answers `dependencies optionalDependencies --json` as one object, or nothing when both are empty.
-    if (argv[1] === "view" && argv[3] === "dependencies") return { rc: o.depsRc ?? 0, out: (/@(1|2)\.0\.0$/.test(argv[2]!) ? o.oldDeps ?? o.deps : o.deps) ?? "", err: "" };
-    if (argv[1] === "view" && argv[3] === "peerDependencies") return { rc: o.peersRc ?? 0, out: (/@(1|2)\.0\.0$/.test(argv[2]!) ? o.oldPeers ?? o.peers : o.peers) ?? "", err: "" };
+    if (argv[1] === "view" && argv[3] === "dependencies") return { rc: o.depsRc ?? 0, out: (/@(1|2)\.0\.0$|@7\.2\.3$/.test(argv[2]!) ? o.oldDeps ?? o.deps : o.deps) ?? "", err: "" };
+    if (argv[1] === "view" && argv[3] === "peerDependencies") return { rc: o.peersRc ?? 0, out: (/@(1|2)\.0\.0$|@7\.2\.3$/.test(argv[2]!) ? o.oldPeers ?? o.peers : o.peers) ?? "", err: "" };
     if (argv[1] === "view" && argv[3] === "dist.tarball") return { rc: 0, out: o.tarball ?? `https://registry.npmjs.org/${argv[2]!.replace(/@[^@]*$/, "")}/-/x.tgz\n`, err: "" };
     if (argv[1] === "install") {
       const spec = argv[3]!;
@@ -32,6 +32,12 @@ function host(o: { outdated?: string[]; outdatedRc?: number; scripts?: string; o
       const rc = o.updateRc?.[name] ?? 0;
       if (rc === 0) installed.set(name, o.installs?.[name] ?? ver);
       return { rc, out: "", err: "" };
+    }
+    if (argv[1] === "ls" && argv.includes("--all")) {
+      const nested = Object.fromEntries(Object.entries(o.landedDeps ?? {}).map(([n, v]) => [n, { version: v }]));
+      // As npm 12.2.3 does: given a package name (after --), it prints that package without its dependencies.
+      const filtered = argv.includes("--");
+      return { rc: o.lsAllRc ?? 0, out: JSON.stringify({ dependencies: Object.fromEntries([...installed].filter(([n]) => !filtered || n === argv.at(-1)).map(([n, v]) => [n, filtered ? { version: v } : { version: v, dependencies: nested }])) }), err: "" };
     }
     if (argv[1] === "ls") {
       const v = installed.get(argv.at(-1)!);
@@ -335,5 +341,161 @@ describe("npmSection", () => {
     expect(s.status).toBe("dry-run OK");
     expect(h.calls.some((c) => c.startsWith("npm install") || c.startsWith("npm update"))).toBe(false);
     expect(tracked).toEqual([]);
+  });
+});
+
+describe("npmSection: npm 12 wraps a single-version answer in a one-element array", () => {
+  test("scripts printed as [ {...} ] are read: a new install hook still holds, no hook goes on", async () => {
+    const plain = host({ scripts: JSON.stringify([{ test: "tap" }]), oldScripts: JSON.stringify([{ test: "tap" }]) });
+    const a = await npmSection(plain.exec, scripted([APPROVE]).r, opts().o);
+    expect(a.status).not.toMatch(/FLAGGED|ERROR/);
+    const hook = host({ scripts: JSON.stringify([{ postinstall: "node x.js" }]), oldScripts: JSON.stringify([{ test: "tap" }]) });
+    const b = await npmSection(hook.exec, scripted([APPROVE]).r, opts().o);
+    expect(b.status).toMatch(/FLAGGED.*postinstall/);
+  });
+});
+
+describe("npmSection: an added dependency is read", () => {
+  const ADDED = JSON.stringify({ dependencies: { fresh: "^1.0.0" } });
+  // What `npm install -g --dry-run --json -- tool@1.1.0` prints: the entries npm would add, each with its path.
+  const DRY = (...e: [string, string, string?][]) => JSON.stringify({ add: e.map(([name, version, path]) => ({ name, version, path: path ?? `/g/lib/node_modules/tool/node_modules/${name}` })), change: [] });
+  const run = async (newDep: NpmOptions["newDep"], over: Parameters<typeof host>[0] = {}, bundled = "", dry: { out?: string; rc?: number } = {}) => {
+    const h = host({ outdated: [JSON.stringify({ tool: { current: "1.0.0", latest: "1.1.0" } }), "{}"], ...over, deps: over.deps ?? ADDED, oldDeps: over.oldDeps ?? "" });
+    const drys: string[] = [];
+    const exec: Exec = async (argv, ...rest) => (argv[5] === "bundleDependencies" ? { rc: 0, out: bundled, err: "" } : argv.includes("--dry-run") ? (drys.push(argv.join(" ")), { rc: dry.rc ?? 0, out: dry.out ?? DRY(["fresh", "1.2.0"]), err: "" }) : h.exec(argv, ...rest));
+    const q = opts({ newDep });
+    const seen: string[] = [];
+    const reviewer = scripted([APPROVE]);
+    const res = await npmSection(exec, reviewer.r, { ...q.o, newDep: newDep && (async (n, r) => (seen.push(`${n}@${r}`), newDep(n, r))) });
+    return { res, seen, drys, notices: q.notices, calls: h.calls, prompts: reviewer.prompts };
+  };
+  // Captured from npm 12.2.3 (`npm install -g --prefix <throwaway> --dry-run --json --ignore-scripts -- semver@7.5.4` with semver 7.2.3 installed).
+  const REAL_DRY = `{
+  "add": [
+    { "name": "yallist", "version": "4.0.0", "path": "/private/tmp/cap562.tqJ5/lib/node_modules/semver/node_modules/yallist" },
+    { "name": "lru-cache", "version": "6.0.0", "path": "/private/tmp/cap562.tqJ5/lib/node_modules/semver/node_modules/lru-cache" }
+  ],
+  "added": 2,
+  "audited": 0,
+  "change": [
+    {
+      "from": { "name": "semver", "version": "7.2.3", "path": "/private/tmp/cap562.tqJ5/lib/node_modules/semver" },
+      "to": { "name": "semver", "version": "7.5.4", "path": "/private/tmp/cap562.tqJ5/lib/node_modules/semver" }
+    }
+  ],
+  "changed": 1,
+  "funding": 0,
+  "remove": [],
+  "removed": 0
+}`;
+  const readOk = async (n: string, v: string) => ({ kind: "scannable" as const, version: v, files: 1, paths: ["package.json"] });
+  test("npm's real dry-run output (a change as {from, to}, the parent among the entries) is read, and the landed tree is read back whole", async () => {
+    const h = host({ outdated: [JSON.stringify({ semver: { current: "7.2.3", latest: "7.5.4" } }), "{}"], deps: JSON.stringify([{ "lru-cache": "^6.0.0" }]), oldDeps: "", landedDeps: { "lru-cache": "6.0.0" } });
+    const exec: Exec = async (argv, ...rest) => (argv[5] === "bundleDependencies" ? { rc: 0, out: "", err: "" } : argv.includes("--dry-run") ? { rc: 0, out: REAL_DRY, err: "" } : h.exec(argv, ...rest));
+    const seen: string[] = [];
+    const q = opts({ newDep: async (n, v) => (seen.push(`${n}@${v}`), readOk(n, v)) });
+    const res = await npmSection(exec, scripted([APPROVE]).r, q.o);
+    expect(seen).toEqual(["lru-cache@6.0.0"]);
+    expect(res.status).toBe("upgraded: semver");
+  });
+  test("a git, github, URL, file, alias or tag spec is not read as the registry package of that name: it holds", async () => {
+    for (const spec of ["github:attacker/lodash", "git+https://x.example/a.git#" + "a".repeat(40), "https://x.example/a.tgz", "file:../a", "npm:evil@1.0.0", "link:../a", "workspace:*", "latest", "attacker/lodash"]) {
+      const r = await run(readOk, { deps: JSON.stringify({ dependencies: { fresh: spec } }), landedDeps: { fresh: "1.2.0" } });
+      expect(r.seen).toEqual([]);
+      expect(r.drys).toEqual([]);
+      expect(r.res.status).toMatch(/FLAGGED.*added dependency fresh is ".*", not a plain registry version range/);
+      expect(r.calls.some((c) => c.startsWith("npm install") && !c.includes("--dry-run"))).toBe(false);
+    }
+  });
+  test("a plain range is read as before", async () => {
+    for (const spec of ["^1.0.0", ">=1 <2", "1.x || 2.x", "*", "1.2.3 - 1.3.0"]) {
+      const r = await run(readOk, { deps: JSON.stringify({ dependencies: { fresh: spec } }), landedDeps: { fresh: "1.2.0" } });
+      expect(r.seen).toEqual(["fresh@1.2.0"]);
+    }
+  });
+  test("the read-back asks for the whole tree: given a package name npm drops its dependencies", async () => {
+    const r = await run(readOk, { landedDeps: { fresh: "1.2.0" } });
+    expect(r.calls.filter((c) => c.startsWith("npm ls") && c.includes("--all"))).toEqual(["npm ls -g --all --json"]);
+  });
+  test("a scannable one is read and shown to the reviewer; the update goes on", async () => {
+    const { res, seen, prompts } = await run(async () => ({ kind: "scannable", version: "1.2.0", files: 3, paths: ["a.js", "b.js", "package.json"] }), { landedDeps: { fresh: "1.2.0" } });
+    expect(seen).toEqual(["fresh@1.2.0"]);
+    expect(res.status).not.toMatch(/FLAGGED|ERROR/);
+    expect(prompts.join("\n")).toContain("read fresh@1.2.0: 3 files, none with a NUL byte, no install script; files: a.js, b.js, package.json");
+  });
+  test("the dependency that lands is the one that was read: a different version, or an unreadable tree, is flagged", async () => {
+    const read = async () => ({ kind: "scannable" as const, version: "1.2.0", files: 1, paths: ["package.json"] });
+    const ok = await run(read, { landedDeps: { fresh: "1.2.0" } });
+    expect(ok.res.status).toBe("upgraded: tool");
+    const moved = await run(read, { landedDeps: { fresh: "1.3.0" } });
+    expect(moved.res.status).toMatch(/FLAGGED — tool installed fresh 1\.3\.0, read 1\.2\.0/);
+    const gone = await run(read, { landedDeps: {} });
+    expect(gone.res.status).toMatch(/FLAGGED — tool installed fresh unknown, read 1\.2\.0/);
+    const bad = await run(read, { lsAllRc: 2 });
+    expect(bad.res.status).toMatch(/FLAGGED — tool installed fresh unknown/);
+    expect(moved.notices.join("\n")).toContain("fresh 1.3.0");
+  });
+  test("a package that read no added dependency is not asked for its tree", async () => {
+    const r = await run(async () => ({ kind: "scannable", version: "1", files: 1, paths: ["package.json"] }), { deps: "", oldDeps: "" });
+    expect(r.calls.some((c) => c.includes("--all"))).toBe(false);
+  });
+  test("the version read is the one npm's own dry-run resolves, whatever the range says", async () => {
+    const r = await run(async (n, v) => ({ kind: "scannable", version: v, files: 1, paths: ["package.json"] }), { landedDeps: { fresh: "1.2.0" } }, "", { out: DRY(["fresh", "1.2.0"], ["other", "9.0.0"]) });
+    expect(r.seen).toEqual(["fresh@1.2.0"]);
+    expect(r.drys).toEqual(["npm install -g --dry-run --json --ignore-scripts -- tool@1.1.0"]);
+  });
+  test("a dry-run that cannot be read, that does not list the dependency, that lists it elsewhere or twice holds the batch unread", async () => {
+    for (const dry of [{ rc: 1 }, { out: "nope" }, { out: "{}" }, { out: JSON.stringify({ add: "x" }) }, { out: JSON.stringify({ add: [{ name: "fresh" }] }) }, { out: DRY(["fresh", "1.2.0", "/g/lib/node_modules/fresh"]) }, { out: DRY(["other", "1.0.0"]) }, { out: JSON.stringify({ add: [{ name: "fresh", version: "1.0.0", path: "/g/lib/node_modules/tool/node_modules/fresh" }], change: [{ from: { name: "fresh", version: "1.0.5", path: "/g/lib/node_modules/tool/node_modules/fresh" }, to: { name: "fresh", version: "1.1.0", path: "/g/lib/node_modules/tool/node_modules/fresh" } }] }) }]) {
+      const r = await run(async () => ({ kind: "scannable", version: "1.2.0", files: 1, paths: ["package.json"] }), { landedDeps: { fresh: "1.2.0" } }, "", dry);
+      expect(r.res.status).toMatch(/FLAGGED.*could not read/);
+      expect(r.seen).toEqual([]);
+      expect(r.calls.some((c) => c.startsWith("npm install") && !c.includes("--dry-run"))).toBe(false);
+    }
+  });
+  test("a change entry under the parent counts as the answer", async () => {
+    const r = await run(async () => ({ kind: "scannable", version: "1.2.0", files: 1, paths: ["package.json"] }), { landedDeps: { fresh: "1.2.0" } }, "", { out: JSON.stringify({ add: [], change: [{ from: { name: "fresh", version: "1.0.0", path: "/g/lib/node_modules/tool/node_modules/fresh" }, to: { name: "fresh", version: "1.2.0", path: "/g/lib/node_modules/tool/node_modules/fresh" } }] }) });
+    expect(r.seen).toEqual(["fresh@1.2.0"]);
+  });
+  test("with every added dependency bundled, no dry-run is asked for", async () => {
+    const r = await run(async () => ({ kind: "unscannable", version: "1", why: "x" }), {}, JSON.stringify(["fresh"]));
+    expect(r.drys).toEqual([]);
+  });
+  test("an unscannable one holds the batch, with its reason", async () => {
+    const { res, calls } = await run(async () => ({ kind: "unscannable", version: "1.2.0", why: "fresh@^1.0.0 carries a binary" }));
+    expect(res.status).toMatch(/FLAGGED.*added dependency the reviewer cannot read.*carries a binary/);
+    expect(calls.some((c) => c.startsWith("npm install") && !c.includes("--dry-run"))).toBe(false);
+  });
+  test("an unread one holds the batch as not reviewed", async () => {
+    const { res, calls } = await run(async () => ({ kind: "unread", why: "fresh@^1.0.0: download 404" }));
+    expect(res.status).toMatch(/FLAGGED.*could not read.*added dependency.*download 404/);
+    expect(calls.some((c) => c.startsWith("npm install") && !c.includes("--dry-run"))).toBe(false);
+  });
+  test("a raised or unchanged dependency is not read", async () => {
+    const { seen } = await run(async () => ({ kind: "unscannable", version: "1", why: "x" }), { deps: JSON.stringify({ dependencies: { fresh: "^2.0.0" } }), oldDeps: JSON.stringify({ dependencies: { fresh: "^1.0.0" } }) });
+    expect(seen).toEqual([]);
+  });
+  test("an added optional dependency is read; one moved from dependencies to optional is not new", async () => {
+    const a = await run(async () => ({ kind: "scannable", version: "1", files: 1, paths: ["package.json"] }), { deps: JSON.stringify({ optionalDependencies: { fresh: "^1.0.0" } }), landedDeps: { fresh: "1" } });
+    expect(a.seen).toEqual(["fresh@1.2.0"]);
+    const b = await run(async () => ({ kind: "scannable", version: "1", files: 1, paths: ["package.json"] }), { deps: JSON.stringify({ optionalDependencies: { fresh: "^1.0.0" } }), oldDeps: JSON.stringify({ dependencies: { fresh: "^1.0.0" } }) });
+    expect(b.seen).toEqual([]);
+  });
+  test("one moved from optional to dependencies is not new either", async () => {
+    const { seen } = await run(async () => ({ kind: "scannable", version: "1", files: 1, paths: ["package.json"] }), { deps: JSON.stringify({ dependencies: { fresh: "^1.0.0" } }), oldDeps: JSON.stringify({ optionalDependencies: { fresh: "^1.0.0" } }) });
+    expect(seen).toEqual([]);
+  });
+  test("a bundled dependency ships in the parent's tarball: not fetched", async () => {
+    const { seen } = await run(async () => ({ kind: "unscannable", version: "1", why: "x" }), {}, JSON.stringify(["fresh"]));
+    expect(seen).toEqual([]);
+  });
+  test("an unreadable bundle list holds", async () => {
+    const { res, seen } = await run(async () => ({ kind: "scannable", version: "1", files: 1, paths: ["package.json"] }), {}, "{nope");
+    expect(res.status).toMatch(/FLAGGED.*bundleDependencies/);
+    expect(seen).toEqual([]);
+  });
+  test("without a reader the lane is as before: the addition is only shown", async () => {
+    const { res, seen } = await run(undefined);
+    expect(seen).toEqual([]);
+    expect(res.status).not.toMatch(/FLAGGED|ERROR/);
   });
 });

@@ -13,6 +13,7 @@ import { LOG_ONLY, type Exec } from "./exec.ts";
 import { reviewChunk } from "./verdict.ts";
 import { VERDICT_CONTRACT } from "./formula.ts";
 import { dependencyDowngrades } from "../prepass.ts";
+import { isRegistryRange, type NewDep } from "./npm-newdep.ts";
 
 /** Registry and model text for a notice that is HTML: markup characters are entities, so a hook body or a reason cannot add tags. */
 const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -46,6 +47,8 @@ export interface NpmOptions {
   into?: NpmRun;
   /** Gets the from/to versions of what is outdated, before any review or upgrade (the per-run record). */
   record?: (entries: { manager: "npm" | "bun"; name: string; from: string; to: string }[]) => Promise<void>;
+  /** Reads one dependency an update adds, at the version npm's own resolver chose for the install (npm-newdep.ts readNewDependency): scannable ones go to the reviewer, the rest hold. Absent: added dependencies are only shown. */
+  newDep?: (name: string, version: string) => Promise<NewDep>;
   /** Another manager's globals (bun): its own list, install and installed read; the registry reads and the review stay npm's. */
   globals?: GlobalsBackend;
 }
@@ -113,7 +116,9 @@ const RUN_HOOKS = ["preinstall", "install", "postinstall"];
 /** `npm view … scripts --json` as name → body; "" is no scripts; undefined when it is not that shape. */
 function parseScripts(text: string): Record<string, string> | undefined {
   try {
-    const j: unknown = JSON.parse(text.trim() || "{}");
+    let j: unknown = JSON.parse(text.trim() || "{}");
+    // npm 12 wraps a single-version answer in a one-element array (as for dependencies below).
+    if (Array.isArray(j) && j.length === 1) j = j[0];
     if (!j || typeof j !== "object" || Array.isArray(j)) return undefined;
     return Object.fromEntries(Object.entries(j as Record<string, unknown>).map(([k, v]) => [k, String(v)]));
   } catch {
@@ -165,6 +170,26 @@ function parsePeers(text: string): Record<string, unknown> | undefined {
   }
 }
 
+/** The names `npm view … bundleDependencies bundledDependencies --json` lists (either field, an array of names; `true` is not a list); undefined when it is not that shape. */
+function parseBundled(text: string): string[] | undefined {
+  if (!text.trim()) return [];
+  try {
+    const j = JSON.parse(text) as unknown;
+    if (Array.isArray(j) && j.every((x) => typeof x === "string")) return j as string[];
+    if (!j || typeof j !== "object" || Array.isArray(j)) return undefined;
+    const out: string[] = [];
+    for (const f of ["bundleDependencies", "bundledDependencies"]) {
+      const l = (j as Record<string, unknown>)[f];
+      if (l === undefined) continue;
+      if (!Array.isArray(l) || !l.every((x) => typeof x === "string")) return undefined;
+      out.push(...(l as string[]));
+    }
+    return out;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The two versions as the package.json pair the prepass floor rule reads, so one copy of that rule decides. */
 function depFiles(d: DepBlocks): Map<string, Uint8Array> {
   return new Map([["package/package.json", new TextEncoder().encode(JSON.stringify(d))]]);
@@ -205,6 +230,53 @@ export async function npmInstalled(exec: Exec, npm: string, pkg: string): Promis
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The versions npm itself would install for the parent's dependencies: `npm install -g --dry-run --json --ignore-scripts`
+ * prints each package it would add or change with its path, so the pick (dist-tags, deprecation, engines, prereleases) is
+ * npm's. --ignore-scripts matters: a dry run still fetches a git dependency's manifest, and that runs its prepare script.
+ * Name → version for the entries nested under the parent; undefined when the answer cannot be read.
+ */
+async function resolvedUnder(exec: Exec, npm: string, pkg: string, next: string): Promise<Map<string, string | null> | undefined> {
+  const r = await exec([npm, "install", "-g", "--dry-run", "--json", "--ignore-scripts", "--", `${pkg}@${next}`]);
+  if (r.rc !== 0) return undefined;
+  try {
+    const j = JSON.parse(r.out) as { add?: unknown; change?: unknown };
+    const out = new Map<string, string | null>();
+    for (const list of [j.add, j.change]) {
+      if (list === undefined) continue;
+      if (!Array.isArray(list)) return undefined;
+      // npm prints an addition as {name, version, path} and a change as {from: {...}, to: {...}}: the "to" side is what lands.
+      for (const item of list as { name?: unknown; version?: unknown; path?: unknown; to?: unknown }[]) {
+        const e = (list === j.change ? (item as { to?: unknown } | null)?.to : item) as { name?: unknown; version?: unknown; path?: unknown } | undefined;
+        if (!e || typeof e.name !== "string" || typeof e.version !== "string" || typeof e.path !== "string") return undefined;
+        if (!e.path.endsWith(`/node_modules/${pkg}/node_modules/${e.name}`)) continue;
+        // Two answers for one name are no answer.
+        out.set(e.name, out.has(e.name) && out.get(e.name) !== e.version ? null : e.version);
+      }
+    }
+    return out;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The added dependencies whose installed version is not the one read ("dep 1.1.0, read 1.0.0"); an unreadable tree is all of them. */
+async function depsOff(exec: Exec, npm: string, pkg: string, read: [string, string][]): Promise<string[]> {
+  if (!read.length) return [];
+  // Unfiltered: with a package name npm prints that package without its dependencies.
+  const r = await exec([npm, "ls", "-g", "--all", "--json"]);
+  let tree: Record<string, { version?: unknown; dependencies?: Record<string, { version?: unknown }> }> = {};
+  if (r.rc === 0 || r.rc === 1) {
+    try {
+      tree = (JSON.parse(r.out) as { dependencies?: typeof tree }).dependencies ?? {};
+    } catch {
+      /* unreadable: every one is off */
+    }
+  }
+  const have = tree[pkg]?.dependencies;
+  return read.filter(([n, v]) => have?.[n]?.version !== v).map(([n, v]) => `${n} ${String(have?.[n]?.version ?? "unknown")}, read ${v}`);
 }
 
 export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promise<{ status: string; log: string[] }> {
@@ -273,6 +345,9 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
   const hooks: string[] = [];
   const runs: string[] = [];
   const drops: string[] = [];
+  const newDepHolds: string[] = [];
+  /** Per package, the added dependencies read and the version each was read at: checked against what lands. */
+  const readDeps = new Map<string, [string, string][]>();
   for (const [pkg, v] of outdated) {
     // A failed view is not "no scripts": what could not be read cannot be reviewed.
     const sv = await exec([o.npm, "view", `${pkg}@${v.next}`, "scripts", "--json"]);
@@ -313,6 +388,40 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
       const [b, a] = [{ ...depBefore, peerDependencies: peerBefore }, { ...depAfter, peerDependencies: peerAfter }];
       depLines = depDiff(b, a);
       for (const n of dependencyDowngrades(depFiles(b), depFiles(a))) drops.push(`${pkg}@${v.next} ${n}`);
+      if (o.newDep) {
+        // Added direct dependencies only (a raised or unchanged one is not new code by name); bundled ones ship in the parent's own tarball.
+        const added = new Map<string, string>();
+        for (const f of ["dependencies", "optionalDependencies"] as const) for (const [n, range] of Object.entries(depAfter[f])) if (!Object.hasOwn(depBefore.dependencies, n) && !Object.hasOwn(depBefore.optionalDependencies, n)) added.set(n, String(range));
+        const bundled = new Set<string>();
+        if (added.size) {
+          const bd = await exec([o.npm, "view", "--json", "--", `${pkg}@${v.next}`, "bundleDependencies", "bundledDependencies"]);
+          const names = bd.rc === 0 ? parseBundled(bd.out) : undefined;
+          // Without the list no added dependency is fetched: the batch holds unread already.
+          if (!names) {
+            unread.push(`${pkg}@${v.next} bundleDependencies (${bd.rc === 0 ? "unparseable" : `npm view rc ${bd.rc}`})`);
+            added.clear();
+          } else for (const n of names) bundled.add(n);
+        }
+        // The read is of the registry package of that name: a git, URL, file, alias or tag spec installs something else.
+        for (const [n, range] of added) if (!bundled.has(n) && !isRegistryRange(range)) newDepHolds.push(`${pkg}@${v.next} added dependency ${n} is "${range.slice(0, 120)}", not a plain registry version range: its code is not read`);
+        const need = [...added.keys()].filter((n) => !bundled.has(n) && isRegistryRange(added.get(n)!));
+        const resolved = need.length ? await resolvedUnder(exec, o.npm, pkg, v.next) : new Map<string, string | null>();
+        if (!resolved) unread.push(`${pkg}@${v.next} install dry-run (npm's own resolution of its dependencies) could not be read`);
+        for (const dn2 of resolved ? need : []) {
+          const at = resolved?.get(dn2);
+          if (!at) {
+            unread.push(`${pkg}@${v.next} added dependency ${dn2}: npm's dry-run ${at === null ? "names two versions" : "does not list it"}`);
+            continue;
+          }
+          const nd = await o.newDep(dn2, at);
+          if (nd.kind === "scannable") {
+            depLines.push(`  read ${dn2}@${nd.version}: ${nd.files} files, none with a NUL byte, no install script; files: ${nd.paths.slice(0, 40).join(", ")}${nd.paths.length > 40 ? ` (+${nd.paths.length - 40} more)` : ""}`);
+            readDeps.set(pkg, [...(readDeps.get(pkg) ?? []), [dn2, nd.version]]);
+          }
+          else if (nd.kind === "unscannable") newDepHolds.push(`${pkg}@${v.next} added ${nd.why}`);
+          else unread.push(`${pkg}@${v.next} added dependency ${nd.why}`);
+        }
+      }
     }
     const scripts = sv.out.trim() || "(no scripts)";
     const tarball = tv.out.trim().split("\n")[0] || "unknown";
@@ -354,7 +463,7 @@ One-line reason if FLAG. 6 lines max.`;
     await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(reason)}\nPackages: ${esc(names.join(" "))}\nLog: ${o.logFile ?? "-"}`);
     return { status: withFlags(`FLAGGED — ${reason}`), log };
   }
-  const hookHit = [hooks.length ? `new or changed install script: ${hooks.join(", ")}` : "", runs.length ? `install script runs unreviewed package files: ${runs.join(", ")}` : "", drops.length ? `dependency floor dropped or alias retargeted: ${drops.join(", ")}` : ""].filter(Boolean).join("; ");
+  const hookHit = [hooks.length ? `new or changed install script: ${hooks.join(", ")}` : "", runs.length ? `install script runs unreviewed package files: ${runs.join(", ")}` : "", drops.length ? `dependency floor dropped or alias retargeted: ${drops.join(", ")}` : "", newDepHolds.length ? `an added dependency the reviewer cannot read: ${newDepHolds.join(", ")}` : ""].filter(Boolean).join("; ");
   const hard = npmHardHit(details) || hookHit;
   // A monotonic clock, as in reviewUpdate: a wall-clock step must not stretch or cut the budget.
   const deadline = o.reviewBudgetMs ? performance.now() + o.reviewBudgetMs : undefined;
@@ -398,7 +507,18 @@ One-line reason if FLAG. 6 lines max.`;
       run.failed.push(pkg);
       log.push(`${label}: ${what} — FLAGGED`);
       await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(what)}\nLog: ${o.logFile ?? "-"}`);
-    } else run.upgraded.push(pkg);
+    } else {
+      // The dependency read is the one that landed (the registry can move between the read and the install). The bun lane's
+      // tree is not npm's: it has no such read.
+      const moved = g ? [] : await depsOff(exec, o.npm, pkg, readDeps.get(pkg) ?? []);
+      if (moved.length) {
+        const what = `${pkg} installed ${moved.join(", ")}`;
+        off.push(what);
+        run.failed.push(pkg);
+        log.push(`${label}: ${what} — FLAGGED`);
+        await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(what)}\nLog: ${o.logFile ?? "-"}`);
+      } else run.upgraded.push(pkg);
+    }
   }
   if (off.length) status = [status, `FLAGGED — ${off.join(", ")}`].filter(Boolean).join("; ");
   if (!status) status = `upgraded: ${names.join(" ")}`;
