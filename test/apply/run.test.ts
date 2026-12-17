@@ -225,6 +225,117 @@ describe("stuck tracking in the run (port 04)", () => {
     expect(r.text).not.toContain("STUCK");
   });
 
+  describe("OUP-563: a cask definition weaker than the last approved one is held", () => {
+    const REC = "/state.test/cask-approved.json";
+    const HEX = "a".repeat(64);
+    const rec = (o: Record<string, { sha256: string; url: string }>) => JSON.stringify(o);
+    const cask = (def: { sha256?: string; url?: string }, files: Record<string, string> = {}, extra: Partial<HostScript> = {}) =>
+      run({ lsof: [LSOF_NONE], casks: "app", caskTaps: { app: "homebrew/cask" }, verbose: "app (1.0) != 1.1", caskDefs: { app: def }, files, ...extra });
+    const upgraded = (r: Awaited<ReturnType<typeof cask>>) => r.calls.includes("brew upgrade --cask --greedy app");
+    test("a hex sha256 that became :no_check holds the cask: not upgraded, the record keeps the old strength, the reason is named", async () => {
+      // Fails on: the sha256 comparison of the cask change rule (cask-strength.ts): a definition that stopped being checked still landed.
+      const r = await cask({ sha256: "no_check", url: "https://example.test/app.dmg" }, { [REC]: rec({ app: { sha256: "hex", url: "https" } }) });
+      expect(upgraded(r)).toBe(false);
+      expect(r.text).toContain("cask app: sha256 hex -> no_check");
+      expect(JSON.parse(r.files.get(REC)!).app).toEqual({ sha256: "hex", url: "https" });
+      expect(r.brew).toContain("FLAGGED");
+    });
+    test("an https url that became http holds the cask", async () => {
+      // Fails on: the url comparison of the cask change rule (cask-strength.ts): a download that moved off https still landed.
+      const r = await cask({ sha256: HEX, url: "http://example.test/app.dmg" }, { [REC]: rec({ app: { sha256: "hex", url: "https" } }) });
+      expect(upgraded(r)).toBe(false);
+      expect(r.text).toContain("cask app: url https -> http");
+    });
+    test("the same or a stronger definition lands and the record follows it", async () => {
+      // Fails on: the record update after a landing (cask-strength.ts): a strengthened definition kept the old, weaker record.
+      const r = await cask({ sha256: HEX, url: "https://example.test/app.dmg" }, { [REC]: rec({ app: { sha256: "no_check", url: "http" } }) });
+      expect(upgraded(r)).toBe(true);
+      expect(JSON.parse(r.files.get(REC)!).app).toEqual({ sha256: "hex", url: "https" });
+    });
+    test.each([
+      ["a strong", { sha256: HEX, url: "https://example.test/app.dmg" }, { sha256: "hex", url: "https" }],
+      ["an already weak", { sha256: "no_check", url: "http://example.test/app.dmg" }, { sha256: "no_check", url: "http" }],
+    ])("first sight of %s cask records it and does not hold: there is nothing to be weaker than", async (_n, def, want) => {
+      // Fails on: the first-sight branch (cask-strength.ts): a cask with no record was held or went unrecorded.
+      const r = await cask(def);
+      expect(upgraded(r)).toBe(true);
+      expect(JSON.parse(r.files.get(REC)!).app).toEqual(want);
+      expect(r.text).toContain("cask app: first seen, recorded");
+    });
+    test.each([
+      ["unreadable", { failRead: [REC], files: { [REC]: "{}" } }],
+      ["not JSON", { files: { [REC]: "{not json" } }],
+      ["not an object of {sha256, url}", { files: { [REC]: JSON.stringify({ app: { sha256: 1, url: "https" } }) } }],
+      ["a list", { files: { [REC]: "[]" } }],
+    ])("a record that is %s holds every pending cask and is never overwritten", async (_n, extra) => {
+      // Fails on: the fail-closed read of the record (cask-strength.ts): an unreadable record was read as empty and overwritten.
+      const files = (extra as { files: Record<string, string> }).files;
+      const r = await cask({ sha256: HEX, url: "https://example.test/app.dmg" }, files, extra as Partial<HostScript>);
+      expect(upgraded(r)).toBe(false);
+      expect(r.text).toContain("cask approved record");
+      expect(r.files.get(REC)).toBe(files[REC]);
+    });
+    test("a definition brew did not print holds a cask that has a record, and a cask with no record lands as before", async () => {
+      // Fails on: the unknown-definition branch (cask-strength.ts): a cask whose strength could not be read passed a comparison it could not make.
+      const held = await cask({}, { [REC]: rec({ app: { sha256: "hex", url: "https" } }) });
+      expect(upgraded(held)).toBe(false);
+      const free = await cask({});
+      expect(upgraded(free)).toBe(true);
+      expect(free.files.has(REC)).toBe(false);
+    });
+    test("a held cask does not hold another: the other lands and is recorded", async () => {
+      // Fails on: the per-cask hold (run-brew.ts): one weak cask stopped the whole cask phase.
+      const r = await run({ lsof: [LSOF_NONE], casks: "app other", caskTaps: { app: "homebrew/cask", other: "homebrew/cask" }, verbose: "app (1.0) != 1.1\nother (1.0) != 1.1", caskDefs: { app: { sha256: "no_check", url: "https://e.test/a" }, other: { sha256: HEX, url: "https://e.test/o" } }, files: { [REC]: rec({ app: { sha256: "hex", url: "https" } }) } });
+      expect(r.calls).not.toContain("brew upgrade --cask --greedy app");
+      expect(r.calls.some((c) => c.startsWith("brew upgrade --cask --greedy") && c.endsWith("other"))).toBe(true);
+      expect(JSON.parse(r.files.get(REC)!).other).toEqual({ sha256: "hex", url: "https" });
+      expect(JSON.parse(r.files.get(REC)!).app).toEqual({ sha256: "hex", url: "https" });
+    });
+    describe("installed casks that are not outdated are seeded, so the first update of a cask is compared too", () => {
+      const strong = { sha256: HEX, url: "https://e.test/a" };
+      const seedRun = (installed: Record<string, { tap: string; sha256?: string; url?: string }>, files: Record<string, string> = {}, o: { dryRun?: boolean } = {}, extra: Partial<HostScript> = {}) =>
+        run({ lsof: [LSOF_NONE], casks: "", installedCasks: installed, files, ...extra }, o);
+      test("a cask seeded in one run and outdated with a weaker definition in the next is held", async () => {
+        // Fails on: the seed of installed casks (cask-strength.ts, run-brew.ts): the first update of a cask read as a first sight and landed unchecked.
+        const one = await seedRun({ app: { tap: "homebrew/cask", ...strong } });
+        expect(JSON.parse(one.files.get(REC)!).app).toEqual({ sha256: "hex", url: "https" });
+        const two = await cask({ sha256: "no_check", url: "https://e.test/a" }, Object.fromEntries(one.files));
+        expect(upgraded(two)).toBe(false);
+        expect(two.text).toContain("cask app: sha256 hex -> no_check");
+      });
+      test("seeding never moves an existing record: a stronger record stays, and only an official-tap cask is seeded", async () => {
+        // Fails on: the seed guard on an existing record or on the tap (cask-strength.ts, run-brew.ts): a weak definition lowered the record, or a third-party cask was recorded.
+        const r = await seedRun({ app: { tap: "homebrew/cask", sha256: "no_check", url: "https://e.test/a" }, other: { tap: "example/tf", ...strong }, fresh: { tap: "homebrew/cask", ...strong } }, { [REC]: rec({ app: { sha256: "hex", url: "https" } }) });
+        const got = JSON.parse(r.files.get(REC)!);
+        expect(got.app).toEqual({ sha256: "hex", url: "https" });
+        expect(got.fresh).toEqual({ sha256: "hex", url: "https" });
+        expect(got.other).toBeUndefined();
+      });
+      test("an outdated cask with no seed still records at first sight", async () => {
+        // Fails on: the first-sight branch when seeds exist (cask-strength.ts): an installed-and-outdated cask was seeded as weak or skipped.
+        const r = await cask({ sha256: "no_check", url: "https://e.test/a" }, {}, { installedCasks: { app: { tap: "homebrew/cask", sha256: "no_check", url: "https://e.test/a", outdated: true } } });
+        expect(upgraded(r)).toBe(true);
+        expect(JSON.parse(r.files.get(REC)!).app).toEqual({ sha256: "no_check", url: "https" });
+      });
+      test("a dry run seeds nothing and says it would record; a bad record is not seeded over", async () => {
+        // Fails on: the dry-run and fail-closed guards of the seed (cask-strength.ts, run-brew.ts): a dry run or an unreadable record was written.
+        const dry = await seedRun({ app: { tap: "homebrew/cask", ...strong } }, {}, { dryRun: true });
+        expect(dry.writes.filter((w) => w === REC)).toEqual([]);
+        expect(dry.text).toContain("would record");
+        expect(dry.text).not.toContain("recorded");
+        const bad = await seedRun({ app: { tap: "homebrew/cask", ...strong } }, { [REC]: "{not json" });
+        expect(bad.files.get(REC)).toBe("{not json");
+      });
+    });
+    test("a dry run says it would hold and writes nothing", async () => {
+      // Fails on: the dry-run guard on the record write (cask-strength.ts): a dry run recorded a strength.
+      const r = await run({ lsof: [LSOF_NONE], casks: "app fresh", caskTaps: { app: "homebrew/cask", fresh: "homebrew/cask" }, verbose: "app (1.0) != 1.1\nfresh (1.0) != 1.1", caskDefs: { app: { sha256: "no_check", url: "https://e.test/a" }, fresh: { sha256: HEX, url: "https://e.test/f" } }, files: { [REC]: rec({ app: { sha256: "hex", url: "https" } }) } }, { dryRun: true });
+      expect(r.text).toContain("cask app: sha256 hex -> no_check");
+      expect(r.text).toContain("cask fresh: first seen, would record");
+      expect(r.writes.filter((w) => w === REC)).toEqual([]);
+    });
+  });
+
   describe("heldByDesign matches the exact name brew prints", () => {
     const go = (names: string, entries: string[], seed: string) =>
       run({ formulas: names, verbose: names.split(" ").map((n) => `${n} (1.0) < 1.1`).join("\n"), formulaTaps: Object.fromEntries(names.split(" ").map((n) => [n, "homebrew/core"])), upgradeRc: Object.fromEntries(names.split(" ").map((n) => [n, 1])), files: { [STATE]: seed } }, { cfg: { heldByDesign: entries, stuckAfter: 3 } });

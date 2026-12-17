@@ -3,6 +3,7 @@
 
 import { keptPath, loadKept, saveKept } from "./kept-kegs.ts";
 import { atCaskVersion, BUNDLE_MARK, prefixedCasks, prefixedCompare } from "./cask-prefix.ts";
+import { applyCaskRule, CASK_APPROVED_FILE, readApproved } from "./cask-strength.ts";
 import { checkRecordedRemoved, checkRemovedAfterReinstall } from "./removed-casks.ts";
 import { busyCheck, isTailscaleCask, recordPath, sameVersion, sweepTurn, type Turn } from "./tailscale-sweep.ts";
 import { TAILSCALE } from "./tailscale-verify.ts";
@@ -224,8 +225,17 @@ export async function brewSection(rt: RunCtx) {
   // the review, freshness and stuck tracking treat it like any outdated cask) and is reinstalled, not upgraded (casksSection).
   // A failed read keeps the entries only it finds.
   let prefixedRows = "";
+  // The installed casks as `brew info --installed` prints them, for the cask change rule's seed (cask-strength.ts): name -> tap and definition.
+  const installedDefs = new Map<string, { tap: string; sha256?: unknown; url?: unknown }>();
   if (c.rc === 0) {
     const pi = await x([cfg.brew, "info", "--installed", "--cask", "--json=v2"]);
+    if (pi.rc === 0) try {
+      for (const e of (JSON.parse(pi.out) as { casks?: { token?: unknown; tap?: unknown; sha256?: unknown; url?: unknown }[] }).casks ?? []) {
+        if (typeof e?.token === "string" && e.token && typeof e.tap === "string") installedDefs.set(e.token, { tap: e.tap, sha256: e.sha256, url: e.url });
+      }
+    } catch {
+      // nothing to seed from
+    }
     const pc = pi.rc === 0 ? prefixedCasks(pi.out) : undefined;
     if (!pc) {
       log.push(`  WARNING: brew info --installed --cask failed (rc ${pi.rc}) or printed no readable data — prefixed cask versions not checked`);
@@ -408,7 +418,14 @@ export async function brewSection(rt: RunCtx) {
       const [from = "?", to = "?"] = outdatedVersions(name, l).split("→");
       return [{ kind: m[2] === "<" ? "formula" : "cask", name, from, to } as const];
     }));
+  const seeds = new Map([...installedDefs].filter(([, d]) => tapIn(d.tap, cfg.officialTaps)).map(([k, d]) => [k, d] as const));
   if (!formulas.length && !casks.length) {
+    // Nothing is pending, but the installed casks are still recorded at their current strength (cask-strength.ts): the first update of one is compared with it.
+    if (seeds.size) {
+      const seed = applyCaskRule([], new Map(), await readApproved(fs, cfg.stateDir), { seeds, dryRun });
+      log.push(...seed.log);
+      if (seed.next && !dryRun) await fs.writeFile(join(cfg.stateDir, CASK_APPROVED_FILE), JSON.stringify(seed.next));
+    }
     if (brewOk && !outdatedAll.length && !caskAll.length) rt.fresh.note(["formula", "cask"], []);
     else if (brewOk) {
       // Everything outdated is held or excluded: read the rows for their versions; a failed read notes nothing, so no entry is pruned.
@@ -517,13 +534,17 @@ export async function brewSection(rt: RunCtx) {
   // queried with --cask so a name that is also a formula is not answered about the formula.
   let keptCasks: string[] = [];
   const typeBCasks: string[] = [];
+  const caskDefs = new Map<string, { sha256?: unknown; url?: unknown }>();
   const unknownC: { pkg: string; tap: string }[] = [];
   if (casks.length) {
     const info = await x([cfg.brew, "info", "--json=v2", "--cask", ...casks]);
     const tapOf = new Map<string, string>();
     if (info.rc === 0) try {
-      for (const e of (JSON.parse(info.out) as { casks?: { token?: unknown; tap?: unknown }[] }).casks ?? []) {
-        if (typeof e?.token === "string" && e.token) tapOf.set(e.token, typeof e.tap === "string" && e.tap ? e.tap : "unknown");
+      for (const e of (JSON.parse(info.out) as { casks?: { token?: unknown; tap?: unknown; sha256?: unknown; url?: unknown }[] }).casks ?? []) {
+        if (typeof e?.token === "string" && e.token) {
+          tapOf.set(e.token, typeof e.tap === "string" && e.tap ? e.tap : "unknown");
+          caskDefs.set(e.token, { sha256: e.sha256, url: e.url });
+        }
       }
     } catch {
       // an empty map: every cask below is unresolved
@@ -566,6 +587,24 @@ export async function brewSection(rt: RunCtx) {
       await notify(`⚠️ <b>${host} brew FLAGGED — trusted-tap cask skipped</b>\n${tbNote.slice(2)}\nLog: ${cfg.logFile ?? "-"}`);
     }
     log.push(`brew: awaiting tap approval — skipping [${unknownShown.join(" ")}${tbNote}], continuing with the rest`);
+  }
+
+  // 4b. The cask change rule: an official-tap cask whose new definition checks less than the last approved one is held (cask-strength.ts).
+  if (keptCasks.length || seeds.size) {
+    const rule = applyCaskRule(keptCasks, caskDefs, await readApproved(fs, cfg.stateDir), { seeds, dryRun });
+    log.push(...rule.log);
+    if (rule.held.length) {
+      b.flagged = true;
+      const shownHeld = rule.held.map((h) => `${h.name} (${h.why})`);
+      for (const h of rule.held) {
+        log.push(`  cask ${h.name}: ${h.why}: held, not upgraded`);
+        b.plan.typeAHeld.add(planKey("cask", h.name));
+      }
+      keptCasks = rule.kept;
+      b.unknownNote = [b.unknownNote, `FLAGGED — cask definition weaker than the last approved: ${shownHeld.join("; ")}`].filter(Boolean).join("; ");
+      await notify(`⚠️ <b>${host} cask FLAGGED — definition weaker than the last approved</b>\n${shownHeld.join("\n")}\nHeld; the other casks go on.\nLog: ${cfg.logFile ?? "-"}`);
+    }
+    if (rule.next && !dryRun) await fs.writeFile(join(cfg.stateDir, CASK_APPROVED_FILE), JSON.stringify(rule.next));
   }
 
   // 5. Type A: the deterministic version policy holds only what it names; the rest upgrades.
