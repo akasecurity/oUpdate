@@ -377,4 +377,30 @@ describe("bunStep in a run", () => {
     expect(res.summary).toContain(`  bun:  ERROR — bun globals query failed (${dir}/package.json is missing, while bun pm ls -g lists 1 packages)`);
     expect(res.rc).toBe(1);
   });
+  test("the config's reviewBudgetMs reaches the bun lane's review in a whole run: a reviewer that outlives it is held with its reason and nothing is installed", async () => {
+    // Fails on: reviewBudgetMs dropped from the bunGlobalSection call in bunStep (run-steps.ts): the review ran uncapped and the stalled reviewer was waited for or read as a failure.
+    const dir = "/budget.test/global";
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ "dist-tags": { latest: "1.1.0" } }) });
+    try {
+      const h = fakeHost({
+        formulas: "", casks: "",
+        answers: { "bun pm ls -g": { rc: 0, out: `${dir} node_modules (1 installed)\n└── plain@1.0.0\n` } },
+        files: { [`${dir}/package.json`]: JSON.stringify({ dependencies: { plain: "^1.0.0" } }) },
+      });
+      const caps: (number | undefined)[] = [];
+      const stalled = { name: "stalled", review: async (_p: string, c?: { timeoutMs?: number }) => { caps.push(c?.timeoutMs); await Bun.sleep((c?.timeoutMs ?? 0) + 5); throw new Error("capped"); } };
+      const exec: typeof h.exec = async (argv, o) => {
+        if (argv[1] === "view" && argv[3] === "dist.tarball") return { rc: 0, out: `http://127.0.0.1:${server.port}/plain/-/x.tgz\n`, err: "" };
+        if (argv[1] === "view" && argv[3] === "dist.integrity") return { rc: 0, out: "sha512-good\n", err: "" };
+        return h.exec(argv, o);
+      };
+      const res = await applyHost(testConfig({ bun: "bun", logFile: "/log.test/h.log", npmRegistry: `http://127.0.0.1:${server.port}`, reviewBudgetMs: 60 }), exec, h.fs, { dryRun: false, reviewer: stalled, typeB: fakeTypeB(0).typeB, now: new Date(2026, 9, 22, 7, 0) });
+      expect(res.summary.join("\n")).toContain("bun:  FLAGGED — review time budget (60 ms) spent: manual review");
+      expect(caps).toHaveLength(1);
+      expect(caps[0]).toBeLessThanOrEqual(60);
+      expect(h.calls.filter((c) => c.startsWith("bun add"))).toEqual([]);
+    } finally {
+      await server.stop(true);
+    }
+  }, 8000);
 });
