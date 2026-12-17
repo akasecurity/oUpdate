@@ -13,7 +13,8 @@ import { LOG_ONLY, type Exec } from "./exec.ts";
 import { reviewChunk } from "./verdict.ts";
 import { VERDICT_CONTRACT } from "./formula.ts";
 import { dependencyDowngrades } from "../prepass.ts";
-import { isRegistryRange, type NewDep } from "./npm-newdep.ts";
+import { DEFAULTS } from "./config.ts";
+import { isRegistryRange, publishedAt, type NewDep } from "./npm-newdep.ts";
 
 /** Registry and model text for a notice that is HTML: markup characters are entities, so a hook body or a reason cannot add tags. */
 const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -49,6 +50,12 @@ export interface NpmOptions {
   record?: (entries: { manager: "npm" | "bun"; name: string; from: string; to: string }[]) => Promise<void>;
   /** Reads one dependency an update adds, at the version npm's own resolver chose for the install (npm-newdep.ts readNewDependency): scannable ones go to the reviewer, the rest hold. Absent: added dependencies are only shown. */
   newDep?: (name: string, version: string) => Promise<NewDep>;
+  /** The days an added dependency the reader cannot scan waits after its version was published (apply.npmNewDependencyDays); default 7, 0 is no wait. */
+  newDepDays?: number;
+  /** Set when the config's value was bad and the default is in use: said in the lane's log. */
+  newDepDaysNote?: string;
+  /** The clock for that wait; a test seam. */
+  now?: () => number;
   /** Another manager's globals (bun): its own list, install and installed read; the registry reads and the review stay npm's. */
   globals?: GlobalsBackend;
 }
@@ -285,6 +292,10 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
   const g = o.globals;
   const label = g?.label ?? "npm";
   log.push("", `--- ${label} globals ---`);
+  if (o.newDep) {
+    log.push(`  ${label}: an added dependency that cannot be read waits ${o.newDepDays ?? DEFAULTS.npmNewDependencyDays} days after its version was published (apply.npmNewDependencyDays)`);
+    if (o.newDepDaysNote) log.push(`  ${label}: ${o.newDepDaysNote}`);
+  }
   const send = async (text: string) => {
     try {
       await o.notify(text);
@@ -418,7 +429,21 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
             depLines.push(`  read ${dn2}@${nd.version}: ${nd.files} files, none with a NUL byte, no install script; files: ${nd.paths.slice(0, 40).join(", ")}${nd.paths.length > 40 ? ` (+${nd.paths.length - 40} more)` : ""}`);
             readDeps.set(pkg, [...(readDeps.get(pkg) ?? []), [dn2, nd.version]]);
           }
-          else if (nd.kind === "unscannable") newDepHolds.push(`${pkg}@${v.next} added ${nd.why}`);
+          else if (nd.kind === "unscannable") {
+            // Not read, so it waits: once its version has been out for newDepDays days it goes on to the reviewer's verdict as not read.
+            const days = o.newDepDays ?? DEFAULTS.npmNewDependencyDays;
+            const t = await publishedAt(exec, o.npm, dn2, nd.version);
+            const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+            const held = (why: string) => newDepHolds.push(`${pkg}@${v.next} added ${nd.why}; ${why}`);
+            if (!t.ok) held(`held, there is no publish time to wait on (${t.why})`);
+            else if (t.ms > (o.now ?? Date.now)()) held(`held, its publish time ${new Date(t.ms).toISOString()} is in the future`);
+            else if ((o.now ?? Date.now)() - t.ms < days * 86_400_000) held(`held until ${day(t.ms + days * 86_400_000)} (UTC), ${days} days after it was published ${day(t.ms)}`);
+            else {
+              const at = `${dn2}@${nd.version}`;
+              depLines.push(`  ${at} was not read: ${nd.why.startsWith(at) ? nd.why.slice(at.length).trim() : nd.why}; published ${day(t.ms)}, let through after ${days} days`);
+              readDeps.set(pkg, [...(readDeps.get(pkg) ?? []), [dn2, nd.version]]);
+            }
+          }
           else unread.push(`${pkg}@${v.next} added dependency ${nd.why}`);
         }
       }

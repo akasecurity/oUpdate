@@ -1044,6 +1044,17 @@ describe("the run: failures, timeouts and the summary", () => {
     expect(r.calls.some((c) => c.startsWith("npm install") && !c.includes("--dry-run"))).toBe(false);
   });
 
+  test("the config's npmNewDependencyDays and its note reach the npm and bun lanes' logs", async () => {
+    // Fails on: newDepDays / newDepDaysNote not passed from cfg to the lanes in run-steps.ts: the wait the config sets is not the one the lane uses.
+    const r = await run({ npmOutdated: JSON.stringify({ tool: { current: "1.0.0", latest: "9.9.9" } }), npmNewDeps: JSON.stringify({ dependencies: { fresh: "^1.0.0" } }) }, { cfg: { npmNewDependencyDays: 12, npmNewDependencyDaysNote: "apply.npmNewDependencyDays must be a whole number: using the default 7" } });
+    const text = r.text;
+    expect(text).toContain("npm: an added dependency that cannot be read waits 12 days after its version was published (apply.npmNewDependencyDays)");
+    expect(text).toContain("npm: apply.npmNewDependencyDays must be a whole number: using the default 7");
+    const plain = await run({ npmOutdated: JSON.stringify({ tool: { current: "1.0.0", latest: "9.9.9" } }) });
+    expect(plain.text).toContain("waits 7 days");
+    expect(plain.text).not.toContain("using the default");
+  });
+
   test("a timeout marks the brew phase failed and the run goes on: later steps, npm, summary, rc 1", async () => {
     const r = await run({ ...BREW, formulas: "good-a", timeout: ["brew upgrade good-a"] });
     expect(r.brew).toMatch(/^ {2}brew: FAILED: good-a; /);

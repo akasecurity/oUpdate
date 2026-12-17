@@ -13,7 +13,7 @@ import { downloadIdleMs, downloadTotalMs, fetchIdle } from "../adapters/http.ts"
 import { sriHashes } from "../targets/pins/npm.ts";
 import { benignBinary } from "../benign-binary.ts";
 import { hashedBinary } from "../review.ts";
-import { normalizePaths, readArtifact } from "../artifact.ts";
+import { ArtifactCapError, normalizePaths, readArtifact } from "../artifact.ts";
 import { tarNoteEntries, type FileMap } from "../prepass.ts";
 import type { Exec } from "./exec.ts";
 
@@ -42,6 +42,8 @@ export interface NewDepOptions {
   maxUnpackedBytes?: number;
   /** The entry cap (default NEW_DEP_MAX_ENTRIES); a test seam. */
   maxEntries?: number;
+  /** The listing byte cap (default readArtifact's); a test seam. */
+  maxListBytes?: number;
 }
 
 /** A body read to the end or to `cap` bytes: past the cap it throws, so nothing larger is held in memory. */
@@ -49,7 +51,7 @@ async function readCapped(r: Response, cap: number): Promise<Uint8Array> {
   const len = Number(r.headers.get("content-length") ?? "");
   if (Number.isFinite(len) && len > cap) {
     await r.body?.cancel().catch(() => {});
-    throw new Error(`the tarball is ${len} bytes, over the ${cap} cap`);
+    throw new ArtifactCapError(`the tarball is ${len} bytes, over the ${cap} cap`);
   }
   if (!r.body) throw new Error("the download has no body");
   const chunks: Uint8Array[] = [];
@@ -61,7 +63,7 @@ async function readCapped(r: Response, cap: number): Promise<Uint8Array> {
     got += value.length;
     if (got > cap) {
       await reader.cancel().catch(() => {});
-      throw new Error(`the tarball is over the ${cap} byte cap`);
+      throw new ArtifactCapError(`the tarball is over the ${cap} byte cap`);
     }
     chunks.push(value);
   }
@@ -127,7 +129,7 @@ export async function readNewDependency(exec: Exec, name: string, version: strin
     }
     const file = join(dir, "dep.tgz");
     writeFileSync(file, bytes);
-    const files = normalizePaths(await readArtifact(file, { maxBytes: o.maxUnpackedBytes ?? NEW_DEP_MAX_UNPACKED_BYTES, maxEntries: o.maxEntries ?? NEW_DEP_MAX_ENTRIES }));
+    const files = normalizePaths(await readArtifact(file, { maxBytes: o.maxUnpackedBytes ?? NEW_DEP_MAX_UNPACKED_BYTES, maxEntries: o.maxEntries ?? NEW_DEP_MAX_ENTRIES, ...(o.maxListBytes !== undefined ? { maxListBytes: o.maxListBytes } : {}) }));
     // A NUL byte in any file is code the reviewer cannot read, whatever the file is called (a .json that dlopen loads, wasm
     // under a .js name); only a benign image or font, by its own signature, is exempt.
     const bin = [...files].filter(([p, b]) => !benignBinary(p, b) && (hashedBinary(p, undefined, b) || b.includes(0))).map(([p]) => p);
@@ -159,7 +161,10 @@ export async function readNewDependency(exec: Exec, name: string, version: strin
     }
     return { kind: "scannable", version: view.version, files: files.size, paths: [...files.keys()].sort() };
   } catch (e) {
-    return unread(e instanceof Error ? e.message : String(e));
+    const why = e instanceof Error ? e.message : String(e);
+    // Too big to read is a package this lane cannot scan, not one that could not be fetched: a person decides, or it waits out its age.
+    if (e instanceof ArtifactCapError) return { kind: "unscannable", version: view.version, why: `${spec} is too large to read (${why.replace(/: \S*$/, "").slice(0, 160)})` };
+    return unread(why);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -175,4 +180,32 @@ const COMPARATOR = /^(?:[<>]=?|=|\^|~)?v?(?:\d+|[xX*])(?:\.(?:\d+|[xX*])(?:\.(?:
 export function isRegistryRange(spec: string): boolean {
   const parts = spec.split("||").map((p) => p.trim().replace(/\s+-\s+/g, " ").replace(/([<>=^~]+)\s+/g, "$1"));
   return parts.every((p) => p === "" || p.split(/\s+/).every((t) => COMPARATOR.test(t)));
+}
+
+const REGISTRY_START = Date.parse("2010-01-01T00:00:00Z");
+
+/**
+ * When the registry says one exact version was published: `npm view --json -- <name> time` prints the whole map (a
+ * one-element array on npm 12, the map itself on older npm), keyed by version beside "created" and "modified". No entry
+ * for that version, an unreadable answer or a date that is not a full ISO timestamp is no time (the caller holds).
+ */
+export async function publishedAt(exec: Exec, npm: string, name: string, version: string): Promise<{ ok: true; ms: number } | { ok: false; why: string }> {
+  const r = await exec([npm, "view", "--json", "--", name, "time"]);
+  if (r.rc !== 0) return { ok: false, why: `npm view time rc ${r.rc}` };
+  let j: unknown;
+  try {
+    j = JSON.parse(r.out);
+  } catch {
+    return { ok: false, why: "npm view time is not JSON" };
+  }
+  const map = Array.isArray(j) ? (j.length === 1 ? j[0] : undefined) : j;
+  if (!map || typeof map !== "object" || Array.isArray(map)) return { ok: false, why: "npm view time answered in an unexpected shape" };
+  // "created" and "modified" sit in the same map: only a version entry is a publish time.
+  const at = /^\d+\.\d+\.\d+/.test(version) ? (map as Record<string, unknown>)[version] : undefined;
+  if (typeof at !== "string") return { ok: false, why: `the registry lists no publish time for ${name}@${version}` };
+  const ms = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(at) ? Date.parse(at) : Number.NaN;
+  if (!Number.isFinite(ms)) return { ok: false, why: `the registry's publish time for ${name}@${version} is not a date: ${at.slice(0, 40)}` };
+  // The registry opened in 2010: an earlier time (year 0000, the epoch) is a made-up one and would pass for "old".
+  if (ms < REGISTRY_START) return { ok: false, why: `the registry's publish time for ${name}@${version} is before the registry existed: ${at}` };
+  return { ok: true, ms };
 }

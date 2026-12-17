@@ -266,6 +266,7 @@ export function testConfig(over: Partial<ApplyConfig> = {}): ApplyConfig {
     timeoutMs: 1000,
     upgradeTimeoutMs: 500,
     npmRegistry: DEFAULTS.npmRegistry,
+    npmNewDependencyDays: DEFAULTS.npmNewDependencyDays,
     riskyKeepPrevious: [],
     tailscaleCanaryOrder: ["host-a", "host-b", "host-c", "host-d", "host-e", "host-f", "host-g"],
     firewallAllow: [],

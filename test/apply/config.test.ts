@@ -25,6 +25,21 @@ describe("parseApplyConfig", () => {
   test("heldByDesign is read from the file", () => {
     expect(parseApplyConfig(cfg({ stateDir: "/state.test", heldByDesign: ["example/tap/head-tool"] }), "hosta").heldByDesign).toEqual(["example/tap/head-tool"]);
   });
+  test("npmNewDependencyDays: 7 by default, 0 means no wait, a bad value is the default and says so", () => {
+    // Fails on: the npmNewDependencyDays key in parseApplyConfig (config.ts): the key was refused as unknown, or a bad value became no wait.
+    const at = (v: unknown) => parseApplyConfig(cfg({ stateDir: "/state.test", npmNewDependencyDays: v }), "hosta");
+    const none = parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta");
+    expect(none.npmNewDependencyDays).toBe(7);
+    expect(none.npmNewDependencyDaysNote).toBeUndefined();
+    expect(at(0).npmNewDependencyDays).toBe(0);
+    expect(at(0).npmNewDependencyDaysNote).toBeUndefined();
+    expect(at(30).npmNewDependencyDays).toBe(30);
+    for (const bad of [-1, 1.5, "7", null, true, [7], {}, Number.NaN, 4e9]) {
+      const c = at(bad);
+      expect(c.npmNewDependencyDays).toBe(7);
+      expect(c.npmNewDependencyDaysNote).toMatch(/apply\.npmNewDependencyDays must be a whole number of days from 0 to 36500: using the default 7/);
+    }
+  });
   test("upgradeTimeoutMs: 20 minutes by default, set from the file", () => {
     expect(parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta").upgradeTimeoutMs).toBe(1200000);
     expect(parseApplyConfig(cfg({ stateDir: "/state.test", upgradeTimeoutMs: 1234 }), "hosta").upgradeTimeoutMs).toBe(1234);
