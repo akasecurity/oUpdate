@@ -14820,9 +14820,23 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
     if (arithOnly) return;
     // An absolute path to a system runner (`/bin/sh`, `/usr/bin/bash`) is that runner: `env --un /bin/sh` runs it on its standard input as `env --un sh` does.
     const systemRunner = path && head.t.startsWith("/") && STAGE_RUNNER.test(name);
+    // The command word of a pipe stage (behind the launchers the loop above walks) that is no plain filter, plain command, system runner or named tool, with a variable operand the line cannot resolve: it may run the file the variable names, as the
+    // same line with no pipe holds (`foo "$x" | cat`, `./run "$x" | cat`, `/abs/foo "$x" | cat`, `nohup foo "$x" | cat`). Only a real pipe stage: a substitution body or a heredoc line goes through this reader too and keeps what it had.
+    // Only the command word of the stage: no launcher is walked here (flock, cross-env, dotenv and env-cmd as the command word are left as they were), and the loop above is not changed.
+    const safe = SAFE_FLAG_SUB[name];
+    const exempt = (w: StageWord, p: StageWord | undefined): boolean => {
+      if (!safe || splits(w)) return false;
+      if (w.t.startsWith("-")) return safe.test(w.t);
+      // the value as the next word of a bare flag: `--target "$(node -v)"`, `-D CMAKE_BUILD_TYPE="$(cmd)"`
+      return !!p && p.t.startsWith("-") && !p.t.includes("=") && !p.sub && !p.v && safe.test(p.t === "-D" ? "-D" + w.t : p.t + "=" + w.t);
+    };
+    // The cheap tests first, the pipe test last: it scans every pipe of the line, and a hook of thousands of stages with no variable operand must not scan for each of them.
+    const bare = runnerName(head.t.replace(/^\\+/, "").replace(/^.*\//, ""));
+    const bareUnknown = rest.some((w, k) => w.v && !exempt(w, rest[k - 1])) && !STAGE_FILTERS.test(bare) && !plainCommand(bare) && !SYSTEM_RUNNER.test(bare) && !/^(?:flock|cross-env|dotenv|dotenv-cli|env-cmd)$/.test(bare) && !/^[0-9.]+$/.test(bare)
+      && !/^(?:prebuild-install|node-pre-gyp|node-gyp-build(?:-optional(?:-packages)?)?|patch-package)$/.test(bare) && (feed[at] != null || feed.some((f) => f != null && f[0] <= at && at < f[1]));
     if (path && !systemRunner) {
       // A path word is a file of the package: it may run what its argument names.
-      if (rest.some(taints)) widen(true);
+      if (rest.some(taints) || bareUnknown) widen(true);
       return;
     }
     // The runner's reading below looks at the script word and the code flag only: a substitution in a later operand held as a path word and still holds.
@@ -14894,14 +14908,7 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
     // number or a target (`make -j$(nproc)`, `node-gyp rebuild --target=$(node -v)`) does not.
     // `let X` evaluates the value of a variable set from a substitution as arithmetic.
     // The value is exempt only as a literal or a quoted substitution: an unquoted one splits into words, and a word can be a flag.
-    const safe = SAFE_FLAG_SUB[name];
-    const exempt = (w: StageWord, p: StageWord | undefined): boolean => {
-      if (!safe || splits(w)) return false;
-      if (w.t.startsWith("-")) return safe.test(w.t);
-      // the value as the next word of a bare flag: `--target "$(node -v)"`, `-D CMAKE_BUILD_TYPE="$(cmd)"`
-      return !!p && p.t.startsWith("-") && !p.t.includes("=") && !p.sub && !p.v && safe.test(p.t === "-D" ? "-D" + w.t : p.t + "=" + w.t);
-    };
-    if (rest.some((w, k) => taints(w) && !exempt(w, rest[k - 1]))) widen(true);
+    if (rest.some((w, k) => taints(w) && !exempt(w, rest[k - 1])) || bareUnknown) widen(true);
   });
   // The substitution bodies are read with the variables as they are at the end of the text, as the commands they stand in may run
   // later than they appear (a function called after the variable is set, a later pass of a loop).
