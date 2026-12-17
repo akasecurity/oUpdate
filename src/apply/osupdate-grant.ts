@@ -5,13 +5,11 @@
 import { createHash } from "node:crypto";
 import { dirname } from "node:path";
 import { renderGrant, type GrantFile } from "./firewall.ts";
-import { LABEL_OK, OS_HELPER, USER_NAME } from "./osupdate.ts";
+import { LABEL_OK, OS_HELPER, OS_OWNER, USER_NAME } from "./osupdate.ts";
 
 export const OS_CONF = "/private/etc/os-update.conf";
-/** One line: the volume owner's account name, read by the helper (never an argument): the account whose password authenticates the install. */
-export const OS_OWNER = "/private/etc/os-update.owner";
 export const OS_SUDOERS = "/etc/sudoers.d/os-update";
-export { renderGrant };
+export { renderGrant, OS_OWNER };
 
 const sha = (t: string) => createHash("sha256").update(t).digest("hex");
 /** A command argument as sudoers reads it: a space is escaped; the label pattern allows no other character sudoers treats specially. */
@@ -28,7 +26,7 @@ export function osGrantFiles(labels: string[], o: { user: string; owner: string;
   const conf = uniq.map((l) => `${l}\n`).join("");
   const rows = [...uniq.map((l) => `${OS_HELPER} install ${sudoersArg(l)}`), `${OS_HELPER} authrestart`];
   const ownerText = `${o.owner}\n`;
-  const sudoers = `${o.user} ALL=(root) NOPASSWD: ${rows.join(", ")}\n`;
+  const sudoers = `Defaults!${OS_HELPER} !log_input, !log_output\n${o.user} ALL=(root) NOPASSWD: ${rows.join(", ")}\n`;
   const staged = `${OS_SUDOERS}.new`;
   // The same listing the script takes: `shasum -a 256 <conf> <owner> <helper> <staged>`, hashed once more.
   const listing = [[OS_CONF, conf], [OS_OWNER, ownerText], [OS_HELPER, o.helper], [staged, sudoers]].map(([p, t]) => `${sha(t!)}  ${p}\n`).join("");

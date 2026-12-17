@@ -5,9 +5,9 @@
 # `softwareupdate -i <label> --user <owner> --stdinpass` with that line on ITS stdin, and nothing else (no restart option). The owner is the one line of the
 # root-owned /private/etc/os-update.owner, never an argument. The password is never an argument, an environment variable, a file or output of this script;
 # no password on stdin (a terminal, nothing, or a bad line) is exit 2 with no prompt.
-# authrestart: runs `fdesetup authrestart` and nothing else. Refuses (exit 2) unless the allow-list, the owner file and their directory are root-owned and not
-# group/other-writable, the label holds only letters, digits, space and . _ + - (and does not start with -), and the argument count is exact. No other row
-# exists: no reboot, no shutdown.
+# install also refuses (exit 2) unless the allow-list, the owner file and their directory are root-owned and not group/other-writable, the label holds only
+# letters, digits, space and . _ + - (and does not start with -), and the argument count is exact.
+# authrestart: runs `fdesetup authrestart` and nothing else. No other row exists: no reboot, no shutdown.
 set -eu
 set +x
 # The label check below is a character-class glob: its meaning must not depend on the caller's locale.
@@ -28,6 +28,7 @@ case "${1:-}" in
     [ -f "$OWNERF" ] && [ ! -L "$OWNERF" ] && rootonly "$OWNERF" || die "owner file missing or not root-only"
     [ "$(/usr/bin/wc -l < "$OWNERF" | /usr/bin/tr -d ' ')" = 1 ] || die "owner file must hold exactly one line"
     OWNER=$(/usr/bin/head -n 1 "$OWNERF")
+    [ "$(/usr/bin/wc -c < "$OWNERF" | /usr/bin/tr -d ' ')" = $(( ${#OWNER} + 1 )) ] || die "owner file holds more than one line"
     [[ "$OWNER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "owner file holds no valid account name"
     # The password: one line on stdin. Read as hex so a NUL byte is seen (a shell variable would drop it) and nothing secret is ever an argument.
     [ ! -t 0 ] || die "no password on stdin (a terminal is not read)"

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { OS_HELPER, OS_UPDATE_DEFAULTS, goAheadFor, osUpdateStep, parsePendingOs, runningJobs, shown, type GoAhead, type OsUpdateConfig, type OsUpdateIo } from "../../src/apply/osupdate.ts";
+import { OS_HELPER, OS_OWNER, OS_UPDATE_DEFAULTS, goAheadFor, osUpdateStep, parsePendingOs, runningJobs, shown, type GoAhead, type OsUpdateConfig, type OsUpdateIo } from "../../src/apply/osupdate.ts";
 import { killLive, liveGroups, realExec, resetStopping, runStopTasks, type Exec } from "../../src/apply/exec.ts";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -47,7 +47,7 @@ const pre = (argv: string[]): { rc: number; out: string; err: string } | undefin
   if (k.startsWith("fdesetup supportsauthrestart")) return { rc: 0, out: "true\n", err: "" };
   if (k.startsWith("sysctl")) return { rc: 0, out: "{ sec = 100 }\n", err: "" };
   if (k.startsWith("sw_vers")) return { rc: 0, out: "27.2\n", err: "" };
-  if (k.startsWith("test -x") || k.startsWith("sudo -n")) return { rc: 0, out: "", err: "" };
+  if (k.startsWith("test -x") || k.startsWith("test -f") || k.startsWith("grep -qF") || k.startsWith("sudo -n")) return { rc: 0, out: "", err: "" };
   if (k.startsWith(PWCMD)) return { rc: 0, out: CANARY, err: "" };
   return undefined;
 };
@@ -596,6 +596,8 @@ describe("osUpdateStep: the checks before the drain", () => {
     ["FileVault off", { "fdesetup status": { out: "FileVault is Off.\n" } }, "FileVault is not on"],
     ["authrestart unsupported", { "fdesetup supportsauthrestart": { out: "false\n" } }, "does not support an authenticated restart"],
     ["the helper missing", { [`test -x ${OS_HELPER}`]: { rc: 1 } }, "privileged helper is not installed"],
+    ["the owner file missing", { [`test -f ${OS_OWNER}`]: { rc: 1 } }, "volume owner file"],
+    ["an old helper that does not take the owner's password", { [`grep -qF -- --stdinpass ${OS_HELPER}`]: { rc: 1 } }, "is an old one"],
     ["the drain command missing", { "test -x /opt/example/drain": { rc: 1 } }, "the drain command is not installed"],
     ["sudo refusing the install row", { [`sudo -n -l ${OS_HELPER} install`]: { rc: 1 } }, "install row"],
     ["sudo refusing the authrestart row", { [`sudo -n -l ${OS_HELPER} authrestart`]: { rc: 1 } }, "cannot run unattended"],
@@ -624,7 +626,7 @@ describe("osUpdateStep: drain, install, restart", () => {
     // Fails on: the order in osUpdateStep (osupdate.ts): a restart issued before its marker and result were on disk, the install before the drain, or an undrain after the restart.
     const r = await run({ ...BASE, launchctl: { out: LAUNCH(["com.example.svc"]) } }, { ...CFG, services: ["com.example.svc", "com.example.idle"] });
     expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 installed, restart issued on hosta; the next run reports the result");
-    const ev = r.ev.filter((e) => !/^run (fdesetup|test|sudo -n -l|sysctl|sw_vers|softwareupdate|launchctl)/.test(e));
+    const ev = r.ev.filter((e) => !/^run (fdesetup|test|grep|sudo -n -l|sysctl|sw_vers|softwareupdate|launchctl)/.test(e));
     expect(ev).toEqual([
       "run /opt/example/drain host drain hosta --timeout 600",
       `run ${CLIENT}`,
@@ -1164,6 +1166,46 @@ describe("osUpdateStep: the install password", () => {
     expect(r.calls.filter((c) => c.startsWith(PWCMD))).toHaveLength(1);
     expect(r.calls).not.toContain(AUTH);
     expect(JSON.parse(r.io.files.get(USED)!)).toEqual([{ label: "macOS Example 27.2.1-24Z99", ref: "ref-1" }]);
+  });
+  test("a short password, or one that shows twice in the text, withholds the whole helper text: no mark can point at it", async () => {
+    // Fails on: clean in osUpdateRun (osupdate.ts): a password "in" turned "Installing" into "Inst***g".
+    for (const [pw, text] of [["in", "Installing update\nDone\n"], ["abcdefgh", "abcdefgh and abcdefgh\n"], ["x", "Password: x\n"]] as const) {
+      const r = await run({ ...BASE, [PWCMD]: { out: pw }, [INSTALL]: { rc: 1, out: text } });
+      const shown = [r.res?.log.join("\n") ?? "", r.io.files.get(RESULT) ?? ""].join("\n");
+      expect(shown).toContain("helper output withheld: it contains the password");
+      expect(shown).not.toMatch(/Inst\*\*\*|\*\*\*g|\*\*\* and/);
+      expect(shown).not.toContain(text.trim().split("\n")[0]!);
+    }
+    // A long password that shows once is marked as before; text without the password is kept whole.
+    const once = await run({ ...BASE, [PWCMD]: { out: "abcdefgh" }, [INSTALL]: { rc: 1, out: "bad abcdefgh end\n" } });
+    expect(once.res?.log.join("\n")).toContain("bad *** end");
+    const none = await run({ ...BASE, [PWCMD]: { out: "in" }, [INSTALL]: { rc: 1, out: "Mount failed\n" } });
+    expect(none.res?.log.join("\n")).toContain("Mount failed");
+  });
+  test("an install that exits 0 but says authentication failed is a failure: no restart, the go-ahead used; a plain success text is not", async () => {
+    // Fails on: the authFailed test in osUpdateRun (osupdate.ts): an exit 0 with a failed authentication was taken as an install and the host restarted.
+    for (const out of ["Password:\nFailed to authenticate\n", "authentication is invalid\n", "Not authorized: authentication error\n", "incorrect password, authenticate again\n"]) {
+      const r = await run({ ...BASE, [INSTALL]: { rc: 0, out } });
+      expect(r.res?.failed).toEqual(["os:install"]);
+      expect(r.calls).not.toContain(AUTH);
+      expect(r.io.files.has(PENDING)).toBe(false);
+      expect(JSON.parse(r.io.files.get(USED)!)).toEqual([{ label: "macOS Example 27.2.1-24Z99", ref: "ref-1" }]);
+    }
+    const ok = await run({ ...BASE, [INSTALL]: { rc: 0, out: "Authenticated as the volume owner\nDownloading\nDone\n" } });
+    expect(ok.res?.failed ?? []).toEqual([]);
+    expect(ok.calls).toContain(AUTH);
+    // A failure word without authentication in the text (a skipped download, say) with exit 0 is not an authentication failure.
+    const other = await run({ ...BASE, [INSTALL]: { rc: 0, out: "One optional download failed, skipped\nDone\n" } });
+    expect(other.res?.failed ?? []).toEqual([]);
+    expect(other.calls).toContain(AUTH);
+  });
+  test("a client that prints bytes that are not valid UTF-8 is refused before the helper, and the go-ahead is not used", async () => {
+    // Fails on: the U+FFFD check in passwordShape (osupdate.ts): a password altered by the text decode was sent and spent the go-ahead.
+    const r = await run({ ...BASE, [PWCMD]: { out: "pw\uFFFDbad" } });
+    expect(r.res?.line).toContain("not valid UTF-8");
+    expect(r.res?.failed).toEqual(["os:auth"]);
+    expect(r.calls).not.toContain(INSTALL);
+    expect(r.io.files.has(USED)).toBe(false);
   });
   test("a dry run never runs the password command", async () => {
     // Fails on: the dry-run return in osUpdateRun (osupdate.ts): a card requested by a run that installs nothing.

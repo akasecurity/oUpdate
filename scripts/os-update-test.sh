@@ -109,6 +109,8 @@ reset; owner "$ME"; chmod 664 "$D/owner"; tp 2 "$D/h" install "$L"; ok su ""
 reset; owner "$ME"; rm -f "$D/owner2"; ln -s "$D/owner" "$D/owner2"; sed "s|^OWNERF=.*|OWNERF=$D/owner2|" "$D/h" > "$D/h2"; chmod 755 "$D/h2"; tp 2 "$D/h2" install "$L"; ok su ""
 for bad in "" "Root" "a b" "x;id" "-root" "1abc" "a$(printf 'b%.0s' $(seq 1 40))"; do reset; owner "$bad"; tp 2 "$D/h" install "$L"; ok su ""; done
 reset; printf 'one\ntwo\n' > "$D/owner"; chmod 644 "$D/owner"; tp 2 "$D/h" install "$L"; ok su ""
+reset; printf '%s\njunk' "$ME" > "$D/owner"; chmod 644 "$D/owner"; tp 2 "$D/h" install "$L"; ok su ""
+reset; printf '%s\n\n' "$ME" > "$D/owner"; chmod 644 "$D/owner"; tp 2 "$D/h" install "$L"; ok su ""
 reset; owner "$ME"; tp 2 "$D/h" install "$L" --user root; ok su ""
 reset; conf "$L" "macOS Other 28.0-1"; owner "$ME"; tp 0 "$D/h" install "macOS Other 28.0-1"; ok su "-i macOS Other 28.0-1 --user $ME --stdinpass"
 # softwareupdate's own text comes through and holds no password (the stub prints its own line only)

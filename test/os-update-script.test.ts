@@ -10,7 +10,7 @@ test("scripts/os-update passes its shell cases against stub softwareupdate and f
   await p.exited;
   // The failing cases are named first: a count alone hid which ones failed on another system.
   expect(out.split("\n").filter((l) => l.startsWith("FAIL"))).toEqual([]);
-  expect(out.trim().split("\n").at(-1)).toBe("pass=158 fail=0");
+  expect(out.trim().split("\n").at(-1)).toBe("pass=162 fail=0");
 });
 
 test("scripts/os-update has exactly two rows, no restart option and no password argument of softwareupdate", async () => {

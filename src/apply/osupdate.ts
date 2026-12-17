@@ -117,6 +117,8 @@ const PASSWORD_MAX_OUT = 1024;
 /** Why the password the command printed would be refused by the helper (empty, over 256 bytes, a NUL, CR or LF), or undefined when it is fine. Never says what it was. */
 function passwordShape(out: string): string | undefined {
   if (out === "" || Buffer.byteLength(out) > 256 || /[\0\r\n]/.test(out)) return "the password command printed something the helper would refuse (empty, over 256 bytes, or a line break or NUL byte)";
+  // The exec decodes the client's bytes as text: bytes that are not valid UTF-8 would come back altered (U+FFFD), so the helper would get a different password.
+  if (out.includes("\uFFFD")) return "the password command printed bytes that are not valid UTF-8 (the exec would alter them)";
   return undefined;
 }
 
@@ -130,6 +132,8 @@ export const SERVICE_OK = /^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$/;
 
 /** The privileged helper (scripts/os-update, installed from `oupdate os-update-grant`): two rows only, `install <label>` and `authrestart`. */
 export const OS_HELPER = "/usr/local/sbin/os-update";
+/** One line: the volume owner's account name, read by the helper (never an argument): the account whose password authenticates the install. */
+export const OS_OWNER = "/private/etc/os-update.owner";
 const PENDING_FILE = "os-update-pending.json";
 const RESULT_FILE = "os-update-result.json";
 const USED_FILE = "os-update-go-used.json";
@@ -439,6 +443,9 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
   const sup = await x(["fdesetup", "supportsauthrestart"], { soft: true, timeoutMs: 20_000 });
   if (sup.rc !== 0 || sup.out.trim() !== "true") return refuse("this host does not support an authenticated restart");
   if ((await x(["test", "-x", OS_HELPER], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse(`the privileged helper is not installed at ${OS_HELPER} (oupdate os-update-grant)`);
+  if ((await x(["test", "-f", OS_OWNER], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse(`the volume owner file ${OS_OWNER} is missing or not a regular file (oupdate os-update-grant)`);
+  // The helper is world-readable: an old one (before the owner's password) does not name --stdinpass and is refused before any password is released. Whether the installed copy is the pinned one is checked by the grant's own hash, which needs root.
+  if ((await x(["grep", "-qF", "--", "--stdinpass", OS_HELPER], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse(`the privileged helper at ${OS_HELPER} is an old one (it does not take the owner's password): install the grant again (oupdate os-update-grant)`);
   if ((await x(["test", "-x", cmd[0]!], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse("the drain command is not installed");
   if ((await x(["test", "-x", cfg.passwordCommand[0]!], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse("the password command is not installed");
   if ((await x(["sudo", "-n", "-l", OS_HELPER, "install", pick.label], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse("sudo does not allow the helper's install row for this label without a password");
@@ -513,15 +520,23 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
           const secret = asked.out;
           const inst = await x(["sudo", "-n", OS_HELPER, "install", pick.label], { soft: true, timeoutMs: 2 * 3600 * 1000, stdin: `${secret}\n` });
           // Whatever the helper printed is shown with the password blanked, whatever it was.
-          const clean = (t: string) => t.split(secret).join("***");
+          // A password under 8 bytes, or one that occurs more than once in the text, would show itself by the marks: that text is withheld whole.
+          const clean = (t: string) => {
+            const n = t.split(secret).length - 1;
+            if (n === 0) return t;
+            return Buffer.byteLength(secret) < 8 || n > 1 ? "helper output withheld: it contains the password" : t.split(secret).join("***");
+          };
           const result = { label: pick.label, install: { rc: inst.rc, tail: tailLines(clean(`${inst.out}\n${inst.err}`)) }, at: now().toISOString() };
-        if (inst.rc !== 0) {
+        const instText = `${inst.out}\n${inst.err}`;
+        // Fail closed: an install text that says authentication failed is a failure even when the exit code is 0.
+        const authFailed = /authenticat/i.test(instText) && /failed|incorrect|invalid|not authorized/i.test(instText);
+        if (inst.rc !== 0 || authFailed) {
           await io.remove(markerPath);
           await io.write(join(stateDir, RESULT_FILE), JSON.stringify(result));
-          note(`os update: the install of ${label} exited ${inst.rc}: ${result.install.tail}`);
-          if (/authenticat/i.test(`${inst.out}\n${inst.err}`)) note("os update: the install did not start: softwareupdate did not accept the password (the stored password is wrong or the account is not the volume owner); not tried again");
+          note(`os update: the install of ${label} ${inst.rc !== 0 ? `exited ${inst.rc}` : "exited 0 but reported an authentication failure"}: ${result.install.tail}`);
+          if (/authenticat/i.test(instText)) note("os update: the install did not start: softwareupdate did not accept the password (the stored password is wrong or the account is not the volume owner); not tried again");
           note("os update: the go-ahead is used: a new go-ahead is needed to try again");
-          res = done(`${label} FAILED to install (rc ${inst.rc}); ${host} undrained`, { failed: ["os:install"], flagged: true });
+          res = done(`${label} FAILED to install (rc ${inst.rc}${inst.rc === 0 ? ", authentication failure reported" : ""}); ${host} undrained`, { failed: ["os:install"], flagged: true });
         } else {
           // Everything the next run reads is on disk before the restart: the session that runs it is cut.
           marker.installed = true;

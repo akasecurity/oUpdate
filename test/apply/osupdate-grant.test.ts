@@ -17,7 +17,7 @@ describe("osGrantFiles", () => {
     // Fails on: sudoers in osGrantFiles (osupdate-grant.ts): a wildcard, an unescaped space or an extra command in the grant.
     const f = osGrantFiles([L, "macOS Other 28.0-1"], { user: "ops", owner: "vol", helper: HELPER });
     expect(byPath(f, `${OS_SUDOERS}.new`).text).toBe(
-      `ops ALL=(root) NOPASSWD: ${OS_HELPER} install macOS\\ Example\\ 27.2.1-24Z99, ${OS_HELPER} install macOS\\ Other\\ 28.0-1, ${OS_HELPER} authrestart\n`,
+      `Defaults!${OS_HELPER} !log_input, !log_output\nops ALL=(root) NOPASSWD: ${OS_HELPER} install macOS\\ Example\\ 27.2.1-24Z99, ${OS_HELPER} install macOS\\ Other\\ 28.0-1, ${OS_HELPER} authrestart\n`,
     );
     expect(byPath(f, `${OS_SUDOERS}.new`).text).not.toMatch(/[*?]|reboot|shutdown|ALL=\(ALL\)/);
   });

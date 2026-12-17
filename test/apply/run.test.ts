@@ -1903,7 +1903,7 @@ describe("os update step", () => {
     if (k === "sw_vers -productVersion") return { rc: 0, out: "27.2\n", err: "" };
     if (k === "fdesetup status") return { rc: 0, out: "FileVault is On.\n", err: "" };
     if (k === "fdesetup supportsauthrestart") return { rc: 0, out: "true\n", err: "" };
-    if (k.startsWith("test -x ") || k.startsWith("sudo -n -l ") || k === "sw_vers -buildVersion" || k.startsWith("sysctl ")) return { rc: 0, out: "x\n", err: "" };
+    if (k.startsWith("test -x ") || k.startsWith("test -f ") || k.startsWith("grep -qF ") || k.startsWith("sudo -n -l ") || k === "sw_vers -buildVersion" || k.startsWith("sysctl ")) return { rc: 0, out: "x\n", err: "" };
     if (k.startsWith("sudo -n /usr/local/sbin/os-update install")) return { rc: 1, out: "", err: "" };
     if (k.startsWith("/opt/example/drain host ")) {
       seen.push(k);
