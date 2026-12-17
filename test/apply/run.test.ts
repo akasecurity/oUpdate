@@ -1895,7 +1895,7 @@ describe("app bundles", () => {
 
 describe("os update step", () => {
   const ymd = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  const os = { enabled: true, drainTimeoutS: 60, maxMinorOnly: true, allowLabels: [], authrestartUser: "ops", drainCommand: ["/opt/example/drain", "host"], go: [{ host: "hosta", ref: "ref-1", by: "lead", date: ymd(new Date(Date.now() - 86_400_000)), expires: ymd(new Date(Date.now() + 30 * 86_400_000)), labels: [] }], services: [], pendingMaxAgeDays: 3 };
+  const os = { enabled: true, drainTimeoutS: 60, maxMinorOnly: true, allowLabels: [], authrestartUser: "ops", drainCommand: ["/opt/example/drain", "host"], passwordCommand: ["/opt/example/vault", "--stdout"], volumeOwner: "", go: [{ host: "hosta", ref: "ref-1", by: "lead", date: ymd(new Date(Date.now() - 86_400_000)), expires: ymd(new Date(Date.now() + 30 * 86_400_000)), labels: [] }], services: [], pendingMaxAgeDays: 3 };
   const LIST = "* Label: macOS Example 27.2.1-24Z99\n\tTitle: macOS Example 27.2.1, Version: 27.2.1, Size: 1K, Recommended: YES, Action: restart,\n";
   const answer = (drain: { rc: number; out: string }, seen: string[]) => (e: HostExec): HostExec => async (argv, o) => {
     const k = argv.join(" ");

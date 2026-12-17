@@ -1,14 +1,21 @@
 #!/bin/bash
 # os-update install <label> | authrestart: the two rows of the OS-update step's privileged helper, run by root through a pinned sudoers grant.
-# install: the label must be a whole line of the root-owned allow-list (/private/etc/os-update.conf); runs `softwareupdate -i <label>` and nothing else (no restart option).
-# authrestart: runs `fdesetup authrestart` and nothing else. Refuses (exit 2) unless the allow-list and its directory are root-owned and not group/other-writable,
-# the label holds only letters, digits, space and . _ + - (and does not start with -), and the argument count is exact. No other row exists: no reboot, no shutdown.
+# install: the label must be a whole line of the root-owned allow-list (/private/etc/os-update.conf). A macOS install on Apple silicon needs the volume owner,
+# so the helper reads ONE line from stdin (the owner's password, 1 to 256 bytes, no NUL, CR or LF, a trailing newline, nothing after it) and runs
+# `softwareupdate -i <label> --user <owner> --stdinpass` with that line on ITS stdin, and nothing else (no restart option). The owner is the one line of the
+# root-owned /private/etc/os-update.owner, never an argument. The password is never an argument, an environment variable, a file or output of this script;
+# no password on stdin (a terminal, nothing, or a bad line) is exit 2 with no prompt.
+# authrestart: runs `fdesetup authrestart` and nothing else. Refuses (exit 2) unless the allow-list, the owner file and their directory are root-owned and not
+# group/other-writable, the label holds only letters, digits, space and . _ + - (and does not start with -), and the argument count is exact. No other row
+# exists: no reboot, no shutdown.
 set -eu
+set +x
 # The label check below is a character-class glob: its meaning must not depend on the caller's locale.
 export LC_ALL=C
 SU=/usr/sbin/softwareupdate
 FDE=/usr/bin/fdesetup
 CONF=/private/etc/os-update.conf
+OWNERF=/private/etc/os-update.owner
 die() { echo "os-update: $*" >&2; exit 2; }
 rootonly() { set -- $(/usr/bin/stat -f '%Su %Sp' "$1"); [ "$1" = root ] && case "$2" in ?????-??-?) ;; *) false ;; esac; }
 case "${1:-}" in
@@ -18,7 +25,26 @@ case "${1:-}" in
     case "$LABEL" in ""|-*|*[!A-Za-z0-9\ ._+-]*) die "bad label" ;; esac
     [ -f "$CONF" ] && [ ! -L "$CONF" ] && rootonly "$CONF" && rootonly "$(/usr/bin/dirname "$CONF")" || die "allow-list missing or not root-only"
     /usr/bin/grep -qxF -- "$LABEL" "$CONF" || die "label not in the allow-list: $LABEL"
-    exec "$SU" -i "$LABEL" ;;
+    [ -f "$OWNERF" ] && [ ! -L "$OWNERF" ] && rootonly "$OWNERF" || die "owner file missing or not root-only"
+    [ "$(/usr/bin/wc -l < "$OWNERF" | /usr/bin/tr -d ' ')" = 1 ] || die "owner file must hold exactly one line"
+    OWNER=$(/usr/bin/head -n 1 "$OWNERF")
+    [[ "$OWNER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "owner file holds no valid account name"
+    # The password: one line on stdin. Read as hex so a NUL byte is seen (a shell variable would drop it) and nothing secret is ever an argument.
+    [ ! -t 0 ] || die "no password on stdin (a terminal is not read)"
+    HEX=$(/usr/bin/head -c 258 | /usr/bin/od -An -v -tx1 | /usr/bin/tr -d ' \n')
+    N=${#HEX}
+    [ "$N" -ge 4 ] || die "no password on stdin"
+    [ "$N" -le 514 ] || die "the password is over 256 bytes"
+    [ "${HEX:$((N-2)):2}" = 0a ] || die "the password line must end with a newline"
+    i=0
+    while [ "$i" -lt $((N-2)) ]; do
+      case "${HEX:$i:2}" in 00|0a|0d) die "the password holds a NUL, CR or LF byte" ;; esac
+      i=$((i+2))
+    done
+    rc=0
+    set -o pipefail
+    { printf '%s' "$HEX" | /usr/bin/xxd -r -p; } | "$SU" -i "$LABEL" --user "$OWNER" --stdinpass || rc=$?
+    exit "$rc" ;;
   authrestart)
     [ $# -eq 1 ] || die "usage: os-update authrestart"
     exec "$FDE" authrestart ;;
