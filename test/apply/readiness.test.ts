@@ -2327,7 +2327,7 @@ describe("readiness and the OS-update step", () => {
       asked.push(argv.join(" "));
       return h.exec(argv, o);
     };
-    await readiness(testConfig({ pinRoots: ["/r"], host: hostname().split(".")[0]!, osUpdate: { enabled: true, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "ops", drainCommand: ["/opt/example/fleet", "host"] } }), exec, h.fs, {});
+    await readiness(testConfig({ pinRoots: ["/r"], host: hostname().split(".")[0]!, osUpdate: { enabled: true, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "ops", drainCommand: ["/opt/example/drain", "host"], go: [], services: [], pendingMaxAgeDays: 3 } }), exec, h.fs, {});
     expect(asked).not.toContain("softwareupdate -l");
   });
 });

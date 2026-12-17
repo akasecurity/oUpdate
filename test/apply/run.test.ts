@@ -40,7 +40,7 @@ async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[
   const h = fakeHost(script);
   const tb = o.tb ?? fakeTypeB(0);
   const lines: string[] = [];
-  const res = await applyHost(testConfig(o.cfg), o.wrapExec ? o.wrapExec(h.exec) : h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, ...(o.binEnv ? { binEnv: o.binEnv } : {}), ownerLock: o.ownerLock ?? { take: async () => true, release: async () => {} }, localHost: "hosta", onLine: (l) => void lines.push(l), now: new Date(2026, 9, 22, 7, 0) });
+  const res = await applyHost(testConfig(o.cfg), o.wrapExec ? o.wrapExec(h.exec) : h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, ...(o.binEnv ? { binEnv: o.binEnv } : {}), ownerLock: o.ownerLock ?? { take: async () => true, release: async () => {} }, reloadOsUpdate: async () => testConfig(o.cfg).osUpdate, localHost: "hosta", onLine: (l) => void lines.push(l), now: new Date(2026, 9, 22, 7, 0) });
   const text = [...res.log, ...res.summary].join("\n");
   return { ...res, ...h, tb, text, lines, brew: brewLine(res.summary), npm: npmLine(res.summary) };
 }
@@ -1774,13 +1774,18 @@ describe("app bundles", () => {
 });
 
 describe("os update step", () => {
-  const os = { enabled: true, drainTimeoutS: 60, maxMinorOnly: true, allowLabels: [], authrestartUser: "ops", drainCommand: ["/opt/example/fleet", "host"] };
+  const ymd = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const os = { enabled: true, drainTimeoutS: 60, maxMinorOnly: true, allowLabels: [], authrestartUser: "ops", drainCommand: ["/opt/example/drain", "host"], go: [{ host: "hosta", ref: "ref-1", by: "lead", date: ymd(new Date(Date.now() - 86_400_000)), expires: ymd(new Date(Date.now() + 30 * 86_400_000)), labels: [] }], services: [], pendingMaxAgeDays: 3 };
   const LIST = "* Label: macOS Example 27.2.1-24Z99\n\tTitle: macOS Example 27.2.1, Version: 27.2.1, Size: 1K, Recommended: YES, Action: restart,\n";
   const answer = (drain: { rc: number; out: string }, seen: string[]) => (e: HostExec): HostExec => async (argv, o) => {
     const k = argv.join(" ");
     if (k === "softwareupdate -l") return { rc: 0, out: LIST, err: "" };
     if (k === "sw_vers -productVersion") return { rc: 0, out: "27.2\n", err: "" };
-    if (k.startsWith("/opt/example/fleet host ")) {
+    if (k === "fdesetup status") return { rc: 0, out: "FileVault is On.\n", err: "" };
+    if (k === "fdesetup supportsauthrestart") return { rc: 0, out: "true\n", err: "" };
+    if (k.startsWith("test -x ") || k.startsWith("sudo -n -l ") || k === "sw_vers -buildVersion" || k.startsWith("sysctl ")) return { rc: 0, out: "x\n", err: "" };
+    if (k.startsWith("sudo -n /usr/local/sbin/os-update install")) return { rc: 1, out: "", err: "" };
+    if (k.startsWith("/opt/example/drain host ")) {
       seen.push(k);
       return k.includes(" drain ") ? { ...drain, err: "" } : { rc: 0, out: "", err: "" };
     }
@@ -1804,7 +1809,7 @@ describe("os update step", () => {
     expect(streamed.indexOf("--- os update ---")).toBeGreaterThan(i);
     expect(r.text).toContain("  os: macOS Example 27.2.1-24Z99 pending, host busy (r1 build example): not installed");
     expect(r.brew).not.toContain("os:");
-    expect(seen).toEqual(["/opt/example/fleet host drain hosta --timeout 60", "/opt/example/fleet host undrain hosta"]);
+    expect(seen).toEqual(["/opt/example/drain host drain hosta --timeout 60", "/opt/example/drain host undrain hosta"]);
     expect(r.rc).toBe(0);
   });
   test.skipIf(process.platform !== "darwin")("a drain that fails makes the rc 1", async () => {

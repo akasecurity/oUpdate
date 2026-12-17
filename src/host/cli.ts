@@ -25,6 +25,7 @@ import { cruftCount, cruftLines } from "./cruft.ts";
 import { cleanOldBackups } from "./backups.ts";
 import { readiness } from "./readiness.ts";
 import { brewPrefix, grantFiles, renderGrant } from "../apply/firewall.ts";
+import { osGrantFiles } from "../apply/osupdate-grant.ts";
 import { ownerDir, realHttpStatus, realReleaseLock, realTakeLock, runOwnerWaiter } from "../apply/owner-waiter.ts";
 import { realFs } from "../apply/fs.ts";
 import { appRoot, parseLaunchdArgs, type LaunchdArgs } from "./launchd.ts";
@@ -369,6 +370,20 @@ export async function firewallGrantMain(argv: string[], deps: { exec: Exec; help
   return 0;
 }
 
+/**
+ * `oupdate os-update-grant [--config FILE] [--user NAME]`: prints the files the OS-update step's privileged helper needs (the allow-list of labels, the helper,
+ * the sudoers file with its exact commands, the install script). The labels are the config's osUpdate.allowLabels and the labels of its go-aheads. Reads and prints only.
+ */
+export async function osUpdateGrantMain(argv: string[], deps: { helperPath?: string; out?: (text: string) => void }): Promise<number> {
+  const c = parseFirewallGrantArgs(argv);
+  const cfg = loadConfig(c);
+  const user = argv.includes("--user") ? c.user : cfg.osUpdate.authrestartUser || c.user;
+  const labels = [...cfg.osUpdate.allowLabels, ...cfg.osUpdate.go.flatMap((g) => g.labels)];
+  const helper = readFileSync(deps.helperPath ?? join(import.meta.dir, "..", "..", "scripts", "os-update"), "utf8");
+  (deps.out ?? ((t: string) => process.stdout.write(t)))(renderGrant(osGrantFiles(labels, { user, helper })));
+  return 0;
+}
+
 function loadConfig(c: { config: string; host?: string }, usePolicy = false): ApplyConfig {
   let text: string;
   try {
@@ -574,7 +589,7 @@ export async function applyMain(c: Extract<HostCommand, { mode: "apply" | "gatek
     if (!c.dryRun) mkdirSync(cfg.stateDir, { recursive: true });
     // config.json's mtime before the run: the backup cleanup is skipped if it changed meanwhile.
     const cfgMtimeBefore = await deps.fs.mtimeMs?.(c.config);
-    const r = await applyHost(cfg, deps.exec, deps.fs, { dryRun: c.dryRun, now, onLine: (l) => emit(l), isStopping: () => stopCode !== undefined, cliRc: () => stopCode ?? (logBroken ? 1 : undefined), ownerWaiterArgv: deps.ownerWaiterArgv ?? ownerWaiterArgv(c.config), ...(deps.previousUpdater ? { previousUpdater: deps.previousUpdater } : {}), ...(deps.jobRunners ? { jobRunners: deps.jobRunners } : {}) });
+    const r = await applyHost(cfg, deps.exec, deps.fs, { dryRun: c.dryRun, now, reloadOsUpdate: async () => loadConfig(c, true).osUpdate, onLine: (l) => emit(l), isStopping: () => stopCode !== undefined, cliRc: () => stopCode ?? (logBroken ? 1 : undefined), ownerWaiterArgv: deps.ownerWaiterArgv ?? ownerWaiterArgv(c.config), ...(deps.previousUpdater ? { previousUpdater: deps.previousUpdater } : {}), ...(deps.jobRunners ? { jobRunners: deps.jobRunners } : {}) });
     // The end-of-run notice is logged after the summary block: emitted by applyHost already.
     // The policy check's warnings, after the summary (the digest reads only the run block above it).
     for (const l of cfg.policyNotes ?? []) emit(l);
