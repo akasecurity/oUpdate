@@ -203,6 +203,23 @@ describe("an install hook of several lines: every line the shell runs is read", 
     expect(wide.lines + wide.stages, "the wide read cuts something").toBeGreaterThan(0);
     expect(both).toEqual(wide);
   }, ROW_TIMEOUT_MS);
+  test("two files of one read share their cut lines: a second file with the same lines cuts none again", () => {
+    // Fails on: the one shared result table of installView (install-closure.ts): a result table of its own for each file repeats the cut of every line the files have in common.
+    // A count of cuts (scanWork), not a time.
+    const body = Array.from({ length: 50 }, (_, i) => `echo step${i} (${i})`).join("\n");
+    const cuts = (f: FileMap) => {
+      scanWork.lines = 0;
+      scanWork.stages = 0;
+      installView(f);
+      return scanWork.lines + scanWork.stages;
+    };
+    const files = { "a.sh": body, "b.sh": body };
+    const one = cuts(map({ "package.json": pj({ postinstall: "sh a.sh" }), ...files }));
+    const both = map({ "package.json": pj({ postinstall: "sh a.sh; sh b.sh" }), ...files });
+    expect(installView(both).files, "both scripts are read").toEqual(expect.arrayContaining(["a.sh", "b.sh"]));
+    expect(one, "the first file cuts something").toBeGreaterThan(40);
+    expect(cuts(both)).toBe(one);
+  });
   test("the lines one read shares are not carried to the next: a changed hook changes the view", () => {
     const a = installView(map({ "package.json": pj({ postinstall: "node a.js" }), "a.js": "1", "b.js": "1" }));
     const b = installView(map({ "package.json": pj({ postinstall: "node b.js" }), "a.js": "1", "b.js": "1" }));

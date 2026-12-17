@@ -14638,6 +14638,8 @@ const SAFE_FLAG_SUB: Record<string, RegExp> = {
 type HotLookup = { has(x: string): boolean };
 type Hazard = { hit: boolean; inert: boolean; tainted: Set<string>; hot: Set<string> };
 // Programs that run what their arguments name: one bound by `hash -p` to such a path runs a package file given as an argument.
+// The standard bin directories of a host: a launcher named by a path in one of them is the system's. Any other path word (a relative one, a package's, /opt/x/) is a file of the package.
+const STD_BIN = /^\/(?:s?bin|usr\/(?:local\/)?s?bin|opt\/homebrew\/s?bin)\/[^/]+$/;
 const SYSTEM_RUNNER = /^(?:sh|bash|dash|zsh|ksh|ash|csh|tcsh|fish|node|nodejs|bun|deno|python[0-9.]*|py|perl|ruby|php|lua|env|xargs|busybox|find|awk|gawk|nawk|sed|make|gmake|npm|npx|pnpm|yarn|bunx|corepack|timeout|nohup|nice|sudo|time|exec|command|eval|source|script|expect|osascript|ssh|su|git|tar|zip|unzip|cpio|rsync|curl|wget)$/;
 function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOnly = false, carry?: HotLookup, parsed?: StageFeed): Hazard {
   const { stages, feed, fed, fedUnres, bodies, unsure } = parsed ?? shellStages(line);
@@ -14675,6 +14677,7 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
   stages.forEach((words, at) => {
     let h = 0;
     let sudoShell = false;
+    let pathLauncher = -1; // the first launcher named by a path outside the system's bin directories: a file of the package, walked as the launcher it is named like
     while (h < words.length) {
       const w = words[h]!;
       if (ASSIGN.test(w.t) || STAGE_KEYWORD.test(w.t)) {
@@ -14683,6 +14686,7 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
         h++;
       } else if (!w.sub && !w.v && (STAGE_PREFIX.test(binName(w.t)) || Object.hasOwn(WRAP_STEP, binName(w.t)))) {
         const pre = binName(w.t);
+        if (pathLauncher < 0 && w.t.includes("/") && !STD_BIN.test(w.t)) pathLauncher = h;
         const timed = pre === "timeout";
         const takes = PREFIX_VALUE_FLAG[pre];
         h++;
@@ -14713,6 +14717,10 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
       } else break;
     }
     const head = words[h];
+    // The pipe test scans every pipe of the line: it runs last, after the cheaper tests.
+    const inPipe = (): boolean => feed[at] != null || feed.some((f) => f != null && f[0] <= at && at < f[1]);
+    // A launcher named by a path outside the system's bin directories is a file of the package whatever it is called: an unresolved operand behind it holds in a pipe stage, as behind any unnamed command word (the plain command it launches does not release it).
+    if (pathLauncher >= 0 && !arithOnly && words.slice(pathLauncher + 1).some((w) => w.v) && inPipe()) widen(true);
     // Arithmetic evaluates a substituted value, and a value like a[$(cmd)] runs the command.
     if (words.some((w) => w.ar || w.an.some(isHot))) widen(true);
     // sudo -s and -i run a shell: its text is the words after the options, and with none it reads its standard input, as `sh` does.
@@ -14836,8 +14844,9 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
     };
     // The cheap tests first, the pipe test last: it scans every pipe of the line, and a hook of thousands of stages with no variable operand must not scan for each of them.
     const bare = runnerName(head.t.replace(/^\\+/, "").replace(/^.*\//, ""));
-    const bareUnknown = rest.some((w, k) => w.v && !exempt(w, rest[k - 1])) && !STAGE_FILTERS.test(bare) && !plainCommand(bare) && !SYSTEM_RUNNER.test(bare) && !/^(?:flock|cross-env|dotenv|dotenv-cli|env-cmd)$/.test(bare) && !/^[0-9.]+$/.test(bare)
-      && !/^(?:prebuild-install|node-pre-gyp|node-gyp-build(?:-optional(?:-packages)?)?|patch-package)$/.test(bare) && (feed[at] != null || feed.some((f) => f != null && f[0] <= at && at < f[1]));
+    const bareVar = rest.some((w, k) => w.v && !exempt(w, rest[k - 1])) && !STAGE_FILTERS.test(bare) && !plainCommand(bare) && !SYSTEM_RUNNER.test(bare) && !/^(?:flock|cross-env|dotenv|dotenv-cli|env-cmd)$/.test(bare) && !/^[0-9.]+$/.test(bare)
+      && !/^(?:prebuild-install|node-pre-gyp|node-gyp-build(?:-optional(?:-packages)?)?|patch-package)$/.test(bare);
+    const bareUnknown = bareVar && inPipe();
     if (path && !systemRunner) {
       // A path word is a file of the package: it may run what its argument names.
       if (rest.some(taints) || bareUnknown) widen(true);
