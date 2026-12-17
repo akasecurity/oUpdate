@@ -13641,7 +13641,7 @@ function envUnsetNamesCommand(flag: string, next: string | undefined): boolean {
   const l = longOpt(flag, "unset", 2); // BSD env takes the word after `--u` as its value; only `--un` and `--unset` take none
   if (!l || l.eq !== undefined || next === undefined) return false;
   const n = runnerName(next);
-  return SINK_WORD.test(n) || WRAP_BINS.has(n);
+  return SINK_WORD.test(n) || WRAP_BINS.has(n) || STAGE_RUNNER.test(n);
 }
 const ENV_STAGE_VALUE_OPT = { test: (w: string): boolean => /^-[0iv]*[uCPa]$/.test(w) || longTakesNext(w, "unset", 1) || longTakesNext(w, "chdir", 1) };
 // env's options that take the next word as a value, read by the one-layer wrapper walk: -u NAME and -P PATH
@@ -14177,7 +14177,10 @@ function plainStage(name: string): boolean {
   return plainCommand(name);
 }
 // Commands that run a script, a program or the text on their standard input.
-const STAGE_RUNNER = /^(?:sh|bash|dash|zsh|ksh|source|\.|eval|node|nodejs|bun|deno|python[0-9.]*|py|perl|ruby|php)$/;
+// ash, mksh and yash are the shells SHELL_RUNNER and the sink reader list; csh, tcsh and osascript read their program from standard input as sh does.
+const STAGE_RUNNER = /^(?:sh|bash|dash|zsh|ksh|ash|mksh|yash|csh|tcsh|osascript|source|\.|eval|node|nodejs|bun|deno|python[0-9.]*|py|perl|ruby|php)$/;
+// A runner written in upper case is the runner on a case-insensitive file system (SH, Bash, NODE): its name is read folded. Any other name keeps its case.
+const foldRunner = (n: string): string => (STAGE_RUNNER.test(n.toLowerCase()) ? n.toLowerCase() : n);
 const SHELL_RUNNER = /^(?:sh|bash|dash|zsh|ksh|ash|mksh|yash)$/;
 const STAGE_PM = /^(?:npm|npx|yarn|pnpm)$/;
 // Package manager words that only look things up.
@@ -14735,7 +14738,7 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
     }
     // The word a `case` or `select` looks at is data: what a substitution in it prints only picks a branch.
     if (/^(?:case|esac|select)$/.test(head.t)) return;
-    const name = binName(head.t);
+    const name = foldRunner(binName(head.t));
     const path = head.t.includes("/");
     if (!path && plainStage(name)) {
       // A declaration keeps what a substitution printed in its variable.
@@ -14820,7 +14823,7 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
     if (!path && isHot("\u0001" + name) && rest.some((w) => w.sub || w.v || /[\/.]/.test(w.t))) widen(true);
     if (arithOnly) return;
     // An absolute path to a system runner (`/bin/sh`, `/usr/bin/bash`) is that runner: `env --un /bin/sh` runs it on its standard input as `env --un sh` does.
-    const systemRunner = path && head.t.startsWith("/") && STAGE_RUNNER.test(name);
+    const systemRunner = path && (head.t.startsWith("/") || /^(?:\.\.\/)+(?:usr\/)?s?bin\/[^/]+$/.test(head.t)) && STAGE_RUNNER.test(name); // a relative path that climbs to a system bin directory is the system runner too
     // The command word of a pipe stage (behind the launchers the loop above walks) that is no plain filter, plain command, system runner or named tool, with a variable operand the line cannot resolve: it may run the file the variable names, as the
     // same line with no pipe holds (`foo "$x" | cat`, `./run "$x" | cat`, `/abs/foo "$x" | cat`, `nohup foo "$x" | cat`). Only a real pipe stage: a substitution body or a heredoc line goes through this reader too and keeps what it had.
     // Only the command word of the stage: no launcher is walked here (flock, cross-env, dotenv and env-cmd as the command word are left as they were), and the loop above is not changed.

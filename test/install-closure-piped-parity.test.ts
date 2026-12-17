@@ -921,3 +921,28 @@ describe("OUP-599: an unresolved sudo option word reads like -s or -i", () => {
     expect(held(line)).toEqual([]);
   });
 });
+
+describe("OUP-601: a shell read by its upper-case name, by a relative path to the system, or one the reader did not list reads its standard input as sh does", () => {
+  // A piped stage that is a shell or an interpreter with no script reads the text the pipe feeds it, and an expansion the line cannot resolve may be any text. These spellings of the same runners were released: the name compared without folding the case (a case-insensitive file system runs SH as sh), ash, mksh and yash were listed for the sink reader but not for the stage reader, csh, tcsh and osascript (which read their program from standard input) were in neither, and `env --un ../../../../bin/sh` was read as a package file (a path that climbs to a system bin directory is that runner).
+  // Fails on: stageHazard (install-closure.ts), the name fold before STAGE_RUNNER, the runners STAGE_RUNNER lists, the relative system path in systemRunner, and envUnsetNamesCommand's use of the same list.
+  const RUNNERS = ["SH", "Bash", "ZSH", "ash", "mksh", "yash", "csh", "tcsh", "osascript", "CSH"];
+  test.each([
+    ...RUNNERS.flatMap((r) => [`echo "$x" | env --un ${r}`, `echo "$x" | env --un /bin/${r}`, `echo "$x" | env --unset /usr/bin/${r}`]),
+    ...["ash", "mksh", "yash", "csh", "tcsh", "osascript", "SH"].map((r) => `echo "$x" | ${r}`),
+    'echo "$x" | env --un ../../../../../bin/sh', 'echo "$x" | env --un ../../bin/bash', 'echo "$x" | env --un ../../../usr/bin/zsh', 'echo "$x" | env --un ../../../bin/CSH',
+    'echo "$x" | env --un /bin/SH -s', 'echo "$x" | env --un ash -s',
+  ])("%s holds", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // The same spellings with no pipe held already (the variable is an operand of the runner): named, not changed.
+  test.each(['SH "$x"', 'ash "$x"', 'csh "$x"', 'osascript "$x"', 'env --un /bin/SH "$x"', 'env --un ../../../../../bin/sh "$x"', 'mksh "$x"', 'yash "$x"'])("unpiped %s held before too", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  test.each([
+    'echo "$x" | env --un cat', 'echo "$x" | env --un /bin/cat', 'echo "$x" | env --un ../../../bin/cat', 'echo "$x" | cat', 'echo "$x" | /bin/cat',
+    'echo "$x" | ./sh script.sh', 'echo "$x" | env --un ./sh script.sh', 'echo "$x" | env --un ../sh script.sh', 'echo "$x" | env --un ./ash script.sh', 'echo "$x" | env --un SHX', 'echo "$x" | env --un shell',
+    'echo "$x" | env --un /bin/SH script.sh',
+  ])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+});
