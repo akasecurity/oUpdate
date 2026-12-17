@@ -13,7 +13,7 @@ const DIR = "/home.test/.bun/install/global";
 const PKG = JSON.stringify({ dependencies: { "@example/cli": "^0.166.0", plain: "^1.0.0" } });
 const LS = (cli = "0.166.0", plain = "1.0.0") => `${DIR} node_modules (5 installed)\n├── @example/cli@${cli}\n└── plain@${plain}\n`;
 
-function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; latest?: Record<string, string | undefined>; addRc?: number; lands?: Record<string, string>; scripts?: string; review?: string; lockIntegrity?: string; budgetMs?: number; integrity?: Record<string, string>; viewRc?: number; noLock?: boolean; lock?: string; scriptsRc?: number } = {}) {
+function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; latest?: Record<string, string | undefined>; addRc?: number; lands?: Record<string, string>; scripts?: string; review?: string; lockIntegrity?: string; budgetMs?: number; integrity?: Record<string, string>; viewRc?: number; noLock?: boolean; lock?: string; scriptsRc?: number; newDeps?: string } = {}) {
   const calls: string[] = [];
   const ls = [...(o.ls ?? [LS(), LS("0.174.0", "1.0.0")])];
   // bun.lock follows the tree bun last printed: one top-level entry per package with its integrity.
@@ -31,6 +31,8 @@ function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; lat
       return { rc: o.addRc ?? 0, out: "", err: "" };
     }
     if (argv[1] === "view" && argv[3] === "scripts") return { rc: o.scriptsRc ?? 0, out: o.scripts ?? "", err: "" };
+    if (argv[1] === "view" && argv[3] === "dependencies" && o.newDeps && argv[2] === "@example/cli@0.174.0") return { rc: 0, out: o.newDeps, err: "" };
+    if (argv[1] === "install" && argv.includes("--dry-run") && o.newDeps) return { rc: 0, out: JSON.stringify({ add: [{ name: "fresh", version: "1.2.0", path: "/g/lib/node_modules/@example/cli/node_modules/fresh" }], change: [] }), err: "" };
     if (argv[1] === "view" && argv[3] === "dist.tarball") return { rc: 0, out: `https://registry.npmjs.org/${argv[2]!.replace(/@[^@]*$/, "")}/-/x.tgz\n`, err: "" };
     // The registry's integrity is keyed by version: a read of the wrong version gets another value.
     if (argv[1] === "view" && argv[3] === "dist.integrity") return o.viewRc ? { rc: o.viewRc, out: "", err: "E503" } : { rc: 0, out: `${o.integrity?.[argv[2]!.replace(/^.*@/, "")] ?? "sha512-good"}\n`, err: "" };
@@ -68,6 +70,17 @@ describe("parseBunLs", () => {
 });
 
 describe("bunGlobalSection", () => {
+  test("an update that adds a dependency has it read through the npm view (the lane wires the reader)", async () => {
+    // Fails on: the newDep option in bun-global.ts: the added dependency was only shown, never read.
+    const h = host({ newDeps: JSON.stringify({ dependencies: { fresh: "^1.0.0" } }) });
+    const s = await h.go();
+    expect(h.calls).toContain("npm install -g --dry-run --json --ignore-scripts -- @example/cli@0.174.0");
+    expect(h.calls).toContain("npm view --json -- fresh@1.2.0 version dist.tarball dist.integrity");
+    expect(h.calls).toContain("npm view --json -- fresh@1.2.0 version dist.tarball dist.integrity");
+    expect(s.status).toMatch(/FLAGGED.*added dependency fresh@1\.2\.0/);
+    expect(h.calls.filter((c) => c.startsWith("bun add"))).toEqual([]);
+  });
+
   test("a dry run lists what is outdated against the registry, records it, and installs nothing", async () => {
     // Fails on: the semver order check in bunOutdated: a current package listed as outdated, or a newer one missed.
     const h = host();

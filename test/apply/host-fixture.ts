@@ -73,6 +73,8 @@ export interface HostScript {
   /** Successive lsof answers: stdout, or stdout with something on stderr (exit 0 either way). */
   lsof?: (string | { out: string; err: string })[];
   npmOutdated?: string;
+  /** `npm view <name>@9.9.9 dependencies optionalDependencies --json`: the dependencies the new version declares (the installed one declares none). */
+  npmNewDeps?: string;
   files?: Record<string, string>;
   dirs?: string[];
   pinFiles?: PinFile[];
@@ -177,6 +179,8 @@ export function fakeHost(s: HostScript = {}) {
     }
     if (cmd === "npm") {
       if (rest === "outdated -g --json") return { rc: s.npmOutdated && s.npmOutdated !== "{}" ? 1 : 0, out: s.npmOutdated ?? "{}", err: "" };
+      if (a[0] === "install" && a.includes("--dry-run") && s.npmNewDeps) return ok(JSON.stringify({ add: [{ name: "fresh", version: "1.2.0", path: "/g/lib/node_modules/tool/node_modules/fresh" }], change: [] }));
+      if (a[0] === "view" && a[2] === "dependencies" && /@9\.9\.9$/.test(a[1]!) && s.npmNewDeps) return ok(s.npmNewDeps);
       if (a[0] === "view" && a[2] === "dist.tarball") return ok(`https://registry.npmjs.org/${a[1]!.replace(/@[^@/]*$/, "")}/-/x.tgz\n`);
       // install -g <name>@<version> records it; ls -g reads it back.
       const pin = a[0] === "install" ? a.at(-1)!.match(/^(.+)@([^@/]+)$/) : null;

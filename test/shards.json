@@ -127,6 +127,7 @@
   "test/apply/gatekeeper.test.ts",
   "test/apply/kegs.test.ts",
   "test/apply/live-restart.test.ts",
+  "test/apply/npm-newdep.test.ts",
   "test/apply/npm.test.ts",
   "test/apply/osupdate.test.ts",
   "test/apply/osupdate-grant.test.ts",

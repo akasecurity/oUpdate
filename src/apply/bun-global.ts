@@ -16,6 +16,7 @@ import { join } from "node:path";
 import type { Reviewer } from "../review.ts";
 import { LOG_ONLY, type Exec } from "./exec.ts";
 import { npmSection, type NpmRun, type Outdated } from "./npm.ts";
+import { readNewDependency } from "./npm-newdep.ts";
 
 export interface BunGlobalOptions {
   bun: string;
@@ -95,6 +96,7 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
   const regFailed = new Set<string>();
   const res = await npmSection(exec, r, {
     npm: o.npm, host: o.host, registry: o.registry, dryRun: o.dryRun, logFile: o.logFile, notify: o.notify, trackStuck: o.trackStuck, record: o.record, reviewBudgetMs: o.reviewBudgetMs, into: run,
+    newDep: (name, version) => readNewDependency(exec, name, version, { npm: o.npm, registry: o.registry }),
     globals: {
       label: "bun",
       async outdated() {

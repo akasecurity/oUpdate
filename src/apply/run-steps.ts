@@ -17,6 +17,7 @@ import { MAS_NOT_CHECKED } from "./summary-text.ts";
 import { DEFAULT_FRESHNESS, behindList, daysBetween, freshnessRows, isDay, recordFreshness, type Behind, type FreshKind } from "./freshness.ts";
 import { isoZone, lastOkOf, lastRunPath, writeLastRun } from "./last-run.ts";
 import { npmSection, type NpmRun } from "./npm.ts";
+import { readNewDependency } from "./npm-newdep.ts";
 import { bunGlobalSection } from "./bun-global.ts";
 import { npmRegistry } from "../adapters/ecosystem/npm.ts";
 import { ownerDir, queueOwners } from "./owner-waiter.ts";
@@ -187,6 +188,7 @@ export async function npmStep(rt: RunCtx, npmRun: NpmRun): Promise<string> {
         npm, host, registry: cfg.npmRegistry, dryRun, logFile: cfg.logFile, notify, reviewBudgetMs: cfg.reviewBudgetMs,
         trackStuck: (pending) => track("npm", pending),
         into: npmRun,
+        newDep: (name, version) => readNewDependency(x, name, version, { npm, registry: cfg.npmRegistry }),
         record: (e) => (rt.fresh.note(["npm"], e.map((x) => ({ kind: "npm" as const, name: x.name, from: x.from, to: x.to }))), rt.record.add(e)),
       });
       npmStatus = n.status;
