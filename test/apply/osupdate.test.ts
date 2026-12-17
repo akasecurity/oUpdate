@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { OS_HELPER, OS_UPDATE_DEFAULTS, goAheadFor, osUpdateStep, parsePendingOs, runningJobs, shown, type GoAhead, type OsUpdateConfig, type OsUpdateIo } from "../../src/apply/osupdate.ts";
+import { OS_HELPER, OS_OWNER, OS_UPDATE_DEFAULTS, goAheadFor, osUpdateStep, parsePendingOs, runningJobs, shown, type GoAhead, type OsUpdateConfig, type OsUpdateIo } from "../../src/apply/osupdate.ts";
 import { killLive, liveGroups, realExec, resetStopping, runStopTasks, type Exec } from "../../src/apply/exec.ts";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,15 +22,20 @@ const CMD = "/opt/example/drain";
 const ymd = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 const DAY = 86_400_000;
 export const GO: GoAhead = { host: "hosta", ref: "ref-1", by: "lead", date: ymd(new Date(Date.now() - DAY)), expires: ymd(new Date(Date.now() + 30 * DAY)), labels: [] };
-const CFG: OsUpdateConfig = { ...OS_UPDATE_DEFAULTS, enabled: true, authrestartUser: "ops", drainCommand: [CMD, "host"], go: [GO] };
+const PWCMD = "/opt/example/vault";
+// The canary password is built at run time from parts: no file of the repo carries it whole.
+const CANARY = ["can", "ary-pw-", String(process.pid), " x'\"$y"].join("");
+const CFG: OsUpdateConfig = { ...OS_UPDATE_DEFAULTS, enabled: true, authrestartUser: "ops", drainCommand: [CMD, "host"], passwordCommand: [PWCMD, "--stdout"], go: [GO] };
 const STATE = "/state.test";
 /** An in-memory state directory; `ev` records every write and remove in order with the commands a run issues. */
-function mem(ev: string[] = [], files: Record<string, string> = {}): OsUpdateIo & { files: Map<string, string> } {
+function mem(ev: string[] = [], files: Record<string, string> = {}): OsUpdateIo & { files: Map<string, string>; written: string[] } {
   const m = new Map(Object.entries(files));
+  const written: string[] = [];
   return {
     files: m,
+    written,
     read: async (p) => m.get(p),
-    write: async (p, t) => void (ev.push(`write ${p.split("/").at(-1)}`), m.set(p, t)),
+    write: async (p, t) => void (ev.push(`write ${p.split("/").at(-1)}`), written.push(t), m.set(p, t)),
     remove: async (p) => void (ev.push(`remove ${p.split("/").at(-1)}`), m.delete(p)),
   };
 }
@@ -42,7 +47,8 @@ const pre = (argv: string[]): { rc: number; out: string; err: string } | undefin
   if (k.startsWith("fdesetup supportsauthrestart")) return { rc: 0, out: "true\n", err: "" };
   if (k.startsWith("sysctl")) return { rc: 0, out: "{ sec = 100 }\n", err: "" };
   if (k.startsWith("sw_vers")) return { rc: 0, out: "27.2\n", err: "" };
-  if (k.startsWith("test -x") || k.startsWith("sudo -n")) return { rc: 0, out: "", err: "" };
+  if (k.startsWith("test -x") || k.startsWith("test -f") || k.startsWith("grep -qF") || k.startsWith("sudo -n")) return { rc: 0, out: "", err: "" };
+  if (k.startsWith(PWCMD)) return { rc: 0, out: CANARY, err: "" };
   return undefined;
 };
 /** An in-memory lock table: take is false while another holder has the path. */
@@ -53,28 +59,31 @@ const NOINST = { "sudo -n /usr/local/sbin/os-update install": { rc: 1 } };
 const opts = (io: OsUpdateIo = mem(), extra: Record<string, unknown> = {}) => ({ dryRun: false, platform: "darwin", localHost: "hosta", stateDir: STATE, io, reload: async () => CFG, lock: lockTable(), ...extra });
 
 /** A scripted exec: records every argv; each command answers from `a`, a missing key is rc 0 with no output. */
-function fake(a: Record<string, { rc?: number; out?: string }> = {}, ev: string[] = []) {
+function fake(a: Record<string, { rc?: number; out?: string; err?: string; timedOut?: boolean }> = {}, ev: string[] = []) {
   const calls: string[] = [];
   const forced: string[] = [];
+  const seen: { k: string; argv: string[]; opts?: Parameters<Exec>[1] }[] = [];
   const x: Exec = async (argv, opts) => {
     const k = argv.join(" ");
     calls.push(k);
+    seen.push({ k, argv, opts });
     ev.push(`run ${k}`);
     if (opts?.force) forced.push(k);
     const key = Object.keys(a).filter((p) => k.startsWith(p)).sort((m, n) => n.length - m.length)[0];
     const r = key ? a[key]! : {};
-    return { rc: r.rc ?? 0, out: r.out ?? "", err: "" };
+    return { rc: r.rc ?? 0, out: r.out ?? "", err: r.err ?? "", ...(r.timedOut ? { timedOut: true } : {}) };
   };
-  return { x, calls, forced };
+  return { x, calls, forced, seen };
 }
 const READY = { "fdesetup status": { out: "FileVault is On.\n" }, "fdesetup supportsauthrestart": { out: "true\n" }, "sysctl": { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" } };
-const BASE_OTHER = { ...READY, "softwareupdate -l": { out: LISTING }, "sw_vers": { out: "27.2\n" }, "/h.test/bin/drainer --flag drain": { out: "DRAINED hosta\n" } };
-const BASE = { ...READY, "softwareupdate -l": { out: LISTING }, "sw_vers": { out: "27.2\n" }, "/opt/example/drain host drain": { out: "DRAINED hosta\n" } };
-const run = (a: Record<string, { rc?: number; out?: string }>, cfg = CFG, o: { dryRun: boolean; platform: string; localHost?: string; bin?: string } = { dryRun: false, platform: "darwin" }, host = "hosta", files: Record<string, string> = {}) => {
+const VAULT = { [PWCMD]: { out: CANARY } };
+const BASE_OTHER = { ...READY, ...VAULT, "softwareupdate -l": { out: LISTING }, "sw_vers": { out: "27.2\n" }, "/h.test/bin/drainer --flag drain": { out: "DRAINED hosta\n" } };
+const BASE = { ...READY, ...VAULT, "softwareupdate -l": { out: LISTING }, "sw_vers": { out: "27.2\n" }, "/opt/example/drain host drain": { out: "DRAINED hosta\n" } };
+const run = (a: Record<string, { rc?: number; out?: string; err?: string; timedOut?: boolean }>, cfg = CFG, o: { dryRun: boolean; platform: string; localHost?: string; bin?: string } = { dryRun: false, platform: "darwin" }, host = "hosta", files: Record<string, string> = {}) => {
   const ev: string[] = [];
   const io = mem(ev, files);
   const f = fake(a, ev);
-  return osUpdateStep(f.x, host, cfg, { localHost: "hosta", stateDir: STATE, io, reload: async () => cfg, lock: lockTable(), ...o }).then((res) => ({ res, calls: f.calls, forced: f.forced, ev, io }));
+  return osUpdateStep(f.x, host, cfg, { localHost: "hosta", stateDir: STATE, io, reload: async () => cfg, lock: lockTable(), ...o }).then((res) => ({ res, calls: f.calls, forced: f.forced, seen: f.seen, ev, io }));
 };
 
 describe("parsePendingOs", () => {
@@ -182,7 +191,7 @@ describe("osUpdateStep", () => {
   test("exit 0 without the DRAINED line is not a drain", async () => {
     // Fails on: the includes(`DRAINED host`) test (osupdate.ts): a silent exit 0 was taken as drained.
     const r = await run({ ...BASE, "/opt/example/drain host drain": { rc: 0, out: "" } });
-    expect(r.res?.line).toContain("drain failed");
+    expect(r.res?.line).toContain("drain command did not print DRAINED hosta");
     expect(r.res?.failed).toEqual(["os:drain"]);
   });
   test("busy (exit 1): the running jobs are reported, the host is flagged, the mark is released", async () => {
@@ -457,7 +466,7 @@ describe("apply.osUpdate config", () => {
   const parse = (osUpdate?: unknown) => parseApplyConfig(JSON.stringify({ apply: { stateDir: "/state.test", ...(osUpdate === undefined ? {} : { osUpdate }) } }), "hosta");
   test("defaults are off, minor-only, 600 s, no labels, no user", () => {
     // Fails on: a default in parseOsUpdate or OS_UPDATE_DEFAULTS (config.ts, osupdate.ts): the step turned on by itself.
-    expect(parse().osUpdate).toEqual({ enabled: false, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "", drainCommand: [], go: [], services: [], pendingMaxAgeDays: 3 });
+    expect(parse().osUpdate).toEqual({ enabled: false, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "", drainCommand: [], passwordCommand: [], volumeOwner: "", go: [], services: [], pendingMaxAgeDays: 3 });
   });
   test("drainCommand is a list of words with an absolute path first", () => {
     // Fails on: drainCommand() in config.ts: a bare name (found on PATH), spaces in a word or an empty list reached the step.
@@ -468,13 +477,28 @@ describe("apply.osUpdate config", () => {
     expect(parse(["/opt/x", "a".repeat(4096)]).osUpdate.drainCommand[1]).toHaveLength(4096);
     expect(parse(["/opt/x", ...Array.from({ length: 63 }, () => "w")]).osUpdate.drainCommand).toHaveLength(64);
   });
+  test("passwordCommand is an argv prefix with an absolute path first; words after /usr/bin/env may be NAME=value; the step's own --why is not config", () => {
+    // Fails on: passwordCommand() in config.ts: a bare name, a word with whitespace or a control character, a configured --why or an empty word reached the step.
+    const parse = (c: unknown) => parseApplyConfig(JSON.stringify({ apply: { stateDir: "/state.test", osUpdate: { passwordCommand: c } } }), "hosta");
+    const real = ["/usr/bin/env", "EXAMPLE_BASE_URL=https://vault.example:7443", "/opt/example/bin/bun", "/opt/example/client.js", "--grant", "<grant>", "--item", "<item>", "--stdout"];
+    expect(parse(real).osUpdate.passwordCommand).toEqual(real);
+    expect(parse([]).osUpdate.passwordCommand).toEqual([]);
+    for (const bad of [["client", "--stdout"], ["/opt/x", "a b"], ["/opt/x", "a\u0000b"], ["/opt/x", "a\u001b[31m"], ["/opt/x", "a\u009bb"], ["/opt/x", "a\u200bb"], ["/opt/x", "a\ufeffb"], ["/opt/x", ""], ["/opt/x", "a".repeat(4097)], ["/opt/x\n"], "/opt/x", [1], ["/opt/x", "--why", "x"], ["/opt/x", "--why=x"], ["/opt/x", ...Array.from({ length: 64 }, () => "w")]]) expect(() => parse(bad)).toThrow("passwordCommand");
+    expect(parse(["/opt/x", ...Array.from({ length: 63 }, () => "w")]).osUpdate.passwordCommand).toHaveLength(64);
+  });
+  test("volumeOwner is one lower-case account name or unset", () => {
+    // Fails on: volumeOwner() in config.ts: a name that could be read as anything but one account reached the grant's owner file.
+    const parse = (c: unknown) => parseApplyConfig(JSON.stringify({ apply: { stateDir: "/state.test", osUpdate: { volumeOwner: c } } }), "hosta");
+    expect(parse("vol").osUpdate.volumeOwner).toBe("vol");
+    for (const bad of ["Root", "a b", "x;id", "-root", "", "1abc", "a".repeat(33), 5]) expect(() => parse(bad)).toThrow("volumeOwner");
+  });
   test("a given osUpdate keeps the other defaults, maxMinorOnly stays true", () => {
     // Fails on: the maxMinorOnly default in parseOsUpdate (config.ts): setting one key turned the major-version guard off.
-    expect(parse({ enabled: true }).osUpdate).toEqual({ enabled: true, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "", drainCommand: [], go: [], services: [], pendingMaxAgeDays: 3 });
+    expect(parse({ enabled: true }).osUpdate).toEqual({ enabled: true, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "", drainCommand: [], passwordCommand: [], volumeOwner: "", go: [], services: [], pendingMaxAgeDays: 3 });
   });
   test("values are read, and a wrong type or an unknown key is an error that names it", () => {
     // Fails on: the key list and type checks in parseOsUpdate (config.ts): a typo'd key was ignored.
-    expect(parse({ enabled: true, drainTimeoutS: 30, maxMinorOnly: false, allowLabels: ["a"], authrestartUser: "ops" }).osUpdate).toEqual({ enabled: true, drainTimeoutS: 30, maxMinorOnly: false, allowLabels: ["a"], authrestartUser: "ops", drainCommand: [], go: [], services: [], pendingMaxAgeDays: 3 });
+    expect(parse({ enabled: true, drainTimeoutS: 30, maxMinorOnly: false, allowLabels: ["a"], authrestartUser: "ops" }).osUpdate).toEqual({ enabled: true, drainTimeoutS: 30, maxMinorOnly: false, allowLabels: ["a"], authrestartUser: "ops", drainCommand: [], passwordCommand: [], volumeOwner: "", go: [], services: [], pendingMaxAgeDays: 3 });
     expect(() => parse({ enable: true })).toThrow("apply.osUpdate: unknown key enable");
     expect(() => parse({ enabled: "yes" })).toThrow("apply.osUpdate.enabled must be true or false");
     expect(() => parse({ drainTimeoutS: 0 })).toThrow("apply.osUpdate.drainTimeoutS");
@@ -489,6 +513,7 @@ describe("apply.osUpdate config", () => {
 // The install and the restart (OUP-523): one row group per step of the install.
 const AUTH = `sudo -n ${OS_HELPER} authrestart`;
 const INSTALL = `sudo -n ${OS_HELPER} install macOS Example 27.2.1-24Z99`;
+const CLIENT = `${PWCMD} --stdout --why oUpdate installs macOS Example 27.2.1-24Z99 on hosta`;
 const PENDING = `${STATE}/os-update-pending.json`;
 const RESULT = `${STATE}/os-update-result.json`;
 const USED = `${STATE}/os-update-go-used.json`;
@@ -571,6 +596,8 @@ describe("osUpdateStep: the checks before the drain", () => {
     ["FileVault off", { "fdesetup status": { out: "FileVault is Off.\n" } }, "FileVault is not on"],
     ["authrestart unsupported", { "fdesetup supportsauthrestart": { out: "false\n" } }, "does not support an authenticated restart"],
     ["the helper missing", { [`test -x ${OS_HELPER}`]: { rc: 1 } }, "privileged helper is not installed"],
+    ["the owner file missing", { [`test -f ${OS_OWNER}`]: { rc: 1 } }, "volume owner file"],
+    ["an old helper that does not take the owner's password", { [`grep -qF -- --stdinpass ${OS_HELPER}`]: { rc: 1 } }, "is an old one"],
     ["the drain command missing", { "test -x /opt/example/drain": { rc: 1 } }, "the drain command is not installed"],
     ["sudo refusing the install row", { [`sudo -n -l ${OS_HELPER} install`]: { rc: 1 } }, "install row"],
     ["sudo refusing the authrestart row", { [`sudo -n -l ${OS_HELPER} authrestart`]: { rc: 1 } }, "cannot run unattended"],
@@ -599,9 +626,10 @@ describe("osUpdateStep: drain, install, restart", () => {
     // Fails on: the order in osUpdateStep (osupdate.ts): a restart issued before its marker and result were on disk, the install before the drain, or an undrain after the restart.
     const r = await run({ ...BASE, launchctl: { out: LAUNCH(["com.example.svc"]) } }, { ...CFG, services: ["com.example.svc", "com.example.idle"] });
     expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 installed, restart issued on hosta; the next run reports the result");
-    const ev = r.ev.filter((e) => !/^run (fdesetup|test|sudo -n -l|sysctl|sw_vers|softwareupdate|launchctl)/.test(e));
+    const ev = r.ev.filter((e) => !/^run (fdesetup|test|grep|sudo -n -l|sysctl|sw_vers|softwareupdate|launchctl)/.test(e));
     expect(ev).toEqual([
       "run /opt/example/drain host drain hosta --timeout 600",
+      `run ${CLIENT}`,
       "write os-update-go-used.json",
       "write os-update-pending.json",
       `run ${INSTALL}`,
@@ -1017,6 +1045,7 @@ describe("osUpdateStep: one run at a time, and the whole config is read again", 
   test.each([
     ["allowLabels", { allowLabels: ["Other-1.0"] }],
     ["drainCommand", { drainCommand: ["/opt/other/drain", "host"] }],
+    ["passwordCommand", { passwordCommand: ["/opt/other/vault", "--stdout"] }],
     ["authrestartUser", { authrestartUser: "someone" }],
     ["maxMinorOnly", { maxMinorOnly: false }],
     ["services", { services: ["com.example.new"] }],
@@ -1040,4 +1069,211 @@ describe("osUpdateStep: one run at a time, and the whole config is read again", 
     expect(r.res?.failed).not.toContain("os:not-applied");
     expect(r.io.files.has(PENDING)).toBe(false);
   });
+});
+
+// The install is authenticated as the volume owner (OUP-614): the password comes from the configured command after the drain and goes to the helper on its stdin.
+describe("osUpdateStep: the install password", () => {
+  const WHY = "oUpdate installs macOS Example 27.2.1-24Z99 on hosta";
+  const everything = (r: Awaited<ReturnType<typeof run>>) => [...r.io.files.values(), ...r.io.written, ...r.calls, ...r.seen.map((c) => JSON.stringify({ ...(c.opts ?? {}), ...(c.k === INSTALL ? { stdin: undefined } : {}) })), r.res?.line ?? "", ...(r.res?.log ?? [])];
+  // The canary holds a double quote: a JSON file would hold it escaped, so both forms are looked for.
+  const ESC = JSON.stringify(CANARY).slice(1, -1);
+  const leaks = (r: Awaited<ReturnType<typeof run>>) => everything(r).filter((t) => t.includes(CANARY) || t.includes(ESC));
+  test("no password command: refused before the drain, nothing drained, nothing asked", async () => {
+    // Fails on: the passwordCommand check in osUpdateRun (osupdate.ts): a host was drained for an install that could not be authenticated.
+    const r = await run(BASE, { ...CFG, passwordCommand: [] });
+    expect(r.res?.line).toContain("no way to authenticate the install (osUpdate.passwordCommand)");
+    expect(r.res?.flagged).toBe(true);
+    expect(r.calls.some((c) => c.includes(" drain ") || c.startsWith(PWCMD))).toBe(false);
+  });
+  test("a password command that is not installed is refused before the drain", async () => {
+    // Fails on: the `test -x` of the password command (osupdate.ts): a drain followed by a command that cannot run.
+    const r = await run({ ...BASE, [`test -x ${PWCMD}`]: { rc: 1 } });
+    expect(r.res?.line).toContain("the password command is not installed");
+    expect(r.calls.some((c) => c.includes(" drain "))).toBe(false);
+  });
+  test("the command is run once, after the drain and the config recheck, with the fixed --why, no stdin, a small output bound and the card's wait", async () => {
+    // Fails on: the password call in osUpdateRun (osupdate.ts): a call before the drain, a --why that carried more than the label and the host, or an unbounded output.
+    const r = await run(BASE);
+    const at = r.calls.indexOf(CLIENT);
+    expect(r.calls.filter((c) => c.startsWith(PWCMD))).toEqual([CLIENT]);
+    expect(at).toBeGreaterThan(r.calls.indexOf("/opt/example/drain host drain hosta --timeout 600"));
+    expect(at).toBeLessThan(r.calls.indexOf(INSTALL));
+    const c = r.seen.find((s) => s.k === CLIENT)!;
+    expect(c.argv).toEqual([PWCMD, "--stdout", "--why", WHY]);
+    expect(c.opts?.stdin).toBeUndefined();
+    expect(c.opts?.maxBytes).toBeLessThanOrEqual(1024);
+    expect(c.opts?.timeoutMs).toBeGreaterThanOrEqual(660_000);
+  });
+  test("the helper gets the password plus a newline on its stdin, and no other command gets any stdin", async () => {
+    // Fails on: the install call in osUpdateRun (osupdate.ts): the password not delivered on stdin, or delivered to a command that should not have it.
+    const r = await run(BASE);
+    const withStdin = r.seen.filter((s) => s.opts?.stdin !== undefined);
+    expect(withStdin.map((s) => s.k)).toEqual([INSTALL]);
+    expect(withStdin[0]!.opts!.stdin).toBe(`${CANARY}\n`);
+    expect(r.res?.line).toContain("restart issued");
+  });
+  test("the password is in no argv, no file the run wrote, no log line, no result and no error text: success and every failure", async () => {
+    // Fails on: any leak path in osUpdateRun (osupdate.ts): the password in an argv, a log or note line, the marker or the result file, or the status line.
+    const cases: Record<string, Record<string, { rc?: number; out?: string; err?: string }>> = {
+      success: BASE,
+      "wrong password, the helper echoing it": { ...BASE, [INSTALL]: { rc: 1, out: `Failed to authenticate\nPassword: ${CANARY}\n`, err: `bad ${CANARY}` } },
+      "install fails": { ...BASE, [INSTALL]: { rc: 3, out: "boom\n" } },
+      "restart cannot run": { ...BASE, [AUTH]: { rc: 1, out: `no credential ${CANARY}\n` } },
+      "client fails, echoing it on stderr": { ...BASE, [PWCMD]: { rc: 1, out: CANARY, err: `card refused ${CANARY}` } },
+    };
+    for (const [name, a] of Object.entries(cases)) {
+      const r = await run(a);
+      expect(leaks(r), name).toEqual([]);
+      expect(r.seen.every((s) => !s.argv.some((w) => w.includes(CANARY))), name).toBe(true);
+    }
+  });
+  test("a refused, timed out, over-bound or failed client: not installed, undrained, the go-ahead NOT used, nothing restarted, no retry", async () => {
+    // Fails on: the client result check in osUpdateRun (osupdate.ts): an install after a password that was not released, or a go-ahead spent on it.
+    for (const c of [{ rc: 1, out: "" }, { rc: 1, out: CANARY }, { rc: 124, out: "", timedOut: true }, { rc: 125, out: "" }, { rc: 127, out: "" }]) {
+      const r = await run({ ...BASE, [PWCMD]: c });
+      expect(r.res?.line).toMatch(/password was not released|install password/);
+      expect(r.res?.failed).toEqual(["os:auth"]);
+      expect(r.res?.flagged).toBe(true);
+      expect(r.calls).not.toContain(INSTALL);
+      expect(r.calls).not.toContain(AUTH);
+      expect(r.calls).toContain(UNDRAIN);
+      expect(r.io.files.has(USED)).toBe(false);
+      expect(r.io.files.has(PENDING)).toBe(false);
+      expect(r.calls.filter((c2) => c2.startsWith(PWCMD))).toHaveLength(1);
+      expect(leaks(r)).toEqual([]);
+    }
+  });
+  test("a password the helper would refuse (empty, a line break, a NUL, over 256 bytes) is refused before the helper is run, and not shown", async () => {
+    // Fails on: the password shape check in osUpdateRun (osupdate.ts): a bad line sent on, or echoed in the status.
+    for (const out of ["", `${CANARY}\n`, `a${CANARY}\r`, `${CANARY}\0x`, `${CANARY}\nmore`, "p".repeat(257), "é".repeat(129)]) {
+      const r = await run({ ...BASE, [PWCMD]: { out } });
+      expect(r.res?.line).toContain("the password command printed something the helper would refuse");
+      expect(r.res?.failed).toEqual(["os:auth"]);
+      expect(r.calls).not.toContain(INSTALL);
+      expect(r.io.files.has(USED)).toBe(false);
+      expect(leaks(r)).toEqual([]);
+    }
+    for (const out of ["p".repeat(256), "é".repeat(128), CANARY]) expect((await run({ ...BASE, [PWCMD]: { out } })).calls).toContain(INSTALL);
+  });
+  test("a wrong password (softwareupdate says it failed to authenticate): the install failed, no restart, no second try, the go-ahead is used and the log says so", async () => {
+    // Fails on: the install failure branch in osUpdateRun (osupdate.ts): a retry loop, a restart, or a log that did not say the go-ahead is spent.
+    const r = await run({ ...BASE, [INSTALL]: { rc: 1, out: "Password:\nFailed to authenticate\n" } });
+    expect(r.res?.failed).toEqual(["os:install"]);
+    expect(r.res?.log.join("\n")).toContain("softwareupdate did not accept the password");
+    expect(r.res?.log.join("\n")).toContain("the install did not start");
+    expect(r.res?.log.join("\n")).toContain("the go-ahead is used: a new go-ahead is needed to try again");
+    expect(r.calls.filter((c) => c === INSTALL)).toHaveLength(1);
+    expect(r.calls.filter((c) => c.startsWith(PWCMD))).toHaveLength(1);
+    expect(r.calls).not.toContain(AUTH);
+    expect(JSON.parse(r.io.files.get(USED)!)).toEqual([{ label: "macOS Example 27.2.1-24Z99", ref: "ref-1" }]);
+  });
+  test("a short password, or one that shows twice in the text, withholds the whole helper text: no mark can point at it", async () => {
+    // Fails on: clean in osUpdateRun (osupdate.ts): a password "in" turned "Installing" into "Inst***g".
+    for (const [pw, text] of [["in", "Installing update\nDone\n"], ["abcdefgh", "abcdefgh and abcdefgh\n"], ["x", "Password: x\n"]] as const) {
+      const r = await run({ ...BASE, [PWCMD]: { out: pw }, [INSTALL]: { rc: 1, out: text } });
+      const shown = [r.res?.log.join("\n") ?? "", r.io.files.get(RESULT) ?? ""].join("\n");
+      expect(shown).toContain("helper output withheld: it contains the password");
+      expect(shown).not.toMatch(/Inst\*\*\*|\*\*\*g|\*\*\* and/);
+      expect(shown).not.toContain(text.trim().split("\n")[0]!);
+    }
+    // A long password that shows once is marked as before; text without the password is kept whole.
+    const once = await run({ ...BASE, [PWCMD]: { out: "abcdefgh" }, [INSTALL]: { rc: 1, out: "bad abcdefgh end\n" } });
+    expect(once.res?.log.join("\n")).toContain("bad *** end");
+    const none = await run({ ...BASE, [PWCMD]: { out: "in" }, [INSTALL]: { rc: 1, out: "Mount failed\n" } });
+    expect(none.res?.log.join("\n")).toContain("Mount failed");
+  });
+  test("an install that exits 0 but says authentication failed is a failure: no restart, the go-ahead used; a plain success text is not", async () => {
+    // Fails on: the authFailed test in osUpdateRun (osupdate.ts): an exit 0 with a failed authentication was taken as an install and the host restarted.
+    for (const out of ["Password:\nFailed to authenticate\n", "authentication is invalid\n", "Not authorized: authentication error\n", "incorrect password, authenticate again\n"]) {
+      const r = await run({ ...BASE, [INSTALL]: { rc: 0, out } });
+      expect(r.res?.failed).toEqual(["os:install"]);
+      expect(r.calls).not.toContain(AUTH);
+      expect(r.io.files.has(PENDING)).toBe(false);
+      expect(JSON.parse(r.io.files.get(USED)!)).toEqual([{ label: "macOS Example 27.2.1-24Z99", ref: "ref-1" }]);
+    }
+    const ok = await run({ ...BASE, [INSTALL]: { rc: 0, out: "Authenticated as the volume owner\nDownloading\nDone\n" } });
+    expect(ok.res?.failed ?? []).toEqual([]);
+    expect(ok.calls).toContain(AUTH);
+    // A failure word without authentication in the text (a skipped download, say) with exit 0 is not an authentication failure.
+    const other = await run({ ...BASE, [INSTALL]: { rc: 0, out: "One optional download failed, skipped\nDone\n" } });
+    expect(other.res?.failed ?? []).toEqual([]);
+    expect(other.calls).toContain(AUTH);
+  });
+  test("a client that prints bytes that are not valid UTF-8 is refused before the helper, and the go-ahead is not used", async () => {
+    // Fails on: the U+FFFD check in passwordShape (osupdate.ts): a password altered by the text decode was sent and spent the go-ahead.
+    const r = await run({ ...BASE, [PWCMD]: { out: "pw\uFFFDbad" } });
+    expect(r.res?.line).toContain("not valid UTF-8");
+    expect(r.res?.failed).toEqual(["os:auth"]);
+    expect(r.calls).not.toContain(INSTALL);
+    expect(r.io.files.has(USED)).toBe(false);
+  });
+  test("a dry run never runs the password command", async () => {
+    // Fails on: the dry-run return in osUpdateRun (osupdate.ts): a card requested by a run that installs nothing.
+    const r = await run(BASE, CFG, { dryRun: true, platform: "darwin" });
+    expect(r.calls.some((c) => c.startsWith(PWCMD))).toBe(false);
+  });
+  test("the drain command that exits 0 without DRAINED <host> says so", async () => {
+    // Fails on: the drain contract message in osUpdateRun (osupdate.ts): the operator was told only "failed (rc 0)".
+    const r = await run({ ...BASE, "/opt/example/drain host drain": { rc: 0, out: "ok\n" } });
+    expect(r.res?.line).toContain("drain command did not print DRAINED hosta");
+    expect(r.calls).not.toContain(INSTALL);
+  });
+  test("through the real exec: the command's stdout is not a tty or a file, its output reaches the helper's stdin and nothing else", async () => {
+    // Fails on: the password call and the install call in osUpdateRun (osupdate.ts) with a real process on each side: a client whose fd 1 is not a pipe exits 9 here, and the helper stub sees what it is really sent.
+    resetStopping();
+    const dir = mkdtempSync(join(tmpdir(), "oupdate-ospw-"));
+    try {
+      const sh = (name: string, body: string) => {
+        const f = join(dir, name);
+        writeFileSync(f, `#!/bin/sh\n${body}\n`);
+        chmodSync(f, 0o755);
+        return f;
+      };
+      const drainer = sh("drainer", 'case "$2" in drain) echo "DRAINED hosta" ;; esac');
+      // The client: refuses a tty or a regular file on fd 1 (either would hold the password; the real client refuses them too), prints the raw password with no newline, notes on stderr. (Bun's pipe may be a socket pair, so the check is "neither", not -p.)
+      const client = sh("client", `[ -t 1 ] && exit 9\n[ -f /dev/fd/1 ] && exit 9\necho "$@" > ${join(dir, "client.argv")}\necho "a card was approved" >&2\nprintf '%s' '${CANARY.replace(/'/g, "'\\''")}'`);
+      const helper = sh("helper", `echo "$@" > ${join(dir, "helper.argv")}\ncat > ${join(dir, "helper.stdin")}\necho installed`);
+      const x: Exec = async (argv, o) => {
+        if (argv[0] === "sudo" && argv[2] === OS_HELPER && argv[3] === "install") return realExec([helper, ...argv.slice(3)], o);
+        const p = pre(argv);
+        if (p && !argv[0]!.startsWith(dir)) return p;
+        return realExec(argv, o);
+      };
+      const cfg = { ...CFG, drainCommand: [drainer, "host"], passwordCommand: [client, "--stdout"] };
+      const res = await osUpdateStep(x, "hosta", cfg, opts(mem(), { reload: async () => cfg }));
+      expect(res?.line).toContain("restart issued");
+      expect(readFileSync(join(dir, "helper.stdin"), "utf8")).toBe(`${CANARY}\n`);
+      expect(readFileSync(join(dir, "helper.argv"), "utf8").trim()).toBe("install macOS Example 27.2.1-24Z99");
+      expect(readFileSync(join(dir, "client.argv"), "utf8").trim()).toBe(`--stdout --why oUpdate installs macOS Example 27.2.1-24Z99 on hosta`);
+      for (const t of [res?.line ?? "", ...(res?.log ?? []), readFileSync(join(dir, "helper.argv"), "utf8"), readFileSync(join(dir, "client.argv"), "utf8")]) expect(t).not.toContain(CANARY);
+    } finally {
+      resetStopping();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+  test("the exec's own failure paths (timeout, nonzero rc, a command that cannot start) never carry the stdin it was given", async () => {
+    // Fails on: realExec (exec.ts): its stdin option echoed in a result, an error text or a log line on any failure path.
+    resetStopping();
+    const dir = mkdtempSync(join(tmpdir(), "oupdate-osfail-"));
+    try {
+      const sleeper = join(dir, "sleeper");
+      writeFileSync(sleeper, "#!/bin/sh\ncat > /dev/null\nsleep 30\n");
+      chmodSync(sleeper, 0o755);
+      const loud = join(dir, "loud");
+      writeFileSync(loud, "#!/bin/sh\necho failing >&2\nexit 3\n");
+      chmodSync(loud, 0o755);
+      const results = [
+        await realExec([sleeper], { stdin: `${CANARY}\n`, timeoutMs: 300, soft: true }),
+        await realExec([loud], { stdin: `${CANARY}\n` }),
+        await realExec([join(dir, "absent")], { stdin: `${CANARY}\n` }),
+      ];
+      expect(results.map((r) => r.rc)).toEqual([124, 3, 127]);
+      expect(results[0]!.timedOut).toBe(true);
+      expect(results[2]!.spawnFailed).toBe(true);
+      expect(JSON.stringify(results)).not.toContain(CANARY);
+    } finally {
+      resetStopping();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

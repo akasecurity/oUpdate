@@ -1906,7 +1906,7 @@ describe("app bundles", () => {
 
 describe("os update step", () => {
   const ymd = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-  const os = { enabled: true, drainTimeoutS: 60, maxMinorOnly: true, allowLabels: [], authrestartUser: "ops", drainCommand: ["/opt/example/drain", "host"], go: [{ host: "hosta", ref: "ref-1", by: "lead", date: ymd(new Date(Date.now() - 86_400_000)), expires: ymd(new Date(Date.now() + 30 * 86_400_000)), labels: [] }], services: [], pendingMaxAgeDays: 3 };
+  const os = { enabled: true, drainTimeoutS: 60, maxMinorOnly: true, allowLabels: [], authrestartUser: "ops", drainCommand: ["/opt/example/drain", "host"], passwordCommand: ["/opt/example/vault", "--stdout"], volumeOwner: "", go: [{ host: "hosta", ref: "ref-1", by: "lead", date: ymd(new Date(Date.now() - 86_400_000)), expires: ymd(new Date(Date.now() + 30 * 86_400_000)), labels: [] }], services: [], pendingMaxAgeDays: 3 };
   const LIST = "* Label: macOS Example 27.2.1-24Z99\n\tTitle: macOS Example 27.2.1, Version: 27.2.1, Size: 1K, Recommended: YES, Action: restart,\n";
   const answer = (drain: { rc: number; out: string }, seen: string[]) => (e: HostExec): HostExec => async (argv, o) => {
     const k = argv.join(" ");
@@ -1914,7 +1914,7 @@ describe("os update step", () => {
     if (k === "sw_vers -productVersion") return { rc: 0, out: "27.2\n", err: "" };
     if (k === "fdesetup status") return { rc: 0, out: "FileVault is On.\n", err: "" };
     if (k === "fdesetup supportsauthrestart") return { rc: 0, out: "true\n", err: "" };
-    if (k.startsWith("test -x ") || k.startsWith("sudo -n -l ") || k === "sw_vers -buildVersion" || k.startsWith("sysctl ")) return { rc: 0, out: "x\n", err: "" };
+    if (k.startsWith("test -x ") || k.startsWith("test -f ") || k.startsWith("grep -qF ") || k.startsWith("sudo -n -l ") || k === "sw_vers -buildVersion" || k.startsWith("sysctl ")) return { rc: 0, out: "x\n", err: "" };
     if (k.startsWith("sudo -n /usr/local/sbin/os-update install")) return { rc: 1, out: "", err: "" };
     if (k.startsWith("/opt/example/drain host ")) {
       seen.push(k);

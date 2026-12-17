@@ -832,6 +832,26 @@ function drainCommand(v: Obj, w: string): string[] {
   return c;
 }
 
+/**
+ * apply.osUpdate.passwordCommand: the argv prefix of the command that prints the volume owner's password on stdout (the step appends `--why <text>` itself).
+ * First element an absolute path; after /usr/bin/env a word may be NAME=value (a scheduled job has no environment); no word empty, with whitespace, a control or
+ * zero-width character or over 4096 characters; no `--why` (it is the step's); [] is not set (the step then refuses before the drain).
+ */
+function passwordCommand(v: Obj, w: string): string[] {
+  const c = list(v, "passwordCommand", w);
+  if (c === undefined || !c.length) return [];
+  if (c.length > RESTART_ARGV_MAX || !isAbsolute(c[0]!) || c.some((e) => e === "" || e.length > 4096 || /[\s\x00-\x1f\x7f-\x9f\u200b-\u200f\u2060\ufeff]/.test(e) || e === "--why" || e.startsWith("--why="))) throw new Error(`${w}.passwordCommand must be a list of at most ${RESTART_ARGV_MAX} words with an absolute path first, no empty word, no word with whitespace or a control character, and no --why (the step adds it)`);
+  return c;
+}
+
+/** The volume owner: the account whose password the install is authenticated with; it goes into the grant's owner file, so anything but one lower-case short name is an error. */
+function volumeOwner(v: Obj, w: string): string {
+  if (v.volumeOwner === undefined) return "";
+  const u = typeof v.volumeOwner === "string" ? v.volumeOwner : undefined;
+  if (u === undefined || !USER_NAME.test(u)) throw new Error(`${w}.volumeOwner must be a lower-case user short name (letters, digits, _ and -, at most 32, not starting with a digit or -)`);
+  return u;
+}
+
 /** The authrestart user: a lower-case macOS short name; it later goes into a privileged-helper slot, so anything else is an error. */
 function osUser(v: Obj, w: string): string {
   const u = str(v, "authrestartUser", w);
@@ -887,7 +907,7 @@ function osServices(v: Obj, w: string): string[] {
 function parseOsUpdate(v: unknown, w: string): OsUpdateConfig {
   if (v === undefined) return { ...OS_UPDATE_DEFAULTS, allowLabels: [], go: [], services: [] };
   if (!isObj(v)) throw new Error(`${w} must be an object`);
-  for (const k of Object.keys(v)) if (!["enabled", "drainTimeoutS", "maxMinorOnly", "allowLabels", "authrestartUser", "drainCommand", "go", "services", "pendingMaxAgeDays"].includes(k)) throw new Error(`${w}: unknown key ${k}`);
+  for (const k of Object.keys(v)) if (!["enabled", "drainTimeoutS", "maxMinorOnly", "allowLabels", "authrestartUser", "volumeOwner", "drainCommand", "passwordCommand", "go", "services", "pendingMaxAgeDays"].includes(k)) throw new Error(`${w}: unknown key ${k}`);
   const maxMinor = v.maxMinorOnly;
   if (maxMinor !== undefined && typeof maxMinor !== "boolean") throw new Error(`${w}.maxMinorOnly must be true or false`);
   return {
@@ -896,7 +916,9 @@ function parseOsUpdate(v: unknown, w: string): OsUpdateConfig {
     maxMinorOnly: maxMinor ?? OS_UPDATE_DEFAULTS.maxMinorOnly,
     allowLabels: list(v, "allowLabels", w) ?? [],
     authrestartUser: osUser(v, w),
+    volumeOwner: volumeOwner(v, w),
     drainCommand: drainCommand(v, w),
+    passwordCommand: passwordCommand(v, w),
     go: goAheads(v, w),
     services: osServices(v, w),
     pendingMaxAgeDays: posInt(v, "pendingMaxAgeDays", w, 30) ?? OS_UPDATE_DEFAULTS.pendingMaxAgeDays,

@@ -19,6 +19,13 @@ export interface OsUpdateConfig {
   drainCommand: string[];
   /** The user the privileged helper's rows run as (the authrestart user); "" raises nothing. */
   authrestartUser: string;
+  /** The account that owns the boot volume: the install is authenticated with its password (the grant's owner file); "" is unset. */
+  volumeOwner: string;
+  /**
+   * The command that prints the volume owner's password on stdout, as an argv prefix (first element an absolute path). The step appends `--why <text>`
+   * and runs it after the drain, once per update; its stdout is the raw password and nothing else. [] (the default): the step refuses before the drain.
+   */
+  passwordCommand: string[];
   /** The host's go-ahead: the only thing that lets the step drain, install and restart. [] (the default): none, the step names the update and stops. */
   go: GoAhead[];
   /** launchd labels expected running: read before the drain, compared after the restart. [] (the default): no service check. */
@@ -37,7 +44,7 @@ export interface GoAhead {
   labels: string[];
 }
 
-export const OS_UPDATE_DEFAULTS: OsUpdateConfig = { enabled: false, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "", drainCommand: [], go: [], services: [], pendingMaxAgeDays: 3 };
+export const OS_UPDATE_DEFAULTS: OsUpdateConfig = { enabled: false, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "", volumeOwner: "", drainCommand: [], passwordCommand: [], go: [], services: [], pendingMaxAgeDays: 3 };
 
 export interface PendingOs {
   /** The label as softwareupdate printed it: the key a later install goes by. */
@@ -104,6 +111,17 @@ export interface OsUpdateResult {
   flagged: boolean;
 }
 
+/** The wait for the password command: the card it asks for waits up to 600 s for a person. Its stdout is one short line: a longer answer is stopped, never read. */
+const PASSWORD_WAIT_MS = 660_000;
+const PASSWORD_MAX_OUT = 1024;
+/** Why the password the command printed would be refused by the helper (empty, over 256 bytes, a NUL, CR or LF), or undefined when it is fine. Never says what it was. */
+function passwordShape(out: string): string | undefined {
+  if (out === "" || Buffer.byteLength(out) > 256 || /[\0\r\n]/.test(out)) return "the password command printed something the helper would refuse (empty, over 256 bytes, or a line break or NUL byte)";
+  // The exec decodes the client's bytes as text: bytes that are not valid UTF-8 would come back altered (U+FFFD), so the helper would get a different password.
+  if (out.includes("\uFFFD")) return "the password command printed bytes that are not valid UTF-8 (the exec would alter them)";
+  return undefined;
+}
+
 const HOST_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 /** The authrestart user: a lower-case macOS short name (letters, digits, _ and -, at most 32), never anything a shell or an argv option could read. */
 export const USER_NAME = /^[a-z_][a-z0-9_-]{0,31}$/;
@@ -114,6 +132,8 @@ export const SERVICE_OK = /^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$/;
 
 /** The privileged helper (scripts/os-update, installed from `oupdate os-update-grant`): two rows only, `install <label>` and `authrestart`. */
 export const OS_HELPER = "/usr/local/sbin/os-update";
+/** One line: the volume owner's account name, read by the helper (never an argument): the account whose password authenticates the install. */
+export const OS_OWNER = "/private/etc/os-update.owner";
 const PENDING_FILE = "os-update-pending.json";
 const RESULT_FILE = "os-update-result.json";
 const USED_FILE = "os-update-go-used.json";
@@ -389,6 +409,7 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
   const label = shown(pick.label);
   if (!cfg.authrestartUser) return finish(done(`${label} pending, no authrestart user configured (osUpdate.authrestartUser)`, { flagged: true }));
   if (!cfg.drainCommand.length) return finish(done(`${label} pending, no drain command configured (osUpdate.drainCommand)`, { flagged: true }));
+  if (!cfg.passwordCommand.length) return finish(done(`${label} pending, no way to authenticate the install (osUpdate.passwordCommand): the install runs as the volume owner`, { flagged: true }));
   // The go-ahead: the only thing that lets this step act on a host. None: the update is named and nothing is drained.
   const gate = goAheadFor(cfg, host, pick.label, localDay(now()));
   if (!gate.go) return finish(done(`${label} pending, ${gate.why}; nothing drained`));
@@ -422,7 +443,11 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
   const sup = await x(["fdesetup", "supportsauthrestart"], { soft: true, timeoutMs: 20_000 });
   if (sup.rc !== 0 || sup.out.trim() !== "true") return refuse("this host does not support an authenticated restart");
   if ((await x(["test", "-x", OS_HELPER], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse(`the privileged helper is not installed at ${OS_HELPER} (oupdate os-update-grant)`);
+  if ((await x(["test", "-f", OS_OWNER], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse(`the volume owner file ${OS_OWNER} is missing or not a regular file (oupdate os-update-grant)`);
+  // The helper is world-readable: an old one (before the owner's password) does not name --stdinpass and is refused before any password is released. Whether the installed copy is the pinned one is checked by the grant's own hash, which needs root.
+  if ((await x(["grep", "-qF", "--", "--stdinpass", OS_HELPER], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse(`the privileged helper at ${OS_HELPER} is an old one (it does not take the owner's password): install the grant again (oupdate os-update-grant)`);
   if ((await x(["test", "-x", cmd[0]!], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse("the drain command is not installed");
+  if ((await x(["test", "-x", cfg.passwordCommand[0]!], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse("the password command is not installed");
   if ((await x(["sudo", "-n", "-l", OS_HELPER, "install", pick.label], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse("sudo does not allow the helper's install row for this label without a password");
   if ((await x(["sudo", "-n", "-l", OS_HELPER, "authrestart"], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse("sudo does not allow the helper's authrestart row without a password, so the restart cannot run unattended");
   const verNow = await x(["sw_vers", "-productVersion"], { soft: true, timeoutMs: 20_000 });
@@ -474,23 +499,44 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
       const again = fresh ? goAheadFor(fresh, host, pick.label, localDay(now())) : { why: "the config could not be read again" };
       const same = (a: GoAhead, b: GoAhead) => a.ref === b.ref && a.by === b.by && a.date === b.date && a.expires === b.expires && JSON.stringify(a.labels) === JSON.stringify(b.labels);
       const usedAgain = again.go && fresh?.enabled ? await readUsed() : undefined;
-      const SETTINGS = ["allowLabels", "drainCommand", "authrestartUser", "maxMinorOnly", "services", "drainTimeoutS"] as const;
+      const SETTINGS = ["allowLabels", "drainCommand", "passwordCommand", "authrestartUser", "maxMinorOnly", "services", "drainTimeoutS"] as const;
       const edited = fresh ? SETTINGS.filter((k) => JSON.stringify(fresh![k]) !== JSON.stringify(cfg[k])) : [];
       if (edited.length && again.go && fresh?.enabled) res = done(`${label} pending, ${host} drained, then ${edited.join(", ")} changed in the config; not installed`, { flagged: true });
       else if (!fresh?.enabled && fresh) res = done(`${label} pending, ${host} drained, then the OS-update step was switched off in the config; not installed`, { flagged: true });
       else if (!again.go || !same(again.go, go)) res = done(`${label} pending, ${host} drained, then ${again.why ?? "its go-ahead changed and is not acted on"}; not installed`, { flagged: true });
       else if (!usedAgain || usedAgain.some((u) => u.label === pick!.label && u.ref === go.ref)) res = done(`${label} pending, ${host} drained, then the record of used go-aheads was unreadable or names it; not installed`, { flagged: true });
       else {
-        // Recorded before anything runs, so a run that dies in the install never repeats it under the same go-ahead.
-        await io.write(usedPath!, JSON.stringify([...usedAgain, { label: pick.label, ref: go.ref }]));
-        await io.write(markerPath, JSON.stringify(marker));
-        const inst = await x(["sudo", "-n", OS_HELPER, "install", pick.label], { soft: true, timeoutMs: 2 * 3600 * 1000 });
-        const result = { label: pick.label, install: { rc: inst.rc, tail: tailLines(`${inst.out}\n${inst.err}`) }, at: now().toISOString() };
-        if (inst.rc !== 0) {
+        // The owner's password, asked for now (the card waits for a person for minutes): after the drain and the recheck, before anything is recorded. A card that is
+        // refused, timed out or expired leaves the go-ahead unused: nothing was installed, so the same go-ahead can try again.
+        const asked = await x([...cfg.passwordCommand, "--why", `oUpdate installs ${label} on ${host}`], { soft: true, timeoutMs: PASSWORD_WAIT_MS, maxBytes: PASSWORD_MAX_OUT });
+        const bad = asked.rc !== 0 || asked.timedOut || asked.truncated ? `the install password was not released (the password command ${asked.timedOut ? "timed out" : asked.truncated ? "printed too much" : asked.spawnFailed ? "did not start" : `exited ${asked.rc}`})` : passwordShape(asked.out);
+        if (bad) {
+          note(`os update: ${bad}`);
+          res = done(`${label} pending, ${bad}; not installed, ${host} undrained, nothing restarted, the go-ahead not used`, { failed: ["os:auth"], flagged: true });
+        } else {
+          // Recorded before anything runs, so a run that dies in the install never repeats it under the same go-ahead.
+          await io.write(usedPath!, JSON.stringify([...usedAgain, { label: pick.label, ref: go.ref }]));
+          await io.write(markerPath, JSON.stringify(marker));
+          const secret = asked.out;
+          const inst = await x(["sudo", "-n", OS_HELPER, "install", pick.label], { soft: true, timeoutMs: 2 * 3600 * 1000, stdin: `${secret}\n` });
+          // Whatever the helper printed is shown with the password blanked, whatever it was.
+          // A password under 8 bytes, or one that occurs more than once in the text, would show itself by the marks: that text is withheld whole.
+          const clean = (t: string) => {
+            const n = t.split(secret).length - 1;
+            if (n === 0) return t;
+            return Buffer.byteLength(secret) < 8 || n > 1 ? "helper output withheld: it contains the password" : t.split(secret).join("***");
+          };
+          const result = { label: pick.label, install: { rc: inst.rc, tail: tailLines(clean(`${inst.out}\n${inst.err}`)) }, at: now().toISOString() };
+        const instText = `${inst.out}\n${inst.err}`;
+        // Fail closed: an install text that says authentication failed is a failure even when the exit code is 0.
+        const authFailed = /authenticat/i.test(instText) && /failed|incorrect|invalid|not authorized/i.test(instText);
+        if (inst.rc !== 0 || authFailed) {
           await io.remove(markerPath);
           await io.write(join(stateDir, RESULT_FILE), JSON.stringify(result));
-          note(`os update: the install of ${label} exited ${inst.rc}: ${result.install.tail}`);
-          res = done(`${label} FAILED to install (rc ${inst.rc}); ${host} undrained`, { failed: ["os:install"], flagged: true });
+          note(`os update: the install of ${label} ${inst.rc !== 0 ? `exited ${inst.rc}` : "exited 0 but reported an authentication failure"}: ${result.install.tail}`);
+          if (/authenticat/i.test(instText)) note("os update: the install did not start: softwareupdate did not accept the password (the stored password is wrong or the account is not the volume owner); not tried again");
+          note("os update: the go-ahead is used: a new go-ahead is needed to try again");
+          res = done(`${label} FAILED to install (rc ${inst.rc}${inst.rc === 0 ? ", authentication failure reported" : ""}); ${host} undrained`, { failed: ["os:install"], flagged: true });
         } else {
           // Everything the next run reads is on disk before the restart: the session that runs it is cut.
           marker.installed = true;
@@ -507,9 +553,10 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
           } else {
             marker.restartIssued = false;
             await io.write(markerPath, JSON.stringify(marker));
-            note(`os update: the restart exited ${rs.rc}: ${tailLines(`${rs.out}\n${rs.err}`)}`);
+            note(`os update: the restart exited ${rs.rc}: ${tailLines(clean(`${rs.out}\n${rs.err}`))}`);
             res = done(`${label} installed, restart owed: run as an administrator: sudo fdesetup authrestart`, { flagged: true });
           }
+        }
         }
       }
     } else if (d.rc === 1) {
@@ -519,8 +566,10 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
     } else {
       const why = startFailure(d);
       notStarted = why;
-      note(`os update: ${shown(cmd.join(" "), 200)} drain ${why ? `did not start (${why})` : `exited ${d.rc}`}`);
-      res = done(`${label} pending, drain ${why ? `did not start (${why})` : `failed (rc ${d.rc})`}`, { failed: ["os:drain"] });
+      // Exit 0 without the word is a drain command that does not follow the contract (README, osUpdate): said, not "failed (rc 0)".
+      const noWord = d.rc === 0 && !why;
+      note(`os update: ${shown(cmd.join(" "), 200)} drain ${why ? `did not start (${why})` : noWord ? `did not print DRAINED ${host}` : `exited ${d.rc}`}`);
+      res = done(`${label} pending, ${noWord ? `drain command did not print DRAINED ${host}` : `drain ${why ? `did not start (${why})` : `failed (rc ${d.rc})`}`}`, { failed: ["os:drain"] });
     }
   } finally {
     if (!isStopping() && !restartIssued) {

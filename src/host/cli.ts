@@ -379,8 +379,9 @@ export async function osUpdateGrantMain(argv: string[], deps: { helperPath?: str
   const cfg = loadConfig(c);
   const user = argv.includes("--user") ? c.user : cfg.osUpdate.authrestartUser || c.user;
   const labels = [...cfg.osUpdate.allowLabels, ...cfg.osUpdate.go.flatMap((g) => g.labels)];
+  if (!cfg.osUpdate.volumeOwner) throw new Error(`${c.config} has no apply.osUpdate.volumeOwner: name the account that owns the boot volume (the install is authenticated as it)`);
   const helper = readFileSync(deps.helperPath ?? join(import.meta.dir, "..", "..", "scripts", "os-update"), "utf8");
-  (deps.out ?? ((t: string) => process.stdout.write(t)))(renderGrant(osGrantFiles(labels, { user, helper })));
+  (deps.out ?? ((t: string) => process.stdout.write(t)))(renderGrant(osGrantFiles(labels, { user, owner: cfg.osUpdate.volumeOwner, helper })));
   return 0;
 }
 
