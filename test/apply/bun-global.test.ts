@@ -13,7 +13,7 @@ const DIR = "/home.test/.bun/install/global";
 const PKG = JSON.stringify({ dependencies: { "@example/cli": "^0.166.0", plain: "^1.0.0" } });
 const LS = (cli = "0.166.0", plain = "1.0.0") => `${DIR} node_modules (5 installed)\n├── @example/cli@${cli}\n└── plain@${plain}\n`;
 
-function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; latest?: Record<string, string | undefined>; addRc?: number; lands?: Record<string, string>; scripts?: string; review?: string; lockIntegrity?: string; budgetMs?: number; integrity?: Record<string, string>; viewRc?: number; noLock?: boolean; lock?: string; scriptsRc?: number; newDeps?: string } = {}) {
+function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; latest?: Record<string, string | undefined>; addRc?: number; lands?: Record<string, string>; scripts?: string; review?: string; lockIntegrity?: string; budgetMs?: number; integrity?: Record<string, string>; viewRc?: number; noLock?: boolean; lock?: string; scriptsRc?: number; newDeps?: string; days?: number; daysNote?: string } = {}) {
   const calls: string[] = [];
   const ls = [...(o.ls ?? [LS(), LS("0.174.0", "1.0.0")])];
   // bun.lock follows the tree bun last printed: one top-level entry per package with its integrity.
@@ -53,6 +53,8 @@ function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; lat
     trackStuck: () => [],
     record: async (e) => void records.push(...e),
     ...(o.budgetMs !== undefined ? { reviewBudgetMs: o.budgetMs } : {}),
+    ...(o.days !== undefined ? { newDepDays: o.days } : {}),
+    ...(o.daysNote !== undefined ? { newDepDaysNote: o.daysNote } : {}),
     into,
   });
   // Under a budget the reviewer runs out whatever time the call is given, then fails, as a stalled upstream does.
@@ -79,6 +81,13 @@ describe("bunGlobalSection", () => {
     expect(h.calls).toContain("npm view --json -- fresh@1.2.0 version dist.tarball dist.integrity");
     expect(s.status).toMatch(/FLAGGED.*added dependency fresh@1\.2\.0/);
     expect(h.calls.filter((c) => c.startsWith("bun add"))).toEqual([]);
+  });
+
+  test("the config's days and its note reach the shared lane's log", async () => {
+    // Fails on: newDepDays / newDepDaysNote not passed from bunGlobalSection to npmSection (bun-global.ts).
+    const s = await host({ days: 12, daysNote: "apply.npmNewDependencyDays must be a whole number: using the default 7" }).go(true);
+    expect(s.log).toContain("  bun: an added dependency that cannot be read waits 12 days after its version was published (apply.npmNewDependencyDays)");
+    expect(s.log).toContain("  bun: apply.npmNewDependencyDays must be a whole number: using the default 7");
   });
 
   test("a dry run lists what is outdated against the registry, records it, and installs nothing", async () => {

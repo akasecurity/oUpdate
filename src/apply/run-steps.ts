@@ -189,6 +189,7 @@ export async function npmStep(rt: RunCtx, npmRun: NpmRun): Promise<string> {
         trackStuck: (pending) => track("npm", pending),
         into: npmRun,
         newDep: (name, version) => readNewDependency(x, name, version, { npm, registry: cfg.npmRegistry }),
+        newDepDays: cfg.npmNewDependencyDays, newDepDaysNote: cfg.npmNewDependencyDaysNote,
         record: (e) => (rt.fresh.note(["npm"], e.map((x) => ({ kind: "npm" as const, name: x.name, from: x.from, to: x.to }))), rt.record.add(e)),
       });
       npmStatus = n.status;
@@ -211,6 +212,7 @@ export async function bunStep(rt: RunCtx, bunRun: NpmRun): Promise<string | unde
     const reg = npmRegistry({ base: cfg.npmRegistry.replace(/\/+$/, "") });
     const n = await bunGlobalSection(x, r, {
       bun, npm, host, registry: cfg.npmRegistry, dryRun, logFile: cfg.logFile, notify, reviewBudgetMs: cfg.reviewBudgetMs,
+      newDepDays: cfg.npmNewDependencyDays, newDepDaysNote: cfg.npmNewDependencyDaysNote,
       readText: (p) => fs.readFile(p),
       latest: (name) => reg.latest(name),
       trackStuck: (pending) => track("bun", pending),

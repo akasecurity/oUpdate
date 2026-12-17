@@ -34,6 +34,9 @@ export interface BunGlobalOptions {
   logFile?: string;
   /** The config's reviewBudgetMs: the review call's time, as in the npm lane. */
   reviewBudgetMs?: number;
+  /** The config's npmNewDependencyDays and its note, as in the npm lane. */
+  newDepDays?: number;
+  newDepDaysNote?: string;
   into?: NpmRun;
 }
 
@@ -97,6 +100,7 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
   const res = await npmSection(exec, r, {
     npm: o.npm, host: o.host, registry: o.registry, dryRun: o.dryRun, logFile: o.logFile, notify: o.notify, trackStuck: o.trackStuck, record: o.record, reviewBudgetMs: o.reviewBudgetMs, into: run,
     newDep: (name, version) => readNewDependency(exec, name, version, { npm: o.npm, registry: o.registry }),
+    newDepDays: o.newDepDays, newDepDaysNote: o.newDepDaysNote,
     globals: {
       label: "bun",
       async outdated() {
