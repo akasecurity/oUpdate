@@ -6,14 +6,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import type { Exec } from "../../src/apply/exec.ts";
-import { readNewDependency, type NewDepOptions } from "../../src/apply/npm-newdep.ts";
+import { publishedAt, readNewDependency, type NewDepOptions } from "../../src/apply/npm-newdep.ts";
 
 /** A gzip'd tar from [name, bytes | {link}] pairs, built by hand so a hostile name or a symlink can be made. */
-function tgz(entries: [string, string | Uint8Array | { link: string }][]): Uint8Array {
+function tgz(entries: [string, string | Uint8Array | { link: string } | { fifo: true } | { hardlink: string }][]): Uint8Array {
   const blocks: Uint8Array[] = [];
   for (const [name, body] of entries) {
-    const link = typeof body === "object" && "link" in body ? body.link : undefined;
-    const data = link !== undefined ? new Uint8Array() : typeof body === "string" ? new TextEncoder().encode(body) : (body as Uint8Array);
+    const link = typeof body === "object" && "link" in body ? body.link : typeof body === "object" && "hardlink" in body ? body.hardlink : undefined;
+    const flag = typeof body === "object" && "fifo" in body ? "6" : typeof body === "object" && "hardlink" in body ? "1" : link !== undefined ? "2" : "0";
+    const data = link !== undefined || (typeof body === "object" && "fifo" in body) ? new Uint8Array() : typeof body === "string" ? new TextEncoder().encode(body) : (body as Uint8Array);
     const h = new Uint8Array(512);
     const put = (at: number, s: string) => h.set(new TextEncoder().encode(s), at);
     put(0, name);
@@ -23,7 +24,7 @@ function tgz(entries: [string, string | Uint8Array | { link: string }][]): Uint8
     put(124, data.length.toString(8).padStart(11, "0") + "\0");
     put(136, "00000000000\0");
     put(148, "        ");
-    put(156, link !== undefined ? "2" : "0");
+    put(156, flag);
     if (link !== undefined) put(157, link);
     put(257, "ustar\0");
     put(263, "00");
@@ -37,6 +38,33 @@ function tgz(entries: [string, string | Uint8Array | { link: string }][]): Uint8
   let at = 0;
   for (const b of blocks) (all.set(b, at), (at += b.length));
   return gzipSync(all);
+}
+
+
+/** A zip (bsdtar sniffs the format from the bytes, so a .tgz can really be one) whose entries carry a Unix file mode: 0o140644 is a socket. */
+function zipWithModes(entries: [string, number, string][]): Uint8Array {
+  const enc = new TextEncoder();
+  const parts: Uint8Array[] = [];
+  const central: Uint8Array[] = [];
+  let at = 0;
+  const u16 = (n: number) => [n & 255, (n >> 8) & 255];
+  const u32 = (n: number) => [n & 255, (n >>> 8) & 255, (n >>> 16) & 255, (n >>> 24) & 255];
+  for (const [name, mode, body] of entries) {
+    const nm = enc.encode(name);
+    const data = enc.encode(body);
+    const crc = Bun.hash.crc32(data) >>> 0;
+    const local = new Uint8Array([0x50, 0x4b, 3, 4, ...u16(20), ...u16(0), ...u16(0), ...u16(0), ...u16(0), ...u32(crc), ...u32(data.length), ...u32(data.length), ...u16(nm.length), ...u16(0), ...nm, ...data]);
+    central.push(new Uint8Array([0x50, 0x4b, 1, 2, ...u16((3 << 8) | 20), ...u16(20), ...u16(0), ...u16(0), ...u16(0), ...u16(0), ...u32(crc), ...u32(data.length), ...u32(data.length), ...u16(nm.length), ...u16(0), ...u16(0), ...u16(0), ...u16(0), ...u32(mode * 65536), ...u32(at), ...nm]));
+    parts.push(local);
+    at += local.length;
+  }
+  const cdSize = central.reduce((n, c) => n + c.length, 0);
+  const end = new Uint8Array([0x50, 0x4b, 5, 6, ...u16(0), ...u16(0), ...u16(entries.length), ...u16(entries.length), ...u32(cdSize), ...u32(at), ...u16(0)]);
+  const all = [...parts, ...central, end];
+  const out = new Uint8Array(all.reduce((n, b) => n + b.length, 0));
+  let o = 0;
+  for (const b of all) (out.set(b, o), (o += b.length));
+  return out;
 }
 
 const sri = (b: Uint8Array) => `sha512-${createHash("sha512").update(b).digest("base64")}`;
@@ -164,21 +192,28 @@ describe("readNewDependency: fail closed", () => {
   });
   test("over the cap by its declared length, and by its bytes when none is declared", async () => {
     const big = tgz([["package/package.json", manifest()], ["package/a.js", "x".repeat(5000)]]);
-    expect((await read(big, { headers: { "content-length": String(big.length) } }, { maxDownloadBytes: 100 })).r.kind).toBe("unread");
+    expect((await read(big, { headers: { "content-length": String(big.length) } }, { maxDownloadBytes: 100 })).r).toMatchObject({ kind: "unscannable", version: "1.2.0", why: expect.stringContaining("too large to read") });
     const w = world(big);
     const stream = (async () => new Response(new ReadableStream({ start(c) { c.enqueue(big.slice(0, 60)); c.enqueue(big.slice(60)); c.close(); } }))) as unknown as typeof fetch;
     const r = await readNewDependency(w.exec, "dep", "1.2.0", { npm: "npm", registry: REG, fetch: stream, maxDownloadBytes: 100 });
-    expect(r.kind).toBe("unread");
+    expect(r).toMatchObject({ kind: "unscannable", version: "1.2.0", why: expect.stringContaining("too large to read") });
   });
   test("an archive that is not one", async () => {
     expect((await read(gzipSync(new TextEncoder().encode("not a tar")))).r.kind).toBe("unread");
+  });
+  test("link targets count toward the unpacked cap (the in-walk check): too large to read", async () => {
+    // A symlink lists with size 0, so only the unpack walk sees its bytes.
+    const links = tgz([["package/package.json", manifest()], ...Array.from({ length: 12 }, (_, i) => [`package/l${i}`, { link: `t${i}`.padEnd(90, "x") }] as [string, { link: string }])]);
+    const w = world(links);
+    const r = await readNewDependency(w.exec, "dep", "1.2.0", { npm: "npm", registry: REG, fetch: w.f, maxUnpackedBytes: 800 });
+    expect(r).toMatchObject({ kind: "unscannable", why: expect.stringContaining("too large to read") });
   });
   test("too many entries, too many unpacked bytes", async () => {
     const many = tgz([["package/package.json", manifest()], ...Array.from({ length: 12 }, (_, i) => [`package/f${i}.js`, "x".repeat(100)] as [string, string])]);
     const w = world(many);
     const base = { npm: "npm", registry: REG, fetch: w.f };
-    expect((await readNewDependency(w.exec, "dep", "1.2.0", { ...base, maxEntries: 5 })).kind).toBe("unread");
-    expect((await readNewDependency(w.exec, "dep", "1.2.0", { ...base, maxUnpackedBytes: 500 })).kind).toBe("unread");
+    expect((await readNewDependency(w.exec, "dep", "1.2.0", { ...base, maxEntries: 5 })).kind).toBe("unscannable");
+    expect((await readNewDependency(w.exec, "dep", "1.2.0", { ...base, maxUnpackedBytes: 500 })).kind).toBe("unscannable");
     expect((await readNewDependency(w.exec, "dep", "1.2.0", base)).kind).toBe("scannable");
   });
 });
@@ -201,6 +236,55 @@ describe("readNewDependency: a hostile tarball writes nothing outside its own di
       expect(left).toEqual([]);
     });
   }
+  // A member name is the package author's text. A name that reads like a size-cap message must not turn a hold-always error into "too large".
+  for (const [what, entries] of [
+    ["an unsafe member named like the entry cap", [["package/package.json", manifest()], ["../over the 1 cap", "x"]]],
+    ["an unsafe member named like the byte cap", [["package/package.json", manifest()], ["../over the 5 byte cap", "x"]]],
+    ["an unsafe member named like the unpacked cap", [["package/package.json", manifest()], ["../artifact over 5 bytes unpacked", "x"]]],
+    ["a special file named like a cap", [["package/package.json", manifest()], ["package/over the 1 cap", { fifo: true }]]],
+    ["a hard link named like a cap", [["package/package.json", manifest()], ["package/over 5 bytes unpacked", { hardlink: "package/nowhere over the 1 cap" }]]],
+    ["an entry through a symlink, named like a cap (the extractor's own error text)", [["package/package.json", manifest()], ["package/d", { link: "x" }], ["package/d/over the 1 cap", "y"]]],
+  ] as [string, [string, string | { link: string } | { fifo: true } | { hardlink: string }][]][]) {
+    test(`${what} is never "too large to read"`, async () => {
+      const { r, left } = await read(tgz(entries));
+      // An unsafe member and a special file are errors: unread, held whatever the age. A link is an archive problem. Neither is a size.
+      if (/^an unsafe|^a special/.test(what)) expect(r.kind).toBe("unread");
+      expect(r.kind === "unread" || (r.kind === "unscannable" && !r.why.includes("too large"))).toBe(true);
+      expect(left).toEqual([]);
+    });
+  }
+  // The always-held errors come before the size checks: a hostile member must not hide behind an oversize archive and clear by age.
+  const filler = (n: number) => Array.from({ length: n }, (_, i) => [`package/f${i}.js`, "x".repeat(100)] as [string, string]);
+  for (const [what, entries, caps] of [
+    ["an unsafe member and more entries than the entry cap", [["package/package.json", manifest()], ["../evil.txt", "x"], ...filler(12)], { maxEntries: 5 }],
+    ["an unsafe member and more declared bytes than the cap", [["package/package.json", manifest()], ["../evil.txt", "x"], ...filler(12)], { maxUnpackedBytes: 500 }],
+    ["a special file and more entries than the entry cap", [["package/package.json", manifest()], ["package/pipe", { fifo: true }], ...filler(12)], { maxEntries: 5 }],
+    ["a special file and more declared bytes than the cap", [["package/package.json", manifest()], ["package/pipe", { fifo: true }], ...filler(12)], { maxUnpackedBytes: 500 }],
+  ] as [string, [string, string | { fifo: true }][], { maxEntries?: number; maxUnpackedBytes?: number }][]) {
+    test(`${what}: unread, held whatever the age`, async () => {
+      const w = world(tgz(entries));
+      const r = await readNewDependency(w.exec, "dep", "1.2.0", { npm: "npm", registry: REG, fetch: w.f, ...caps });
+      expect(r.kind).toBe("unread");
+    });
+  }
+  // bsdtar sniffs the format from the bytes: a "tgz" that is a zip can list a socket (s), which tar itself cannot. Only -, d, l and h may appear.
+  for (const [what, caps] of [
+    ["an entry that is a socket", {}],
+    ["a socket and more entries than the entry cap", { maxEntries: 5 }],
+    ["a socket and more declared bytes than the cap", { maxUnpackedBytes: 500 }],
+  ] as [string, { maxEntries?: number; maxUnpackedBytes?: number }][]) {
+    test(`${what}: unread, held whatever the age`, async () => {
+      const zip = zipWithModes([["package/package.json", 0o100644, manifest()], ["package/sock", 0o140644, ""], ...Array.from({ length: 12 }, (_, i) => [`package/f${i}.js`, 0o100644, "x".repeat(100)] as [string, number, string])]);
+      const w = world(zip);
+      const r = await readNewDependency(w.exec, "dep", "1.2.0", { npm: "npm", registry: REG, fetch: w.f, ...caps });
+      expect(r.kind).toBe("unread");
+    });
+  }
+  test("an archive whose listing is over the byte cap always holds: an unsafe member behind it is not hidden by a size error", async () => {
+    const w = world(tgz([["package/package.json", manifest()], ["../evil.txt", "x"], ...filler(12)]));
+    const r = await readNewDependency(w.exec, "dep", "1.2.0", { npm: "npm", registry: REG, fetch: w.f, maxListBytes: 300 });
+    expect(r.kind).toBe("unread");
+  });
   test("only its own directory is deleted", async () => {
     const t = tmpRoot();
     try {
@@ -211,6 +295,62 @@ describe("readNewDependency: a hostile tarball writes nothing outside its own di
       expect(readdirSync(t.dir)).toEqual(["keep.txt"]);
     } finally {
       t.done();
+    }
+  });
+});
+
+// `npm view --json -- yallist time` (npm 12.2.3), trimmed to a few of its entries: a one-element array holding the whole map.
+const YALLIST_TIME = `[
+  {
+    "modified": "2024-04-09T19:21:45.008Z",
+    "created": "2015-12-18T08:02:25.789Z",
+    "1.0.0": "2015-12-18T08:02:25.789Z",
+    "3.1.1": "2019-09-30T20:07:18.343Z",
+    "4.0.0": "2019-09-30T20:08:08.970Z",
+    "5.0.0": "2024-04-09T19:21:44.844Z"
+  }
+]
+`;
+
+describe("publishedAt: when the registry says one version was published", () => {
+  const ask = async (out: string, rc = 0, version = "4.0.0") => {
+    const calls: string[] = [];
+    const exec: Exec = async (argv) => (calls.push(argv.join(" ")), { rc, out, err: "" });
+    return { r: await publishedAt(exec, "npm", "yallist", version), calls };
+  };
+  test("the time entry of that exact version, asked of the whole map", async () => {
+    const { r, calls } = await ask(YALLIST_TIME);
+    expect(r).toEqual({ ok: true, ms: Date.parse("2019-09-30T20:08:08.970Z") });
+    expect(calls).toEqual(["npm view --json -- yallist time"]);
+  });
+  test("the earliest publish time that counts is the start of 2010 (the registry's own start)", async () => {
+    expect((await ask(JSON.stringify([{ "4.0.0": "2010-01-01T00:00:00.000Z" }]))).r).toEqual({ ok: true, ms: Date.parse("2010-01-01T00:00:00.000Z") });
+  });
+  test("an older npm that prints the map itself is read too", async () => {
+    expect((await ask(JSON.stringify(JSON.parse(YALLIST_TIME)[0]))).r).toEqual({ ok: true, ms: Date.parse("2019-09-30T20:08:08.970Z") });
+  });
+  test("no entry for the version, a failed or unparseable answer, an odd shape, a bad date: no time", async () => {
+    for (const [out, rc, version] of [
+      [YALLIST_TIME, 0, "9.9.9"],
+      [YALLIST_TIME, 0, "modified"],
+      [YALLIST_TIME, 0, "created"],
+      [YALLIST_TIME, 1, "4.0.0"],
+      ["", 0, "4.0.0"],
+      ["nope", 0, "4.0.0"],
+      ["[]", 0, "4.0.0"],
+      ["[1]", 0, "4.0.0"],
+      ["[{}, {}]", 0, "4.0.0"],
+      [JSON.stringify([{ "4.0.0": "2019-09-30T20:08:08.970Z" }, {}]), 0, "4.0.0"],
+      [JSON.stringify([{ "4.0.0": 12345 }]), 0, "4.0.0"],
+      [JSON.stringify([{ "4.0.0": "yesterday" }]), 0, "4.0.0"],
+      [JSON.stringify([{ "4.0.0": "2019-09-30" }]), 0, "4.0.0"],
+      [JSON.stringify([{ "4.0.0": "" }]), 0, "4.0.0"],
+      [JSON.stringify([{ "4.0.0": "0000-01-01T00:00:00.000Z" }]), 0, "4.0.0"],
+      [JSON.stringify([{ "4.0.0": "1970-01-01T00:00:00.000Z" }]), 0, "4.0.0"],
+      [JSON.stringify([{ "4.0.0": "2009-12-31T23:59:59.999Z" }]), 0, "4.0.0"],
+    ] as [string, number, string][]) {
+      const { r } = await ask(out, rc, version);
+      expect(r.ok).toBe(false);
     }
   });
 });
