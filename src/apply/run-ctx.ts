@@ -36,6 +36,8 @@ export interface ApplyOptions {
   now?: Date;
   /** True once a signal is stopping oupdate: the done notice is not sent. */
   isStopping?: () => boolean;
+  /** Reads the host's apply config from disk again, for the OS-update step's go-ahead check after the drain. */
+  reloadOsUpdate?: () => Promise<ApplyConfig["osUpdate"]>;
   /** This machine's short host name, for the OS-update step's host check; default os.hostname(). A test seam. */
   localHost?: string;
   /** What the CLI will exit with when it is not the apply result: the signal's code after a stop, 1 once the log file could not be written. */

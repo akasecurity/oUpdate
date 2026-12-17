@@ -18,7 +18,7 @@ import type { ClaudePluginsConfig } from "./claude-plugins.ts";
 import { DEFAULT_PI_ROOTS, type PiPackagesConfig } from "./extensions/pi.ts";
 import type { PiPinConfig } from "./extensions/pin.ts";
 import { parseFirewallAllow, type FirewallAllow } from "./firewall.ts";
-import { OS_UPDATE_DEFAULTS, USER_NAME, type OsUpdateConfig } from "./osupdate.ts";
+import { LABEL_OK, OS_UPDATE_DEFAULTS, SERVICE_OK, USER_NAME, type GoAhead, type OsUpdateConfig } from "./osupdate.ts";
 import { validateReviewerSpec, type ReviewerSpec } from "../adapters/reviewer/spec.ts";
 
 export interface RestartHelper {
@@ -819,11 +819,54 @@ function osUser(v: Obj, w: string): string {
   return u;
 }
 
+const DAY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+/** A calendar day, YYYY-MM-DD, as a UTC day number; an error that names the key when it is not a real date. */
+function dayNumber(v: unknown, key: string, w: string): number {
+  const m = typeof v === "string" ? DAY_RE.exec(v) : null;
+  const t = m ? Date.UTC(+m[1]!, +m[2]! - 1, +m[3]!) : NaN;
+  if (!m || Number.isNaN(t) || new Date(t).toISOString().slice(0, 10) !== v) throw new Error(`${w}.${key} must be a date, YYYY-MM-DD`);
+  return Math.round(t / 86_400_000);
+}
+/** Free text of a go-ahead (who, which approval): printed in the report, so no control character and at most 120 characters. */
+function goText(v: Obj, key: string, w: string): string {
+  const t = v[key];
+  if (t === undefined) return "";
+  if (typeof t !== "string" || /[\x00-\x1f\x7f-\x9f]/.test(t) || t.length > 120) throw new Error(`${w}.${key} must be text of at most 120 characters with no control character`);
+  return t;
+}
+/** apply.osUpdate.go: the host's go-ahead(s), each {host, ref, by, date, expires, labels?}; expires within 90 days after date. A missing ref or by is kept: the step ignores that go-ahead with a line. */
+function goAheads(v: Obj, w: string): GoAhead[] {
+  const g = v.go;
+  if (g === undefined) return [];
+  if (!Array.isArray(g)) throw new Error(`${w}.go must be a list`);
+  return g.map((e, i) => {
+    const x = `${w}.go[${i}]`;
+    if (!isObj(e)) throw new Error(`${x} must be an object`);
+    for (const k of Object.keys(e)) if (!["host", "ref", "by", "date", "expires", "labels"].includes(k)) throw new Error(`${x}: unknown key ${k}`);
+    const host = e.host;
+    if (typeof host !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(host)) throw new Error(`${x}.host must be a host short name`);
+    const from = dayNumber(e.date, "date", x);
+    const to = dayNumber(e.expires, "expires", x);
+    if (to < from) throw new Error(`${x}.expires must not be before date`);
+    if (to - from > 90) throw new Error(`${x}.expires must be at most 90 days after date`);
+    const labels = list(e, "labels", x) ?? [];
+    for (const l of labels) if (!LABEL_OK.test(l)) throw new Error(`${x}.labels: ${JSON.stringify(l.slice(0, 40))} is not an update label (letters, digits, space, . _ + -)`);
+    return { host, ref: goText(e, "ref", x), by: goText(e, "by", x), date: e.date as string, expires: e.expires as string, labels };
+  });
+}
+/** apply.osUpdate.services: launchd labels expected running before and after a restart. */
+function osServices(v: Obj, w: string): string[] {
+  const l = list(v, "services", w) ?? [];
+  if (l.length > 50) throw new Error(`${w}.services must hold at most 50 labels`);
+  for (const n of l) if (!SERVICE_OK.test(n)) throw new Error(`${w}.services: ${JSON.stringify(n.slice(0, 40))} is not a launchd label`);
+  return l;
+}
+
 /** apply.osUpdate: every key optional, all off or inert by default (OS_UPDATE_DEFAULTS). */
 function parseOsUpdate(v: unknown, w: string): OsUpdateConfig {
-  if (v === undefined) return { ...OS_UPDATE_DEFAULTS, allowLabels: [] };
+  if (v === undefined) return { ...OS_UPDATE_DEFAULTS, allowLabels: [], go: [], services: [] };
   if (!isObj(v)) throw new Error(`${w} must be an object`);
-  for (const k of Object.keys(v)) if (!["enabled", "drainTimeoutS", "maxMinorOnly", "allowLabels", "authrestartUser", "drainCommand"].includes(k)) throw new Error(`${w}: unknown key ${k}`);
+  for (const k of Object.keys(v)) if (!["enabled", "drainTimeoutS", "maxMinorOnly", "allowLabels", "authrestartUser", "drainCommand", "go", "services", "pendingMaxAgeDays"].includes(k)) throw new Error(`${w}: unknown key ${k}`);
   const maxMinor = v.maxMinorOnly;
   if (maxMinor !== undefined && typeof maxMinor !== "boolean") throw new Error(`${w}.maxMinorOnly must be true or false`);
   return {
@@ -833,6 +876,9 @@ function parseOsUpdate(v: unknown, w: string): OsUpdateConfig {
     allowLabels: list(v, "allowLabels", w) ?? [],
     authrestartUser: osUser(v, w),
     drainCommand: drainCommand(v, w),
+    go: goAheads(v, w),
+    services: osServices(v, w),
+    pendingMaxAgeDays: posInt(v, "pendingMaxAgeDays", w, 30) ?? OS_UPDATE_DEFAULTS.pendingMaxAgeDays,
   };
 }
 

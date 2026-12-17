@@ -1,0 +1,26 @@
+#!/bin/bash
+# os-update install <label> | authrestart: the two rows of the OS-update step's privileged helper, run by root through a pinned sudoers grant.
+# install: the label must be a whole line of the root-owned allow-list (/private/etc/os-update.conf); runs `softwareupdate -i <label>` and nothing else (no restart option).
+# authrestart: runs `fdesetup authrestart` and nothing else. Refuses (exit 2) unless the allow-list and its directory are root-owned and not group/other-writable,
+# the label holds only letters, digits, space and . _ + - (and does not start with -), and the argument count is exact. No other row exists: no reboot, no shutdown.
+set -eu
+# The label check below is a character-class glob: its meaning must not depend on the caller's locale.
+export LC_ALL=C
+SU=/usr/sbin/softwareupdate
+FDE=/usr/bin/fdesetup
+CONF=/private/etc/os-update.conf
+die() { echo "os-update: $*" >&2; exit 2; }
+rootonly() { set -- $(/usr/bin/stat -f '%Su %Sp' "$1"); [ "$1" = root ] && case "$2" in ?????-??-?) ;; *) false ;; esac; }
+case "${1:-}" in
+  install)
+    [ $# -eq 2 ] || die "usage: os-update install <label>"
+    LABEL=$2
+    case "$LABEL" in ""|-*|*[!A-Za-z0-9\ ._+-]*) die "bad label" ;; esac
+    [ -f "$CONF" ] && [ ! -L "$CONF" ] && rootonly "$CONF" && rootonly "$(/usr/bin/dirname "$CONF")" || die "allow-list missing or not root-only"
+    /usr/bin/grep -qxF -- "$LABEL" "$CONF" || die "label not in the allow-list: $LABEL"
+    exec "$SU" -i "$LABEL" ;;
+  authrestart)
+    [ $# -eq 1 ] || die "usage: os-update authrestart"
+    exec "$FDE" authrestart ;;
+  *) die "usage: os-update install <label> | authrestart" ;;
+esac

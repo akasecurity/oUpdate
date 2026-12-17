@@ -163,7 +163,15 @@ async function osUpdateAfter(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: Ap
   // A finished run never becomes an abort for this step: a throw is its failure line and rc 1.
   let os: Awaited<ReturnType<typeof osUpdateStep>>;
   try {
-    os = await osUpdateStep(exec, cfg.host, cfg.osUpdate, { dryRun: opts.dryRun, platform: process.platform, localHost: opts.localHost ?? hostname().split(".")[0]! });
+    os = await osUpdateStep(exec, cfg.host, cfg.osUpdate, {
+      dryRun: opts.dryRun,
+      platform: process.platform,
+      localHost: opts.localHost ?? hostname().split(".")[0]!,
+      stateDir: cfg.stateDir,
+      ...(opts.reloadOsUpdate ? { reload: opts.reloadOsUpdate } : {}),
+      lock: opts.ownerLock ?? { take: realTakeLock, release: realReleaseLock },
+      io: { read: async (p) => (fs.readState ? fs.readState(p) : Promise.reject(new Error("the fs has no readState"))), write: (p, t) => fs.writeFile(p, t), remove: (p) => fs.remove(p) },
+    });
   } catch (e) {
     os = { line: `failed: ${shown(e instanceof Error ? e.message : String(e), 200)}`, log: [], failed: ["os:error"], flagged: false };
   }
