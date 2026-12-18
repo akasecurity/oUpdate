@@ -92,8 +92,8 @@ export async function typeBReview(env: TypeBEnv, r: Reviewer, pkg: string, tap: 
   const stableUrl = typeof info?.urls?.stable?.url === "string" ? info.urls.stable.url : "";
   const artifact = artifactKind(stableUrl);
   const upstream = artifact === "source" && tapIn(tap, o.upstreamTaps ?? []);
-  const kind = artifact === "prebuilt" ? "formula-only, prebuilt" : upstream ? "formula + release surface" : "formula + source";
-  log.push(`  review: ${artifact === "prebuilt" ? "formula-only (prebuilt)" : kind}`);
+  const kind = artifact === "prebuilt" ? "formula-only, prebuilt" : upstream ? "formula + release surface" : artifact === "unknown" ? "formula + unknown artifact" : "formula + source";
+  log.push(`  review: ${artifact === "prebuilt" ? "formula-only (prebuilt)" : artifact === "unknown" ? `${kind} (not read as prebuilt or source)` : kind}`);
   const f = await formulaReview(env, r, {
     pkg, tap, oldVer, newVer, artifact, tapDir, head, newUrl: stableUrl,
     officialTaps: o.officialTaps, host: o.host, logFile: o.logFile, notify: o.notify, caps: o.caps, reviewBudgetMs: o.reviewBudgetMs, upstream,
@@ -110,7 +110,7 @@ export async function typeBReview(env: TypeBEnv, r: Reviewer, pkg: string, tap: 
     log.push(`  ${pkg}: formula and release surface APPROVEd — upstream tap ${tap}, source build of ${stableUrl}`);
     return { rc: 0, calls: f.calls, log, pin: f.pin, ...withKind };
   }
-  const reason = "source-built: the source diff review is not in this oupdate version — held for manual review";
+  const reason = `${artifact === "unknown" ? "unknown artifact kind" : "source-built"}: the source diff review is not in this oupdate version — held for manual review`;
   log.push(`  ${pkg}: ${reason}`);
   try {
     await o.notify(`⚠️ <b>${o.host} Type B FLAG — ${pkg}</b>\n${reason}\nUpgrade: ${oldVer} → ${newVer}\nLog: ${o.logFile ?? "-"}`);

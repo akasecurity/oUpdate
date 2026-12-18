@@ -185,8 +185,16 @@ describe("typeBReview with upstreamTaps", () => {
     const f = fixture({ oldUrl: SOURCE("1.0"), newUrl: unmarked, after: release() });
     const v = await typeBReview(f.env, scripted([], APPROVE).r, "tool", TAP, o([TAP]).opts);
     expect(v.rc).toBe(1);
-    expect(v.log.join("\n")).toContain("artifact kind changed source→prebuilt");
+    // The unknown asset takes the conservative support-file rule (OUP-568 d): the release's source files hold it before the kind change is reached.
+    expect(v.log.join("\n")).toContain("tap support files changed — manual review");
+    expect(v.log.join("\n")).not.toContain("APPROVE");
     expect(v.pin).toBeUndefined();
+    // With the formula alone changed, the source-to-unmarked move is the kind-change hold.
+    const bare = fixture({ oldUrl: SOURCE("1.0"), newUrl: unmarked });
+    const b = await typeBReview(bare.env, scripted([], APPROVE).r, "tool", TAP, o([TAP]).opts);
+    expect(b.rc).toBe(1);
+    expect(b.log.join("\n")).toContain("artifact kind changed source→prebuilt");
+    expect(b.pin).toBeUndefined();
   });
   test("a listed tap whose release is still a prebuilt download keeps the formula-only path", async () => {
     const v = await typeBReview(fixture().env, scripted([], APPROVE).r, "tool", TAP, o([TAP]).opts);

@@ -102,6 +102,18 @@ describe("artifactKind", () => {
   }
 });
 
+describe("artifactKind: a name with both a source and a platform marker (OUP-568 a)", () => {
+  const base = "https://github.com/example/tool/releases/download/v1.1/";
+  test.each(["tool-src-darwin-arm64.tar.gz", "tool-sources-x86_64.tar.gz", "tool-source-macos.tar.gz", "tool-1.1-src-amd64.zip", "tool-src.dmg", "tool-source.pkg"])("%s is unknown, not source: it may be either", (name) => {
+    // Fails on: the src test running before the platform test in artifactKind (formula-gates.ts): a prebuilt asset that names its source was sent to the upstream-tap approval.
+    expect(artifactKind(base + name)).toBe("unknown");
+  });
+  test("a source marker alone is still source, a platform marker alone still prebuilt", () => {
+    expect(artifactKind(`${base}tool-1.1-src.tar.gz`)).toBe("source");
+    expect(artifactKind(`${base}tool-1.1-darwin-arm64.tar.gz`)).toBe("prebuilt");
+  });
+});
+
 describe("supportFilesChanged", () => {
   test("formulae, casks, docs and tooling brew never loads are fine; files brew loads or resolves names with are named", () => {
     expect(
