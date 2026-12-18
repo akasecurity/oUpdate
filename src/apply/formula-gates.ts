@@ -75,10 +75,16 @@ export function artifactKind(url: string): "prebuilt" | "source" | "unknown" {
     if (platform) return "prebuilt";
     return "unknown";
   }
-  if (/(\.tar(\.[a-z0-9]+)?|\.tgz|\.tbz2?|\.txz|\.git)$/.test(url) || url.includes("/archive/")) return "source";
-  if (/(\.zip|\.dmg|\.pkg)$/.test(url) || url.includes(".bottle")) return "prebuilt";
-  // An empty url (brew info gave none), or one that is no archive and no prebuilt shape (a raw file, an unmarked download): not read as source, which would
-  // give a listed upstream tap the surface review and skip the kind check. It is held.
+  // The name alone counts: the query and the fragment are dropped and the case folded, outside a release too.
+  const u = (url.split(/[?#]/)[0] ?? "").toLowerCase();
+  // The urls that were source before the kind could be unknown stay first, so a bottle that is a .tar.gz is still source; then every prebuilt shape, which
+  // must come before the wider archive list (a .tar.zip, .tar.dmg, .tar.pkg or a bottle in .tar, .tar.bz2, .tbz, .txz or .tar.zst is prebuilt, not source).
+  if (/(\.tar\.gz|\.tar\.xz|\.tgz|\.git)$/.test(u) || u.includes("/archive/")) return "source";
+  if (/(\.zip|\.dmg|\.pkg)$/.test(u) || u.includes(".bottle")) return "prebuilt";
+  if (/(\.tar(\.(gz|xz|bz2|zst|lz|lzma))?|\.tbz2?|\.txz)$/.test(u)) return "source";
+  // An empty url (brew info gave none), or one that is no archive and no prebuilt shape (a raw file, an unmarked download, a bare .gz, .7z or .jar, a
+  // /tarball/, /zipball/, codeload or sourceforge /download path): not read as source, which would give a listed upstream tap the surface review and skip the
+  // kind check. It is held for a manual review, on purpose and conservatively.
   return "unknown";
 }
 

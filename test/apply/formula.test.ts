@@ -69,6 +69,12 @@ describe("formulaReview", () => {
     expect(v).toMatchObject({ rc: 1, calls: 0 });
     expect(v.reason).toStartWith("artifact kind changed unknown→prebuilt — manual review (installed formula had ");
   });
+  test("C1 a new artifact of unknown kind over an installed source formula: the hold says source→unknown (OUP-631)", async () => {
+    // Fails on: the hold text naming the new kind as prebuilt (formula.ts).
+    const v = await review({ oldUrl: SOURCE("1.0"), newUrl: UNKNOWN("1.1"), artifact: "unknown" });
+    expect(v).toMatchObject({ rc: 1, calls: 0 });
+    expect(v.reason).toStartWith("artifact kind changed source→unknown — manual review");
+  });
   test("C1 an installed prebuilt url is not a kind change, whatever the new artifact is (OUP-568 b)", async () => {
     const v = await review({ oldUrl: PREBUILT("1.0"), newUrl: UNKNOWN("1.1"), artifact: "unknown" });
     expect(v.rc).toBe(0);
