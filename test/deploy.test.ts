@@ -31,6 +31,10 @@ describe("arguments", () => {
   test("a user@host name is accepted", () => {
     expect(parseDeployArgs(["--hosts", "deploy@mac-1", "--ref", "v1.2.3"]).hosts).toEqual(["deploy@mac-1"]);
   });
+  test.each([".oupdate/app", ".oupdate", ".app-1/x.y", "tools/oupdate"])("--dir %s is accepted: the first folder may start with a dot", (dir) => {
+    // Fails on: DIR_RE in parseDeployArgs (deploy.ts): a host whose app lives in ~/.oupdate/app could not be rolled by this command.
+    expect(parseDeployArgs([...ok, "--dir", dir]).dir).toBe(dir);
+  });
   test("a good command line parses", () => {
     expect(parseDeployArgs([...ok, "--dry-run", "--config", "/x/c.json"])).toMatchObject({ hosts: ["a", "b"], ref: "v1.2.3", dryRun: true, config: "/x/c.json", dir: "oupdate" });
   });
@@ -50,6 +54,21 @@ describe("arguments", () => {
     [["--hosts", "a", "--ref", "v1.2.3", "--dir", "."], "--dir"],
     [["--hosts", "a", "--ref", "v1.2.3", "--dir", "a/./b"], "--dir"],
     [["--hosts", "a", "--ref", "v1.2.3", "--dir", ".git"], "--dir"],
+    [["--hosts", "a", "--ref", "v1.2.3", "--dir", ".GIT"], "--dir"],
+    [["--hosts", "a", "--ref", "v1.2.3", "--dir", ".Git"], "--dir"],
+    [["--hosts", "a", "--ref", "v1.2.3", "--dir", ".GIT/app"], "--dir"],
+    [["--hosts", "a", "--ref", "v1.2.3", "--dir", ".."], "--dir"],
+    [["--hosts", "a", "--ref", "v1.2.3", "--dir", "..x"], "--dir"],
+    [["--hosts", "a", "--ref", "v1.2.3", "--dir", ".git/app"], "--dir"],
+    [["--hosts", "a", "--ref", "v1.2.3", "--dir", ".oupdate/.git"], "--dir"],
+    [["--hosts", "a", "--ref", "v1.2.3", "--dir", ".oupdate/.."], "--dir"],
+    [["--hosts", "a", "--ref", "v1.2.3", "--dir", ".oupdate/../x"], "--dir"],
+    [["--hosts", "a", "--ref", "v1.2.3", "--dir", "../.oupdate"], "--dir"],
+    [["--hosts", "a", "--ref", "v1.2.3", "--dir", ".oupdate/./app"], "--dir"],
+    [["--hosts", "a", "--ref", "v1.2.3", "--dir", "/.oupdate/app"], "--dir"],
+    [["--hosts", "a", "--ref", "v1.2.3", "--dir", "app/.hidden"], "--dir"],
+    [["--hosts", "a", "--ref", "v1.2.3", "--dir", ".oupdate/app/"], "--dir"],
+    [["--hosts", "a", "--ref", "v1.2.3", "--dir", ".oupdate app"], "--dir"],
     [["--ref", "v1.2.3"], "--hosts is required"],
     [["--hosts", "a", "--ref", "v1.2.3", "--repo", "x'; echo"], "--repo"],
     [["--hosts", "a", "--ref", "v1.2.3", "--nope"], "unknown option"],

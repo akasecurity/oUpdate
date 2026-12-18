@@ -22,7 +22,8 @@ export interface DeployArgs {
 
 const HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9][A-Za-z0-9._-]*)?$/;
 const TAG_RE = /^v?\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.]+)?$/;
-const DIR_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/;
+/** A relative folder: the first name may start with one dot and a letter or digit (~/.oupdate/app); every later name starts with a letter or digit. */
+const DIR_RE = /^(?:\.?[A-Za-z0-9])[A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/;
 const REPO_RE = /^(?:https:\/\/[A-Za-z0-9][A-Za-z0-9.-]*\/[A-Za-z0-9._\/-]+|git@[A-Za-z0-9][A-Za-z0-9.-]*:[A-Za-z0-9._\/-]+)$/;
 
 export function parseDeployArgs(argv: string[]): DeployArgs {
@@ -46,7 +47,7 @@ export function parseDeployArgs(argv: string[]): DeployArgs {
   for (const h of o.hosts) if (!HOST_RE.test(h)) throw new Error(`--hosts: "${h}" is not an ssh host name (letters, digits, . _ - and one user@ prefix; no part starts with -)`);
   if (new Set(o.hosts).size !== o.hosts.length) throw new Error("--hosts names a host twice");
   if (!TAG_RE.test(o.ref)) throw new Error(`--ref must be a release tag such as v1.2.3 (got "${o.ref}"): a branch or a sha is not rolled`);
-  if (!DIR_RE.test(o.dir)) throw new Error("--dir must be a relative folder under the remote home (names start with a letter or digit: no ., .. or .git)");
+  if (!DIR_RE.test(o.dir) || o.dir.split("/")[0]!.toLowerCase() === ".git") throw new Error("--dir must be a relative folder under the remote home (names start with a letter or digit, the first may start with one dot: no ., .. or .git)");
   if (!REPO_RE.test(o.repo)) throw new Error("--repo must be an https or git@ clone address");
   return o;
 }
