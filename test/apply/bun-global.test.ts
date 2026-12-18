@@ -2,7 +2,7 @@
 // npm registry, then the npm lane's own review and verify path with `bun add -g <name>@<version>` as the install.
 import { describe, expect, test } from "bun:test";
 import type { Exec } from "../../src/apply/exec.ts";
-import { bunGlobalSection, parseBunLs, type BunGlobalOptions } from "../../src/apply/bun-global.ts";
+import { bunGlobalSection, lockVersion, parseBunLs, type BunGlobalOptions } from "../../src/apply/bun-global.ts";
 import type { NpmRun } from "../../src/apply/npm.ts";
 import { applyHost } from "../../src/apply/run.ts";
 import { fakeHost, fakeTypeB, testConfig } from "./host-fixture.ts";
@@ -13,12 +13,13 @@ const DIR = "/home.test/.bun/install/global";
 const PKG = JSON.stringify({ dependencies: { "@example/cli": "^0.166.0", plain: "^1.0.0" } });
 const LS = (cli = "0.166.0", plain = "1.0.0") => `${DIR} node_modules (5 installed)\n├── @example/cli@${cli}\n└── plain@${plain}\n`;
 
-function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; latest?: Record<string, string | undefined>; addRc?: number; lands?: Record<string, string>; scripts?: string; review?: string; lockIntegrity?: string; budgetMs?: number; integrity?: Record<string, string>; viewRc?: number; noLock?: boolean; lock?: string; scriptsRc?: number; newDeps?: string; days?: number; daysNote?: string } = {}) {
+function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; latest?: Record<string, string | undefined>; addRc?: number; lands?: Record<string, string>; scripts?: string; review?: string; lockIntegrity?: string; budgetMs?: number; integrity?: Record<string, string>; viewRc?: number; noLock?: boolean; lock?: string; scriptsRc?: number; newDeps?: string; days?: number; daysNote?: string; nested?: Record<string, string>; readFresh?: boolean; noLockAfter?: number } = {}) {
   const calls: string[] = [];
   const ls = [...(o.ls ?? [LS(), LS("0.174.0", "1.0.0")])];
   // bun.lock follows the tree bun last printed: one top-level entry per package with its integrity.
   let lastLs = "";
-  const lock = () => [...parseBunLs(lastLs)].map(([n, v]) => `    "${n}": ["${n}@${v}", "", {}, "${o.lockIntegrity ?? "sha512-good"}"],`).join("\n");
+  // Entries by lock key: a nested one is "<parent>/<name>", a hoisted one is "<name>"; the package of an entry is the last name of its key.
+  const lock = () => [...parseBunLs(lastLs)].map(([n, v]) => `    "${n}": ["${n}@${v}", "", {}, "${o.lockIntegrity ?? "sha512-good"}"],`).concat(Object.entries(o.nested ?? {}).map(([k, v]) => `    "${k}": ["${k.split("/").at(-1)}@${v}", "", {}, "sha512-dep"],`)).join("\n");
   const exec: Exec = async (argv) => {
     const line = argv.join(" ");
     calls.push(line);
@@ -47,12 +48,13 @@ function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; lat
   const dir = o.dir ?? DIR;
   const opts = (dryRun: boolean): BunGlobalOptions => ({
     bun: "bun", npm: "npm", host: "hosta", registry: "https://registry.npmjs.org", dryRun,
-    readText: async (p) => (p.endsWith("/bun.lock") && reads.push(p), p === `${dir}/package.json` ? (o.pkg === undefined ? PKG : o.pkg || undefined) : p === `${dir}/bun.lock` && !o.noLock ? (o.lock ?? lock()) : undefined),
+    readText: async (p) => (p.endsWith("/bun.lock") && reads.push(p), p === `${dir}/package.json` ? (o.pkg === undefined ? PKG : o.pkg || undefined) : p === `${dir}/bun.lock` && !o.noLock && !(o.noLockAfter !== undefined && reads.length > o.noLockAfter) ? (o.lock ?? lock()) : undefined),
     latest: async (n) => latest[n],
     notify: (t) => void notices.push(t),
     trackStuck: () => [],
     record: async (e) => void records.push(...e),
     ...(o.budgetMs !== undefined ? { reviewBudgetMs: o.budgetMs } : {}),
+    ...(o.readFresh ? { newDep: async (name: string, version: string) => ({ kind: "scannable" as const, version, files: 3, paths: [`${name}/index.js`] }) } : {}),
     ...(o.days !== undefined ? { newDepDays: o.days } : {}),
     ...(o.daysNote !== undefined ? { newDepDaysNote: o.daysNote } : {}),
     into,
@@ -68,6 +70,75 @@ describe("parseBunLs", () => {
   test("reads plain and scoped names with their versions from the tree lines", () => {
     // Fails on: the name@version split in parseBunLs (the last "@"): a scoped name cut at its first "@".
     expect([...parseBunLs(LS())]).toEqual([["@example/cli", "0.166.0"], ["plain", "1.0.0"]]);
+  });
+});
+
+describe("lockVersion", () => {
+  const LOCK = ['    "@example/cli": ["@example/cli@0.174.0", "", {}, "sha512-a"],', '    "@example/cli/fresh": ["fresh@1.2.0", "", {}, "sha512-b"],', '    "fresh": ["fresh@1.9.0", "", {}, "sha512-c"],', '    "@scope/dep": ["@scope/dep@2.0.0", "", {}, "sha512-d"],'].join("\n");
+  test("reads the version of a nested key, a hoisted key and a scoped name, and nothing for a key that is not there", () => {
+    // Fails on: the key and name match in lockVersion (bun-global.ts): a nested copy was read as the hoisted one, or a scoped name was cut.
+    expect(lockVersion(LOCK, "@example/cli/fresh", "fresh")).toBe("1.2.0");
+    expect(lockVersion(LOCK, "fresh", "fresh")).toBe("1.9.0");
+    expect(lockVersion(LOCK, "@scope/dep", "@scope/dep")).toBe("2.0.0");
+    expect(lockVersion(LOCK, "plain/fresh", "fresh")).toBeUndefined();
+    expect(lockVersion(LOCK, "fres", "fres")).toBeUndefined();
+  });
+});
+
+describe("the nested dependency read-back (OUP-609)", () => {
+  const NEW = JSON.stringify({ dependencies: { fresh: "^1.0.0" } });
+  const base = { newDeps: NEW, readFresh: true, lands: { "@example/cli": "0.174.0" } };
+  const go = async (o: Parameters<typeof host>[0]) => {
+    const h = host({ ...base, ...o });
+    return { h, s: await h.go() };
+  };
+  test("the added dependency the review read is what bun's lock resolves under the parent: upgraded, no flag", async () => {
+    // Fails on: the nested read-back not running or flagging a match (bun-global.ts, npm.ts).
+    const { h, s } = await go({ nested: { "@example/cli/fresh": "1.2.0" } });
+    expect(h.calls.filter((c) => c.startsWith("bun add"))).toHaveLength(1);
+    expect(s.status).toBe("upgraded: @example/cli");
+    expect(h.into.failed).toEqual([]);
+  });
+  test("a nested version that differs from the one read is FLAGGED like the npm lane's", async () => {
+    // Fails on: the compare (bun-global.ts): bun's own resolver picked another version and nothing said so.
+    const { h, s } = await go({ nested: { "@example/cli/fresh": "1.3.0" } });
+    expect(s.status).toMatch(/FLAGGED — @example\/cli installed fresh 1\.3\.0, read 1\.2\.0/);
+    expect(h.into.failed).toEqual(["@example/cli"]);
+    expect(h.notices.join("\n")).toContain("fresh 1.3.0");
+  });
+  test("a dependency hoisted to the top of the lock is the parent's when no nested entry exists; a hoisted version that differs is FLAGGED", async () => {
+    // Fails on: the hoisted fallback (bun-global.ts): a dependency bun hoisted was reported as missing, or its version was not compared.
+    expect((await go({ nested: { fresh: "1.2.0" } })).s.status).toBe("upgraded: @example/cli");
+    expect((await go({ nested: { fresh: "1.3.0" } })).s.status).toMatch(/FLAGGED — @example\/cli installed fresh 1\.3\.0, read 1\.2\.0/);
+  });
+  test("the nested entry wins over a hoisted one: the parent's own copy is what is compared", async () => {
+    // Fails on: the nested level being ignored (bun-global.ts): a matching hoisted copy hid a different one under the parent.
+    const { s } = await go({ nested: { fresh: "1.2.0", "@example/cli/fresh": "1.3.0" } });
+    expect(s.status).toMatch(/FLAGGED — @example\/cli installed fresh 1\.3\.0, read 1\.2\.0/);
+    const { s: ok } = await go({ nested: { fresh: "1.3.0", "@example/cli/fresh": "1.2.0" } });
+    expect(ok.status).toBe("upgraded: @example/cli");
+  });
+  test("another package's nested copy is not the parent's: it is read as not found under the parent", async () => {
+    // Fails on: the parent in the key (bun-global.ts): plain's own fresh 1.2.0 stood for the parent's.
+    const { s } = await go({ nested: { "plain/fresh": "1.2.0" } });
+    expect(s.status).toMatch(/FLAGGED — @example\/cli installed fresh unknown, read 1\.2\.0/);
+  });
+  test("a dependency the lock does not list, and a lock that cannot be read, are FLAGGED as unknown", async () => {
+    // Fails on: an unread lock or entry passing as a match (bun-global.ts): the fail-closed side of the npm lane's depsOff.
+    expect((await go({})).s.status).toMatch(/FLAGGED — @example\/cli installed fresh unknown, read 1\.2\.0/);
+    // With no lock the installed-bytes check already fails first (the lock is what it reads): still FLAGGED, never upgraded.
+    // The lock read that fails is the nested read's own (the third: the outdated pass, the installed read, then this one): its dependencies are unknown, not matched.
+    const late = await go({ nested: { "@example/cli/fresh": "1.2.0" }, noLockAfter: 2 });
+    expect(late.s.status).toMatch(/FLAGGED — @example\/cli installed fresh unknown, read 1\.2\.0/);
+    const none = await go({ noLock: true });
+    expect(none.s.status).toMatch(/FLAGGED — @example\/cli installed 0\.174\.0 \(bun\.lock integrity unread/);
+    expect(none.h.into.failed).toEqual(["@example/cli"]);
+  });
+  test("a package with no added dependency read is not compared at all (no lock read for it, no flag)", async () => {
+    // Fails on: the nested read running with nothing read (bun-global.ts): an update with no added dependency was flagged.
+    const h = host({ lands: { "@example/cli": "0.174.0" } });
+    const s = await h.go();
+    expect(s.status).toBe("upgraded: @example/cli");
   });
 });
 

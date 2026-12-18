@@ -68,6 +68,8 @@ export interface GlobalsBackend {
   outdated: () => Promise<{ map: Map<string, Outdated>; flagged?: string[] } | { missing: true } | { why: string; flagged?: string[] }>;
   install: (pkg: string, version: string) => Promise<{ rc: number }>;
   installed: (pkg: string) => Promise<string | undefined>;
+  /** The added dependencies whose landed version is not the one the review read ("dep 1.1.0, read 1.0.0"): the manager's own tree read; absent: not compared. */
+  nested?: (pkg: string, read: [string, string][]) => Promise<string[]>;
 }
 
 export interface Outdated {
@@ -533,9 +535,9 @@ One-line reason if FLAG. 6 lines max.`;
       log.push(`${label}: ${what} — FLAGGED`);
       await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(what)}\nLog: ${o.logFile ?? "-"}`);
     } else {
-      // The dependency read is the one that landed (the registry can move between the read and the install). The bun lane's
-      // tree is not npm's: it has no such read.
-      const moved = g ? [] : await depsOff(exec, o.npm, pkg, readDeps.get(pkg) ?? []);
+      // The dependency read is the one that landed (the registry can move between the read and the install). The bun lane's tree is not npm's: it reads
+      // its own lock for them (g.nested).
+      const moved = g ? (g.nested ? await g.nested(pkg, readDeps.get(pkg) ?? []) : []) : await depsOff(exec, o.npm, pkg, readDeps.get(pkg) ?? []);
       if (moved.length) {
         const what = `${pkg} installed ${moved.join(", ")}`;
         off.push(what);
