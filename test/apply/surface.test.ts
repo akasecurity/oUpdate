@@ -9,7 +9,7 @@ import { isSurfaceFile, scanSurface } from "../../src/apply/surface.ts";
 import { typeBReview, type TypeBOptions } from "../../src/apply/typeb.ts";
 import { parseApplyConfig } from "../../src/apply/config.ts";
 import { scripted } from "./helpers.ts";
-import { APPROVE, cleanupFixtures, fixture, OFFICIAL, SOURCE, TAP, type Fx } from "./tap-fixture.ts";
+import { APPROVE, cleanupFixtures, fixture, OFFICIAL, PREBUILT, SOURCE, TAP, type Fx } from "./tap-fixture.ts";
 
 afterAll(cleanupFixtures);
 
@@ -207,5 +207,45 @@ describe("upstreamTaps config", () => {
     expect(parseApplyConfig(JSON.stringify({ apply: { stateDir: "/s.test" } }), "h").upstreamTaps).toEqual([]);
     expect(parseApplyConfig(JSON.stringify({ apply: { stateDir: "/s.test", upstreamTaps: ["Owner/ExampleApp"] } }), "h").upstreamTaps).toEqual(["owner/exampleapp"]);
     expect(() => parseApplyConfig(JSON.stringify({ apply: { stateDir: "/s.test", upstreamTaps: "owner/exampleapp" } }), "h")).toThrow();
+  });
+});
+
+describe("an empty or unrecognised url is never approved as a source build, listed tap or not (OUP-631)", () => {
+  const RAW = "https://github.com/example/tool/raw/v1.1/tool";
+  // infoUrl: what brew info reports as the stable url when it differs from the url in the formula text ("" = brew info gave none).
+  const run = async (oldUrl: string, newUrl: string, listed: boolean, infoUrl?: string) => {
+    const f = fixture({ oldUrl, newUrl, after: release() });
+    if (infoUrl !== undefined) {
+      const orig = f.env.brewInfo;
+      f.env.brewInfo = async (n: string) => {
+        const i = await orig(n);
+        return i ? { ...i, urls: { stable: { url: infoUrl } } } : i;
+      };
+    }
+    const notices: string[] = [];
+    const opts: TypeBOptions = { officialTaps: OFFICIAL, host: "fixture", notify: (t) => void notices.push(t), upstreamTaps: listed ? [TAP] : [] };
+    const v = await typeBReview(f.env, scripted([], APPROVE).r, "tool", TAP, opts);
+    return { v, text: v.log.join("\n") };
+  };
+  const CASES: [string, string, string, string | undefined][] = [
+    ["brew info gives no url, the formula text has a source url, installed source", SOURCE("1.0"), SOURCE("1.1"), ""],
+    ["brew info gives no url, the formula text is a prebuilt asset, installed prebuilt", PREBUILT("1.0"), PREBUILT("1.1"), ""],
+    ["a raw binary download of the same repo, installed prebuilt", PREBUILT("1.0"), RAW, undefined],
+    ["a raw binary download of the same repo, installed source", SOURCE("1.0"), RAW, undefined],
+  ];
+  for (const listed of [true, false]) {
+    test.each(CASES)(`${listed ? "a listed upstream tap" : "a tap that is not listed"}: %s is held (rc 1 or 2), with no pin and no approval`, async (_n, oldUrl, newUrl, infoUrl) => {
+      // Fails on: artifactKind reading an empty or unrecognised url as "source" (formula-gates.ts): on a listed tap it took the upstream surface review and the pin.
+      const { v, text } = await run(oldUrl, newUrl, listed, infoUrl);
+      expect([1, 2]).toContain(v.rc);
+      expect(v.pin).toBeUndefined();
+      expect(text).not.toContain("APPROVEd");
+    });
+  }
+  test("an empty stable url on a listed tap is reported as an unknown artifact, never as a release-surface review", async () => {
+    // Fails on: kind "formula + release surface" for an empty url (typeb.ts via artifactKind).
+    const { v, text } = await run(SOURCE("1.0"), SOURCE("1.1"), true, "");
+    expect(v.kind).not.toBe("formula + release surface");
+    expect(text).not.toContain("review: formula + release surface");
   });
 });

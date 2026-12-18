@@ -57,7 +57,8 @@ export function formulaDeps(text: string): string[] {
  * prebuilt, source or unknown for a formula url, read from the asset name (query and fragment dropped, percent-escapes decoded).
  * A release asset (/releases/download/) is source when its name says src or source, prebuilt when it carries a whole-word platform
  * or arch marker or is a dmg or pkg, and unknown when it says neither or both: it may be either, so a reader gives it the prebuilt-only checks and the
- * source review both, and never the upstream-tap approval. Any other url is source unless its extension says prebuilt.
+ * source review both, and never the upstream-tap approval. Any other url is source when it is an archive (.tar.*, .tgz, .tbz, .txz, .git, or under
+ * /archive/), prebuilt when its extension says so (.zip, .dmg, .pkg, a bottle), and otherwise unknown, like an empty url: a missing or unrecognised kind is held.
  */
 export function artifactKind(url: string): "prebuilt" | "source" | "unknown" {
   if (url.includes("/releases/download/")) {
@@ -74,9 +75,11 @@ export function artifactKind(url: string): "prebuilt" | "source" | "unknown" {
     if (platform) return "prebuilt";
     return "unknown";
   }
-  if (/(\.tar\.gz|\.tar\.xz|\.tgz|\.git)$/.test(url) || url.includes("/archive/")) return "source";
+  if (/(\.tar(\.[a-z0-9]+)?|\.tgz|\.tbz2?|\.txz|\.git)$/.test(url) || url.includes("/archive/")) return "source";
   if (/(\.zip|\.dmg|\.pkg)$/.test(url) || url.includes(".bottle")) return "prebuilt";
-  return "source";
+  // An empty url (brew info gave none), or one that is no archive and no prebuilt shape (a raw file, an unmarked download): not read as source, which would
+  // give a listed upstream tap the surface review and skip the kind check. It is held.
+  return "unknown";
 }
 
 /** A formula or cask file at its directory, cased as brew writes it: the other formulae of a tap, never its tooling. */
