@@ -196,6 +196,27 @@ describe("typeBReview with upstreamTaps", () => {
     expect(b.log.join("\n")).toContain("artifact kind changed source→unknown");
     expect(b.pin).toBeUndefined();
   });
+  test("a listed tap moving from a prebuilt download to a source archive is held on the kind change, never approved and pinned as upstream source (OUP-633)", async () => {
+    // Fails on: the kind check running only when the new artifact is not source (formula.ts): a prebuilt install became an upstream source build with a pin.
+    const f = fixture({ oldUrl: PREBUILT("1.0"), newUrl: SOURCE("1.1"), after: release() });
+    const v = await typeBReview(f.env, scripted([], APPROVE).r, "tool", TAP, o([TAP]).opts);
+    expect(v.rc).toBe(1);
+    expect(v.pin).toBeUndefined();
+    expect(v.log.join("\n")).toContain("artifact kind changed prebuilt→source");
+    expect(v.log.join("\n")).not.toContain("release surface APPROVEd");
+  });
+  test("a listed tap whose installed formula was prebuilt and whose new url is a source archive is held the same with only the formula changed (OUP-633)", async () => {
+    const f = fixture({ oldUrl: PREBUILT("1.0"), newUrl: SOURCE("1.1") });
+    const v = await typeBReview(f.env, scripted([], APPROVE).r, "tool", TAP, o([TAP]).opts);
+    expect(v.rc).toBe(1);
+    expect(v.pin).toBeUndefined();
+    expect(v.log.join("\n")).toContain("artifact kind changed prebuilt→source");
+  });
+  test("a source to source release on a listed tap is not a kind change: still approved with the pin (OUP-633 guard)", async () => {
+    const v = await typeBReview(fx().env, scripted([], APPROVE).r, "tool", TAP, o([TAP]).opts);
+    expect(v.rc).toBe(0);
+    expect(v.pin).toBeDefined();
+  });
   test("a listed tap whose release is still a prebuilt download keeps the formula-only path", async () => {
     const v = await typeBReview(fixture().env, scripted([], APPROVE).r, "tool", TAP, o([TAP]).opts);
     expect(v).toMatchObject({ rc: 0, kind: "formula-only, prebuilt" });
