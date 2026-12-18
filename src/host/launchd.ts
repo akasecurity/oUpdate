@@ -30,6 +30,8 @@ export interface LaunchdDeps {
   invoker?: { username: string; homedir: string };
   /** Whether a path is a file the job can run, following symlinks as launchd does (default: a regular file with an execute bit). */
   executable?: (path: string) => boolean;
+  /** The directory this file is in (default: import.meta.dir): where the default app comes from; a test seam. */
+  dir?: string;
   /** Whether a path is a regular file (default: statSync, following symlinks). */
   isFile?: (path: string) => boolean;
 }
@@ -51,8 +53,21 @@ const realIsFile = (p: string) => {
   }
 };
 
-/** The tree this file is in. */
-export const appRoot = () => resolve(import.meta.dir, "../..");
+/**
+ * A path inside a Homebrew keg, <prefix>/Cellar/<name>/<version>/<rest>, as its stable link <prefix>/opt/<name>/<rest>: the keg directory carries the version
+ * and is deleted by the cleanup after an upgrade, the opt link follows the upgrade. The prefix is whatever stands before "Cellar" (/opt/homebrew, /usr/local,
+ * a Linux prefix), never a fixed one. A path that is not under a keg (a git clone, a path that only has Cellar in a name, a Cellar with no version level) is
+ * returned as it is.
+ */
+export function stableKegPath(p: string): string {
+  const segs = p.split("/");
+  const i = segs.lastIndexOf("Cellar");
+  if (i < 1 || segs.length - (i + 1) < 3 || !segs[i + 1] || !segs[i + 2]) return p;
+  return [...segs.slice(0, i), "opt", segs[i + 1]!, ...segs.slice(i + 3)].join("/");
+}
+
+/** The tree this file is in (as the stable opt path when it is a Homebrew keg): the app of a plist made without --app. */
+export const appRoot = (dir: string = import.meta.dir) => stableKegPath(resolve(dir, "../.."));
 
 /** The system dirs, last on the job's PATH. */
 const SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
@@ -151,7 +166,7 @@ export function parseLaunchdArgs(argv: string[], deps: LaunchdDeps = {}): Launch
   } else bun = notTemp(stableBun(abs("--bun", bun), true), true);
   // A plist for an interpreter or entry file that is not there installs without a word and never runs.
   if (!(deps.executable ?? realExecutable)(bun)) throw new Error(`${f.has("--bun") ? "--bun" : "the bun on PATH"} ${bun} does not exist or is not executable: install bun first or pass --bun with the path of an installed bun`);
-  const app = abs("--app", f.get("--app") ?? appRoot());
+  const app = abs("--app", f.get("--app") ?? appRoot(deps.dir));
   if (!(deps.isFile ?? realIsFile)(join(app, "src", "cli.ts"))) throw new Error(`--app ${app} has no src/cli.ts`);
   let home = f.get("--home");
   if (home === undefined) {

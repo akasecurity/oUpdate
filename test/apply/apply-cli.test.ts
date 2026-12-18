@@ -44,6 +44,17 @@ describe("parseHostCommand", () => {
     expect(ownerWaiterArgv("/conf/c.json", "/opt/homebrew/Cellar/bun/1.4.4_1/bin/bun", "/app/src/cli.ts")).toEqual(["/opt/homebrew/bin/bun", "/app/src/cli.ts", "host", "--stale-owners-waiter", "--config", "/conf/c.json"]);
     expect(ownerWaiterArgv("rel/c.json", "/usr/local/bin/bun", "/app/src/cli.ts")).toEqual(["/usr/local/bin/bun", "/app/src/cli.ts", "host", "--stale-owners-waiter", "--config", join(process.cwd(), "rel/c.json")]);
   });
+  test("the waiter command names a Homebrew keg's cli.ts by its stable opt path, whatever the prefix, and leaves any other path alone (OUP-634)", () => {
+    // Fails on: Bun.main reaching the waiter as the versioned keg (host/cli.ts): a waiter started before a hand upgrade ran from a keg that cleanup then removed.
+    const bun = "/opt/homebrew/Cellar/bun/1.4.5/bin/bun";
+    const there = () => true;
+    expect(ownerWaiterArgv("/c.json", bun, "/opt/homebrew/Cellar/oupdate/0.2.30/libexec/src/cli.ts", there)).toEqual(["/opt/homebrew/bin/bun", "/opt/homebrew/opt/oupdate/libexec/src/cli.ts", "host", "--stale-owners-waiter", "--config", "/c.json"]);
+    expect(ownerWaiterArgv("/c.json", "/usr/local/Cellar/bun/1.4.5/bin/bun", "/usr/local/Cellar/oupdate/0.2.30/libexec/src/cli.ts", there)).toEqual(["/usr/local/bin/bun", "/usr/local/opt/oupdate/libexec/src/cli.ts", "host", "--stale-owners-waiter", "--config", "/c.json"]);
+    // The stable path is used only when it is there: without the opt link the waiter keeps the path it runs from (it would otherwise die at start, unseen).
+    expect(ownerWaiterArgv("/c.json", bun, "/opt/homebrew/Cellar/oupdate/0.2.30/libexec/src/cli.ts", () => false)[1]).toBe("/opt/homebrew/Cellar/oupdate/0.2.30/libexec/src/cli.ts");
+    expect(ownerWaiterArgv("/c.json", bun, "/Users/x/.oupdate/app/src/cli.ts")[1]).toBe("/Users/x/.oupdate/app/src/cli.ts");
+    expect(ownerWaiterArgv("/c.json", bun, "/opt/homebrew/Cellar/src/cli.ts")[1]).toBe("/opt/homebrew/Cellar/src/cli.ts");
+  });
   test("mistakes are errors", () => {
     expect(() => parseHostCommand(["--apply", "--report-only"])).toThrow(/one of/);
     expect(() => parseHostCommand(["--dry-run", "--report-only", "--state", "s"])).toThrow(/--dry-run goes with --apply/);

@@ -28,7 +28,7 @@ import { brewPrefix, grantFiles, renderGrant } from "../apply/firewall.ts";
 import { osGrantFiles } from "../apply/osupdate-grant.ts";
 import { ownerDir, realHttpStatus, realReleaseLock, realTakeLock, runOwnerWaiter } from "../apply/owner-waiter.ts";
 import { realFs } from "../apply/fs.ts";
-import { appRoot, parseLaunchdArgs, type LaunchdArgs } from "./launchd.ts";
+import { appRoot, parseLaunchdArgs, stableKegPath, type LaunchdArgs } from "./launchd.ts";
 import { HOST_OK, outcomeLines, type Read } from "./outcome.ts";
 import { readLockInventory, readRegularFile } from "./lock-inventory.ts";
 import { sweepReadLines } from "../apply/tailscale-sweep-read.ts";
@@ -409,12 +409,15 @@ function loadConfig(c: { config: string; host?: string }, usePolicy = false): Ap
 
 /**
  * The command that starts the owner restart waiter: bun by its stable link (a Cellar keg path is
- * deleted by the next bun upgrade, the very thing the waiter restarts jobs off), this CLI, the config.
+ * deleted by the next bun upgrade, the very thing the waiter restarts jobs off), this CLI (by its stable opt path when it runs from a Homebrew keg), the config.
  */
-export function ownerWaiterArgv(config: string, execPath: string = process.execPath, main: string = Bun.main): string[] {
+export function ownerWaiterArgv(config: string, execPath: string = process.execPath, main: string = Bun.main, exists: (p: string) => boolean = existsSync): string[] {
   const i = execPath.indexOf("/Cellar/");
   const bun = i < 0 ? execPath : join(execPath.slice(0, i) || "/", "bin", basename(execPath));
-  return [bun, main, "host", "--stale-owners-waiter", "--config", resolve(config)];
+  // The cli.ts of a Homebrew keg goes by its stable opt path too: the keg directory is deleted after an upgrade, a waiter that outlives one must not be started from it.
+  // Only when that path is there: a keg whose opt link is missing keeps the path it runs from, so the waiter does not die at start where nobody sees it.
+  const stable = stableKegPath(main);
+  return [bun, stable !== main && exists(stable) ? stable : main, "host", "--stale-owners-waiter", "--config", resolve(config)];
 }
 
 /** `host --stale-owners-waiter`: works the owner restart queue of the config's stateDir. Returns the rc. */
