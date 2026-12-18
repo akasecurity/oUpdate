@@ -8,6 +8,8 @@ import type { TypeBEnv } from "../../src/apply/typeb.ts";
 
 export const TAP = "example/tool";
 export const PREBUILT = (v: string) => `https://github.com/example/tool/releases/download/v${v}/tool-darwin-arm64.tar.gz`;
+/** A release asset whose name says neither source nor a platform: its kind is unknown. */
+export const UNKNOWN = (v: string) => `https://github.com/example/tool/releases/download/v${v}/tool-${v}.tar.gz`;
 export const SOURCE = (v: string) => `https://github.com/example/tool/archive/refs/tags/v${v}.tar.gz`;
 export const APPROVE = "APPROVE\nno attack indicators found";
 export const OFFICIAL = ["homebrew/core", "homebrew/cask"];
@@ -122,7 +124,7 @@ export interface Fx {
   runtimeDeps?: string[];
   infoDeps?: string[];
   rbPath?: string;
-  artifact?: "prebuilt" | "source";
+  artifact?: "prebuilt" | "source" | "unknown";
   /** `brew list --versions` output for the package (default "tool 1.0"). */
   installed?: string;
   /** The version `brew info` offers (default "1.1"). */
