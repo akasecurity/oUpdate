@@ -5,7 +5,7 @@
 // lane's own review and verify path (npmSection with a globals backend): the registry reads, the structural pre-gate and the
 // model review are npm's; only the install (`bun add -g --registry=<registry> <name>@<version>`, exactly the reviewed version
 // from the reviewed registry) and the installed read are bun's. The installed read checks the bytes too: bun.lock's integrity
-// for the package must be the registry's for that version, so a scoped registry that served other bytes is FLAGGED.
+// for the package must be the registry's for that version, so a scoped registry that served other bytes is FLAGGED. The dependencies the review read are read back from bun.lock (the copy nested under the parent, else the hoisted one) and compared like npm's `npm ls` read-back (OUP-609).
 // Fail-closed: a package named in package.json that the tree does not list, one the registry gives no latest for, or a tree
 // that lists packages with no package.json beside it fails the query, as does a header that counts packages above no tree line. A
 // package at the latest version whose bun.lock integrity differs from the registry's (both read) is FLAGGED every run and never
@@ -34,6 +34,8 @@ export interface BunGlobalOptions {
   logFile?: string;
   /** The config's reviewBudgetMs: the review call's time, as in the npm lane. */
   reviewBudgetMs?: number;
+  /** The reader of an added dependency (default: the registry read, as in the npm lane); a test seam. */
+  newDep?: (name: string, version: string) => ReturnType<typeof readNewDependency>;
   /** The config's npmNewDependencyDays and its note, as in the npm lane. */
   newDepDays?: number;
   newDepDaysNote?: string;
@@ -46,6 +48,20 @@ export function lockIntegrity(lock: string, name: string, version: string): stri
   for (const line of lock.split("\n")) {
     if (!line.trim().startsWith(head)) continue;
     return line.match(/"(sha\d+-[^"]+)"\],?\s*$/)?.[1];
+  }
+  return undefined;
+}
+
+/**
+ * The version bun.lock records for a package key: `"<key>": ["<name>@<version>", ...]`. A key is the package's own name for a top-level (hoisted) copy, or
+ * `<parent>/<name>` for the copy nested under its parent. Undefined when there is no such entry.
+ */
+export function lockVersion(lock: string, key: string, name: string): string | undefined {
+  const head = `${JSON.stringify(key)}: [${JSON.stringify(`${name}@`).slice(0, -1)}`;
+  for (const line of lock.split("\n")) {
+    const l = line.trim();
+    if (!l.startsWith(head)) continue;
+    return l.slice(head.length).match(/^([^"]+)"/)?.[1];
   }
   return undefined;
 }
@@ -99,7 +115,7 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
   const regFailed = new Set<string>();
   const res = await npmSection(exec, r, {
     npm: o.npm, host: o.host, registry: o.registry, dryRun: o.dryRun, logFile: o.logFile, notify: o.notify, trackStuck: o.trackStuck, record: o.record, reviewBudgetMs: o.reviewBudgetMs, into: run,
-    newDep: (name, version) => readNewDependency(exec, name, version, { npm: o.npm, registry: o.registry }),
+    newDep: o.newDep ?? ((name, version) => readNewDependency(exec, name, version, { npm: o.npm, registry: o.registry })),
     newDepDays: o.newDepDays, newDepDaysNote: o.newDepDaysNote,
     globals: {
       label: "bun",
@@ -174,6 +190,15 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
           else if (!examined.some((n) => lockIntegrity(lock, n, t.pkgs.get(n)!) !== undefined)) flagParts.add("flag: bun.lock has no integrity for any listed package, integrity of current packages not checked");
         }
         return why === undefined ? { map, flagged } : { why, flagged };
+      },
+      // The dependencies the review read are the ones that landed: bun's own resolver picked them, and bun.lock says which. The copy nested under the parent wins,
+      // else the hoisted one at the top; a dependency the lock does not list, or a lock that cannot be read, is "unknown", as in the npm lane.
+      async nested(pkg, read) {
+        if (!read.length) return [];
+        const t = await tree();
+        const lock = t && t !== "missing" ? await readLock(t.dir) : undefined;
+        const have = (n: string) => (lock === undefined ? undefined : lockVersion(lock, `${pkg}/${n}`, n) ?? lockVersion(lock, n, n));
+        return read.filter(([n, v]) => have(n) !== v).map(([n, v]) => `${n} ${have(n) ?? "unknown"}, read ${v}`);
       },
       install: (pkg, version) => exec([o.bun, "add", "-g", `--registry=${o.registry}`, `${pkg}@${version}`], { ...LOG_ONLY }),
       async installed(pkg) {
