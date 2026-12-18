@@ -300,3 +300,40 @@ describe("the CLI", () => {
     expect(r.out).toContain(`<string>${dirname(bun)}:/usr/bin:/bin:/usr/sbin:/sbin</string>`);
   });
 });
+
+describe("the default --app from a Homebrew keg (OUP-634)", () => {
+  // The argv of the other tests without --app and its value: the app then comes from where this file lives.
+  const noApp = base.filter((_, i) => base[i] !== "--app" && base[i - 1] !== "--app");
+  test.each([
+    ["/opt/homebrew/Cellar/oupdate/0.2.30/libexec/src/host", "/opt/homebrew/opt/oupdate/libexec"],
+    ["/usr/local/Cellar/oupdate/0.2.30/libexec/src/host", "/usr/local/opt/oupdate/libexec"],
+    ["/home/linuxbrew/.linuxbrew/Cellar/oupdate/0.2.31_1/libexec/src/host", "/home/linuxbrew/.linuxbrew/opt/oupdate/libexec"],
+  ])("run from %s the plist names the stable opt path, not the versioned keg", (dir, want) => {
+    // Fails on: appRoot() returning the keg path (launchd.ts): a plist made from a brew install dies at the next upgrade and cleanup.
+    const a = parse(noApp, { dir });
+    expect(a.app).toBe(want);
+    expect(launchdPlist(a)).toContain(`<string>${want}/src/cli.ts</string>`);
+    expect(launchdPlist(a)).not.toContain("/Cellar/");
+  });
+  test("an explicit --app still wins, a keg path included (it is the operator's word)", () => {
+    expect(parse(noApp.concat(["--app", "/opt/homebrew/Cellar/oupdate/0.2.30/libexec"]), { dir: "/opt/homebrew/Cellar/oupdate/0.2.30/libexec/src/host" }).app).toBe("/opt/homebrew/Cellar/oupdate/0.2.30/libexec");
+    expect(parse(noApp.concat(["--app", "/srv/oupdate"]), { dir: "/opt/homebrew/Cellar/oupdate/0.2.30/libexec/src/host" }).app).toBe("/srv/oupdate");
+  });
+  test("a git clone, not a keg, keeps its own path", () => {
+    expect(parse(noApp, { dir: "/srv/oupdate/src/host" }).app).toBe("/srv/oupdate");
+    // A directory that only has "Cellar" in its name, or a Cellar with no version level, is not a keg.
+    expect(parse(noApp, { dir: "/srv/MyCellar/oupdate/0.2.30/libexec/src/host" }).app).toBe("/srv/MyCellar/oupdate/0.2.30/libexec");
+    expect(parse(noApp, { dir: "/opt/homebrew/Cellar/src/host" }).app).toBe("/opt/homebrew/Cellar");
+  });
+  test("a real keg with its opt link: the stable path is checked against the disk and the plist is made from it", () => {
+    const prefix = join(root, "brewprefix");
+    const keg = join(prefix, "Cellar", "oupdate", "0.2.30");
+    mkdirSync(join(keg, "libexec", "src", "host"), { recursive: true });
+    writeFileSync(join(keg, "libexec", "src", "cli.ts"), "");
+    mkdirSync(join(prefix, "opt"), { recursive: true });
+    symlinkSync("../Cellar/oupdate/0.2.30", join(prefix, "opt", "oupdate"));
+    const a = parseLaunchdArgs(noApp, { executable: () => true, dir: join(keg, "libexec", "src", "host") });
+    expect(a.app).toBe(join(prefix, "opt", "oupdate", "libexec"));
+  });
+});
+
