@@ -216,7 +216,8 @@ export async function formulaReview(env: FormulaEnv, r: Reviewer, a: FormulaRevi
         if (surface.findings.length) return gate(`upstream release surface — manual review: ${surface.findings.join("; ")}`);
       }
     } else {
-      const sourceBuilt = a.artifact === "source";
+      // Not prebuilt is the conservative side: an asset of unknown kind may be a source build, so it gets the source rule (tooling and source files hold it).
+      const sourceBuilt = a.artifact !== "prebuilt";
       // A prebuilt formula with a changed file brew would not load by its path: follow the tap's symlinks from every path brew
       // loads (cmd -> tools, cmd/brew-x -> ../scripts/x.sh, and on through further links), so their targets count as loadable.
       const linked: string[] = [];
@@ -278,8 +279,9 @@ export async function formulaReview(env: FormulaEnv, r: Reviewer, a: FormulaRevi
       if (oldText) return gate("cannot read the installed formula's url — manual review", true);
       return gate(`cannot establish the installed artifact kind (${wholeNote || "no installed formula text to compare"}) — manual review`);
     }
-    const src = oldUrls.find((u) => artifactKind(u) === "source");
-    if (src) return gate(`artifact kind changed source→prebuilt — manual review (installed formula had ${src})`);
+    // An installed url that is not prebuilt counts: an unknown asset may have been a source archive.
+    const src = oldUrls.find((u) => artifactKind(u) !== "prebuilt");
+    if (src) return gate(`artifact kind changed ${artifactKind(src)}→prebuilt — manual review (installed formula had ${src})`);
   }
   // An installed formula whose url cannot be read (an odd shape: a constant, a method call, a url only in a resource block)
   // leaves the source repo unchecked: held, never reviewed on the new url alone. No installed text at all is not this case.

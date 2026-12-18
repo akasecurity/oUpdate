@@ -56,7 +56,7 @@ export function formulaDeps(text: string): string[] {
 /**
  * prebuilt, source or unknown for a formula url, read from the asset name (query and fragment dropped, percent-escapes decoded).
  * A release asset (/releases/download/) is source when its name says src or source, prebuilt when it carries a whole-word platform
- * or arch marker or is a dmg or pkg, and otherwise unknown: it may be either, so a reader gives it the prebuilt-only checks and the
+ * or arch marker or is a dmg or pkg, and unknown when it says neither or both: it may be either, so a reader gives it the prebuilt-only checks and the
  * source review both, and never the upstream-tap approval. Any other url is source unless its extension says prebuilt.
  */
 export function artifactKind(url: string): "prebuilt" | "source" | "unknown" {
@@ -66,8 +66,12 @@ export function artifactKind(url: string): "prebuilt" | "source" | "unknown" {
       asset = decodeURIComponent(asset);
     } catch {}
     asset = asset.toLowerCase();
-    if (/(^|[^a-z0-9])(src|sources?)([^a-z0-9]|$)/.test(asset)) return "source";
-    if (/(^|[^a-z0-9])(darwin|macos|mac|osx|arm64|aarch64|x86[_-]?64|x64|amd64|intel)([^a-z0-9]|$)/.test(asset) || /\.(dmg|pkg)$/.test(asset)) return "prebuilt";
+    const src = /(^|[^a-z0-9])(src|sources?)([^a-z0-9]|$)/.test(asset);
+    const platform = /(^|[^a-z0-9])(darwin|macos|mac|osx|arm64|aarch64|x86[_-]?64|x64|amd64|intel)([^a-z0-9]|$)/.test(asset) || /\.(dmg|pkg)$/.test(asset);
+    // Both markers (tool-src-darwin-arm64.tar.gz): it names its source and a platform, so it cannot be told, and is not sent to the upstream-tap approval.
+    if (src && platform) return "unknown";
+    if (src) return "source";
+    if (platform) return "prebuilt";
     return "unknown";
   }
   if (/(\.tar\.gz|\.tar\.xz|\.tgz|\.git)$/.test(url) || url.includes("/archive/")) return "source";

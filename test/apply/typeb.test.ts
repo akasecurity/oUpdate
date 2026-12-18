@@ -7,7 +7,7 @@ import { awaitingTapApproval, offTapDepsCurrent, tapUnchangedSinceReview, typeBR
 import * as typeb from "../../src/apply/typeb.ts";
 import type { Reviewer } from "../../src/review.ts";
 import { scripted } from "./helpers.ts";
-import { APPROVE, cleanupFixtures, fixture, git, OFFICIAL, SOURCE, TAP, type Fx } from "./tap-fixture.ts";
+import { APPROVE, cleanupFixtures, fixture, git, OFFICIAL, PREBUILT, SOURCE, TAP, UNKNOWN, type Fx } from "./tap-fixture.ts";
 
 afterAll(cleanupFixtures);
 
@@ -60,6 +60,31 @@ describe("typeBReview", () => {
     expect(v.pin).toBeUndefined();
     expect(notices).toHaveLength(1);
     expect(notices[0]).toContain("source-built: the source diff review is not in this oupdate version — held for manual review");
+  });
+});
+
+describe("typeBReview: an asset of unknown kind is called unknown, not source-built (OUP-568 c)", () => {
+  test("the review line, the kind and the held notice say unknown, and the source-built wording is not used", async () => {
+    // Fails on: the kind and reason texts of typeBReview (typeb.ts): an unknown asset was reported as "formula + source" and "source-built".
+    const fx = fixture({ oldUrl: PREBUILT("1.0"), newUrl: UNKNOWN("1.1") });
+    const { o, notices } = opts();
+    const v = await typeBReview(fx.env, scripted([], APPROVE).r, "tool", TAP, o);
+    expect(v.rc).toBe(2);
+    expect(v.log).toContain("  review: formula + unknown artifact (not read as prebuilt or source)");
+    expect(notices[0]).toContain("unknown artifact kind: the source diff review is not in this oupdate version — held for manual review");
+    expect(notices[0]).not.toContain("source-built");
+    expect(v.log.join("\n")).not.toContain("source-built");
+  });
+  test("a source asset keeps the source wording, and the kind of a flagged unknown one is reported as unknown", async () => {
+    const src = fixture({ oldUrl: SOURCE("1.0"), newUrl: SOURCE("1.1") });
+    const s = opts();
+    const sv = await typeBReview(src.env, scripted([], APPROVE).r, "tool", TAP, s.o);
+    expect(sv.log).toContain("  review: formula + source");
+    expect(s.notices[0]).toContain("source-built: the source diff review");
+    const unk = fixture({ oldUrl: PREBUILT("1.0"), newUrl: UNKNOWN("1.1") });
+    // The kind is reported with a verdict (rc 0 or 1): a FLAG on an unknown asset says unknown.
+    const u = await typeBReview(unk.env, scripted([], FLAG).r, "tool", TAP, opts().o);
+    expect(u).toMatchObject({ rc: 1, kind: "formula + unknown artifact" });
   });
 });
 

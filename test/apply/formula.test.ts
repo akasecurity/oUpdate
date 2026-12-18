@@ -8,7 +8,7 @@ import { FORMULA_TAIL, SURFACE_TAIL, formulaReview, VERDICT_CONTRACT, type Formu
 import { RUBY_AST_HOLD } from "../../src/apply/formula-ast.ts";
 import { loadsOtherFiles } from "../../src/apply/formula-gates.ts";
 import { scripted } from "./helpers.ts";
-import { APPROVE, cleanupFixtures, fixture, git, GIT_TIMEOUT_MS, mustGit, OFFICIAL, OTHER, PREBUILT, rb, realRuby, SOURCE, TAP, type Fx } from "./tap-fixture.ts";
+import { APPROVE, cleanupFixtures, fixture, git, GIT_TIMEOUT_MS, mustGit, OFFICIAL, OTHER, PREBUILT, rb, realRuby, SOURCE, TAP, UNKNOWN, type Fx } from "./tap-fixture.ts";
 
 afterAll(cleanupFixtures);
 
@@ -62,6 +62,24 @@ describe("formulaReview", () => {
     expect(v).toMatchObject({ rc: 1, calls: 0 });
     expect(v.reason).toStartWith("artifact kind changed source→prebuilt — manual review");
     expect(v.notices[0]).toContain("(formula)");
+  });
+  test("C1 an installed formula whose url is an unknown release asset counts like a source one: unknown→prebuilt → FLAG (OUP-568 b)", async () => {
+    // Fails on: `=== "source"` for the installed urls in formulaReview (formula.ts): an installed unknown asset, which may have been source, passed as prebuilt.
+    const v = await review({ oldUrl: UNKNOWN("1.0") });
+    expect(v).toMatchObject({ rc: 1, calls: 0 });
+    expect(v.reason).toStartWith("artifact kind changed unknown→prebuilt — manual review (installed formula had ");
+  });
+  test("C1 an installed prebuilt url is not a kind change, whatever the new artifact is (OUP-568 b)", async () => {
+    const v = await review({ oldUrl: PREBUILT("1.0"), newUrl: UNKNOWN("1.1"), artifact: "unknown" });
+    expect(v.rc).toBe(0);
+  });
+  test("I3/B an unknown artifact takes the conservative support-file rule: tooling (util/foo.go) holds it, docs do not (OUP-568 d)", async () => {
+    // Fails on: `sourceBuilt = a.artifact === "source"` (formula.ts): an unknown asset, which may be a source build, got the prebuilt rule that lets tooling through.
+    const tool = await review({ oldUrl: PREBUILT("1.0"), newUrl: UNKNOWN("1.1"), artifact: "unknown", after: (t) => { mkdirSync(join(t, "util")); writeFileSync(join(t, "util/foo.go"), "package util\n"); } });
+    expect(tool).toMatchObject({ rc: 1, calls: 0 });
+    expect(tool.reason).toBe("tap support files changed — manual review: util/foo.go");
+    const docs = await review({ oldUrl: PREBUILT("1.0"), newUrl: UNKNOWN("1.1"), artifact: "unknown", after: (t) => writeFileSync(join(t, "README.md"), "docs\n") });
+    expect(docs.rc).toBe(0);
   });
   test("C1 the prompt calls a url move routine only on the same host and artifact kind", async () => {
     expect((await review()).prompts[0]).toContain("same host and the same artifact kind as before");
