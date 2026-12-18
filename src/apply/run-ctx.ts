@@ -261,6 +261,7 @@ export function newBrewState(dryRun: boolean) {
     casksFailed: [] as string[],
     casksSudo: [] as string[],
     casksRunning: [] as string[],
+    casksIdleWait: [] as string[],
     /** Consecutive per-package upgrade time-box hits (see apply.upgradeTimeoutMs). */
     capHits: 0,
     breakerOpened: false,

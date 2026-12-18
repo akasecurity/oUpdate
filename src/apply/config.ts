@@ -137,6 +137,12 @@ export interface ApplyConfig {
    */
   inPlaceCasks: string[];
   /**
+   * What happens to a cask whose app has a process running from it, per cask (empty by default: every cask waits, as before). "wait" is
+   * today's hold; "in-place" is what inPlaceCasks does; "restart" quits the app, updates it and starts it again (running-app.ts). A cask in
+   * inPlaceCasks is "in-place" unless an entry here says otherwise; a cask in both with another policy is refused at load.
+   */
+  runningApps: RunningApp[];
+  /**
    * Packages (formulae or casks) that stay pending on purpose, for example a HEAD install the review cannot read. An entry
    * is the exact name brew prints: a tap-qualified entry matches only that tap's package, a bare entry only a bare (core)
    * name; a formula and a cask with the same name are not told apart. They are logged on each real run as held by design and
@@ -267,7 +273,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "bun", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "npmNewDependencyDays", "freshness", "claudePlugins", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "osUpdate", "caps",
+  "caskExclude", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "runningApps", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "npmNewDependencyDays", "freshness", "claudePlugins", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "osUpdate", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
 
@@ -422,6 +428,95 @@ function releaseBinary(v: unknown, i: number): ReleaseBinary {
     cooldownDays: (cd as number | undefined) ?? DEFAULT_COOLDOWN_DAYS,
     maxBytes: (mb as number | undefined) ?? DEFAULT_MAX_BYTES,
   };
+}
+
+/** How a running app is quit or started: a launchd job (user domain), an app name (quit through the app itself, open -a), or an argv. */
+export type AppHow = { launchd: string; bootstrap?: string } | { app: string } | string[];
+export interface RunningApp {
+  cask: string;
+  policy: "wait" | "in-place" | "restart";
+  /** restart only: exit 0 = idle. */
+  probe?: string[];
+  stop?: AppHow;
+  start?: AppHow;
+  /** restart only: exit 0 = healthy after the start. */
+  health?: string[];
+  /** restart only: the bound on the probe, the stop, the start and the health check, in seconds (default 300). */
+  timeoutSec?: number;
+}
+
+const RUNNING_APP_KEYS = ["cask", "policy", "probe", "stop", "start", "health", "timeoutSec"];
+const LAUNCHD_LABEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$/;
+const APP_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,100}$/;
+const absArgvOf = (a: unknown): a is string[] => Array.isArray(a) && a.length > 0 && a.length <= RESTART_ARGV_MAX && a.every(argWord) && isAbsolute(a[0] as string);
+
+/** An argv that sends a signal: oUpdate sends none, and refuses to be configured to (an operator's other argv is the operator's own). */
+function signalArgv(a: string[]): boolean {
+  const base = a[0]!.split("/").at(-1)!;
+  if (base === "kill" || base === "pkill" || base === "killall") return true;
+  if (base === "launchctl" && a.includes("kill")) return true;
+  return a.includes("kickstart") && a.some((w) => w === "--kill" || /^-[A-Za-z]*k[A-Za-z]*$/.test(w));
+}
+const noSignal = (a: string[], key: string, where: string): string[] => {
+  if (signalArgv(a)) throw new Error(`${where}.${key} must not be a kill, pkill, killall, launchctl kill or kickstart -k argv (oUpdate sends no signal)`);
+  return a;
+};
+
+function appHow(v: unknown, key: "stop" | "start", where: string): AppHow {
+  const err = () => new Error(`${where}.${key} must be {"app": "<app name>"}, {"launchd": "<label>"${key === "start" ? ', optionally with "bootstrap": "<absolute plist path>"' : ""}} or an argv of at most ${RESTART_ARGV_MAX} non-empty strings whose first entry is an absolute path`);
+  if (Array.isArray(v)) {
+    if (!absArgvOf(v)) throw err();
+    return noSignal([...v], key, where);
+  }
+  if (!isObj(v)) throw err();
+  const keys = Object.keys(v).sort().join(",");
+  if (keys === "app" && typeof v.app === "string" && APP_NAME.test(v.app)) return { app: v.app };
+  if (keys === "launchd" && typeof v.launchd === "string" && LAUNCHD_LABEL.test(v.launchd)) return { launchd: v.launchd };
+  if (key === "start" && keys === "bootstrap,launchd" && typeof v.launchd === "string" && LAUNCHD_LABEL.test(v.launchd) && typeof v.bootstrap === "string" && isAbsolute(v.bootstrap) && argWord(v.bootstrap)) return { launchd: v.launchd, bootstrap: v.bootstrap };
+  throw err();
+}
+
+function runningApp(v: unknown, i: number): RunningApp {
+  const where = `apply.runningApps[${i}]`;
+  if (!isObj(v)) throw new Error(`${where} must be an object`);
+  for (const k of Object.keys(v)) if (!RUNNING_APP_KEYS.includes(k)) throw new Error(`${where}: unknown key ${k}`);
+  const cask = str(v, "cask", where);
+  if (!cask) throw new Error(`${where}.cask is required`);
+  if (!/^[a-z0-9][a-z0-9._+@-]*$/.test(cask)) throw new Error(`${where}.cask must be a brew cask token (lower-case letters, digits and . _ + @ -; no tap, no wildcard)`);
+  const policy = v.policy;
+  if (policy !== "wait" && policy !== "in-place" && policy !== "restart") throw new Error(`${where}.policy must be one of wait, in-place or restart`);
+  const extra = ["probe", "stop", "start", "health", "timeoutSec"].filter((k) => v[k] !== undefined);
+  if (policy !== "restart") {
+    if (extra.length) throw new Error(`${where}: only a restart entry takes ${extra.join(", ")}`);
+    return { cask, policy };
+  }
+  if (v.stop === undefined || v.start === undefined) throw new Error(`${where}: restart needs stop and start`);
+  const probe = v.probe === undefined ? undefined : absArgvOf(v.probe) ? noSignal([...v.probe], "probe", where) : undefined;
+  if (v.probe !== undefined && !probe) throw new Error(`${where}.probe must be an argv of at most ${RESTART_ARGV_MAX} non-empty strings whose first entry is an absolute path`);
+  const health = v.health === undefined ? undefined : absArgvOf(v.health) ? noSignal([...v.health], "health", where) : undefined;
+  if (v.health !== undefined && !health) throw new Error(`${where}.health must be an argv of at most ${RESTART_ARGV_MAX} non-empty strings whose first entry is an absolute path`);
+  const stop = appHow(v.stop, "stop", where);
+  const start = appHow(v.start, "start", where);
+  // bootout unloads the job: a kickstart of an unloaded job fails, so the job comes back only through its plist.
+  if (!Array.isArray(stop) && "launchd" in stop && (Array.isArray(start) || !("launchd" in start) || start.bootstrap === undefined)) throw new Error(`${where}: a launchd stop unloads the job, so its start must be {"launchd": "<label>", "bootstrap": "<absolute plist path>"} (anything else leaves the job unloaded until the next login)`);
+  // A bootstrap loads a job that was unloaded: only a launchd stop of the same label unloaded it (an app or argv stop leaves it loaded: "already loaded" on every run).
+  if (!Array.isArray(start) && "launchd" in start && start.bootstrap !== undefined && (Array.isArray(stop) || !("launchd" in stop) || stop.launchd !== start.launchd)) throw new Error(`${where}: a bootstrap start needs a launchd stop of the same label (a job that was not unloaded cannot be bootstrapped)`);
+  return { cask, policy, ...(probe ? { probe } : {}), stop, start, ...(health ? { health } : {}), timeoutSec: posInt(v, "timeoutSec", where, 3600) ?? 300 };
+}
+
+/** apply.runningApps: one entry per cask; a cask in inPlaceCasks has the policy in-place, so an entry with another policy for it is a conflict. */
+function runningApps(a: Obj, where: string, inPlace: string[]): RunningApp[] {
+  const v = a.runningApps;
+  if (v === undefined) return [];
+  if (!Array.isArray(v)) throw new Error(`${where}.runningApps must be an array`);
+  const seen = new Set<string>();
+  return v.map((e, i) => {
+    const r = runningApp(e, i);
+    if (seen.has(r.cask)) throw new Error(`${where}.runningApps[${i}]: "${r.cask}" is listed twice`);
+    seen.add(r.cask);
+    if (r.policy !== "in-place" && inPlace.includes(r.cask)) throw new Error(`${where}.runningApps[${i}]: "${r.cask}" is in inPlaceCasks and in runningApps with policy ${r.policy}: name it once`);
+    return r;
+  });
 }
 
 const OWNER_KEYS = ["match", "command", "probe", "health", "restart", "healthWithinSec", "restartTimeoutSec"];
@@ -787,6 +882,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     }),
     caskExclude: list(a, "caskExclude", w) ?? [],
     inPlaceCasks: inPlaceCasks(a, w),
+    runningApps: runningApps(a, w, inPlaceCasks(a, w)),
     heldByDesign: list(a, "heldByDesign", w) ?? [],
     stuckAfter: posInt(a, "stuckAfter", w) ?? DEFAULTS.stuckAfter,
     sensitive: list(a, "sensitive", w) ?? DEFAULTS.sensitive,

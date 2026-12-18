@@ -363,3 +363,118 @@ describe("parseApplyConfig: restart", () => {
     expect(bad({ services: [svc], guard: "/usr/local/bin/g" })).toThrow("restart.guard must be an argv");
   });
 });
+
+describe("apply.runningApps (what happens when a cask's app is running)", () => {
+  const parse = (runningApps: unknown, more: Record<string, unknown> = {}) => parseApplyConfig(cfg({ stateDir: "/s", runningApps, ...more }), "hosta");
+  const RESTART = { cask: "browser", policy: "restart", stop: { app: "Browser" }, start: { app: "Browser" } };
+  test("the default is no entry: every cask keeps today's wait", () => {
+    // Fails on: the default of runningApps in parseApplyConfig (config.ts): a host that never set the key got a policy.
+    expect(parse(undefined).runningApps).toEqual([]);
+    expect(parse([]).runningApps).toEqual([]);
+  });
+  test("wait and in-place entries take no restart keys", () => {
+    // Fails on: the policy parse (config.ts): a wait or in-place entry was refused or lost its policy.
+    expect(parse([{ cask: "a", policy: "wait" }, { cask: "b", policy: "in-place" }]).runningApps).toEqual([{ cask: "a", policy: "wait" }, { cask: "b", policy: "in-place" }]);
+  });
+  test.each([
+    ["an app name", { app: "Example Browser" }, { app: "Example Browser" }],
+    ["a launchd label", { launchd: "org.example.browser" }, { launchd: "org.example.browser" }],
+    ["an argv", ["/opt/example/bin/quit", "--now"], ["/opt/example/bin/quit", "--now"]],
+  ])("a stop given as %s is read as written", (_n, stop, want) => {
+    // Fails on: the stop form parse (config.ts): a form staleOwners-style config used was refused or changed.
+    // A launchd stop is paired with the start that loads the job again.
+    const start = !Array.isArray(stop) && "launchd" in stop ? { launchd: stop.launchd, bootstrap: "/Library/LaunchAgents/x.plist" } : RESTART.start;
+    expect(parse([{ ...RESTART, stop, start }]).runningApps[0]!.stop).toEqual(want);
+  });
+  test.each([
+    ["an app name", { app: "Example Browser" }, { app: "Example Browser" }],
+    ["a launchd label (kickstart)", { launchd: "org.example.browser" }, { launchd: "org.example.browser" }],
+
+    ["an argv", ["/opt/example/bin/open-it"], ["/opt/example/bin/open-it"]],
+  ])("a start given as %s is read as written", (_n, start, want) => {
+    // Fails on: the start form parse (config.ts): a start form was refused or changed.
+    expect(parse([{ ...RESTART, start }]).runningApps[0]!.start).toEqual(want);
+  });
+  test.each([
+    ["kill", ["/bin/kill", "-9", "1234"]],
+    ["pkill", ["/usr/bin/pkill", "-x", "Example"]],
+    ["killall", ["/usr/bin/killall", "Example"]],
+    ["launchctl kill", ["/bin/launchctl", "kill", "SIGTERM", "gui/501/org.example.a"]],
+    ["kickstart -k", ["/bin/launchctl", "kickstart", "-k", "gui/501/org.example.a"]],
+    ["kickstart -kp", ["/bin/launchctl", "kickstart", "-kp", "gui/501/org.example.a"]],
+    ["kickstart --kill", ["/bin/launchctl", "kickstart", "--kill", "gui/501/org.example.a"]],
+  ])("an argv that is a %s is refused in stop, start, probe and health: oUpdate sends no signal", (_n, argv) => {
+    // Fails on: the signal-verb check on the argv forms (config.ts): a configured kill reached the host through the restart policy.
+    for (const key of ["stop", "start", "probe", "health"]) expect(() => parse([{ ...RESTART, [key]: argv }]), key).toThrow(/sends no signal/);
+  });
+  test("a plain launchctl kickstart argv is accepted (only the -k form is a signal)", () => {
+    // Fails on: the kickstart check refusing every kickstart (config.ts): the plain, safe form was refused.
+    expect(parse([{ ...RESTART, start: ["/bin/launchctl", "kickstart", "gui/501/org.example.a"] }]).runningApps[0]!.start).toEqual(["/bin/launchctl", "kickstart", "gui/501/org.example.a"]);
+  });
+  test("a launchd stop pairs with a launchd start that has a bootstrap plist, and a kickstart start pairs with an app or argv stop", () => {
+    // Fails on: the pairing check in runningApp() (config.ts): bootout followed by a kickstart that can never bring the job back.
+    const plist = "/Library/LaunchAgents/org.example.a.plist";
+    expect(parse([{ ...RESTART, stop: { launchd: "org.example.a" }, start: { launchd: "org.example.a", bootstrap: plist } }]).runningApps[0]!.start).toEqual({ launchd: "org.example.a", bootstrap: plist });
+    expect(parse([{ ...RESTART, stop: { app: "A" }, start: { launchd: "org.example.a" } }]).runningApps[0]!.start).toEqual({ launchd: "org.example.a" });
+    expect(parse([{ ...RESTART, stop: ["/opt/example/quit"], start: { launchd: "org.example.a" } }]).runningApps).toHaveLength(1);
+    // A launchd stop unloads the job: only a start that loads it again will do, not an app open or an argv (the job stays unloaded until next login).
+    for (const start of [{ app: "A" }, ["/opt/example/open-it"]]) expect(() => parse([{ ...RESTART, stop: { launchd: "org.example.a" }, start }])).toThrow(/launchd stop unloads the job/);
+  });
+  test("a launchd start with a plist is read as written, paired with the launchd stop of the same label", () => {
+    // Fails on: the start form parse (config.ts): the bootstrap form was refused or changed.
+    const start = { launchd: "org.example.browser", bootstrap: "/Library/LaunchAgents/org.example.browser.plist" };
+    expect(parse([{ ...RESTART, stop: { launchd: "org.example.browser" }, start }]).runningApps[0]!.start).toEqual(start);
+  });
+  test("a bootstrap start needs a launchd stop of the same label: an app or argv stop never unloaded the job, another label is another job", () => {
+    // Fails on: the bootstrap pairing check in runningApp() (config.ts): a bootstrap of a job that is still loaded fails "already loaded" on every run.
+    const start = { launchd: "org.example.a", bootstrap: "/Library/LaunchAgents/org.example.a.plist" };
+    for (const stop of [{ app: "A" }, ["/opt/example/quit"], { launchd: "org.example.b" }]) expect(() => parse([{ ...RESTART, stop, start }])).toThrow(/bootstrap start needs a launchd stop of the same label/);
+  });
+  test("a restart entry with probe, health and a timeout keeps them; the timeout defaults to 300 s", () => {
+    // Fails on: the probe, health and timeoutSec keys in the parse (config.ts).
+    const e = parse([{ ...RESTART, probe: ["/opt/example/idle"], health: ["/opt/example/up"], timeoutSec: 60 }]).runningApps[0]!;
+    expect(e).toMatchObject({ cask: "browser", policy: "restart", probe: ["/opt/example/idle"], health: ["/opt/example/up"], timeoutSec: 60 });
+    expect(parse([RESTART]).runningApps[0]!.timeoutSec).toBe(300);
+  });
+  test.each([
+    ["an unknown policy", [{ cask: "a", policy: "kill" }], /policy must be one of wait, in-place or restart/],
+    ["no policy", [{ cask: "a" }], /policy must be one of/],
+    ["restart without stop", [{ cask: "a", policy: "restart", start: { app: "A" } }], /restart needs stop and start/],
+    ["restart without start", [{ cask: "a", policy: "restart", stop: { app: "A" } }], /restart needs stop and start/],
+    ["a probe on a wait entry", [{ cask: "a", policy: "wait", probe: ["/opt/x"] }], /only a restart entry takes/],
+    ["a stop on an in-place entry", [{ cask: "a", policy: "in-place", stop: { app: "A" } }], /only a restart entry takes/],
+    ["a relative argv", [{ ...RESTART, stop: ["quit", "--now"] }], /stop must be/],
+    ["an empty argv", [{ ...RESTART, stop: [] }], /stop must be/],
+    ["an argv with an empty word", [{ ...RESTART, stop: ["/opt/x", ""] }], /stop must be/],
+    ["a relative probe", [{ ...RESTART, probe: ["idle"] }], /probe must be an argv/],
+    ["a relative health", [{ ...RESTART, health: ["up"] }], /health must be an argv/],
+    ["a bootstrap on a stop", [{ ...RESTART, stop: { launchd: "org.example.a", bootstrap: "/x.plist" } }], /stop must be/],
+    ["a relative bootstrap path", [{ ...RESTART, start: { launchd: "org.example.a", bootstrap: "x.plist" } }], /start must be/],
+    ["an app name with a quote", [{ ...RESTART, stop: { app: 'A" & do shell script "x' } }], /stop must be/],
+    ["a launchd label with a slash", [{ ...RESTART, stop: { launchd: "gui/501/x" } }], /stop must be/],
+    ["an unknown key in a form", [{ ...RESTART, stop: { app: "A", force: true } }], /stop must be/],
+    ["an unknown key in the entry", [{ ...RESTART, kill: true }], /unknown key kill/],
+    ["a tap-qualified cask", [{ cask: "example/tap/a", policy: "wait" }], /cask must be a brew cask token/],
+    ['a "*" as the cask', [{ cask: "*", policy: "wait" }], /cask must be a brew cask token/],
+    ["an upper-case cask", [{ cask: "Browser", policy: "wait" }], /cask must be a brew cask token/],
+    ["a cask with a space", [{ cask: "my browser", policy: "wait" }], /cask must be a brew cask token/],
+    ["a timeout over an hour", [{ ...RESTART, timeoutSec: 3601 }], /positive integer of at most 3600/],
+    ["a launchd stop with a launchd start that cannot load the job again", [{ ...RESTART, stop: { launchd: "org.example.a" }, start: { launchd: "org.example.a" } }], /launchd stop unloads the job.*"bootstrap"/],
+    ["a missing cask", [{ policy: "wait" }], /cask is required/],
+    ["the same cask twice", [{ cask: "a", policy: "wait" }, { cask: "a", policy: "in-place" }], /"a" is listed twice/],
+    ["a zero timeout", [{ ...RESTART, timeoutSec: 0 }], /positive integer/],
+    ["not an array", { cask: "a", policy: "wait" }, /runningApps must be an array/],
+    ["a non-object entry", ["a"], /runningApps\[0\] must be an object/],
+  ])("%s is refused", (_n, v, err) => {
+    // Fails on: the checks in runningApp() (config.ts): a mistake reached the run, where it would quit or leave an app down.
+    expect(() => parse(v)).toThrow(err as RegExp);
+  });
+  test("a cask named in inPlaceCasks and in runningApps with another policy is refused; the same policy, or a * entry, is fine", () => {
+    // Fails on: the conflict check (config.ts): one cask had two policies and which one ran depended on the code path.
+    expect(() => parse([{ cask: "a", policy: "wait" }], { inPlaceCasks: ["a"] })).toThrow(/"a" is in inPlaceCasks and in runningApps with policy wait/);
+    expect(() => parse([{ ...RESTART, cask: "a" }], { inPlaceCasks: ["a"] })).toThrow(/"a" is in inPlaceCasks and in runningApps with policy restart/);
+    expect(parse([{ cask: "a", policy: "in-place" }], { inPlaceCasks: ["a"] }).runningApps).toHaveLength(1);
+    expect(parse([RESTART], { inPlaceCasks: ["*"] }).runningApps).toHaveLength(1);
+    expect(parse([{ cask: "a", policy: "wait" }], { inPlaceCasks: ["*", "b"] }).runningApps).toHaveLength(1);
+  });
+});

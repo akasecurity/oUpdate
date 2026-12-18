@@ -15,9 +15,10 @@ import { STUCK_AFTER_RUNS, clearPendingRestart, pendingRestarts, recordPendingRe
 import type { ApplyConfig, ReleaseCheck } from "./config.ts";
 import { scrub } from "../scrub-url.ts";
 import { stripTerminal } from "../review.ts";
-import { LOG_ONLY, type Exec } from "./exec.ts";
+import { LOG_ONLY, STOPPING_NOT_STARTED, onStop, type Exec } from "./exec.ts";
 import { gkCheck, gkRelease, gkSnapshot, realGates, type GkEnv, type GkOptions } from "./gatekeeper.ts";
 import { caskRunning, lsofMaps, type KegEnv } from "./kegs.ts";
+import { appPolicy, howArgv } from "./running-app.ts";
 import { adoptInstalled, candidateRecordHold, staleSweepRecords, asUser, brewView, kegDirFor, failUnauthorized, findCheck, holdPath, holdState, pendingPath, runHook, savePending, trustState, type PendingCheck } from "./release-checks.ts";
 import { pinFilter } from "./pins.ts";
 import { loadApprovedTaps, outdatedVersions, tapIn } from "./taps.ts";
@@ -139,6 +140,7 @@ export function assembleBrew(rt: RunCtx): string {
   if (b.casksUp.length) parts.push(`casks upgraded: ${b.casksUp.join(" ")}`);
   if (b.casksSudo.length) parts.push(`casks need sudo: ${b.casksSudo.join(" ")}`);
   if (b.casksRunning.length) parts.push(`casks held (running): ${b.casksRunning.join(" ")}`);
+  if (b.casksIdleWait.length) parts.push(`casks waiting for idle: ${b.casksIdleWait.join(" ")}`);
   if (b.casksFailed.length) parts.push(`casks FAILED: ${b.casksFailed.join(" ")}`);
   if (b.breakerSkipped.length) parts.push(`upgrades stopped by the time box, waiting for the next run: ${uniq(b.breakerSkipped).join(" ")}`);
   if (b.unreadable.length) parts.push(`held, reviewer cannot read the formula: ${uniq(b.unreadable).join(" ")}`);
@@ -1279,10 +1281,13 @@ export async function casksSection(rt: RunCtx) {
       const read = room.startsWith("/") ? await lsofMaps({ exec: x } as KegEnv, cfg.lsof, log, true, lsofRead) : undefined;
       const maps = lsofRead.clean ? read : undefined;
       // inPlaceCasks matches brew's short cask name exactly (case-sensitive); a tap-qualified entry never matches.
-      // A "*" entry lists every cask that reaches this point: the exclusions were applied above, so an excluded cask never gets here.
-      // A prefixed cask is reinstalled only when nothing runs from it: inPlaceCasks does not apply, "*" included.
+      // The policy of the cask: its runningApps entry, else inPlaceCasks (a "*" there lists every cask that reaches this point: the exclusions were
+      // applied above, so an excluded cask never gets here), else wait. A prefixed cask is reinstalled in place never: inPlaceCasks does not apply, "*"
+      // included; only a restart entry can update it while it runs.
       const prefixed = b.prefixed.get(cask);
-      const listed = (cfg.inPlaceCasks.includes("*") || cfg.inPlaceCasks.includes(cask)) && !prefixed;
+      const pol = appPolicy(cfg, cask);
+      const rule = pol.entry?.policy === "restart" ? pol.entry : undefined;
+      const listed = pol.policy === "in-place" && !prefixed;
       // lsof failing or printing less than a complete scan, or `brew --caskroom` failing, is never "none running" (fail
       // closed): not upgraded, FAILED, retried next run.
       // A listed cask upgrades with processes running anyway, so it goes on, said in the log.
@@ -1297,52 +1302,179 @@ export async function casksSection(rt: RunCtx) {
       }
       const pids = maps === undefined ? [] : caskRunning(maps, room, cask, apps);
       const inPlace = pids.length > 0 && listed;
-      if (pids.length && !inPlace) {
+      if (pids.length && !inPlace && !rule) {
         log.push(`  ${cask}: deferred — a process is running from it (pid ${pids.join(" ")}); retried next run`);
         b.casksRunning.push(cask);
         continue;
       }
-      log.push(`  ${prefixed ? "reinstalling" : "upgrading"} ${cask}...`);
-      // The snapshot is taken before the upgrade replaces what it reads.
-      const prior = await gk.snapshot(cask);
-      // brew upgrade refuses a prefixed cask ("no newer app version was detected"); a reinstall installs the cask's version.
-      const argv = prefixed ? [cfg.brew, "reinstall", "--cask", cask] : [cfg.brew, "upgrade", "--cask", "--greedy", cask];
-      const up = await x(argv, { env: installEnv, timeoutMs: cfg.upgradeTimeoutMs, soft: true, ...LOG_ONLY });
-      if (up.rc === 0) {
-        let got: unknown;
-        let bundle: unknown;
+      // A restart entry with the app running: idle check, then quit; the update below, then start and health, the start in a finally so that nothing
+      // between the stop and the start can leave the app down. oUpdate itself kills nothing; a command that outlives timeoutSec is ended by the exec layer
+      // with its child processes (README), so the stop, start, probe and health commands must return at once.
+      const uid = process.getuid?.() ?? 0;
+      const secs = rule?.timeoutSec ?? 300;
+      const bound = secs * 1000;
+      // The start, forced (the exec refuses an unforced command once oupdate is stopping), at most once whoever asks first (the finally, the stop-failed path or
+      // a stop task), and never throwing: it answers with why it failed. The form is never picked from the stop's exit code (a stop killed by a signal, or one that
+      // returns 36 mid-unload, says nothing about whether launchd still has the job): a launchd start with a plist is one chain, the bootstrap first and, when that
+      // fails because the job is still loaded, the plain kickstart; it failed only when both did.
+      let startOnce: Promise<string | undefined> | undefined;
+      const bring = () => (startOnce ??= (async () => {
+        const run = async (argv: string[]) => {
+          const s = await x(argv, { soft: true, force: true, timeoutMs: bound, ...LOG_ONLY });
+          return s.rc === 0 && !s.timedOut ? undefined : s.timedOut ? `timed out after ${secs} s` : `exited ${s.rc}`;
+        };
         try {
-          const k = (JSON.parse((await x([cfg.brew, "info", "--json=v2", "--cask", cask])).out) as { casks?: { installed?: unknown; bundle_short_version?: unknown }[] }).casks?.[0];
-          got = k?.installed;
-          bundle = k?.bundle_short_version;
-        } catch {
-          got = undefined;
+          const how = rule!.start!;
+          const first = await run(howArgv(how, "start", uid));
+          if (first !== undefined && !Array.isArray(how) && "launchd" in how && how.bootstrap !== undefined) return (await run(howArgv({ launchd: how.launchd }, "start", uid))) === undefined ? undefined : first;
+          return first;
+        } catch (e) {
+          return e instanceof Error ? e.message : String(e);
         }
-        let ok = await versionHeld(rt, cask, reviewedVersion(cask, b.verbose, "!="), typeof got === "string" ? got : undefined);
-        // A reinstall is verified by the app itself: its bundle version, prefix dropped (or none, if the vendor dropped it),
-        // must be at the cask version.
-        if (ok && prefixed && !(typeof bundle === "string" && atCaskVersion(bundle, prefixed.version))) {
-          ok = false;
-          const why = `${cask}: reinstalled, but its bundle version reads ${typeof bundle === "string" ? bundle : "unknown"}, not the cask's ${prefixed.version}`;
-          log.push(`  ${why} — FAILED`);
-          b.failed.push(`cask-reinstall:${cask}`);
-          b.flagged = true;
-          await notify(`⚠️ <b>${host} cask reinstall FAILED</b>\n${why}\nLog: ${cfg.logFile ?? "-"}`);
+      })());
+      const restarting = rule !== undefined && pids.length > 0;
+      if (restarting) {
+        if (rule.probe) {
+          const idle = await x(rule.probe, { soft: true, timeoutMs: bound, ...LOG_ONLY });
+          // A probe that could not run (not found, not executable) is a failure to say so, not an app that is busy for ever.
+          if (idle.spawnFailed || idle.rc === 126 || idle.rc === 127) {
+            log.push(`  ${cask}: the idle check could not run (exited ${idle.rc}); not touched`);
+            b.failed.push(`cask-probe:${cask}`);
+            b.flagged = true;
+            continue;
+          }
+          if (idle.rc !== 0 || idle.timedOut) {
+            log.push(`  ${cask}: busy (the idle check says the app is in use): waiting for idle, retried next run`);
+            b.casksIdleWait.push(cask);
+            continue;
+          }
+        } else log.push(`  ${cask}: no idle check (no probe set): quitting it now`);
+      }
+      let updated = false;
+      let skipped: string | undefined;
+      // A signal that stops oupdate between the stop and the start still starts the app: the same pattern as the OS-update undrain, a stop task that runs the
+      // start (forced), once. It is removed when the cask is done.
+      const offStop = restarting
+        ? onStop(async (lg) => {
+            const back = await bring();
+            lg(`  ${cask}: oupdate was stopped after the quit was issued; start ${back === undefined ? "issued" : `failed (${back})`}`);
+          })
+        : () => {};
+      // Set once a path has answered for the start itself (the stop-failed paths): the finally below then does not report it a second time.
+      let started = !restarting;
+      try {
+        if (restarting) {
+          const sr = await x(howArgv(rule.stop!, "stop", uid), { soft: true, timeoutMs: bound, ...LOG_ONLY });
+          // Refused because oupdate is already stopping: the app was never stopped, so nothing to restore and nothing failed.
+          if (sr.rc === 143 && !sr.timedOut && sr.err === STOPPING_NOT_STARTED) {
+            started = true;
+            log.push(`  ${cask}: not stopped (oupdate is stopping); not updated`);
+            continue;
+          }
+          let stopWhy = sr.timedOut ? `timed out after ${secs} s` : sr.rc !== 0 ? `exited ${sr.rc}` : "";
+          // The quit may still be in progress when the command returns: the app is read again, until it is gone or the bound (timeoutSec by the
+          // clock, and at most timeoutSec / 2 passes of a 2 s sleep and a scan), before it is called gone.
+          if (!stopWhy) {
+            let gone = false;
+            const until = Date.now() + bound;
+            for (let i = 0; i < Math.max(1, Math.ceil(secs / 2)) && !gone && (i === 0 || Date.now() < until); i++) {
+              if (i > 0) await x(["/bin/sleep", "2"], { soft: true, timeoutMs: 5000, ...LOG_ONLY });
+              const scan: { clean?: boolean } = {};
+              const seen = room.startsWith("/") ? await lsofMaps({ exec: x } as KegEnv, cfg.lsof, [], true, scan) : undefined;
+              gone = scan.clean === true && seen !== undefined && caskRunning(seen, room, cask, apps).length === 0;
+            }
+            if (!gone) stopWhy = "the app is still running after stop";
+          }
+          if (stopWhy) {
+            started = true;
+            const back = await bring();
+            log.push(`  ${cask}: stop failed (${stopWhy}); not updated, ${back === undefined ? "restarted" : `start failed (${back})`}`);
+            b.failed.push(`cask-stop:${cask}`);
+            if (back !== undefined) b.failed.push(`cask-start:${cask}`);
+            b.flagged = true;
+            continue;
+          }
         }
-        if (ok) {
-          b.casksUp.push(cask);
-          if (inPlace) log.push(`  ${cask}: pids ${pids.join(" ")} keep running the old build (inPlaceCasks) until restarted`);
+        log.push(`  ${prefixed ? "reinstalling" : "upgrading"} ${cask}...`);
+        // The snapshot is taken before the upgrade replaces what it reads.
+        const prior = await gk.snapshot(cask);
+        // The app may have been relaunched since the gone-wait (a login item, a KeepAlive job): one more read, right before the update.
+        if (restarting) {
+          const scan: { clean?: boolean } = {};
+          const seen = room.startsWith("/") ? await lsofMaps({ exec: x } as KegEnv, cfg.lsof, [], true, scan) : undefined;
+          const back = scan.clean === true && seen !== undefined ? caskRunning(seen, room, cask, apps).length > 0 : undefined;
+          if (back !== false) {
+            // Not `started = true`: the stop was issued, so the finally still starts the app (once; the start is idempotent for a running app).
+            skipped = back === undefined ? "the processes running from the cask could not be read again before the update" : "something from the cask is running again before the update";
+            log.push(`  ${cask}: ${skipped}; not updated`);
+            b.failed.push(`cask-stop:${cask}`);
+            b.flagged = true;
+            continue;
+          }
         }
-        log.push(...(await gk.release(cask, prior)));
-        const c = await gk.check(cask);
-        log.push(...c.log);
-        if (c.note) b.gkNotes.push(c.note);
-      } else {
-        log.push(`  ${cask}: upgrade FAILED`, ...failureTail(up.err).map((l) => `    brew: ${l}`));
-        b.casksFailed.push(cask);
-        await brewFailed(cask);
-        // brew reinstall --cask uninstalls before it installs and has no rollback: a failure may leave no app at all.
-        if (prefixed) await checkRemovedAfterReinstall(rt, cask);
+        // brew upgrade refuses a prefixed cask ("no newer app version was detected"); a reinstall installs the cask's version.
+        const argv = prefixed ? [cfg.brew, "reinstall", "--cask", cask] : [cfg.brew, "upgrade", "--cask", "--greedy", cask];
+        const up = await x(argv, { env: installEnv, timeoutMs: cfg.upgradeTimeoutMs, soft: true, ...LOG_ONLY });
+        if (up.rc === 0) {
+          let got: unknown;
+          let bundle: unknown;
+          try {
+            const k = (JSON.parse((await x([cfg.brew, "info", "--json=v2", "--cask", cask])).out) as { casks?: { installed?: unknown; bundle_short_version?: unknown }[] }).casks?.[0];
+            got = k?.installed;
+            bundle = k?.bundle_short_version;
+          } catch {
+            got = undefined;
+          }
+          let ok = await versionHeld(rt, cask, reviewedVersion(cask, b.verbose, "!="), typeof got === "string" ? got : undefined);
+          // A reinstall is verified by the app itself: its bundle version, prefix dropped (or none, if the vendor dropped it),
+          // must be at the cask version.
+          if (ok && prefixed && !(typeof bundle === "string" && atCaskVersion(bundle, prefixed.version))) {
+            ok = false;
+            const why = `${cask}: reinstalled, but its bundle version reads ${typeof bundle === "string" ? bundle : "unknown"}, not the cask's ${prefixed.version}`;
+            log.push(`  ${why} — FAILED`);
+            b.failed.push(`cask-reinstall:${cask}`);
+            b.flagged = true;
+            await notify(`⚠️ <b>${host} cask reinstall FAILED</b>\n${why}\nLog: ${cfg.logFile ?? "-"}`);
+          }
+          updated = ok;
+          if (ok) {
+            b.casksUp.push(cask);
+            if (inPlace) log.push(`  ${cask}: pids ${pids.join(" ")} keep running the old build (inPlaceCasks) until restarted`);
+          }
+          log.push(...(await gk.release(cask, prior)));
+          const c = await gk.check(cask);
+          log.push(...c.log);
+          if (c.note) b.gkNotes.push(c.note);
+        } else {
+          log.push(`  ${cask}: upgrade FAILED`, ...failureTail(up.err).map((l) => `    brew: ${l}`));
+          b.casksFailed.push(cask);
+          await brewFailed(cask);
+          // brew reinstall --cask uninstalls before it installs and has no rollback: a failure may leave no app at all.
+          if (prefixed) await checkRemovedAfterReinstall(rt, cask);
+        }
+      } finally {
+        offStop();
+        if (!started) {
+          // Always started again, whether the update worked, failed or threw: an app that was running is running again. A failure of the start itself
+          // must not hide the error that is on its way out.
+          try {
+            const back = await bring();
+            let healthWhy = "";
+            if (back === undefined && rule!.health) {
+              const h = await x(rule!.health, { soft: true, force: true, timeoutMs: bound, ...LOG_ONLY });
+              if (h.rc !== 0 || h.timedOut) healthWhy = h.timedOut ? `timed out after ${secs} s` : `exited ${h.rc}`;
+            }
+            if (back !== undefined) b.failed.push(`cask-start:${cask}`);
+            if (healthWhy) b.failed.push(`cask-health:${cask}`);
+            if (back !== undefined || healthWhy) b.flagged = true;
+            const said = back === undefined ? "restarted" : `start failed (${back})`;
+            log.push(`  ${cask}: ${updated ? (back === undefined ? `updated and restarted${healthWhy ? `, health check failed (${healthWhy})` : ""}` : `updated, ${said}`) : skipped ? `not updated, ${said}` : `update failed, ${said}`}`);
+          } catch (e) {
+            log.push(`  ${cask}: start failed (${e instanceof Error ? e.message : String(e)})`);
+            b.failed.push(`cask-start:${cask}`);
+            b.flagged = true;
+          }
+        }
       }
     }
   } finally {
