@@ -282,6 +282,11 @@ export async function formulaReview(env: FormulaEnv, r: Reviewer, a: FormulaRevi
     // An installed url that is not prebuilt counts: an unknown asset may have been a source archive.
     const src = oldUrls.find((u) => artifactKind(u) !== "prebuilt");
     if (src) return gate(`artifact kind changed ${artifactKind(src)}→${a.artifact} — manual review (installed formula had ${src})`);
+  } else if (oldUrls.length) {
+    // A new source archive over an installed formula that was not source (a prebuilt download, or one of unknown kind) is a kind change too: on a listed upstream
+    // tap it would otherwise take the release-surface review and the pin. An installed url that cannot be read is held below.
+    const moved = oldUrls.find((u) => artifactKind(u) !== "source");
+    if (moved) return gate(`artifact kind changed ${artifactKind(moved)}→source — manual review (installed formula had ${moved})`);
   }
   // An installed formula whose url cannot be read (an odd shape: a constant, a method call, a url only in a resource block)
   // leaves the source repo unchecked: held, never reviewed on the new url alone. No installed text at all is not this case.

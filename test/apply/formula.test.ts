@@ -87,6 +87,22 @@ describe("formulaReview", () => {
     const docs = await review({ oldUrl: PREBUILT("1.0"), newUrl: UNKNOWN("1.1"), artifact: "unknown", after: (t) => writeFileSync(join(t, "README.md"), "docs\n") });
     expect(docs.rc).toBe(0);
   });
+  test("C1 a prebuilt formula that becomes a source archive → FLAG, no reviewer call (OUP-633)", async () => {
+    // Fails on: `a.artifact !== "source"` guarding the whole kind check (formula.ts): a prebuilt to source move was never checked.
+    const v = await review({ oldUrl: PREBUILT("1.0"), newUrl: SOURCE("1.1"), artifact: "source" });
+    expect(v).toMatchObject({ rc: 1, calls: 0 });
+    expect(v.reason).toStartWith("artifact kind changed prebuilt→source — manual review (installed formula had ");
+  });
+  test("C1 an installed formula of unknown kind that becomes a source archive is held too: a missing or unrecognised kind does not pass (OUP-633)", async () => {
+    // Fails on: only a prebuilt installed url counting for a new source artifact (formula.ts).
+    const v = await review({ oldUrl: UNKNOWN("1.0"), newUrl: SOURCE("1.1"), artifact: "source" });
+    expect(v).toMatchObject({ rc: 1, calls: 0 });
+    expect(v.reason).toStartWith("artifact kind changed unknown→source — manual review (installed formula had ");
+  });
+  test("C1 an installed source formula staying source is not a kind change (OUP-633 guard)", async () => {
+    const v = await review({ oldUrl: SOURCE("1.0"), newUrl: SOURCE("1.1"), artifact: "source" });
+    expect(v.rc).toBe(0);
+  });
   test("C1 the prompt calls a url move routine only on the same host and artifact kind", async () => {
     expect((await review()).prompts[0]).toContain("same host and the same artifact kind as before");
   });
