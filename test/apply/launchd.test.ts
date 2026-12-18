@@ -315,9 +315,9 @@ describe("the default --app from a Homebrew keg (OUP-634)", () => {
     expect(launchdPlist(a)).toContain(`<string>${want}/src/cli.ts</string>`);
     expect(launchdPlist(a)).not.toContain("/Cellar/");
   });
-  test("an explicit --app still wins, a keg path included (it is the operator's word)", () => {
-    expect(parse(noApp.concat(["--app", "/opt/homebrew/Cellar/oupdate/0.2.30/libexec"]), { dir: "/opt/homebrew/Cellar/oupdate/0.2.30/libexec/src/host" }).app).toBe("/opt/homebrew/Cellar/oupdate/0.2.30/libexec");
+  test("an explicit --app that is not a keg path still wins over the keg the command runs from", () => {
     expect(parse(noApp.concat(["--app", "/srv/oupdate"]), { dir: "/opt/homebrew/Cellar/oupdate/0.2.30/libexec/src/host" }).app).toBe("/srv/oupdate");
+    expect(parse(noApp.concat(["--app", "/opt/homebrew/opt/oupdate/libexec"]), { dir: "/opt/homebrew/Cellar/oupdate/0.2.30/libexec/src/host" }).app).toBe("/opt/homebrew/opt/oupdate/libexec");
   });
   test("a git clone, not a keg, keeps its own path", () => {
     expect(parse(noApp, { dir: "/srv/oupdate/src/host" }).app).toBe("/srv/oupdate");
@@ -334,6 +334,39 @@ describe("the default --app from a Homebrew keg (OUP-634)", () => {
     symlinkSync("../Cellar/oupdate/0.2.30", join(prefix, "opt", "oupdate"));
     const a = parseLaunchdArgs(noApp, { executable: () => true, dir: join(keg, "libexec", "src", "host") });
     expect(a.app).toBe(join(prefix, "opt", "oupdate", "libexec"));
+  });
+});
+
+describe("an explicit --app that is a versioned Homebrew keg path is refused with the stable path in the hint (OUP-635)", () => {
+  const noApp = base.filter((_, i) => base[i] !== "--app" && base[i - 1] !== "--app");
+  test.each([
+    ["/opt/homebrew/Cellar/oupdate/0.2.30/libexec", "/opt/homebrew/opt/oupdate/libexec"],
+    ["/usr/local/Cellar/oupdate/0.2.30/libexec", "/usr/local/opt/oupdate/libexec"],
+    ["/home/linuxbrew/.linuxbrew/Cellar/oupdate/0.2.31_1/libexec", "/home/linuxbrew/.linuxbrew/opt/oupdate/libexec"],
+  ])("--app %s is refused and the message prints --app %s", (given, want) => {
+    // Fails on: the explicit --app being taken as given (launchd.ts): a plist with the versioned keg stops working at the next upgrade and cleanup, as for --bun.
+    expect(() => parse(noApp.concat(["--app", given]))).toThrow(`--app ${given} is inside a Homebrew Cellar keg, which brew cleanup deletes after an upgrade: pass --app ${want} (the stable link)`);
+  });
+  test("the refusal does not fire for a git clone, a path with Cellar only in a name, a Cellar with no version level, the keg root, or a path already under opt", () => {
+    for (const ok of ["/srv/oupdate", "/Users/x/.oupdate/app", "/srv/MyCellar/oupdate/0.2.30/libexec", "/opt/homebrew/Cellar/oupdate", "/opt/homebrew/Cellar/oupdate/0.2.30", "/opt/Cellarish/app", "/opt/homebrew/opt/oupdate/libexec", "/usr/local/opt/oupdate/libexec"])
+      expect(parse(noApp.concat(["--app", ok])).app).toBe(ok);
+  });
+  test("a clone kept under a folder named exactly Cellar, and a keg whose opt link is missing, are not refused: there is no stable path to give", () => {
+    // Fails on: refusing on the path shape alone (launchd.ts): a clone under /Users/x/Cellar/work/repos/oupdate was refused with a hint naming a path that does not exist.
+    const clone = "/Users/x/Cellar/work/repos/oupdate";
+    expect(parse(noApp.concat(["--app", clone]), { isFile: (p) => p === `${clone}/src/cli.ts` }).app).toBe(clone);
+    const keg = "/opt/homebrew/Cellar/oupdate/0.2.30/libexec";
+    expect(parse(noApp.concat(["--app", keg]), { isFile: (p) => p === `${keg}/src/cli.ts` }).app).toBe(keg);
+  });
+  test("the hint is built from the normalised path, and the refusal comes before the missing-cli.ts check", () => {
+    const stable = "/opt/homebrew/opt/oupdate/libexec";
+    const here = (p: string) => p === `${stable}/src/cli.ts`;
+    expect(() => parse(noApp.concat(["--app", "/opt/homebrew/Cellar/./oupdate/0.2.30/libexec"]), { isFile: here })).toThrow(`pass --app ${stable} (the stable link)`);
+    // The keg directory is gone but the opt link is there: the operator is told the stable path, not "has no src/cli.ts".
+    expect(() => parse(noApp.concat(["--app", "/opt/homebrew/Cellar/oupdate/0.2.30/libexec"]), { isFile: here })).toThrow(/is inside a Homebrew Cellar keg/);
+  });
+  test("no --app is not refused: the default comes from the stable path (OUP-634)", () => {
+    expect(parse(noApp, { dir: "/opt/homebrew/Cellar/oupdate/0.2.30/libexec/src/host" }).app).toBe("/opt/homebrew/opt/oupdate/libexec");
   });
 });
 

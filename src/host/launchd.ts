@@ -3,7 +3,7 @@
 
 import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { userInfo } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, resolve } from "node:path";
 import { parseApplyConfig } from "../apply/config.ts";
 
 export interface LaunchdArgs {
@@ -166,8 +166,16 @@ export function parseLaunchdArgs(argv: string[], deps: LaunchdDeps = {}): Launch
   } else bun = notTemp(stableBun(abs("--bun", bun), true), true);
   // A plist for an interpreter or entry file that is not there installs without a word and never runs.
   if (!(deps.executable ?? realExecutable)(bun)) throw new Error(`${f.has("--bun") ? "--bun" : "the bun on PATH"} ${bun} does not exist or is not executable: install bun first or pass --bun with the path of an installed bun`);
-  const app = abs("--app", f.get("--app") ?? appRoot(deps.dir));
-  if (!(deps.isFile ?? realIsFile)(join(app, "src", "cli.ts"))) throw new Error(`--app ${app} has no src/cli.ts`);
+  const given = f.get("--app");
+  const app = abs("--app", given ?? appRoot(deps.dir));
+  const isFile = deps.isFile ?? realIsFile;
+  // An explicit --app inside a versioned Homebrew keg is refused, as an explicit --bun is: the keg directory is deleted by brew's cleanup after an upgrade and the job could no
+  // longer start. Only when the stable path it points to is really there (a clone kept under a folder named Cellar, or a keg whose opt link is missing, has no better path to give).
+  if (given !== undefined) {
+    const stable = stableKegPath(normalize(app));
+    if (stable !== normalize(app) && isFile(join(stable, "src", "cli.ts"))) throw new Error(`--app ${app} is inside a Homebrew Cellar keg, which brew cleanup deletes after an upgrade: pass --app ${stable} (the stable link)`);
+  }
+  if (!isFile(join(app, "src", "cli.ts"))) throw new Error(`--app ${app} has no src/cli.ts`);
   let home = f.get("--home");
   if (home === undefined) {
     // Only the passwd entry of the user running this is known safely; anyone else's HOME is given.
