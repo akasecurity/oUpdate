@@ -823,12 +823,12 @@ function drainSeconds(v: Obj, w: string): number {
   return n ?? OS_UPDATE_DEFAULTS.drainTimeoutS;
 }
 
-/** apply.osUpdate.drainCommand: an argv prefix whose first element is an absolute path (a scheduled job's PATH is not trusted), no word with whitespace, a control or zero-width character, or over 4096 characters; [] is not set. */
+/** apply.osUpdate.drainCommand: an argv prefix whose first element is an absolute path (a scheduled job's PATH is not trusted), no word with whitespace, a control, bidi or zero-width character, or over 4096 characters; [] is not set. */
 function drainCommand(v: Obj, w: string): string[] {
   const c = list(v, "drainCommand", w);
   // [] is "not set", like the default.
   if (c === undefined || !c.length) return [];
-  if (c.length > RESTART_ARGV_MAX || !isAbsolute(c[0]!) || c.some((e) => e.length > 4096 || /[\s\x00-\x1f\x7f-\x9f\u200b-\u200f\u2060\ufeff]/.test(e))) throw new Error(`${w}.drainCommand must be a list of at most ${RESTART_ARGV_MAX} words with an absolute path first, no spaces, control or zero-width characters, none over 4096 characters`);
+  if (c.length > RESTART_ARGV_MAX || !isAbsolute(c[0]!) || c.some((e) => e.length > 4096 || /[\s\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/.test(e))) throw new Error(`${w}.drainCommand must be a list of at most ${RESTART_ARGV_MAX} words with an absolute path first, no spaces, control or zero-width characters, none over 4096 characters`);
   return c;
 }
 
@@ -840,7 +840,7 @@ function drainCommand(v: Obj, w: string): string[] {
 function passwordCommand(v: Obj, w: string): string[] {
   const c = list(v, "passwordCommand", w);
   if (c === undefined || !c.length) return [];
-  if (c.length > RESTART_ARGV_MAX || !isAbsolute(c[0]!) || c.some((e) => e === "" || e.length > 4096 || /[\s\x00-\x1f\x7f-\x9f\u200b-\u200f\u2060\ufeff]/.test(e) || e === "--why" || e.startsWith("--why="))) throw new Error(`${w}.passwordCommand must be a list of at most ${RESTART_ARGV_MAX} words with an absolute path first, no empty word, no word with whitespace or a control character, and no --why (the step adds it)`);
+  if (c.length > RESTART_ARGV_MAX || !isAbsolute(c[0]!) || c.some((e) => e === "" || e.length > 4096 || /[\s\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/.test(e) || e === "--why" || e.startsWith("--why="))) throw new Error(`${w}.passwordCommand must be a list of at most ${RESTART_ARGV_MAX} words with an absolute path first, no empty word, no word with whitespace or a control character, and no --why (the step adds it)`);
   return c;
 }
 
