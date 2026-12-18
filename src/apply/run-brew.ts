@@ -1279,9 +1279,10 @@ export async function casksSection(rt: RunCtx) {
       const read = room.startsWith("/") ? await lsofMaps({ exec: x } as KegEnv, cfg.lsof, log, true, lsofRead) : undefined;
       const maps = lsofRead.clean ? read : undefined;
       // inPlaceCasks matches brew's short cask name exactly (case-sensitive); a tap-qualified entry never matches.
-      // A prefixed cask is reinstalled only when nothing runs from it: inPlaceCasks does not apply.
+      // A "*" entry lists every cask that reaches this point: the exclusions were applied above, so an excluded cask never gets here.
+      // A prefixed cask is reinstalled only when nothing runs from it: inPlaceCasks does not apply, "*" included.
       const prefixed = b.prefixed.get(cask);
-      const listed = cfg.inPlaceCasks.includes(cask) && !prefixed;
+      const listed = (cfg.inPlaceCasks.includes("*") || cfg.inPlaceCasks.includes(cask)) && !prefixed;
       // lsof failing or printing less than a complete scan, or `brew --caskroom` failing, is never "none running" (fail
       // closed): not upgraded, FAILED, retried next run.
       // A listed cask upgrades with processes running anyway, so it goes on, said in the log.
