@@ -658,7 +658,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     // ends), a formula the review cannot read. Reported in the summary and logged here; never counted as stuck. An exact match
     // on the name brew prints, and a cask only against the running casks, a formula only against the unreadable formulas.
     const waitingFormula = (item: string) => b.unreadable.includes(nameOf(item));
-    const waitingCask = (item: string) => b.casksRunning.includes(nameOf(item));
+    const waitingCask = (item: string) => b.casksRunning.includes(nameOf(item)) || b.casksIdleWait.includes(nameOf(item));
     const waiting = [...formulae.filter((i) => !byDesign(i) && waitingFormula(i)), ...casks.filter((i) => !byDesign(i) && waitingCask(i))];
     if (waiting.length) log.push(`  waiting, not stuck (a process is running from it, or the reviewer cannot read the formula): ${waiting.join(" ")}`);
     // Held because the host is busy (config tailscaleBusyCheck): waiting on the host, not failing.

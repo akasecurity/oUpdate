@@ -259,6 +259,7 @@ export function testConfig(over: Partial<ApplyConfig> = {}): ApplyConfig {
     pinRoots: [],
     caskExclude: [],
     inPlaceCasks: [],
+    runningApps: [],
     heldByDesign: [],
     stuckAfter: 1,
     sensitive: DEFAULTS.sensitive,
