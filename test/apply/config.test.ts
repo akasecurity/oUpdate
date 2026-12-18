@@ -165,6 +165,12 @@ describe("parseApplyConfig", () => {
   test("notify [] is kept: log-only by choice, not unconfigured", () => {
     expect(parseApplyConfig(cfg({ stateDir: "/state.test", notify: [] }), "hosta").notify).toEqual([]);
   });
+  test('inPlaceCasks takes "*" as a whole entry: alone or beside names', () => {
+    // Fails on: the "*" entry being refused or dropped in parseApplyConfig (config.ts): a host could not opt every cask in.
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test", inPlaceCasks: ["*"] }), "hosta").inPlaceCasks).toEqual(["*"]);
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test", inPlaceCasks: ["tool", "*"] }), "hosta").inPlaceCasks).toEqual(["tool", "*"]);
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta").inPlaceCasks).toEqual([]);
+  });
   test("everything host-specific is read from the file", () => {
     const c = parseApplyConfig(cfg({
       host: "hostn", stateDir: "/state.test", npm: null, typeBTaps: ["Example/Svc"], approvedTapsFile: "/conf.test/taps.tsv",
@@ -256,6 +262,12 @@ describe("parseApplyConfig", () => {
     ["no stateDir", cfg({}), /stateDir is required/],
     ["a relative path", cfg({ stateDir: "state" }), /absolute path/],
     ["an unknown key", cfg({ stateDir: "/s", caskExclud: [] }), /unknown key caskExclud/],
+    ['"*" twice in inPlaceCasks', cfg({ stateDir: "/s", inPlaceCasks: ["*", "*"] }), /inPlaceCasks.*"\*"/],
+    ['"*" inside a name in inPlaceCasks', cfg({ stateDir: "/s", inPlaceCasks: ["a*"] }), /inPlaceCasks.*"a\*"/],
+    ['"*" at the start of a name in inPlaceCasks', cfg({ stateDir: "/s", inPlaceCasks: ["*a"] }), /inPlaceCasks.*"\*a"/],
+    ['a null entry in inPlaceCasks', cfg({ stateDir: "/s", inPlaceCasks: [null] }), /array of non-empty strings/],
+    ['a number in inPlaceCasks', cfg({ stateDir: "/s", inPlaceCasks: 1 }), /array of non-empty strings/],
+    ['a bare "*" instead of a list for inPlaceCasks', cfg({ stateDir: "/s", inPlaceCasks: "*" }), /array of non-empty strings/],
     ["a string for inPlaceCasks", cfg({ stateDir: "/s", inPlaceCasks: "tool" }), /array of non-empty strings/],
     ["an empty entry in inPlaceCasks", cfg({ stateDir: "/s", inPlaceCasks: [""] }), /array of non-empty strings/],
     ["a non-string entry in inPlaceCasks", cfg({ stateDir: "/s", inPlaceCasks: [1] }), /array of non-empty strings/],

@@ -308,6 +308,14 @@ function list(o: Obj, k: string, where: string, nonEmpty = false): string[] | un
   return v as string[];
 }
 
+/** apply.inPlaceCasks: cask names, or "*" as a whole entry (alone or beside names) for every cask; no other wildcard, and "*" at most once. */
+function inPlaceCasks(o: Obj, where: string): string[] {
+  const l = list(o, "inPlaceCasks", where) ?? [];
+  for (const e of l) if (e !== "*" && e.includes("*")) throw new Error(`${where}.inPlaceCasks entry ${JSON.stringify(e)} is not allowed: "*" is the only wildcard and must be a whole entry (every cask)`);
+  if (l.filter((e) => e === "*").length > 1) throw new Error(`${where}.inPlaceCasks names "*" twice`);
+  return l;
+}
+
 function posInt(o: Obj, k: string, where: string, max = Number.MAX_SAFE_INTEGER): number | undefined {
   const v = o[k];
   if (v === undefined) return undefined;
@@ -778,7 +786,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
       return p;
     }),
     caskExclude: list(a, "caskExclude", w) ?? [],
-    inPlaceCasks: list(a, "inPlaceCasks", w) ?? [],
+    inPlaceCasks: inPlaceCasks(a, w),
     heldByDesign: list(a, "heldByDesign", w) ?? [],
     stuckAfter: posInt(a, "stuckAfter", w) ?? DEFAULTS.stuckAfter,
     sensitive: list(a, "sensitive", w) ?? DEFAULTS.sensitive,

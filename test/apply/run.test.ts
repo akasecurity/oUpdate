@@ -656,6 +656,49 @@ describe("a cask with a running process is deferred (oupdate#4)", () => {
     expect(r.calls).not.toContain("brew upgrade --cask --greedy other");
     expect(r.brew).toContain("casks held (running): other");
   });
+  test('inPlaceCasks "*" upgrades every cask with a running process, and the pids on the old build are logged', async () => {
+    // Fails on: the "*" test where `listed` is set (run-brew.ts): a host that opted into every cask still had a running app defer its upgrade.
+    const both = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\ngcloud 55 u txt REG 1,4 1 2 /brew/Caskroom/app/1.0/bin/gcloud\ngcloud 56 u txt REG 1,4 1 2 /brew/Caskroom/other/2/bin/y\n";
+    const r = await run({ ...base, lsof: [both, both] }, { cfg: { inPlaceCasks: ["*"] } });
+    expect(r.calls).toContain("brew upgrade --cask --greedy app");
+    expect(r.calls).toContain("brew upgrade --cask --greedy other");
+    expect(r.text).toContain("app: pids 55 keep running the old build (inPlaceCasks)");
+    expect(r.text).toContain("other: pids 56 keep running the old build (inPlaceCasks)");
+    expect(r.brew).not.toContain("casks held (running)");
+    expect(r.brew).toContain("casks upgraded: app other");
+  });
+  test('"*" beside a name behaves as "*" alone', async () => {
+    // Fails on: the "*" test being skipped when the entry is not alone (run-brew.ts).
+    const r = await run({ ...base, lsof: [RUN, LSOF_NONE] }, { cfg: { inPlaceCasks: ["other", "*"] } });
+    expect(r.calls).toContain("brew upgrade --cask --greedy app");
+    expect(r.text).toContain("app: pids 55 keep running the old build (inPlaceCasks)");
+  });
+  test('"*" never upgrades an excluded cask, running or not', async () => {
+    // Fails on: the "*" test running before the exclusions (run-brew.ts): a cask in caskExclude was upgraded.
+    const both = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\ngcloud 55 u txt REG 1,4 1 2 /brew/Caskroom/app/1.0/bin/gcloud\ngcloud 56 u txt REG 1,4 1 2 /brew/Caskroom/other/2/bin/y\n";
+    const r = await run({ ...base, lsof: [both, both] }, { cfg: { inPlaceCasks: ["*"], caskExclude: ["other"] } });
+    expect(r.calls).toContain("brew upgrade --cask --greedy app");
+    expect(r.calls).not.toContain("brew upgrade --cask --greedy other");
+    expect(r.text).toContain("excluding other");
+  });
+  test('with "*", an unreadable process list: the check is skipped for every cask, said in the log, and the upgrade is attempted', async () => {
+    // Fails on: `listed` for the unread branch (run-brew.ts): an unreadable scan stopped a cask a "*" host had opted in.
+    const r = await run(base, { cfg: { inPlaceCasks: ["*"] } });
+    expect(r.calls).toContain("brew upgrade --cask --greedy app");
+    expect(r.calls).toContain("brew upgrade --cask --greedy other");
+    expect(r.text).toContain("app: the processes running from it could not be read (lsof exited non-zero); process check skipped (inPlaceCasks), attempting the upgrade");
+    expect(r.text).toContain("other: the processes running from it could not be read (lsof exited non-zero); process check skipped (inPlaceCasks), attempting the upgrade");
+  });
+  test("an empty inPlaceCasks (the default) defers a running cask, and a named list without \"*\" defers the others", async () => {
+    // Fails on: the default of the list: a running cask was upgraded without the host opting in.
+    const none = await run({ ...base, lsof: [RUN, LSOF_NONE] }, { cfg: { inPlaceCasks: [] } });
+    expect(none.calls).not.toContain("brew upgrade --cask --greedy app");
+    expect(none.text).toContain("app: deferred — a process is running from it (pid 55)");
+    expect(none.brew).toContain("casks held (running): app");
+    const named = await run({ ...base, lsof: [RUN, LSOF_NONE] }, { cfg: { inPlaceCasks: ["other"] } });
+    expect(named.calls).not.toContain("brew upgrade --cask --greedy app");
+    expect(named.brew).toContain("casks held (running): app");
+  });
   const failedTail = async (err: string) => {
     const r = await run({ ...base, lsof: [LSOF_NONE], answers: { "brew upgrade --cask --greedy app": { rc: 1, out: "", err } } });
     const lines = r.text.split("\n");
@@ -845,7 +888,7 @@ describe("a cask with a running process is deferred (oupdate#4)", () => {
     expect(r.brew).not.toContain("casks upgraded: app");
     expect(r.text).not.toContain("keep running the old build");
   });
-  test.each([["a case variant", "App"], ["a wildcard", "*"], ["a tap-qualified entry", "example/tap/app"]])("%s does not match", async (_n, entry) => {
+  test.each([["a case variant", "App"], ["a pattern", "ap*"], ["a tap-qualified entry", "example/tap/app"]])("%s does not match", async (_n, entry) => {
     const r = await run({ ...base, lsof: [RUN, LSOF_NONE] }, { cfg: { inPlaceCasks: [entry] } });
     expect(r.calls).not.toContain("brew upgrade --cask --greedy app");
     expect(r.brew).toContain("casks held (running): app");
@@ -2318,6 +2361,15 @@ describe("an auto-updating cask with a prefixed bundle version brew will not upg
     const r = await run({ ...base, lsof: [RUN, LSOF_NONE] }, { cfg: { inPlaceCasks: ["browser-x"] } });
     expect(r.calls.some((c) => c.startsWith("brew reinstall --cask"))).toBe(false);
     expect(r.brew).toContain("casks held (running): browser-x");
+  });
+  test('running: held, even when inPlaceCasks is "*"', async () => {
+    // Fails on: "*" applying to a prefixed cask (run-brew.ts, `!prefixed`): a reinstall would replace a running app.
+    const r = await run({ ...base, lsof: [RUN, LSOF_NONE] }, { cfg: { inPlaceCasks: ["*"] } });
+    expect(r.calls.some((c) => c.startsWith("brew reinstall --cask"))).toBe(false);
+    expect(r.calls.some((c) => c.startsWith("brew upgrade --cask"))).toBe(false);
+    expect(r.text).toContain("browser-x: deferred — a process is running from it (pid 66); retried next run");
+    expect(r.brew).toContain("casks held (running): browser-x");
+    expect(r.brew).not.toContain("casks upgraded: browser-x");
   });
   test("a reinstall that exits 0 but leaves the bundle behind is FAILED, not upgraded", async () => {
     // Fails on: the bundle read-back after the reinstall: brew's exit alone was taken as the update.
