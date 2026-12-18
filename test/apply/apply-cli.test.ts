@@ -52,7 +52,7 @@ describe("parseHostCommand", () => {
     expect(ownerWaiterArgv("/c.json", "/usr/local/Cellar/bun/1.4.5/bin/bun", "/usr/local/Cellar/oupdate/0.2.30/libexec/src/cli.ts", there)).toEqual(["/usr/local/bin/bun", "/usr/local/opt/oupdate/libexec/src/cli.ts", "host", "--stale-owners-waiter", "--config", "/c.json"]);
     // The stable path is used only when it is there: without the opt link the waiter keeps the path it runs from (it would otherwise die at start, unseen).
     expect(ownerWaiterArgv("/c.json", bun, "/opt/homebrew/Cellar/oupdate/0.2.30/libexec/src/cli.ts", () => false)[1]).toBe("/opt/homebrew/Cellar/oupdate/0.2.30/libexec/src/cli.ts");
-    expect(ownerWaiterArgv("/c.json", bun, "/Users/x/.oupdate/app/src/cli.ts")[1]).toBe("/Users/x/.oupdate/app/src/cli.ts");
+    expect(ownerWaiterArgv("/c.json", bun, "/srv/people/x/.oupdate/app/src/cli.ts")[1]).toBe("/srv/people/x/.oupdate/app/src/cli.ts");
     expect(ownerWaiterArgv("/c.json", bun, "/opt/homebrew/Cellar/src/cli.ts")[1]).toBe("/opt/homebrew/Cellar/src/cli.ts");
   });
   test("mistakes are errors", () => {

@@ -307,7 +307,8 @@ describe("the default --app from a Homebrew keg (OUP-634)", () => {
   test.each([
     ["/opt/homebrew/Cellar/oupdate/0.2.30/libexec/src/host", "/opt/homebrew/opt/oupdate/libexec"],
     ["/usr/local/Cellar/oupdate/0.2.30/libexec/src/host", "/usr/local/opt/oupdate/libexec"],
-    ["/home/linuxbrew/.linuxbrew/Cellar/oupdate/0.2.31_1/libexec/src/host", "/home/linuxbrew/.linuxbrew/opt/oupdate/libexec"],
+    // The Linuxbrew default prefix (the linuxbrew user's home directory) is written under /srv so the repo scan passes: stableKegPath keys on the Cellar segment and keeps any prefix as it is.
+    ["/srv/linuxbrew/.linuxbrew/Cellar/oupdate/0.2.31_1/libexec/src/host", "/srv/linuxbrew/.linuxbrew/opt/oupdate/libexec"],
   ])("run from %s the plist names the stable opt path, not the versioned keg", (dir, want) => {
     // Fails on: appRoot() returning the keg path (launchd.ts): a plist made from a brew install dies at the next upgrade and cleanup.
     const a = parse(noApp, { dir });
@@ -342,18 +343,18 @@ describe("an explicit --app that is a versioned Homebrew keg path is refused wit
   test.each([
     ["/opt/homebrew/Cellar/oupdate/0.2.30/libexec", "/opt/homebrew/opt/oupdate/libexec"],
     ["/usr/local/Cellar/oupdate/0.2.30/libexec", "/usr/local/opt/oupdate/libexec"],
-    ["/home/linuxbrew/.linuxbrew/Cellar/oupdate/0.2.31_1/libexec", "/home/linuxbrew/.linuxbrew/opt/oupdate/libexec"],
+    ["/srv/linuxbrew/.linuxbrew/Cellar/oupdate/0.2.31_1/libexec", "/srv/linuxbrew/.linuxbrew/opt/oupdate/libexec"],
   ])("--app %s is refused and the message prints --app %s", (given, want) => {
     // Fails on: the explicit --app being taken as given (launchd.ts): a plist with the versioned keg stops working at the next upgrade and cleanup, as for --bun.
     expect(() => parse(noApp.concat(["--app", given]))).toThrow(`--app ${given} is inside a Homebrew Cellar keg, which brew cleanup deletes after an upgrade: pass --app ${want} (the stable link)`);
   });
   test("the refusal does not fire for a git clone, a path with Cellar only in a name, a Cellar with no version level, the keg root, or a path already under opt", () => {
-    for (const ok of ["/srv/oupdate", "/Users/x/.oupdate/app", "/srv/MyCellar/oupdate/0.2.30/libexec", "/opt/homebrew/Cellar/oupdate", "/opt/homebrew/Cellar/oupdate/0.2.30", "/opt/Cellarish/app", "/opt/homebrew/opt/oupdate/libexec", "/usr/local/opt/oupdate/libexec"])
+    for (const ok of ["/srv/oupdate", "/srv/people/x/.oupdate/app", "/srv/MyCellar/oupdate/0.2.30/libexec", "/opt/homebrew/Cellar/oupdate", "/opt/homebrew/Cellar/oupdate/0.2.30", "/opt/Cellarish/app", "/opt/homebrew/opt/oupdate/libexec", "/usr/local/opt/oupdate/libexec"])
       expect(parse(noApp.concat(["--app", ok])).app).toBe(ok);
   });
   test("a clone kept under a folder named exactly Cellar, and a keg whose opt link is missing, are not refused: there is no stable path to give", () => {
-    // Fails on: refusing on the path shape alone (launchd.ts): a clone under /Users/x/Cellar/work/repos/oupdate was refused with a hint naming a path that does not exist.
-    const clone = "/Users/x/Cellar/work/repos/oupdate";
+    // Fails on: refusing on the path shape alone (launchd.ts): a clone under /srv/people/x/Cellar/work/repos/oupdate was refused with a hint naming a path that does not exist.
+    const clone = "/srv/people/x/Cellar/work/repos/oupdate";
     expect(parse(noApp.concat(["--app", clone]), { isFile: (p) => p === `${clone}/src/cli.ts` }).app).toBe(clone);
     const keg = "/opt/homebrew/Cellar/oupdate/0.2.30/libexec";
     expect(parse(noApp.concat(["--app", keg]), { isFile: (p) => p === `${keg}/src/cli.ts` }).app).toBe(keg);
