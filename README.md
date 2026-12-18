@@ -53,6 +53,8 @@ bun src/cli.ts review npm ms 2.1.2 2.1.3
 
 `bin` in `package.json` maps `oupdate` to `src/cli.ts`, so `bun link` gives you an `oupdate` command.
 
+On a Mac with Homebrew, `brew install akasecurity/tap/oupdate` installs a release tag and an `oupdate` command in one step (Homebrew installs Bun with it). The formula pins one release tag and is bumped by hand after a release, so it can trail the newest tag; `brew upgrade oupdate` picks up each bump. Then run `oupdate setup` once.
+
 ### What it runs
 
 oUpdate has no runtime dependencies; `bun.lock` holds only the dev tools (TypeScript and Bun's types). `review` and `gate` download release archives from the registry and read them with `bsdtar`; they never install a package or run its code, and the optional GuardDog layer runs in the container you give it. The network calls go to the package registries, OSV, your reviewer endpoint and, for `gate`, your forge. `image` reads two images' manifests and config blobs from their container registry and never pulls a layer or runs the image. Nothing runs as root unless you schedule `host --apply` as a LaunchDaemon yourself; `host --apply --dry-run` runs every check and changes nothing on disk.
