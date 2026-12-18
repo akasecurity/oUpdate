@@ -1910,11 +1910,11 @@ describe("os update step", () => {
   const LIST = "* Label: macOS Example 27.2.1-24Z99\n\tTitle: macOS Example 27.2.1, Version: 27.2.1, Size: 1K, Recommended: YES, Action: restart,\n";
   const answer = (drain: { rc: number; out: string }, seen: string[]) => (e: HostExec): HostExec => async (argv, o) => {
     const k = argv.join(" ");
-    if (k === "softwareupdate -l") return { rc: 0, out: LIST, err: "" };
-    if (k === "sw_vers -productVersion") return { rc: 0, out: "27.2\n", err: "" };
+    if (k === "/usr/sbin/softwareupdate -l") return { rc: 0, out: LIST, err: "" };
+    if (k === "/usr/bin/sw_vers -productVersion") return { rc: 0, out: "27.2\n", err: "" };
     if (k === "fdesetup status") return { rc: 0, out: "FileVault is On.\n", err: "" };
     if (k === "fdesetup supportsauthrestart") return { rc: 0, out: "true\n", err: "" };
-    if (k.startsWith("test -x ") || k.startsWith("test -f ") || k.startsWith("grep -qF ") || k.startsWith("sudo -n -l ") || k === "sw_vers -buildVersion" || k.startsWith("sysctl ")) return { rc: 0, out: "x\n", err: "" };
+    if (k.startsWith("test -x ") || k.startsWith("test -f ") || k.startsWith("grep -qF ") || k.startsWith("sudo -n -l ") || k === "/usr/bin/sw_vers -buildVersion" || k.startsWith("sysctl ")) return { rc: 0, out: "x\n", err: "" };
     if (k.startsWith("sudo -n /usr/local/sbin/os-update install")) return { rc: 1, out: "", err: "" };
     if (k.startsWith("/opt/example/drain host ")) {
       seen.push(k);
@@ -1927,7 +1927,7 @@ describe("os update step", () => {
     const seen: string[] = [];
     const r = await run(BREW, { wrapExec: answer({ rc: 0, out: "DRAINED hosta\n" }, seen) });
     expect(seen).toEqual([]);
-    expect(r.calls).not.toContain("softwareupdate -l");
+    expect(r.calls.some((c) => /(^|\/)softwareupdate( |$)/.test(c))).toBe(false);
     expect(r.text).not.toContain("--- os update ---");
   });
   test.skipIf(process.platform !== "darwin")("enabled and busy: the os lines follow the summary block, the mark is released, the rc stays 0", async () => {
@@ -1952,7 +1952,7 @@ describe("os update step", () => {
   test.skipIf(process.platform !== "darwin")("a step that throws is os:error and rc 1, never an aborted run", async () => {
     // Fails on: the try/catch in osUpdateAfter (run.ts): a throw from the step turned a finished run into an abort (digest and cleanup skipped).
     const wrap = (e: HostExec): HostExec => async (argv, o) => {
-      if (argv.join(" ") === "softwareupdate -l") throw new Error("boom ".repeat(100));
+      if (argv.join(" ") === "/usr/sbin/softwareupdate -l") throw new Error("boom ".repeat(100));
       return e(argv, o);
     };
     const r = await run(BREW, { cfg: { osUpdate: os }, wrapExec: wrap });

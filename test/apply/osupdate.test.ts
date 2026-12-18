@@ -42,11 +42,11 @@ function mem(ev: string[] = [], files: Record<string, string> = {}): OsUpdateIo 
 /** The answers every non-drain command gets in a hand-written exec: the listing, the version, FileVault on and the helper allowed. */
 const pre = (argv: string[]): { rc: number; out: string; err: string } | undefined => {
   const k = argv.join(" ");
-  if (k.startsWith("softwareupdate")) return { rc: 0, out: LISTING, err: "" };
+  if (k.startsWith("/usr/sbin/softwareupdate")) return { rc: 0, out: LISTING, err: "" };
   if (k.startsWith("fdesetup status")) return { rc: 0, out: "FileVault is On.\n", err: "" };
   if (k.startsWith("fdesetup supportsauthrestart")) return { rc: 0, out: "true\n", err: "" };
   if (k.startsWith("sysctl")) return { rc: 0, out: "{ sec = 100 }\n", err: "" };
-  if (k.startsWith("sw_vers")) return { rc: 0, out: "27.2\n", err: "" };
+  if (k.startsWith("/usr/bin/sw_vers")) return { rc: 0, out: "27.2\n", err: "" };
   if (k.startsWith("test -x") || k.startsWith("test -f") || k.startsWith("grep -qF") || k.startsWith("sudo -n")) return { rc: 0, out: "", err: "" };
   if (k.startsWith(PWCMD)) return { rc: 0, out: CANARY, err: "" };
   return undefined;
@@ -77,8 +77,8 @@ function fake(a: Record<string, { rc?: number; out?: string; err?: string; timed
 }
 const READY = { "fdesetup status": { out: "FileVault is On.\n" }, "fdesetup supportsauthrestart": { out: "true\n" }, "sysctl": { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" } };
 const VAULT = { [PWCMD]: { out: CANARY } };
-const BASE_OTHER = { ...READY, ...VAULT, "softwareupdate -l": { out: LISTING }, "sw_vers": { out: "27.2\n" }, "/h.test/bin/drainer --flag drain": { out: "DRAINED hosta\n" } };
-const BASE = { ...READY, ...VAULT, "softwareupdate -l": { out: LISTING }, "sw_vers": { out: "27.2\n" }, "/opt/example/drain host drain": { out: "DRAINED hosta\n" } };
+const BASE_OTHER = { ...READY, ...VAULT, "/usr/sbin/softwareupdate -l": { out: LISTING }, "/usr/bin/sw_vers": { out: "27.2\n" }, "/h.test/bin/drainer --flag drain": { out: "DRAINED hosta\n" } };
+const BASE = { ...READY, ...VAULT, "/usr/sbin/softwareupdate -l": { out: LISTING }, "/usr/bin/sw_vers": { out: "27.2\n" }, "/opt/example/drain host drain": { out: "DRAINED hosta\n" } };
 const run = (a: Record<string, { rc?: number; out?: string; err?: string; timedOut?: boolean }>, cfg = CFG, o: { dryRun: boolean; platform: string; localHost?: string; bin?: string } = { dryRun: false, platform: "darwin" }, host = "hosta", files: Record<string, string> = {}) => {
   const ev: string[] = [];
   const io = mem(ev, files);
@@ -111,7 +111,7 @@ describe("parsePendingOs", () => {
     // Fails on: lastIndexOf (not indexOf) of ", Size:" in parsePendingOs (osupdate.ts): the title's fake field hid a real 28.0 and a major version was drained.
     const detail = "Title: x, Version: 27.3, Size: 1, Version: 28.0, Size: 1K, Recommended: YES, Action: restart,";
     expect(parsePendingOs(`* Label: macOS Example\n\t${detail}\n`)[0]!.version).toBe("28.0");
-    const r = await run({ ...BASE, "softwareupdate -l": { out: `* Label: macOS Example\n\t${detail}\n` } });
+    const r = await run({ ...BASE, "/usr/sbin/softwareupdate -l": { out: `* Label: macOS Example\n\t${detail}\n` } });
     expect(r.res?.line).toContain("28.0 is a new major version");
     expect(r.calls.some((c) => c.startsWith("/opt/example/drain"))).toBe(false);
   });
@@ -119,6 +119,25 @@ describe("parsePendingOs", () => {
     // Fails on: the strip and the cut in shown (osupdate.ts): a hostile label reached the log with its escapes and its length.
     expect(shown("a\x1b[31mred\x1b[0m\nb\x07")).toBe("ared b");
     expect(shown("x".repeat(500))).toHaveLength(80);
+  });
+  test("shown strips C1 controls and bidi controls, and never leaves half of a surrogate pair at the cut", () => {
+    // Fails on: the strip and the cut in shown (osupdate.ts): a label with NEL or a right-to-left override reordered the log line, and a cut inside an emoji left a lone surrogate.
+    expect(shown("a\u0085b\u009fc\u0080d")).toBe("a b c d");
+    expect(shown("a\u202eb\u2066c\u2069d\u200ee\u200ff\u061cg\u202ah")).toBe("abcdefgh");
+    expect(shown("x".repeat(79) + "\u{1f600}")).toBe("x".repeat(79));
+    expect(shown("x".repeat(78) + "\u{1f600}")).toBe("x".repeat(78) + "\u{1f600}");
+    expect(shown("a\ud800b\udc00c")).toBe("a b c");
+    // The line separators would start a new line in a renderer that breaks on them: a label cannot forge a second log line.
+    expect(shown("macOS 27.2.1\u2028os update: installed\u2029more")).toBe("macOS 27.2.1 os update: installed more");
+    // The 79-character case above cuts between the two halves of the pair: nothing of the pair is left.
+    expect(/[\ud800-\udbff]/.test(shown("x".repeat(79) + "\u{1f600}"))).toBe(false);
+  });
+  test("the step calls softwareupdate and sw_vers by absolute path, never by a name found on PATH", async () => {
+    // Fails on: the argv of the list and version calls in osupdate.ts: a scheduled job's PATH decided which program read the pending update.
+    const r = await run(BASE);
+    expect(r.calls).toContain("/usr/sbin/softwareupdate -l");
+    expect(r.calls).toContain("/usr/bin/sw_vers -productVersion");
+    expect(r.calls.filter((c) => /^(softwareupdate|sw_vers)\b/.test(c))).toEqual([]);
   });
   test("runningJobs reads the rid and label pairs after the still-running line", () => {
     // Fails on: the two-space row pattern in runningJobs (osupdate.ts): the busy report named no job.
@@ -148,21 +167,21 @@ describe("osUpdateStep", () => {
   });
   test("nothing pending, or only an update without a restart: none pending, no drain", async () => {
     // Fails on: the restart filter (osupdate.ts): a restart-less update started a drain.
-    const none = await run({ ...BASE, "softwareupdate -l": { out: "No new software available.\n" } });
+    const none = await run({ ...BASE, "/usr/sbin/softwareupdate -l": { out: "No new software available.\n" } });
     expect(none.res?.line).toBe("none pending");
-    const tool = await run({ ...BASE, "softwareupdate -l": { out: LISTING.split("* Label: Example Tool")[0]!.replace(/\* Label: macOS[^]*$/, "") + "* Label: Example Tool-1.0\n\tTitle: T, Version: 1.0, Size: 1K, Recommended: YES,\n" } });
+    const tool = await run({ ...BASE, "/usr/sbin/softwareupdate -l": { out: LISTING.split("* Label: Example Tool")[0]!.replace(/\* Label: macOS[^]*$/, "") + "* Label: Example Tool-1.0\n\tTitle: T, Version: 1.0, Size: 1K, Recommended: YES,\n" } });
     expect(tool.res?.line).toBe("none pending");
     expect(tool.calls.some((c) => c.startsWith("/opt/example/drain"))).toBe(false);
   });
   test("a failed listing is os:list, nothing else runs", async () => {
     // Fails on: the listing rc check (osupdate.ts): an unreadable listing counted as nothing pending.
-    const r = await run({ ...BASE, "softwareupdate -l": { rc: 1 } });
+    const r = await run({ ...BASE, "/usr/sbin/softwareupdate -l": { rc: 1 } });
     expect(r.res?.failed).toEqual(["os:list"]);
-    expect(r.calls).toEqual(["softwareupdate -l"]);
+    expect(r.calls).toEqual(["/usr/sbin/softwareupdate -l"]);
   });
   test("a new major version is held with maxMinorOnly and taken without it", async () => {
     // Fails on: the major compare (osupdate.ts): a major upgrade was installed on a minor-only host.
-    const major = { ...BASE, "sw_vers": { out: "26.4\n" } };
+    const major = { ...BASE, "/usr/bin/sw_vers": { out: "26.4\n" } };
     const held = await run(major);
     expect(held.res?.line).toContain("is a new major version");
     expect(held.res?.flagged).toBe(true);
@@ -231,23 +250,23 @@ describe("osUpdateStep", () => {
   test("a label and a Version that disagree are refused, and so is a title-hidden major", async () => {
     // Fails on: the label-major compare and the Version anchor (osupdate.ts): a drain and install for a 28.x label on a 27.2 host.
     const lbl = "* Label: macOS Tahoe 28.0-1\n\tTitle: T, Version: 27.3, Size: 1K, Recommended: YES, Action: restart,\n";
-    const a = await run({ ...BASE, "softwareupdate -l": { out: lbl } });
+    const a = await run({ ...BASE, "/usr/sbin/softwareupdate -l": { out: lbl } });
     expect(a.res?.line).toContain("its label (28) and its version (27.3) disagree");
     expect(a.calls.some((c) => c.startsWith("/opt/example/drain"))).toBe(false);
     const hidden = "* Label: macOS 28.0-1\n\tTitle: macOS Version: 27.9, Version: 28.0, Size: 1K, Recommended: YES, Action: restart,\n";
-    const b = await run({ ...BASE, "softwareupdate -l": { out: hidden } });
+    const b = await run({ ...BASE, "/usr/sbin/softwareupdate -l": { out: hidden } });
     expect(b.res?.line).toContain("28.0 is a new major version");
     expect(b.calls.some((c) => c.startsWith("/opt/example/drain"))).toBe(false);
   });
   test("a later minor update is taken when the first is a major one", async () => {
     // Fails on: the loop over every restart entry (osupdate.ts): only the first entry was looked at and the host stayed unpatched.
     const both = "* Label: macOS Tahoe 28.0-1\n\tTitle: T, Version: 28.0, Size: 1K, Recommended: YES, Action: restart,\n* Label: macOS Example 27.2.1-24Z99\n\tTitle: T, Version: 27.2.1, Size: 1K, Recommended: YES, Action: restart,\n";
-    const r = await run({ ...BASE, "softwareupdate -l": { out: both } });
+    const r = await run({ ...BASE, "/usr/sbin/softwareupdate -l": { out: both } });
     expect(r.res?.line).toContain("macOS Example 27.2.1-24Z99 installed");
   });
   test("an unreadable running version holds the update", async () => {
     // Fails on: the sw_vers rc check (osupdate.ts): a failed sw_vers with partial output let a major version through.
-    const r = await run({ ...BASE, "sw_vers": { rc: 1, out: "27.2\n" } });
+    const r = await run({ ...BASE, "/usr/bin/sw_vers": { rc: 1, out: "27.2\n" } });
     expect(r.res?.line).toContain("the running version could not be read");
     expect(r.calls.some((c) => c.startsWith("/opt/example/drain"))).toBe(false);
   });
@@ -259,7 +278,7 @@ describe("osUpdateStep", () => {
   test("a hostile label is cut and cleaned in the report", async () => {
     // Fails on: shown() on the label (osupdate.ts): the report line carried a 1 KB label with escapes.
     const evil = `* Label: macOS 27.2.1-\x1b[31m${"A".repeat(1000)}\n\tTitle: T, Version: 27.2.1, Size: 1K, Recommended: YES, Action: restart,\n`;
-    const r = await run({ ...BASE, "softwareupdate -l": { out: evil } });
+    const r = await run({ ...BASE, "/usr/sbin/softwareupdate -l": { out: evil } });
     expect(r.res!.line.length).toBeLessThan(200);
     expect(r.res!.line).not.toContain("\x1b");
   });
@@ -477,6 +496,12 @@ describe("apply.osUpdate config", () => {
     expect(parse(["/opt/x", "a".repeat(4096)]).osUpdate.drainCommand[1]).toHaveLength(4096);
     expect(parse(["/opt/x", ...Array.from({ length: 63 }, () => "w")]).osUpdate.drainCommand).toHaveLength(64);
   });
+  test.each(["\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069", "\u200e", "\u200f", "\u061c"])("a bidi control %j in a drain or password command word is refused", (ch) => {
+    // Fails on: the character class in drainCommand() and passwordCommand() (config.ts): a word that reorders what the operator reads reached the log and the step.
+    const parse = (o: unknown) => parseApplyConfig(JSON.stringify({ apply: { stateDir: "/state.test", osUpdate: o } }), "hosta");
+    expect(() => parse({ drainCommand: ["/opt/x", `a${ch}b`] })).toThrow("drainCommand");
+    expect(() => parse({ passwordCommand: ["/opt/x", `a${ch}b`] })).toThrow("passwordCommand");
+  });
   test("passwordCommand is an argv prefix with an absolute path first; words after /usr/bin/env may be NAME=value; the step's own --why is not config", () => {
     // Fails on: passwordCommand() in config.ts: a bare name, a word with whitespace or a control character, a configured --why or an empty word reached the step.
     const parse = (c: unknown) => parseApplyConfig(JSON.stringify({ apply: { stateDir: "/state.test", osUpdate: { passwordCommand: c } } }), "hosta");
@@ -601,7 +626,7 @@ describe("osUpdateStep: the checks before the drain", () => {
     ["the drain command missing", { "test -x /opt/example/drain": { rc: 1 } }, "the drain command is not installed"],
     ["sudo refusing the install row", { [`sudo -n -l ${OS_HELPER} install`]: { rc: 1 } }, "install row"],
     ["sudo refusing the authrestart row", { [`sudo -n -l ${OS_HELPER} authrestart`]: { rc: 1 } }, "cannot run unattended"],
-    ["the version unreadable", { "sw_vers -buildVersion": { rc: 0 }, "sw_vers": { rc: 1 } }, "could not be read"],
+    ["the version unreadable", { "/usr/bin/sw_vers -buildVersion": { rc: 0 }, "/usr/bin/sw_vers": { rc: 1 } }, "could not be read"],
   ] as [string, Record<string, { rc?: number; out?: string }>, string][])("%s: stops before the drain, names the check, nothing was drained", async (_n, a, why) => {
     // Fails on: the matching check in the pre-flight of osUpdateStep (osupdate.ts): the host was drained for an update it could not finish.
     const r = await run({ ...BASE, ...a }, { ...CFG, maxMinorOnly: false });
@@ -626,7 +651,7 @@ describe("osUpdateStep: drain, install, restart", () => {
     // Fails on: the order in osUpdateStep (osupdate.ts): a restart issued before its marker and result were on disk, the install before the drain, or an undrain after the restart.
     const r = await run({ ...BASE, launchctl: { out: LAUNCH(["com.example.svc"]) } }, { ...CFG, services: ["com.example.svc", "com.example.idle"] });
     expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 installed, restart issued on hosta; the next run reports the result");
-    const ev = r.ev.filter((e) => !/^run (fdesetup|test|grep|sudo -n -l|sysctl|sw_vers|softwareupdate|launchctl)/.test(e));
+    const ev = r.ev.filter((e) => !/^run (fdesetup|test|grep|sudo -n -l|sysctl|\/usr\/bin\/sw_vers|\/usr\/sbin\/softwareupdate|launchctl)/.test(e));
     expect(ev).toEqual([
       "run /opt/example/drain host drain hosta --timeout 600",
       `run ${CLIENT}`,
@@ -726,10 +751,10 @@ describe("osUpdateStep: drain, install, restart", () => {
 describe("osUpdateStep: the next run after a restart", () => {
   const NEW_BOOT = { sysctl: { out: "{ sec = 999, usec = 0 } Tue Dec 15\n" } };
   const after = (a: Record<string, { rc?: number; out?: string }>, m: Record<string, unknown> = {}, extra: Record<string, string> = {}, cfg = CFG) =>
-    run({ ...BASE, "softwareupdate -l": { out: "No new software available.\n" }, ...NEW_BOOT, ...a }, cfg, { dryRun: false, platform: "darwin" }, "hosta", { [PENDING]: marker(m), ...extra });
+    run({ ...BASE, "/usr/sbin/softwareupdate -l": { out: "No new software available.\n" }, ...NEW_BOOT, ...a }, cfg, { dryRun: false, platform: "darwin" }, "hosta", { [PENDING]: marker(m), ...extra });
   test("the version moved to the update's: installed, and the marker is gone", async () => {
     // Fails on: the version compare in afterRestart (osupdate.ts): a restart that applied the update was not reported.
-    const r = await after({ "sw_vers -productVersion": { out: "27.2.1\n" }, "sw_vers -buildVersion": { out: "24B2\n" } });
+    const r = await after({ "/usr/bin/sw_vers -productVersion": { out: "27.2.1\n" }, "/usr/bin/sw_vers -buildVersion": { out: "24B2\n" } });
     expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 installed (27.2.1, build 24B2)");
     expect(r.res?.failed).toEqual([]);
     expect(r.io.files.size).toBe(0);
@@ -747,12 +772,12 @@ describe("osUpdateStep: the next run after a restart", () => {
   });
   test("a version that cannot be read is not applied too", async () => {
     // Fails on: the empty-version case in afterRestart (osupdate.ts): an unreadable version read as installed.
-    const r = await after({ "sw_vers": { rc: 1 } });
+    const r = await after({ "/usr/bin/sw_vers": { rc: 1 } });
     expect(r.res?.failed).toEqual(["os:not-applied"]);
   });
   test("a service of the before-list that is not running is named, and trouble", async () => {
     // Fails on: the services read in afterRestart (osupdate.ts): a service that did not come back went unreported.
-    const a = { "sw_vers -productVersion": { out: "27.2.1\n" }, launchctl: { out: LAUNCH(["com.example.a"]) } };
+    const a = { "/usr/bin/sw_vers -productVersion": { out: "27.2.1\n" }, launchctl: { out: LAUNCH(["com.example.a"]) } };
     const r = await after(a, { servicesBefore: ["com.example.a", "com.example.b"] });
     expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 installed (27.2.1, build 27.2), services missing after the restart: com.example.b");
     expect(r.res?.failed).toEqual(["os:services"]);
@@ -771,7 +796,7 @@ describe("osUpdateStep: the next run after a restart", () => {
   });
   test("a boot time that cannot be read: the safety undrain runs and the version decides", async () => {
     // Fails on: the unread-boot branch of afterRestart (osupdate.ts): a live drain mark was left because the boot time could not be read.
-    const r = await after({ sysctl: { rc: 1 }, "sw_vers -productVersion": { out: "27.2.1\n" } });
+    const r = await after({ sysctl: { rc: 1 }, "/usr/bin/sw_vers -productVersion": { out: "27.2.1\n" } });
     expect(r.calls).toContain(UNDRAIN);
     expect(r.res?.line).toContain("installed (27.2.1");
   });
@@ -794,7 +819,7 @@ describe("osUpdateStep: the next run after a restart", () => {
     const old = await after({}, { started: new Date(Date.now() - 4 * DAY).toISOString() });
     expect(old.res?.line).toContain("older than 3 days and was dropped");
     expect(old.io.files.has(PENDING)).toBe(false);
-    const fresh = await after({ "sw_vers -productVersion": { out: "27.2.1\n" } }, { started: new Date(Date.now() - 2 * DAY).toISOString() });
+    const fresh = await after({ "/usr/bin/sw_vers -productVersion": { out: "27.2.1\n" } }, { started: new Date(Date.now() - 2 * DAY).toISOString() });
     expect(fresh.res?.line).toContain("installed");
     const bad = await after({}, {}, { [PENDING]: "{not json" });
     expect(bad.res?.line).toContain("unreadable os update marker was dropped");
@@ -945,10 +970,10 @@ describe("osUpdateStep: a stop during the restart call, and an old marker", () =
   const NEW_BOOT = { sysctl: { out: "{ sec = 999, usec = 0 } Tue Dec 15\n" } };
   const OLD = { started: new Date(Date.now() - 4 * DAY).toISOString() };
   const stale = (a: Record<string, { rc?: number; out?: string }>) =>
-    run({ ...BASE, "softwareupdate -l": { out: "No new software available.\n" }, ...NEW_BOOT, ...a }, CFG, { dryRun: false, platform: "darwin" }, "hosta", { [PENDING]: marker(OLD) });
+    run({ ...BASE, "/usr/sbin/softwareupdate -l": { out: "No new software available.\n" }, ...NEW_BOOT, ...a }, CFG, { dryRun: false, platform: "darwin" }, "hosta", { [PENDING]: marker(OLD) });
   test("an old marker: the undrain and the version are read first, what they say is reported, then the marker is dropped", async () => {
     // Fails on: the age check of afterRestart (osupdate.ts): an old marker was dropped before the undrain and the version read, so a live mark and a failed update went unreported.
-    const r = await stale({ "sw_vers -productVersion": { out: "27.2\n" } });
+    const r = await stale({ "/usr/bin/sw_vers -productVersion": { out: "27.2\n" } });
     expect(r.calls).toContain(UNDRAIN);
     expect(r.res?.line).toContain("older than 3 days and was dropped");
     expect(r.res?.line).toContain("not applied");
@@ -957,7 +982,7 @@ describe("osUpdateStep: a stop during the restart call, and an old marker", () =
     const same = await stale({ sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" } });
     expect(same.res?.line).toContain("restart did not happen");
     expect(same.res?.failed).toContain("os:restart");
-    const ok = await stale({ "sw_vers -productVersion": { out: "27.2.1\n" } });
+    const ok = await stale({ "/usr/bin/sw_vers -productVersion": { out: "27.2.1\n" } });
     expect(ok.res?.line).toContain("installed");
     expect(ok.res?.failed).toEqual([]);
   });
@@ -994,7 +1019,7 @@ describe("osUpdateStep: one run at a time, and the whole config is read again", 
     const first = await osUpdateStep(fake(BASE).x, "hosta", CFG, opts(io, { lock }));
     expect(first?.line).toContain("restart issued");
     expect(lock.held.size).toBe(1);
-    const f = fake({ ...BASE, "softwareupdate -l": { out: "No new software available.\n" }, sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" } });
+    const f = fake({ ...BASE, "/usr/sbin/softwareupdate -l": { out: "No new software available.\n" }, sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" } });
     const second = await osUpdateStep(f.x, "hosta", CFG, opts(io, { lock }));
     expect(second?.line).toContain("another OS-update run holds the lock");
     expect(f.calls.filter((c) => c.includes("drain"))).toEqual([]);
@@ -1062,7 +1087,7 @@ describe("osUpdateStep: one run at a time, and the whole config is read again", 
   });
   test("a stale marker of an install whose restart was never issued says the restart is owed, with the Do, then is dropped", async () => {
     // Fails on: the stale branch of afterRestart (osupdate.ts): the owed restart was reported as not applied and its Do was lost.
-    const r = await run({ ...BASE, "softwareupdate -l": { out: "No new software available.\n" }, sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" } }, CFG, { dryRun: false, platform: "darwin" }, "hosta", { [PENDING]: marker({ started: new Date(Date.now() - 4 * DAY).toISOString(), restartIssued: false }) });
+    const r = await run({ ...BASE, "/usr/sbin/softwareupdate -l": { out: "No new software available.\n" }, sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" } }, CFG, { dryRun: false, platform: "darwin" }, "hosta", { [PENDING]: marker({ started: new Date(Date.now() - 4 * DAY).toISOString(), restartIssued: false }) });
     expect(r.res?.line).toContain("restart owed: run as an administrator: sudo fdesetup authrestart");
     expect(r.res?.line).toContain("older than 3 days and was dropped");
     expect(r.calls).toContain(UNDRAIN);

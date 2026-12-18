@@ -77,7 +77,18 @@ const major = (v: string) => /^(\d+)/.exec(v)?.[1];
 /** The major of the first dotted number in a label ("macOS Tahoe 28.0-1" is 28), or undefined when it holds none. */
 const labelMajor = (l: string) => /(\d+)\.\d+/.exec(l)?.[1];
 /** A label or job name for the report: control bytes and ANSI escapes out, at most 80 characters. */
-export const shown = (t: string, max = 80) => t.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, max);
+export const shown = (t: string, max = 80) => {
+  const clean = t
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, " ")
+    .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
+    // A surrogate with no partner (a bad input) is not text.
+    .replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, " ")
+    .trim()
+    .slice(0, max);
+  // A cut between the two halves of a pair leaves a lone high surrogate at the end: it goes.
+  return /[\ud800-\udbff]$/.test(clean) ? clean.slice(0, -1) : clean;
+};
 
 /** The `<rid> <label>` pairs the drain command prints under "still running on <host>: N". */
 export function runningJobs(out: string): string[] {
@@ -243,7 +254,7 @@ async function afterRestart(x: Exec, host: string, cfg: OsUpdateConfig, o: { io:
     const bits = [`the os update marker for ${label} is older than ${cfg.pendingMaxAgeDays ?? 3} days and was dropped`];
     if (m.installed) {
       const boot = await x(["sysctl", "-n", "kern.boottime"], { soft: true, timeoutMs: 20_000 }).catch(() => ({ rc: 1, out: "" }));
-      const ver = await x(["sw_vers", "-productVersion"], { soft: true, timeoutMs: 20_000 }).catch(() => ({ rc: 1, out: "" }));
+      const ver = await x(["/usr/bin/sw_vers", "-productVersion"], { soft: true, timeoutMs: 20_000 }).catch(() => ({ rc: 1, out: "" }));
       const nowVer = ver.rc === 0 ? ver.out.trim() : "";
       const bootNow = boot.rc === 0 ? boot.out.trim() : "";
       if (!m.restartIssued && (bootNow === "" || bootNow === m.bootBefore)) {
@@ -283,8 +294,8 @@ async function afterRestart(x: Exec, host: string, cfg: OsUpdateConfig, o: { io:
     await undrain();
     log.push("  os update: the boot time could not be read; the version is read instead");
   }
-  const ver = await x(["sw_vers", "-productVersion"], { soft: true, timeoutMs: 20_000 }).catch(() => ({ rc: 1, out: "" }));
-  const bld = await x(["sw_vers", "-buildVersion"], { soft: true, timeoutMs: 20_000 }).catch(() => ({ rc: 1, out: "" }));
+  const ver = await x(["/usr/bin/sw_vers", "-productVersion"], { soft: true, timeoutMs: 20_000 }).catch(() => ({ rc: 1, out: "" }));
+  const bld = await x(["/usr/bin/sw_vers", "-buildVersion"], { soft: true, timeoutMs: 20_000 }).catch(() => ({ rc: 1, out: "" }));
   const nowVer = ver.rc === 0 ? ver.out.trim() : "";
   const nowBuild = bld.rc === 0 ? bld.out.trim() : "";
   const result = await o.io.read(join(o.stateDir, RESULT_FILE));
@@ -373,7 +384,7 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
     const line = r.line === "none pending" ? prior.line : r.line;
     return { ...r, line: shown(line, LINE_MAX), failed, flagged: r.flagged || prior.flagged };
   };
-  const listed = await x(["softwareupdate", "-l"], { soft: true, timeoutMs: 120_000 });
+  const listed = await x(["/usr/sbin/softwareupdate", "-l"], { soft: true, timeoutMs: 120_000 });
   if (listed.rc !== 0) {
     note(`os update: softwareupdate -l exited ${listed.rc}`);
     return finish(done(`could not list updates (rc ${listed.rc})`, { failed: ["os:list"] }));
@@ -385,7 +396,7 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
   let refusal: string | undefined;
   let running = "";
   if (cfg.maxMinorOnly) {
-    const ver = await x(["sw_vers", "-productVersion"], { soft: true, timeoutMs: 20_000 });
+    const ver = await x(["/usr/bin/sw_vers", "-productVersion"], { soft: true, timeoutMs: 20_000 });
     const cur = major(ver.out.trim());
     if (ver.rc !== 0 || !cur) return finish(done(`${shown(pending[0]!.label)} not installed: the running version could not be read`, { flagged: true }));
     running = ver.out.trim();
@@ -450,8 +461,8 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
   if ((await x(["test", "-x", cfg.passwordCommand[0]!], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse("the password command is not installed");
   if ((await x(["sudo", "-n", "-l", OS_HELPER, "install", pick.label], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse("sudo does not allow the helper's install row for this label without a password");
   if ((await x(["sudo", "-n", "-l", OS_HELPER, "authrestart"], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse("sudo does not allow the helper's authrestart row without a password, so the restart cannot run unattended");
-  const verNow = await x(["sw_vers", "-productVersion"], { soft: true, timeoutMs: 20_000 });
-  const bldNow = await x(["sw_vers", "-buildVersion"], { soft: true, timeoutMs: 20_000 });
+  const verNow = await x(["/usr/bin/sw_vers", "-productVersion"], { soft: true, timeoutMs: 20_000 });
+  const bldNow = await x(["/usr/bin/sw_vers", "-buildVersion"], { soft: true, timeoutMs: 20_000 });
   const bootNow = await x(["sysctl", "-n", "kern.boottime"], { soft: true, timeoutMs: 20_000 });
   if (verNow.rc !== 0 || !verNow.out.trim()) return refuse("the running version could not be read");
   // The services expected running, before the drain: the list the next run compares against.
