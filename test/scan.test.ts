@@ -63,6 +63,23 @@ describe("scan CLI with a baseline", () => {
   };
   const key = (file: string, rule: string, line: string) => ({ file, rule, hash: lineHash(line) });
 
+  // A listing that fails, or lists nothing, scanned nothing: it exits 2 and never reads as a clean tree.
+  test("a failed git listing exits 2, not 0", () => {
+    const dir = mkdtempSync(join(tmpdir(), "scan-nogit-"));
+    try {
+      writeFileSync(join(dir, "a.txt"), `${fixture}\n`);
+      const env: Record<string, string | undefined> = { ...process.env, GIT_DIR: join(dir, "no-such-git-dir") };
+      delete env.OUPDATE_SCAN_DENY;
+      const p = Bun.spawnSync(["bun", script], { cwd: dir, env });
+      expect(p.exitCode).toBe(2);
+      expect(new TextDecoder().decode(p.stderr)).toContain("nothing was scanned");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  test("a repository with no tracked file exits 2, not 0", () => {
+    expect(run({}).rc).toBe(2);
+  });
   test("a finding in the baseline exits 0 and is counted as in the baseline", () => {
     const r = run({ "a.txt": `x\n${fixture}\n` }, { findings: [key("a.txt", "email", fixture)] });
     expect(r.rc).toBe(0);
