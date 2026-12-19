@@ -148,4 +148,18 @@ describe("OUP-603: what the first read found (rows that main held and the head m
     expect(held(line).length).toBeGreaterThan(0);
     expect(heldDocs(line).length).toBeGreaterThan(0);
   });
+  // Fails on: the ownFlag guard in the runner branch: `bun build -e` and `bun test -e` are the subcommand's own flag, not a code word, so a pipe after them releases as no pipe does.
+  test.each(['bun build -e "$EXT" src/i.ts | cat', 'bun test --preload ./p.ts -e "$x" | cat', 'bun build -e "$EXT" src/i.ts', 'bun test -e "$x" | cat', 'bun test --eval "$x" | cat', 'bun test -p "$x" | cat', 'echo "$x" | bun build src/i.ts', 'echo "$x" | bun build -e x src/i.ts'])("%s releases, as the same line with no pipe does", (line) => {
+    expect(held(line)).toEqual([]);
+    expect(heldDocs(line)).toEqual([]);
+  });
+  // Guards for the ownFlag release: bun's own code flag (no subcommand, `run`, or a subcommand other than build and test) still holds.
+  test.each(['bun -e "$x" | cat', 'bun run -e "$x" | cat', 'bun buildx -e "$x" | cat', 'bun tests -e "$x" | cat', 'deno test -e "$x" | cat', 'deno build -e "$x" | cat', 'bun repl -e "$x" | cat', 'bun -e "$x" build | cat', 'bun -e 1 build -e "$x" | cat', 'bun --eval "$x" test | cat'])("%s holds", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // Fails on: reading build's `--eval`/`--print` (no value: the word after is the entry point) or the operands after the skipped `-e` value as skipped too: a variable entry point, test filter or flag value still holds.
+  test.each(['bun build --eval "$f" | cat', 'bun build --print "$x" "$f" | cat', 'bun build -e "$x" "$f" | cat', 'bun test -e "$x" "$f" | cat', 'bun test --watch -e "$x" "$f" | cat', 'bun test -e "$x" -- "$f" | cat', 'bun test -e "$x" -t "$t" | cat', '( bun build -e "$x" "$f" | cat )', 'bun test -e $(echo x) a.test.ts | cat', 'bun test --eval $(echo x) a.test.ts | cat', 'bun test -e $(echo x) -- a.test.ts | cat', 'bun build -e $(cat list) src/i.ts | cat', 'y=$(cat f); bun test -e $y a.test.ts | cat', 'bun test -e "$(echo x)" a.test.ts | cat', '( bun build -e $(echo x) src/i.ts )', 'bun test -e x a.test.ts --preload $(cat f) | cat', 'bun test -e x a.test.ts "$(cat f)" | cat', 'bun build -e x src/i.ts "$(cat f)" | cat', 'bun build --eval src/i.ts "$(cat f)" | cat', 'y=$(cat f); bun build -e x src/i.ts $y | cat', 'bun test -e x a.test.ts -t "$(cat f)" | cat', 'bun test -e="$x" "$f" | cat', 'env-cmd bun -e 1 build -e "$x" | cat', 'env-cmd bun buildx -e "$x" | cat', 'env-cmd bun rebuild -e "$x" | cat', 'bun build -p "$f" | cat', 'echo "$x" | bun build --eval y', 'cat "$f" | bun build --eval src/i.ts', 'bun build --print x <<< "$x"', 'echo "$x" | bun build -e x -p ./p.ts'])("%s holds", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(heldDocs(line).length).toBeGreaterThan(0);
+  });
 });

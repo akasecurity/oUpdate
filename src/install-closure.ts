@@ -15021,11 +15021,15 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
       let codeFlag = false;
       let codeWord: StageWord | undefined;
       let sub = false; // deno and bun take a subcommand (`deno run -A file`) before the script
+      let skippedOwn = false; // a flag of bun build/test was skipped with its value: main held a substitution anywhere after it (it read the flag as a code flag), and so does this
+      let noValue = false; // build's --eval/--print took no value: main read them as a code flag and so held a stage that reads a pipe or here-string, which a stage with an entry point of its own does not
+      let ownCmd = ""; // `bun build` and `bun test` own the flags that name code for `bun` itself (`-e` is build's external, a pattern): none of them is a code word
       while (q < rest.length) {
         const w = rest[q]!;
         if (!w.t.startsWith("-")) {
           if (!sub && /^(?:deno|bun)$/.test(name) && /^[a-z]+$/.test(w.t) && !w.sub && !w.v) {
             sub = true;
+            if (!codeFlag && /^(?:build|test)$/.test(w.t)) ownCmd = w.t; // deno has no code flag in its table, so only bun reads it
             q++;
             continue;
           }
@@ -15033,7 +15037,13 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
         }
         const joined = w.t.includes("=");
         const flag = joined ? w.t.slice(0, w.t.indexOf("=")) : w.t;
-        if (!joined && spec.code.test(w.t)) {
+        if (ownCmd && !joined && spec.code.test(w.t)) {
+          // The word after build's `-e` and after any of these flags under test is the flag's value; build's `--eval` and `--print` take none, so what follows is read as an operand.
+          const takes = w.t === "-e" || ownCmd === "test";
+          skippedOwn = true;
+          if (!takes) noValue = true;
+          q += takes ? 2 : 1;
+        } else if (!joined && spec.code.test(w.t)) {
           // The word after a code flag is the program text, which may read its arguments.
           codeFlag = true;
           codeWord = rest[q + 1];
@@ -15064,13 +15074,14 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
         const r = stageHazard(codeWord.t, depth + 1, taintedChain, false, lookup);
         if (r.hit) widen(r.inert);
       }
-      if (codeFlag && rest.some(taints)) widen(true);
-      else if (!first) {
+      if ((codeFlag || skippedOwn) && rest.some(taints)) widen(true);
+      else if (!first || noValue) {
         // no script: it reads its standard input, which a pipe or a here-string feeds
         const f = feed[at];
         const piped = f ? stages.slice(f[0], f[1]).some(holdsUnresolved) : false;
         if (piped || (fed[at] && fedUnres[at])) widen(true);
         else if (rest.some(taints)) widen(true);
+        else if (first && (first.sub || first.v)) widen(true);
       } else if (!codeFlag && (first.sub || first.v)) widen(true);
       return;
     }
