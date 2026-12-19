@@ -272,6 +272,7 @@
   "test/install-closure-foldshapes.test.ts",
   "test/install-closure-htmlcomment.test.ts",
   "test/install-closure-js-export-run.test.ts",
+  "test/install-closure-launcher-whitelist.test.ts",
   "test/install-closure-nodestr-misses.test.ts",
   "test/install-closure-nodestr.test.ts",
   "test/install-closure-numeric-key.test.ts",
