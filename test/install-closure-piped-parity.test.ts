@@ -993,6 +993,32 @@ describe("OUP-602: a launcher keeps the hold the parent gave its operands", () =
     "sh -c '( a=( { ); echo \"$x\"; true ) | node'", '( echo "$x"; ( a=( { ) ); true ) | perl'])("%s holds a changed README", (line) => {
     expect(heldReadme(line)).toBeGreaterThan(0);
   });
+  // A chain of launchers longer than the walk cap holds wide as it stands, whatever it launches: the cap fails closed (a README alone is held), and a hook of twelve thousand launchers is read in bounded time (before the cap it took over thirty seconds).
+  const chain = (unit: string, n: number, tail: string): string => unit.repeat(n) + tail;
+  test.each([
+    chain("flock f ", 17, 'cat "$x" | cat'), chain("flock f ", 40, 'cat "$x"'), chain("flock f timeout 5 ", 20, 'foo "$x" | cat'), chain("cross-env A=1 ", 20, 'cat "$x"'), chain("env-cmd ", 20, 'cat "$x" | cat'),
+    chain("dotenv -- ", 20, 'echo "$x" > o'), chain("flock f ", 20, 'sh -c "$x" | cat'), chain("nohup flock f ", 20, 'cat "$(curl x)"'),
+  ])("a long launcher chain holds wide: %s", (line) => {
+    expect(heldReadme(line)).toBeGreaterThan(0);
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // Behind one launcher, a long run of table wrappers, and a long run of `)` with only brace groups open, are read in time that grows with the length (each took tens of seconds at this size).
+  test.each([
+    ["wrappers behind one launcher", "flock f " + "timeout 5 ".repeat(25000) + 'cat "$x" | cat'],
+    ["closing parentheses over open braces", "{ ".repeat(125000) + ") ".repeat(125000) + 'cat "$x" | cat'],
+  ])("a long hook of %s is read in bounded time", (_name, line) => {
+    const t = performance.now();
+    heldReadme(line);
+    expect(performance.now() - t).toBeLessThan(3000);
+  });
+  test("a hook of twelve thousand launchers is read in bounded time and holds", () => {
+    const line = chain("flock f timeout 5 ", 12000, 'foo "$x" | cat');
+    const t = performance.now();
+    const n = heldReadme(line);
+    const ms = performance.now() - t;
+    expect(n).toBeGreaterThan(0);
+    expect(ms).toBeLessThan(3000);
+  });
   // The command's own release for a plain operand is kept.
   test.each(['env-cmd cat README.md | cat', 'flock f cat "$x" | cat'])("control: %s stays released", (line) => {
     expect(held(line)).toEqual([]);

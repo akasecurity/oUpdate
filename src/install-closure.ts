@@ -14197,6 +14197,7 @@ const PREFIX_VALUE_FLAG: Record<string, { test(w: string): boolean }> = {
   time: /^(?:-f|-o|--format|--output)$/,
 };
 const LAUNCHER_STAGE = /^(?:flock|cross-env|dotenv|dotenv-cli|env-cmd)$/;
+const MAX_LAUNCHER_WALKS = 16;
 /** The words a stage launcher (flock, dotenv, dotenv-cli, env-cmd, cross-env) runs behind its own options, as a tail of `ws` (one layer: a wrapper it launches is walked by the stage loop); undefined when they cannot be told apart. */
 function launchedCommand(ws: string[]): string[] | undefined {
   if (/^env-cmd$/.test(runnerName(ws[0]!.replace(/^\\+/, "")))) {
@@ -14340,6 +14341,7 @@ function shellStagesAt(line: string): StageFeed {
   let nextFeed: [number, number] | null = null;
   let lastRange: [number, number] = [0, 0];
   const groups: { start: number; feed: [number, number] | null; brace: boolean }[] = []; // open subshells and brace groups
+  let subshells = 0; // how many of them are subshells: a `)` with none open scans nothing
   let hereStr = false;
   let nowFedUnres = false;
   let nowFed = false;
@@ -14600,6 +14602,7 @@ function shellStagesAt(line: string): StageFeed {
     if (c === "(") {
       endStage();
       groups.push({ start: stages.length, feed: nextFeed ?? (groups.length ? groups[groups.length - 1]!.feed : null), brace: false });
+      subshells++;
       nextFeed = null;
       i++;
       continue;
@@ -14607,10 +14610,13 @@ function shellStagesAt(line: string): StageFeed {
     if (c === ")") {
       endStage();
       // A `)` closes the nearest subshell; a brace group still open above it was no group (`a=( { )`, a case pattern, an extglob) and goes with it. With no subshell open (a case pattern in a brace group) it closes nothing.
-      let gi = groups.length - 1;
+      let gi = subshells ? groups.length - 1 : -1;
       while (gi >= 0 && groups[gi]!.brace) gi--;
       const g = gi >= 0 ? groups[gi] : undefined;
-      if (g) groups.length = gi;
+      if (g) {
+        groups.length = gi;
+        subshells--;
+      }
       if (g) lastRange = [g.start, stages.length];
       i++;
       continue;
@@ -14721,6 +14727,8 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
   stages.forEach((words, at) => {
     let h = 0;
     let sudoShell = false;
+    let wordTexts: string[] | undefined; // the stage's words as text, built once for the wrapper table reads
+    let launcherWalks = 0;
     walked = false;
     let pathLauncher = -1; // the first launcher named by a path outside the system's bin directories: a file of the package, walked as the launcher it is named like
     while (h < words.length) {
@@ -14737,7 +14745,7 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
         h++;
         if (!STAGE_PREFIX.test(pre) || pre === "timeout") {
           // timeout, chrt, ionice, setsid, caffeinate and arch: read with the table (the same step as unwrapSink); an option it does not know, or an unresolved value, holds the line.
-          const j = wrapStep(pre, words.map((x) => x.t), h);
+          const j = wrapStep(pre, (wordTexts ??= words.map((x) => x.t)), h);
           if (j === undefined) {
             if (h < words.length) widen(true);
             break;
@@ -14760,6 +14768,11 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
         }
         if (timed && h < words.length && /^[0-9.]+[smhd]?$/.test(words[h]!.t)) h++;
       } else if (!w.sub && !w.v && LAUNCHER_STAGE.test(binName(w.t))) {
+        // Each walk reads the rest of the stage: a stage with more launchers than any real line has holds wide as it stands, with the launcher as its command (no more walks), so a long chain costs a bounded number of reads.
+        if (++launcherWalks > MAX_LAUNCHER_WALKS) {
+          widen(true);
+          break;
+        }
         if (pathLauncher < 0 && w.t.includes("/") && !STD_BIN.test(w.t)) pathLauncher = h;
         // flock, dotenv, env-cmd and cross-env run the command behind their own options: that command is the stage's command word, and a wrapper it launches (timeout, sudo, npx, a path launcher) is walked by this loop as one that stands first. When it cannot be told apart the stage keeps the launcher as its command, as before.
         const strs = words.slice(h).map((x) => x.t);
