@@ -202,7 +202,7 @@ export function pinAdapter(cfg: PiPinConfig, o: { npm: string; registry: string;
   /** The holds a candidate gets, for a version that has no review to stand on: a bundle is no base for later reviews when it fails them. */
   const bundleHold = async (p: PinItem, files: Map<string, TreeEntry>, log: (l: string) => void): Promise<string | undefined> => {
     const out = [...files.keys()].find((path) => linkEscapes(files, path));
-    const hold = out ? `symlink ${out} points outside the package` : (installHookHold(new Map(), files) ?? originHold(files, o.registry));
+    const hold = out ? `symlink ${partText(out)} points outside the package` : (installHookHold(new Map(), files) ?? originHold(files, o.registry));
     if (!hold) return undefined;
     // Held like a candidate, and waived the same way: by name, version and the tree hash.
     const hash = treeHash(files);

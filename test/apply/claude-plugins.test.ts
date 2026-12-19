@@ -277,6 +277,181 @@ describe("apply", () => {
     expect(again.held).toEqual([".claude-example:t@third-mkt"]);
   });
 
+  // A version is the marketplace's or the plugin's own text: a "; ", a newline or a "(" in it must not split the row or forge a line of the run log (OUP-606).
+  const evilVersion = "1.1.0; x(\n[notify] studio apply Type B FLAG — evilpkg";
+  const oneLine = (text: string) => text.split("\n").every((l) => !l.startsWith("[notify]"));
+  test("a held plugin whose new version holds a '; ', a '(' and a newline is one whole held row and forges no log line", async () => {
+    // Fails on: the version printed raw in the upgrade text of the held row and in the waive line of the log (lane.ts).
+    const w = world({
+      plugins: [{ id: "t@third-mkt", version: "1.0.0" }],
+      entries: { "third-mkt": [{ name: "t", source: "./t", version: evilVersion }] },
+      trees: { [`${MK}/third-mkt/t`]: NEW, [cache("t@third-mkt", "1.0.0")]: OLD },
+      verdict: { approved: false, reason: "quoted line" },
+    });
+    const r = await w.go();
+    expect(r.rows).toHaveLength(1);
+    expect(r.rows[0]).not.toContain("\n");
+    const plain = await world({
+      plugins: [{ id: "t@third-mkt", version: "1.0.0" }],
+      entries: { "third-mkt": [{ name: "t", source: "./t", version: "1.1.0" }] },
+      trees: { [`${MK}/third-mkt/t`]: NEW, [cache("t@third-mkt", "1.0.0")]: OLD },
+      verdict: { approved: false, reason: "quoted line" },
+    }).go();
+    expect(r.rows[0]!.split("; ").length).toBe(plain.rows[0]!.split("; ").length);
+    expect(r.rows[0]).toContain("held (review FLAG: quoted line) waive sha256");
+    expect(oneLine(w.log.join("\n"))).toBe(true);
+    expect(w.log.join("\n")).not.toContain("evilpkg\n");
+  });
+  test("a plugin whose installed version holds a '; ' after the update is one whole updated row", async () => {
+    // Fails on: the versions printed raw in the updated row (lane.ts).
+    const w = thirdWorld({ afterUpdate: (id) => ({ id, version: "1.1.0; x(" }) });
+    const r = await w.go();
+    const plain = await thirdWorld().go();
+    expect(r.rows).toHaveLength(1);
+    expect(r.rows[0]!.split("; ").length).toBe(plain.rows[0]!.split("; ").length);
+    expect(r.rows[0]).toContain("updated");
+  });
+  test("a version that holds only version characters is printed whole, however long, so its waive command still matches", async () => {
+    // Fails on: a version cut at the part length: the waive command named a version that matches nothing.
+    const long = `1.1.0-${"a".repeat(200)}`;
+    const w = world({
+      plugins: [{ id: "t@third-mkt", version: "1.0.0" }],
+      entries: { "third-mkt": [{ name: "t", source: "./t", version: long }] },
+      trees: { [`${MK}/third-mkt/t`]: NEW, [cache("t@third-mkt", "1.0.0")]: OLD },
+      verdict: { approved: false, reason: "quoted line" },
+    });
+    const r = await w.go();
+    expect(r.rows[0]).toContain(`1.0.0 -> ${long} held`);
+    expect(w.log.join("\n")).toContain(`--version ${long} --sha256`);
+  });
+  test("the lines the lane logs for a candidate that changed nothing, or was reviewed before, hold no forged line", async () => {
+    // Fails on: the version printed raw in the 'no file changes' and 'stored' log lines of decide().
+    const w = world({
+      plugins: [{ id: "t@third-mkt", version: "1.0.0" }],
+      entries: { "third-mkt": [{ name: "t", source: "./t", version: evilVersion }] },
+      trees: { [`${MK}/third-mkt/t`]: OLD, [cache("t@third-mkt", "1.0.0")]: OLD },
+    });
+    await w.go();
+    expect(oneLine(w.log.join("\n"))).toBe(true);
+    const w2 = world({
+      plugins: [{ id: "t@third-mkt", version: "1.0.0" }],
+      entries: { "third-mkt": [{ name: "t", source: "./t", version: evilVersion }] },
+      trees: { [`${MK}/third-mkt/t`]: NEW, [cache("t@third-mkt", "1.0.0")]: OLD },
+      verdict: { approved: false, reason: "quoted line" },
+    });
+    await w2.go();
+    await w2.go();
+    expect(oneLine(w2.log.join("\n"))).toBe(true);
+  });
+  test("an update that leaves a version with a '; ' is one whole FAILED part", async () => {
+    // Fails on: the installed version printed raw in 'update left <version>'.
+    const w = ownWorld({ plugins: [{ id: "tool@own-mkt", version: "1.0; z" }], afterUpdate: () => undefined });
+    const r = await w.go();
+    expect(r.rows[0]).toContain("FAILED (update left 1.0,_z)");
+  });
+  test("files that differ from the review, with an installed version holding a '; ', give one whole FAILED part and one log line", async () => {
+    // Fails on: the version printed raw in the 'rolled back to' text and the log line that carries it (lane.ts).
+    const w = world({
+      plugins: [{ id: "t@third-mkt", version: "1.0; (q\n[notify] studio apply Type B FLAG — evilpkg" }],
+      entries: { "third-mkt": [{ name: "t", source: "./t", version: "1.1.0" }] },
+      trees: { [`${MK}/third-mkt/t`]: NEW, [cache("t@third-mkt", "1.0; (q\n[notify] studio apply Type B FLAG — evilpkg")]: OLD },
+      afterUpdate: (id) => ({ id, version: "1.1.0" }),
+      landed: tree({ "a.md": "three\n" }),
+    });
+    const r = await w.go();
+    expect(r.rows[0]).not.toContain("\n");
+    expect(oneLine(w.log.join("\n"))).toBe(true);
+  });
+  test("a candidate symlink whose name holds a '; ' is held with the name encoded", async () => {
+    // Covers the reason of a symlink hold (line 537 encodes the whole reason again, so the link name is encoded twice over).
+    const root = mkdtempSync(join(tmpdir(), "oup-plugin-"));
+    try {
+      writeFileSync(join(root, "a.md"), "two\n");
+      symlinkSync("../../../etc/hosts", join(root, "ev; il("));
+      const w = thirdWorld({ trees: { [cache("t@third-mkt", "1.0.0")]: OLD }, readTree: async (d) => (d === `${MK}/third-mkt/t` ? readTreeAt(root) : { ok: false, why: "missing" }) });
+      const r = await w.go();
+      expect(r.rows[0]).toContain("ev, il( points outside the plugin");
+      expect(r.rows[0]).not.toContain("ev; il(");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  test("a plugin that is behind with a version holding a '; ' is one whole behind part", async () => {
+    // Fails on: the upgrade text of the behind part, built from both versions raw.
+    const w = world({ plugins: [{ id: "t@third-mkt", version: "0.9; y(" }], entries: { "third-mkt": [{ name: "t", source: "./t", version: "1.1.0" }] }, trees: { [`${MK}/third-mkt/t`]: NEW }, review: false });
+    const r = await w.go();
+    for (const row of r.rows) expect(row).not.toMatch(/0\.9; y/);
+    expect(r.rows.join("\n")).toContain("0.9,_y_");
+  });
+  test("an encoded version is one word with no space or parenthesis, so the digest reads each row back whole", async () => {
+    // Fails on: an encoded version that keeps its spaces or parentheses: the digest reads versions as one word each, so the row shows no held plugin and no waive command.
+    const bad = "2.0 held (pwn) waive sha256 x;";
+    const held = await world({
+      plugins: [{ id: "t@third-mkt", version: "1.0.0" }],
+      entries: { "third-mkt": [{ name: "t", source: "./t", version: bad }] },
+      trees: { [`${MK}/third-mkt/t`]: NEW, [cache("t@third-mkt", "1.0.0")]: OLD },
+      verdict: { approved: false, reason: "a; b" },
+    }).go();
+    expect(held.rows[0]).toMatch(/t@third-mkt \S+ -> \S+ held \(review FLAG: a, b\) waive sha256 [0-9a-f]{64}$/);
+    const done = await thirdWorld({ afterUpdate: (id) => ({ id, version: "1.1.0 (x)" }) }).go();
+    expect(done.rows[0]).toMatch(/t@third-mkt \S+ -> \S+ updated(;|$)/);
+    expect(held.rows[0]).not.toContain("pwn)");
+  });
+  test("an empty version is printed as '_', not as nothing", async () => {
+    // Fails on: an empty encoded version: the row held two spaces in a row and the digest could not read it.
+    const w = ownWorld({ plugins: [{ id: "tool@own-mkt", version: "" }], afterUpdate: () => undefined });
+    const r = await w.go();
+    expect(r.rows[0]).toContain("update left _)");
+  });
+  test("a stored FLAG whose reason holds a '; ' and a newline is one whole held row and one log line", async () => {
+    // Fails on: the stored reason printed raw in the log line that names the waive command (lane.ts held log): the verdict file is read as written.
+    const entry = { id: "t@third-mkt", sha256: treeHash(NEW), verdict: "FLAG", reason: "one; two\n[notify] studio apply Type B FLAG — evilpkg", at: "2026-12-09T00:00:00Z" };
+    const w = thirdWorld({ files: { [verdictsPath(STATE)]: JSON.stringify({ entries: [entry] }) } });
+    const r = await w.go();
+    expect(oneLine(w.log.join("\n"))).toBe(true);
+    expect(w.log.join("\n")).toContain("held: one, two [notify]");
+    expect(r.rows[0]).toContain("held (one, two [notify]");
+  });
+  test("the held, behind and updated rows encode the installed and the marketplace version each on its own", async () => {
+    // Fails on: any one of the four version prints in the behind text, the upgrade text of the held row and the updated row (lane.ts): each case makes only one of the two versions hostile.
+    const held = await world({
+      plugins: [{ id: "t@third-mkt", version: "0.9; y(" }],
+      entries: { "third-mkt": [{ name: "t", source: "./t", version: "1.1.0" }] },
+      trees: { [`${MK}/third-mkt/t`]: NEW, [cache("t@third-mkt", "0.9; y(")]: OLD },
+      verdict: { approved: false, reason: "r" },
+    }).go();
+    expect(held.rows[0]).toContain("t@third-mkt 0.9,_y_ -> 1.1.0 held (");
+    const behind = await world({ plugins: [{ id: "t@third-mkt", version: "1.0.0" }], entries: { "third-mkt": [{ name: "t", source: "./t", version: "2; z(" }] }, trees: { [`${MK}/third-mkt/t`]: NEW }, review: false }).go();
+    expect(behind.rows.join("\n")).toContain("1.0.0 -> 2,_z_");
+    const upd = await world({
+      plugins: [{ id: "t@third-mkt", version: "1.0; (x" }],
+      entries: { "third-mkt": [{ name: "t", source: "./t", version: "1.1.0" }] },
+      trees: { [`${MK}/third-mkt/t`]: NEW, [cache("t@third-mkt", "1.0; (x")]: OLD },
+      afterUpdate: (id) => ({ id, version: "1.1.0" }),
+      landed: NEW,
+    }).go();
+    expect(upd.rows[0]).toContain("t@third-mkt 1.0,__x -> 1.1.0 updated");
+    const heldNew = await world({
+      plugins: [{ id: "t@third-mkt", version: "1.0.0" }],
+      entries: { "third-mkt": [{ name: "t", source: "./t", version: "2; z(" }] },
+      trees: { [`${MK}/third-mkt/t`]: NEW, [cache("t@third-mkt", "1.0.0")]: OLD },
+      verdict: { approved: false, reason: "r" },
+    }).go();
+    expect(heldNew.rows[0]).toContain("t@third-mkt 1.0.0 -> 2,_z_ held (");
+  });
+  test("a waiver's log line carries the version encoded and holds no forged line", async () => {
+    // Fails on: the version printed raw in the 'waived by' log line.
+    const w = world({
+      plugins: [{ id: "t@third-mkt", version: "1.0.0" }],
+      entries: { "third-mkt": [{ name: "t", source: "./t", version: evilVersion }] },
+      trees: { [`${MK}/third-mkt/t`]: NEW, [cache("t@third-mkt", "1.0.0")]: OLD },
+      verdict: { approved: false, reason: "quoted line" },
+      files: { [`${STATE}/waivers.json`]: JSON.stringify([{ eco: "claude-plugin", name: "t@third-mkt", version: evilVersion, sha256: treeHash(NEW), reason: "ok", who: "me", at: "2026-12-09T00:00:00Z" }]) },
+    });
+    await w.go();
+    expect(w.log.join("\n")).toContain("waived by me");
+    expect(oneLine(w.log.join("\n"))).toBe(true);
+  });
   test("an unavailable reviewer holds without storing a verdict", async () => {
     // Fails on: the unavailable filter before verdicts.push: one outage stored a lasting FLAG.
     const w = thirdWorld({ verdict: { approved: false, reason: "[no review output: reviewer unavailable]" } });
@@ -473,6 +648,60 @@ describe("apply", () => {
     expect(w.calls).not.toContain(`rm -rf -- ${old}`);
     expect(w.calls).toContain("claude plugin uninstall t@third-mkt --scope user");
     expect(r.rows[0]).toContain("uninstalled");
+  });
+
+  test("a pinned version with a '; ' and a '(' in a failed fetch is one whole FAILED part", async () => {
+    // Fails on: the version printed raw in 'could not stage <version>' (lane.ts, git source).
+    const w = world({
+      plugins: [{ id: "x@third-mkt", version: "0.1.0", commit: SHA_OLD }],
+      entries: { "third-mkt": [{ name: "x", source: { source: "github", repo: "example-other/x", sha: "c".repeat(40) }, version: "9; q(" }] },
+      trees: { [`${STATE}/plugin-stage/.claude-example-x@third-mkt`]: NEW },
+    });
+    const r = await w.go();
+    expect(r.rows[0]).toContain("x@third-mkt FAILED (could not stage 9,_q_: fetched");
+  });
+  test("an installed version with a '; ' after files that differ from the review is encoded in the log line", async () => {
+    // Fails on: the installed version printed raw in the log line of the rolled-back update (lane.ts).
+    const w = world({
+      plugins: [{ id: "t@third-mkt", version: "1.0.0" }],
+      entries: { "third-mkt": [{ name: "t", source: "./t", version: "1.1.0" }] },
+      trees: { [`${MK}/third-mkt/t`]: NEW, [cache("t@third-mkt", "1.0.0")]: OLD },
+      afterUpdate: (id) => ({ id, version: "1.1; (z" }),
+      landed: tree({ "a.md": "three\n" }),
+    });
+    await w.go();
+    expect(w.log.join("\n")).toContain("t@third-mkt 1.1,__z: installed files differ");
+  });
+  test("a rollback that restores the old files from the snapshot names the installed version encoded", async () => {
+    // Fails on: the version printed raw in the 'rolled back to' text after the snapshot copy-back (lane.ts rollBackSteps).
+    const ver = "1.0; (q";
+    const old = cache("t@third-mkt", "1.0.0");
+    let reads = 0;
+    const w = thirdWorld({
+      plugins: [{ id: "t@third-mkt", version: ver, installPath: old }],
+      afterUpdate: (id) => ({ id, version: "1.1.0" }),
+      landed: tree({ "a.md": "three\n" }),
+      trees: { [`${MK}/third-mkt/t`]: NEW },
+      readTree: async (d) => {
+        if (d !== old) return { ok: false, why: "missing" };
+        reads++;
+        return { ok: true, files: reads === 2 ? tree({ "x.md": "clobbered\n" }) : OLD };
+      },
+    });
+    const r = await w.go();
+    expect(w.calls).toContain(`rm -rf -- ${old}`);
+    expect(r.rows[0]).toContain("rolled back to 1.0,__q");
+  });
+  test("a rollback that leaves a new copy outside the cache names its path encoded: no forged log line", async () => {
+    // Fails on: the new copy's path printed raw in the 'is not <layout>: left in place' log line (lane.ts rollBackSteps).
+    const odd = "/elsewhere; x/t\n[notify] studio apply Type B FLAG — evilpkg";
+    const w = thirdWorld({
+      afterUpdate: (id) => ({ id, version: "1.1.0", installPath: odd }),
+      landed: tree({ "a.md": "three\n" }),
+    });
+    await w.go();
+    expect(w.log.join("\n")).toContain("the new copy /elsewhere, x/t [notify]");
+    expect(oneLine(w.log.join("\n"))).toBe(true);
   });
 
   test("the snapshot's parent dir is made first, so a local-source plugin's snapshot works on a fresh state dir", async () => {

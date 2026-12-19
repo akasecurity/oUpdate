@@ -4,7 +4,8 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { parseApplyConfig } from "../../src/apply/config.ts";
 import { treeSha256V1 } from "../../src/apply/extensions/bundle.ts";
-import { treeHash } from "../../src/apply/extensions/lane.ts";
+import { partText, treeHash } from "../../src/apply/extensions/lane.ts";
+import { installHookHold, originHold } from "../../src/apply/extensions/spec.ts";
 import { piPinLane, type PiPinEnv } from "../../src/apply/extensions/pin.ts";
 import { noteFreshness } from "../../src/apply/run-steps.ts";
 import { renderDigest } from "../../src/host/digest.ts";
@@ -836,5 +837,59 @@ describe("what the pin lane prints reads back whole in the run digest", () => {
     const w = world({ bundles: ["0.48.0"], trees: { "0.49.0": treeOf("0.49.0", { "example-ext/package.json": pkg("example-ext", "0.49.0", { postinstall: "node x.js" }) }) } });
     const r = await w.go();
     expect(r.rows[0]).toMatch(/held \(new or changed install script: example-ext\/package\.json postinstall: node x\.js\) waive sha256 [0-9a-f]{64}/);
+  });
+});
+
+// The hold reasons name a path or a key of the candidate's own tree: a "; ", a parenthesis or a newline in one is the package author's text, and the row must still read back whole (OUP-606, as OUP-600).
+describe("a path or key in a hold reason reads back whole in the run digest", () => {
+  const weird = "a; (b\nc";
+  const goodRoot = { ".package-lock.json": goodLock("0.48.0"), "example-ext/package.json": pkg("example-ext", "0.48.0"), "example-ext/index.js": "code" };
+  const bundleCases: [string, () => Map<string, TreeEntry>][] = [
+    ["an install script in a manifest at a path with the characters", () => tree({ ...goodRoot, [`${weird}/package.json`]: pkg("x", "1", { postinstall: "node a.js" }) })],
+    ["a binding.gyp at such a path", () => tree({ ...goodRoot, [`${weird}/binding.gyp`]: "{}", [`${weird}/package.json`]: pkg("x", "1") })],
+    ["a gypfile manifest at such a path", () => tree({ ...goodRoot, [`${weird}/package.json`]: JSON.stringify({ name: "x", version: "1", gypfile: true }) })],
+    ["a manifest at such a path that is not readable", () => tree({ ...goodRoot, [`${weird}/package.json`]: "{ not json" })],
+    ["a lockfile key with the characters that is a link", () => tree({ ...goodRoot, ".package-lock.json": lock({ [`node_modules/${weird}`]: { link: true } }) })],
+    ["a lockfile key with the characters and no resolved source", () => tree({ ...goodRoot, ".package-lock.json": lock({ [`node_modules/${weird}`]: { version: "1" } }) })],
+    ["a lockfile key with the characters resolved from elsewhere", () => tree({ ...goodRoot, ".package-lock.json": lock({ [`node_modules/${weird}`]: { version: "1", resolved: "https://example.test/x; (y.tgz" } }) })],
+    ["a link whose target points outside the package, at such a path", () => { const t = tree(goodRoot); t.set(weird, { kind: "link", target: "../../../../outside" }); return t; }],
+  ];
+  test.each(bundleCases)("the bundle of the current pin with %s is two whole FAILED items, none split", async (_n, make) => {
+    // Fails on: the path or key printed raw in the hold reason (spec.ts installHookHold and originHold, pin.ts bundleHold), which the digest splits at the "; " and breaks at the newline.
+    const w = world({ trees: { "0.48.0": make() } });
+    const r = await w.go();
+    expect(r.rows.join("\n").split("\n")).toHaveLength(1);
+    const d = pinDigest(r.rows);
+    const waiting = part(d, "Waiting on you").split("\n");
+    expect(waiting).toHaveLength(2);
+    for (const l of waiting) expect(l.startsWith("- pi-packages (pins.json): example-ext FAILED (")).toBe(true);
+  });
+  test("the reasons themselves hold no raw separator or newline", () => {
+    // Fails on: the same producers, read at the source.
+    const hold = (m: Map<string, TreeEntry>) => installHookHold(new Map(), m) ?? originHold(m, REG);
+    for (const [, make] of bundleCases.slice(0, 7)) {
+      const reason = hold(make());
+      expect(reason).toBeDefined();
+      expect(reason!.includes(";")).toBe(false);
+      expect(/[\u0000-\u001f]/.test(reason!)).toBe(false);
+    }
+  });
+  test("control: a plain path prints as before", () => {
+    const m = tree({ ...goodRoot, "plain-ext/package.json": pkg("x", "1", { postinstall: "node a.js" }) });
+    expect(installHookHold(new Map(), m)).toBe("new or changed install script: plain-ext/package.json postinstall: node a.js");
+  });
+  test("a changed package.json next to an unchanged binding.gyp names its path encoded", () => {
+    // Fails on: the path printed raw in the 'next to a binding.gyp' reason (spec.ts).
+    const gyp = "{}\n";
+    const old = tree({ "a; b/binding.gyp": gyp, "a; b/package.json": pkg("x", "1") });
+    const now = tree({ "a; b/binding.gyp": gyp, "a; b/package.json": pkg("x", "2") });
+    expect(installHookHold(old, now)).toBe("new or changed package.json next to a binding.gyp: a, b/package.json (npm runs node-gyp rebuild)");
+  });
+  test("partText does not cut a surrogate pair at its limit", () => {
+    const s = "a".repeat(159) + "\u{1F600}b";
+    const out = partText(s);
+    expect(out).toBe("a".repeat(159));
+    expect(/[\ud800-\udbff]$/.test(out)).toBe(false);
+    expect(partText("a".repeat(158) + " \u{1F600}")).toBe("a".repeat(158));
   });
 });
