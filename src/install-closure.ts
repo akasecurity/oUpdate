@@ -1,7 +1,7 @@
 // Install-time closure of one npm artifact. A command we cannot reduce to a known
 // form holds the release. Caps hold too: a long pattern, a glob we do not expand,
 // or more keys than the star walk is allowed to touch.
-import { flagBody } from "./shell-classes.ts";
+import { flagBody, optNameGroup } from "./shell-classes.ts";
 import { sudoOpt, sudoLookupDir, sudoLookupDirAttached, sudoShellFlag, SUDO_SHORT_VALUE } from "./sudo-opts.ts";
 import { WRAP_STEP, wrapStep } from "./wrap-step.ts";
 export { wrapStepCount } from "./wrap-step.ts";
@@ -13719,6 +13719,17 @@ function wrapperLineWalk(stage: StageWord[], oneLayer: boolean): string | undefi
   return undefined;
 }
 // The number of value words a shell flag group takes: one per o or O in it (`-o pipefail`, `-xo pipefail`, `-co pipefail`, `+oO a b`).
+// Whether a flag group is a shell's code flag: a -c anywhere in it, and for the shells that read +c the same way (sh, bash, dash, zsh, ash) a +c too; ksh, mksh and
+// yash turn the flag off with +c (the operand is then the script), and fish has no + options. zsh's flag group ends at an o (optNameGroup).
+function shellCodeFlag(bin: string, w: string): boolean {
+  const f = optNameGroup(bin, w)?.flags ?? w;
+  // A + group with an o or O in it is read as before for every shell but zsh (the o takes a word, so where the c falls is not told).
+  return /^-[A-Za-z]*c[A-Za-z]*$/.test(f) || (/^(?:sh|bash|dash|zsh|ash)$/.test(bin) && /^\+[A-Za-z]*c[A-Za-z]*$/.test(f) && (bin === "zsh" || !/[oO]/.test(f)));
+}
+// ksh93, mksh and yash: a missing script operand is not known to be an error (ksh93 runs it as a command line).
+function isShellRunnerKsh(name: string): boolean {
+  return /^(?:ksh|ksh93|mksh|yash)$/.test(name);
+}
 function shellOptValues(w: string): number {
   return /^[-+][A-Za-z]+$/.test(w) ? (w.match(/[oO]/g)?.length ?? 0) : 0;
 }
@@ -13742,16 +13753,11 @@ function shellCBody(after: string[], values: (w: string) => number = shellOptVal
 export function shellBodies(ws: string[], aware = false): string[] | undefined {
   const bin = foldedBin(ws[0]!);
   if (!SHELL_RUNNER.test(bin) && bin !== "fish") return undefined;
-  // zsh reads the letters after an o in a flag group as the option's name (`-ocbases`, `-xocshnullglob`): the group's flags end at that letter,
-  // and only an o that ends the group takes the next word; a capital O is a plain flag there (`-Oc`, `-cO`). Every other shell takes a word for each o or O.
-  const zsh = (w: string): { flags: string; values: number } | undefined => {
-    if (bin !== "zsh" || !/^[-+][A-Za-z]+$/.test(w)) return undefined;
-    const at = w.slice(1).search(/o/);
-    return at < 0 ? { flags: w, values: 0 } : { flags: w.slice(0, at + 2), values: at === w.length - 2 ? 1 : 0 };
-  };
+  // bash, sh, dash and ash take a word for each o or O in a flag group (optNameGroup: the letters after a zsh, ksh93, mksh or yash o are the option's name).
+  const zsh = (w: string) => optNameGroup(bin, w);
   const values = (w: string): number =>
     /^--(?:rcfile|init-file)$/.test(w) ? 1 : (zsh(w)?.values ?? shellOptValues(w)) + (/^m?ksh$/.test(bin) && /^[-+][A-Za-z]+$/.test(w) ? (w.match(/T/g)?.length ?? 0) : 0);
-  const isCode = (w: string): boolean => /^-[A-Za-z]*c[A-Za-z]*$/.test(zsh(w)?.flags ?? w) || (bin === "fish" && w === "--command");
+  const isCode = (w: string): boolean => shellCodeFlag(bin, w) || (bin === "fish" && w === "--command");
   const picksAt = (c: number): string[] => {
     // The code word's own o, O or T letters take the first words after it as values (`bash -co pipefail 'body'`, `mksh -cT /dev/tty1 'body'`).
     const after = ws.slice(c + 1);
@@ -14719,7 +14725,8 @@ function shellStagesAt(line: string): StageFeed {
 
 // The flags of an interpreter that carry its program text (`-e`) or take a separate value, and the ones of a shell.
 function runnerFlags(name: string): { code: RegExp; value: RegExp } {
-  if (SHELL_RUNNER.test(name)) return { code: /^-[A-Za-z]*c[A-Za-z]*$/, value: /^(?:-o|-O|--rcfile|--init-file)$/ };
+  // zsh's O is a plain flag (no value): only an o names an option there.
+  if (SHELL_RUNNER.test(name)) return { code: /^-[A-Za-z]*c[A-Za-z]*$/, value: name === "zsh" ? /^(?:-o|--rcfile|--init-file)$/ : /^(?:-o|-O|--rcfile|--init-file)$/ };
   const key = /^(?:node|nodejs)$/.test(name) ? "node" : /^(?:python[0-9.]*|py)$/.test(name) ? "python" : name;
   const spec = STDIN_INTERPS[key];
   if (!spec) return { code: /^$/, value: /^$/ };
@@ -15026,7 +15033,15 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
       let ownCmd = ""; // `bun build` and `bun test` own the flags that name code for `bun` itself (`-e` is build's external, a pattern): none of them is a code word
       while (q < rest.length) {
         const w = rest[q]!;
-        if (!w.t.startsWith("-")) {
+        // A lone `-` or a `--` ends a shell's options: the next word is the script, whatever it looks like (`ksh - -oo "$x"` runs the file -oo).
+        if (SHELL_RUNNER.test(name) && (w.t === "-" || w.t === "--")) {
+          q++;
+          // A script file named like an option (`bash - -x "$x"` runs the file -x) is not read as the script: the line holds, as it did when the word read as an option.
+          if (rest[q] !== undefined && /^[-+]/.test(rest[q]!.t)) widen(true);
+          break;
+        }
+        // A shell's + group (`+x`, `+cO`) is an option word as well: it must not be read as the script.
+        if (!w.t.startsWith("-") && !(SHELL_RUNNER.test(name) && /^\+[A-Za-z]+$/.test(w.t))) {
           if (!sub && /^(?:deno|bun)$/.test(name) && /^[a-z]+$/.test(w.t) && !w.sub && !w.v) {
             sub = true;
             if (!codeFlag && /^(?:build|test)$/.test(w.t)) ownCmd = w.t; // deno has no code flag in its table, so only bun reads it
@@ -15037,17 +15052,43 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
         }
         const joined = w.t.includes("=");
         const flag = joined ? w.t.slice(0, w.t.indexOf("=")) : w.t;
+        const shellFlags = optNameGroup(name, w.t)?.flags ?? w.t;
+        const isShell = SHELL_RUNNER.test(name);
+        // The words a shell's flag group takes as option names (`-o NAME`, `+o NAME`, `-xo NAME`, `+O NAME`; zsh: only an o that ends the group).
+        const optVals = isShell && !joined && /^[-+][A-Za-z]+$/.test(w.t) ? (optNameGroup(name, w.t)?.values ?? (w.t.match(/[oO]/g) ?? []).length) : 0;
         if (ownCmd && !joined && spec.code.test(w.t)) {
           // The word after build's `-e` and after any of these flags under test is the flag's value; build's `--eval` and `--print` take none, so what follows is read as an operand.
           const takes = w.t === "-e" || ownCmd === "test";
           skippedOwn = true;
           if (!takes) noValue = true;
           q += takes ? 2 : 1;
-        } else if (!joined && spec.code.test(w.t)) {
+        } else if (!joined && (isShell ? shellCodeFlag(name, w.t) : spec.code.test(shellFlags))) {
           // The word after a code flag is the program text, which may read its arguments.
           codeFlag = true;
-          codeWord = rest[q + 1];
-          q += 2;
+          let n = q + 1;
+          if (isShell && w.t.startsWith("+")) {
+            // A +c group's own option names and the option words after it come before the string (`zsh +co pipefail 'body'`, `bash +c -- 'body'`); a -c group is read as it was.
+            n += optVals;
+            while (n < rest.length) {
+              const o = rest[n]!.t;
+              if (o === "--" || o === "-") {
+                n++;
+                break;
+              }
+              if (/^[-+][A-Za-z]+$/.test(o)) n += 1 + (optNameGroup(name, o)?.values ?? (o.match(/[oO]/g) ?? []).length);
+              else if (o === "--rcfile" || o === "--init-file") n += 2;
+              else if (/^--[A-Za-z-]+(?:=.*)?$/.test(o)) n++;
+              else break;
+            }
+            // The option names and option words skipped are still words an expansion can split into a name and a script (`bash +c -o $x s.sh`).
+            for (let x = q + 1; x < Math.min(n, rest.length); x++) if (taints(rest[x]!) || rest[x]!.un.length > 0 || rest[x]!.uq.length > 0) widen(true);
+          }
+          codeWord = rest[n];
+          q = n + 1;
+        } else if (optVals > 0) {
+          // An option name word the scan cannot read, or an unquoted expansion that splits into a script and its flags (`bash -xo $x s.sh`), holds.
+          for (let v = 1; v <= optVals; v++) if (rest[q + v] !== undefined && (taints(rest[q + v]!) || rest[q + v]!.un.length > 0 || rest[q + v]!.uq.length > 0)) widen(true);
+          q += 1 + optVals;
         } else if (spec.value.test(flag)) {
           // A preload or loader names a file the runner loads.
           if (joined ? taints(w) : rest[q + 1] !== undefined && taints(rest[q + 1]!)) widen(true);
@@ -15059,6 +15100,10 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
         }
       }
       const first = rest[q];
+      // ksh93 runs a script word that names no file as a command line (`ksh -opipefail 'node .'` runs node), and mksh and yash are not known to differ: such a word holds, as an unknown script does.
+      if (isShellRunnerKsh(name) && !codeFlag && first !== undefined && !/^[\w.\/@+-]+$/.test(first.t)) {
+        widen(true); // the line it runs is read as a body by dispatchSh (`ksh -oc 'node .'` runs node, which reads the package's main)
+      }
       if (name === "eval" && rest.length > 0) {
         // The words are joined and run as a line.
         if (rest.some(taints) || rest.some((w) => w.v)) widen(true);
@@ -15746,6 +15791,10 @@ function dispatchNode(ctx: Ctx, argv: string[], i: number): void {
 
 // The body it ran, when it read a -c.
 function dispatchSh(ctx: Ctx, argv: string[], i: number): string | undefined {
+  // The shell word is the one before the options: zsh reads the letters after an o as an option's name, so its flag groups end there (`zsh -ocbases s.sh` runs s.sh).
+  const shell = foldedBin(argv[i - 1] ?? "");
+  const flagsOf = (w: string): string => optNameGroup(shell, w)?.flags ?? w;
+  const valuesOf = (w: string): number => optNameGroup(shell, w)?.values ?? (w.match(/[oO]/g) ?? []).length;
   // Options come first. Any option this does not know widens (it may take a value or load a
   // file); the first operand is the script, and arguments after it are the script's own.
   let j = i;
@@ -15757,9 +15806,9 @@ function dispatchSh(ctx: Ctx, argv: string[], i: number): string | undefined {
       break;
     }
     if (!t.startsWith("-") && !t.startsWith("+")) break;
-    if (/^-[A-Za-z]*c[A-Za-z]*$/.test(t)) {
+    if (shellCodeFlag(shell, t)) {
       // The command string is a body: the options after -c that take a name come first, then the string.
-      let n = j + 1 + (t.match(/[oO]/g) ?? []).length;
+      let n = j + 1 + valuesOf(t);
       while (n < argv.length) {
         const o = argv[n]!;
         // `--` and a lone `-` end the options: the string is the word after them (`sh -c - 'body'`).
@@ -15767,7 +15816,7 @@ function dispatchSh(ctx: Ctx, argv: string[], i: number): string | undefined {
           n++;
           break;
         }
-        if (/^[-+][A-Za-z]+$/.test(o)) n += 1 + (o.match(/[oO]/g) ?? []).length;
+        if (/^[-+][A-Za-z]+$/.test(o)) n += 1 + valuesOf(o);
         else if (o === "--rcfile" || o === "--init-file") n += 2;
         else if (/^--[A-Za-z-]+(?:=.*)?$/.test(o)) n++;
         else break;
@@ -15789,10 +15838,10 @@ function dispatchSh(ctx: Ctx, argv: string[], i: number): string | undefined {
       for (let q = n + 1; q < argv.length; q++) if (q > n + 1 || readsZero) noteHookArgCwd(ctx, argv[q]!);
       return body;
     }
-    if (/^[-+][A-Za-z]*s[A-Za-z]*$/.test(t) && t.startsWith("-")) sFlag = true;
+    if (/^[-+][A-Za-z]*s[A-Za-z]*$/.test(flagsOf(t)) && t.startsWith("-")) sFlag = true;
     if (/^[-+][A-Za-z]+$/.test(t)) {
       // -o / +o / -O take an option name.
-      j += (t.match(/[oO]/g) ?? []).length;
+      j += valuesOf(t);
     } else if (t === "--rcfile" || t === "--init-file") {
       if (argv[j + 1]) noteHookArgCwd(ctx, argv[j + 1]!);
       j++;
@@ -15819,7 +15868,12 @@ function dispatchSh(ctx: Ctx, argv: string[], i: number): string | undefined {
   const rel = ctx.cwd && !token.startsWith("/") ? joinDir(ctx.cwd, token) : undefined;
   const key = (rel !== undefined ? findKey(ctx, normalize(rel)) : undefined) ?? findKey(ctx, normalize(token));
   if (!key) {
-    // A script this package does not hold: what it runs is not known.
+    // A script this package does not hold: what it runs is not known. ksh93 (and mksh and yash, not known to differ) runs a word that names no file as a command line.
+    if (isShellRunnerKsh(shell) && !/^[\w.\/@+-]+$/.test(token) && ctx.depth < DEPTH) {
+      ctx.depth++;
+      runBody(ctx, token);
+      ctx.depth--;
+    }
     widenAll(ctx);
     fail(ctx, "unresolved: shell");
     return;
@@ -17118,8 +17172,8 @@ function scriptOperand(bin: string, w: string[]): string | undefined {
       }
       if (t.startsWith("--")) continue;
       if (t.startsWith("-") || t.startsWith("+")) {
-        if (/^-[A-Za-z]*c[A-Za-z]*$/.test(t)) return undefined;
-        if (/[oO]/.test(t)) j += (t.match(/[oO]/g) ?? []).length;
+        if (shellCodeFlag(bin, t)) return undefined;
+        if (/[oO]/.test(t)) j += optNameGroup(bin, t)?.values ?? (t.match(/[oO]/g) ?? []).length;
         continue;
       }
       return t;
@@ -17179,10 +17233,11 @@ function readsStdin(bin: string, w: string[]): boolean {
     }
     if (t.startsWith("--")) continue;
     if (t.startsWith("-") || t.startsWith("+")) {
-      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(t)) return false;
-      if (/^-[A-Za-z]*s[A-Za-z]*$/.test(t)) sFlag = true;
-      // -o / +o / -O take an option name, anywhere in the cluster.
-      if (/[oO]/.test(t)) j += (t.match(/[oO]/g) ?? []).length;
+      // Only a -c group ends the stdin reading here: `dash +c -s` runs the string and then reads stdin too.
+      if (/^-[A-Za-z]*c[A-Za-z]*$/.test(optNameGroup(bin, t)?.flags ?? t)) return false;
+      if (/^-[A-Za-z]*s[A-Za-z]*$/.test(optNameGroup(bin, t)?.flags ?? t)) sFlag = true;
+      // -o / +o / -O take an option name, anywhere in the cluster (zsh: only an o that ends the group, optNameGroup).
+      if (/[oO]/.test(t)) j += optNameGroup(bin, t)?.values ?? (t.match(/[oO]/g) ?? []).length;
       continue;
     }
     return sFlag || STDIN_PATH.test(t);
