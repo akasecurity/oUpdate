@@ -154,7 +154,9 @@ export interface ExtensionAdapter<I extends ExtItem, C = undefined> {
 }
 
 /** Free text for a summary part: one line, no "; " (the part separator), at most 160 characters. */
-export const partText = (s: string) => s.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ").replace(/;/g, ",").replace(/\s+/g, " ").trim().slice(0, 160);
+export const partText = (s: string) => s.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ").replace(/;/g, ",").replace(/\s+/g, " ").trim().slice(0, 160).replace(/[\ud800-\udbff]$/, "").trimEnd();
+/** A version for a part or a log line: kept whole when it holds only the characters of a version (the waive command takes it as written), else encoded as free text with no space or parenthesis, so the digest reads it back as one word. */
+export const verText = (v: string): string => (/^[A-Za-z0-9@+._-]+$/.test(v) ? v : partText(v).replace(/[\s()]/g, "_") || "_");
 export const rcText = (rc: number | string) => (typeof rc === "number" ? `rc=${rc}` : rc);
 
 const enc = new TextEncoder();
@@ -461,7 +463,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
       }
       const name = `${label}:${p.id}`;
       res.seen.push({ kind: adapter.kind, name, from: p.version, to: latest.version });
-      const upgrade = `${p.version} -> ${latest.version}`;
+      const upgrade = `${verText(p.version)} -> ${verText(latest.version)}`;
       if (env.dryRun || !o.review || env.stopping()) {
         tail.push(`${p.id} ${upgrade} behind${env.dryRun ? " (dry run)" : !o.review ? " (report only)" : " (oupdate is stopping)"}`);
         continue;
@@ -481,7 +483,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
 
   /** Updates one plugin; the new version, or undefined when it was held or failed (its part already pushed). */
   async function applyOne(dir: string, label: string, p: I, latest: Exclude<ExtLatest, { kind: "unknown" }>, own: boolean, tail: string[], fail: (token: string, text: string) => void): Promise<string | undefined> {
-    const upgrade = `${p.version} -> ${latest.version}`;
+    const upgrade = `${verText(p.version)} -> ${verText(latest.version)}`;
     let reviewed: string | undefined; // the candidate tree hash the update must land
     let oldHash: string | undefined; // the installed tree before the update, when it could be read
     let stage: string | undefined;
@@ -495,7 +497,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
           stage = base;
           const st = await adapter.stageNpm!(dir, p, latest, stage, { run });
           if ("why" in st) {
-            fail(p.id, `${p.id} FAILED (could not stage ${latest.version}: ${st.why})`);
+            fail(p.id, `${p.id} FAILED (could not stage ${verText(latest.version)}: ${st.why})`);
             return undefined;
           }
           cand = st.dir;
@@ -504,7 +506,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
           stage = base;
           const why = await fetchCommit(run, stage, latest);
           if (why) {
-            fail(p.id, `${p.id} FAILED (could not stage ${latest.version}: ${why})`);
+            fail(p.id, `${p.id} FAILED (could not stage ${verText(latest.version)}: ${why})`);
             return undefined;
           }
           cand = latest.path ? join(stage, latest.path) : stage;
@@ -531,7 +533,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
         const ok = await decide(label, p, latest.version, upgrade, hash, old, now.files);
         if (!ok.approved) {
           res.held.push(`${label}:${p.id}`);
-          log(`${label}: ${p.id} held: ${ok.reason}; to take it: oupdate waive add --state-dir ${env.stateDir} --eco ${adapter.eco} --name ${p.id} --version ${latest.version} --sha256 ${hash} --reason <why> --who <you>`);
+          log(`${label}: ${p.id} held: ${partText(ok.reason ?? "review FLAG")}; to take it: oupdate waive add --state-dir ${env.stateDir} --eco ${adapter.eco} --name ${p.id} --version ${verText(latest.version)} --sha256 ${hash} --reason <why> --who <you>`);
           tail.push(`${p.id} ${upgrade} held (${partText(ok.reason ?? "review FLAG")}) waive sha256 ${hash}`);
           return undefined;
         }
@@ -542,7 +544,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
             fail(p.id, `${p.id} FAILED (${c.why})`);
             return undefined;
           }
-          tail.push(`${p.id} ${p.version} -> ${latest.version} updated`);
+          tail.push(`${p.id} ${verText(p.version)} -> ${verText(latest.version)} updated`);
           return latest.version;
         }
       }
@@ -601,7 +603,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
           const why = `${u.rc !== 0 ? `update ${rcText(u.rc)}, ` : ""}${got ? `installed files differ from the reviewed candidate (sha256 ${got})` : `installed copy not readable: ${partText((landed as { why: string }).why)}`}`;
           const back = await rollBack(dir, p, prevText!, after ? treeOf(after) : undefined, oldHash, snapshot, alsoPrev, alsoAbsent);
           fail(p.id, `${p.id} FAILED (${why}, ${back})`);
-          log(`${label}: ${p.id} ${after?.version ?? p.version}: ${why}; reviewed sha256 ${reviewed}; ${back}`);
+          log(`${label}: ${p.id} ${verText(after?.version ?? p.version)}: ${why}; reviewed sha256 ${reviewed}; ${back}`);
           if (adapter.rememberMismatch) {
             // The same candidate is held on the next run, not installed (and its scripts run) again; a new registry version is a new candidate.
             const at = verdicts.findIndex((v) => v.id === p.id && v.sha256 === reviewed);
@@ -616,10 +618,10 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
         }
       }
       if (u.rc !== 0 || !after || after.version === p.version) {
-        fail(p.id, `${p.id} FAILED (update ${u.rc !== 0 ? rcText(u.rc) : `left ${p.version}`})`);
+        fail(p.id, `${p.id} FAILED (update ${u.rc !== 0 ? rcText(u.rc) : `left ${verText(p.version)}`})`);
         return undefined;
       }
-      tail.push(`${p.id} ${p.version} -> ${after.version} updated`);
+      tail.push(`${p.id} ${verText(p.version)} -> ${verText(after.version)} updated`);
       return after.version;
     } finally {
       if (stage) {
@@ -664,18 +666,18 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
     const sameDir = newPath === treeOf(p) || (!!rNew && rNew === rOld);
     if (newPath && !sameDir) {
       if (await adapter.removable(dir, p, newPath)) await run(["rm", "-rf", "--", newPath]);
-      else log(`${p.id}: the new copy ${newPath} is not ${adapter.cacheLayout}: left in place, no longer installed`);
+      else log(`${p.id}: the new copy ${partText(newPath)} is not ${adapter.cacheLayout}: left in place, no longer installed`);
     }
     const isOld = async () => {
       const t = await env.readTree(treeOf(p), "installed");
       return !!oldHash && t.ok && treeHash(t.files) === oldHash;
     };
-    if (await isOld()) return `rolled back to ${p.version}`;
+    if (await isOld()) return `rolled back to ${verText(p.version)}`;
     // The old dir changed (overwritten in place, or touched): copied back from the snapshot when it is a removable cache dir.
     if (snapshot && (await adapter.removable(dir, p, treeOf(p)))) {
       await run(["rm", "-rf", "--", treeOf(p)]);
       const c = await run(["cp", "-Rp", "--", snapshot, treeOf(p)]);
-      if (c.rc === 0 && (await isOld())) return `rolled back to ${p.version}`;
+      if (c.rc === 0 && (await isOld())) return `rolled back to ${verText(p.version)}`;
     }
     return await uninstall(dir, p);
   }
@@ -690,22 +692,22 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
   async function decide(label: string, p: I, to: string, upgrade: string, hash: string, old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): Promise<{ approved: boolean; reason?: string }> {
     const w = findWaiver(waivers, { eco: adapter.eco, name: p.id, version: to, sha256: hash });
     if (w) {
-      log(`${label}: ${p.id} ${to}: waived by ${partText(w.who)} (${partText(w.reason)})`);
+      log(`${label}: ${p.id} ${verText(to)}: waived by ${partText(w.who)} (${partText(w.reason)})`);
       return { approved: true };
     }
     // A link out of the plugin points at files no review sees: held before any review, and not stored (it is no reviewer's verdict).
     const out = [...now.keys()].find((path) => linkEscapes(now, path));
-    if (out) return { approved: false, reason: `symlink ${out} points outside the ${adapter.word}` };
+    if (out) return { approved: false, reason: `symlink ${partText(out)} points outside the ${adapter.word}` };
     const hold = adapter.screenCandidate?.(old, now);
     if (hold) return { approved: false, reason: hold };
     const stored = verdicts.find((v) => v.id === p.id && v.sha256 === hash);
     if (stored) {
-      log(`${label}: ${p.id} ${to}: ${stored.verdict} stored ${stored.at.slice(0, 10)} for sha256 ${hash}`);
+      log(`${label}: ${p.id} ${verText(to)}: ${stored.verdict} stored ${stored.at.slice(0, 10)} for sha256 ${hash}`);
       return stored.verdict === "APPROVE" ? { approved: true } : { approved: false, reason: stored.reason ?? "review FLAG" };
     }
     const diff = treeDiff(old, now, adapter.word);
     if (!diff) {
-      log(`${label}: ${p.id} ${to}: no file changes`);
+      log(`${label}: ${p.id} ${verText(to)}: no file changes`);
       return { approved: true };
     }
     const r = await env.review({ id: p.id, upgrade, ...adapter.reviewText(p.id, label, upgrade), diff });

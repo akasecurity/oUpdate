@@ -95,25 +95,25 @@ export function installHookHold(old: Map<string, TreeEntry>, now: Map<string, Tr
     // npm runs node-gyp rebuild for a package with a binding.gyp and no install script of its own.
     if (e.kind === "file" && path.endsWith("binding.gyp") && (path === "binding.gyp" || path.endsWith("/binding.gyp")) && now.get(`${path.slice(0, -"binding.gyp".length)}package.json`)?.kind === "file" && MANIFEST.test(`${path.slice(0, -"binding.gyp".length)}package.json`)) {
       const g = old.get(path);
-      if (!(g?.kind === "file" && dec.decode(g.bytes) === dec.decode(e.bytes))) return `new or changed binding.gyp: ${path} (npm runs node-gyp rebuild)`;
+      if (!(g?.kind === "file" && dec.decode(g.bytes) === dec.decode(e.bytes))) return `new or changed binding.gyp: ${partText(path)} (npm runs node-gyp rebuild)`;
     }
     if (e.kind !== "file" || !MANIFEST.test(path)) continue;
     const was = old.get(path);
     if (was?.kind === "file" && dec.decode(was.bytes) === dec.decode(e.bytes)) continue;
     // A new or changed manifest next to a binding.gyp: npm runs node-gyp rebuild, and the gyp actions can run this version's changed files.
-    if (now.get(`${path.slice(0, -"package.json".length)}binding.gyp`)?.kind === "file") return `new or changed package.json next to a binding.gyp: ${path} (npm runs node-gyp rebuild)`;
+    if (now.get(`${path.slice(0, -"package.json".length)}binding.gyp`)?.kind === "file") return `new or changed package.json next to a binding.gyp: ${partText(path)} (npm runs node-gyp rebuild)`;
     let scripts: unknown;
     try {
       const m = JSON.parse(dec.decode(e.bytes));
-      if (m?.gypfile === true) return `new or changed gypfile: ${path} (npm runs node-gyp rebuild)`;
+      if (m?.gypfile === true) return `new or changed gypfile: ${partText(path)} (npm runs node-gyp rebuild)`;
       scripts = m?.scripts;
     } catch {
-      return `${path} is not readable`;
+      return `${partText(path)} is not readable`;
     }
     if (!scripts || typeof scripts !== "object") continue;
     for (const k of hooks) {
       const body = (scripts as Record<string, unknown>)[k];
-      if (typeof body === "string") return `new or changed install script: ${path} ${k}: ${partText(body)}`; // a part of a digest row: no "; ", no newline
+      if (typeof body === "string") return `new or changed install script: ${partText(path)} ${k}: ${partText(body)}`; // a part of a digest row: no "; ", no newline
     }
   }
   return undefined;
@@ -135,11 +135,11 @@ export function originHold(now: Map<string, TreeEntry>, registry: string): strin
   for (const key of Object.keys(packages).sort()) {
     if (key === "") continue;
     const v = packages[key] ?? {};
-    if (v.link) return `${key} is a link, not a registry package`;
+    if (v.link) return `${partText(key)} is a link, not a registry package`;
     // A copy bundled inside a registry package's own node_modules ships in that package's tarball (its files are in the reviewed tree): npm records no source for it.
     if (typeof v.resolved !== "string" && v.inBundle === true && BUNDLED_KEY.test(key)) continue;
-    if (typeof v.resolved !== "string") return `${key} has no resolved source`;
-    if (!fromRegistry(v.resolved, registry)) return `${key} resolved from ${partText(v.resolved)}, not the registry`;
+    if (typeof v.resolved !== "string") return `${partText(key)} has no resolved source`;
+    if (!fromRegistry(v.resolved, registry)) return `${partText(key)} resolved from ${partText(v.resolved)}, not the registry`;
   }
   return undefined;
 }
