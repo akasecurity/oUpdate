@@ -259,8 +259,8 @@ describe("zsh's option names in the unpiped dispatch (dispatchSh)", () => {
     expect(ran(line).moved).toBe(true);
     expect(ran(line).same).toBe(false);
   });
-  // Controls: a line with no code in it, a missing script file name and a script file stay as before.
-  test.each([`ksh -oc 'echo hi' | cat`, `ksh -opipefail missing.sh`])("control: %s", (line) => {
+  // Control: a line with no code in it stays as before (a script file name the package lacks holds every lane, in the last block).
+  test.each([`ksh -oc 'echo hi' | cat`])("control: %s", (line) => {
     expect(ran(line).moved).toBe(false);
   });
   // Fails on: the readers kept on the raw group (readsStdin -s, scriptOperand code and name counts, flagBody -s for ksh -O): a changed .js holds these lines.
@@ -288,5 +288,169 @@ describe("zsh's option names in the unpiped dispatch (dispatchSh)", () => {
   // Controls: a -s from stdin and a body with no script stay released, as for the other shells.
   test.each([`zsh -ocbases -s`, `zsh -ocshnullglob -c 'echo hi'`, `bash -ocbases s.sh`])("control: %s stays released", (line) => {
     expect(ran(line)).toEqual({ moved: false, same: false });
+  });
+});
+
+describe("a shell line that runs a script file through an option-name group holds every lane", () => {
+  const base = { "x.js": "console.log(1)\n", "y.js": "console.log(1)\n", "s.sh": "node .\n", "sub/z.js": "1", "README.md": "a" };
+  const lane = (hook: string, o2: Record<string, string>, n2: Record<string, string>, m: [string, string]): boolean => {
+    const pj = (v: string, main: string): string => JSON.stringify({ name: "p", version: v, main, scripts: { postinstall: hook } });
+    return prepass("npm", files({ "package.json": pj("1.0.0", m[0]), ...o2 }), files({ "package.json": pj("1.0.1", m[1]), ...n2 })).hard.some((x) => x.kind === "install-script");
+  };
+  // moved main, changed script, changed .js file, changed README: the four lanes the sweep tells apart.
+  const lanes = (hook: string): boolean[] => [
+    lane(hook, base, base, ["x.js", "y.js"]),
+    lane(hook, base, { ...base, "s.sh": "node y.js\n" }, ["x.js", "x.js"]),
+    lane(hook, base, { ...base, "sub/z.js": "changed()" }, ["x.js", "x.js"]),
+    lane(hook, base, { ...base, "README.md": "b" }, ["x.js", "x.js"]),
+  ];
+  // Fails on: dispatchSh reading a group's option names without keeping every lane held for the script file the line runs: `-ocbases` (zsh reads cbases as the option's name)
+  // ran s.sh and released the .js lane, and ksh's `-xoc nope.sh` (a file the package does not hold) and zsh's `-xocshnullglob nope.sh` released the README lane.
+  test.each([
+    `/bin/zsh -ocbases -o pipefail s.sh`,
+    `zsh -ocbases s.sh`,
+    `zsh -ocbases -o pipefail s.sh | cat`,
+    `env A=1 /bin/zsh -ocbases -o pipefail s.sh`,
+    `ksh -xoc nope.sh > o`,
+    `ksh -xoc nope.sh`,
+    `ksh -oc nope.sh`,
+    `mksh -xoc nope.sh > o`,
+    `zsh -o cbases -xocshnullglob nope.sh | cat`,
+    `zsh -xocshnullglob nope.sh`,
+    // `command -p` in front: the flag is not the command word, so the shell reads its own options.
+    `command -p zsh -oerrexit s.sh x.js | cat`,
+    `command -p zsh -oerrexit s.sh x.js`,
+    `command -p zsh -ocbases s.sh | cat`,
+    `command -p ksh -xocbases s.sh`,
+    `command -p ksh -oc nope.sh`,
+    // The flags and repeats of `command`, and a brace group around it.
+    `command -- zsh -O s.sh`,
+    `command -p -- zsh -O s.sh`,
+    `command -p -p zsh -O s.sh`,
+    `command -p command zsh -O s.sh`,
+    `{ command zsh -O s.sh; }`,
+    `{ command -p zsh -xO s.sh; }`,
+    `command -p -- ksh -xoc -x s.sh > o`,
+    // A script the package does not hold (or one named by an unknown word) may run the package: the main lane holds too.
+    `zsh -xO c s.sh`,
+    `zsh +xxocbases c s.sh`,
+    `ksh -xoc nope.sh a b`,
+    `ksh -opipefail missing.sh`,
+    // ksh does not take a word that starts with a dash as the option's name: `-xoc` is read as a group and s.sh runs.
+    `ksh -o -xoc s.sh | cat`,
+    `ksh -o -xoc s.sh`,
+    `ksh +o -xoc s.sh`,
+    `ksh -xo +xoc s.sh | cat`,
+    `command -p ksh -o -xoc s.sh | cat`,
+    // ksh93 takes the word after -o as the name unless it starts with a dash, and a code flag or -s after it may be a file's name: every lane holds.
+    `command -p ksh -o -- -s -c 'node .'`,
+    `ksh -o -- -s -c 'node .'`,
+    `command -p ksh -vo -- -s +xoc -c 'node .'`,
+    // A lone `-` ends the options, and a word after it is a file even when it looks like an option or a code flag.
+    `zsh -oxtrace - -s`,
+    `zsh -ocbases - -xoc`,
+    `ksh -oc - -xoc`,
+    `ksh -o -- -xoc`,
+    `/bin/zsh -oxtrace - -s 'node .'`,
+    `ksh -onoglob -x - -s s.sh`,
+    `sh - s.sh`,
+    // ksh93 runs a file when the word names one: a path or a word with a trailing space is no command line.
+    `ksh -xoc ~/x.sh`,
+    `ksh -xoc '/tmp/x y.sh'`,
+    `ksh -xoc 's.sh '`,
+    `zsh -ocbases '/tmp/x y.sh'`,
+    // A word after the shell's options that names no file but resolves to a package file (`x` to x.js), a file named like an option after `--`, and `command` before a wrapper.
+    `zsh +O x s.sh`,
+    `zsh +O x s.sh | cat`,
+    `ksh -- -oc 'node .' | cat`,
+    `ksh -- -xoc 'node .'`,
+    `command -p -- sudo /bin/zsh -O extglob s.sh`,
+    `command -p -- exec -a x /bin/ksh -oxtrace s.sh`,
+    // ksh's `-o --` then a lone `-`: the file named `-` runs. A wrapper the reading does not step through, with a shell behind it.
+    `echo x | ksh -o -- -`,
+    `chroot / zsh +O x s.sh | cat`,
+    `watch zsh +O x s.sh | cat`,
+    `command -p flock f zsh -O extglob s.sh > o`,
+    `chroot / ksh -opipefail cbases s.sh > o`,
+    `echo x | command -p caffeinate /bin/zsh -xO cbases s.sh`,
+    `xargs /bin/zsh -ocbases s.sh`,
+    `{ watch /bin/zsh -xo cbases +O x s.sh; } | cat`,
+    `watch -n 1 /bin/zsh -o pipefail +O x s.sh | cat`,
+    `ksh -opipefail missing.sh | cat`,
+  ])("%s holds all four lanes", (line) => {
+    expect(lanes(line)).toEqual([true, true, true, true]);
+  });
+});
+
+describe("pinned lanes of the lines the follow-up's mutants changed", () => {
+  const base = { "x.js": "console.log(1)\n", "y.js": "console.log(1)\n", "s.sh": "node .\n", "sub/z.js": "1", "README.md": "a" };
+  const lane = (hook: string, o2: Record<string, string>, n2: Record<string, string>, m: [string, string]): boolean => {
+    const pj = (v: string, main: string): string => JSON.stringify({ name: "p", version: v, main, scripts: { postinstall: hook } });
+    return prepass("npm", files({ "package.json": pj("1.0.0", m[0]), ...o2 }), files({ "package.json": pj("1.0.1", m[1]), ...n2 })).hard.some((x) => x.kind === "install-script");
+  };
+  const lanes = (hook: string): boolean[] => [
+    lane(hook, base, base, ["x.js", "y.js"]),
+    lane(hook, base, { ...base, "s.sh": "node y.js\n" }, ["x.js", "x.js"]),
+    lane(hook, base, { ...base, "sub/z.js": "changed()" }, ["x.js", "x.js"]),
+    lane(hook, base, { ...base, "README.md": "b" }, ["x.js", "x.js"]),
+  ];
+  // moved main, changed script, changed .js file, changed README. Each row is a line a mutant of the shell dispatch read differently (the mutant's lanes differ from these):
+  // a stage's renamed group or ksh ambiguity, the ksh operand rule, `command` flags and repeats and a brace group in front, a wrapper behind `command`, and a code word that stays narrowed.
+  test.each<[string, boolean[]]>([
+    [`echo "$x" | zsh -O extglob s.sh a b`, [true, true, true, true]],
+    [`echo "$x" | zsh -oshnullglob s.sh`, [true, true, true, true]],
+    [`echo "$x" | ksh -ochaselinks s.sh`, [true, true, true, true]],
+    [`echo "$x" | mksh -ocbases s.sh`, [true, true, true, true]],
+    [`echo "$x" | /bin/zsh -ocbases -o pipefail s.sh a b`, [true, true, true, true]],
+    [`env A=1 ksh -o -c 'npm run a'`, [true, true, true, true]],
+    [`command -p bash -xocbases s.sh | cat`, [false, true, true, true]],
+    [`command -p bash +oerrexit "s.sh"`, [false, true, true, false]],
+    [`command -p bash -ocbases -- "s.sh"`, [false, true, true, false]],
+    [`ksh -s -o -x`, [true, true, true, true]],
+    [`ksh -so -x | cat`, [true, true, true, true]],
+    [`ksh -s -o -- x`, [true, true, true, true]],
+    [`echo $x | ksh -o -x s.sh`, [true, true, true, true]],
+    [`echo $x | ksh -o +x s.sh`, [true, true, true, true]],
+    [`ksh -xo -o pipefail 'node .'`, [true, true, true, true]],
+    [`ksh -xo -ochaselinks -c - 'npm run a'`, [true, true, true, true]],
+    [`ksh -xo -ocbases -o pipefail`, [true, true, true, true]],
+    [`ksh -xo +x -c 'node .'`, [true, true, true, true]],
+    [`ksh -xo +ocbases -c -- 'npm run a'`, [true, true, true, true]],
+    [`command -- sh s.sh`, [true, true, false, false]],
+    [`command -p -- sh s.sh`, [true, true, false, false]],
+    [`command -p command sh s.sh`, [true, true, false, false]],
+    [`{ command -p sh s.sh; }`, [true, true, false, false]],
+    [`command -p sudo zsh -c 'node .'`, [true, true, true, true]],
+    [`command -p sudo sh -c 'node .'`, [true, true, true, true]],
+    [`command -p -- env zsh -c 'node .'`, [true, true, true, true]],
+    [`command -p sudo env sh s.sh`, [true, true, true, true]],
+    [`command -p sudo npm run a`, [false, true, true, false]],
+    [`command -p env FOO=1 node .`, [false, true, true, false]],
+    [`command -p time node .`, [false, true, true, false]],
+    [`command -p exec node .`, [false, true, true, false]],
+    [`command -p sudo true`, [false, true, true, false]],
+    [`command -p node .`, [false, true, true, false]],
+    [`echo "$x" | /bin/zsh -Ocochaselinks -c 'node .'`, [true, true, true, false]],
+    [`echo "$x" | env zsh -cO -c -- 'npm run a'`, [true, false, false, false]],
+    [`ksh -xo -c -- 'npm run a' | cat`, [false, true, true, false]],
+    [`mksh -o -c 'npm run a' > o`, [false, true, true, false]],
+    [`ksh -ocbases -o cbases 'node .'`, [true, true, true, false]],
+    [`ksh -ocbases -xo -c 'node .'`, [true, true, true, false]],
+    [`ksh -ocbases - 'echo hi'`, [false, true, true, false]],
+  ])("%s keeps its lanes", (line, want) => {
+    expect(lanes(line)).toEqual(want);
+  });
+});
+
+describe("a stage that runs a script file through a renamed group also reads the package's main", () => {
+  // The held files of a changed script, with a main the line never names: a piped stage held by its renamed group reads the files the main reaches too, as the unpiped dispatch does.
+  const heldFiles = (hook: string): string[] => {
+    const b = { "x.js": "console.log(1)\n", "y.js": "console.log(1)\n", "s.sh": "node .\n" };
+    const pj = (v: string): string => JSON.stringify({ name: "p", version: v, main: "x.js", scripts: { postinstall: hook, a: "node ." } });
+    return prepass("npm", files({ "package.json": pj("1.0.0"), ...b }), files({ "package.json": pj("1.0.1"), ...b, "s.sh": "node y.js\n" })).hard.map((x) => x.detail ?? "").sort();
+  };
+  // Fails on: the stage reader's stageMain flag (set at its hold, read by the three callers): without it the stage held its files but never the main's.
+  test.each([`echo "$x" | zsh -oshnullglob s.sh`, `echo "$x" | ksh -ochaselinks s.sh`, `echo "$x" | mksh -ocbases s.sh`, `echo "$x" | /bin/zsh -ocbases -o pipefail s.sh a b`])("%s", (line) => {
+    expect(heldFiles(line)).toEqual(["file s.sh", "file y.js"]);
   });
 });

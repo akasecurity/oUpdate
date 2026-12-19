@@ -14769,6 +14769,8 @@ type Hazard = { hit: boolean; inert: boolean; tainted: Set<string>; hot: Set<str
 // The standard bin directories of a host: a launcher named by a path in one of them is the system's. Any other path word (a relative one, a package's, /opt/x/) is a file of the package.
 const STD_BIN = /^\/(?:s?bin|usr\/(?:local\/)?s?bin|opt\/homebrew\/s?bin)\/[^/]+$/;
 const SYSTEM_RUNNER = /^(?:sh|bash|dash|zsh|ksh|ash|csh|tcsh|fish|node|nodejs|bun|deno|python[0-9.]*|py|perl|ruby|php|lua|env|xargs|busybox|find|awk|gawk|nawk|sed|make|gmake|npm|npx|pnpm|yarn|bunx|corepack|timeout|nohup|nice|sudo|time|exec|command|eval|source|script|expect|osascript|ssh|su|git|tar|zip|unzip|cpio|rsync|curl|wget)$/;
+// Set by stageHazard when a script file run through a renamed option group needs every lane held (the main lane too).
+let stageMain = false;
 function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOnly = false, carry?: HotLookup, parsed?: StageFeed): Hazard {
   const { stages, feed, fed, fedUnres, grouped, bodies, unsure } = parsed ?? shellStages(line);
   const tainted = new Set<string>(); // this line's own; the enclosing lines' are read through `inherited`, not copied
@@ -15026,6 +15028,8 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
       const spec = runnerFlags(name);
       let q = 0;
       let codeFlag = false;
+      let renamedGroup = false;
+      let ambig = false;
       let codeWord: StageWord | undefined;
       let sub = false; // deno and bun take a subcommand (`deno run -A file`) before the script
       let skippedOwn = false; // a flag of bun build/test was skipped with its value: main held a substitution anywhere after it (it read the flag as a code flag), and so does this
@@ -15056,6 +15060,10 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
         const isShell = SHELL_RUNNER.test(name);
         // The words a shell's flag group takes as option names (`-o NAME`, `+o NAME`, `-xo NAME`, `+O NAME`; zsh: only an o that ends the group).
         const optVals = isShell && !joined && /^[-+][A-Za-z]+$/.test(w.t) ? (optNameGroup(name, w.t)?.values ?? (w.t.match(/[oO]/g) ?? []).length) : 0;
+        if (isShell && !joined) {
+          const og = optNameGroup(name, w.t);
+          if (og && (og.flags !== w.t || og.values !== (w.t.match(/[oO]/g) ?? []).length)) renamedGroup = true;
+        }
         if (ownCmd && !joined && spec.code.test(w.t)) {
           // The word after build's `-e` and after any of these flags under test is the flag's value; build's `--eval` and `--print` take none, so what follows is read as an operand.
           const takes = w.t === "-e" || ownCmd === "test";
@@ -15087,6 +15095,7 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
           q = n + 1;
         } else if (optVals > 0) {
           // An option name word the scan cannot read, or an unquoted expansion that splits into a script and its flags (`bash -xo $x s.sh`), holds.
+          if (isShellRunnerKsh(name)) for (let v = 1; v <= optVals; v++) if (/^[-+]/.test(rest[q + v]?.t ?? "")) renamedGroup = ambig = true;
           for (let v = 1; v <= optVals; v++) if (rest[q + v] !== undefined && (taints(rest[q + v]!) || rest[q + v]!.un.length > 0 || rest[q + v]!.uq.length > 0)) widen(true);
           q += 1 + optVals;
         } else if (spec.value.test(flag)) {
@@ -15100,6 +15109,11 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
         }
       }
       const first = rest[q];
+      // A group whose option names are read differently from the old count, and a script file the stage runs: every lane stays held (dispatchSh does the same for an unpiped line).
+      if (ambig || (renamedGroup && !codeFlag && first !== undefined)) {
+        stageMain = true; // the caller reads the package's own main too, as dispatchSh does
+        widen(true);
+      }
       // ksh93 runs a script word that names no file as a command line (`ksh -opipefail 'node .'` runs node), and mksh and yash are not known to differ: such a word holds, as an unknown script does.
       if (isShellRunnerKsh(name) && !codeFlag && first !== undefined && !/^[\w.\/@+-]+$/.test(first.t)) {
         widen(true); // the line it runs is read as a body by dispatchSh (`ksh -oc 'node .'` runs node, which reads the package's main)
@@ -15167,7 +15181,9 @@ function unreadableUnresolved(ctx: Ctx, loose: string, orig: string, carry?: Hot
     }
     return;
   }
+  stageMain = false;
   const r = stageHazard(orig, 0, undefined, false, carry);
+  if (r.hit && stageMain) holdAll(ctx);
   if (!r.hit) {
     // The code a node -e, -p or --eval runs is unknown when it holds an expansion: the stage holds the package, as the same stage with no pipe after it does.
     // The same for a node -e inside the body of a shell's -c or of a substitution (read from the text as written, where a substitution is still a body).
@@ -15199,7 +15215,9 @@ function substBodiesHazard(ctx: Ctx, orig: string, carry?: HotLookup): void {
   let hit = unsure;
   let inert = unsure;
   for (const b of bodies) {
+    stageMain = false;
     const r = stageHazard(b, 1, undefined, false, carry);
+    if (r.hit && stageMain) holdAll(ctx);
     if (r.hit) {
       hit = true;
       inert ||= r.inert;
@@ -15248,7 +15266,9 @@ function heredocHazardAt(ctx: Ctx, text: string): void {
   // The same body twice reads the same: each distinct one once.
   const bs = [...new Set(all)];
   for (const b of bs) {
+    stageMain = false;
     const r = stageHazard(b, 1);
+    if (r.hit && stageMain) holdAll(ctx);
     if (r.hit) {
       hit = true;
       inert ||= r.inert;
@@ -15790,6 +15810,38 @@ function dispatchNode(ctx: Ctx, argv: string[], i: number): void {
 }
 
 // The body it ran, when it read a -c.
+// Every lane holds: the line may run a file of the package (a script file reads anything), so a widen with the inert files and the package's own main are read.
+function holdAll(ctx: Ctx): void {
+  ctx.widenInert = true;
+  if (ctx.depth < DEPTH) {
+    ctx.depth++;
+    runBody(ctx, "node .");
+    ctx.depth--;
+  }
+  widenAll(ctx);
+}
+
+// A shell word at or after `from` followed by a flag group whose option names are read differently from the old count (or a ksh `-o` followed by a word that starts with a dash).
+function renamedShellOperand(argv: string[], from: number): boolean {
+  // A shell name read again later scans a smaller range than its first word did, so each name is scanned once (a long chain of shell words stays linear).
+  const scanned = new Set<string>();
+  for (let m = from; m < argv.length; m++) {
+    const shell = foldedBin(argv[m]!);
+    if (!SHELL_RE.test(shell) || scanned.has(shell)) continue;
+    scanned.add(shell);
+    // Every later word: the value of an option group (`-o pipefail`) is not a flag, and a renamed group may follow it.
+    for (let q = m + 1; q < argv.length; q++) {
+      const t = argv[q]!;
+      if (!/^[-+][A-Za-z]+$/.test(t)) continue;
+      const g = optNameGroup(shell, t);
+      if (!g) continue;
+      if (g.flags !== t || g.values !== (t.match(/[oO]/g) ?? []).length) return true;
+      if (isShellRunnerKsh(shell) && g.values > 0 && /^[-+]/.test(argv[q + 1] ?? "")) return true;
+    }
+  }
+  return false;
+}
+
 function dispatchSh(ctx: Ctx, argv: string[], i: number): string | undefined {
   // The shell word is the one before the options: zsh reads the letters after an o as an option's name, so its flag groups end there (`zsh -ocbases s.sh` runs s.sh).
   const shell = foldedBin(argv[i - 1] ?? "");
@@ -15799,13 +15851,22 @@ function dispatchSh(ctx: Ctx, argv: string[], i: number): string | undefined {
   // file); the first operand is the script, and arguments after it are the script's own.
   let j = i;
   let sFlag = false;
+  // A group whose option names are read differently from the old count (`zsh -ocbases s.sh`): a script this line runs as a file keeps every lane held.
+  let renamed = false;
+  // ksh may read a word after -o as the name or as the next group: the words after it are read both ways, so every lane holds whatever they turn out to be.
+  let ambiguous = false;
   for (; j < argv.length; j++) {
     const t = argv[j]!;
-    if (t === "--") {
+    if (t === "--" || t === "-") {
+      // A lone `-` ends the options as `--` does; main read it as an unknown option and widened, so a script file after it holds every lane.
+      if (t === "-") renamed = true;
+      // A file after the end of the options that is named like an option (`ksh -- -oc 'node .'` runs the file -oc).
+      if (/^[-+]/.test(argv[j + 1] ?? "")) renamed = true;
       j++;
       break;
     }
     if (!t.startsWith("-") && !t.startsWith("+")) break;
+    if (ambiguous) holdAll(ctx);
     if (shellCodeFlag(shell, t)) {
       // The command string is a body: the options after -c that take a name come first, then the string.
       let n = j + 1 + valuesOf(t);
@@ -15839,8 +15900,12 @@ function dispatchSh(ctx: Ctx, argv: string[], i: number): string | undefined {
       return body;
     }
     if (/^[-+][A-Za-z]*s[A-Za-z]*$/.test(flagsOf(t)) && t.startsWith("-")) sFlag = true;
+    const og = /^[-+][A-Za-z]+$/.test(t) ? optNameGroup(shell, t) : undefined;
+    if (og && (og.flags !== t || og.values !== (t.match(/[oO]/g) ?? []).length)) renamed = true;
     if (/^[-+][A-Za-z]+$/.test(t)) {
-      // -o / +o / -O take an option name.
+      // -o / +o / -O take an option name. ksh does not take a word that starts with a dash as the name (`ksh -o -xoc s.sh` reads -xoc as a group and runs s.sh):
+      // such a line is read both ways, and holds every lane if it runs a script file.
+      if (isShellRunnerKsh(shell)) for (let v = 1; v <= valuesOf(t); v++) if (/^[-+]/.test(argv[j + v] ?? "")) renamed = ambiguous = true;
       j += valuesOf(t);
     } else if (t === "--rcfile" || t === "--init-file") {
       if (argv[j + 1]) noteHookArgCwd(ctx, argv[j + 1]!);
@@ -15850,6 +15915,7 @@ function dispatchSh(ctx: Ctx, argv: string[], i: number): string | undefined {
   }
   // With -s the script comes from stdin and every operand is a positional parameter.
   if (sFlag) {
+    if (ambiguous) holdAll(ctx);
     for (let q = j; q < argv.length; q++) noteHookArgCwd(ctx, argv[q]!);
     fail(ctx, "unresolved: shell");
     return;
@@ -15858,7 +15924,8 @@ function dispatchSh(ctx: Ctx, argv: string[], i: number): string | undefined {
   // The script's own arguments may name files it runs (`node "$1"`): they are read too.
   for (let q = j + 1; q < argv.length; q++) noteHookArgCwd(ctx, argv[q]!);
   if (token === undefined) {
-    // No script: the shell reads stdin.
+    // No script: the shell reads stdin (a ksh `-o --` followed by a lone `-` runs the file named `-`: both readings hold).
+    if (ambiguous) holdAll(ctx);
     fail(ctx, "unresolved: shell");
     return;
   }
@@ -15874,10 +15941,15 @@ function dispatchSh(ctx: Ctx, argv: string[], i: number): string | undefined {
       runBody(ctx, token);
       ctx.depth--;
     }
-    widenAll(ctx);
+    // ksh93's command-line word (`ksh -oc 'echo hi'`) is a code word, read as before.
+    // ksh93 reads a word as a command line only when it is no file: a first word that is not a path, then a space and more (`ksh -oc 'node .'`). A path, a word with a
+    // trailing space or an unknown shape is a file name the package may hold.
+    if (renamed && !(isShellRunnerKsh(shell) && /^[^\/~.\s][^\/~\s]*\s+\S/.test(token))) holdAll(ctx);
+    else widenAll(ctx);
     fail(ctx, "unresolved: shell");
     return;
   }
+  if (renamed) holdAll(ctx);
   if (ctx.ranSh.has(key)) return;
   if (capCount(ctx, "ranSh") >= DEPTH && !readInEither(ctx, "ranSh", key)) {
     fail(ctx, "unresolved: script depth");
@@ -17717,6 +17789,15 @@ function dispatchText(ctx: Ctx, cmd: string): void {
       break;
     } else break;
   }
+  // `command -p zsh -ocbases s.sh`, `command -- zsh ...`, `command -p command zsh ...` and `{ command zsh ...; }` run the shell the same as `zsh ...`: the flags of
+  // `command` are skipped so the shell reads its own options.
+  if (i < argv.length && (/^(?:command|builtin)$/.test(argv[i]!) || (i > 0 && /^(?:command|builtin)$/.test(argv[i - 1]!)))) {
+    let k = i;
+    while (k < argv.length && (/^(?:command|builtin)$/.test(argv[k]!) || /^-p+$|^--$/.test(argv[k]!))) k++;
+    if (k > i && SHELL_RE.test(foldedBin(argv[k] ?? ""))) i = k;
+    // `command -p sudo zsh -O x s.sh`: the wrapper after the flags is not read as the command word here, so a shell behind it holds every lane.
+    else if (k > i && /^(?:sudo|doas|exec|env|nohup|time|nice|timeout|stdbuf|setsid|ionice|chroot|xargs)$/.test(binName(argv[k] ?? "")) && argv.slice(k + 1).some((w) => SHELL_RE.test(foldedBin(w)))) holdAll(ctx);
+  }
   if (i >= argv.length || /^(?:fi|done|esac|\})$/.test(argv[i]!)) return;
   if (argv[i] === "[" || argv[i] === "test") return; // the test builtin runs nothing
   if (/^(?:export|declare|typeset|local|readonly)$/.test(argv[i]!)) {
@@ -17759,6 +17840,9 @@ function dispatchText(ctx: Ctx, cmd: string): void {
   }
   if (argv.some((a) => RUNNERS.has(runnerName(a)))) ctx.sawRunner = true;
   const bin = foldedBin(argv[i]!);
+  // A shell behind a wrapper this reading does not step through (`chroot / zsh +O x s.sh`, `flock f zsh -ocbases s.sh`): a flag group of that shell that is read by its option names
+  // differently from the old count may make it run a script file, so every lane holds.
+  if (!SHELL_RE.test(bin) && renamedShellOperand(argv, i + 1)) holdAll(ctx);
   // One of the package's own bins runs its file: the command word (not a shell builtin), or the command of a package runner (npx tool,
   // pnpm exec tool, yarn tool, bun x tool). The bin's file is read as its own process; the word keeps its own reading too.
   const runnerLine = /^(?:npx|bunx|pnpx|npm|yarn|yarnpkg|pnpm|bun|corepack)$/.test(runnerName(bin));
