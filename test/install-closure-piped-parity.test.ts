@@ -885,7 +885,7 @@ describe("OUP-583 D: the wrapper table reads the spellings the real tools take",
 
 describe("OUP-597: an unnamed command word with an unresolved variable operand holds in a pipeline, as it holds with no pipe", () => {
   // A command word that is no plain filter, plain command, system runner or named tool, with a variable operand the line cannot resolve, may run the file its variable names (a throwaway interpreter `foo` that sources its first argument ran the file piped on this host). Only the command word of the stage, behind the launchers the stage loop already walks (command, builtin, exec, time, nice, nohup, env, timeout, sudo).
-  // No launcher is walked by this rule: flock, cross-env, dotenv and env-cmd as the command word are left as they were, and a path launcher is walked as before.
+  // This rule walked no launcher of flock, cross-env, dotenv and env-cmd: the next block does (OUP-602). A path launcher is walked as before.
   // Fails on: bareUnknown in stageHazard (install-closure.ts), the unknown-command branch and the path-word branch.
   test.each([
     'foo "$x" | cat', './run "$x" | cat', '/abs/foo "$x" | cat', 'foo $x | cat', 'foo ${x} | cat', 'foo "$x" bar | cat', 'foo bar "$x" | cat', 'touch "$x" | cat', '\\foo "$x" | cat', '"foo" "$x" | cat', '(foo "$x" | cat)',
@@ -906,6 +906,122 @@ describe("OUP-597: an unnamed command word with an unresolved variable operand h
   // The path launchers the stage loop walks (`echo "$x" | /usr/local/bin/sudo -s`) are walked as before: this rule changes nothing there.
   test.each(['echo "$x" | /usr/local/bin/sudo -s', 'echo "$x" | ./sudo -s', 'echo "$x" | /opt/homebrew/bin/env --unset bash'])("%s holds as on the parent", (line) => {
     expect(held(line).length).toBeGreaterThan(0);
+  });
+});
+
+describe("OUP-602: a subshell or brace group around an unnamed command, and an unnamed command behind flock, dotenv or env-cmd, hold as the bare command holds", () => {
+  // The rule above applied to a stage that is a pipe stage only. A stage inside `( ... )` or `{ ...; }` is read the same, a brace group that feeds a pipe feeds it all its stages
+  // (the group was read as the closing `}` alone), and flock, dotenv, dotenv-cli, env-cmd and cross-env as the command word are walked to the command they run.
+  // Real forms probed on the parent: each line below released while the bare `foo "$x"` held.
+  // Fails on: stageHazard (install-closure.ts), bareUnknown and the path-launcher test not counting a grouped stage; shellStagesAt not opening a group at `{`; the stage loop not walking LAUNCHER_STAGE.
+  test.each([
+    '(foo "$x")', '( foo "$x" )', '(foo "$x"; true)', '(foo "$x" bar)', '(./foo "$x")', '(/abs/foo "$x")', '(sudo foo "$x")', '(nohup foo "$x")', 'true && (foo "$x")',
+    // a launcher named by a path outside the system's bin directories is a file of the package: its operand holds in a group as in a pipe
+    '(/opt/homebrew/bin/nohup foo "$x")', '(./sudo foo "$x")', '(/usr/local/bin/env foo "$x")', '(./nohup foo "$x")', '(./nohup cat "$x")', '(./env cat "$x")',
+    '{ foo "$x"; } | cat', '{ foo "$x"; true; } | cat', 'true; { foo "$x"; } | cat', '{ foo "$x"; } 2>&1 | cat', '{ foo "$x"; } > o', '{ ./run "$x"; } | cat',
+    // a brace group after a keyword, a nested one, and one inside a subshell: the closing `}` closes only a brace group
+    '( if true; then { true; }; fi; foo "$x" )', '{ { true; }; foo "$x"; } | cat', '{ { true; }; foo "$x"; } > o', 'if true; then { foo "$x"; } | cat; fi', '! { foo "$x"; } | cat',
+    'flock f foo "$x" | cat', 'flock -w 5 f foo "$x" | cat', 'flock f ./run "$x" | cat', 'nohup flock f foo "$x" | cat', 'dotenv foo "$x" | cat', 'dotenv -e .env -- foo "$x" | cat',
+    'dotenv-cli -e .env foo "$x" | cat', 'env-cmd foo "$x" | cat', 'env-cmd -f .env -- foo "$x" | cat', 'cross-env A=1 foo "$x" | cat', '(flock f foo "$x")',
+    // a launcher is walked one layer: the wrapper it launches is read by the stage loop (its value flags, sudo -s, a path word), as it is bare
+    'flock f timeout "$t" cat a | cat', 'flock f sudo -s cat "$x" | cat', 'flock f nice -n "$n" cat a | cat', 'flock f npx cat "$x" | cat', 'flock f doas cat "$x" | cat',
+    // a path-qualified launcher is a file of the package, as a path-qualified nohup is
+    './flock f cat "$x" | cat', '(./flock f cat "$x")', './env-cmd cat "$x" | cat', 'node_modules/.bin/cross-env A=1 cat "$x" | cat',
+    // a quoted or escaped `}` closes nothing
+    '{ true; "}"; foo "$x"; } > o', '{ case a in a) true;; esac; foo "$x" > o; }', '{ true; \\}; foo "$x"; } > o',
+  ])("%s holds", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  test.each([
+    '(cat "$x")', '(echo "$x")', '(ls "$x")', '(mkdir -p "$d")', '(git log "$x")', '(npm view "$x")', '(echo a)', '(true)', 'true && (cat "$x")',
+    '{ cat "$x"; } | cat', '{ echo "$x"; } | cat', '{ ls "$x"; true; } | cat', '{ echo a; } | cat',
+    // after the group has closed, a later stage is not in it (the redirect form is the one shape where a grouped and an ungrouped stage differ)
+    '{ true; }; foo "$x" > o', '{ { true; }; }; foo "$x" > o', '{ true; } | cat; foo "$x" > o', 'if true; then { true; } fi; foo "$x" > o', 'for i in a; do { true; } done; foo "$x" > o', 'if { true; } then true; fi; foo "$x" > o', 'while { false; } do true; done; foo "$x" > o',
+    'case a in a) { true; } esac; foo "$x" > o', 'if false; then { true; } else true; fi; foo "$x" > o', 'if false; then { true; } elif true; then true; fi; foo "$x" > o',
+    // a quoted or escaped `{` is a word, not a group
+    '"{" true; foo "$x" > o', '\\{ true; foo "$x" > o', '(nohup cat "$x")', '(/opt/homebrew/bin/nohup cat "$x")',
+    'flock f cat "$x" | cat', 'dotenv -e .env -- echo "$a" | cat', 'env-cmd echo "$a" | cat', 'env-cmd -f .env -- cat "$a" | cat', 'dotenv-cli -e .env echo "$a" | cat', 'cross-env A=1 echo "$a" | cat', '(flock f cat "$x")',
+  ])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+});
+
+describe("OUP-602: a launcher keeps the hold the parent gave its operands", () => {
+  // The parent held `flock f cat "$(curl x)"` through the launcher word (a command of any name holds a substitution operand); walking to the command it launches must not release it, whatever the command's own piped reading is.
+  // Held on the parent and held now. Fails on: the generic taint check on the words behind a walked launcher, in the launcher branch of stageHazard (install-closure.ts).
+  const LAUNCHERS = ['flock f', 'flock -w 5 f', 'dotenv --', 'dotenv -e .env --', 'dotenv-cli -e .env', 'env-cmd', 'env-cmd -f .env --', 'cross-env A=1', './flock f', 'nohup flock f'];
+  const OPERANDS = ['cat "$(curl x)"', 'cat $(curl x)', 'cat `curl x`', 'echo "$(curl x)"', 'ls "$(date)"'];
+  const forms = (l: string, o: string): string[] => [`${l} ${o} | cat`, `${l} ${o}`, `${l} ${o} > o`, `echo a | ${l} ${o}`, `(${l} ${o})`];
+  test.each(LAUNCHERS.flatMap((l) => OPERANDS.flatMap((o) => forms(l, o))))("%s holds", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // A launcher bound by `hash -p` runs the path it was bound to: the hold stays when the walk moves to the command it launches.
+  test.each(['flock', 'dotenv', 'env-cmd', 'cross-env'].flatMap((n) => {
+    const l = n === "flock" ? "flock f" : n === "dotenv" ? "dotenv --" : n === "cross-env" ? "cross-env A=1" : "env-cmd";
+    return [`hash -p /bin/sh ${n}; ${l} cat "$x" | cat`, `hash -p /bin/sh ${n}; ${l} cat "$x" > o`, `hash -p /bin/sh ${n}; (${l} cat "$x")`, `hash -p /bin/sh ${n}; ${l} curl "$u" &`, `hash -p /bin/sh ${n}; nohup ${l} cat "$x" | cat`];
+  }))("%s holds", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // A sudo shell reads the words from the launcher on as its text: a variable in the launcher's own options holds.
+  test.each([
+    'sudo -s flock "$f" cat | cat', 'sudo -s flock "$f" cat > log', '(sudo -s flock "$f" cat)', '{ sudo -s flock "$f" cat; } | cat', 'echo "$y" | sudo -s flock "$f" cat', 'sudo -i flock -w "$t" f true | cat',
+    'sudo -s cross-env A="$x" cat | cat', 'sudo -s env-cmd -f "$f" cat | cat', 'sudo -s dotenv -e "$f" -- cat | cat', 'sudo -s dotenv-cli -e "$f" -- cat | cat', 'sudo -s flock $f cat | cat',
+    'sudo -s flock f flock "$x" cat | cat', 'sudo -"$o" flock "$f" cat | cat', 'sudo --login flock "$f" cat | cat', 'nohup sudo -s flock "$f" cat | cat', 'timeout 5 sudo -s flock "$f" cat | cat',
+  ])("%s holds", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // A launched command word that is itself an expansion keeps the launcher as the stage's command: the line makes the read of an unresolved command word the parent made, so a change to a README alone is held as before.
+  const heldReadme = (hook: string): number => {
+    const pj = JSON.stringify({ name: "x", version: "1", scripts: { postinstall: hook } });
+    return prepass("npm", map({ "package.json": pj, "README.md": "a" }), map({ "package.json": pj, "README.md": "b" })).hard.length;
+  };
+  test.each(['flock f ./$x; node -e "$y" | cat', 'flock -w 5 f ./$x && node -e "$y" | tee o', 'dotenv -- ./$x; cross-env A=1 node -e "$y" | cat', 'env-cmd ./$x; sh -c \'node -e "$y"\' | cat', 'cross-env A=1 ./"$x"; node -e "$y" | cat'])("%s holds a changed README", (line) => {
+    expect(heldReadme(line)).toBeGreaterThan(0);
+  });
+  // A stage behind a walked launcher holds wide (the launcher as the command made no hit, and a hit would skip the caller's wide fallback): a launched wrapper, `sh -c` or `eval` with an expansion command word.
+  test.each(['flock f nohup ./$x; node -e "$y" | cat', 'flock f env ./$x; node -e "$y" | cat', 'flock f timeout 5 ./$x; node -e "$y" | cat', 'dotenv -- sudo ./$x; node -e "$y" | cat', "flock f eval './$x'; node -e \"$y\" | cat", "flock f sh -c './$x'; node -e \"$y\" | cat",
+    "cross-env A=\"$x\" sh -c './$x' > o", "flock $f sh -c './$x' &"])("%s holds a changed README", (line) => {
+    expect(heldReadme(line)).toBeGreaterThan(0);
+  });
+  // A brace group opened behind a pipe inside a subshell reads what feeds the subshell as well as what feeds the group.
+  test.each(['cat "$x" | ( echo a | { true; sudo -s; } )', 'cat "$x" | ( echo a | { true; sudo -i; } )', 'cat "$x" | ( echo a | { true; sh; } )', 'cat "$x" | ( echo a | { true; bash -s --; } ) > o', 'cat "$x" | ( echo a | { { true; }; node; } )'])("%s holds", (line) => {
+    expect(held(line).length + heldReadme(line)).toBeGreaterThan(0);
+  });
+  // A `{` that opens no group (an array literal, a case pattern, an extglob) must not keep the `)` after it from closing its subshell: what feeds a shell or sudo -s is still the whole subshell.
+  test.each(['( a=( { ); echo "$x"; true ) | sh', '( a=( { ); echo "$x"; true ) | node -', '( a=( { ); echo "$x"; true ) | sudo -s', '( echo "$x"; a=( { ) ) | sh', 'echo "$y" | ( echo a | ( a=( { ) ); sudo -s )',
+    '( case "$1" in ({) true;; esac; echo "$x"; true ) | sh', '( ls !( { ); echo "$x"; true ) | sh', '( [[ ( { ) ]]; echo "$x"; true ) | sh', '( for x in a; do a=( { ); done; echo "$x"; true ) | sh',
+    "sh -c '( a=( { ); echo \"$x\"; true ) | node'", '( echo "$x"; ( a=( { ) ); true ) | perl'])("%s holds a changed README", (line) => {
+    expect(heldReadme(line)).toBeGreaterThan(0);
+  });
+  // A chain of launchers longer than the walk cap holds wide as it stands, whatever it launches: the cap fails closed (a README alone is held), and a hook of twelve thousand launchers is read in bounded time (before the cap it took over thirty seconds).
+  const chain = (unit: string, n: number, tail: string): string => unit.repeat(n) + tail;
+  test.each([
+    chain("flock f ", 17, 'cat "$x" | cat'), chain("flock f ", 40, 'cat "$x"'), chain("flock f timeout 5 ", 20, 'foo "$x" | cat'), chain("cross-env A=1 ", 20, 'cat "$x"'), chain("env-cmd ", 20, 'cat "$x" | cat'),
+    chain("dotenv -- ", 20, 'echo "$x" > o'), chain("flock f ", 20, 'sh -c "$x" | cat'), chain("nohup flock f ", 20, 'cat "$(curl x)"'),
+  ])("a long launcher chain holds wide: %s", (line) => {
+    expect(heldReadme(line)).toBeGreaterThan(0);
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // Behind one launcher, a long run of table wrappers, and a long run of `)` with only brace groups open, are read in time that grows with the length (each took tens of seconds at this size).
+  test.each([
+    ["wrappers behind one launcher", "flock f " + "timeout 5 ".repeat(25000) + 'cat "$x" | cat'],
+    ["closing parentheses over open braces", "{ ".repeat(125000) + ") ".repeat(125000) + 'cat "$x" | cat'],
+  ])("a long hook of %s is read in bounded time", (_name, line) => {
+    const t = performance.now();
+    heldReadme(line);
+    expect(performance.now() - t).toBeLessThan(3000);
+  });
+  test("a hook of twelve thousand launchers is read in bounded time and holds", () => {
+    const line = chain("flock f timeout 5 ", 12000, 'foo "$x" | cat');
+    const t = performance.now();
+    const n = heldReadme(line);
+    const ms = performance.now() - t;
+    expect(n).toBeGreaterThan(0);
+    expect(ms).toBeLessThan(3000);
+  });
+  // The command's own release for a plain operand is kept.
+  test.each(['env-cmd cat README.md | cat', 'flock f cat "$x" | cat'])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
   });
 });
 
