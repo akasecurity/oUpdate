@@ -284,8 +284,9 @@ for (const [label, hook] of round6Held) {
 }
 
 const round6Quiet: [string, string][] = [
-  // Same on main: a variable set on one line is not carried into the arguments of another command on the next.
-  ["a variable set on one line and given to a wrapper that runs node on the next", 'F=$(cat name.txt)\ncross-env A=1 node "$F" | cat'],
+  // Same on main: a variable set on one line is not carried into the arguments of another command on the next. (This row ran `node "$F"` behind cross-env, which main released only because the
+  // launcher was not walked; `env A=1 node "$F" | cat` held on main, and since OUP-602 the cross-env form holds the same. The row now runs a plain command behind the wrapper.)
+  ["a variable set on one line and given to a wrapper that runs cat on the next", 'F=$(cat name.txt)\ncross-env A=1 cat "$F" | cat'],
   ["a temp dir from mktemp used as an argument on the next line", 'TMP=$(mktemp -d)\ncurl -fsSL https://example.com/x.tgz | tar -xz -C "$TMP"'],
   ["a path from pwd used as an argument on the next line", 'ROOT=$(pwd)\nmake -C "$ROOT/native" 2>&1 | tee build.log'],
   ["a temp dir from mktemp used by git clone on the next line", 'DIR=$(mktemp -d)\ngit clone --depth 1 https://example.com/r.git "$DIR" >/dev/null'],
