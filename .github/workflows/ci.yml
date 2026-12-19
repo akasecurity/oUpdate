@@ -30,6 +30,9 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
         if: matrix.shard == 1
+      # The public-repo hygiene scan over tracked files (home paths, tailnet names, non-reserved emails): a finding outside scripts/scan-baseline.json fails the job.
+      - run: bun run scan
+        if: matrix.shard == 1
       # ubuntu-latest ships GNU tar. src/artifact.ts and the archive tests invoke bsdtar.
       # setup-bun installs under the runner home. A plist for another user refuses that
       # path, so the test step uses a stable link outside the home.

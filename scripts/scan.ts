@@ -89,10 +89,13 @@ function readBaseline(path: string): BaselineEntry[] {
 }
 
 if (import.meta.main) {
-  const files = new TextDecoder()
-    .decode(Bun.spawnSync(["git", "ls-files", "-z"]).stdout)
-    .split("\0")
-    .filter(Boolean);
+  const listed = Bun.spawnSync(["git", "ls-files", "-z"]);
+  const files = new TextDecoder().decode(listed.stdout).split("\0").filter(Boolean);
+  // A failed listing (no repository, a refused directory) scans nothing: that must not read as a clean tree.
+  if (listed.exitCode !== 0 || files.length === 0) {
+    console.error("scan: git ls-files failed or listed no files, nothing was scanned");
+    process.exit(2);
+  }
   const denyFile = process.env.OUPDATE_SCAN_DENY;
   const deny = denyFile && existsSync(denyFile) ? readFileSync(denyFile, "utf8").split("\n").map((s) => s.trim()).filter(Boolean) : [];
   if (denyFile && deny.length === 0) {
