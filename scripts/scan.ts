@@ -9,6 +9,11 @@
 // One entry covers one finding. A finding in the baseline does not fail the
 // scan; one that is not fails it and prints the entry that would cover it. An
 // entry that matches nothing is reported for pruning and does not fail.
+//
+// Exit codes: 0 no new finding; 1 a finding not in the baseline (an unexpected error, such as an unreadable
+// tracked file or deny list, also ends with 1); 2 the scan could not run: an unreadable or malformed baseline, a deny list
+// that is missing or empty, or a failed `git ls-files` or a repository with no tracked file (nothing was
+// scanned, which must not read as a clean tree).
 
 import { readFileSync, existsSync } from "node:fs";
 
