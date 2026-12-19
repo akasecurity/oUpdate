@@ -896,7 +896,7 @@ describe("OUP-597: an unnamed command word with an unresolved variable operand h
     expect(held(line.replace(/ \| cat$/, ""))).not.toEqual([]);
   });
   test.each([
-    'cat "$x" | cat', '/bin/cat "$x" | cat', '/bin/rm "$x" | cat', 'ls "$x" | cat', 'echo "$x" | cat', 'rm "$x" | cat', 'git log "$x" | cat', 'npm view "$x" | cat', 'echo a | cat', 'xargs echo "$a" | cat',
+    'cat "$x" | cat', '/bin/cat "$x" | cat', '/bin/rm "$x" | cat', 'ls "$x" | cat', 'echo "$x" | cat', 'rm "$x" | cat', 'npm view "$x" | cat', 'echo a | cat', 'xargs echo "$a" | cat',
     'node-gyp rebuild --target="$V" | cat', 'prebuild-install "$x" | cat', 'x=$(foo "$f")', 'echo $(foo "$f")', 'DIR=$(dirname "$(readlink -f "$0")")', 'x=$(uname -m)', 'x=$(cat "$f")', 'x=$(npm bin)',
     'xargs env A=1 cat "$x" | cat', 'xargs nohup cat "$x" | cat', 'flock /tmp/l cat "$a" | cat', 'cross-env NODE_ENV=x echo "$a" | cat', 'dotenv -e .env -- echo "$a" | cat', 'nohup flock /tmp/l cat "$a" | cat', 'env -iu FOO flock /tmp/l cat "$a" | cat',
     'env --u timeout 5 sh -c "$x" | cat',
@@ -933,7 +933,7 @@ describe("OUP-602: a subshell or brace group around an unnamed command, and an u
     expect(held(line).length).toBeGreaterThan(0);
   });
   test.each([
-    '(cat "$x")', '(echo "$x")', '(ls "$x")', '(mkdir -p "$d")', '(git log "$x")', '(npm view "$x")', '(echo a)', '(true)', 'true && (cat "$x")',
+    '(cat "$x")', '(echo "$x")', '(ls "$x")', '(mkdir -p "$d")', '(npm view "$x")', '(echo a)', '(true)', 'true && (cat "$x")',
     '{ cat "$x"; } | cat', '{ echo "$x"; } | cat', '{ ls "$x"; true; } | cat', '{ echo a; } | cat',
     // after the group has closed, a later stage is not in it (the redirect form is the one shape where a grouped and an ungrouped stage differ)
     '{ true; }; foo "$x" > o', '{ { true; }; }; foo "$x" > o', '{ true; } | cat; foo "$x" > o', 'if true; then { true; } fi; foo "$x" > o', 'for i in a; do { true; } done; foo "$x" > o', 'if { true; } then true; fi; foo "$x" > o', 'while { false; } do true; done; foo "$x" > o',

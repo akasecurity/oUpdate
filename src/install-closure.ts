@@ -14198,6 +14198,27 @@ const PREFIX_VALUE_FLAG: Record<string, { test(w: string): boolean }> = {
 };
 const LAUNCHER_STAGE = /^(?:flock|cross-env|dotenv|dotenv-cli|env-cmd)$/;
 const MAX_LAUNCHER_WALKS = 16;
+// System programs that run another program or script from their arguments and that no branch of the stage reader reads: never a known name, whatever their place in the plain lists.
+const UNREAD_RUNNER = /^(?:lua|fish|ssh|git|busybox|expect|script|su)$/;
+const FLOCK_LINE = /^(?:-c|-[A-Za-z]+c)$|^--c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?(?:=|$)/;
+/** flock takes a command line (-c, --command) among its own options, before the file operand; a -c behind it belongs to the command it launches (`flock f sh -c "$x"`), and `flock f -c "line"` keeps `-c` as the command word, which holds on an unresolved operand as any unnamed command does. */
+function flockHasLine(ws: string[]): boolean {
+  let i = 1;
+  while (i < ws.length) {
+    const x = ws[i]!;
+    if (FLOCK_LINE.test(x)) return true;
+    if (/^(?:-[wE]|--(?:timeout|conflict-exit-code))$/.test(x)) i += 2;
+    else if (x.startsWith("-")) i++;
+    else break;
+  }
+  return false;
+}
+// npx, bunx and pnpx run the command behind their own options: one that is itself a launcher (`npx cross-env A=1 foo "$x"`) is walked to the command it runs, as the launcher is.
+const PKG_LAUNCHER = /^(?:npx|bunx|pnpx)$/;
+function launchesLauncher(ws: string[]): boolean {
+  const inner = launchedCommand(ws);
+  return !!inner && inner.length > 0 && LAUNCHER_STAGE.test(runnerName(inner[0]!.replace(/^\\+/, "")));
+}
 /** The words a stage launcher (flock, dotenv, dotenv-cli, env-cmd, cross-env) runs behind its own options, as a tail of `ws` (one layer: a wrapper it launches is walked by the stage loop); undefined when they cannot be told apart. */
 function launchedCommand(ws: string[]): string[] | undefined {
   if (/^env-cmd$/.test(runnerName(ws[0]!.replace(/^\\+/, "")))) {
@@ -14207,6 +14228,8 @@ function launchedCommand(ws: string[]): string[] | undefined {
     if (ws[i] === "--") i++;
     return ws.slice(i);
   }
+  // flock -c takes a command line (the shell runs it, past the file operand): the words are not told apart, so the stage keeps flock as its command.
+  if (/^flock$/.test(runnerName(ws[0]!.replace(/^\\+/, ""))) && flockHasLine(ws)) return undefined;
   const head = ws[0]!;
   const un = unwrapEvalStage(/^dotenv-cli$/.test(runnerName(head.replace(/^\\+/, ""))) ? ["dotenv", ...ws.slice(1)] : ws, ws.map((t) => ({ t }) as StageWord), 1, true);
   return un.length < ws.length ? un : undefined;
@@ -14287,6 +14310,18 @@ function unTick(body: string): string {
   return body.replace(/\\([`$\\])/g, "$1");
 }
 
+const STAGE_LEAD = /^(?:then|do|else|elif|if|while|until|!|time)$/;
+/** The index of the first word of a stage that is no leading keyword. */
+function cmdStart(words: StageWord[]): number {
+  let k = 0;
+  while (k < words.length && STAGE_LEAD.test(words[k]!.t) && !words[k]!.q && !words[k]!.sub && !words[k]!.v) k++;
+  return k;
+}
+/** The index of `case` when the stage is `case WORD in ...` (the clause list opens in it), else -1. */
+function caseHeadAt(words: StageWord[]): number {
+  const k = cmdStart(words);
+  return words[k]?.t === "case" && !words[k]!.q && words[k + 2]?.t === "in" && !words[k + 2]!.q ? k : -1;
+}
 // The commands of a line cut apart the way the shell reads them: quotes and backslashes tracked, each `$(...)` and backtick
 // body collected (and its place in the word marked), redirections and their operands left out. `unsure` is a quote or a
 // substitution that never closes.
@@ -14342,6 +14377,8 @@ function shellStagesAt(line: string): StageFeed {
   let lastRange: [number, number] = [0, 0];
   const groups: { start: number; feed: [number, number] | null; brace: boolean }[] = []; // open subshells and brace groups
   let subshells = 0; // how many of them are subshells: a `)` with none open scans nothing
+  let caseOpen = 0; // `case ... in` clauses open: the `)` after a pattern closes the pattern, not a subshell
+  let patNext = false; // the words now collecting are the pattern of the next clause (after `in`, `;;`, `;&` or a `|` between patterns)
   let hereStr = false;
   let nowFedUnres = false;
   let nowFed = false;
@@ -14387,8 +14424,24 @@ function shellStagesAt(line: string): StageFeed {
       // A brace group opens with the word `{` in command position and closes with a stage that starts with `}`: the stages between are its body, as for a subshell.
       // The word may follow keywords (`then {`, `! {`, `time {`), and one stage may open several (`{ {`).
       let at = 0;
-      while (at < words.length && /^(?:then|do|else|elif|if|while|until|!|time)$/.test(words[at]!.t) && !words[at]!.sub && !words[at]!.v && !words[at]!.q) at++;
-      for (; at < words.length && words[at]!.t === "{" && !words[at]!.sub && !words[at]!.v && !words[at]!.q; at++) groups.push({ start: stages.length, feed: joinFeed(nextFeed, groups.length ? groups[groups.length - 1]!.feed : null), brace: true });
+      while (at < words.length && STAGE_LEAD.test(words[at]!.t) && !words[at]!.sub && !words[at]!.v && !words[at]!.q) at++;
+      // `function NAME {` opens a group too (the name and an optional `()` come between), and so does a `{` behind a keyword that follows another `{` (`{ if {`).
+      let opened = false;
+      for (; at < words.length; ) {
+        const x = words[at]!;
+        if (x.sub || x.v || x.q) break;
+        if (x.t === "{") {
+          groups.push({ start: stages.length, feed: joinFeed(nextFeed, groups.length ? groups[groups.length - 1]!.feed : null), brace: true });
+          opened = true;
+          at++;
+        } else if (x.t === "function") {
+          at += 2;
+        } else if (opened && STAGE_LEAD.test(x.t)) at++;
+        else break;
+      }
+      patNext = false;
+      const k0 = cmdStart(words);
+      if (words[k0]?.t === "esac" && !words[k0]!.q) caseOpen = Math.max(0, caseOpen - 1);
       stages.push(words);
       feed.push(nextFeed ?? (groups.length ? groups[groups.length - 1]!.feed : null));
       fed.push(nowFed);
@@ -14599,6 +14652,11 @@ function shellStagesAt(line: string): StageFeed {
       }
       arithBudget--; // a scan that did not consume its text (an unclosed or nested run) counts toward the bound
     }
+    if (c === "(" && caseOpen > 0 && patNext && !inWord && words.length === 0) {
+      // `(b)`: the open parenthesis of a case pattern, after `;;`, `;&` or `;;&`: no subshell opens.
+      i++;
+      continue;
+    }
     if (c === "(") {
       endStage();
       groups.push({ start: stages.length, feed: nextFeed ?? (groups.length ? groups[groups.length - 1]!.feed : null), brace: false });
@@ -14608,7 +14666,15 @@ function shellStagesAt(line: string): StageFeed {
       continue;
     }
     if (c === ")") {
+      // The `)` that ends a case pattern closes the pattern: it is no subshell's close.
+      endWord();
+      const pattern = (caseHeadAt(words) >= 0 && words.length > caseHeadAt(words) + 3 && words[caseHeadAt(words) + 3]!.t !== "esac") || (caseOpen > 0 && patNext && words.length > 0 && !(words[0]!.t === "esac" && !words[0]!.q));
+      if (pattern && caseHeadAt(words) >= 0) caseOpen++;
       endStage();
+      if (pattern) {
+        i++;
+        continue;
+      }
       // A `)` closes the nearest subshell; a brace group still open above it was no group (`a=( { )`, a case pattern, an extglob) and goes with it. With no subshell open (a case pattern in a brace group) it closes nothing.
       let gi = subshells ? groups.length - 1 : -1;
       while (gi >= 0 && groups[gi]!.brace) gi--;
@@ -14619,6 +14685,13 @@ function shellStagesAt(line: string): StageFeed {
       }
       if (g) lastRange = [g.start, stages.length];
       i++;
+      continue;
+    }
+    if (c === ";" && (line[i + 1] === ";" || line[i + 1] === "&")) {
+      // `;;`, `;&` and `;;&` end a clause: the next words are the pattern of the next one.
+      endStage();
+      i += line.startsWith(";;&", i) ? 3 : 2;
+      patNext = caseOpen > 0;
       continue;
     }
     if (c === "|" || c === ";" || c === "\n" || (c === "&" && line[i + 1] !== ">")) {
@@ -14730,10 +14803,13 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
     let wordTexts: string[] | undefined; // the stage's words as text, built once for the wrapper table reads
     let launcherWalks = 0;
     walked = false;
+    let unsetValue = false; // an env option that takes a name to unset was read in front of the command word: a number behind it is the shape the number exemption covers
     let pathLauncher = -1; // the first launcher named by a path outside the system's bin directories: a file of the package, walked as the launcher it is named like
     while (h < words.length) {
       const w = words[h]!;
       if (ASSIGN.test(w.t) || STAGE_KEYWORD.test(w.t)) {
+        // A quoted keyword (`"}"`, `"then"`) is a command word of that name, and the word is still skipped as the parent did: its unresolved operands hold.
+        if (w.q && STAGE_KEYWORD.test(w.t) && words.slice(h + 1).some((x) => x.sub || x.v)) widen(true);
         if (ASSIGN.test(w.t) && (taints(w) || armed(w))) tainted.add(assignName(w));
         if (ASSIGN.test(w.t)) assign(w);
         h++;
@@ -14764,10 +14840,11 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
           if (pre === "sudo" && (sudoShellFlag(flag) || (flag.startsWith("-") && (words[h]!.sub || words[h]!.v)))) sudoShell = true;
           // sudo -R"$x", --chroot=$x: the value is attached to the word, which is itself unresolved.
           if (pre === "sudo" && sudoLookupDirAttached(flag) && (words[h]!.sub || words[h]!.v)) widen(true);
+          if (skip && pre === "env" && /^(?:-u|--u(?:n(?:s(?:e(?:t)?)?)?)?)$/.test(flag)) unsetValue = true;
           h += skip ? 2 : 1;
         }
         if (timed && h < words.length && /^[0-9.]+[smhd]?$/.test(words[h]!.t)) h++;
-      } else if (!w.sub && !w.v && LAUNCHER_STAGE.test(binName(w.t))) {
+      } else if (!w.sub && !w.v && (LAUNCHER_STAGE.test(runnerName(w.t)) || (PKG_LAUNCHER.test(runnerName(w.t)) && launchesLauncher(words.slice(h).map((x) => x.t))))) {
         // Each walk reads the rest of the stage: a stage with more launchers than any real line has holds wide as it stands, with the launcher as its command (no more walks), so a long chain costs a bounded number of reads.
         if (++launcherWalks > MAX_LAUNCHER_WALKS) {
           widen(true);
@@ -14777,6 +14854,14 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
         // flock, dotenv, env-cmd and cross-env run the command behind their own options: that command is the stage's command word, and a wrapper it launches (timeout, sudo, npx, a path launcher) is walked by this loop as one that stands first. When it cannot be told apart the stage keeps the launcher as its command, as before.
         const strs = words.slice(h).map((x) => x.t);
         const inner = launchedCommand(strs);
+        // npx, bunx and pnpx keep the reading of their first two operands (the launcher and its first word): an unresolved one holds, as in the package-manager branch.
+        // bunx and pnpx are no package-manager branch: an unresolved word anywhere behind them held as an unnamed command's operand.
+        if (PKG_LAUNCHER.test(runnerName(w.t))) {
+          const after = words.slice(h + 1);
+          if ((runnerName(w.t) === "npx" ? after.filter((x) => !x.t.startsWith("-")).slice(0, 2) : after).some((x) => x.sub || x.v)) widen(true);
+        }
+        // flock -c runs its command line in a shell: a variable in it is text the shell runs, as in `sh -c "foo $x"`.
+        if (!inner && /^flock$/.test(runnerName(w.t)) && flockHasLine(strs) && words.slice(h + 1).some((x) => x.sub || x.v)) widen(true);
         if (!inner || !inner.length || inner.length >= strs.length || words.slice(words.length - inner.length).some((x, j) => x.t !== inner[j])) break;
         // A launched command word that is itself an expansion (`flock f ./$x`): the stage keeps the launcher as its command, as before, so the read of an unresolved command word is the one the parent made.
         if (words[words.length - inner.length]!.sub || words[words.length - inner.length]!.v) break;
@@ -14918,7 +15003,9 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
     };
     // The cheap tests first, the pipe test last: it scans every pipe of the line, and a hook of thousands of stages with no variable operand must not scan for each of them.
     const bare = runnerName(head.t.replace(/^\\+/, "").replace(/^.*\//, ""));
-    const bareVar = rest.some((w, k) => w.v && !exempt(w, rest[k - 1])) && !STAGE_FILTERS.test(bare) && !plainCommand(bare) && !SYSTEM_RUNNER.test(bare) && !/^(?:flock|cross-env|dotenv|dotenv-cli|env-cmd)$/.test(bare) && !/^[0-9.]+$/.test(bare)
+    // A name is a positive command (read as what it is) only for a bare word or a path into a system bin directory; a system runner that no branch below reads (lua, fish, ssh, git) and a path word outside the system directories (`./cat`, `./node`) are never one.
+    const named = !path || STD_BIN.test(head.t);
+    const bareVar = rest.some((w, k) => w.v && !exempt(w, rest[k - 1])) && !(named && (STAGE_FILTERS.test(bare) || plainCommand(bare) || (SYSTEM_RUNNER.test(bare) && !UNREAD_RUNNER.test(bare)))) && !(unsetValue && /^[0-9.]+$/.test(bare))
       && !/^(?:prebuild-install|node-pre-gyp|node-gyp-build(?:-optional(?:-packages)?)?|patch-package)$/.test(bare);
     const bareUnknown = bareVar && (inPipe() || grouped[at]);
     if (path && !systemRunner) {
@@ -14964,13 +15051,15 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
       const first = rest[q];
       if (name === "eval" && rest.length > 0) {
         // The words are joined and run as a line.
-        if (rest.some(taints)) widen(true);
+        if (rest.some(taints) || rest.some((w) => w.v)) widen(true);
         else if (depth < 6) {
           const r = stageHazard(rest.map((w) => w.t).join(" "), depth + 1, taintedChain, false, lookup);
           if (r.hit) widen(r.inert);
         }
         return;
       }
+      // The code word is a variable the line cannot resolve: it runs whatever the variable holds, as the same stage with no launcher in front does.
+      if (codeFlag && codeWord?.v && !codeWord.sub) widen(true);
       if (codeWord && !codeWord.sub && SHELL_RUNNER.test(name) && depth < 6) {
         const r = stageHazard(codeWord.t, depth + 1, taintedChain, false, lookup);
         if (r.hit) widen(r.inert);
