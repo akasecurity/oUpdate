@@ -59,7 +59,7 @@ import { hostname } from "node:os";
 import { osUpdateStep, shown } from "./osupdate.ts";
 import { pendingFromOutdated, trackStuck } from "./stuck.ts";
 import { awaitingTapApproval, typeBUpgrades, type TypeBEnv, type TypeBOptions } from "./typeb.ts";
-import { handoff, waiterReport, type DeferredService, type WaiterEnv } from "./waiter.ts";
+import { handoff, waiterArmed, waiterReport, type DeferredService, type WaiterEnv } from "./waiter.ts";
 import { brewSection, casksSection, appBundlesSection, releaseBinariesSection, cleanup, gkEnv, runtimeRestartStep } from "./run-brew.ts";
 import { releaseChecksSection } from "./run-release.ts";
 import { sweepLockPath } from "./tailscale-sweep.ts";
@@ -528,6 +528,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   // ── waiter report: a drain a dead waiter left behind is recovered before any long brew build ──
   await step("brew", "waiter report", async () => {
     const notes: string[] = [];
+    // The armed waiters are said first, in a dry run too (waiterReport below says nothing in one).
+    for (const s of cfg.deferred) log.push(`${dryRun ? "dry-run: " : ""}${await waiterArmed(waiterEnv, s)}`);
     for (const s of cfg.deferred) {
       const n = await waiterReport(waiterEnv, s, dryRun);
       if (n) notes.push(n);

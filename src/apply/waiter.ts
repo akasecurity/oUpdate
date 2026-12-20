@@ -90,6 +90,22 @@ export async function handoff(env: WaiterEnv, s: DeferredService, keg: string, d
 }
 
 /**
+ * One line per configured deferred service, printed before the run does anything (a dry run too): the package, the waiter script and whether it is there, and what
+ * it restarts (the stale keg of that package, handed to it as its argument; the waiter's own script decides the service). A hold or a quarantine says the hand-over
+ * will not happen; a missing waiter says nothing will restart the package. Reads only (exists), never runs the waiter.
+ */
+export async function waiterArmed(env: WaiterEnv, s: DeferredService): Promise<string> {
+  const state = (await env.exists(s.quarantineFile))
+    ? `quarantined, will not restart (see ${s.quarantineFile})`
+    : (await env.exists(s.holdFile))
+      ? `on hold, will not restart (release: rm ${s.holdFile})`
+      : (await env.exists(s.waiter))
+        ? "armed"
+        : "NOT ARMED: the waiter script is missing, nothing will restart it";
+  return `deferred waiter: ${s.name}: ${state}; waiter ${s.waiter}; when a stale keg is handed to it for ${s.name} it restarts that service; outcome ${s.outcomeFile}`;
+}
+
+/**
  * Before the brew phase: recover a drain a dead waiter left behind, show (and clear) the last
  * outcome, and report a hold on every run so it is not forgotten. Skipped in a dry run.
  */
