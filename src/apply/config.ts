@@ -941,6 +941,17 @@ function drainSeconds(v: Obj, w: string): number {
   return n ?? OS_UPDATE_DEFAULTS.drainTimeoutS;
 }
 
+/** apply.osUpdate.drainVia: "" (the default, the command runs on the host) or "hub" (the command is the host-control executable and the hub drains this host). */
+function drainVia(v: Obj, w: string): "" | "hub" {
+  const d = v.drainVia;
+  if (d === undefined || d === "") return "";
+  if (d === "hub") {
+    if (!Array.isArray(v.drainCommand) || !v.drainCommand.length) throw new Error(`${w}.drainVia "hub" needs ${w}.drainCommand (the host-control executable)`);
+    return "hub";
+  }
+  throw new Error(`${w}.drainVia must be "hub" or empty`);
+}
+
 /** apply.osUpdate.drainCommand: an argv prefix whose first element is an absolute path (a scheduled job's PATH is not trusted), no word with whitespace, a control, bidi or zero-width character, or over 4096 characters; [] is not set. */
 function drainCommand(v: Obj, w: string): string[] {
   const c = list(v, "drainCommand", w);
@@ -1025,7 +1036,7 @@ function osServices(v: Obj, w: string): string[] {
 function parseOsUpdate(v: unknown, w: string): OsUpdateConfig {
   if (v === undefined) return { ...OS_UPDATE_DEFAULTS, allowLabels: [], go: [], services: [] };
   if (!isObj(v)) throw new Error(`${w} must be an object`);
-  for (const k of Object.keys(v)) if (!["enabled", "drainTimeoutS", "maxMinorOnly", "allowLabels", "authrestartUser", "volumeOwner", "drainCommand", "passwordCommand", "go", "services", "pendingMaxAgeDays"].includes(k)) throw new Error(`${w}: unknown key ${k}`);
+  for (const k of Object.keys(v)) if (!["enabled", "drainTimeoutS", "maxMinorOnly", "allowLabels", "authrestartUser", "volumeOwner", "drainCommand", "drainVia", "passwordCommand", "go", "services", "pendingMaxAgeDays"].includes(k)) throw new Error(`${w}: unknown key ${k}`);
   const maxMinor = v.maxMinorOnly;
   if (maxMinor !== undefined && typeof maxMinor !== "boolean") throw new Error(`${w}.maxMinorOnly must be true or false`);
   return {
@@ -1036,6 +1047,7 @@ function parseOsUpdate(v: unknown, w: string): OsUpdateConfig {
     authrestartUser: osUser(v, w),
     volumeOwner: volumeOwner(v, w),
     drainCommand: drainCommand(v, w),
+    drainVia: drainVia(v, w),
     passwordCommand: passwordCommand(v, w),
     go: goAheads(v, w),
     services: osServices(v, w),
