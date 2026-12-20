@@ -15,7 +15,7 @@
 // held on the next run, not installed again.
 
 import { VERDICT_CONTRACT } from "../formula.ts";
-import { extensionLane, type LaneEnv, type LaneResult } from "./lane.ts";
+import { extensionLane, withTreeLimits, type LaneEnv, type LaneResult } from "./lane.ts";
 import { installHookHold, specAdapter, type ExtensionSpec } from "./spec.ts";
 
 export { installHookHold };
@@ -27,6 +27,9 @@ export interface PiPackagesConfig {
   review: boolean;
   /** The pi binary; defaults to "pi" on PATH. */
   bin?: string;
+  /** Limits of the staged-tree read (tree.ts: default 5000 files / 64 MiB, ceiling 20000 / 200 MiB). */
+  maxFiles?: number;
+  maxBytes?: number;
 }
 
 export interface PiEnv extends LaneEnv {
@@ -81,6 +84,7 @@ A Pi package is loaded into the coding agent: its extensions run as code on the 
 };
 
 /** The Pi packages lane: one row per agent dir, the failures, holds and updates. */
-export async function piPackagesLane(cfg: PiPackagesConfig, env: PiEnv): Promise<LaneResult> {
+export async function piPackagesLane(cfg: PiPackagesConfig, env0: PiEnv): Promise<LaneResult> {
+  const env = withTreeLimits(env0, cfg);
   return extensionLane(specAdapter(PI_SPEC, { roots: cfg.roots, bin: env.pi, npm: env.npm, registry: env.registry }, env), env, { review: cfg.review });
 }

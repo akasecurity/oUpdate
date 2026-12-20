@@ -15,7 +15,7 @@
 import { basename, join } from "node:path";
 import type { Exec } from "../exec.ts";
 import type { FreshKind, FreshSeen } from "../freshness.ts";
-import type { Tree, TreeEntry, TreeSide } from "../tree.ts";
+import type { Tree, TreeEntry, TreeLimits, TreeSide } from "../tree.ts";
 import { renderLineDiff } from "../../linediff.ts";
 import { findWaiver, parseWaiverList, sha256Hex, type Waiver } from "../../waiver.ts";
 
@@ -28,7 +28,7 @@ export interface LaneEnv {
   readText: (path: string) => Promise<string | undefined>;
   writeText: (path: string, text: string) => Promise<void>;
   /** A tree read; side says what it may leave out (tree.ts TreeSide). */
-  readTree: (dir: string, side?: TreeSide) => Promise<Tree>;
+  readTree: (dir: string, side?: TreeSide, limits?: TreeLimits) => Promise<Tree>;
   /** The real path (symlinks resolved); undefined when it does not exist or cannot be read. */
   realpath: (path: string) => Promise<string | undefined>;
   /** One chunked review of an item's file diff; approved only on APPROVE of every chunk. */
@@ -40,6 +40,13 @@ export interface LaneEnv {
   readState?: (path: string) => Promise<string | undefined>;
   /** The entries of a directory; undefined when it cannot be read. Only a root with a trailing "*" needs it. */
   listDir?: (path: string) => Promise<string[] | undefined>;
+}
+
+/** The env with every tree read taking the lane's maxFiles / maxBytes (the defaults when a lane sets none). */
+export function withTreeLimits<E extends LaneEnv>(env: E, cfg: TreeLimits): E {
+  if (cfg.maxFiles === undefined && cfg.maxBytes === undefined) return env;
+  const lim: TreeLimits = { ...(cfg.maxFiles !== undefined ? { maxFiles: cfg.maxFiles } : {}), ...(cfg.maxBytes !== undefined ? { maxBytes: cfg.maxBytes } : {}) };
+  return { ...env, readTree: (dir, side) => env.readTree(dir, side, lim) };
 }
 
 export interface LaneResult {
