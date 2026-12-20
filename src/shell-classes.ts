@@ -35,6 +35,16 @@ export interface Hit { cls: ClassName; why: string }
 interface Word { text: string; plain: boolean; q?: boolean } // plain: no $ or backtick expansion (a backslash only quotes)
 interface Stage { unit: number; tm?: boolean; bang?: number; loops: number[]; words: Word[]; assigns: string[]; writes: string[]; varWrites: string[]; clobber: string[]; cond: boolean; fn?: string; fnDef?: string; pipeOut: boolean; reads: string[]; subs: string[]; hereSubs: string[]; heredoc: boolean; piped: boolean }
 
+// zsh, ksh93, mksh and yash read the letters after an o in a flag group as the option's name (`-ocbases`, `-opipefail`, `-xocshnullglob`: getopt style, the argument
+// is attached): the group's flags end at that letter, and only an o that ends the group takes the next word. In zsh a capital O is a plain flag there (`-Oc`, `-cO`);
+// in the others a capital O is not read (undefined: the old count of a word per o or O). bash, sh, dash and ash take a word for each o (undefined too). mksh and yash
+// are read from their documented option syntax, not run.
+export function optNameGroup(bin: string, w: string): { flags: string; values: number } | undefined {
+  if (!/^(?:zsh|ksh|ksh93|mksh|yash)$/.test(bin) || !/^[-+][A-Za-z]+$/.test(w)) return undefined;
+  if (bin !== "zsh" && w.includes("O")) return undefined;
+  const at = w.slice(1).search(/o/);
+  return at < 0 ? { flags: w, values: 0 } : { flags: w.slice(0, at + 2), values: at === w.length - 2 ? 1 : 0 };
+}
 export const MAX_LEN = 20000;
 export const LIMITS = { fuel: 200000 }; // a test lowers it
 const MAX_DEPTH = 4;
@@ -1235,7 +1245,18 @@ function walk(text: string, depth: number, hits: Hit[], parent: State): void {
         const a = args[k]!;
         const t = a.text;
         if (t === "--") continue;
-        if (/^[-+][A-Za-z]*[oO]$/.test(t)) { if (t.startsWith("-") && t.includes("c")) wantCode = true; k++; continue; } // -o NAME, -euo NAME, +O NAME; -co NAME 'code' 
+        {
+          // The letters after an o are the option's name for zsh, ksh93, mksh and yash: the group's flags end there, and only an o that ends the group takes the next word.
+          const g = optNameGroup(b, t);
+          if (g) {
+            if (g.values > 0) k++;
+            if (t.startsWith("-") && g.flags.includes("c")) wantCode = true;
+            else if (t.startsWith("-") && g.flags.includes("s") && !wantCode) stdinFlag = true;
+            continue;
+          }
+        }
+        // -o NAME, -euo NAME, +O NAME; -co NAME 'code'; each o or O in the group takes a name word (`-ox NAME`, `-oo A B`), here and in bash, sh, dash and ash.
+        if (/^[-+][A-Za-z]+$/.test(t) && /[oO]/.test(t)) { if (t.startsWith("-") && t.includes("c")) wantCode = true; else if (t.startsWith("-") && t.includes("s") && !wantCode) stdinFlag = true; k += (t.match(/[oO]/g) ?? []).length; continue; } 
         if (/^--(?:rcfile|init-file)$/.test(t)) { hit("interp-flag", `${b} ${t}`); k++; continue; }
         if (/^--(?:version|help)$/.test(t)) { noProgram = true; continue; } // bash --version (-v and -h are verbose and hashall)
         if (/^-[A-Za-z]*s[A-Za-z]*$/.test(t) && !wantCode && !t.includes("c")) { stdinFlag = true; continue; }
