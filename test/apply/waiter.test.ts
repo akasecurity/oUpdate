@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { killLive, realExec, resetStopping, type Exec } from "../../src/apply/exec.ts";
 import { staleKegCheck, type KegEnv } from "../../src/apply/kegs.ts";
+import { STATUS_TIMEOUT_MS } from "../../src/apply/tailscale-verify.ts";
 import { matchOwner, parsePrintCommand, ownerOps, ownerWaiterReport, queueOwners, makeFlockLock, realTakeLock, runOwnerWaiter, TAILSCALE_MAPS_TIMEOUT_MS, type OwnerWaiterEnv, type QueuedOwner } from "../../src/apply/owner-waiter.ts";
 import { handoff, mtimeDayOf, realSpawnDetached, waiterReport, type DeferredService, type WaiterEnv } from "../../src/apply/waiter.ts";
 import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
@@ -886,6 +887,66 @@ describe("owner waiter", () => {
     expect(await runOwnerWaiter(hooked.env, opts)).toBe(0);
     expect(hooked.calls).toContain("launchctl kickstart -k gui/501/org.example.svc");
     expect(hooked.outcome()).toEqual(["restarted org.example.svc"]);
+  });
+  describe("OUP-655: a root daemon's pid the update user cannot lsof is judged by tailscale status", () => {
+    // Build 12-19 23:03: after a good restart through the helper, `lsof -p <root pid>` run as the update user exits 1 (lsof failed on pid 2428/53472) and the check rolled back.
+    const TS_KEG = `${CELLAR}/tailscale/1.80.2`;
+    const tsJob = (over: Partial<QueuedOwner> = {}) => item({ label: "sh.brew.tailscale", target: "system/sh.brew.tailscale", keg: TS_KEG, required: true, ...over });
+    const rootPidEnv = (status: { rc: number; out: string; timedOut?: boolean }, keg?: string) => {
+      const w = owEnv({ pids: { "system/sh.brew.tailscale": ["20", "30"] } });
+      const exec = w.env.exec;
+      w.env.exec = async (argv, o) => {
+        if (argv[0] === "/usr/sbin/lsof" && argv.includes("-a") && argv.includes("txt,mem")) return { rc: 1, out: "", err: "" };
+        if (argv[0] === "tailscale") return w.calls.push(argv.join(" ")), { ...status, err: "" };
+        return exec(argv, o);
+      };
+      return { ...w, keg: keg ?? TS_KEG };
+    };
+    const status = (state: string) => ({ rc: 0, out: JSON.stringify({ BackendState: state, Self: { Online: true } }) });
+    test("lsof exits 1 on the new pid, tailscale status says Running: the job is healthy", async () => {
+      // Fails on: health() in owner-waiter.ts, which read an lsof that failed as "lsof failed on pid" for a root daemon and rolled the upgrade back.
+      const w = rootPidEnv(status("Running"));
+      const r = await ownerOps(w.env, opts).job(tsJob(), { ignoreFailed: true });
+      expect(r.kind).toBe("restarted");
+      expect(w.calls).toContain("tailscale status --json");
+    });
+    test("lsof exits 1 and tailscale does not say Running (Starting, NeedsLogin, a failed status, not JSON): the job is not healthy and says why", async () => {
+      // Fails on: the status fallback accepting anything but BackendState Running with an exit 0.
+      for (const st of [status("Starting"), status("NeedsLogin"), { rc: 1, out: "" }, { rc: 0, out: "not json" }, { rc: 0, out: "[]" }, { ...status("Running"), rc: 1 }, { ...status("Running"), timedOut: true }]) {
+        const w = rootPidEnv(st);
+        const r = await ownerOps(w.env, opts).job(tsJob(), { ignoreFailed: true });
+        expect(r.kind).toBe("failed");
+        expect(r.line).toContain("lsof failed on pid 30");
+      }
+    });
+    test("a readable pid that still maps another keg is not helped by tailscale status", async () => {
+      // Fails on: `stale === undefined` before the status fallback (owner-waiter.ts): an old-keg daemon was read as healthy because status said Running.
+      const w = rootPidEnv(status("Running"));
+      const exec = w.env.exec;
+      w.env.exec = async (argv, o) => (argv[0] === "/usr/sbin/lsof" && argv.includes("-a") && argv.includes("txt,mem") ? { rc: 0, out: `COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n${`tailscaled ${argv[argv.indexOf("-p") + 1]} u txt REG 1,4 1 2 ${CELLAR}/tailscale/1.70.0/bin/tailscaled\n`}`, err: "" } : exec(argv, o));
+      const r = await ownerOps(w.env, opts).job(tsJob(), { ignoreFailed: true });
+      expect(r.kind).toBe("failed");
+      expect(w.calls).not.toContain("tailscale status --json");
+    });
+    test("the status call is bounded by a timeout", async () => {
+      // Fails on: the timeoutMs of the status call (owner-waiter.ts): production exec arms no timer without one, so a wedged daemon socket blocked the check for good.
+      const w = rootPidEnv(status("Running"));
+      const exec = w.env.exec;
+      let seen: number | undefined;
+      w.env.exec = async (argv, o) => {
+        if (argv[0] === "tailscale") seen = o?.timeoutMs;
+        return exec(argv, o);
+      };
+      await ownerOps(w.env, opts).job(tsJob(), { ignoreFailed: true });
+      expect(seen).toBe(STATUS_TIMEOUT_MS);
+    });
+    test("another package whose lsof fails is not helped by tailscale status", async () => {
+      // Fails on: the fallback applying to any keg, not only the tailscale rack.
+      const w = rootPidEnv(status("Running"));
+      const r = await ownerOps(w.env, opts).job(item({ required: true }), { ignoreFailed: true });
+      expect(r.kind).toBe("failed");
+      expect(w.calls).not.toContain("tailscale status --json");
+    });
   });
   describe("review 8: a release check's owner health needs lsof's COMMAND header", () => {
     /** The per-pid maps lsof prints for the new pid: `out` replaces them (rc 0). */

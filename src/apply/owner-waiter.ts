@@ -38,6 +38,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { LOG_ONLY, stillRunningAfterTimeout, type Exec } from "./exec.ts";
 import { inTailscaleRack, restartGate } from "./restart-gate.ts";
 import { kegHolders, lsofIncomplete } from "./holders.ts";
+import { STATUS_TIMEOUT_MS, TAILSCALE } from "./tailscale-verify.ts";
 
 export interface StaleOwner {
   /** A launchd label glob: `*` any run of characters, `?` one. An entry has this or `command`. */
@@ -636,6 +637,16 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     const kick = await env.exec([...sudo, "launchctl", "kickstart", "-k", q.target]);
     return kick.rc !== 0 ? `kickstart rc ${kick.rc}` : undefined;
   };
+  /** `tailscale status --json` exits 0 and says BackendState Running (a status that cannot be run, read or parsed: no). */
+  const tailscaleRunning = async () => {
+    const r = await env.exec([TAILSCALE, "status", "--json"], { timeoutMs: STATUS_TIMEOUT_MS });
+    if (r.rc !== 0 || r.timedOut) return false;
+    try {
+      return (JSON.parse(r.out) as { BackendState?: unknown } | null)?.BackendState === "Running";
+    } catch {
+      return false;
+    }
+  };
   /** Healthy: a new pid running, the health URL 200, no deleted keg mapped (nor any keg of the formula but q.expect). Returns the reason when not. */
   const health = async (q: QueuedOwner, oldPid: string): Promise<string | undefined> => {
     const start = env.now();
@@ -650,6 +661,9 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
         else {
           const stale = await onDeletedKeg(p.pid, q.keg, q.required, q.expect);
           if (stale === false) return undefined;
+          // A root daemon's maps cannot be read by the update user (lsof exits 1): Tailscale's own status is the probe, as the verify reads it (OUP-655). The new pid is already
+          // known to be running and not the old one (above); the daemon's version is the verify's check.
+          if (stale === undefined && inTailscaleRack(dirname(dirname(q.keg)), q.keg) && (await tailscaleRunning())) return undefined;
           why = stale ? `pid ${p.pid} still maps ${q.expect ? `a keg other than ${shown(q.expect)}` : "a deleted keg"}` : `lsof failed on pid ${p.pid}`;
         }
       }
