@@ -1013,6 +1013,35 @@ describe("service restarts and the phase order (port 07)", () => {
     expect(res.summary.join("\n")).toContain("STALE KEG: bun(reported only, not on the restart list) still running from a deleted keg");
   });
 
+  test("the armed deferred waiters are said before the brew phase, in a dry run and a real run; a hold, a quarantine and a missing waiter are said as such (OUP-654)", async () => {
+    // Fails on: the waiterArmed lines at the start of the "waiter report" step in run.ts: a dry run said nothing about a deferred waiter.
+    const armed = `deferred waiter: svc: armed; waiter /conf.test/svc-waiter.sh; when a stale keg is handed to it for svc it restarts that service; outcome /state.test/svc-outcome`;
+    for (const dry of [true, false]) {
+      const pre = dry ? "dry-run: " : "";
+      const h = await run({ ...SVC_BREW, files: { ...SVC_BREW.files, [SVC.waiter]: "#!/bin/bash\n" } }, { dryRun: dry, cfg: { deferred: [SVC] } });
+      const lines = h.log;
+      const at = lines.indexOf(`${pre}${armed}`);
+      expect(at).toBeGreaterThanOrEqual(0);
+      const brew = lines.findIndex((l) => l.startsWith("--- brew"));
+      expect(brew).toBeGreaterThan(-1);
+      expect(at).toBeLessThan(brew);
+      // In a dry run no waiter command runs at all.
+      if (dry) expect(h.calls.some((c) => c.includes("svc-waiter.sh"))).toBe(false);
+    }
+    const missing = await run({ ...SVC_BREW }, { dryRun: true, cfg: { deferred: [SVC] } });
+    expect(missing.log.join("\n")).toContain("dry-run: deferred waiter: svc: NOT ARMED: the waiter script is missing, nothing will restart it;");
+    const hold = await run({ ...SVC_BREW, files: { ...SVC_BREW.files, [SVC.waiter]: "x", [SVC.holdFile]: "" } }, { dryRun: true, cfg: { deferred: [SVC] } });
+    expect(hold.log.join("\n")).toContain("dry-run: deferred waiter: svc: on hold, will not restart (release: rm /state.test/svc-hold);");
+    const quar = await run({ ...SVC_BREW, files: { ...SVC_BREW.files, [SVC.waiter]: "x", [SVC.quarantineFile]: "" } }, { dryRun: true, cfg: { deferred: [SVC] } });
+    expect(quar.log.join("\n")).toContain("dry-run: deferred waiter: svc: quarantined, will not restart (see /state.test/svc-quarantine);");
+    const none = await run({ ...SVC_BREW }, { dryRun: true });
+    expect(none.log.join("\n")).not.toContain("deferred waiter:");
+    // Quarantine wins over a hold, as in handoff().
+    const both = await run({ ...SVC_BREW, files: { ...SVC_BREW.files, [SVC.waiter]: "x", [SVC.holdFile]: "", [SVC.quarantineFile]: "" } }, { dryRun: true, cfg: { deferred: [SVC] } });
+    expect(both.log.join("\n")).toContain("dry-run: deferred waiter: svc: quarantined, will not restart");
+    expect(both.log.join("\n")).not.toContain("svc: on hold, will not restart");
+  });
+
   test("a deferred service on hold is reported, not restarted", async () => {
     const r = await run({ ...SVC_BREW, files: { ...SVC_BREW.files, [SVC.holdFile]: "" } }, { cfg: { deferred: [SVC] } });
     expect(r.brew).toContain("svc(on hold, not restarted)");
