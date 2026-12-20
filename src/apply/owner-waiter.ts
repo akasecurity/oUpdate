@@ -364,6 +364,11 @@ export interface OwnerWaiterOptions {
   staleOwners?: readonly StaleOwner[];
   /** A release check's inline restart: an owner no entry matches, not named, keeps the job as recorded (never dropped mid-check). */
   keepUnmatched?: boolean;
+  /**
+   * apply.restartHelper (a release check only): a job of a package the helper lists is restarted by `sudo -n <helper> <package>` unless a staleOwners entry says
+   * otherwise (OUP-645): the plain `sudo -n launchctl kickstart` is not the fallback for a package the helper covers (the user running oupdate has no grant for it).
+   */
+  restartHelper?: { path: string; packages: string[]; timeoutSec?: number };
   /** The busy gate (restart-gate.ts), asked right before a Tailscale-owned job's restart (after the idle wait). Absent, or ungated (the rollback): not asked. */
   busyGate?: readonly string[];
   /** The uid a command job's pid must still run as right before its restart (default this process's: the run that queued it runs as the same user). */
@@ -499,6 +504,12 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     // No entry: a named owner is kickstarted; another owner of a release check keeps its recorded launchctl method (as on
     // main), an argv never taken from a record; a queued stale job is not tried.
     if (!owner) {
+      // The helper covers the package of this job's keg (Cellar/<package>/<version>): its argv, with the helper's own bound.
+      // Only the formula's own service label, in the system domain (as the run's own restart does): another owner of the check keeps its method.
+      const pkg = basename(dirname(q.keg));
+      if (o.keepUnmatched && o.restartHelper?.packages.includes(pkg) && q.target.startsWith("system/") && (q.label === `sh.brew.${pkg}` || q.label === `homebrew.mxcl.${pkg}`)) {
+        return { ...base, restart: ["/usr/bin/sudo", "-n", o.restartHelper.path, pkg], ...(o.restartHelper.timeoutSec !== undefined ? { restartTimeoutSec: o.restartHelper.timeoutSec } : {}) };
+      }
       if (q.named) return base;
       if (!o.keepUnmatched) return undefined;
       const { restartTimeoutSec: _rt, probe: _pr, restart, ...kept } = q;
@@ -686,7 +697,8 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
       pid = again.pid;
     }
     await hooks.restarting?.(plist);
-    return finish(q, (await restartJob(q)) ?? (await health(q, pid)), plist);
+    const restartWhy = await restartJob(q);
+    return finish(q, restartWhy ?? (await health(q, pid)), plist, restartWhy !== undefined);
   };
   /**
    * The stale pid read again: "matches" (its command line still matches the job's glob), "gone" (it ended: ps exits 1 with
@@ -756,10 +768,11 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
       break;
     }
     await hooks.restarting?.(undefined);
-    return finish(q, (await restartJob(q)) ?? (await commandHealth(q, q.pid)), undefined);
+    const restartWhy = await restartJob(q);
+    return finish(q, restartWhy ?? (await commandHealth(q, q.pid)), undefined, restartWhy !== undefined);
   };
   /** The job's result from why its restart or health failed (undefined: restarted). A failed job's label is marked failed. */
-  const finish = async (q: QueuedOwner, why: string | undefined, plist: string | undefined): Promise<OwnerJobResult> => {
+  const finish = async (q: QueuedOwner, why: string | undefined, plist: string | undefined, restartFailed = false): Promise<OwnerJobResult> => {
     if (why === undefined) return { kind: "restarted", line: `restarted ${shown(q.label)}` };
     await markFailed(q.label);
     // A restart that outlived its bound (a root helper that ignored SIGTERM, which oupdate cannot signal) may still finish: held, not a plain failure.
@@ -767,7 +780,7 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
       const left = why.slice(RUNNING.length);
       return { kind: "failed", running: Number(left), ...(Array.isArray(q.restart) ? { argv: q.restart } : {}), line: `held: ${shown(q.label)} restart still running after its time bound (pid ${left}) — oupdate cannot signal a root process, FAILED and not retried: once \`ps -g ${left}\` shows it gone, check the job: ${rollback(q, plist)}` };
     }
-    return { kind: "failed", line: `FAILED: ${shown(q.label)} not healthy after restart (${why}) — ${rollback(q, plist)}` };
+    return { kind: "failed", line: `FAILED: ${shown(q.label)} ${restartFailed ? "restart failed" : "not healthy after restart"} (${why}) — ${rollback(q, plist)}` };
   };
   /**
    * A job another step restarted this run (the restart step's kickstart onto the upgraded keg): not restarted again, but held to the same check as after

@@ -431,6 +431,8 @@ export async function releaseChecksSection(rt: RunCtx) {
           if ("running" in o && o.running !== undefined && o.argv) {
             // Kept for the run: no `after`, no other restart of the owners this argv covers, and no owner waiter beside it (the key is no package name).
             restartOpts.helperRunning?.set(ownerArgvKey(o.argv), o.running);
+            // The helper started as this check's owner restart is the formula's helper: kept under the formula too, so the rollback and the run's own restart see it (liveRestartPid) and start no second one beside it.
+            if (cfg.restartHelper && o.argv[2] === cfg.restartHelper.path) restartOpts.helperRunning?.set(last(f), o.running);
           }
           const kind = into.some((s) => s.includes("FAILED")) ? "failed" : o.kind;
           // Whether a process is left on a keg it must leave is the pre-check gate's to see.
@@ -620,7 +622,7 @@ async function ownerJobs(rt: RunCtx, jobs: QueuedOwner[], phase: "new" | "restor
     now: clock.now, sleep: clock.sleep, httpStatus: clock.httpStatus, takeLock: async () => true, releaseLock: async () => {},
     log: (l) => log.push(`    owner: ${l}`),
   };
-  const ops = ownerOps(env, { dir: ownerDir(cfg.stateDir), lsof: cfg.lsof, staleOwners: cfg.staleOwners ?? [], keepUnmatched: true, ...ownerGate(cfg, phase) });
+  const ops = ownerOps(env, { dir: ownerDir(cfg.stateDir), lsof: cfg.lsof, staleOwners: cfg.staleOwners ?? [], keepUnmatched: true, ...(cfg.restartHelper ? { restartHelper: { path: cfg.restartHelper.path, packages: cfg.restartHelper.packages, ...(cfg.restartHelper.timeoutSec !== undefined ? { timeoutSec: cfg.restartHelper.timeoutSec } : {}) } } : {}), ...ownerGate(cfg, phase) });
   let kind: "ok" | "busy" | "failed" = "ok";
   let running: number | undefined;
   let runningArgv: string[] | undefined;

@@ -931,7 +931,7 @@ describe("owner waiter", () => {
       const w = owEnv({ bootstrapRc: 5 });
       w.queue(svcctl());
       expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0 })).toBe(1);
-      expect(w.outcome()[0]).toBe(`FAILED: org.example.model-server not healthy after restart (bootstrap rc 5) — bootstrap again: sudo launchctl bootstrap system ${PLIST}`);
+      expect(w.outcome()[0]).toBe(`FAILED: org.example.model-server restart failed (bootstrap rc 5) — bootstrap again: sudo launchctl bootstrap system ${PLIST}`);
       expect(w.files.get(`${Q}/failed`)).toBe("org.example.model-server\n");
     });
     test("with appendFile: a failed label is appended, never rewritten (a release check's inline restart shares the file)", async () => {
@@ -972,14 +972,14 @@ describe("owner waiter", () => {
       const w = owEnv({ argvRc: 3, restartTarget: T });
       w.queue(host());
       expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0 })).toBe(1);
-      expect(w.outcome()[0]).toBe(`FAILED: org.example.host not healthy after restart (restart rc 3) — rollback: ${JSON.stringify(ARGV)}`);
+      expect(w.outcome()[0]).toBe(`FAILED: org.example.host restart failed (restart rc 3) — rollback: ${JSON.stringify(ARGV)}`);
       expect(w.files.get(`${Q}/failed`)).toBe("org.example.host\n");
     });
     test("a timeout: FAILED", async () => {
       const w = owEnv({ argvTimedOut: true, restartTarget: T });
       w.queue(host());
       expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0 })).toBe(1);
-      expect(w.outcome()[0]).toStartWith("FAILED: org.example.host not healthy after restart (restart timed out)");
+      expect(w.outcome()[0]).toStartWith("FAILED: org.example.host restart failed (restart timed out)");
     });
     test("a timeout whose process is still running (a root helper that ignored SIGTERM): a distinct held line naming the pid, still marked failed and the queue stopped", async () => {
       // A real process in its own group stands for the root helper oupdate could not kill.
@@ -1004,7 +1004,7 @@ describe("owner waiter", () => {
       const w = owEnv({ argvTimedOut: true, argvTimedOutPid: child.pid, restartTarget: T });
       w.queue(host());
       expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0 })).toBe(1);
-      expect(w.outcome()[0]).toStartWith("FAILED: org.example.host not healthy after restart (restart timed out)");
+      expect(w.outcome()[0]).toStartWith("FAILED: org.example.host restart failed (restart timed out)");
     });
     test("health is still checked after an argv restart that exits 0: the same pid is FAILED", async () => {
       const w = owEnv({ pids: { [T]: ["20", "20"] }, restartTarget: T });
@@ -1016,7 +1016,7 @@ describe("owner waiter", () => {
       const w = owEnv({ restartTarget: T });
       w.queue(host({ restart: ["/opt/restart.test/hang"] }));
       expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0, restartTimeoutMs: 20 })).toBe(1);
-      expect(w.outcome()[0]).toBe(`FAILED: org.example.host not healthy after restart (restart timed out) — rollback: ["/opt/restart.test/hang"]`);
+      expect(w.outcome()[0]).toBe(`FAILED: org.example.host restart failed (restart timed out) — rollback: ["/opt/restart.test/hang"]`);
       expect(w.files.get(`${Q}/failed`)).toBe("org.example.host\n");
       expect(w.files.has(`${Q}/inprogress.json`)).toBe(false);
     });
@@ -1061,6 +1061,45 @@ describe("owner waiter", () => {
       await ownerOps(w.env, { ...opts, idleMs: 0, staleOwners: [], keepUnmatched: true }).job(host({ required: true, named: true }), { ignoreFailed: true });
       expect(w.calls).toContain(`sudo -n launchctl kickstart -k ${T}`);
       expect(w.calls.some((c) => c.startsWith("/usr/bin/sudo"))).toBe(false);
+    });
+    test("a release check's owner of a package apply.restartHelper lists is restarted by the helper, with its bound; an entry that says otherwise wins; another package keeps kickstart (OUP-645)", async () => {
+      // Fails on: the restartHelper branch of derive in ownerOps (owner-waiter.ts): the plain sudo kickstart (no grant for the user running oupdate) used for a package the helper covers.
+      const helper = { path: "/opt/helper.test/restart", packages: ["bun"], timeoutSec: 45 };
+      const BREW = "system/sh.brew.bun";
+      const brew = (over: Partial<QueuedOwner> = {}) => host({ label: "sh.brew.bun", target: BREW, required: true, named: true, restart: undefined, ...over });
+      const w = owEnv({ pids: { [BREW]: ["20", "21"] } });
+      await ownerOps(w.env, { ...opts, idleMs: 0, staleOwners: [], keepUnmatched: true, restartHelper: helper }).job(brew(), { ignoreFailed: true });
+      expect(w.calls).toContain("/usr/bin/sudo -n /opt/helper.test/restart bun");
+      expect(w.calls.some((c) => c.includes("kickstart"))).toBe(false);
+      // Not named, no entry: the same for the formula's own label.
+      const w2 = owEnv({ pids: { [BREW]: ["20", "21"] } });
+      await ownerOps(w2.env, { ...opts, idleMs: 0, staleOwners: [], keepUnmatched: true, restartHelper: helper }).job(brew({ named: undefined }), { ignoreFailed: true });
+      expect(w2.calls).toContain("/usr/bin/sudo -n /opt/helper.test/restart bun");
+      // Another owner of the check (a label that is not the formula's own service) keeps its method: the helper restarts the formula's service, not this job.
+      const wo = owEnv();
+      await ownerOps(wo.env, { ...opts, idleMs: 0, staleOwners: [], keepUnmatched: true, restartHelper: helper }).job(host({ required: true, named: true }), { ignoreFailed: true });
+      expect(wo.calls.some((c) => c.includes("/opt/helper.test"))).toBe(false);
+      expect(wo.calls).toContain(`sudo -n launchctl kickstart -k ${T}`);
+      // A staleOwners entry for the label says otherwise: its restart wins.
+      const w3 = owEnv({ pids: { [BREW]: ["20", "21"] } });
+      await ownerOps(w3.env, { ...opts, idleMs: 0, staleOwners: [{ match: "sh.brew.bun", restart: ["/opt/own.test/restart"] }], keepUnmatched: true, restartHelper: helper }).job(brew(), { ignoreFailed: true });
+      expect(w3.calls).toContain("/opt/own.test/restart");
+      expect(w3.calls.some((c) => c.startsWith("/usr/bin/sudo -n /opt/helper.test"))).toBe(false);
+      // A package the helper does not list keeps the kickstart default; no helper at all too.
+      const w4 = owEnv({ pids: { [BREW]: ["20", "21"] } });
+      await ownerOps(w4.env, { ...opts, idleMs: 0, staleOwners: [], keepUnmatched: true, restartHelper: { ...helper, packages: ["other"] } }).job(brew(), { ignoreFailed: true });
+      expect(w4.calls).toContain(`sudo -n launchctl kickstart -k ${BREW}`);
+      // Outside a release check (no keepUnmatched) the helper is not consulted.
+      const w5 = owEnv({ pids: { [BREW]: ["20", "21"] } });
+      await ownerOps(w5.env, { ...opts, idleMs: 0, staleOwners: [{ match: "sh.brew.bun" }], restartHelper: helper }).job(brew(), { ignoreFailed: true });
+      expect(w5.calls.some((c) => c.startsWith("/usr/bin/sudo -n /opt/helper.test"))).toBe(false);
+    });
+    test("a failed restart is said as a failed restart, not as an unhealthy daemon; an unhealthy one after a good restart keeps the old words (OUP-644)", async () => {
+      // Fails on: the restartFailed flag of finish (owner-waiter.ts): 'not healthy after restart (kickstart rc 1)' printed for a kickstart that never restarted anything.
+      const w = owEnv({ kickRc: 1 });
+      const r = await ownerOps(w.env, { ...opts, idleMs: 0, staleOwners: [], keepUnmatched: true }).job(host({ required: true, named: true, restart: undefined }), { ignoreFailed: true });
+      expect(r.line).toContain("FAILED: org.example.host restart failed (kickstart rc 1)");
+      expect(r.line).not.toContain("not healthy after restart");
     });
     test("a release check's other owner (found, not named) no entry matches: its recorded method runs (as on main), never kickstart, never dropped", async () => {
       const w = owEnv();
@@ -1283,7 +1322,7 @@ describe("owner waiter", () => {
       w.queue(host());
       await runOwnerWaiter(w.env, { ...opts, idleMs: 0, staleOwners: [{ match: "org.example.host", restart: ["/opt/restart.test/hang"], restartTimeoutSec: 1 }] });
       expect(seen).toEqual([1000]);
-      expect(w.outcome()[0]).toStartWith("FAILED: org.example.host not healthy after restart (restart timed out)");
+      expect(w.outcome()[0]).toStartWith("FAILED: org.example.host restart failed (restart timed out)");
     });
     test("a queue entry whose argv restart is not an absolute argv is unreadable: never run", async () => {
       const w = owEnv({ restartTarget: T });
