@@ -17,6 +17,7 @@ import { DEFAULT_FRESHNESS, type FreshnessConfig } from "./freshness.ts";
 import type { ClaudePluginsConfig } from "./claude-plugins.ts";
 import { DEFAULT_PI_ROOTS, type PiPackagesConfig } from "./extensions/pi.ts";
 import type { PiPinConfig } from "./extensions/pin.ts";
+import { TREE_CEILING_BYTES, TREE_CEILING_FILES } from "./tree.ts";
 import { parseFirewallAllow, type FirewallAllow } from "./firewall.ts";
 import { LABEL_OK, OS_UPDATE_DEFAULTS, SERVICE_OK, USER_NAME, type GoAhead, type OsUpdateConfig } from "./osupdate.ts";
 import { validateReviewerSpec, type ReviewerSpec } from "../adapters/reviewer/spec.ts";
@@ -292,6 +293,19 @@ function flag(o: Obj, k: string, where: string): boolean {
   if (v === undefined) return false;
   if (typeof v !== "boolean") throw new Error(`${where}.${k} must be true or false`);
   return v;
+}
+
+/** An extension lane's maxFiles / maxBytes: positive integers, at most the tree.ts ceiling (a bigger one is an error, never clamped); absent keys stay absent so the default holds. */
+function treeLimitKeys(c: Obj, w: string): { maxFiles?: number; maxBytes?: number } {
+  const out: { maxFiles?: number; maxBytes?: number } = {};
+  for (const [k, ceil] of [["maxFiles", TREE_CEILING_FILES], ["maxBytes", TREE_CEILING_BYTES]] as const) {
+    const v = c[k];
+    if (v === undefined) continue;
+    if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 1) throw new Error(`${w}.${k} must be a positive whole number`);
+    if (v > ceil) throw new Error(`${w}.${k} must be at most ${ceil}`);
+    out[k] = v;
+  }
+  return out;
 }
 
 function path(o: Obj, k: string, where: string): string | undefined {
@@ -801,7 +815,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
       const pw = `${ew}.pi-pin`;
       const c = e["pi-pin"];
       if (!isObj(c)) throw new Error(`${pw} must be an object`);
-      for (const k of Object.keys(c)) if (!["pins", "review", "afterWrite"].includes(k)) throw new Error(`${pw}: unknown key ${k}`);
+      for (const k of Object.keys(c)) if (!["pins", "review", "afterWrite", "maxFiles", "maxBytes"].includes(k)) throw new Error(`${pw}: unknown key ${k}`);
       if (!Array.isArray(c.pins) || !c.pins.length) throw new Error(`${pw}.pins is required`);
       const pins = c.pins.map((x: unknown, i: number) => {
         if (!isObj(x)) throw new Error(`${pw}.pins[${i}] must be an object`);
@@ -814,20 +828,20 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
       if (c.review !== undefined && typeof c.review !== "boolean") throw new Error(`${pw}.review must be true or false`);
       const aw = c.afterWrite;
       if (aw !== undefined && (!Array.isArray(aw) || !aw.length || aw.some((s: unknown) => typeof s !== "string" || !s))) throw new Error(`${pw}.afterWrite must be a non-empty list of strings`);
-      extensions["pi-pin"] = { pins, review: c.review !== false, ...(aw ? { afterWrite: aw as string[] } : {}) };
+      extensions["pi-pin"] = { pins, review: c.review !== false, ...(aw ? { afterWrite: aw as string[] } : {}), ...treeLimitKeys(c, pw) };
     }
     if (e["pi-package"] !== undefined) {
       const pw = `${ew}.pi-package`;
       const c = e["pi-package"];
       if (!isObj(c)) throw new Error(`${pw} must be an object`);
-      for (const k of Object.keys(c)) if (!["roots", "review", "bin"].includes(k)) throw new Error(`${pw}: unknown key ${k}`);
+      for (const k of Object.keys(c)) if (!["roots", "review", "bin", "maxFiles", "maxBytes"].includes(k)) throw new Error(`${pw}: unknown key ${k}`);
       const roots = list(c, "roots", pw, true) ?? DEFAULT_PI_ROOTS;
       roots.forEach((p, i) => {
         if (!isAbsolute(p) && !p.startsWith("~/")) throw new Error(`${pw}.roots[${i}] must be an absolute path or start with ~/`);
       });
       if (c.review !== undefined && typeof c.review !== "boolean") throw new Error(`${pw}.review must be true or false`);
       const bin = path(c, "bin", pw);
-      extensions["pi-package"] = { roots, review: c.review !== false, ...(bin ? { bin } : {}) };
+      extensions["pi-package"] = { roots, review: c.review !== false, ...(bin ? { bin } : {}), ...treeLimitKeys(c, pw) };
     }
   }
   if (extensions && !Object.keys(extensions).length) extensions = undefined;

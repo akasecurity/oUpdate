@@ -6,7 +6,7 @@ import { parseApplyConfig } from "../../src/apply/config.ts";
 import { treeSha256V1 } from "../../src/apply/extensions/bundle.ts";
 import { partText, treeHash } from "../../src/apply/extensions/lane.ts";
 import { installHookHold, originHold } from "../../src/apply/extensions/spec.ts";
-import { piPinLane, type PiPinEnv } from "../../src/apply/extensions/pin.ts";
+import { piPinLane, type PiPinConfig, type PiPinEnv } from "../../src/apply/extensions/pin.ts";
 import { noteFreshness } from "../../src/apply/run-steps.ts";
 import { renderDigest } from "../../src/host/digest.ts";
 import type { Exec } from "../../src/apply/exec.ts";
@@ -34,7 +34,7 @@ const treeOf = (v: string, extra: Record<string, string> = {}) => tree({ ".packa
 const pinFile = (value: unknown, other: unknown = 1) => JSON.stringify({ pi: { package: value, other } }, null, 2) + "\n";
 const OLD_PIN = "npm:example-ext@0.48.0";
 
-function world(o: { text?: string; latest?: string; dryRun?: boolean; review?: boolean; verdict?: { approved: boolean; reason?: string }; trees?: Record<string, Map<string, TreeEntry>>; bundles?: string[]; afterWrite?: string[]; afterRc?: number; mvRc?: number; changeOnSecondRead?: boolean; pins?: { file: string; key: string; name?: string }[]; files?: Record<string, string>; installAs?: string; afterRcs?: number[]; freshTree?: Map<string, TreeEntry>; raceOnMv?: { hash: string; nest?: boolean }; linkTo?: string; omitPkg?: boolean; alive?: (pid: number) => boolean; failWrite?: string; afterMv?: "drop" | { hash: string } }) {
+function world(o: { limits?: { maxFiles?: number; maxBytes?: number }; text?: string; latest?: string; dryRun?: boolean; review?: boolean; verdict?: { approved: boolean; reason?: string }; trees?: Record<string, Map<string, TreeEntry>>; bundles?: string[]; afterWrite?: string[]; afterRc?: number; mvRc?: number; changeOnSecondRead?: boolean; pins?: { file: string; key: string; name?: string }[]; files?: Record<string, string>; installAs?: string; afterRcs?: number[]; freshTree?: Map<string, TreeEntry>; raceOnMv?: { hash: string; nest?: boolean }; linkTo?: string; omitPkg?: boolean; alive?: (pid: number) => boolean; failWrite?: string; afterMv?: "drop" | { hash: string } }) {
   const files = new Map<string, string>(Object.entries({ [FILE]: o.text ?? pinFile(OLD_PIN), ...(o.files ?? {}) }));
   const trees = new Map(Object.entries({ "0.48.0": treeOf("0.48.0"), "0.49.0": treeOf("0.49.0"), ...(o.trees ?? {}) }));
   const stageTrees = new Map<string, Map<string, TreeEntry>>();
@@ -127,8 +127,11 @@ function world(o: { text?: string; latest?: string; dryRun?: boolean; review?: b
     review: async (a) => (reviews.push(a.diff), o.verdict ?? { approved: true }),
     notify: async () => {},
   };
-  const cfg = { pins: o.pins ?? [{ file: "~/launcher/pins.json", key: "pi.package" }], review: o.review ?? true, ...(o.afterWrite ? { afterWrite: o.afterWrite } : {}) };
-  return { env, cfg, calls, writes, files, reviews, bundleText, go: () => piPinLane(cfg, env) };
+  const seenLimits: unknown[] = [];
+  const baseRead = env.readTree;
+  env.readTree = (d, side, limits) => (seenLimits.push(limits), baseRead(d, side, limits));
+  const cfg: PiPinConfig = { pins: o.pins ?? [{ file: "~/launcher/pins.json", key: "pi.package" }], review: o.review ?? true, ...(o.afterWrite ? { afterWrite: o.afterWrite } : {}), ...(o.limits ?? {}) };
+  return { env, cfg, calls, writes, files, reviews, bundleText, seenLimits, go: () => piPinLane(cfg, env) };
 }
 
 describe("report", () => {
@@ -778,6 +781,33 @@ describe("treeSha256V1", () => {
     const files = new Map<string, TreeEntry>([["a", file("1")], ["B", file("2")], ["é", file("3")]]);
     const line = (n: string, c: string) => `f - ${createHash("sha256").update(c).digest("hex")} ${n}`;
     expect(treeSha256V1(files)).toBe(createHash("sha256").update([line("B", "2"), line("a", "1"), line("é", "3")].join("\n")).digest("hex"));
+  });
+});
+
+describe("tree limits (OUP-651)", () => {
+  const cfg = (e: unknown) => JSON.stringify({ apply: { stateDir: "/state.test", extensions: e } });
+  const pins = [{ file: "/abs/p.json", key: "k" }];
+  test("maxFiles and maxBytes on pi-pin and pi-package are kept; absent keys stay absent; above the ceiling, zero, fractional or text is a config error", () => {
+    // Fails on: treeLimitKeys in config.ts and the key lists of the two extension blocks.
+    expect(parseApplyConfig(cfg({ "pi-pin": { pins, maxFiles: 20000, maxBytes: 209715200 } }), "hosta").extensions).toEqual({ "pi-pin": { pins, review: true, maxFiles: 20000, maxBytes: 209715200 } });
+    expect(parseApplyConfig(cfg({ "pi-package": { roots: ["/r"], maxFiles: 9000 } }), "hosta").extensions).toEqual({ "pi-package": { roots: ["/r"], review: true, maxFiles: 9000 } });
+    expect(parseApplyConfig(cfg({ "pi-pin": { pins } }), "hosta").extensions).toEqual({ "pi-pin": { pins, review: true } });
+    for (const [lane, extra] of [["pi-pin", { pins }], ["pi-package", { roots: ["/r"] }]] as const) {
+      expect(() => parseApplyConfig(cfg({ [lane]: { ...extra, maxFiles: 20001 } }), "hosta")).toThrow(`apply.extensions.${lane}.maxFiles must be at most 20000`);
+      expect(() => parseApplyConfig(cfg({ [lane]: { ...extra, maxBytes: 209715201 } }), "hosta")).toThrow(`apply.extensions.${lane}.maxBytes must be at most 209715200`);
+      for (const k of ["maxFiles", "maxBytes"]) for (const bad of [0, -1, 1.5, "9", null, true]) expect(() => parseApplyConfig(cfg({ [lane]: { ...extra, [k]: bad } }), "hosta")).toThrow(`${lane}.${k} must be a positive whole number`);
+    }
+  });
+  test("the pin lane reads its staged tree with the lane's limits, and with none when the keys are unset", async () => {
+    // Fails on: withTreeLimits in lane.ts / piPinLane: the staged read ignoring the keys.
+    const on = world({ limits: { maxFiles: 20000, maxBytes: 209715200 } });
+    await on.go();
+    expect(on.seenLimits.length).toBeGreaterThan(0);
+    expect(on.seenLimits.every((l) => JSON.stringify(l) === JSON.stringify({ maxFiles: 20000, maxBytes: 209715200 }))).toBe(true);
+    const off = world({});
+    await off.go();
+    expect(off.seenLimits.length).toBeGreaterThan(0);
+    expect(off.seenLimits.every((l) => l === undefined)).toBe(true);
   });
 });
 

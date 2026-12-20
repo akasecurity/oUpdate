@@ -15,6 +15,11 @@ export type Tree = { ok: true; files: Map<string, TreeEntry> } | { ok: false; wh
 /** Most files and bytes a tree read takes; a bigger plugin is not read (and so held). */
 export const TREE_MAX_FILES = 5000;
 export const TREE_MAX_BYTES = 64 * 1024 * 1024;
+/** The most a lane's maxFiles / maxBytes keys may raise those two limits to (a bigger value is a config error). */
+export const TREE_CEILING_FILES = 20000;
+export const TREE_CEILING_BYTES = 200 * 1024 * 1024;
+/** The limits of one tree read; each part defaults to TREE_MAX_FILES / TREE_MAX_BYTES. */
+export type TreeLimits = { maxFiles?: number; maxBytes?: number };
 /**
  * What a read leaves out, by where the tree comes from:
  *   candidate: nothing (a staged fetch keeps its repository outside the tree);
@@ -53,7 +58,10 @@ export function isInUseMarker(dir: string): boolean {
 export const fileMode = (mode: number) => mode & 0o7777;
 
 /** The real directory walk: lstat only (a symlink is never followed, kept with its target); a FIFO, device or socket is no tree. */
-export function readTreeAt(dir: string, side: TreeSide = "candidate"): Tree {
+export function readTreeAt(dir: string, side: TreeSide = "candidate", limits: TreeLimits = {}): Tree {
+  const maxFiles = limits.maxFiles ?? TREE_MAX_FILES;
+  const maxBytes = limits.maxBytes ?? TREE_MAX_BYTES;
+  const tooBig = () => new Error(`more than ${maxFiles} files or ${maxBytes} bytes`);
   const files = new Map<string, TreeEntry>();
   let bytes = 0;
   try {
@@ -68,19 +76,19 @@ export function readTreeAt(dir: string, side: TreeSide = "candidate"): Tree {
         if (!rel && side === "checkout" && name === ".git" && st.isDirectory()) continue;
         if (!rel && side === "installed" && name === ".in_use" && isInUseMarker(full)) continue;
         if (st.isDirectory()) {
-          if (files.size >= TREE_MAX_FILES) throw new Error(`more than ${TREE_MAX_FILES} files or ${TREE_MAX_BYTES} bytes`);
+          if (files.size >= maxFiles) throw tooBig();
           files.set(r, { kind: "dir", mode: fileMode(st.mode) });
           walk(r);
         }
         else if (st.isSymbolicLink()) {
-          if (files.size >= TREE_MAX_FILES) throw new Error(`more than ${TREE_MAX_FILES} files or ${TREE_MAX_BYTES} bytes`);
+          if (files.size >= maxFiles) throw tooBig();
           {
             const raw = readlinkSync(full, "buffer");
             files.set(r, { kind: "link", target: raw.toString("utf8"), raw: new Uint8Array(raw) });
           }
         } else if (st.isFile()) {
           bytes += st.size;
-          if (files.size >= TREE_MAX_FILES || bytes > TREE_MAX_BYTES) throw new Error(`more than ${TREE_MAX_FILES} files or ${TREE_MAX_BYTES} bytes`);
+          if (files.size >= maxFiles || bytes > maxBytes) throw tooBig();
           files.set(r, { kind: "file", mode: fileMode(st.mode), bytes: new Uint8Array(readFileSync(full)) });
         } else throw new Error(`${r} is not a file, directory or symlink`);
       }

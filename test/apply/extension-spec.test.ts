@@ -89,6 +89,26 @@ function world(o: { entries?: unknown[]; latest?: Record<string, string>; dryRun
   return { env, cfg, calls, cwds, envs, files, reviews, log, trees, piSaw, go: () => piPackagesLane(cfg, env) };
 }
 
+describe("tree limits (OUP-651)", () => {
+  test("the pi-package lane reads its trees with the lane's maxFiles and maxBytes, and with none when unset", async () => {
+    // Fails on: withTreeLimits in piPackagesLane (pi.ts): the keys parsed and ignored.
+    const seen: unknown[] = [];
+    const w = world({ dryRun: false, entries: ["npm:example-pi-ext@0.48.0"] });
+    const base = w.env.readTree;
+    w.env.readTree = (d, side, limits) => (seen.push(limits), base(d, side, limits));
+    await piPackagesLane({ ...w.cfg, maxFiles: 123, maxBytes: 456 }, w.env);
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((l) => JSON.stringify(l) === JSON.stringify({ maxFiles: 123, maxBytes: 456 }))).toBe(true);
+    seen.length = 0;
+    const w2 = world({ dryRun: false, entries: ["npm:example-pi-ext@0.48.0"] });
+    const base2 = w2.env.readTree;
+    w2.env.readTree = (d, side, limits) => (seen.push(limits), base2(d, side, limits));
+    await piPackagesLane(w2.cfg, w2.env);
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((l) => l === undefined)).toBe(true);
+  });
+});
+
 describe("report", () => {
   test("a pinned and a bare npm entry are compared with the registry; other entries are left alone; a newer one is a freshness entry", async () => {
     // Fails on: the `match` regex of the pi spec (pi.ts): the npm entries not read, or a local path read as a package.
