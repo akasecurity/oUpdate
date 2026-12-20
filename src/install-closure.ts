@@ -8771,7 +8771,26 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean; exp?: 
         names.push({ name: st[1]!, at, prop: st[2] === ":" || /\.\s*$/.test(B.slice(Math.max(0, at - 20), at)) });
       }
       if (names.some((x) => { const seen = new Set([x.at]); return callsOf(x.name, pos, rest, dflt, seen) || strayUse(x.name, x.prop, seen); })) return true;
-      if (names.length) return false;
+      // A named function expression stored under no name this read takes (`exports.h = 1 ? function g(n) {} : 0`, `exports.h = ((function g(n) {}))`) is read as
+      // the unnamed form is (an immediate call, a callback argument, else held). A declaration starts a statement: after ; { } or a newline, or export / default.
+      let exprNamed = false;
+      if (fn?.[1] && names.length === 1) {
+        let fpos = s - fn[0].length;
+        let k = skipBack(fpos);
+        let nl = /[\n\r\u2028\u2029]/.test(B.slice(k, fpos));
+        if (/(?<![\w$.])async$/.test(B.slice(Math.max(0, k - 6), k))) {
+          fpos = k - 5;
+          k = skipBack(fpos);
+          nl ||= /[\n\r\u2028\u2029]/.test(B.slice(k, fpos));
+        }
+        const prev = B[k - 1] ?? ";";
+        // A newline starts a statement only after a token that can end one; a `:` does when no `?` of a conditional is open (`case 1:`, a label).
+        const label = prev === ":" && /(?:^|[;{}\n:])\s*(?:case\b[^:?]*|default|[A-Za-z_$][\w$]*)\s*:$/.test(B.slice(Math.max(0, k - 200), k));
+        // i++ ends a statement; so does a string, template or regex literal (blanked in B, so `prev` is the operator before it): `const p = a + 'x'\nfunction g`.
+        const post = ((prev === "+" || prev === "-") && B[k - 2] === prev) || /["'`\/]$/.test(text.slice(k, fpos).trimEnd());
+        exprNamed = !(k <= 0 || /[;{}]/.test(prev) || label || (nl && (post || !/[([,=?|&+\-*\/%<>!^~.:]/.test(prev))) || /(?<![\w$.])(?:export|default)$/.test(B.slice(Math.max(0, k - 10), k)));
+      }
+      if (names.length && !exprNamed) return false;
       // An immediate call: `(function (n) {...})(x)`, `(n => require(n))(x)`; the paren around it is no call's own paren.
       const p = skipBack(exprStart) - 1;
       if (B[p] === "(" && !/[\w$)\]]/.test(B[skipBack(p) - 1] ?? "")) {
@@ -10770,7 +10789,8 @@ function fnDefs(): FnDef[] {
     const before = heads(at);
     const bound = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?$/.exec(before);
     if (bound) return { fname: bound[1]!, kind: "named" };
-    if (/(?:\bexports|\bmodule\s*\.\s*exports)(?:\s*\.\s*[\w$]+)?\s*=\s*(?:async\s*)?$/.test(before)) return { kind: "export" };
+    // exports.h = f, exports["h"] = f: the function is reached through the export.
+    if (/(?:\bexports|\bmodule\s*\.\s*exports)(?:\s*\.\s*[\w$]+|\s*\[[^\]\n]{0,80}\])?\s*=\s*(?:async\s*)?$/.test(before) || /\bexport\s+default\s+\(\s*(?:async\s*)?$/.test(before)) return { kind: "export" };
     return { kind: "anon" };
   };
   // function name?(params): the list is read balanced, so a default such as y = String(1) does not end it.
@@ -10781,7 +10801,9 @@ function fnDefs(): FnDef[] {
     const own = stored(m.index ?? 0);
     // `const go = function inner(x) {}` is reached as go; a bare `function go(x) {}` as go.
     // The inner name is a second way in: its recursive calls are calls of this function too.
-    if (m[1] && own.kind === "named") defs.push({ fname: own.fname, alias: m[1], params, kind: "named", destructured });
+    // `exports.h = function g(n) {}` is reached through the export, as the unnamed form is; its own name only reaches its recursive calls.
+    if (m[1] && own.kind === "export") defs.push({ params, kind: "export", destructured });
+    else if (m[1] && own.kind === "named") defs.push({ fname: own.fname, alias: m[1], params, kind: "named", destructured, esm: /\bexport\s+(?:const|let|var)\s+[\w$]+\s*=\s*(?:async\s*)?$/.test(heads(m.index ?? 0)) }); // export const x = function inner(n): an ES module export
     else if (m[1]) defs.push({ fname: m[1], params, kind: "named", destructured, esm: /\bexport\s+(?:default\s+)?(?:async\s+)?$/.test(heads(m.index ?? 0)) }); // export function go: its own direct calls are read
     else defs.push({ ...own, params, destructured });
   }
