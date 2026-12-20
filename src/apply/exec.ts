@@ -27,7 +27,24 @@ export const OVER_BOUND_RC = 125;
  * partial answer. tail: a command whose output is only logged keeps the last maxBytes instead (a notice line says how many
  * earlier bytes went), and is never stopped for it.
  */
-export type Exec = (argv: string[], opts?: { env?: Record<string, string>; timeoutMs?: number; cwd?: string; stdin?: string; force?: boolean; soft?: boolean; maxBytes?: number; tail?: boolean }) => Promise<ExecResult>;
+export type Exec = (argv: string[], opts?: { env?: Record<string, string>; timeoutMs?: number; cwd?: string; stdin?: string; force?: boolean; soft?: boolean; maxBytes?: number; tail?: boolean; fifo?: boolean }) => Promise<ExecResult>;
+
+/**
+ * fifo: the command's stdout is a real FIFO, not the unix socket Bun.spawn gives a "pipe" on macOS (a client such as vaultrelease --stdout refuses a socket and
+ * releases nothing, OUP-648). The command runs under a short sh that makes a FIFO in a private temp directory, copies it to the real stdout with cat, and
+ * leaves with the command's own exit code. The words after `sh` reach the command as its argv, never spliced into the script.
+ */
+export const FIFO_SCRIPT = [
+  'oup_d=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/oup-fifo.XXXXXX") || exit 127',
+  `trap '/bin/rm -rf "$oup_d"' EXIT`,
+  "trap 'exit 143' TERM INT",
+  '/usr/bin/mkfifo "$oup_d/o" || exit 127',
+  '/bin/cat "$oup_d/o" & oup_c=$!',
+  '"$@" >"$oup_d/o"; oup_r=$?',
+  'wait "$oup_c" || exit 125',
+  'exit "$oup_r"',
+].join("; ");
+export const fifoArgv = (argv: string[]): string[] => ["/bin/sh", "-c", FIFO_SCRIPT, "sh", ...argv];
 
 /** After SIGTERM to a timed-out command's process group, SIGKILL follows this much later. */
 export const KILL_GRACE_MS = 2000;
@@ -298,9 +315,11 @@ export const realExec: Exec = async (argv, opts = {}) => {
   // A caller bug, not a runtime condition: said at once, never quietly turned into some other bound.
   if (typeof opts.maxBytes === "number" && (Number.isNaN(opts.maxBytes) || opts.maxBytes < 0)) throw new RangeError(`exec maxBytes must not be negative or NaN, got ${opts.maxBytes}`);
   if (stopping && !opts.force) return { rc: 143, out: "", err: STOPPING_NOT_STARTED };
+  // The fifo wrapper runs its first word through the shell: only a path (a word with a "/") is a program there, never a builtin such as eval or exec.
+  if (opts.fifo && (!argv[0] || !argv[0].includes("/"))) return { rc: 127, out: "", err: "exec fifo needs a command path as its first word", spawnFailed: true };
   let p: Bun.Subprocess<"ignore", "pipe", "pipe">;
   try {
-    p = Bun.spawn(argv, {
+    p = Bun.spawn(opts.fifo ? fifoArgv(argv) : argv, {
       stdin: opts.stdin === undefined ? "ignore" : new TextEncoder().encode(opts.stdin),
       stdout: "pipe",
       stderr: "pipe",

@@ -519,7 +519,7 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
       else {
         // The owner's password, asked for now (the card waits for a person for minutes): after the drain and the recheck, before anything is recorded. A card that is
         // refused, timed out or expired leaves the go-ahead unused: nothing was installed, so the same go-ahead can try again.
-        const asked = await x([...cfg.passwordCommand, "--why", `oUpdate installs ${label} on ${host}`], { soft: true, timeoutMs: PASSWORD_WAIT_MS, maxBytes: PASSWORD_MAX_OUT });
+        const asked = await x([...cfg.passwordCommand, "--why", `oUpdate installs ${label} on ${host}`], { soft: true, timeoutMs: PASSWORD_WAIT_MS, maxBytes: PASSWORD_MAX_OUT, fifo: true });
         const bad = asked.rc !== 0 || asked.timedOut || asked.truncated ? `the install password was not released (the password command ${asked.timedOut ? "timed out" : asked.truncated ? "printed too much" : asked.spawnFailed ? "did not start" : `exited ${asked.rc}`})` : passwordShape(asked.out);
         if (bad) {
           note(`os update: ${bad}`);

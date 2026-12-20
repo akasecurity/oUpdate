@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { brokerCall } from "../../src/targets/broker-client.ts";
@@ -221,5 +221,79 @@ describe("a gate never reads a partial answer", () => {
     expect(maps).toBeUndefined();
     expect(scan.clean).toBe(false);
     expect(scan.dirty).toBe("exited non-zero");
+  });
+});
+
+describe("fifo: a command's stdout is a real FIFO (OUP-648)", () => {
+  // The macOS client refuses stdout that is not a FIFO: stat fd 1 from inside the command.
+  const probe = (d: string) => {
+    const f = join(d, "probe.sh");
+    writeFileSync(f, '#!/bin/sh\nif [ -p /dev/stdout ]; then echo "fifo:$1"; else echo "notfifo:$1"; fi\nexit "${2:-0}"\n');
+    chmodSync(f, 0o755);
+    return f;
+  };
+  test("without fifo the stdout is not promised to be a FIFO; with fifo it is, and the output, the exit code and the argv words come through", async () => {
+    // Fails on: realExec's fifo wrapper (exec.ts): stdout left as Bun's socket, the output lost, or the command's exit code replaced by cat's.
+    const d = tmp();
+    const f = probe(d);
+    const r = await realExec([f, "a b;$(x)", "7"], { fifo: true });
+    expect(r.out).toBe("fifo:a b;$(x)\n");
+    expect(r.rc).toBe(7);
+    expect(r.spawnFailed).toBeUndefined();
+    const ok = await realExec([f, "x"], { fifo: true });
+    expect([ok.rc, ok.out]).toEqual([0, "fifo:x\n"]);
+  });
+  test("stderr stays separate, a missing command is rc 127, and no temp directory is left", async () => {
+    // Fails on: the redirect or the cleanup in FIFO_SCRIPT (exec.ts). TMPDIR is this test's own directory, so no other process's temp files count.
+    const d = tmp();
+    const own = join(d, "tmpdir");
+    mkdirSync(own);
+    const e = join(d, "e.sh");
+    writeFileSync(e, "#!/bin/sh\necho out\necho err >&2\n");
+    chmodSync(e, 0o755);
+    const r = await realExec([e], { fifo: true, env: { TMPDIR: own } });
+    expect([r.rc, r.out, r.err]).toEqual([0, "out\n", "err\n"]);
+    const gone = await realExec([join(d, "nope")], { fifo: true, env: { TMPDIR: own } });
+    expect(gone.rc).toBe(127);
+    expect(readdirSync(own)).toEqual([]);
+  });
+  test("the wrapper's own helpers are found by absolute path, not through PATH: a cat first on PATH never sees the output", async () => {
+    // Fails on: the absolute /bin/cat, /usr/bin/mktemp, /usr/bin/mkfifo and /bin/rm in FIFO_SCRIPT (exec.ts); the password command's PATH is not trusted.
+    const d = tmp();
+    const bin = join(d, "bin");
+    mkdirSync(bin);
+    for (const n of ["cat", "mktemp", "mkfifo", "rm"]) {
+      writeFileSync(join(bin, n), `#!/bin/sh\necho ${n} >> "${join(d, "hit")}"\nexit 3\n`);
+      chmodSync(join(bin, n), 0o755);
+    }
+    const f = probe(d);
+    const r = await realExec([f, "z"], { fifo: true, env: { PATH: `${bin}:/usr/bin:/bin`, TMPDIR: d } });
+    expect([r.rc, r.out]).toEqual([0, "fifo:z\n"]);
+    expect(existsSync(join(d, "hit"))).toBe(false);
+  });
+  test("a first word that is not a path (a shell builtin such as eval) or an empty argv is refused, never run by the shell; an exported variable named d is not touched", async () => {
+    // Fails on: the first-word check in realExec (exec.ts) and the oup_ variable names in FIFO_SCRIPT.
+    const a = await realExec(["eval", "echo hi"], { fifo: true });
+    expect([a.rc, a.out, a.spawnFailed]).toEqual([127, "", true]);
+    const b = await realExec([], { fifo: true });
+    expect([b.rc, b.spawnFailed]).toEqual([127, true]);
+    const d = tmp();
+    const e = join(d, "env.sh");
+    writeFileSync(e, '#!/bin/sh\necho "d=$d c=$c r=$r"\n');
+    chmodSync(e, 0o755);
+    const r = await realExec([e], { fifo: true, env: { d: "keep", c: "keep", r: "keep" } });
+    expect(r.out).toBe("d=keep c=keep r=keep\n");
+  });
+  test("a command that runs past the timeout is stopped with its group, the timeout reported", async () => {
+    // Fails on: the group kill reaching the wrapper's cat and the command.
+    const d = tmp();
+    const s = join(d, "slow.sh");
+    writeFileSync(s, "#!/bin/sh\nsleep 30\n");
+    chmodSync(s, 0o755);
+    const own = join(d, "tmpdir");
+    mkdirSync(own);
+    const r = await realExec([s], { fifo: true, timeoutMs: 300, soft: true, env: { TMPDIR: own } });
+    expect(r.timedOut).toBe(true);
+    expect(readdirSync(own)).toEqual([]);
   });
 });

@@ -1126,6 +1126,9 @@ describe("osUpdateStep: the install password", () => {
     const c = r.seen.find((s) => s.k === CLIENT)!;
     expect(c.argv).toEqual([PWCMD, "--stdout", "--why", WHY]);
     expect(c.opts?.stdin).toBeUndefined();
+    // OUP-648: stdout must be a real FIFO, not Bun's socket (the client refuses a socket and releases nothing).
+    expect(c.opts?.fifo).toBe(true);
+    expect(r.seen.filter((s) => s.opts?.fifo === true).map((s) => s.k)).toEqual([CLIENT]);
     expect(c.opts?.maxBytes).toBeLessThanOrEqual(1024);
     expect(c.opts?.timeoutMs).toBeGreaterThanOrEqual(660_000);
   });
