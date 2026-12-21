@@ -184,17 +184,37 @@ export const resetStopping = () => {
   stopping = false;
 };
 
+/** The longest killLive waits for the groups it SIGKILLed to be gone. */
+export const KILL_WAIT_MS = 3000;
+
+/** For tests: how killLive sees a group, how long it waits for the killed ones and how often it looks. */
+export interface KillWait {
+  alive?: (pid: number) => boolean;
+  waitMs?: number;
+  pollMs?: number;
+}
+
 /**
  * Stops every command still running: no new command starts from here on, SIGTERM to each group,
  * a short wait, then SIGKILL to every group still listed (also any started before the flag).
+ * It returns once those groups are gone, or after KILL_WAIT_MS: the stop tasks that run next
+ * (the undrain) must not reach the host before a dying command's own request does.
  */
-export async function killLive(graceMs = 500): Promise<void> {
+export async function killLive(graceMs = 500, w: KillWait = {}): Promise<void> {
   stopping = true;
   for (const pid of live) killGroup(pid, "SIGTERM");
   await new Promise((r) => setTimeout(r, graceMs));
-  for (const pid of [...live]) {
+  const killed = [...live];
+  for (const pid of killed) {
     killGroup(pid, "SIGKILL");
     live.delete(pid);
+  }
+  const alive = w.alive ?? groupAlive;
+  const end = performance.now() + (w.waitMs ?? KILL_WAIT_MS);
+  let left = killed.filter((pid) => alive(pid));
+  while (left.length > 0 && performance.now() < end) {
+    await new Promise((r) => setTimeout(r, Math.max(0, Math.min(w.pollMs ?? 20, end - performance.now()))));
+    left = left.filter((pid) => alive(pid));
   }
 }
 
