@@ -1,13 +1,15 @@
 #!/bin/bash
-# os-update install <label> | authrestart: the two rows of the OS-update step's privileged helper, run by root through a pinned sudoers grant.
+# os-update install <label>: the one row of the OS-update step's privileged helper, run by root through a pinned sudoers grant.
 # install: the label must be a whole line of the root-owned allow-list (/private/etc/os-update.conf). A macOS install on Apple silicon needs the volume owner,
-# so the helper reads ONE line from stdin (the owner's password, 1 to 256 bytes, no NUL, CR or LF, a trailing newline, nothing after it) and runs
-# `softwareupdate -i <label> --user <owner> --stdinpass` with that line on ITS stdin, and nothing else (no restart option). The owner is the one line of the
-# root-owned /private/etc/os-update.owner, never an argument. The password is never an argument, an environment variable, a file or output of this script;
-# no password on stdin (a terminal, nothing, or a bad line) is exit 2 with no prompt.
+# so the helper reads ONE line from stdin (the owner's password, 1 to 256 bytes, no NUL, CR or LF, a trailing newline, nothing after it) and runs two commands:
+#   1. `fdesetup authrestart -delayminutes -1 -inputplist` with a plist (Username = the owner, Password = that line, XML-escaped) on ITS stdin: arms an
+#      authenticated restart for the next restart (-1: none now), so the Mac comes back unlocked. Not armed (rc != 0): nothing is installed, exit as fdesetup did.
+#   2. `softwareupdate -i <label> --restart --user <owner> --stdinpass` with the password line twice on ITS stdin: installs and restarts through the update path.
+# A failure of 2 leaves 1 armed: the next restart is then an authenticated one (man fdesetup: it happens whenever the user next restarts).
+# The owner is the one line of the root-owned /private/etc/os-update.owner, never an argument. The password is never an argument, an environment variable, a file
+# or output of this script (printf is a builtin); no password on stdin (a terminal, nothing, or a bad line) is exit 2 with no prompt.
 # install also refuses (exit 2) unless the allow-list, the owner file and their directory are root-owned and not group/other-writable, the label holds only
-# letters, digits, space and . _ + - (and does not start with -), and the argument count is exact.
-# authrestart: runs `fdesetup authrestart` and nothing else. No other row exists: no reboot, no shutdown.
+# letters, digits, space and . _ + - (and does not start with -), and the argument count is exact. No other row exists: no reboot, no shutdown, no authrestart row.
 set -eu
 set +x
 # The label check below is a character-class glob: its meaning must not depend on the caller's locale.
@@ -39,15 +41,20 @@ case "${1:-}" in
     [ "${HEX:$((N-2)):2}" = 0a ] || die "the password line must end with a newline"
     i=0
     while [ "$i" -lt $((N-2)) ]; do
-      case "${HEX:$i:2}" in 00|0a|0d) die "the password holds a NUL, CR or LF byte" ;; esac
+      case "${HEX:$i:2}" in 00|0a|0d) die "the password holds a NUL, CR or LF byte" ;; 0[1-8]|0b|0c|0[e-f]|1[0-9a-f]) die "the password holds a control byte that a plist cannot carry" ;; esac
       i=$((i+2))
     done
+    PW=$(printf '%s' "${HEX:0:$((N-2))}" | /usr/bin/xxd -r -p)
+    ESC=${PW//&/'&amp;'}; ESC=${ESC//</'&lt;'}; ESC=${ESC//>/'&gt;'}
+    # 1. Arm the authenticated restart: the plist is the only thing fdesetup reads. Not armed: nothing is installed.
     rc=0
-    set -o pipefail
-    { printf '%s' "$HEX" | /usr/bin/xxd -r -p; } | "$SU" -i "$LABEL" --user "$OWNER" --stdinpass || rc=$?
+    printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>Username</key><string>%s</string><key>Password</key><string>%s</string></dict></plist>\n' "$OWNER" "$ESC" | "$FDE" authrestart -delayminutes -1 -inputplist || rc=$?
+    [ "$rc" -eq 0 ] || { PW=; ESC=; echo "os-update: the authenticated restart could not be armed (fdesetup exited $rc): nothing installed" >&2; exit "$rc"; }
+    echo "os-update: the authenticated restart is armed (next restart of this host)" >&2
+    # 2. Install and restart through the update path: --stdinpass reads the password line twice.
+    rc=0
+    printf '%s\n%s\n' "$PW" "$PW" | "$SU" -i "$LABEL" --restart --user "$OWNER" --stdinpass || rc=$?
+    PW=; ESC=
     exit "$rc" ;;
-  authrestart)
-    [ $# -eq 1 ] || die "usage: os-update authrestart"
-    exec "$FDE" authrestart ;;
-  *) die "usage: os-update install <label> | authrestart" ;;
+  *) die "usage: os-update install <label>" ;;
 esac

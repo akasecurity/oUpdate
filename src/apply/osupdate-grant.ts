@@ -1,5 +1,5 @@
 // The grant for the OS-update step's privileged helper (scripts/os-update): printed by `oupdate os-update-grant`, never installed by oUpdate.
-// Files: the helper's allow-list of labels, its owner file (the volume owner's account name), the helper, a sudoers file with exact commands (one install line per label, one authrestart line, no
+// Files: the helper's allow-list of labels, its owner file (the volume owner's account name), the helper, a sudoers file with exact commands (one install line per label, no
 // wildcard) and a short install script pinned by a hash of the four files it installs from. Reads and prints; writes nothing, needs no root.
 
 import { createHash } from "node:crypto";
@@ -24,7 +24,7 @@ export function osGrantFiles(labels: string[], o: { user: string; owner: string;
   if (uniq.length > 8) throw new Error(`${uniq.length} labels: the grant takes at most 8`);
   for (const l of uniq) if (!LABEL_OK.test(l)) throw new Error(`label ${JSON.stringify(l.slice(0, 60))} may hold only letters, digits, space and . _ + -`);
   const conf = uniq.map((l) => `${l}\n`).join("");
-  const rows = [...uniq.map((l) => `${OS_HELPER} install ${sudoersArg(l)}`), `${OS_HELPER} authrestart`];
+  const rows = uniq.map((l) => `${OS_HELPER} install ${sudoersArg(l)}`);
   const ownerText = `${o.owner}\n`;
   const sudoers = `Defaults!${OS_HELPER} !log_input, !log_output\n${o.user} ALL=(root) NOPASSWD: ${rows.join(", ")}\n`;
   const staged = `${OS_SUDOERS}.new`;

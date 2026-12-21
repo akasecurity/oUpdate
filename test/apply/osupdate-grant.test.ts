@@ -13,13 +13,13 @@ const sha = (t: string) => createHash("sha256").update(t).digest("hex");
 const byPath = (f: ReturnType<typeof osGrantFiles>, p: string) => f.find((x) => x.path === p)!;
 
 describe("osGrantFiles", () => {
-  test("the sudoers file holds one exact install command per label and the authrestart command: no wildcard, spaces escaped", () => {
-    // Fails on: sudoers in osGrantFiles (osupdate-grant.ts): a wildcard, an unescaped space or an extra command in the grant.
+  test("the sudoers file holds one exact install command per label and nothing else (no authrestart line): no wildcard, spaces escaped", () => {
+    // Fails on: sudoers in osGrantFiles (osupdate-grant.ts): a wildcard, an unescaped space or an extra command (an authrestart row included) in the grant.
     const f = osGrantFiles([L, "macOS Other 28.0-1"], { user: "ops", owner: "vol", helper: HELPER });
     expect(byPath(f, `${OS_SUDOERS}.new`).text).toBe(
-      `Defaults!${OS_HELPER} !log_input, !log_output\nops ALL=(root) NOPASSWD: ${OS_HELPER} install macOS\\ Example\\ 27.2.1-24Z99, ${OS_HELPER} install macOS\\ Other\\ 28.0-1, ${OS_HELPER} authrestart\n`,
+      `Defaults!${OS_HELPER} !log_input, !log_output\nops ALL=(root) NOPASSWD: ${OS_HELPER} install macOS\\ Example\\ 27.2.1-24Z99, ${OS_HELPER} install macOS\\ Other\\ 28.0-1\n`,
     );
-    expect(byPath(f, `${OS_SUDOERS}.new`).text).not.toMatch(/[*?]|reboot|shutdown|ALL=\(ALL\)/);
+    expect(byPath(f, `${OS_SUDOERS}.new`).text).not.toMatch(/[*?]|reboot|shutdown|authrestart|ALL=\(ALL\)/);
   });
   test("the allow-list is the labels, one per line, and the helper is the script as read", () => {
     // Fails on: conf and helper in osGrantFiles (osupdate-grant.ts): a label missing from the allow-list, or a helper that is not the file read.
@@ -109,7 +109,8 @@ describe("oupdate os-update-grant", () => {
     const r = await run({ allowLabels: [L], authrestartUser: "ops", volumeOwner: "vol", go: [go] });
     expect(r.rc).toBe(0);
     expect(r.out).toContain(`=== ${OS_CONF}  sha256 `);
-    expect(r.out).toContain(`ops ALL=(root) NOPASSWD: ${OS_HELPER} install macOS\\ Example\\ 27.2.1-24Z99, ${OS_HELPER} install macOS\\ Other\\ 28.0-1, ${OS_HELPER} authrestart`);
+    expect(r.out).toContain(`ops ALL=(root) NOPASSWD: ${OS_HELPER} install macOS\\ Example\\ 27.2.1-24Z99, ${OS_HELPER} install macOS\\ Other\\ 28.0-1\n`);
+    expect(r.out).not.toContain(`${OS_HELPER} authrestart`);
     expect(r.out).toContain(`=== ${OS_OWNER}  sha256 `);
     const named = await run({ allowLabels: [L], authrestartUser: "ops", volumeOwner: "vol" }, ["--user", "admin"]);
     expect(named.out).toContain("admin ALL=(root) NOPASSWD:");
