@@ -93,9 +93,9 @@ const ARTIFACT_LINE = {
     "Artifact: a PREBUILT download — there is no source to review, so this formula IS the whole review. brew verifies the download against the sha256 pinned in the formula, so what matters is WHERE the url points and what the install/post_install/service sections do.",
   upstream:
     "Artifact: built from source, and this tap IS the upstream project repository. The release's source diff is too large to read; the supply-chain surface of it follows the formula. Review the formula and that surface, nothing else.",
-  source: "Artifact: built from source (the upstream source diff is reviewed separately; review only the formula here).",
+  source: "Artifact: built from source (the upstream source diff is not part of this review, and the update is held until it is reviewed; review only the formula here).",
   unknown:
-    "Artifact: a release asset whose kind is not known (a prebuilt download or a source archive): review the formula as for a PREBUILT download, where the url points and what the install/post_install/service sections do, and also as a source build (the upstream source diff is reviewed separately).",
+    "Artifact: a release asset whose kind is not known (a prebuilt download or a source archive): review the formula as for a PREBUILT download, where the url points and what the install/post_install/service sections do, and also as a source build (the upstream source diff is not part of this review, and the update is held until it is reviewed).",
 };
 
 export const FORMULA_TAIL = `Check for these explicit attack indicators only:
@@ -279,9 +279,13 @@ export async function formulaReview(env: FormulaEnv, r: Reviewer, a: FormulaRevi
       if (oldText) return gate("cannot read the installed formula's url — manual review", true);
       return gate(`cannot establish the installed artifact kind (${wholeNote || "no installed formula text to compare"}) — manual review`);
     }
-    // An installed url that is not prebuilt counts: an unknown asset may have been a source archive.
+    // An installed url that is not prebuilt counts: an unknown asset may have been a source archive. Unknown on both sides is held too, but it is not called a change.
     const src = oldUrls.find((u) => artifactKind(u) !== "prebuilt");
-    if (src) return gate(`artifact kind changed ${artifactKind(src)}→${a.artifact} — manual review (installed formula had ${src})`);
+    if (src) {
+      const was = artifactKind(src);
+      if (was === a.artifact) return gate(`artifact kind ${was} in the installed and the new formula — manual review (installed formula had ${src})`);
+      return gate(`artifact kind changed ${was}→${a.artifact} — manual review (installed formula had ${src})`);
+    }
   } else if (oldUrls.length) {
     // A new source archive over an installed formula that was not source (a prebuilt download, or one of unknown kind) is a kind change too: on a listed upstream
     // tap it would otherwise take the release-surface review and the pin. An installed url that cannot be read is held below.

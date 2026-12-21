@@ -61,7 +61,8 @@ export function formulaDeps(text: string): string[] {
  * /archive/), prebuilt when its extension says so (.zip, .dmg, .pkg, a bottle), and otherwise unknown, like an empty url: a missing or unrecognised kind is held.
  */
 export function artifactKind(url: string): "prebuilt" | "source" | "unknown" {
-  if (url.includes("/releases/download/")) {
+  // The release path is read from the url without its query and fragment, like the name: a query that says /releases/download/ is not a release.
+  if ((url.split(/[?#]/)[0] ?? "").includes("/releases/download/")) {
     let asset = (url.split(/[?#]/)[0] ?? "").split("/").pop() ?? "";
     try {
       asset = decodeURIComponent(asset);

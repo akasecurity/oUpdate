@@ -2,8 +2,13 @@
 // Type B review, Type B upgrades, tap-unchanged and off-tap dependency checks and tap approval.
 //
 // Not ported yet, so held (fail closed) with a notice that says so:
-//   - a source-built package: its source diff review (the GitHub compare) is a later slice, so
-//     until then an unapproved source-built tap reads "review: n/a" in the advisory note;
+//   - a source-built package, unless its tap is listed in upstreamTaps (then its release surface is
+//     reviewed instead): its source diff review (the GitHub compare) is a later slice, so until then an
+//     unapproved source-built tap whose formula review passes reads "review: n/a" in the advisory note
+//     (a formula FLAG still reads "review: FLAG");
+//   - a package whose artifact kind is unknown (artifactKind: neither or both markers on a release
+//     asset, an empty or unrecognised url): it may be a source build, so it is held the same way and
+//     never takes the upstream-tap path;
 //   - a HEAD install: its review and the quarantine of a keg that does not match it are too.
 
 import type { Reviewer } from "../review.ts";
@@ -50,7 +55,7 @@ export const isPrereleaseVersion = (v: string): boolean => {
 export interface TypeBReview {
   /** 0 may install, 1 FLAG, 2 no review could be made (held). */
   rc: 0 | 1 | 2;
-  /** The review kind, once a verdict exists: "formula-only, prebuilt" or "formula + source". */
+  /** The review kind, once a verdict exists: "formula-only, prebuilt", "formula + release surface" (a listed upstream tap), "formula + unknown artifact" or "formula + source". */
   kind?: string;
   pin?: TapPin;
   calls: number;

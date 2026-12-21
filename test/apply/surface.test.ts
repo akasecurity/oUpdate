@@ -180,7 +180,7 @@ describe("typeBReview with upstreamTaps", () => {
     expect(v.pin).toBeUndefined();
   });
   test("a listed tap moving from a source archive to an unmarked release asset is held, never approved as upstream source", async () => {
-    // The asset name carries no platform marker, so it may be a prebuilt binary: it takes the source-to-prebuilt hold too.
+    // The asset name carries no platform marker, so it may be a prebuilt binary: it is unknown, and takes the source→unknown kind-change hold.
     const unmarked = "https://github.com/example/tool/releases/download/v1.1/tool-1.1-bin.tar.gz";
     const f = fixture({ oldUrl: SOURCE("1.0"), newUrl: unmarked, after: release() });
     const v = await typeBReview(f.env, scripted([], APPROVE).r, "tool", TAP, o([TAP]).opts);
@@ -302,6 +302,21 @@ describe("an empty or unrecognised url is never approved as a source build, list
     expect(text).toContain("artifact kind changed source→unknown");
     expect(text).not.toContain("source→prebuilt");
   });
+  // A release asset whose name carries a source and a platform marker is unknown (OUP-568 a): on a listed tap it never takes the release-surface review or the pin.
+  const BOTH = "https://github.com/example/tool/releases/download/v1.1/tool-src-darwin-arm64.tar.gz";
+  for (const [name, oldUrl] of [["source", SOURCE("1.0")], ["prebuilt", PREBUILT("1.0")], ["a both-marker", BOTH.replaceAll("1.1", "1.0")]] as const) {
+    test(`a listed upstream tap whose new url has a source and a platform marker, installed ${name}: held as unknown, with no pin and no release-surface review`, async () => {
+      for (const go of [run, bare]) {
+        const { v, text } = await go(oldUrl, BOTH, true);
+        expect([1, 2]).toContain(v.rc);
+        expect(v.pin).toBeUndefined();
+        expect(v.kind ?? "").not.toBe("formula + release surface");
+        expect(text).not.toContain("review: formula + release surface");
+        expect(text).not.toContain("APPROVEd");
+        expect(text).toContain("  review: formula + unknown artifact (not read as prebuilt or source)");
+      }
+    });
+  }
   test("an empty stable url on a listed tap is reported as an unknown artifact, never as a release-surface review", async () => {
     // Fails on: kind "formula + release surface" for an empty url (typeb.ts via artifactKind).
     const { v, text } = await run(SOURCE("1.0"), SOURCE("1.1"), true, "");
