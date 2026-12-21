@@ -726,3 +726,12 @@ describe("the pinned tailscale daemon part", () => {
     expect(section(text, "Waiting on you")).toBe("- tailscale: the daemon runs a pinned copy whose version was not read; check it");
   });
 });
+
+describe("the stuck tail is read in the brew lane only (OUP-642)", () => {
+  test("a reviewer reason in the npm lane that ends like a stuck tail is no stale-keg line", () => {
+    // Fails on: readLine (digest.ts), which read the " [<pkg>(N runs, since D) ]" tail in every lane.
+    const text = digest("=== studio summary ===\n  npm: FLAGGED — FLAG [fake(3 runs, since yesterday) ]\n");
+    expect(text).not.toContain("still on a deleted keg");
+    expect(section(text, "Held")).toContain("fake(3 runs, since yesterday)");
+  });
+});

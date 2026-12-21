@@ -41,7 +41,7 @@
 
 import { join } from "node:path";
 import { VERDICT_CONTRACT } from "../formula.ts";
-import { extensionLane, linkEscapes, partText, rcText, treeDiff, treeHash, type Cmd, type ExtensionAdapter, type ExtLatest, type LaneEnv, type LaneResult, type Screen, type Fail, type Run } from "./lane.ts";
+import { extensionLane, linkEscapes, logText, partText, rcText, treeDiff, treeHash, type Cmd, type ExtensionAdapter, type ExtLatest, type LaneEnv, type LaneResult, type Screen, type Fail, type Run } from "./lane.ts";
 
 export interface ClaudePluginsConfig {  profiles: string[];
   /** The claude binary; defaults to apply.claudeCode. */
@@ -444,8 +444,8 @@ async function claudeAdapter(cfg: ClaudePluginsConfig, env: PluginEnv): Promise<
       const line = r.rc === 0 ? r.out.split("\n").find((l) => l.trim()) : undefined;
       commit = line?.split(/\s+/)[0];
       if (!commit || !SHA.test(commit)) {
-        const why = `git ls-remote ${r.rc === 0 ? "gave no commit" : rcText(r.rc)}${r.rc !== 0 && (r.err || r.out).trim() ? `: ${(r.err || r.out).trim().split("\n").at(-1)}` : ""}`;
-        log(`${p.id}: git ls-remote ${g.url} ${g.ref ?? "HEAD"}: ${why}`);
+        const why = `git ls-remote ${r.rc === 0 ? "gave no commit" : rcText(r.rc)}${r.rc !== 0 && (r.err || r.out).trim() ? `: ${logText((r.err || r.out).trim().split("\n").at(-1)!)}` : ""}`;
+        log(`${p.id}: git ls-remote ${logText(g.url)} ${logText(g.ref ?? "HEAD")}: ${why}`);
         return { kind: "unknown", why: "git", failed: partText(why) };
       }
     }

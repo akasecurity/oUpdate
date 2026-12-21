@@ -4,6 +4,7 @@
 // scan-deny.txt, other tools' files). A dry run lists what it would delete and deletes nothing.
 
 import type { ApplyFs } from "../apply/fs.ts";
+import { logText } from "../apply/extensions/lane.ts";
 
 /** The fixed name prefixes (each pattern is `<prefix>*` with a non-empty rest). */
 export const BACKUP_PREFIXES = ["config.json.bak-", "config.json.pre-", "config.json.bak-pre-", "targets.json.pre-"] as const;
@@ -14,7 +15,7 @@ const at = (dir: string, name: string) => (dir.endsWith("/") ? dir + name : `${d
 export const isBackupName = (name: string) => BACKUP_PREFIXES.some((p) => name.length > p.length && name.startsWith(p));
 
 /**
- * Deletes the old backups in `dir`; returns the log lines. A backup is old when its mtime is before
+ * Deletes the old backups in `dir`; returns the log lines, each one line (a name or an error with a newline would start a line of its own after the summary). A backup is old when its mtime is before
  * config.json's. A failed delete is a warning line, never a failure. No config.json (or no way to
  * read mtimes): nothing is deleted. `before` is config.json's mtime when the run began: if it has
  * changed since, someone edited the file during the run, and the backup that edit made is not old.
@@ -30,14 +31,14 @@ export async function cleanOldBackups(dir: string, fs: Pick<ApplyFs, "listDir" |
     const m = await fs.mtimeMs(path);
     if (m === undefined || m >= cur) continue;
     if (dryRun) {
-      lines.push(`config backup: would delete ${path}`);
+      lines.push(`config backup: would delete ${logText(path)}`);
       continue;
     }
     try {
       await fs.remove(path);
-      lines.push(`config backup: deleted ${path}`);
+      lines.push(`config backup: deleted ${logText(path)}`);
     } catch (e) {
-      lines.push(`WARNING: config backup: could not delete ${path} (${e instanceof Error ? e.message : String(e)})`);
+      lines.push(`WARNING: config backup: could not delete ${logText(path)} (${logText(e instanceof Error ? e.message : String(e))})`);
     }
   }
   return lines;

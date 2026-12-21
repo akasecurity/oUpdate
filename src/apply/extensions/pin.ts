@@ -21,7 +21,7 @@ import { findWaiver, parseWaiverList, sha256Hex } from "../../waiver.ts";
 import { treeSha256V1 } from "./bundle.ts";
 import { REVIEW_TAIL } from "./pi.ts";
 import { NAME_OK, installHookHold, originHold, registryLatest } from "./spec.ts";
-import { extensionLane, withTreeLimits, linkEscapes, partText, rcText, treeHash, type ExtensionAdapter, type ExtItem, type LaneEnv, type LaneResult, type Run, type Screen } from "./lane.ts";
+import { extensionLane, withTreeLimits, linkEscapes, partText, pathText, rcText, treeHash, type ExtensionAdapter, type ExtItem, type LaneEnv, type LaneResult, type Run, type Screen } from "./lane.ts";
 import type { TreeEntry } from "../tree.ts";
 
 export interface PiPinConfig {
@@ -121,7 +121,7 @@ export function pinAdapter(cfg: PiPinConfig, o: { npm: string; registry: string;
     const tmp = `${final}.tmp.${env.tmpId?.() ?? `${process.pid}-${randomUUID()}`}`;
     // A bundle is written once: pins may point at it, so it is never replaced. The same tree is kept as it is; another one is a failure.
     const want = `v1 ${treeSha256V1(files)}`;
-    const fix = `move ${final} away and run again`;
+    const fix = `move ${pathText(final)} away and run again`;
     const other = `${name}@${version} already has a bundle with another tree hash, not replaced; ${fix}`;
     const have = await env.readText(join(final, "tree.sha256")).catch(() => undefined);
     if (have !== undefined) return have.trim() === want ? undefined : other;
@@ -242,7 +242,7 @@ export function pinAdapter(cfg: PiPinConfig, o: { npm: string; registry: string;
     } catch {
       return { why: "could not write the bundle files to the stage" };
     }
-    const fix = `move ${dir} away and run again`;
+    const fix = `move ${pathText(dir)} away and run again`;
     const r = await run([o.npm, "ci", "--prefix", stage, ...CI_FLAGS]);
     if (r.rc !== 0) return { why: `npm ci of the bundle of ${version} ${rcText(r.rc)}${(r.err || r.out).trim() ? `: ${partText((r.err || r.out).trim().split("\n").at(-1)!)}` : ""}; ${fix}` };
     const t = await env.readTree(join(stage, "node_modules"), "candidate");
@@ -279,12 +279,12 @@ export function pinAdapter(cfg: PiPinConfig, o: { npm: string; registry: string;
     },
     async inventory(root) {
       const text = await env.readText(root).catch(() => undefined);
-      if (text === undefined) return { stop: { part: `no ${basename(root)}` } };
+      if (text === undefined) return { stop: { part: `no ${pathText(basename(root))}` } };
       let j: unknown;
       try {
         j = JSON.parse(text);
       } catch {
-        return { stop: { fail: { token: "installed", text: `FAILED (${basename(root)} is not readable)` } } };
+        return { stop: { fail: { token: "installed", text: `FAILED (${pathText(basename(root))} is not readable)` } } };
       }
       fileHash.set(root, hashText(text));
       const canonical = JSON.stringify(j, null, 2) + "\n" === text;
@@ -296,10 +296,10 @@ export function pinAdapter(cfg: PiPinConfig, o: { npm: string; registry: string;
       for (const pin of cfg.pins.filter((x) => expand(x.file) === root)) {
         const v = dotGet(j, pin.key);
         const m = typeof v === "string" ? PIN.exec(v) : null;
-        if (linked) items.push({ id: pin.key, version: "", installPath: root, pin, bad: `${pin.key} unknown (${basename(root)} is a symlink, so it is never rewritten, name the file it points to)` });
-        else if (!canonical) items.push({ id: pin.key, version: "", installPath: root, pin, bad: `${pin.key} unknown (${basename(root)} is not two-space JSON with a trailing newline, so it is never rewritten)` });
+        if (linked) items.push({ id: pin.key, version: "", installPath: root, pin, bad: `${pathText(pin.key)} unknown (${pathText(basename(root))} is a symlink, so it is never rewritten, name the file it points to)` });
+        else if (!canonical) items.push({ id: pin.key, version: "", installPath: root, pin, bad: `${pathText(pin.key)} unknown (${pathText(basename(root))} is not two-space JSON with a trailing newline, so it is never rewritten)` });
         else if (m && NAME_OK.test(m[1]!) && (!pin.name || pin.name === m[1])) items.push({ id: m[1]!, version: m[2]!, installPath: root, pin });
-        else items.push({ id: pin.key, version: "", installPath: root, pin, bad: `${pin.key} unknown (value is not ${nameWant(pin)})` });
+        else items.push({ id: pin.key, version: "", installPath: root, pin, bad: `${pathText(pin.key)} unknown (value is not ${nameWant(pin)})` });
       }
       return { items, skipped: 0, ctx: { root } };
     },

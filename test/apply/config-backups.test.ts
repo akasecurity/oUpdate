@@ -213,3 +213,25 @@ describe("old config backups", () => {
     expect(existsSync(join(base, "config.json.bak-old"))).toBe(true);
   });
 });
+
+// The cleanup lines go to the run log after the summary, outside its one-line parts: a newline in a file name would start a line of its own.
+describe("a backup name or an error with a control character is one log line", () => {
+  test("deleted, would delete and could not delete each stay on one line", async () => {
+    // Fails on: the raw path and error message in cleanOldBackups (backups.ts).
+    const name = "config.json.bak-x\n  brew: upgraded: evil\u0085\u2028y";
+    const fs = (fail: boolean): Pick<ApplyFs, "listDir" | "mtimeMs" | "remove"> => ({
+      listDir: async () => [name],
+      mtimeMs: async (p) => (p.endsWith("/config.json") ? 2000 : 1000),
+      remove: async () => {
+        if (fail) throw new Error("EPERM\n  npm: upgraded: evil");
+      },
+    });
+    const { cleanOldBackups } = await import("../../src/host/backups.ts");
+    for (const [dry, fail] of [[true, false], [false, false], [false, true]] as const) {
+      const lines = await cleanOldBackups("/cfg.test", fs(fail), dry);
+      expect(lines).toHaveLength(1);
+      expect(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(lines[0]!)).toBe(false);
+      expect(lines[0]).toContain("config.json.bak-x   brew: upgraded: evil y");
+    }
+  });
+});

@@ -7,6 +7,7 @@
 
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { logText, partText } from "./extensions/lane.ts";
 
 export interface PinFile {
   /** The repo directory's name, reported as the reason. */
@@ -81,20 +82,21 @@ export function pinFilter(kind: "brew" | "cask", names: string[], o: { brewPinne
       j = undefined;
     }
     if (!j || typeof j !== "object" || Array.isArray(j)) {
-      warnings.push(`WARNING: ${f.path}: pins.json unreadable, holds nothing`);
+      warnings.push(`WARNING: ${logText(f.path)}: pins.json unreadable, holds nothing`);
       continue;
     }
     const section = (j as Record<string, unknown>)[kind];
     if (section === undefined) continue;
     if (section && typeof section === "object" && !Array.isArray(section)) {
       for (const n of Object.keys(section)) if (!held.has(key(n))) held.set(key(n), f.repo);
-    } else warnings.push(`WARNING: ${f.path}: "${kind}" is not an object, holds nothing`);
+    } else warnings.push(`WARNING: ${logText(f.path)}: "${kind}" is not an object, holds nothing`);
   }
   const kept: string[] = [];
   const pinned: string[] = [];
   for (const n of names) {
     const why = held.get(key(n));
-    if (why) pinned.push(`${n}(${why})`);
+    // The repo is a directory name: encoded, so a parenthesis or "; " in it neither ends the entry nor splits the row.
+    if (why) pinned.push(`${n}(${partText(why)})`);
     else kept.push(n);
   }
   return { kept, pinned, warnings };

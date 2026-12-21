@@ -15,6 +15,11 @@ import { VERDICT_CONTRACT } from "./formula.ts";
 import { dependencyDowngrades } from "../prepass.ts";
 import { DEFAULTS } from "./config.ts";
 import { isRegistryRange, publishedAt, type NewDep } from "./npm-newdep.ts";
+import { logText } from "./extensions/lane.ts";
+
+/** Registry or reviewer text in a hold reason: one line, no ";". The npm row is read back on "; ", and after a hold a fragment that
+ *  starts "claude-code: " or "flag: " is a part of its own, so a raw one would end the hold and forge that part. */
+const regText = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").replace(/;/g, ",");
 
 /** Registry and model text for a notice that is HTML: markup characters are entities, so a hook body or a reason cannot add tags. */
 const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -378,10 +383,10 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
     if (!after) unread.push(`${pkg}@${v.next} scripts (unparseable)`);
     if (!before) unread.push(`${pkg}@${v.current} scripts (unparseable)`);
     // A new or changed install hook runs code this lane never sees (the file it calls), so it is a person's call.
-    for (const k of INSTALL_HOOKS) if (after?.[k] !== undefined && after[k] !== before?.[k]) hooks.push(`${pkg}@${v.next} ${k}: ${after[k]!.slice(0, 200)}`);
+    for (const k of INSTALL_HOOKS) if (after?.[k] !== undefined && after[k] !== before?.[k]) hooks.push(`${pkg}@${v.next} ${k}: ${regText(after[k]!.slice(0, 200))}`);
     // An unchanged hook string can run a changed file (audit 0.2.3: same "node setup.js", new setup.js), and this
     // lane never reads the tarball, so any hook npm runs on install holds too.
-    for (const k of RUN_HOOKS) if (after?.[k] !== undefined && after[k] === before?.[k]) runs.push(`${pkg}@${v.next} ${k}: ${after[k]!.slice(0, 200)}`);
+    for (const k of RUN_HOOKS) if (after?.[k] !== undefined && after[k] === before?.[k]) runs.push(`${pkg}@${v.next} ${k}: ${regText(after[k]!.slice(0, 200))}`);
     // Transitive reach: a new or changed dependency is code this lane never sees either. A floor drop or an alias
     // retarget holds through the prepass rule itself; additions and raises are shown to the reviewer.
     if (dn.rc !== 0) unread.push(`${pkg}@${v.next} dependencies (npm view rc ${dn.rc})`);
@@ -400,7 +405,7 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
     if (depAfter && depBefore && peerAfter && peerBefore) {
       const [b, a] = [{ ...depBefore, peerDependencies: peerBefore }, { ...depAfter, peerDependencies: peerAfter }];
       depLines = depDiff(b, a);
-      for (const n of dependencyDowngrades(depFiles(b), depFiles(a))) drops.push(`${pkg}@${v.next} ${n}`);
+      for (const n of dependencyDowngrades(depFiles(b), depFiles(a))) drops.push(`${pkg}@${v.next} ${regText(n)}`);
       if (o.newDep) {
         // Added direct dependencies only (a raised or unchanged one is not new code by name); bundled ones ship in the parent's own tarball.
         const added = new Map<string, string>();
@@ -416,14 +421,14 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
           } else for (const n of names) bundled.add(n);
         }
         // The read is of the registry package of that name: a git, URL, file, alias or tag spec installs something else.
-        for (const [n, range] of added) if (!bundled.has(n) && !isRegistryRange(range)) newDepHolds.push(`${pkg}@${v.next} added dependency ${n} is "${range.slice(0, 120)}", not a plain registry version range: its code is not read`);
+        for (const [n, range] of added) if (!bundled.has(n) && !isRegistryRange(range)) newDepHolds.push(`${pkg}@${v.next} added dependency ${regText(n)} is "${regText(range.slice(0, 120))}", not a plain registry version range: its code is not read`);
         const need = [...added.keys()].filter((n) => !bundled.has(n) && isRegistryRange(added.get(n)!));
         const resolved = need.length ? await resolvedUnder(exec, o.npm, pkg, v.next) : new Map<string, string | null>();
         if (!resolved) unread.push(`${pkg}@${v.next} install dry-run (npm's own resolution of its dependencies) could not be read`);
         for (const dn2 of resolved ? need : []) {
           const at = resolved?.get(dn2);
           if (!at) {
-            unread.push(`${pkg}@${v.next} added dependency ${dn2}: npm's dry-run ${at === null ? "names two versions" : "does not list it"}`);
+            unread.push(`${pkg}@${v.next} added dependency ${regText(dn2)}: npm's dry-run ${at === null ? "names two versions" : "does not list it"}`);
             continue;
           }
           const nd = await o.newDep(dn2, at);
@@ -436,7 +441,7 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
             const days = o.newDepDays ?? DEFAULTS.npmNewDependencyDays;
             const t = await publishedAt(exec, o.npm, dn2, nd.version);
             const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
-            const held = (why: string) => newDepHolds.push(`${pkg}@${v.next} added ${nd.why}; ${why}`);
+            const held = (why: string) => newDepHolds.push(`${pkg}@${v.next} added ${regText(nd.why)}; ${regText(why)}`);
             if (!t.ok) held(`held, there is no publish time to wait on (${t.why})`);
             else if (t.ms > (o.now ?? Date.now)()) held(`held, its publish time ${new Date(t.ms).toISOString()} is in the future`);
             else if ((o.now ?? Date.now)() - t.ms < days * 86_400_000) held(`held until ${day(t.ms + days * 86_400_000)} (UTC), ${days} days after it was published ${day(t.ms)}`);
@@ -446,7 +451,7 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
               readDeps.set(pkg, [...(readDeps.get(pkg) ?? []), [dn2, nd.version]]);
             }
           }
-          else unread.push(`${pkg}@${v.next} added dependency ${nd.why}`);
+          else unread.push(`${pkg}@${v.next} added dependency ${regText(nd.why)}`);
         }
       }
     }
@@ -454,7 +459,7 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
     const tarball = tv.out.trim().split("\n")[0] || "unknown";
     const ok = fromRegistry(tarball, o.registry) ? "yes" : `NO — unexpected: ${tarball}`;
     details += `  ${pkg}: ${v.current} -> ${v.next}\n    tarball registry: ${ok}\n    scripts:\n${scripts.split("\n").map((l) => `      ${l}`).join("\n")}\n`;
-    if (depLines.length) details += `    dependency changes:\n${depLines.map((l) => `      ${l}`).join("\n")}\n`;
+    if (depLines.length) details += `    dependency changes:\n${depLines.map((l) => `      ${logText(l)}`).join("\n")}\n`;
   }
   log.push("Pending npm upgrades:", details, "--- model npm review ---");
 
@@ -501,7 +506,7 @@ One-line reason if FLAG. 6 lines max.`;
     log.push(`${label}: STRUCTURAL FLAG (pre-gate) — ${hard}`);
     reason = `FLAG: ${hard} (structural pre-gate)`;
   } else if (v.verdict === "UNAVAILABLE") reason = v.spent ? `review time budget (${o.reviewBudgetMs} ms) spent: manual review` : "reviewer unavailable";
-  else if (v.verdict === "FLAG") reason = v.reason ?? "FLAG";
+  else if (v.verdict === "FLAG") reason = regText(v.reason ?? "FLAG");
   if (reason) {
     await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(reason)}\nPackages: ${esc(names.join(" "))}\nLog: ${o.logFile ?? "-"}`);
     log.push(`${label}: flagged — skipping upgrade`);

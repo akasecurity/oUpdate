@@ -325,8 +325,8 @@ function readLine(text: string, lane: string, o: Out) {
   // The npm lane's parts come from the one reader the shadow report uses too (a hold's reason stays whole).
   for (const raw of lane === "npm" || lane === "bun" ? npmParts(text) : text.split("; ")) {
     let frag = raw.trim();
-    // kegs.ts ends its note with " [<pkg>(N runs, since D) ... ]": the packages stale run after run.
-    const st = frag.match(STUCK_TAIL);
+    // kegs.ts ends its note with " [<pkg>(N runs, since D) ... ]": the packages stale run after run. Only the brew lane carries it (the stale-keg step), so reviewer text in another lane cannot forge one.
+    const st = lane === "brew" ? frag.match(STUCK_TAIL) : null;
     if (st) {
       for (const s of st[2]!.matchAll(STUCK_ITEM)) o.waiting.push(`${one(s[1]!)}: still on a deleted keg for ${s[2]} runs since ${one(s[3]!)}; restart it by hand`);
       frag = (st[1] ?? "").trim();
