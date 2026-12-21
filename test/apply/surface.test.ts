@@ -245,8 +245,9 @@ describe("an empty or unrecognised url is never approved as a source build, list
     }
     const notices: string[] = [];
     const opts: TypeBOptions = { officialTaps: OFFICIAL, host: "fixture", notify: (t) => void notices.push(t), upstreamTaps: listed ? [TAP] : [] };
-    const v = await typeBReview(f.env, scripted([], APPROVE).r, "tool", TAP, opts);
-    return { v, text: v.log.join("\n") };
+    const s = scripted([], APPROVE);
+    const v = await typeBReview(f.env, s.r, "tool", TAP, opts);
+    return { v, text: v.log.join("\n"), prompts: s.prompts };
   };
   const CASES: [string, string, string, string | undefined][] = [
     ["brew info gives no url, the formula text has a source url, installed source", SOURCE("1.0"), SOURCE("1.1"), ""],
@@ -275,8 +276,9 @@ describe("an empty or unrecognised url is never approved as a source build, list
     }
     const notices: string[] = [];
     const opts: TypeBOptions = { officialTaps: OFFICIAL, host: "fixture", notify: (t) => void notices.push(t), upstreamTaps: listed ? [TAP] : [] };
-    const v = await typeBReview(f.env, scripted([], APPROVE).r, "tool", TAP, opts);
-    return { v, text: v.log.join("\n") };
+    const s = scripted([], APPROVE);
+    const v = await typeBReview(f.env, s.r, "tool", TAP, opts);
+    return { v, text: v.log.join("\n"), prompts: s.prompts };
   };
   for (const listed of [true, false]) {
     test.each(CASES)(`${listed ? "a listed upstream tap" : "a tap that is not listed"}, formula only: %s reaches the kind gate or the unknown hold, with no pin`, async (_n, oldUrl, newUrl, infoUrl) => {
@@ -306,8 +308,15 @@ describe("an empty or unrecognised url is never approved as a source build, list
   const BOTH = "https://github.com/example/tool/releases/download/v1.1/tool-src-darwin-arm64.tar.gz";
   for (const [name, oldUrl] of [["source", SOURCE("1.0")], ["prebuilt", PREBUILT("1.0")], ["a both-marker", BOTH.replaceAll("1.1", "1.0")]] as const) {
     test(`a listed upstream tap whose new url has a source and a platform marker, installed ${name}: held as unknown, with no pin and no release-surface review`, async () => {
+      let reviewed = 0;
       for (const go of [run, bare]) {
-        const { v, text } = await go(oldUrl, BOTH, true);
+        const { v, text, prompts } = await go(oldUrl, BOTH, true);
+        // A prompt that reached the reviewer frames the asset as of unknown kind, never as the upstream source build of a listed tap.
+        for (const p of prompts) {
+          expect(p).toContain("Artifact: a release asset whose kind is not known");
+          expect(p).not.toContain("this tap IS the upstream project repository");
+        }
+        reviewed += prompts.length;
         expect([1, 2]).toContain(v.rc);
         expect(v.pin).toBeUndefined();
         expect(v.kind ?? "").not.toBe("formula + release surface");
@@ -315,6 +324,8 @@ describe("an empty or unrecognised url is never approved as a source build, list
         expect(text).not.toContain("APPROVEd");
         expect(text).toContain("  review: formula + unknown artifact (not read as prebuilt or source)");
       }
+      // Over an installed prebuilt url the formula alone reaches the reviewer, so the prompt is checked there; the other installs are held before it.
+      if (name === "prebuilt") expect(reviewed).toBeGreaterThan(0);
     });
   }
   test("an empty stable url on a listed tap is reported as an unknown artifact, never as a release-surface review", async () => {

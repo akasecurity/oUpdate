@@ -154,6 +154,45 @@ describe("artifactKind: the release path is read from the url without its query 
   });
 });
 
+describe("artifactKind: the release and archive paths are read from the url's path, not its host", () => {
+  test.each([
+    ["https://releases/download/tool-src.zip", "prebuilt"],
+    ["https://releases/download/v1/tool-1.0-src.tar.gz", "source"],
+    ["https://archive/tool.zip", "prebuilt"],
+    ["https://archive/x/tool.bin", "unknown"],
+  ] as const)("%s → %s: a host named releases or archive is not a path", (url, want) => {
+    // Fails on: the "/releases/download/" and "/archive/" tests running on the url text (formula-gates.ts): a host of that single label read as the path,
+    // so a .zip on such a host was a release asset that names its source, or an archive.
+    expect(artifactKind(url)).toBe(want);
+  });
+  test.each([
+    "https://github.com/o/r\\releases\\download\\v1\\tool-src.zip",
+    "https://h/x/archive\\tool.zip",
+    "https://h/x/archi\tve/tool.zip",
+    "https://h/x/archive/tool.zip ",
+    "https://h/x/tool.zip\u0001",
+    "\u0000https://h/x/tool.zip",
+  ])("a url with a backslash, whitespace or a control character is unknown: the parser and the download would not read the same path (%s)", (url) => {
+    // Fails on: the url being read with no such guard (formula-gates.ts). The old substring reading called most of these an archive or a .zip (the url with a
+    // trailing \u0001 was unknown there too: that row guards the parser), and the URL parser alone would turn a backslash into "/" and strip what leads or trails.
+    expect(artifactKind(url)).toBe("unknown");
+  });
+  test.each([
+    "https://github.com/o/r/releases/download/%2e%2e/tool-1.0.tar.gz",
+    "https://h/archive/%2E%2E/tool.zip",
+    "https://h/x/.%2e/archive/tool.zip",
+  ])("a url with an escaped dot (%%2e) is unknown: the parser resolves it as a dot segment, while a download sends it as written (%s)", (url) => {
+    // Fails on: the url being read with no such guard (formula-gates.ts): the old substring reading called the archive rows source, and the URL parser alone
+    // would resolve %2e%2e and .%2e as dot segments, which curl sends as written. (The release row is unknown on the old reading too; it guards the parser.)
+    expect(artifactKind(url)).toBe("unknown");
+  });
+  test("a real release or archive path keeps its kind", () => {
+    expect(artifactKind("https://github.com/example/tool/releases/download/v1.1/tool-1.1-src.tar.gz")).toBe("source");
+    expect(artifactKind("https://github.com/example/tool/releases/download/v1.1/tool-darwin-arm64.zip")).toBe("prebuilt");
+    expect(artifactKind("https://github.com/example/tool/archive/refs/tags/v1.1.zip")).toBe("source");
+  });
+});
+
 describe("artifactKind: a name with both a source and a platform marker (OUP-568 a)", () => {
   const base = "https://github.com/example/tool/releases/download/v1.1/";
   test.each(["tool-src-darwin-arm64.tar.gz", "tool-sources-x86_64.tar.gz", "tool-source-macos.tar.gz", "tool-1.1-src-amd64.zip", "tool-src.dmg", "tool-source.pkg"])("%s is unknown, not source: it may be either", (name) => {

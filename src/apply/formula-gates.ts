@@ -54,16 +54,28 @@ export function formulaDeps(text: string): string[] {
 }
 
 /**
- * prebuilt, source or unknown for a formula url, read from the asset name (query and fragment dropped, percent-escapes decoded).
+ * prebuilt, source or unknown for a formula url. First, a url that has a backslash, whitespace, a control character or an escaped dot (%2e) anywhere,
+ * query and fragment included, is unknown: the URL parser may read its path differently from a download (it can turn a backslash into "/", it strips or
+ * escapes whitespace and control characters, and it resolves %2e%2e as ".."; curl sends a backslash and %2e as written and refuses whitespace and control
+ * characters). Otherwise the kind is read from the url's path as the parser gives it, with plain "." and ".." segments resolved as
+ * curl resolves them; its host, query and fragment are not read (a text that is not a url is read without its query and fragment). The name of a release
+ * asset is read with its percent-escapes decoded.
  * A release asset (/releases/download/) is source when its name says src or source, prebuilt when it carries a whole-word platform
  * or arch marker or is a dmg or pkg, and unknown when it says neither or both: it may be either, so a reader gives it the prebuilt-only checks and the
  * source review both, and never the upstream-tap approval. Any other url is source when it is an archive (.tar.*, .tgz, .tbz, .txz, .git, or under
  * /archive/), prebuilt when its extension says so (.zip, .dmg, .pkg, a bottle), and otherwise unknown, like an empty url: a missing or unrecognised kind is held.
  */
 export function artifactKind(url: string): "prebuilt" | "source" | "unknown" {
-  // The release path is read from the url without its query and fragment, like the name: a query that says /releases/download/ is not a release.
-  if ((url.split(/[?#]/)[0] ?? "").includes("/releases/download/")) {
-    let asset = (url.split(/[?#]/)[0] ?? "").split("/").pop() ?? "";
+  // The path alone: a query that says /releases/download/ is not a release, and neither is a host named releases (https://releases/download/x.zip) or archive.
+  if (/[\\\s\x00-\x1f\x7f]|%2e/i.test(url)) return "unknown";
+  let path: string;
+  try {
+    path = new URL(url).pathname;
+  } catch {
+    path = url.split(/[?#]/)[0] ?? "";
+  }
+  if (path.includes("/releases/download/")) {
+    let asset = path.split("/").pop() ?? "";
     try {
       asset = decodeURIComponent(asset);
     } catch {}
@@ -76,16 +88,16 @@ export function artifactKind(url: string): "prebuilt" | "source" | "unknown" {
     if (platform) return "prebuilt";
     return "unknown";
   }
-  // The name alone counts: the query and the fragment are dropped and the case folded, outside a release too.
-  const u = (url.split(/[?#]/)[0] ?? "").toLowerCase();
+  // The path alone counts, case folded, outside a release too.
+  const u = path.toLowerCase();
   // The urls that were source before the kind could be unknown stay first, so a bottle that is a .tar.gz is still source; then every prebuilt shape, which
   // must come before the wider archive list (a .tar.zip, .tar.dmg, .tar.pkg or a bottle in .tar, .tar.bz2, .tbz, .txz or .tar.zst is prebuilt, not source).
   if (/(\.tar\.gz|\.tar\.xz|\.tgz|\.git)$/.test(u) || u.includes("/archive/")) return "source";
   if (/(\.zip|\.dmg|\.pkg)$/.test(u) || u.includes(".bottle")) return "prebuilt";
   if (/(\.tar(\.(gz|xz|bz2|zst|lz|lzma))?|\.tbz2?|\.txz)$/.test(u)) return "source";
   // An empty url (brew info gave none), or one that is no archive and no prebuilt shape (a raw file, an unmarked download, a bare .gz, .7z or .jar, a
-  // /tarball/, /zipball/, codeload or sourceforge /download path): not read as source, which would give a listed upstream tap the surface review and skip the
-  // kind check. It is held for a manual review, on purpose and conservatively.
+  // /tarball/, /zipball/, codeload or sourceforge /download path): not read as source, which would give a listed upstream tap the surface review on a guess
+  // (a new source archive still meets the kind check against the installed url). It is held for a manual review, on purpose and conservatively.
   return "unknown";
 }
 
