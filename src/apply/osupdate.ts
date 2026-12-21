@@ -609,9 +609,10 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
           note("os update: the go-ahead is used: a new go-ahead is needed to try again");
           res = done(`${label} FAILED: the install call exited 0 with no armed restart; nothing restarted, ${host} undrained`, { failed: ["os:install"], flagged: true });
         } else if (restartRace) {
-          await io.write(join(stateDir, RESULT_FILE), JSON.stringify(result));
+          // Marked before the result is written: a kill or a failed write between the two would otherwise release the lock and undrain a host that is rebooting.
           restartIssued = true;
           keep.restart = true;
+          await io.write(join(stateDir, RESULT_FILE), JSON.stringify(result));
           note(`os update: the install call of ${label} ended with ${inst.rc}${inst.timedOut ? " (timed out)" : ""}${isStopping() ? " (a stop)" : ""}: softwareupdate may still be running or restarting the host as root; the marker and the drain stay, the next run reads the version after the boot check`);
           res = done(`${label} install running or restart owed, host left drained (the call ended with rc ${inst.rc}); the next run reports the result`, { flagged: true });
         } else if (inst.rc !== 0) {
@@ -627,9 +628,10 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
           res = done(`${label} FAILED to install (rc ${inst.rc}); ${host} undrained`, { failed: ["os:install"], flagged: true });
         } else {
           // Returned 0 with the host still up: the restart is the update path's and is under way.
-          await io.write(join(stateDir, RESULT_FILE), JSON.stringify(result));
+          // Marked before the result is written: a kill or a failed write between the two would otherwise release the lock and undrain a host that is rebooting.
           restartIssued = true;
           keep.restart = true;
+          await io.write(join(stateDir, RESULT_FILE), JSON.stringify(result));
           note(`os update: ${label} installed, the authenticated restart was issued by the update (the host is down about 20 to 40 minutes)`);
           if (authFailed) note("os update: softwareupdate's text mentions a failed authentication but it exited 0: the restart is under way, the next run checks the version");
           res = done(`${label} installed, restart issued on ${host}; the next run reports the result`);

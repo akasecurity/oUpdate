@@ -294,11 +294,37 @@ describe("fifo: a command's stdout is a real FIFO (OUP-648)", () => {
     expect(at("trap 'oup_t=1' TERM INT")).toBeGreaterThan(-1);
     expect(at("trap 'oup_t=1' TERM INT")).toBeLessThan(at("mktemp"));
     expect(FIFO_SCRIPT).toContain("$(trap '' TERM INT; exec /usr/bin/mktemp");
-    expect(FIFO_SCRIPT).toContain('"$@" >"$oup_d/o" <&0 & oup_p=$!');
+    expect(FIFO_SCRIPT).toContain('"$@" >"$oup_d/o" <&3 3<&- & oup_p=$!');
     const stop = at(`trap '/bin/kill -TERM "$oup_p" "$oup_c" 2>/dev/null; exit 143' TERM INT`);
     expect(stop).toBeGreaterThan(at("oup_p=$!"));
     expect(at('[ -z "$oup_t" ] || {')).toBeGreaterThan(stop);
     expect(at('wait "$oup_p"')).toBeGreaterThan(at('[ -z "$oup_t" ] || {'));
+  });
+  test("the command's stdin reaches it under every shell, dash included", async () => {
+    // Fails on: the command's stdin in FIFO_SCRIPT (exec.ts): `<&0` on a background command is read after dash's /dev/null redirection, so the command read nothing under dash.
+    const d = tmp();
+    const s = join(d, "cat.sh");
+    writeFileSync(s, "#!/bin/sh\n/bin/cat\n");
+    chmodSync(s, 0o755);
+    for (const shell of ["/bin/sh", "/bin/dash", "/bin/bash"].filter((x) => existsSync(x))) {
+      const argv = fifoArgv([s]);
+      argv[0] = shell;
+      const p = Bun.spawn(argv, { stdin: new TextEncoder().encode("secret-in\n"), stdout: "pipe", stderr: "pipe", detached: true } as never);
+      expect(await new Response(p.stdout as ReadableStream).text(), shell).toBe("secret-in\n");
+      await p.exited;
+    }
+    const r = await realExec([s], { fifo: true, stdin: "via-exec\n" });
+    expect([r.rc, r.out]).toEqual([0, "via-exec\n"]);
+  });
+  test("an exported bash function in the environment reaches neither the wrapper nor the command", async () => {
+    // Fails on: the env given to the fifo wrapper (realExec in exec.ts): BASH_FUNC_* passed through, to be imported by a bash that runs the wrapper.
+    const d = tmp();
+    const s = join(d, "env.sh");
+    writeFileSync(s, "#!/bin/sh\n/usr/bin/env\n");
+    chmodSync(s, 0o755);
+    const r = await realExec([s], { fifo: true, env: { "BASH_FUNC_oupx%%": "() { echo hi; }", KEEP_ME: "1" } });
+    expect(r.out).not.toContain("BASH_FUNC_");
+    expect(r.out).toContain("KEEP_ME=1");
   });
   test("a SIGTERM to the group up to 12 ms into the start (mkfifo, the forks) ends the group at once and leaves no temp directory", async () => {
     // Fails on: the foreground command of FIFO_SCRIPT (exec.ts): a pending TERM waited for the command, which forked after the signal and blocked on

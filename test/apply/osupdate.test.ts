@@ -40,7 +40,9 @@ function mem(ev: string[] = [], files: Record<string, string> = {}): OsUpdateIo 
   };
 }
 /** The answers every non-drain command gets in a hand-written exec: the listing, the version, FileVault on and the helper allowed. */
-const HELPER_ARMED = "os-update: the authenticated restart is armed (next restart of this host)\n";
+// The helper's armed line is read from scripts/os-update itself, so the rows below fail when the script and the step's reading of it part.
+const HELPER_ARMED_TEXT = /echo "(os-update: the authenticated restart is armed[^"]*)" >&2/.exec(readFileSync(join(import.meta.dir, "../../scripts/os-update"), "utf8"))![1]!;
+const HELPER_ARMED = `${HELPER_ARMED_TEXT}\n`;
 const pre = (argv: string[]): { rc: number; out: string; err: string } | undefined => {
   const k = argv.join(" ");
   if (k.startsWith("/usr/sbin/softwareupdate")) return { rc: 0, out: LISTING, err: "" };
@@ -725,7 +727,7 @@ describe("osUpdateStep: drain, install, restart", () => {
   });
   test("the install fails after the arm: the marker written before the call is removed, undrain, the note says the authenticated restart stays armed, no restart call", async () => {
     // Fails on: the install failure branch (osupdate.ts): the pre-call marker (installed, restart issued) kept for an install that failed, a fallback restart, an unreleased mark, or the armed restart left unsaid.
-    const r = await run({ ...BASE, [INSTALL]: { rc: 1, out: "os-update: the authenticated restart is armed (next restart of this host)\nInstall failed: not enough free space\n" } });
+    const r = await run({ ...BASE, [INSTALL]: { rc: 1, out: HELPER_ARMED_TEXT + "\nInstall failed: not enough free space\n" } });
     expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 FAILED to install (rc 1); hosta undrained");
     expect(r.res?.failed).toEqual(["os:install"]);
     expect(r.res?.flagged).toBe(true);
@@ -738,7 +740,7 @@ describe("osUpdateStep: drain, install, restart", () => {
   });
   test("the install call ending non-zero after the arm because the restart began or the run is stopping: the marker and the drain stay; without the arm line it is a plain failure", async () => {
     // Fails on: restartRace in the install result check (osupdate.ts): the restart's own shutdown read as a failed install, the marker deleted and the host undrained as it goes down.
-    const ARMED = "os-update: the authenticated restart is armed (next restart of this host)\n";
+    const ARMED = HELPER_ARMED;
     for (const rc of [143, 137]) {
       const r = await run({ ...BASE, [INSTALL]: { rc, out: ARMED } });
       expect(r.res?.failed ?? []).toEqual([]);
@@ -786,17 +788,17 @@ describe("osUpdateStep: drain, install, restart", () => {
   });
   test("the helper's own armed lines are not softwareupdate's text: a failure without an authentication message does not blame the password, and an exit 0 whose text says failed or invalid is still a success", async () => {
     // Fails on: swText in the install result check (osupdate.ts): "authenticated restart is armed" read as an authentication failure.
-    const failed = await run({ ...BASE, [INSTALL]: { rc: 1, out: "os-update: the authenticated restart is armed (next restart of this host)\nInstall failed: not enough free space\n" } });
+    const failed = await run({ ...BASE, [INSTALL]: { rc: 1, out: HELPER_ARMED_TEXT + "\nInstall failed: not enough free space\n" } });
     const flog = failed.res?.log.join("\n") ?? "";
     expect(flog).not.toContain("did not accept the password");
     expect(flog).toContain("stays armed");
-    const ok = await run({ ...BASE, [INSTALL]: { rc: 0, out: "os-update: the authenticated restart is armed (next restart of this host)\nSome files failed an optional check; invalid cache ignored\n" } });
+    const ok = await run({ ...BASE, [INSTALL]: { rc: 0, out: HELPER_ARMED_TEXT + "\nSome files failed an optional check; invalid cache ignored\n" } });
     expect(ok.res?.line).toBe("macOS Example 27.2.1-24Z99 installed, restart issued on hosta; the next run reports the result");
     expect(ok.io.files.has(PENDING)).toBe(true);
     // fdesetup's own error (the arm failed, softwareupdate never ran) is never read as the password being refused.
     const fde = await run({ ...BASE, [INSTALL]: { rc: 1, out: "Error: authentication failed for the owner\nos-update: the authenticated restart could not be armed (fdesetup exited 1): nothing installed\n" } });
     expect(fde.res?.log.join("\n") ?? "").not.toContain("did not accept the password");
-    const bad = await run({ ...BASE, [INSTALL]: { rc: 1, out: "os-update: the authenticated restart is armed (next restart of this host)\nAuthentication failed\n" } });
+    const bad = await run({ ...BASE, [INSTALL]: { rc: 1, out: HELPER_ARMED_TEXT + "\nAuthentication failed\n" } });
     expect(bad.res?.log.join("\n") ?? "").toContain("did not accept the password");
   });
   test("a failed install says whether the restart was armed: 'could not be armed' in the helper text is not armed and nothing installed, any other failure stays armed", async () => {
@@ -808,7 +810,7 @@ describe("osUpdateStep: drain, install, restart", () => {
     expect(nlog).not.toContain("stays armed");
     expect(notArmed.io.files.has(PENDING)).toBe(false);
     expect(notArmed.calls).toContain(UNDRAIN);
-    const armed = await run({ ...BASE, [INSTALL]: { rc: 3, out: "os-update: the authenticated restart is armed (next restart of this host)\nboom\n" } });
+    const armed = await run({ ...BASE, [INSTALL]: { rc: 3, out: HELPER_ARMED_TEXT + "\nboom\n" } });
     const alog = armed.res?.log.join("\n") ?? "";
     expect(armed.res?.failed).toEqual(["os:install"]);
     expect(alog).toContain("os update: the authenticated restart stays armed: the next restart of the host, by anyone, is an unattended authenticated one (man fdesetup: -delayminutes -1)");
@@ -1185,6 +1187,20 @@ describe("osUpdateStep: one run at a time, and the whole config is read again", 
     expect(f.calls.filter((c) => c.includes("drain"))).toEqual([]);
     expect(io.files.has(PENDING)).toBe(true);
   });
+  test("the restart is marked issued before the result is written: a result write that fails after the install call still keeps the lock", async () => {
+    // Fails on: the order of restartIssued/keep.restart and the result write in the exit-0 and restartRace branches of osUpdateRun (osupdate.ts): a write that threw (or a kill between the two) released the lock of a host that was rebooting.
+    for (const call of [{ rc: 0, out: HELPER_ARMED }, { rc: 143, out: HELPER_ARMED }]) {
+      const lock = lockTable();
+      const io = mem();
+      const write = io.write;
+      io.write = async (path, text) => {
+        if (path.endsWith("os-update-result.json")) throw new Error("disk full");
+        return write(path, text);
+      };
+      await osUpdateStep(fake({ ...BASE, [INSTALL]: call }).x, "hosta", CFG, opts(io, { lock })).catch(() => undefined);
+      expect(lock.held.size, `rc ${call.rc}`).toBe(1);
+    }
+  });
   test("a stop during the install call (the call that restarts) keeps the lock until the process ends, so no run drains while the stop-time undrain runs", async () => {
     // Fails on: the isStopping() guard in the finally of osUpdateStep (osupdate.ts): the lock was released before the stop task's undrain finished.
     resetStopping();
@@ -1345,7 +1361,7 @@ describe("osUpdateStep: the install password", () => {
   });
   test("a wrong password (softwareupdate says it failed to authenticate): the install failed, no restart, no second try, the go-ahead is used and the log says so", async () => {
     // Fails on: the install failure branch in osUpdateRun (osupdate.ts): a retry loop, a restart, or a log that did not say the go-ahead is spent.
-    const r = await run({ ...BASE, [INSTALL]: { rc: 1, out: "os-update: the authenticated restart is armed (next restart of this host)\nPassword:\nFailed to authenticate\n" } });
+    const r = await run({ ...BASE, [INSTALL]: { rc: 1, out: HELPER_ARMED_TEXT + "\nPassword:\nFailed to authenticate\n" } });
     expect(r.res?.failed).toEqual(["os:install"]);
     expect(r.res?.log.join("\n")).toContain("softwareupdate did not accept the password");
     expect(r.res?.log.join("\n")).toContain("the install did not start");
@@ -1373,7 +1389,7 @@ describe("osUpdateStep: the install password", () => {
   test("an install that exits 0 is a restart under way even when its text mentions a failed authentication (a note, never a failure); a plain success text is not", async () => {
     // Fails on: the exit-0 branch in osUpdateRun (osupdate.ts): an exit 0 whose text matched an authentication word was taken as a failed install (marker removed, host undrained) while the update restarts the host.
     for (const out of ["Password:\nFailed to authenticate\n", "authentication is invalid\n", "Not authorized: authentication error\n", "incorrect password, authenticate again\n", "1 item failed to verify; authenticated\n"]) {
-      const r = await run({ ...BASE, [INSTALL]: { rc: 0, out: `os-update: the authenticated restart is armed (next restart of this host)
+      const r = await run({ ...BASE, [INSTALL]: { rc: 0, out: `${HELPER_ARMED_TEXT}
 ${out}` } });
       // The restart is part of the call: an exit 0 is a restart under way whatever the text says; the text is only a note, and the marker stays.
       expect(r.res?.failed ?? []).toEqual([]);
@@ -1382,12 +1398,12 @@ ${out}` } });
       expect(JSON.parse(r.io.files.get(PENDING)!)).toMatchObject({ installed: true, restartIssued: true });
       if (/authenticat/i.test(out) && /failed|incorrect|invalid|not authorized/i.test(out)) expect(r.res?.log.join("\n")).toContain("mentions a failed authentication but it exited 0");
     }
-    const ok = await run({ ...BASE, [INSTALL]: { rc: 0, out: "os-update: the authenticated restart is armed (next restart of this host)\nAuthenticated as the volume owner\nDownloading\nDone\n" } });
+    const ok = await run({ ...BASE, [INSTALL]: { rc: 0, out: HELPER_ARMED_TEXT + "\nAuthenticated as the volume owner\nDownloading\nDone\n" } });
     expect(ok.res?.failed ?? []).toEqual([]);
     expect(ok.res?.line).toContain("restart issued");
     expect(ok.calls).not.toContain(AUTH);
     // A failure word without authentication in the text (a skipped download, say) with exit 0 is not an authentication failure.
-    const other = await run({ ...BASE, [INSTALL]: { rc: 0, out: "os-update: the authenticated restart is armed (next restart of this host)\nOne optional download failed, skipped\nDone\n" } });
+    const other = await run({ ...BASE, [INSTALL]: { rc: 0, out: HELPER_ARMED_TEXT + "\nOne optional download failed, skipped\nDone\n" } });
     expect(other.res?.failed ?? []).toEqual([]);
     expect(other.res?.line).toContain("restart issued");
     expect(JSON.parse(other.io.files.get(PENDING)!)).toMatchObject({ installed: true, restartIssued: true });
@@ -1425,7 +1441,7 @@ ${out}` } });
       const drainer = sh("drainer", 'case "$2" in drain) echo "DRAINED hosta" ;; esac');
       // The client: refuses a tty or a regular file on fd 1 (either would hold the password; the real client refuses them too), prints the raw password with no newline, notes on stderr. (Bun's pipe may be a socket pair, so the check is "neither", not -p.)
       const client = sh("client", `[ -t 1 ] && exit 9\n[ -f /dev/fd/1 ] && exit 9\necho "$@" > ${join(dir, "client.argv")}\necho "a card was approved" >&2\nprintf '%s' '${CANARY.replace(/'/g, "'\\''")}'`);
-      const helper = sh("helper", `echo "$@" > ${join(dir, "helper.argv")}\ncat > ${join(dir, "helper.stdin")}\necho "os-update: the authenticated restart is armed (next restart of this host)"\necho installed`);
+      const helper = sh("helper", `echo "$@" > ${join(dir, "helper.argv")}\ncat > ${join(dir, "helper.stdin")}\necho "${HELPER_ARMED_TEXT}"\necho installed`);
       const x: Exec = async (argv, o) => {
         if (argv[0] === "sudo" && argv[2] === OS_HELPER && argv[3] === "install") return realExec([helper, ...argv.slice(3)], o);
         const p = pre(argv);
