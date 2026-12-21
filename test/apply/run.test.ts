@@ -3276,7 +3276,7 @@ describe("runningApps follow-ups: the stop app's own bundle, renamed and relocat
   test.each([
     ["renamed by its target (brew's resolved target)", [{ app: ["Tg.app", { target: "Tg Desktop.app" }], target: "/Applications/Tg Desktop.app" }], "/Applications/Tg Desktop.app"],
     ["renamed by its target (an older brew without the resolved target)", [{ app: ["Tg.app", { target: "Tg Desktop.app" }] }], "/Applications/Tg Desktop.app"],
-    ["installed in another appdir", [{ app: ["X.app"], target: "/Users/u/Applications/X.app" }], "/Users/u/Applications/X.app"],
+    ["installed in another appdir", [{ app: ["X.app"], target: "/Volumes/Apps/X.app" }], "/Volumes/Apps/X.app"],
   ])("an app %s that is running holds its cask: deferred, not upgraded under the live app", async (_n, arts, where) => {
     // Fails on: the app paths read as /Applications/<source name> (run-brew.ts): the running app was never seen and the cask was upgraded under it.
     const live = `${H}X 81 u txt REG 1,4 1 2 ${where}/Contents/MacOS/X\n`;
