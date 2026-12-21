@@ -36,8 +36,11 @@ jobs:
       # ubuntu-latest ships GNU tar. src/artifact.ts and the archive tests invoke bsdtar.
       # setup-bun installs under the runner home. A plist for another user refuses that
       # path, so the test step uses a stable link outside the home.
+      # An unrelated runner apt source can answer 403 and fail the update. The Ubuntu lists
+      # still refresh, so the update may fail and the install below is what must succeed.
       - run: |
-          sudo apt-get update && sudo apt-get install -y libarchive-tools
+          sudo apt-get update || echo "apt-get update reported a failing source; installing from the lists that loaded"
+          sudo apt-get install -y libarchive-tools
           sudo ln -sfn "$(command -v bun)" /usr/local/bin/bun
           echo /usr/local/bin >> "$GITHUB_PATH"
       # The test files are split across the jobs by test/shards.json (scripts/shards.ts), balanced from measured
