@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { brokerCall } from "../../src/targets/broker-client.ts";
-import { LOG_ONLY, LOG_STREAM_BYTES, LSOF_STREAM_BYTES, MAX_STREAM_BYTES, OVER_BOUND_RC, boundOf, liveGroups, realExec } from "../../src/apply/exec.ts";
+import { FIFO_SCRIPT, LOG_ONLY, LOG_STREAM_BYTES, LSOF_STREAM_BYTES, MAX_STREAM_BYTES, OVER_BOUND_RC, boundOf, fifoArgv, liveGroups, realExec } from "../../src/apply/exec.ts";
 import { lsofMaps } from "../../src/apply/kegs.ts";
 import { gatherSurface } from "../../src/apply/surface.ts";
 import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
@@ -284,6 +284,59 @@ describe("fifo: a command's stdout is a real FIFO (OUP-648)", () => {
     const r = await realExec([e], { fifo: true, env: { d: "keep", c: "keep", r: "keep" } });
     expect(r.out).toBe("d=keep c=keep r=keep\n");
   });
+  test("the cleanup and a recording TERM trap are set before the temp directory is made; mktemp cannot be stopped half way; a recorded TERM is acted on after", () => {
+    // Fails on: the order of FIFO_SCRIPT (exec.ts): mktemp ran before the traps, so a SIGTERM during the start killed the shell with the default action and left the directory.
+    const at = (s: string) => FIFO_SCRIPT.indexOf(s);
+    expect(FIFO_SCRIPT.startsWith("oup_d=; oup_t=;")).toBe(true);
+    expect(at("EXIT")).toBeGreaterThan(-1);
+    expect(at("EXIT")).toBeLessThan(at("mktemp"));
+    expect(at("trap 'oup_t=1' TERM INT")).toBeGreaterThan(-1);
+    expect(at("trap 'oup_t=1' TERM INT")).toBeLessThan(at("mktemp"));
+    expect(FIFO_SCRIPT).toContain("$(trap '' TERM INT; exec /usr/bin/mktemp");
+    expect(at("trap 'exit 143' TERM INT")).toBeGreaterThan(at("mktemp"));
+    expect(at('[ -z "$oup_t" ] || exit 143')).toBeGreaterThan(at("trap 'exit 143' TERM INT"));
+  });
+  test("a SIGTERM to the group in the first milliseconds of the start leaves no temp directory, under dash and the default sh", async () => {
+    // Fails on: the same order (exec.ts): with mktemp before the traps, an early SIGTERM left oup-fifo.* behind (7 of 60 under dash, 3 of 60 under sh), and with
+    // the traps first but mktemp stoppable about 1 in 100 still did (the name was lost with the read of the command substitution).
+    const d = tmp();
+    const s = join(d, "slow.sh");
+    writeFileSync(s, "#!/bin/sh\nsleep 30\n");
+    chmodSync(s, 0o755);
+    const own = join(d, "tmpdir");
+    mkdirSync(own);
+    const shells = ["/bin/sh", ...(existsSync("/bin/dash") ? ["/bin/dash"] : [])];
+    for (const shell of shells) {
+      for (let i = 0; i < 40; i++) {
+        const argv = fifoArgv([s]);
+        argv[0] = shell;
+        const p = Bun.spawn(argv, { env: { ...process.env, TMPDIR: own }, stdout: "pipe", stderr: "pipe", detached: true } as never);
+        // The signal goes to the group, as realExec's timeout sends it: wait until the child has its own group (before that a group signal is lost).
+        for (let w = 0; w < 1000; w++) {
+          try {
+            process.kill(-p.pid, 0);
+            break;
+          } catch {
+            await Bun.sleep(1);
+          }
+        }
+        await Bun.sleep(i % 6);
+        try {
+          process.kill(-p.pid, "SIGTERM");
+        } catch {
+          // already gone
+        }
+        await Promise.race([p.exited, Bun.sleep(2000)]);
+        try {
+          process.kill(-p.pid, "SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
+      await Bun.sleep(50);
+      expect(readdirSync(own), shell).toEqual([]);
+    }
+  }, ROW_TIMEOUT_MS);
   test("a command that runs past the timeout is stopped with its group, the timeout reported", async () => {
     // Fails on: the group kill reaching the wrapper's cat and the command.
     const d = tmp();

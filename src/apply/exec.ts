@@ -35,9 +35,16 @@ export type Exec = (argv: string[], opts?: { env?: Record<string, string>; timeo
  * leaves with the command's own exit code. The words after `sh` reach the command as its argv, never spliced into the script.
  */
 export const FIFO_SCRIPT = [
-  'oup_d=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/oup-fifo.XXXXXX") || exit 127',
-  `trap '/bin/rm -rf "$oup_d"' EXIT`,
+  // The temp directory is never left by a SIGTERM during the start (a slow or loaded host): the cleanup is set first (oup_d emptied, so a value from the
+  // environment is never removed), mktemp runs with TERM and INT ignored so it always prints the name it made, and a TERM or INT that came meanwhile is
+  // only recorded, then acted on once the name is kept.
+  "oup_d=",
+  "oup_t=",
+  `trap '[ -z "$oup_d" ] || /bin/rm -rf "$oup_d"' EXIT`,
+  "trap 'oup_t=1' TERM INT",
+  `oup_d=$(trap '' TERM INT; exec /usr/bin/mktemp -d "\${TMPDIR:-/tmp}/oup-fifo.XXXXXX") || exit 127`,
   "trap 'exit 143' TERM INT",
+  '[ -z "$oup_t" ] || exit 143',
   '/usr/bin/mkfifo "$oup_d/o" || exit 127',
   '/bin/cat "$oup_d/o" & oup_c=$!',
   '"$@" >"$oup_d/o"; oup_r=$?',

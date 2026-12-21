@@ -1529,7 +1529,8 @@ describe("osUpdate drain through the hub", () => {
     // Fails on: release() through drainArgv (osupdate.ts): the mark stayed after an install that did not finish.
     const a = await run({ ...HBASE, ...NOINST }, HCFG);
     expect(a.calls).toContain(UNDRAIN_H);
-    const b = await run({ ...HBASE, [AUTH]: { rc: 1, out: "no credential\n" } }, HCFG);
+    // The restart is part of the install call now: one that cannot run is an install that exits 0 without the helper's armed line.
+    const b = await run({ ...HBASE, [INSTALL]: { rc: 0, out: "" } }, HCFG);
     expect(b.calls).toContain(UNDRAIN_H);
   });
   test("an undrain that exits 0 without the undrained line is a failed undrain", async () => {
@@ -1587,10 +1588,11 @@ describe("osUpdate drain through the hub", () => {
   });
   test("the next run undrains through the hub after a restart that did not happen", async () => {
     // Fails on: undrain() (osupdate.ts): the recovery ran the host command, so the hub's mark stayed.
-    const r = await run({ ...HBASE, "/usr/sbin/softwareupdate -l": { out: "No new software available.\n" }, sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" } }, HCFG, { dryRun: false, platform: "darwin" }, "hosta", { [PENDING]: marker() });
+    // The same boot, no softwareupdate running and the version unchanged: the install did not apply (the restart is part of the install call).
+    const r = await run({ ...HBASE, "/usr/sbin/softwareupdate -l": { out: "No new software available.\n" }, sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" }, "pgrep -x softwareupdate": { rc: 1 } }, HCFG, { dryRun: false, platform: "darwin" }, "hosta", { [PENDING]: marker() });
     expect(r.calls).toContain(UNDRAIN_H);
     expect(r.calls.some((c) => c.startsWith(`${HUB} undrain`))).toBe(false);
-    expect(r.res?.failed).toEqual(["os:restart"]);
+    expect(r.res?.failed).toEqual(["os:not-applied"]);
   });
   test("an undrain that says the host was not draining is a release; an empty exit 0 is not", async () => {
     // Fails on: undrainedOk (osupdate.ts): a hub that found no mark left was reported as a failed undrain, here and on the next run.
@@ -1626,8 +1628,8 @@ describe("osUpdate drain through the hub", () => {
   });
   test("the next run's undrain through the hub also needs the undrained line, and gets the long timeout", async () => {
     // Fails on: undrain() (osupdate.ts): an empty answer or a 60 s limit on the recovery undrain.
-    const r = await run({ ...HBASE, "/usr/sbin/softwareupdate -l": { out: "No new software available.\n" }, sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" }, [UNDRAIN_H]: { rc: 0, out: "" } }, HCFG, { dryRun: false, platform: "darwin" }, "hosta", { [PENDING]: marker() });
-    expect(r.res?.failed).toEqual(["os:undrain", "os:restart"].sort((a, b) => (r.res?.failed.indexOf(a) ?? 0) - (r.res?.failed.indexOf(b) ?? 0)));
+    const r = await run({ ...HBASE, "/usr/sbin/softwareupdate -l": { out: "No new software available.\n" }, sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" }, "pgrep -x softwareupdate": { rc: 1 }, [UNDRAIN_H]: { rc: 0, out: "" } }, HCFG, { dryRun: false, platform: "darwin" }, "hosta", { [PENDING]: marker() });
+    expect([...(r.res?.failed ?? [])].sort()).toEqual(["os:not-applied", "os:undrain"]);
     expect(r.seen.find((c) => c.k === UNDRAIN_H)!.opts?.timeoutMs).toBe(840_000);
   });
   test("the hub undrain may run as long as the command waits for the hub", async () => {
