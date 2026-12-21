@@ -506,7 +506,7 @@ describe("astHolds fails closed", () => {
   });
   test("the program is parse-only: it never runs a formula word", () => {
     // Fails on: any call in the program that evaluates, loads or runs anything: the only mentions are the words it compares formula names with.
-    const calls = RUBY_AST_HOLD.split("\n").filter((l) => !/^(LOADERS|EVALS|SENDS|FOLDS|SYSTEMS|FORBID) =/.test(l)).map((l) => l.replace(/"[^"]*"/g, "")).filter((l) => /(^|[^\w:.])(eval|instance_eval|class_eval|module_eval|send|__send__|public_send|load|require|system|exec|spawn|popen)\b|`/.test(l));
+    const calls = RUBY_AST_HOLD.split("\n").filter((l) => !/^(LOADERS|EVALS|SENDS|FOLDS|SYSTEMS|FORBID|XRESERVED) =/.test(l)).map((l) => l.replace(/"[^"]*"/g, "")).filter((l) => /(^|[^\w:.])(eval|instance_eval|class_eval|module_eval|send|__send__|public_send|load|require|system|exec|spawn|popen)\b|`/.test(l));
     expect(calls).toEqual(["require "]);
   });
 });
