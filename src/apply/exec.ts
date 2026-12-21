@@ -39,23 +39,27 @@ export const FIFO_SCRIPT = [
   // the cleanup is set first (the names emptied, so a value from the environment is never used); until both children run, a signal is only recorded;
   // mktemp runs with TERM and INT ignored so it always prints the name it made; the command runs in the background and the shell waits for it, since a
   // wait is cut by a trapped signal and a foreground command is not; the trap then stops both children by pid (one forked after the group signal never
-  // got it) and leaves. `<&0` keeps the command's stdin (a background command's would be /dev/null).
+  // got it) and leaves. The shell's stdin is kept on fd 3 and given to the command with `<&3` (a background command's stdin is /dev/null, and under dash even an explicit `<&0` is read after that
+  // redirection, so it stays /dev/null).
   "oup_d=",
   "oup_t=",
   "oup_c=",
   "oup_p=",
+  "exec 3<&0",
   `trap '[ -z "$oup_d" ] || /bin/rm -rf "$oup_d"' EXIT`,
   "trap 'oup_t=1' TERM INT",
   `oup_d=$(trap '' TERM INT; exec /usr/bin/mktemp -d "\${TMPDIR:-/tmp}/oup-fifo.XXXXXX") || exit 127`,
   '/usr/bin/mkfifo "$oup_d/o" || exit 127',
-  '/bin/cat "$oup_d/o" & oup_c=$!',
-  '"$@" >"$oup_d/o" <&0 & oup_p=$!',
+  '/bin/cat "$oup_d/o" 3<&- & oup_c=$!',
+  '"$@" >"$oup_d/o" <&3 3<&- & oup_p=$!',
   `trap '/bin/kill -TERM "$oup_p" "$oup_c" 2>/dev/null; exit 143' TERM INT`,
   '[ -z "$oup_t" ] || { /bin/kill -TERM "$oup_p" "$oup_c" 2>/dev/null; exit 143; }',
   'wait "$oup_p"; oup_r=$?',
   'wait "$oup_c" || exit 125',
   'exit "$oup_r"',
 ].join("; ");
+/** An exported bash function (`BASH_FUNC_name%%`) is code the wrapper's shell would import: none reaches the fifo wrapper or its command. */
+const withoutBashFunctions = (env: Record<string, string | undefined>): Record<string, string | undefined> => Object.fromEntries(Object.entries(env).filter(([k]) => !k.startsWith("BASH_FUNC_")));
 export const fifoArgv = (argv: string[]): string[] => ["/bin/sh", "-c", FIFO_SCRIPT, "sh", ...argv];
 
 /** After SIGTERM to a timed-out command's process group, SIGKILL follows this much later. */
@@ -355,7 +359,7 @@ export const realExec: Exec = async (argv, opts = {}) => {
       stdin: opts.stdin === undefined ? "ignore" : new TextEncoder().encode(opts.stdin),
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, ...opts.env },
+      env: opts.fifo ? withoutBashFunctions({ ...process.env, ...opts.env }) : { ...process.env, ...opts.env },
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
       detached: true,
     } as never) as unknown as Bun.Subprocess<"ignore", "pipe", "pipe">;
