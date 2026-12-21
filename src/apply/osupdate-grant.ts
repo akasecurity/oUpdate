@@ -44,7 +44,9 @@ export function osGrantFiles(labels: string[], o: { user: string; owner: string;
     `[ "$(/usr/bin/shasum -a 256 $C $O $H $N|/usr/bin/shasum -a 256|/usr/bin/cut -c1-64)" = ${sha(listing)} ] || exit 2`,
     "/usr/sbin/visudo -c -q -f $N",
     "/bin/chmod 440 $N",
-    "/bin/chmod 755 $H $C $O",
+    // Only the helper runs; the allow-list and the owner file are data.
+    "/bin/chmod 755 $H",
+    "/bin/chmod 644 $C $O",
     // The grant goes live last.
     `/bin/mv $N ${OS_SUDOERS}`,
   ].join("\n") + "\n";

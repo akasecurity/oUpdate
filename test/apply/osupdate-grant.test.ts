@@ -51,7 +51,10 @@ describe("osGrantFiles", () => {
     expect(script).toContain(`O=${OS_OWNER}`);
     expect(script).toMatch(/for p in \$C \$O \$H \$N /);
     expect(script).toContain("shasum -a 256 $C $O $H $N");
-    expect(script).toContain("/bin/chmod 755 $H $C $O");
+    // The helper runs (755); the allow-list and the owner file are data (644).
+    expect(script).toContain("/bin/chmod 755 $H\n");
+    expect(script).toContain("/bin/chmod 644 $C $O\n");
+    expect(script).not.toMatch(/chmod 7\d\d[^\n]*\$[CO]\b/);
     // The sudoers file names no owner and no password: it only allows the helper's install row per label.
     expect(byPath(f, `${OS_SUDOERS}.new`).text).not.toContain("vol");
     expect(byPath(f, `${OS_SUDOERS}.new`).text).toContain("install Command\\ Line\\ Tools\\ for\\ Xcode\\ 27.3-27.3");
