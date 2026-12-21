@@ -254,26 +254,26 @@ describe("per-host state folders (host=DIR in --hosts)", () => {
   // Fails on: the host=DIR split in sweepReadLines and parseSweepRead (OUP-584): one --state folder for every host, so hosts run by different users cannot be read.
   test("each host is read at its own folder; a bare name uses --state", async () => {
     const { exec, calls } = fake({ "host-a": res({ out: rec("host-a") }), "host-b": res({ out: rec("host-b", "failed") }), "host-c": res({ out: rec("host-c") }) });
-    const lines = await sweepReadLines(exec, ["host-a=/Users/alpha/.local/state/oupdate", "host-b=/Users/beta/state", "host-c"], STATE, V);
+    const lines = await sweepReadLines(exec, ["host-a=/var/lib/oupdate-alpha/state", "host-b=/var/lib/oupdate-beta/state", "host-c"], STATE, V);
     expect(lines).toEqual([`host-a ${V}`, `host-b ${V} failed`, `host-c ${V}`]);
     expect(calls.map((c) => c.at(-1))).toEqual([
-      `/Users/alpha/.local/state/oupdate/tailscale-sweep/${recordName(V)}`,
-      `/Users/beta/state/tailscale-sweep/${recordName(V)}`,
+      `/var/lib/oupdate-alpha/state/tailscale-sweep/${recordName(V)}`,
+      `/var/lib/oupdate-beta/state/tailscale-sweep/${recordName(V)}`,
       `${STATE}/tailscale-sweep/${recordName(V)}`,
     ]);
     expect(calls.map((c) => c.at(-3))).toEqual(["host-a", "host-b", "host-c"]);
   });
   test("with a folder for every host, --state is not needed; a bare name without --state is refused and nothing runs", async () => {
-    expect(parseHostCommand(["--sweep-read", "--hosts", "host-a=/Users/alpha/s,host-b=/Users/beta/s", V])).toEqual({ mode: "sweep-read", hosts: ["host-a=/Users/alpha/s", "host-b=/Users/beta/s"], version: V });
-    expect(() => parseHostCommand(["--sweep-read", "--hosts", "host-a=/Users/alpha/s,host-b", V])).toThrow(/--state/);
+    expect(parseHostCommand(["--sweep-read", "--hosts", "host-a=/var/lib/oupdate-alpha/s,host-b=/var/lib/oupdate-beta/s", V])).toEqual({ mode: "sweep-read", hosts: ["host-a=/var/lib/oupdate-alpha/s", "host-b=/var/lib/oupdate-beta/s"], version: V });
+    expect(() => parseHostCommand(["--sweep-read", "--hosts", "host-a=/var/lib/oupdate-alpha/s,host-b", V])).toThrow(/--state/);
     const { exec, calls } = fake({});
-    await expect(sweepReadLines(exec, ["host-a=/Users/alpha/s", "host-b"], undefined, V)).rejects.toThrow(/host-b/);
+    await expect(sweepReadLines(exec, ["host-a=/var/lib/oupdate-alpha/s", "host-b"], undefined, V)).rejects.toThrow(/host-b/);
     expect(calls.length).toBe(0);
   });
   test("a host's folder gets the --state checks: relative, empty, a dot step, a double slash, a space or a metacharacter is refused and nothing runs", async () => {
     for (const d of ["rel/dir", "", "/a/../b", "/a/./b", "/a//b", "/a b", "/a;b", "/a$(x)", "/a\nb"]) {
       const { exec, calls } = fake({});
-      await expect(sweepReadLines(exec, ["host-a=/Users/alpha/s", `host-b=${d}`], STATE, V), JSON.stringify(d)).rejects.toThrow(/host-b/);
+      await expect(sweepReadLines(exec, ["host-a=/var/lib/oupdate-alpha/s", `host-b=${d}`], STATE, V), JSON.stringify(d)).rejects.toThrow(/host-b/);
       expect(calls.length).toBe(0);
     }
   });
@@ -286,17 +286,17 @@ describe("per-host state folders (host=DIR in --hosts)", () => {
   });
   test("a host named twice is read once at its first folder; named twice with two different folders it is refused", async () => {
     const same = fake({ "host-a": res({ out: rec("host-a") }) });
-    expect(await sweepReadLines(same.exec, ["host-a=/Users/alpha/s", "HOST-A=/Users/alpha/s"], STATE, V)).toEqual([`host-a ${V}`]);
+    expect(await sweepReadLines(same.exec, ["host-a=/var/lib/oupdate-alpha/s", "HOST-A=/var/lib/oupdate-alpha/s"], STATE, V)).toEqual([`host-a ${V}`]);
     expect(same.calls.length).toBe(1);
     const two = fake({});
-    await expect(sweepReadLines(two.exec, ["host-a=/Users/alpha/s", "host-a=/Users/other/s"], STATE, V)).rejects.toThrow(/two state folders/);
-    await expect(sweepReadLines(two.exec, ["host-a", "host-a=/Users/other/s"], STATE, V)).rejects.toThrow(/two state folders/);
+    await expect(sweepReadLines(two.exec, ["host-a=/var/lib/oupdate-alpha/s", "host-a=/var/lib/oupdate-other/s"], STATE, V)).rejects.toThrow(/two state folders/);
+    await expect(sweepReadLines(two.exec, ["host-a", "host-a=/var/lib/oupdate-other/s"], STATE, V)).rejects.toThrow(/two state folders/);
     expect(two.calls.length).toBe(0);
   });
   test("through the CLI: pairs print their lines and exit 0; a bad pair exits 2 with nothing run", async () => {
     const out: string[] = [];
     const { exec, calls } = fake({ "host-a": res({ out: rec("host-a") }) });
-    const c = parseHostCommand(["--sweep-read", "--hosts", "host-a=/Users/alpha/s,host-b=/Users/beta/s", V]);
+    const c = parseHostCommand(["--sweep-read", "--hosts", "host-a=/var/lib/oupdate-alpha/s,host-b=/var/lib/oupdate-beta/s", V]);
     if (c.mode !== "sweep-read") throw new Error("mode");
     expect(await sweepReadMain(c, { exec, out: (l) => out.push(l) })).toBe(0);
     expect(out).toEqual([`host-a ${V}`]);
