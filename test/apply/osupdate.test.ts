@@ -488,7 +488,7 @@ describe("apply.osUpdate config", () => {
   const parse = (osUpdate?: unknown) => parseApplyConfig(JSON.stringify({ apply: { stateDir: "/state.test", ...(osUpdate === undefined ? {} : { osUpdate }) } }), "hosta");
   test("defaults are off, minor-only, 600 s, no labels, no user", () => {
     // Fails on: a default in parseOsUpdate or OS_UPDATE_DEFAULTS (config.ts, osupdate.ts): the step turned on by itself.
-    expect(parse().osUpdate).toEqual({ enabled: false, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "", drainCommand: [], passwordCommand: [], volumeOwner: "", go: [], services: [], pendingMaxAgeDays: 3 });
+    expect(parse().osUpdate).toEqual({ enabled: false, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "", drainCommand: [], drainVia: "", passwordCommand: [], volumeOwner: "", go: [], services: [], pendingMaxAgeDays: 3 });
   });
   test("drainCommand is a list of words with an absolute path first", () => {
     // Fails on: drainCommand() in config.ts: a bare name (found on PATH), spaces in a word or an empty list reached the step.
@@ -522,11 +522,11 @@ describe("apply.osUpdate config", () => {
   });
   test("a given osUpdate keeps the other defaults, maxMinorOnly stays true", () => {
     // Fails on: the maxMinorOnly default in parseOsUpdate (config.ts): setting one key turned the major-version guard off.
-    expect(parse({ enabled: true }).osUpdate).toEqual({ enabled: true, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "", drainCommand: [], passwordCommand: [], volumeOwner: "", go: [], services: [], pendingMaxAgeDays: 3 });
+    expect(parse({ enabled: true }).osUpdate).toEqual({ enabled: true, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "", drainCommand: [], drainVia: "", passwordCommand: [], volumeOwner: "", go: [], services: [], pendingMaxAgeDays: 3 });
   });
   test("values are read, and a wrong type or an unknown key is an error that names it", () => {
     // Fails on: the key list and type checks in parseOsUpdate (config.ts): a typo'd key was ignored.
-    expect(parse({ enabled: true, drainTimeoutS: 30, maxMinorOnly: false, allowLabels: ["a"], authrestartUser: "ops" }).osUpdate).toEqual({ enabled: true, drainTimeoutS: 30, maxMinorOnly: false, allowLabels: ["a"], authrestartUser: "ops", drainCommand: [], passwordCommand: [], volumeOwner: "", go: [], services: [], pendingMaxAgeDays: 3 });
+    expect(parse({ enabled: true, drainTimeoutS: 30, maxMinorOnly: false, allowLabels: ["a"], authrestartUser: "ops" }).osUpdate).toEqual({ enabled: true, drainTimeoutS: 30, maxMinorOnly: false, allowLabels: ["a"], authrestartUser: "ops", drainCommand: [], drainVia: "", passwordCommand: [], volumeOwner: "", go: [], services: [], pendingMaxAgeDays: 3 });
     expect(() => parse({ enable: true })).toThrow("apply.osUpdate: unknown key enable");
     expect(() => parse({ enabled: "yes" })).toThrow("apply.osUpdate.enabled must be true or false");
     expect(() => parse({ drainTimeoutS: 0 })).toThrow("apply.osUpdate.drainTimeoutS");
@@ -1469,4 +1469,180 @@ ${out}` } });
       rmSync(dir, { recursive: true, force: true });
     }
   }, 20_000);
+});
+
+// OUP-612: the hub drains and undrains this host (`host drain|undrain --via hub`), so the step needs no drain command run against itself.
+describe("osUpdate drain through the hub", () => {
+  const HUB = "/opt/example/hostctl";
+  const HCFG: OsUpdateConfig = { ...CFG, drainVia: "hub", drainCommand: [HUB] };
+  const DRAIN_H = `${HUB} host drain --via hub --timeout 600`;
+  const UNDRAIN_H = `${HUB} host undrain --via hub`;
+  const { "/opt/example/drain host drain": _unused, ...BASE_NODRAIN } = BASE;
+  void _unused;
+  const HBASE = { ...BASE_NODRAIN, [DRAIN_H]: { out: "DRAINED hosta\n" }, [UNDRAIN_H]: { out: "undrained hosta\n" } };
+  const nothingInstalled = (calls: string[]) => !calls.some((c) => c.startsWith(`sudo -n ${OS_HELPER} install`) || c.startsWith(`sudo -n ${OS_HELPER} authrestart`));
+  test("exit 0 with the DRAINED line proceeds, the host is never named and no drain argv runs on the host itself", async () => {
+    // Fails on: drainArgv (osupdate.ts): the step ran `<cmd> drain <host>` against itself, the command the host lacks the role for.
+    const r = await run({ ...HBASE, ...NOINST }, HCFG);
+    expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 FAILED to install (rc 1); hosta undrained");
+    expect(r.calls.filter((c) => c.startsWith(HUB))).toEqual([DRAIN_H, UNDRAIN_H]);
+  });
+  test("the drain timeout is passed to the hub command", async () => {
+    // Fails on: the timeout argument of drainArgv (osupdate.ts): the hub waited its default instead of drainTimeoutS.
+    const r = await run({ ...HBASE, [`${HUB} host drain --via hub --timeout 90`]: { out: "DRAINED hosta\n" }, ...NOINST }, { ...HCFG, drainTimeoutS: 90 });
+    expect(r.calls.filter((c) => c.startsWith(HUB))).toEqual([`${HUB} host drain --via hub --timeout 90`, UNDRAIN_H]);
+  });
+  test("exit 1 (jobs still running or a refusal), 2, 3, no host daemon, no answer and exit 0 without the line each stop before the install and undrain", async () => {
+    // Fails on: the DRAINED test and the finally (osupdate.ts): an install after a drain the hub did not confirm, or a mark left after it.
+    const answers = [
+      { rc: 1, out: BUSY },
+      { rc: 1, out: "", err: "no host daemon is running on this host\n" },
+      { rc: 1, out: "", err: "the hub did not answer\n" },
+      { rc: 2, out: "", err: "usage\n" },
+      { rc: 3, out: "", err: "command too old\n" },
+      { rc: 0, out: "" },
+      { rc: 0, out: "undrained hosta\n" },
+      { rc: 127, out: "" },
+    ];
+    for (const d of answers) {
+      const r = await run({ ...HBASE, [DRAIN_H]: d }, HCFG);
+      expect(nothingInstalled(r.calls)).toBe(true);
+      expect(r.calls.filter((c) => c === UNDRAIN_H)).toHaveLength(1);
+      expect(r.io.files.size).toBe(0);
+      if (d.out === BUSY) {
+        expect(r.res?.line).toContain("host busy");
+        expect(r.res?.failed).not.toContain("os:drain");
+      } else {
+        expect(r.res?.line).not.toContain("host busy");
+        expect(r.res?.failed).toContain("os:drain");
+      }
+    }
+  });
+  test("an old drain command (exit 3) and a missing host daemon are named in the report", async () => {
+    // Fails on: hubWhy (osupdate.ts): the report said only "failed (rc 3)".
+    const old = await run({ ...HBASE, [DRAIN_H]: { rc: 3, out: "" } }, HCFG);
+    expect(old.res?.line).toContain("the drain command on this host is too old and needs updating");
+    const none = await run({ ...HBASE, [DRAIN_H]: { rc: 1, out: "", err: "no host daemon is running on this host" } }, HCFG);
+    expect(none.res?.line).toContain("no host daemon is running on this host");
+  });
+  test("the undrain runs on a failed install and on a restart that cannot run", async () => {
+    // Fails on: release() through drainArgv (osupdate.ts): the mark stayed after an install that did not finish.
+    const a = await run({ ...HBASE, ...NOINST }, HCFG);
+    expect(a.calls).toContain(UNDRAIN_H);
+    const b = await run({ ...HBASE, [AUTH]: { rc: 1, out: "no credential\n" } }, HCFG);
+    expect(b.calls).toContain(UNDRAIN_H);
+  });
+  test("an undrain that exits 0 without the undrained line is a failed undrain", async () => {
+    // Fails on: undrainedOk (osupdate.ts): a hub that answered nothing was read as a release.
+    const r = await run({ ...HBASE, [UNDRAIN_H]: { rc: 0, out: "" }, ...NOINST }, HCFG);
+    expect(r.res?.failed).toContain("os:undrain");
+  });
+  test("an undrain that exits 1 is a failed undrain", async () => {
+    // Fails on: the undrain rc check (osupdate.ts): a refused undrain was read as a release.
+    const r = await run({ ...HBASE, [UNDRAIN_H]: { rc: 1, out: "" }, ...NOINST }, HCFG);
+    expect(r.res?.failed).toContain("os:undrain");
+  });
+  test("a dry run names the hub and sends nothing", async () => {
+    // Fails on: the dry-run line (osupdate.ts): the hub mode was not named.
+    const r = await run(HBASE, HCFG, { dryRun: true, platform: "darwin" });
+    expect(r.res?.line).toContain("after draining hosta through the hub");
+    expect(r.calls.some((c) => c.startsWith(HUB))).toBe(false);
+  });
+  test("without the hub mode the argv is the host command as before", async () => {
+    // Fails on: drainArgv (osupdate.ts): the host mode changed.
+    const r = await run({ ...BASE, ...NOINST });
+    expect(r.calls.filter((c) => c.startsWith("/opt/example/drain"))).toEqual(["/opt/example/drain host drain hosta --timeout 600", "/opt/example/drain host undrain hosta"]);
+    expect(r.seen.find((c) => c.k === "/opt/example/drain host drain hosta --timeout 600")!.opts?.timeoutMs).toBe(660_000);
+    expect(r.seen.find((c) => c.k === "/opt/example/drain host undrain hosta")!.opts?.timeoutMs).toBe(60_000);
+  });
+  test("an edit of drainVia after the drain aborts the install", async () => {
+    // Fails on: the SETTINGS list (osupdate.ts): a config switched back to the host command after the drain still installed.
+    const f = fake({ ...HBASE });
+    const res = await osUpdateStep(f.x, "hosta", HCFG, { dryRun: false, platform: "darwin", localHost: "hosta", stateDir: STATE, io: mem(), reload: async () => ({ ...HCFG, drainVia: "" }), lock: lockTable() });
+    expect(res?.line).toContain("drainVia changed in the config; not installed");
+    expect(nothingInstalled(f.calls)).toBe(true);
+    expect(f.calls).toContain(UNDRAIN_H);
+  });
+  test("exit 1 with no job listed is a refusal or no answer, says what the command said and is not a busy host", async () => {
+    // Fails on: the hub branch of the exit 1 case (osupdate.ts): a refusal was reported as a busy host with the hub's words lost.
+    const r = await run({ ...HBASE, [DRAIN_H]: { rc: 1, out: "", err: "refused: host not listed for drains\n" } }, HCFG);
+    expect(r.res?.line).toContain("the hub did not drain hosta (rc 1 (refused: host not listed for drains))");
+    expect(r.res?.line).not.toContain("host busy");
+    expect(r.res?.failed).toContain("os:drain");
+    expect(r.res?.log.join("\n")).not.toContain("not drained in 600 s");
+    const two = await run({ ...HBASE, [DRAIN_H]: { rc: 2, out: "", err: "usage\n" } }, HCFG);
+    expect(two.res?.line).toContain("usage error");
+  });
+  test("the drain word names the host's own hub id, which may differ from the short name", async () => {
+    // Fails on: drainedWord (osupdate.ts): a hub id other than the short name was refused as no drain.
+    const r = await run({ ...HBASE, [DRAIN_H]: { out: "DRAINED hub-7\n" }, ...NOINST }, HCFG);
+    expect(r.res?.line).toContain("FAILED to install");
+  });
+  test("the drain waits longer than the command's own wait for the hub, and so does the undrain", async () => {
+    // Fails on: the timeouts (osupdate.ts): the step killed a command that was still waiting for the hub.
+    const r = await run({ ...HBASE, ...NOINST }, HCFG);
+    const t = (k: string) => r.seen.find((c) => c.k === k)!.opts?.timeoutMs;
+    expect(t(DRAIN_H)).toBe((600 + 180 + 60) * 1000);
+    expect(t(UNDRAIN_H)).toBe(840_000);
+  });
+  test("the next run undrains through the hub after a restart that did not happen", async () => {
+    // Fails on: undrain() (osupdate.ts): the recovery ran the host command, so the hub's mark stayed.
+    const r = await run({ ...HBASE, "/usr/sbin/softwareupdate -l": { out: "No new software available.\n" }, sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" } }, HCFG, { dryRun: false, platform: "darwin" }, "hosta", { [PENDING]: marker() });
+    expect(r.calls).toContain(UNDRAIN_H);
+    expect(r.calls.some((c) => c.startsWith(`${HUB} undrain`))).toBe(false);
+    expect(r.res?.failed).toEqual(["os:restart"]);
+  });
+  test("an undrain that says the host was not draining is a release; an empty exit 0 is not", async () => {
+    // Fails on: undrainedOk (osupdate.ts): a hub that found no mark left was reported as a failed undrain, here and on the next run.
+    const a = await run({ ...HBASE, [UNDRAIN_H]: { out: "hosta was not draining\n" }, ...NOINST }, HCFG);
+    expect(a.res?.failed).toEqual(["os:install"]);
+    const b = await run({ ...HBASE, [UNDRAIN_H]: { out: "" }, ...NOINST }, HCFG);
+    expect(b.res?.failed).toContain("os:undrain");
+  });
+  test("the DRAINED and undrained words must start a line", async () => {
+    // Fails on: the anchors of drainedWord and undrainedOk (osupdate.ts): a line that only mentions the word was read as the answer.
+    const a = await run({ ...HBASE, [DRAIN_H]: { out: "not DRAINED hosta\n" } }, HCFG);
+    expect(a.res?.failed).toContain("os:drain");
+    const b = await run({ ...HBASE, [UNDRAIN_H]: { out: "not undrained hosta\n" }, ...NOINST }, HCFG);
+    expect(b.res?.failed).toContain("os:undrain");
+  });
+  test("a refusal the command printed on stdout is named in the report", async () => {
+    // Fails on: hubSaid (osupdate.ts): the hub's own refusal arrives on stdout and was lost.
+    const r = await run({ ...HBASE, [DRAIN_H]: { rc: 1, out: "refused: host drain is not enabled for this host\n", err: "" } }, HCFG);
+    expect(r.res?.line).toContain("refused: host drain is not enabled for this host");
+  });
+  test("an undrain that says the host has no command and no mark is a release", async () => {
+    // Fails on: undrainedOk (osupdate.ts): a host the hub could not reach by its command was reported as a failed undrain.
+    const r = await run({ ...HBASE, [UNDRAIN_H]: { out: "hosta has no example CLI and no drain mark\n" }, ...NOINST }, HCFG);
+    expect(r.res?.failed).toEqual(["os:install"]);
+  });
+  test("a drain that did not start does not put the spawn error in the report", async () => {
+    // Fails on: the hub note on a spawn failure (osupdate.ts): the report carried the executable's path.
+    const f = fake({ ...HBASE });
+    const x: Exec = async (argv, o) => (argv.join(" ") === DRAIN_H ? { rc: 127, out: "", err: "ENOENT: no such file or directory, posix_spawn '/opt/example/hostctl'", spawnFailed: true } : f.x(argv, o));
+    const res = await osUpdateStep(x, "hosta", HCFG, { dryRun: false, platform: "darwin", localHost: "hosta", stateDir: STATE, io: mem(), reload: async () => HCFG, lock: lockTable() });
+    expect(res?.line).toContain("did not start (ENOENT)");
+    expect(res?.line).not.toContain("posix_spawn");
+  });
+  test("the next run's undrain through the hub also needs the undrained line, and gets the long timeout", async () => {
+    // Fails on: undrain() (osupdate.ts): an empty answer or a 60 s limit on the recovery undrain.
+    const r = await run({ ...HBASE, "/usr/sbin/softwareupdate -l": { out: "No new software available.\n" }, sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" }, [UNDRAIN_H]: { rc: 0, out: "" } }, HCFG, { dryRun: false, platform: "darwin" }, "hosta", { [PENDING]: marker() });
+    expect(r.res?.failed).toEqual(["os:undrain", "os:restart"].sort((a, b) => (r.res?.failed.indexOf(a) ?? 0) - (r.res?.failed.indexOf(b) ?? 0)));
+    expect(r.seen.find((c) => c.k === UNDRAIN_H)!.opts?.timeoutMs).toBe(840_000);
+  });
+  test("the hub undrain may run as long as the command waits for the hub", async () => {
+    // Fails on: undrainMs (osupdate.ts): the step killed an undrain still waiting for the hub's answer.
+    const r = await run({ ...HBASE, ...NOINST }, HCFG);
+    expect(r.seen.find((c) => c.k === UNDRAIN_H)!.opts?.timeoutMs).toBeGreaterThanOrEqual(780_000);
+  });
+  test("drainVia is read, defaults to empty and anything else is an error", () => {
+    // Fails on: drainVia() in config.ts: a typo such as "Hub" silently kept the host command.
+    const parse = (v: unknown) => parseApplyConfig(JSON.stringify({ apply: { stateDir: "/state.test", osUpdate: { drainCommand: ["/opt/x"], ...(v === undefined ? {} : { drainVia: v }) } } }), "hosta").osUpdate;
+    expect(parse(undefined).drainVia).toBe("");
+    expect(parse("").drainVia).toBe("");
+    expect(parse("hub").drainVia).toBe("hub");
+    for (const bad of ["Hub", "ssh", 1, true, null]) expect(() => parse(bad)).toThrow("drainVia");
+    // Fails on: drainVia() in config.ts: "hub" with no command to run silently did nothing.
+    expect(() => parseApplyConfig(JSON.stringify({ apply: { stateDir: "/state.test", osUpdate: { drainVia: "hub" } } }), "hosta")).toThrow("drainCommand");
+  });
 });

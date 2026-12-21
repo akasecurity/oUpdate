@@ -17,6 +17,7 @@ import { DEFAULT_FRESHNESS, type FreshnessConfig } from "./freshness.ts";
 import type { ClaudePluginsConfig } from "./claude-plugins.ts";
 import { DEFAULT_PI_ROOTS, type PiPackagesConfig } from "./extensions/pi.ts";
 import type { PiPinConfig } from "./extensions/pin.ts";
+import { TREE_CEILING_BYTES, TREE_CEILING_FILES } from "./tree.ts";
 import { parseFirewallAllow, type FirewallAllow } from "./firewall.ts";
 import { LABEL_OK, OS_UPDATE_DEFAULTS, SERVICE_OK, USER_NAME, type GoAhead, type OsUpdateConfig } from "./osupdate.ts";
 import { validateReviewerSpec, type ReviewerSpec } from "../adapters/reviewer/spec.ts";
@@ -292,6 +293,19 @@ function flag(o: Obj, k: string, where: string): boolean {
   if (v === undefined) return false;
   if (typeof v !== "boolean") throw new Error(`${where}.${k} must be true or false`);
   return v;
+}
+
+/** An extension lane's maxFiles / maxBytes: positive integers, at most the tree.ts ceiling (a bigger one is an error, never clamped); absent keys stay absent so the default holds. */
+function treeLimitKeys(c: Obj, w: string): { maxFiles?: number; maxBytes?: number } {
+  const out: { maxFiles?: number; maxBytes?: number } = {};
+  for (const [k, ceil] of [["maxFiles", TREE_CEILING_FILES], ["maxBytes", TREE_CEILING_BYTES]] as const) {
+    const v = c[k];
+    if (v === undefined) continue;
+    if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 1) throw new Error(`${w}.${k} must be a positive whole number`);
+    if (v > ceil) throw new Error(`${w}.${k} must be at most ${ceil}`);
+    out[k] = v;
+  }
+  return out;
 }
 
 function path(o: Obj, k: string, where: string): string | undefined {
@@ -801,7 +815,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
       const pw = `${ew}.pi-pin`;
       const c = e["pi-pin"];
       if (!isObj(c)) throw new Error(`${pw} must be an object`);
-      for (const k of Object.keys(c)) if (!["pins", "review", "afterWrite"].includes(k)) throw new Error(`${pw}: unknown key ${k}`);
+      for (const k of Object.keys(c)) if (!["pins", "review", "afterWrite", "maxFiles", "maxBytes"].includes(k)) throw new Error(`${pw}: unknown key ${k}`);
       if (!Array.isArray(c.pins) || !c.pins.length) throw new Error(`${pw}.pins is required`);
       const pins = c.pins.map((x: unknown, i: number) => {
         if (!isObj(x)) throw new Error(`${pw}.pins[${i}] must be an object`);
@@ -814,20 +828,20 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
       if (c.review !== undefined && typeof c.review !== "boolean") throw new Error(`${pw}.review must be true or false`);
       const aw = c.afterWrite;
       if (aw !== undefined && (!Array.isArray(aw) || !aw.length || aw.some((s: unknown) => typeof s !== "string" || !s))) throw new Error(`${pw}.afterWrite must be a non-empty list of strings`);
-      extensions["pi-pin"] = { pins, review: c.review !== false, ...(aw ? { afterWrite: aw as string[] } : {}) };
+      extensions["pi-pin"] = { pins, review: c.review !== false, ...(aw ? { afterWrite: aw as string[] } : {}), ...treeLimitKeys(c, pw) };
     }
     if (e["pi-package"] !== undefined) {
       const pw = `${ew}.pi-package`;
       const c = e["pi-package"];
       if (!isObj(c)) throw new Error(`${pw} must be an object`);
-      for (const k of Object.keys(c)) if (!["roots", "review", "bin"].includes(k)) throw new Error(`${pw}: unknown key ${k}`);
+      for (const k of Object.keys(c)) if (!["roots", "review", "bin", "maxFiles", "maxBytes"].includes(k)) throw new Error(`${pw}: unknown key ${k}`);
       const roots = list(c, "roots", pw, true) ?? DEFAULT_PI_ROOTS;
       roots.forEach((p, i) => {
         if (!isAbsolute(p) && !p.startsWith("~/")) throw new Error(`${pw}.roots[${i}] must be an absolute path or start with ~/`);
       });
       if (c.review !== undefined && typeof c.review !== "boolean") throw new Error(`${pw}.review must be true or false`);
       const bin = path(c, "bin", pw);
-      extensions["pi-package"] = { roots, review: c.review !== false, ...(bin ? { bin } : {}) };
+      extensions["pi-package"] = { roots, review: c.review !== false, ...(bin ? { bin } : {}), ...treeLimitKeys(c, pw) };
     }
   }
   if (extensions && !Object.keys(extensions).length) extensions = undefined;
@@ -927,6 +941,17 @@ function drainSeconds(v: Obj, w: string): number {
   return n ?? OS_UPDATE_DEFAULTS.drainTimeoutS;
 }
 
+/** apply.osUpdate.drainVia: "" (the default, the command runs on the host) or "hub" (the command is the host-control executable and the hub drains this host). */
+function drainVia(v: Obj, w: string): "" | "hub" {
+  const d = v.drainVia;
+  if (d === undefined || d === "") return "";
+  if (d === "hub") {
+    if (!Array.isArray(v.drainCommand) || !v.drainCommand.length) throw new Error(`${w}.drainVia "hub" needs ${w}.drainCommand (the host-control executable)`);
+    return "hub";
+  }
+  throw new Error(`${w}.drainVia must be "hub" or empty`);
+}
+
 /** apply.osUpdate.drainCommand: an argv prefix whose first element is an absolute path (a scheduled job's PATH is not trusted), no word with whitespace, a control, bidi or zero-width character, or over 4096 characters; [] is not set. */
 function drainCommand(v: Obj, w: string): string[] {
   const c = list(v, "drainCommand", w);
@@ -1011,7 +1036,7 @@ function osServices(v: Obj, w: string): string[] {
 function parseOsUpdate(v: unknown, w: string): OsUpdateConfig {
   if (v === undefined) return { ...OS_UPDATE_DEFAULTS, allowLabels: [], go: [], services: [] };
   if (!isObj(v)) throw new Error(`${w} must be an object`);
-  for (const k of Object.keys(v)) if (!["enabled", "drainTimeoutS", "maxMinorOnly", "allowLabels", "authrestartUser", "volumeOwner", "drainCommand", "passwordCommand", "go", "services", "pendingMaxAgeDays"].includes(k)) throw new Error(`${w}: unknown key ${k}`);
+  for (const k of Object.keys(v)) if (!["enabled", "drainTimeoutS", "maxMinorOnly", "allowLabels", "authrestartUser", "volumeOwner", "drainCommand", "drainVia", "passwordCommand", "go", "services", "pendingMaxAgeDays"].includes(k)) throw new Error(`${w}: unknown key ${k}`);
   const maxMinor = v.maxMinorOnly;
   if (maxMinor !== undefined && typeof maxMinor !== "boolean") throw new Error(`${w}.maxMinorOnly must be true or false`);
   return {
@@ -1022,6 +1047,7 @@ function parseOsUpdate(v: unknown, w: string): OsUpdateConfig {
     authrestartUser: osUser(v, w),
     volumeOwner: volumeOwner(v, w),
     drainCommand: drainCommand(v, w),
+    drainVia: drainVia(v, w),
     passwordCommand: passwordCommand(v, w),
     go: goAheads(v, w),
     services: osServices(v, w),

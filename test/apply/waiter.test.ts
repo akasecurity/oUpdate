@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { killLive, realExec, resetStopping, type Exec } from "../../src/apply/exec.ts";
 import { staleKegCheck, type KegEnv } from "../../src/apply/kegs.ts";
+import { STATUS_TIMEOUT_MS } from "../../src/apply/tailscale-verify.ts";
 import { matchOwner, parsePrintCommand, ownerOps, ownerWaiterReport, queueOwners, makeFlockLock, realTakeLock, runOwnerWaiter, TAILSCALE_MAPS_TIMEOUT_MS, type OwnerWaiterEnv, type QueuedOwner } from "../../src/apply/owner-waiter.ts";
 import { handoff, mtimeDayOf, realSpawnDetached, waiterReport, type DeferredService, type WaiterEnv } from "../../src/apply/waiter.ts";
 import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
@@ -887,6 +888,66 @@ describe("owner waiter", () => {
     expect(hooked.calls).toContain("launchctl kickstart -k gui/501/org.example.svc");
     expect(hooked.outcome()).toEqual(["restarted org.example.svc"]);
   });
+  describe("OUP-655: a root daemon's pid the update user cannot lsof is judged by tailscale status", () => {
+    // Build 12-19 23:03: after a good restart through the helper, `lsof -p <root pid>` run as the update user exits 1 (lsof failed on pid 2428/53472) and the check rolled back.
+    const TS_KEG = `${CELLAR}/tailscale/1.80.2`;
+    const tsJob = (over: Partial<QueuedOwner> = {}) => item({ label: "sh.brew.tailscale", target: "system/sh.brew.tailscale", keg: TS_KEG, required: true, ...over });
+    const rootPidEnv = (status: { rc: number; out: string; timedOut?: boolean }, keg?: string) => {
+      const w = owEnv({ pids: { "system/sh.brew.tailscale": ["20", "30"] } });
+      const exec = w.env.exec;
+      w.env.exec = async (argv, o) => {
+        if (argv[0] === "/usr/sbin/lsof" && argv.includes("-a") && argv.includes("txt,mem")) return { rc: 1, out: "", err: "" };
+        if (argv[0] === "tailscale") return w.calls.push(argv.join(" ")), { ...status, err: "" };
+        return exec(argv, o);
+      };
+      return { ...w, keg: keg ?? TS_KEG };
+    };
+    const status = (state: string) => ({ rc: 0, out: JSON.stringify({ BackendState: state, Self: { Online: true } }) });
+    test("lsof exits 1 on the new pid, tailscale status says Running: the job is healthy", async () => {
+      // Fails on: health() in owner-waiter.ts, which read an lsof that failed as "lsof failed on pid" for a root daemon and rolled the upgrade back.
+      const w = rootPidEnv(status("Running"));
+      const r = await ownerOps(w.env, opts).job(tsJob(), { ignoreFailed: true });
+      expect(r.kind).toBe("restarted");
+      expect(w.calls).toContain("tailscale status --json");
+    });
+    test("lsof exits 1 and tailscale does not say Running (Starting, NeedsLogin, a failed status, not JSON): the job is not healthy and says why", async () => {
+      // Fails on: the status fallback accepting anything but BackendState Running with an exit 0.
+      for (const st of [status("Starting"), status("NeedsLogin"), { rc: 1, out: "" }, { rc: 0, out: "not json" }, { rc: 0, out: "[]" }, { ...status("Running"), rc: 1 }, { ...status("Running"), timedOut: true }]) {
+        const w = rootPidEnv(st);
+        const r = await ownerOps(w.env, opts).job(tsJob(), { ignoreFailed: true });
+        expect(r.kind).toBe("failed");
+        expect(r.line).toContain("lsof failed on pid 30");
+      }
+    });
+    test("a readable pid that still maps another keg is not helped by tailscale status", async () => {
+      // Fails on: `stale === undefined` before the status fallback (owner-waiter.ts): an old-keg daemon was read as healthy because status said Running.
+      const w = rootPidEnv(status("Running"));
+      const exec = w.env.exec;
+      w.env.exec = async (argv, o) => (argv[0] === "/usr/sbin/lsof" && argv.includes("-a") && argv.includes("txt,mem") ? { rc: 0, out: `COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n${`tailscaled ${argv[argv.indexOf("-p") + 1]} u txt REG 1,4 1 2 ${CELLAR}/tailscale/1.70.0/bin/tailscaled\n`}`, err: "" } : exec(argv, o));
+      const r = await ownerOps(w.env, opts).job(tsJob(), { ignoreFailed: true });
+      expect(r.kind).toBe("failed");
+      expect(w.calls).not.toContain("tailscale status --json");
+    });
+    test("the status call is bounded by a timeout", async () => {
+      // Fails on: the timeoutMs of the status call (owner-waiter.ts): production exec arms no timer without one, so a wedged daemon socket blocked the check for good.
+      const w = rootPidEnv(status("Running"));
+      const exec = w.env.exec;
+      let seen: number | undefined;
+      w.env.exec = async (argv, o) => {
+        if (argv[0] === "tailscale") seen = o?.timeoutMs;
+        return exec(argv, o);
+      };
+      await ownerOps(w.env, opts).job(tsJob(), { ignoreFailed: true });
+      expect(seen).toBe(STATUS_TIMEOUT_MS);
+    });
+    test("another package whose lsof fails is not helped by tailscale status", async () => {
+      // Fails on: the fallback applying to any keg, not only the tailscale rack.
+      const w = rootPidEnv(status("Running"));
+      const r = await ownerOps(w.env, opts).job(item({ required: true }), { ignoreFailed: true });
+      expect(r.kind).toBe("failed");
+      expect(w.calls).not.toContain("tailscale status --json");
+    });
+  });
   describe("review 8: a release check's owner health needs lsof's COMMAND header", () => {
     /** The per-pid maps lsof prints for the new pid: `out` replaces them (rc 0). */
     const perPid = (out: (pid: string) => string) => {
@@ -931,7 +992,7 @@ describe("owner waiter", () => {
       const w = owEnv({ bootstrapRc: 5 });
       w.queue(svcctl());
       expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0 })).toBe(1);
-      expect(w.outcome()[0]).toBe(`FAILED: org.example.model-server not healthy after restart (bootstrap rc 5) — bootstrap again: sudo launchctl bootstrap system ${PLIST}`);
+      expect(w.outcome()[0]).toBe(`FAILED: org.example.model-server restart failed (bootstrap rc 5) — bootstrap again: sudo launchctl bootstrap system ${PLIST}`);
       expect(w.files.get(`${Q}/failed`)).toBe("org.example.model-server\n");
     });
     test("with appendFile: a failed label is appended, never rewritten (a release check's inline restart shares the file)", async () => {
@@ -972,14 +1033,14 @@ describe("owner waiter", () => {
       const w = owEnv({ argvRc: 3, restartTarget: T });
       w.queue(host());
       expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0 })).toBe(1);
-      expect(w.outcome()[0]).toBe(`FAILED: org.example.host not healthy after restart (restart rc 3) — rollback: ${JSON.stringify(ARGV)}`);
+      expect(w.outcome()[0]).toBe(`FAILED: org.example.host restart failed (restart rc 3) — rollback: ${JSON.stringify(ARGV)}`);
       expect(w.files.get(`${Q}/failed`)).toBe("org.example.host\n");
     });
     test("a timeout: FAILED", async () => {
       const w = owEnv({ argvTimedOut: true, restartTarget: T });
       w.queue(host());
       expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0 })).toBe(1);
-      expect(w.outcome()[0]).toStartWith("FAILED: org.example.host not healthy after restart (restart timed out)");
+      expect(w.outcome()[0]).toStartWith("FAILED: org.example.host restart failed (restart timed out)");
     });
     test("a timeout whose process is still running (a root helper that ignored SIGTERM): a distinct held line naming the pid, still marked failed and the queue stopped", async () => {
       // A real process in its own group stands for the root helper oupdate could not kill.
@@ -1004,7 +1065,7 @@ describe("owner waiter", () => {
       const w = owEnv({ argvTimedOut: true, argvTimedOutPid: child.pid, restartTarget: T });
       w.queue(host());
       expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0 })).toBe(1);
-      expect(w.outcome()[0]).toStartWith("FAILED: org.example.host not healthy after restart (restart timed out)");
+      expect(w.outcome()[0]).toStartWith("FAILED: org.example.host restart failed (restart timed out)");
     });
     test("health is still checked after an argv restart that exits 0: the same pid is FAILED", async () => {
       const w = owEnv({ pids: { [T]: ["20", "20"] }, restartTarget: T });
@@ -1016,7 +1077,7 @@ describe("owner waiter", () => {
       const w = owEnv({ restartTarget: T });
       w.queue(host({ restart: ["/opt/restart.test/hang"] }));
       expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0, restartTimeoutMs: 20 })).toBe(1);
-      expect(w.outcome()[0]).toBe(`FAILED: org.example.host not healthy after restart (restart timed out) — rollback: ["/opt/restart.test/hang"]`);
+      expect(w.outcome()[0]).toBe(`FAILED: org.example.host restart failed (restart timed out) — rollback: ["/opt/restart.test/hang"]`);
       expect(w.files.get(`${Q}/failed`)).toBe("org.example.host\n");
       expect(w.files.has(`${Q}/inprogress.json`)).toBe(false);
     });
@@ -1061,6 +1122,45 @@ describe("owner waiter", () => {
       await ownerOps(w.env, { ...opts, idleMs: 0, staleOwners: [], keepUnmatched: true }).job(host({ required: true, named: true }), { ignoreFailed: true });
       expect(w.calls).toContain(`sudo -n launchctl kickstart -k ${T}`);
       expect(w.calls.some((c) => c.startsWith("/usr/bin/sudo"))).toBe(false);
+    });
+    test("a release check's owner of a package apply.restartHelper lists is restarted by the helper, with its bound; an entry that says otherwise wins; another package keeps kickstart (OUP-645)", async () => {
+      // Fails on: the restartHelper branch of derive in ownerOps (owner-waiter.ts): the plain sudo kickstart (no grant for the user running oupdate) used for a package the helper covers.
+      const helper = { path: "/opt/helper.test/restart", packages: ["bun"], timeoutSec: 45 };
+      const BREW = "system/sh.brew.bun";
+      const brew = (over: Partial<QueuedOwner> = {}) => host({ label: "sh.brew.bun", target: BREW, required: true, named: true, restart: undefined, ...over });
+      const w = owEnv({ pids: { [BREW]: ["20", "21"] } });
+      await ownerOps(w.env, { ...opts, idleMs: 0, staleOwners: [], keepUnmatched: true, restartHelper: helper }).job(brew(), { ignoreFailed: true });
+      expect(w.calls).toContain("/usr/bin/sudo -n /opt/helper.test/restart bun");
+      expect(w.calls.some((c) => c.includes("kickstart"))).toBe(false);
+      // Not named, no entry: the same for the formula's own label.
+      const w2 = owEnv({ pids: { [BREW]: ["20", "21"] } });
+      await ownerOps(w2.env, { ...opts, idleMs: 0, staleOwners: [], keepUnmatched: true, restartHelper: helper }).job(brew({ named: undefined }), { ignoreFailed: true });
+      expect(w2.calls).toContain("/usr/bin/sudo -n /opt/helper.test/restart bun");
+      // Another owner of the check (a label that is not the formula's own service) keeps its method: the helper restarts the formula's service, not this job.
+      const wo = owEnv();
+      await ownerOps(wo.env, { ...opts, idleMs: 0, staleOwners: [], keepUnmatched: true, restartHelper: helper }).job(host({ required: true, named: true }), { ignoreFailed: true });
+      expect(wo.calls.some((c) => c.includes("/opt/helper.test"))).toBe(false);
+      expect(wo.calls).toContain(`sudo -n launchctl kickstart -k ${T}`);
+      // A staleOwners entry for the label says otherwise: its restart wins.
+      const w3 = owEnv({ pids: { [BREW]: ["20", "21"] } });
+      await ownerOps(w3.env, { ...opts, idleMs: 0, staleOwners: [{ match: "sh.brew.bun", restart: ["/opt/own.test/restart"] }], keepUnmatched: true, restartHelper: helper }).job(brew(), { ignoreFailed: true });
+      expect(w3.calls).toContain("/opt/own.test/restart");
+      expect(w3.calls.some((c) => c.startsWith("/usr/bin/sudo -n /opt/helper.test"))).toBe(false);
+      // A package the helper does not list keeps the kickstart default; no helper at all too.
+      const w4 = owEnv({ pids: { [BREW]: ["20", "21"] } });
+      await ownerOps(w4.env, { ...opts, idleMs: 0, staleOwners: [], keepUnmatched: true, restartHelper: { ...helper, packages: ["other"] } }).job(brew(), { ignoreFailed: true });
+      expect(w4.calls).toContain(`sudo -n launchctl kickstart -k ${BREW}`);
+      // Outside a release check (no keepUnmatched) the helper is not consulted.
+      const w5 = owEnv({ pids: { [BREW]: ["20", "21"] } });
+      await ownerOps(w5.env, { ...opts, idleMs: 0, staleOwners: [{ match: "sh.brew.bun" }], restartHelper: helper }).job(brew(), { ignoreFailed: true });
+      expect(w5.calls.some((c) => c.startsWith("/usr/bin/sudo -n /opt/helper.test"))).toBe(false);
+    });
+    test("a failed restart is said as a failed restart, not as an unhealthy daemon; an unhealthy one after a good restart keeps the old words (OUP-644)", async () => {
+      // Fails on: the restartFailed flag of finish (owner-waiter.ts): 'not healthy after restart (kickstart rc 1)' printed for a kickstart that never restarted anything.
+      const w = owEnv({ kickRc: 1 });
+      const r = await ownerOps(w.env, { ...opts, idleMs: 0, staleOwners: [], keepUnmatched: true }).job(host({ required: true, named: true, restart: undefined }), { ignoreFailed: true });
+      expect(r.line).toContain("FAILED: org.example.host restart failed (kickstart rc 1)");
+      expect(r.line).not.toContain("not healthy after restart");
     });
     test("a release check's other owner (found, not named) no entry matches: its recorded method runs (as on main), never kickstart, never dropped", async () => {
       const w = owEnv();
@@ -1283,7 +1383,7 @@ describe("owner waiter", () => {
       w.queue(host());
       await runOwnerWaiter(w.env, { ...opts, idleMs: 0, staleOwners: [{ match: "org.example.host", restart: ["/opt/restart.test/hang"], restartTimeoutSec: 1 }] });
       expect(seen).toEqual([1000]);
-      expect(w.outcome()[0]).toStartWith("FAILED: org.example.host not healthy after restart (restart timed out)");
+      expect(w.outcome()[0]).toStartWith("FAILED: org.example.host restart failed (restart timed out)");
     });
     test("a queue entry whose argv restart is not an absolute argv is unreadable: never run", async () => {
       const w = owEnv({ restartTarget: T });

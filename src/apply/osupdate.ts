@@ -17,6 +17,8 @@ export interface OsUpdateConfig {
   allowLabels: string[];
   /** The host-drain command as an argv prefix: first element an absolute path. Run as `<command> drain <host> --timeout <s>` and `<command> undrain <host>`. [] (the default): the step names the update and does nothing else. */
   drainCommand: string[];
+  /** "" (the default): `drainCommand` is a host-drain command run on this host. "hub": `drainCommand` is the host-control executable and the hub drains and undrains this host: `<command> host drain --via hub --timeout <s>` and `<command> host undrain --via hub`, each answering `DRAINED <host>` / `undrained <host>` on exit 0. */
+  drainVia?: "" | "hub";
   /** The user the privileged helper's rows run as (the authrestart user); "" raises nothing. */
   authrestartUser: string;
   /** The account that owns the boot volume: the install is authenticated with its password (the grant's owner file); "" is unset. */
@@ -44,7 +46,27 @@ export interface GoAhead {
   labels: string[];
 }
 
-export const OS_UPDATE_DEFAULTS: OsUpdateConfig = { enabled: false, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "", volumeOwner: "", drainCommand: [], passwordCommand: [], go: [], services: [], pendingMaxAgeDays: 3 };
+export const OS_UPDATE_DEFAULTS: OsUpdateConfig = { enabled: false, drainTimeoutS: 600, maxMinorOnly: true, allowLabels: [], authrestartUser: "", volumeOwner: "", drainCommand: [], drainVia: "", passwordCommand: [], go: [], services: [], pendingMaxAgeDays: 3 };
+
+/** The argv that drains (`timeoutS` given) or undrains the host. Through the hub the host is not named: the hub drains this host's own id, and only that. */
+export function drainArgv(cfg: Pick<OsUpdateConfig, "drainCommand" | "drainVia">, host: string, timeoutS?: number): string[] {
+  const hub = cfg.drainVia === "hub";
+  if (timeoutS === undefined) return hub ? [...cfg.drainCommand, "host", "undrain", "--via", "hub"] : [...cfg.drainCommand, "undrain", host];
+  return hub ? [...cfg.drainCommand, "host", "drain", "--via", "hub", "--timeout", String(timeoutS)] : [...cfg.drainCommand, "drain", host, "--timeout", String(timeoutS)];
+}
+/** Longest an undrain command runs: through the hub it takes no --timeout of its own, so the command waits its default 600 s plus 180 s for the answer. */
+const undrainMs = (cfg: Pick<OsUpdateConfig, "drainVia">): number => (cfg.drainVia === "hub" ? 840_000 : 60_000);
+/** The answer that counts as drained: exit 0 and the word. Through the hub the word names the host's own hub id, which this step does not know. */
+const drainedWord = (cfg: Pick<OsUpdateConfig, "drainVia">, host: string, out: string): boolean => (cfg.drainVia === "hub" ? /^DRAINED \S/m.test(out) : out.includes(`DRAINED ${host}`));
+/** An undrain through the hub also has to say so: exit 0 and `undrained <host>`, or `<host> was not draining` or `<host> has no <cli> CLI and no drain mark` (no mark to release, nothing left drained). An empty exit 0 is not a release. */
+const undrainedOk = (cfg: Pick<OsUpdateConfig, "drainVia">, rc: number, out: string): boolean => rc === 0 && (cfg.drainVia !== "hub" || /^undrained \S/m.test(out) || /^\S+ was not draining$/m.test(out) || /^\S+ has no \S+ CLI and no drain mark$/m.test(out));
+/** Why a hub command did not run, in words: too old a CLI (exit 3), no host daemon, or a usage error (exit 2). */
+const hubWhy = (cfg: Pick<OsUpdateConfig, "drainVia">, d: { rc: number; err?: string; out?: string }): string =>
+  cfg.drainVia !== "hub" ? "" : d.rc === 3 || /no host daemon/i.test(d.err ?? "") || d.rc === 2 ? hubWhyKnown(d) : hubSaid(d);
+/** The first line the command said (stderr, else stdout), for a refusal or no answer. */
+const hubSaid = (d: { err?: string; out?: string }): string => { const l = shown(`${d.err ?? ""}\n${d.out ?? ""}`.split("\n").find((x) => x.trim()) ?? "", 120); return l ? ` (${l})` : ""; };
+const hubWhyKnown = (d: { rc: number; err?: string }): string =>
+   d.rc === 3 ? " (exit 3: the drain command on this host is too old and needs updating)" : /no host daemon/i.test(d.err ?? "") ? " (no host daemon is running on this host)" : d.rc === 2 ? " (usage error)" : "";
 
 export interface PendingOs {
   /** The label as softwareupdate printed it: the key a later install goes by. */
@@ -242,9 +264,9 @@ async function afterRestart(x: Exec, host: string, cfg: OsUpdateConfig, o: { io:
   const failed: string[] = [];
   const undrain = async () => {
     if (!cfg.drainCommand.length) return;
-    const r = await x([...cfg.drainCommand, "undrain", host], { soft: true, force: true, timeoutMs: 60_000 }).catch(() => ({ rc: 1 }));
-    if (r.rc !== 0) {
-      log.push(`  os update: WARNING undrain ${shown(host, 40)} exited ${r.rc}`);
+    const r = await x(drainArgv(cfg, host), { soft: true, force: true, timeoutMs: undrainMs(cfg) }).catch(() => ({ rc: 1, out: "" }));
+    if (!undrainedOk(cfg, r.rc, r.out)) {
+      log.push(`  os update: WARNING undrain ${shown(host, 40)} exited ${r.rc}${r.rc === 0 ? " without the undrained line" : ""}`);
       failed.push("os:undrain");
     }
   };
@@ -459,7 +481,7 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
   if (usedNow.some((u) => u.label === pick!.label && u.ref === go.ref)) {
     return finish(done(`${label} pending, its go-ahead (${shown(go.ref, 40)}) was already used for it: a new go-ahead is needed to try again; nothing drained`, { flagged: true }));
   }
-  if (o.dryRun) return finish(done(`would install ${label} after draining ${host} (go-ahead ${shown(go.ref, 40)})`));
+  if (o.dryRun) return finish(done(`would install ${label} after draining ${host}${cfg.drainVia === "hub" ? " through the hub" : ""} (go-ahead ${shown(go.ref, 40)})`));
   // Read-only checks before the drain: a failed one stops here with the host untouched.
   const refuse = (why: string) => finish(done(`${label} pending, ${why}; nothing drained`, { flagged: true }));
   const cmd = cfg.drainCommand;
@@ -493,7 +515,7 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
   // finally and leaves it to the stop task, which also redoes one that a kill took (rc 137 / 143). After the restart is issued nothing is released here:
   // the reboot makes the mark read as not draining, and the next run's undrain is the safety.
   let released: Promise<number> | undefined;
-  const release = () => (released ??= x([...cmd, "undrain", host], { soft: true, force: true, timeoutMs: 60_000 }).then((r) => r.rc, () => 1));
+  const release = () => (released ??= x(drainArgv(cfg, host), { soft: true, force: true, timeoutMs: undrainMs(cfg) }).then((r) => (undrainedOk(cfg, r.rc, r.out) ? 0 : r.rc || 1), () => 1));
   const killed = (rc: number) => rc === 137 || rc === 143;
   let restartIssued = false;
   // Set from just before the install call (the password is released and the helper may arm, install and restart the host as root): a stop then leaves the host drained and the marker in place.
@@ -512,8 +534,8 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
   let res: OsUpdateResult | undefined;
   let notStarted: string | undefined;
   try {
-    const d = await x([...cmd, "drain", host, "--timeout", String(cfg.drainTimeoutS)], { soft: true, timeoutMs: (cfg.drainTimeoutS + 60) * 1000 });
-    if (d.rc === 0 && d.out.includes(`DRAINED ${host}`)) {
+    const d = await x(drainArgv(cfg, host, cfg.drainTimeoutS), { soft: true, timeoutMs: (cfg.drainTimeoutS + (cfg.drainVia === "hub" ? 180 : 0) + 60) * 1000 });
+    if (d.rc === 0 && drainedWord(cfg, host, d.out)) {
       note(`os update: ${host} drained for ${label}`);
       // The go-ahead is checked again: one that ran out while the host drained is not acted on.
       // It is read from the config on disk again: the copy loaded at the start of the run cannot see a go-ahead revoked or edited meanwhile.
@@ -526,7 +548,7 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
       const again = fresh ? goAheadFor(fresh, host, pick.label, localDay(now())) : { why: "the config could not be read again" };
       const same = (a: GoAhead, b: GoAhead) => a.ref === b.ref && a.by === b.by && a.date === b.date && a.expires === b.expires && JSON.stringify(a.labels) === JSON.stringify(b.labels);
       const usedAgain = again.go && fresh?.enabled ? await readUsed() : undefined;
-      const SETTINGS = ["allowLabels", "drainCommand", "passwordCommand", "authrestartUser", "maxMinorOnly", "services", "drainTimeoutS"] as const;
+      const SETTINGS = ["allowLabels", "drainCommand", "drainVia", "passwordCommand", "authrestartUser", "maxMinorOnly", "services", "drainTimeoutS"] as const;
       const edited = fresh ? SETTINGS.filter((k) => JSON.stringify(fresh![k]) !== JSON.stringify(cfg[k])) : [];
       if (edited.length && again.go && fresh?.enabled) res = done(`${label} pending, ${host} drained, then ${edited.join(", ")} changed in the config; not installed`, { flagged: true });
       else if (!fresh?.enabled && fresh) res = done(`${label} pending, ${host} drained, then the OS-update step was switched off in the config; not installed`, { flagged: true });
@@ -616,15 +638,21 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
       }
     } else if (d.rc === 1) {
       const jobs = runningJobs(d.out);
-      note(`os update: ${host} not drained in ${cfg.drainTimeoutS} s${jobs.length ? `: ${jobsText(jobs)}` : ""}`);
-      res = done(`${label} pending, host busy${jobs.length ? ` (${jobsText(jobs)})` : ""}: not installed`, { flagged: true });
+      if (cfg.drainVia !== "hub" || jobs.length) note(`os update: ${host} not drained in ${cfg.drainTimeoutS} s${jobs.length ? `: ${jobsText(jobs)}` : ""}`);
+      // Through the hub, exit 1 with no job listed is a refusal, no daemon or no answer: said so, and a failure, not a busy host.
+      if (cfg.drainVia === "hub" && !jobs.length) {
+        note(`os update: ${shown(cmd.join(" "), 200)} drain exited 1 and listed no running job${hubWhy(cfg, d)}`);
+        res = done(`${label} pending, the hub did not drain ${host} (rc 1${hubWhy(cfg, d) || ", refused or no answer"}): not installed`, { failed: ["os:drain"], flagged: true });
+      } else res = done(`${label} pending, host busy${jobs.length ? ` (${jobsText(jobs)})` : ""}: not installed`, { flagged: true });
     } else {
       const why = startFailure(d);
       notStarted = why;
       // Exit 0 without the word is a drain command that does not follow the contract (README, osUpdate): said, not "failed (rc 0)".
       const noWord = d.rc === 0 && !why;
-      note(`os update: ${shown(cmd.join(" "), 200)} drain ${why ? `did not start (${why})` : noWord ? `did not print DRAINED ${host}` : `exited ${d.rc}`}`);
-      res = done(`${label} pending, ${noWord ? `drain command did not print DRAINED ${host}` : `drain ${why ? `did not start (${why})` : `failed (rc ${d.rc})`}`}`, { failed: ["os:drain"] });
+      const hubNote = why ? "" : hubWhy(cfg, d);
+      const word = cfg.drainVia === "hub" ? "a DRAINED line" : `DRAINED ${host}`;
+      note(`os update: ${shown(cmd.join(" "), 200)} drain ${why ? `did not start (${why})` : noWord ? `did not print ${word}` : `exited ${d.rc}`}${hubNote}`);
+      res = done(`${label} pending, ${noWord ? `drain command did not print ${word}` : `drain ${why ? `did not start (${why})` : `failed (rc ${d.rc})`}${hubNote}`}`, { failed: ["os:drain"] });
     }
   } finally {
     if (!isStopping() && !restartIssued) {
@@ -632,7 +660,7 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
       if (!(killed(rc) && isStopping())) {
         offStop();
         if (rc !== 0) {
-          note(`os update: WARNING ${shown(cmd.join(" "), 200)} undrain ${host} exited ${rc}${notStarted ? " (the drain did not start, so no mark was set by this run)" : "; the mark stays until it is undrained or the host restarts"}`);
+          note(`os update: WARNING ${shown(cmd.join(" "), 200)} undrain ${host} exited ${rc}${notStarted ? " (the drain did not start, so no mark was set by this run)" : `; the mark ${cfg.drainVia === "hub" ? "may stay" : "stays"} until it is undrained or the host restarts`}`);
           if (res) res.failed.push("os:undrain");
         }
       }

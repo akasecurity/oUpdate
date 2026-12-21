@@ -28,7 +28,7 @@ import { join, resolve } from "node:path";
 import { validateReviewerSpec } from "../src/adapters/reviewer/spec.ts";
 import { expandEnv } from "../src/env.ts";
 import type { HostReport } from "../src/host/report.ts";
-import { scanTracked } from "./oss-scan.ts";
+import { ScanListingError, scanTracked } from "./oss-scan.ts";
 import { renameKeys } from "../src/targets/compat.ts";
 import { loadRegistry } from "../src/targets/registry.ts";
 
@@ -271,9 +271,17 @@ export function checkLanding(file: string | undefined): CheckResult {
 
 // ---- check 6 --------------------------------------------------------------
 
-export function checkOpenSource(sample: CheckResult[] | undefined, denyFile = process.env.OUPDATE_SCAN_DENY): CheckResult {
+export function checkOpenSource(sample: CheckResult[] | undefined, denyFile = process.env.OUPDATE_SCAN_DENY, cwd = "."): CheckResult {
   const deny = denyFile && existsSync(denyFile) ? readFileSync(denyFile, "utf8").split("\n").map((s) => s.trim()).filter(Boolean) : [];
-  const { files, findings } = scanTracked(deny);
+  let scanned: ReturnType<typeof scanTracked>;
+  try {
+    scanned = scanTracked(deny, cwd);
+  } catch (e) {
+    // A scan that could not cover the tracked files fails the check: it never reads as clean.
+    if (!(e instanceof ScanListingError)) throw e;
+    return { n: 6, name: "open source", status: "fail", detail: e.message };
+  }
+  const { files, findings } = scanned;
   const scanOk = findings.length === 0;
   const sampleBad = sample?.filter((c) => c.status !== "pass").map((c) => c.n);
   const detail = `${files} files, ${findings.length} findings${deny.length ? "" : " (no deny list)"}${sample ? (sampleBad?.length ? `; clean sample config: checks ${sampleBad.join(",")} not passing` : "; clean sample config passes 1 and 2") : "; no sampleConfig, so 1 and 2 not run on a clean config"}`;

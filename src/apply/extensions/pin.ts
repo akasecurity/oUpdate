@@ -21,7 +21,7 @@ import { findWaiver, parseWaiverList, sha256Hex } from "../../waiver.ts";
 import { treeSha256V1 } from "./bundle.ts";
 import { REVIEW_TAIL } from "./pi.ts";
 import { NAME_OK, installHookHold, originHold, registryLatest } from "./spec.ts";
-import { extensionLane, linkEscapes, partText, rcText, treeHash, type ExtensionAdapter, type ExtItem, type LaneEnv, type LaneResult, type Run, type Screen } from "./lane.ts";
+import { extensionLane, withTreeLimits, linkEscapes, partText, rcText, treeHash, type ExtensionAdapter, type ExtItem, type LaneEnv, type LaneResult, type Run, type Screen } from "./lane.ts";
 import type { TreeEntry } from "../tree.ts";
 
 export interface PiPinConfig {
@@ -30,6 +30,9 @@ export interface PiPinConfig {
   review: boolean;
   /** An argv run after a pin is bumped (the command that applies it). */
   afterWrite?: string[];
+  /** Limits of the staged-tree read (tree.ts: default 5000 files / 64 MiB, ceiling 20000 / 200 MiB). */
+  maxFiles?: number;
+  maxBytes?: number;
 }
 
 export interface PiPinEnv extends LaneEnv {
@@ -387,6 +390,7 @@ export function pinAdapter(cfg: PiPinConfig, o: { npm: string; registry: string;
 }
 
 /** The pin lane: one row per pin file, the failures, holds and bumps. */
-export async function piPinLane(cfg: PiPinConfig, env: PiPinEnv): Promise<LaneResult> {
+export async function piPinLane(cfg: PiPinConfig, env0: PiPinEnv): Promise<LaneResult> {
+  const env = withTreeLimits(env0, cfg);
   return extensionLane(pinAdapter(cfg, { npm: env.npm, registry: env.registry, review: cfg.review }, env), env, { review: cfg.review });
 }

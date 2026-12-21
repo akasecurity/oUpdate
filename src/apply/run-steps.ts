@@ -11,7 +11,7 @@ import { claudePluginsLane, type PluginLaneResult } from "./claude-plugins.ts";
 import { piPackagesLane } from "./extensions/pi.ts";
 import { piPinLane } from "./extensions/pin.ts";
 import { chunkedReview } from "./chunked.ts";
-import type { TreeSide } from "./tree.ts";
+import type { TreeLimits, TreeSide } from "./tree.ts";
 import { staleKegCheck } from "./kegs.ts";
 import { MAS_NOT_CHECKED } from "./summary-text.ts";
 import { DEFAULT_FRESHNESS, behindList, daysBetween, freshnessRows, isDay, recordFreshness, type Behind, type FreshKind } from "./freshness.ts";
@@ -353,7 +353,7 @@ export function extLaneEnv(rt: RunCtx, what: string) {
     ...(fs.readState ? { readState: (p: string) => fs.readState!(p) } : {}),
     writeText: (p: string, t: string) => fs.writeFile(p, t),
     listDir: (p: string) => fs.listDirStrict?.(p) ?? fs.listDir(p),
-    readTree: (d: string, side?: TreeSide) => (fs.readTree ? fs.readTree(d, side) : Promise.resolve({ ok: false as const, why: "no tree reader" })),
+    readTree: (d: string, side?: TreeSide, limits?: TreeLimits) => (fs.readTree ? fs.readTree(d, side, limits) : Promise.resolve({ ok: false as const, why: "no tree reader" })),
     realpath: (p: string) => (fs.realPath ? fs.realPath(p) : Promise.resolve(undefined)),
     review: async (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => {
       const res = await chunkedReview(r, { title: `${what} review`, label: `${a.id} (${what.toLowerCase()})`, upgrade: a.upgrade, head: a.head, tail: a.tail, diff: a.diff, diffLabel: "Package file diff (installed -> candidate):", caps: cfg.caps, budgetMs: cfg.reviewBudgetMs, host, logFile: cfg.logFile, notify });
