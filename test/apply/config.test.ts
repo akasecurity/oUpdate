@@ -407,6 +407,43 @@ describe("apply.runningApps (what happens when a cask's app is running)", () => 
     // Fails on: the signal-verb check on the argv forms (config.ts): a configured kill reached the host through the restart policy.
     for (const key of ["stop", "start", "probe", "health"]) expect(() => parse([{ ...RESTART, [key]: argv }]), key).toThrow(/sends no signal/);
   });
+  test.each([
+    ["env kill", ["/usr/bin/env", "kill", "-9", "1234"]],
+    ["env with a variable before /bin/kill", ["/usr/bin/env", "A=1", "/bin/kill", "1234"]],
+    ["nice -n 5 pkill", ["/usr/bin/nice", "-n", "5", "/usr/bin/pkill", "-x", "Example"]],
+    ["sudo killall", ["/usr/bin/sudo", "/usr/bin/killall", "Example"]],
+    ["KILL in capitals (the file system ignores case)", ["/bin/KILL", "1234"]],
+    ["Killall in mixed case", ["/usr/bin/Killall", "Example"]],
+    ["sh -c with a kill", ["/bin/sh", "-c", "kill $(pgrep -x Example)"]],
+    ["zsh -c with a pkill after another command", ["/bin/zsh", "-c", "true; pkill -x Example"]],
+    ["bash -c with launchctl kickstart -k", ["/bin/bash", "-c", "launchctl kickstart -k gui/501/org.example.a"]],
+    ["osascript running a killall", ["/usr/bin/osascript", "-e", 'do shell script "killall Example"']],
+    ["launchctl stop", ["/bin/launchctl", "stop", "org.example.a"]],
+    ["launchctl remove", ["/bin/launchctl", "remove", "org.example.a"]],
+    ["launchctl bootout as an argv (the launchd form is checked against its start; an argv is not)", ["/bin/launchctl", "bootout", "gui/501/org.example.a"]],
+    ["launchctl unload", ["/bin/launchctl", "unload", "/Library/LaunchAgents/org.example.a.plist"]],
+    ["env launchctl kill", ["/usr/bin/env", "launchctl", "kill", "TERM", "gui/501/org.example.a"]],
+    ["a shell whose positional words are kickstart -k", ["/bin/sh", "-c", 'launchctl "$0" "$1" gui/501/x', "kickstart", "-k"]],
+    ["launchctl asuser running kill", ["/bin/launchctl", "asuser", "501", "/bin/kill", "1"]],
+    ["env -S with a kill in its string", ["/usr/bin/env", "-S", "kill 1234"]],
+    ["script running kill", ["/usr/bin/script", "-q", "/dev/null", "/bin/kill", "1"]],
+    ["sandbox-exec running kill", ["/usr/bin/sandbox-exec", "-n", "no-network", "/bin/kill", "1"]],
+  ])("an argv that is %s is refused in stop, start, probe and health", (_n, argv) => {
+    // Fails on: signalArgv reading only the program's own last path part, in lower case (config.ts): a wrapper, a shell script, a case variant or a launchctl
+    // verb that signals or unloads a job reached the host.
+    for (const key of ["stop", "start", "probe", "health"]) expect(() => parse([{ ...RESTART, [key]: argv }]), key).toThrow(/sends no signal/);
+  });
+  test.each([
+    ["an env with a variable before a quit", ["/usr/bin/env", "LANG=C", "/opt/example/quit"]],
+    ["a sh -c that only runs a quit", ["/bin/sh", "-c", "/opt/example/quit --graceful"]],
+    ["a word that only contains kill", ["/opt/example/skill-check", "--killer-feature"]],
+    ["a shell script whose words only contain kill", ["/bin/sh", "-c", "echo skilled; /opt/example/killjoy-off"]],
+    ["an osascript quit", ["/usr/bin/osascript", "-e", 'tell application "Example" to quit']],
+    ["a launchctl print", ["/bin/launchctl", "print", "gui/501/org.example.a"]],
+  ])("%s is accepted: only a signal or an unload is refused", (_n, argv) => {
+    // Fails on: the wider check (config.ts) refusing an argv that sends no signal.
+    expect(parse([{ ...RESTART, probe: argv }]).runningApps[0]!.probe).toEqual(argv);
+  });
   test("a plain launchctl kickstart argv is accepted (only the -k form is a signal)", () => {
     // Fails on: the kickstart check refusing every kickstart (config.ts): the plain, safe form was refused.
     expect(parse([{ ...RESTART, start: ["/bin/launchctl", "kickstart", "gui/501/org.example.a"] }]).runningApps[0]!.start).toEqual(["/bin/launchctl", "kickstart", "gui/501/org.example.a"]);

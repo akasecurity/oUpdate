@@ -79,6 +79,21 @@ export function caskRunning(lsofOut: string, caskroom: string, cask: string, app
 }
 
 /**
+ * The pids running from an app bundle's own executable directory (`<bundle>/Contents/MacOS/`) for one of `apps`: the app itself, not a helper app nested
+ * elsewhere in the bundle (Contents/Library, Contents/Frameworks) and not a command-line binary from the caskroom. The NAME field is read as in caskRunning.
+ */
+export function caskAppRunning(lsofOut: string, apps: string[]): string[] {
+  const mains = apps.map((a) => `${a.replace(/\/$/, "")}/Contents/MacOS/`);
+  const pids = new Set<string>();
+  for (const line of lsofOut.split("\n")) {
+    const f = line.trim().split(/\s+/);
+    const name = line.match(/^\s*(?:\S+\s+){8}(.*)$/)?.[1]?.trimEnd() ?? f.at(-1) ?? "";
+    if (f[1] && mains.some((m) => name.startsWith(m))) pids.add(f[1]);
+  }
+  return [...pids].sort((a, b) => Number(a) - Number(b));
+}
+
+/**
  * lsof's txt and mem maps, or undefined when lsof cannot run, fails or prints nothing. `strict` (a
  * scan a release check relies on): output without lsof's COMMAND header is unusable too, never "no
  * process on the keg".
