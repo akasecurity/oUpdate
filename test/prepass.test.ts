@@ -482,6 +482,73 @@ describe("prepass: python setup.py exec", () => {
     expect(k(files({ "setup.py": smuggle + head + tail }), smuggle + head + "# zz\n" + tail)).not.toContain("setup-coding");
   });
 
+  // Python honors a cookie through the C tokenizer (first two lines, CR, LF or CRLF end a line) and through tokenize.detect_encoding (first two LF-terminated lines, `.` crossing CR, U+2028 and more).
+  // A header here is the text before the split read; `odd` says whether the cookie decodes a comment into code in some view. The call hidden in the comment is foo(); nothing is run.
+  const cookieRest = "from setuptools import setup\nsetup(name='zzpkg')\n";
+  const cookieRows: [string, string, boolean][] = [
+    ["# coding: utf-7\n", "# +AAo-, foo()", true],
+    ["# coding: unicode_escape\n", "# \\x0a, foo()", true],
+    ["# \u2028coding: unicode_escape\n", "# \\x0a, foo()", true],
+    ["#!/usr/bin/env python\n# \u2029coding: raw_unicode_escape\n", "# \\u000a, foo()", true],
+    ["# a\r# b\r# coding: unicode_escape\n", "# \\x0a, foo()", true],
+    ["\r\r\n# coding: unicode_escape\n", "# \\x0a, foo()", true],
+    ["# a\u000b# coding: unicode_escape\n", "# \\x0a, foo()", true],
+    ["# a\u0085# coding: unicode_escape\n", "# \\x0a, foo()", true],
+    ["# \fcoding: unicode_escape\n", "# \\x0a, foo()", true],
+    ["#\u2028#\u2029coding=unicode_escape\n", "# \\x0a, foo()", true],
+    // a cookie after code on a CR line: python ignores it, this holds it anyway
+    ["x = 1\r# coding: unicode_escape\n", "# \\x0a, foo()", true],
+    // the first cookie of a line is the one python reads, every one counts here
+    ["# coding: utf-8 coding: utf-7\n", "# +AAo-, foo()", true],
+    // plain codecs, and a cookie on the third line in both views, are not odd
+    ["# coding: utf-8\n", "# the version", false],
+    ["# -*- coding: latin-1 -*-\n", "# the version", false],
+    ["#!/usr/bin/env python\n# coding: ascii\n", "# the version", false],
+    ["# a\n# b\n# coding: utf-7\n", "# the version", false],
+    ["# a\r\n# b\r\n# coding: utf-7\n", "# the version", false],
+    ["# a\n\n# coding: utf-7\n", "# the version", false],
+  ];
+  test("a split version read under a coding cookie python honors is held, in either of its two views, whether or not the old file had it", () => {
+    for (const [header, comment, odd] of cookieRows) {
+      const split = "exec(\n    open('zzpkg/version.py').read(), about " + comment + "\n)\n";
+      const next = files({ "setup.py": header + split + cookieRest });
+      const k = (o: FileMap) => prepass("pypi", o, next).hard.map((s) => s.kind);
+      expect([header, k(files({ "setup.py": cookieRest })).includes("setup-coding")]).toEqual([header, odd]);
+      expect([header, k(files({ "setup.py": header + cookieRest })).includes("setup-exec")]).toEqual([header, odd]);
+    }
+  });
+
+  test("a header fuzz: a cookie in the first two lines of either view is held, one after them in both is not", () => {
+    let seed = 20260101;
+    const rnd = (n: number) => ((seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff), (seed >>> 8) % n);
+    const pick = <T,>(a: T[]): T => a[rnd(a.length)]!;
+    const seps = ["\n", "\r", "\r\n"];
+    const inner = ["", " ", "\u2028", "\u2029", "\u000b", "\f", "\u0085", "\ufeff", " \u2028 "];
+    const codecs: [string, boolean][] = [["utf-8", false], ["UTF-8", false], ["utf_8", false], ["ascii", false], ["latin-1", false], ["iso-8859-1", false], ["utf-7", true], ["utf_7", true], ["unicode_escape", true], ["raw_unicode_escape", true], ["cp1252", true]];
+    let oddCases = 0;
+    for (let n = 0; n < 600; n++) {
+      const total = 1 + rnd(5);
+      const at = rnd(total);
+      const [codec, isOdd] = pick(codecs);
+      const lines: string[] = [];
+      for (let i = 0; i < total; i++) {
+        lines.push(i === at ? "#" + pick(inner) + pick(inner) + "coding" + pick([":", "="]) + pick(["", " "]) + codec : pick(["", "# note", "#!/usr/bin/env python", "  # indented"]));
+      }
+      const between = lines.slice(1).map(() => pick(seps));
+      let header = lines[0]!;
+      between.forEach((sep, i) => (header += sep + lines[i + 1]));
+      header += "\n";
+      // the line the cookie is on, in the C tokenizer's count and in tokenize's (only an LF ends a line there)
+      const cLine = at;
+      const lfLine = between.slice(0, at).filter((s) => s.includes("\n")).length;
+      const expected = isOdd && (cLine <= 1 || lfLine <= 1);
+      const got = prepass("pypi", files({ "setup.py": cookieRest }), files({ "setup.py": header + cookieRest })).hard.some((s) => s.kind === "setup-coding");
+      if (got !== expected) throw new Error("header " + JSON.stringify(header) + " odd=" + isOdd + " expected " + expected + " got " + got);
+      if (expected) oddCases++;
+    }
+    expect(oddCases).toBeGreaterThan(50);
+  });
+
   test("only a setup.py at the top of the release counts, in any case", () => {
     expect(kinds(old("zzpkg-1.0/setup.py"), "zzpkg-1.0/setup.py", "exec(zzbuilt)\n")).toContain("setup-exec");
     expect(kinds(old("SETUP.PY"), "SETUP.PY", "exec(zzbuilt)\n")).toContain("setup-exec");

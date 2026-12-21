@@ -172,13 +172,20 @@ function startupLines(text: string): string[] {
   return text.split(STARTUP_BREAK).map((l) => l.trimEnd());
 }
 
-/** A coding cookie (PEP 263) in the first two lines that names an encoding other than utf-8, ascii or latin-1: another codec can decode a payload inside a comment. Covers only those two lines; used for sitecustomize.py, usercustomize.py and setup.py. */
-function oddCoding(text: string): boolean {
-  for (const l of text.split(/\r\n|[\n\r]/).slice(0, 2)) {
-    const m = /^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)/.exec(l);
-    if (m && !/^(utf-?8(-sig)?|ascii|us-ascii|latin-?1|iso-?8859-?1|l1)$/i.test(m[1]!.replace(/_/g, "-"))) return true;
-  }
+/**
+ * A coding cookie (PEP 263) that names an encoding other than utf-8, ascii or latin-1: another codec can decode a payload inside a comment. Used for sitecustomize.py, usercustomize.py and setup.py.
+ * Python reads the cookie two ways, and this holds when either does: the C tokenizer takes the first two lines, a line ending at CR, LF or CRLF; `tokenize.detect_encoding` (what pip's and setuptools' setup.py
+ * paths use through `tokenize.open`) takes the first two LF-terminated lines, and its `.` crosses a CR, VT, FF, NEL, U+2028 and U+2029. Here a line is a comment when it starts with white space and `#`, the name
+ * search crosses any character, and every `coding:` or `coding=` in the line counts, not only the first. Over-holding is the safe side: a cookie python would not honor (a second line after code) still holds.
+ */
+const PLAIN_CODING_RE = /^(utf-?8(-sig)?|ascii|us-ascii|latin-?1|iso-?8859-?1|l1)$/i;
+function oddCodingLine(line: string): boolean {
+  if (!/^\s*#/.test(line)) return false;
+  for (const m of line.matchAll(/coding[:=][ \t]*([-\w.]+)/g)) if (!PLAIN_CODING_RE.test(m[1]!.replace(/_/g, "-"))) return true;
   return false;
+}
+function oddCoding(text: string): boolean {
+  return text.split(/\r\n|[\n\r]/).slice(0, 2).some(oddCodingLine) || text.split("\n").slice(0, 2).some(oddCodingLine);
 }
 
 // True when a symlink at `path` with this target resolves above the package root (or is absolute).
