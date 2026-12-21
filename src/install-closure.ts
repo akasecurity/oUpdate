@@ -3,7 +3,7 @@
 // or more keys than the star walk is allowed to touch.
 import { flagBody, optNameGroup } from "./shell-classes.ts";
 import { sudoOpt, sudoLookupDir, sudoLookupDirAttached, sudoShellFlag, SUDO_SHORT_VALUE } from "./sudo-opts.ts";
-import { WRAP_STEP, wrapStep } from "./wrap-step.ts";
+import { FLOCK_STEP, WRAP_STEP, wrapStep } from "./wrap-step.ts";
 export { wrapStepCount } from "./wrap-step.ts";
 export { sudoOpt, sudoLookupDir };
 import { gypCommands, starMatch, STAR_KEY_MAX, STAR_PATTERN_MAX, STAR_TEXT_MAX, surfaceCap, type FileMap } from "./prepass.ts";
@@ -17285,6 +17285,12 @@ function unwrapSink(w0: string[], once = false): { words: string[]; xargs: boole
       // timeout, nice, stdbuf, ionice, setsid, chrt, caffeinate, arch run the word after their own options and operands: step past them with the table. An option the
       // table does not know, or an unresolved value or operand, stops the step: the line is read from this wrapper on, as before (nothing that could be the command is skipped).
       const j = wrapStep(n, w, i + 1);
+      if (j === undefined) break;
+      layer = true;
+      i = j;
+    } else if (n === "flock") {
+      // flock FILE CMD: the command is the word after the options and the lock file; an option the table does not know stops the step.
+      const j = wrapStep(n, w, i + 1, false, FLOCK_STEP);
       if (j === undefined) break;
       layer = true;
       i = j;
