@@ -209,7 +209,15 @@ const pins: { rule: string; code: string }[] = [
   { rule: "shell-quote", code: String.raw`${BT}r\\\nuby x.rb${BT}` },
   // a single-quoted string keeps its backslash, and the shell then drops it: ru\by is ruby to a shell, though a double-quoted \b is a backspace
   { rule: "shell-quote", code: String.raw`system "sh", "-c", 'ru\by x.rb'` },
-  // bash reads \x75 inside $'...' as u; outside it a shell reads \x as x
+  // an escape the shell's own decoder reads: $'...' in bash, printf with octal in any shell
+  { rule: "shell-quote", code: String.raw`system "sh", "-c", "printf '\\162\\165\\142\\171 x.rb' | sh"` },
+  { rule: "shell-quote", code: String.raw`system "bash", "-c", "printf 'r\\x75by x.rb' | bash"` },
+  { rule: "shell-quote", code: String.raw`${BT}printf '\\162\\165\\142\\171 x.rb' | sh${BT}` },
+  // an escape inside \c, \C- or \M- is read first: the result is the backslash and the newline the shell joins
+  { rule: "shell-quote", code: String.raw`system "sh", "-c", "r\\\c\nuby x.rb"` },
+  { rule: "shell-quote", code: String.raw`system "sh", "-c", "r\\\C-\nuby x.rb"` },
+  { rule: "shell-quote", code: String.raw`system "sh", "-c", "r\\\c\x0auby x.rb"` },
+  { rule: "shell-quote", code: String.raw`system "sh", "-c", "r\\\C-\012uby x.rb"` },
   { rule: "shell-quote", code: String.raw`system "bash", "-c", "$'r\\x75by' x.rb"` },
   { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}\ #{g} x.rb${BT}` },
   { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}\t#{g} x.rb${BT}` },
@@ -217,6 +225,7 @@ const pins: { rule: string; code: string }[] = [
   { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}\s#{g} x.rb${BT}` },
   { rule: "keg-shell", code: String.raw`${BT}#{bin}/x.sh; true${BT}` },
   { rule: "keg-shell", code: `%x(#{bin}/x.sh && true)` },
+  { rule: "keg-shell", code: String.raw`${BT}#{bin}/x.sh\x3b true${BT}` },
   { rule: "keg-shell", code: String.raw`${BT}#{bin}/x.sh > /dev/null${BT}` },
   { rule: "keg-shell", code: String.raw`${BT}#{bin}/x.sh $(true)${BT}` },
   { rule: "keg-shell", code: "x = <<~`CMD`\n      #{bin}/x.sh; true\n    CMD" },
@@ -241,12 +250,51 @@ const pins: { rule: string; code: string }[] = [
   { rule: "brew-repository", code: `system "sh", "-c", "sh $(br$()ew --repo)/x.sh"` },
   { rule: "brew-repository", code: `system "sh", "-c", "sh $(#{HOMEBREW_BREW_FILE} --repo)/x.sh"` },
 ];
-// Rows real Ruby does not run, with what the parse says. A shell reads r\x75by outside $'...' as rx75by: the double-quoted spelling with an escaped backslash is released. The parse does not keep which quote
-// a string had, so a single-quoted 'r\x75by' reads as the double-quoted escape and stays held: an over-hold that stays, because a formula has no reason to spell a word with a backslash-x.
+// Rows real Ruby does not run, with what the parse says. A shell reads r\x75by as rx75by, but it hands the text to printf, echo or $'...' that read it as u, and the parse does not
+// keep which quote a string had: so "r\\x75by" and 'r\x75by' stay held (an over-hold that stays, because a formula has no reason to spell a word with a backslash-x).
+// A backslash-space before a built word is one word with it (the shell reads the space as part of the name): no ruby runs, but the word is built, so it is held.
 const unrun: { rule: string | null; code: string }[] = [
-  { rule: null, code: String.raw`system "sh", "-c", "r\\x75by x.rb"` },
+  { rule: "shell-quote", code: String.raw`system "sh", "-c", "r\\x75by x.rb"` },
   { rule: "shell-quote", code: String.raw`system "sh", "-c", 'r\x75by x.rb'` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}\\ #{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}a\\ #{g} x.rb${BT}` },
 ];
+// Rows that print the word through a decoder of the shell's own: held, and whether a shell runs them depends on its printf and echo, so no oracle row.
+const late: { rule: string; code: string }[] = [
+  String.raw`system "sh", "-c", "printf 'r\\x75by x.rb' | sh"`,
+  String.raw`system "sh", "-c", "$(printf 'r\\x75by') x.rb"`,
+  String.raw`system "sh", "-c", "eval \"$(printf 'r\\x75by x.rb')\""`,
+  String.raw`${BT}printf 'r\\x75by x.rb' | sh${BT}`,
+  String.raw`${BT}echo 'r\\x75by x.rb' | sh${BT}`,
+  String.raw`%x(printf 'r\\x75by x.rb' | sh)`,
+  String.raw`${BT}printf '\\x72\\x75\\x62\\x79 x.rb' | sh${BT}`,
+  String.raw`system "bash", "-c", "printf 'r\\u0075by x.rb' | bash"`,
+  String.raw`system "sh", "-c", "printf r\\\\165by | sh"`,
+].map((code) => ({ rule: "shell-quote", code }));
+const benignRows: { rule: null; code: string }[] = [
+  `x = File::SEPARATOR`, `puts File.join(a, "b")`, `File.exist?(f)`, `x = ::File.basename(f)`, String.raw`x = ${BT}echo\x20#{c}${BT}`, String.raw`x = ${BT}\ #{bin}/tool --version${BT}`,
+  "x = <<~`CMD`\n      #{bin}/tool --version\n    CMD",
+].map((code) => ({ rule: null, code }));
+// Each change to the Ruby program below turns a row red: the pins, the unrun rows, the late rows or a benign row. The text must occur once in the program.
+const MUTANTS: { name: string; target: string; from: string; to: string }[] = [
+  { name: "no Ruby-escape reading of a shell string", target: "shell-quote", from: `[rb_esc.(t), (late_esc.(t) rescue "")].any?`, to: `[(late_esc.(t) rescue "")].any?` },
+  { name: "no late reading of a shell string", target: "shell-quote", from: `[rb_esc.(t), (late_esc.(t) rescue "")].any?`, to: `[rb_esc.(t)].any?` },
+  { name: "no inner escape after \\c, \\C- or \\M-", target: "shell-quote", from: String.raw`x\h{1,2}|u\h{4}|u\{[\h ]*\}|[0-7]{1,3}|[\s\S])|[\s\S])'`, to: String.raw`[\s\S])|[\s\S])'` },
+  { name: "a backtick's first word is not decoded", target: "xstring-word", from: "d = rb_esc.(p[1])", to: "d = p[1]" },
+  { name: "a backtick's word ends at any white space", target: "xstring-word", from: "break if word_end.(s, st)", to: String.raw`break if s.match?(/\s/)` },
+  { name: "an escaped space does not continue the word", target: "xstring-word", from: "if st[0] then st[0] = false", to: "if false then st[0] = false" },
+  { name: "no keg-shell on a backtick", target: "keg-shell", from: `hold.("keg-shell", 0) if first_keg`, to: `hold.("keg-shell", 0) if false && first_keg` },
+  { name: "keg-shell on the raw text only", target: "keg-shell", from: "[t, rb_esc.(t)].any? { |x| SHELLMETA", to: "[t].any? { |x| SHELLMETA" },
+  { name: "no bare-class rule", target: "receiver-local", from: "RECV_NAMES.include?(c) && !scoped[n.object_id]", to: "false" },
+  { name: "no self-returning calls", target: "receiver-local", from: "SELF_RET = %w[itself dup clone then yield_self tap freeze extend include prepend singleton_class ancestors superclass subclasses included_modules]", to: "SELF_RET = %w[]" },
+  { name: "a call receiver is not a class value", target: "benign", from: "scoped[n[1].object_id] = true unless SELF_RET.include?(name_of.(n[3]))", to: "nil" },
+  { name: "a :: scope is a class value", target: "benign", from: "elsif n[0] == :const_path_ref && n[1].is_a?(Array)\n    scoped[n[1].object_id] = true", to: "elsif n[0] == :const_path_ref && n[1].is_a?(Array)\n    nil" },
+];
+const verdict = async (run: typeof realRuby, rule: string | null, code: string): Promise<boolean> => {
+  const r = await astHolds(`class Tool < Formula\n  def x\n    ${code}\n  end\nend\n`, run);
+  const rules = "holds" in r ? [...new Set(r.holds.map((h) => h.split(" ")[0]!))] : [`why: ${r.why}`];
+  return [...rules].sort().join(",") === (rule ?? "").split(",").sort().join(",").replace(/^,/, "");
+};
 describe("the AST holds what real Ruby loads", () => {
   // These spellings (a line that continues with &&, a backslash after a dispatch word) load only in Ruby 3.4+; the host's system Ruby is older.
   const only40 = portableRubyPath() ? test : test.skip;
@@ -309,13 +357,30 @@ describe("the AST holds what real Ruby loads", () => {
   test("the rows real Ruby does not run are held as said, and by no other rule", async () => {
     expect([...(await loadedBy(unrun.map((u) => u.code), "load"))]).toEqual([]);
     const wrong: string[] = [];
-    for (const { rule, code } of unrun) {
-      const r = await astHolds(`class Tool < Formula\n  def x\n    ${code}\n  end\nend\n`, realRuby);
-      const rules = "holds" in r ? [...new Set(r.holds.map((h) => h.split(" ")[0]))] : [`why: ${r.why}`];
-      if (rules.join(",") !== (rule ?? "")) wrong.push(`${rule}: ${code} -> ${rules.join(",")}`);
-    }
+    for (const { rule, code } of unrun) if (!(await verdict(realRuby, rule, code))) wrong.push(`${rule}: ${code}`);
     expect(wrong).toEqual([]);
   }, 60_000);
+  test("the rows through a decoder of the shell's own are held by shell-quote alone", async () => {
+    const wrong: string[] = [];
+    for (const { rule, code } of late) if (!(await verdict(realRuby, rule, code))) wrong.push(code);
+    expect(wrong).toEqual([]);
+  }, 60_000);
+  test("each change to the program turns a row red", async () => {
+    const rows = [...pins, ...unrun, ...late, ...benignRows];
+    for (const m of MUTANTS) {
+      expect({ name: m.name, count: RUBY_AST_HOLD.split(m.from).length - 1 }).toEqual({ name: m.name, count: 1 });
+      const run: typeof realRuby = (prog, stdin) => realRuby(prog.replace(m.from, () => m.to), stdin);
+      const cands = rows.filter((r) => (m.target === "benign" ? r.rule === null : r.rule !== null && r.rule.split(",").includes(m.target)));
+      let red = 0;
+      for (const r of cands) {
+        if (!(await verdict(run, r.rule, r.code))) {
+          red++;
+          break;
+        }
+      }
+      expect({ name: m.name, red }).toEqual({ name: m.name, red: 1 });
+    }
+  }, 600_000);
   test("the corpus is over 800 spellings", () => {
     expect(["load", "require", "eval"].flatMap(corpus).length + shell.length + third.length + brew.length).toBeGreaterThan(800);
   });
@@ -361,7 +426,7 @@ describe("benign formulas are not held", () => {
     `    odie "run brew update"`, `    ohai "brew upgrade tool"`, `    system "brew", "--version"`, `    puts "eval"`, `    # require "x"\n    # send(m, f)`, `    x = :to_sym.to_proc`.replace(":to_sym.to_proc", ":to_s"),
     `    system "#{bin}/tool", "x"`, `    system "#{bin}/tool --version"`, `    system "sh", "-c", "echo 'hi'"`, `    system "echo", "it's"`, `    x = \`#{bin}/tool --version\``, `    x = \`uname -m\``, `    x = \`ls #{testpath}\``,
     `    [1, 2].inject(:+)`, `    [1, 2].inject(1, :*)`, `    super`, `    super(&:to_s)`, `    super(a, b)`, `    patch :DATA`, `    x = tap.user`, `    x = tap.name`, `    puts File.join(a, "b")`, `    File.exist?(f)`, `    x = File::SEPARATOR`, `    system bin/"tool"`, `    system libexec/"bin/tool", "x"`, String.raw`    x = ${BT}\ #{bin}/tool --version${BT}`, `    x = %x(#{bin}/tool --version)`, "    x = <<~`CMD`\n      #{bin}/tool --version\n    CMD",
-    `    x = ::File.basename(f)`, String.raw`    system "sh", "-c", "echo r\\x75by"`,
+    `    x = ::File.basename(f)`, String.raw`    x = ${BT}echo\x20#{c}${BT}`,
     `    def self.load_all; 1; end`, `    @send = 1`, `    cask_send = 2`, `    keg_only :provided_by_macos`, `    patch :DATA`, `    (var/"log").mkpath`, `    etc.install "tool.conf" => "tool.conf.default"`,
   ];
   test("there are over 50 benign snippets", () => expect(benign.length).toBeGreaterThan(50));

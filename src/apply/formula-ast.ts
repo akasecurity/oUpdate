@@ -105,36 +105,57 @@ lit_text = lambda do |n|
   memo[n.object_id] = t
 end
 ESCAPES = { "n" => "\n", "t" => "\t", "s" => " ", "r" => "\r", "e" => "\e", "a" => "\a", "b" => "\b", "f" => "\f", "v" => "\v" }.freeze
+# What follows \c, \C- and \M-: an escape of its own (decoded first, then the control or meta bit) or one character.
+INNER = '(?:\\\\(?:[CM]-|c)){0,2}(?:\\\\(?:x\h{1,2}|u\h{4}|u\{[\h ]*\}|[0-7]{1,3}|[\s\S])|[\s\S])'
 # What Ruby makes of a double-quoted (or backtick) string's escapes, in one left-to-right pass: an escaped backslash stays one backslash, and an escape that builds a backslash,
 # a newline or a space is what the shell then reads.
+ESC_RE = /\\(?:x(\h{1,2})|u(\h{4})|u\{([\h ]*)\}|([0-7]{1,3})|(\r?\n)|C-(#{INNER})|c(#{INNER})|M-(#{INNER})|([\s\S]))/
 rb_esc = lambda do |t|
-  t.gsub(/\\(?:x(\h{1,2})|u(\h{4})|u\{([\h ]*)\}|([0-7]{1,3})|(\r?\n)|C-(\\?[\s\S])|c(\\?[\s\S])|M-(\\?[\s\S])|([\s\S]))/) do
+  t.gsub(ESC_RE) do
     m = $~
     if m[1] then (m[1].hex.chr(Encoding::UTF_8) rescue "?")
     elsif m[2] then (m[2].hex.chr(Encoding::UTF_8) rescue "?")
     elsif m[3] then m[3].split.map { |h| (h.hex.chr(Encoding::UTF_8) rescue "?") }.join
     elsif m[4] then ((m[4].oct & 255).chr(Encoding::UTF_8) rescue "?")
     elsif m[5] then ""
-    elsif m[6] || m[7] then (((m[6] || m[7])[-1].ord & 0x9f).chr rescue "?")
-    elsif m[8] then m[8][-1]
+    elsif m[6] || m[7] then ((rb_esc.(m[6] || m[7]).ord & 0x9f).chr rescue "?")
+    elsif m[8] then rb_esc.(m[8])
     else ESCAPES.fetch(m[9], m[9])
     end
   end
 end
-# A single-quoted string keeps every backslash but a doubled one and one before a quote. The parse does not keep which quote a string had, so both readings are tried.
-sq_esc = lambda { |t| t.gsub(/\\([\\'])/) { $1 } }
-# What a shell reads of a string's value: a line continuation (a backslash that is not itself escaped, then a newline), $'...' escapes, then quotes, backslashes,
+# What a shell reads of a string's value: a line continuation (a backslash that is not itself escaped, then a newline), then quotes, backslashes,
 # empty substitutions and braces of a plain name are gone.
 shell_read = lambda do |v|
   v = v.gsub(/\\(\r?\n|[\s\S])/) { $1.end_with?("\n") ? "" : $& }
-  v = v.gsub(/\$'((?:[^'\\]|\\[\s\S])*)'/) { rb_esc.($1) }
   v.gsub(/\$\{\w*\}/, "").gsub("$()", "").delete("\"'\\\\\x60")
 end
-shell_ruby = lambda { |t| [sq_esc.(t), rb_esc.(t)].any? { |v| RUBYWORD.match?(shell_read.(v)) } }
+# The text as written, with its \xHH, \NNN and \uHHHH read and its backslashes then dropped. A string the shell hands on to a decoder of its own (printf, echo, $'...') is read
+# after the quotes with the backslash in front of its escape still there, so this reading holds r\\x75by whatever quote the formula put it in; the parse does not keep which.
+late_esc = lambda do |t|
+  t.gsub(/\\\r?\n/, "").gsub(/\\x(\h{1,2})/) { $1.hex.chr(Encoding::UTF_8) }.gsub(/\\u\{(\h+)\}|\\u(\h{4})/) { ($1 || $2).hex.chr(Encoding::UTF_8) }.gsub(/\\([0-7]{1,3})/) { $1.oct.chr(Encoding::UTF_8) }
+end
+shell_ruby = lambda { |t| [rb_esc.(t), (late_esc.(t) rescue "")].any? { |v| RUBYWORD.match?(shell_read.(v)) } }
 repo_text = lambda do |t|
   t = t.gsub(/\\x(\h{1,2})/) { $1.hex.chr }.gsub(/\\u\{(\h+)\}|\\u(\h{4})/) { ($1 || $2).hex.chr(Encoding::UTF_8) }.gsub(/\\([0-7]{1,3})/) { $1.oct.chr }
   t = t.delete("\"'\\\\\x60").gsub("$()", "").gsub(/\s+/, " ")
   t.include?("--re") ? REPO.match?(t) : t.include?("HOMEBREW_")  && REPO.match?(t)
+end
+# Where a shell word ends: at white space that is neither escaped nor quoted. st carries the state (escape pending, open quote) from one piece of the string to the next.
+word_end = lambda do |str, st|
+  str.each_char do |c|
+    if st[0] then st[0] = false
+    elsif st[1] == "'" then st[1] = nil if c == "'"
+    elsif st[1] == '"'
+      if c == "\\" then st[0] = true
+      elsif c == '"' then st[1] = nil
+      end
+    elsif c == "\\" then st[0] = true
+    elsif c == "'" || c == '"' then st[1] = c
+    elsif c.match?(/\s/) then return true
+    end
+  end
+  false
 end
 check_arg_symbols = lambda do |list, blk, line|
   list.each do |a|
@@ -316,6 +337,7 @@ strs.reverse_each do |n|
   if n[1].is_a?(Array)
     started = false
     first_keg = false
+    st = [false, nil]
     n[1].each do |p|
       if p.is_a?(Array) && p[0] == :@tstring_content
         # What the shell sees: an escaped space, tab or newline is white space before the word like any other.
@@ -323,7 +345,7 @@ strs.reverse_each do |n|
         s = started ? d : d.lstrip
         next if s.empty?
         started = true
-        break if s.match?(/\s/)
+        break if word_end.(s, st)
       else
         keg = p.is_a?(Array) && p[0] == :string_embexpr && p[1].is_a?(Array) && p[1].size == 1 && p[1][0].is_a?(Array) && p[1][0][0] == :vcall && p[1][0][1].is_a?(Array) && KEGS.include?(p[1][0][1][1])
         (hold.("xstring-word", 0); break) unless keg
