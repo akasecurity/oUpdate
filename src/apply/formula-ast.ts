@@ -126,36 +126,18 @@ rb_esc = lambda do |t|
 end
 # What a shell reads of a string's value: a line continuation (a backslash that is not itself escaped, then a newline), then quotes, backslashes,
 # empty substitutions and braces of a plain name are gone.
-shell_read = lambda do |v|
-  v = v.gsub(/\\(\r?\n|[\s\S])/) { $1.end_with?("\n") ? "" : $& }
-  v.gsub(/\$\{\w*\}/, "").gsub("$()", "").delete("\"'\\\\\x60")
-end
-# The text as written, with its \xHH, \NNN and \uHHHH read and its backslashes then dropped. A string the shell hands on to a decoder of its own (printf, echo, $'...') is read
+shell_drop = lambda { |v| v.gsub(/\$\{\w*\}/, "").gsub("$()", "").delete("\"'\\\\\x60") }
+shell_read = lambda { |v| shell_drop.(v.gsub(/\\(\r?\n|[\s\S])/) { $1.end_with?("\n") ? "" : $& }) }
+# The text as written, with its \xHH, \NNN and \uHHHH read and its backslashes then dropped, and no line continuation after the read: a newline such an escape makes is the decoder's own. A string the shell hands on to a decoder of its own (printf, echo, $'...') is read
 # after the quotes with the backslash in front of its escape still there, so this reading holds r\\x75by whatever quote the formula put it in; the parse does not keep which.
 late_esc = lambda do |t|
   t.gsub(/\\\r?\n/, "").gsub(/\\x(\h{1,2})/) { $1.hex.chr(Encoding::UTF_8) }.gsub(/\\u\{(\h+)\}|\\u(\h{4})/) { ($1 || $2).hex.chr(Encoding::UTF_8) }.gsub(/\\([0-7]{1,3})/) { $1.oct.chr(Encoding::UTF_8) }
 end
-shell_ruby = lambda { |t| [rb_esc.(t), (late_esc.(t) rescue "")].any? { |v| RUBYWORD.match?(shell_read.(v)) } }
+shell_ruby = lambda { |t| RUBYWORD.match?(shell_read.(rb_esc.(t))) || RUBYWORD.match?((shell_drop.(late_esc.(t)) rescue "")) }
 repo_text = lambda do |t|
   t = t.gsub(/\\x(\h{1,2})/) { $1.hex.chr }.gsub(/\\u\{(\h+)\}|\\u(\h{4})/) { ($1 || $2).hex.chr(Encoding::UTF_8) }.gsub(/\\([0-7]{1,3})/) { $1.oct.chr }
   t = t.delete("\"'\\\\\x60").gsub("$()", "").gsub(/\s+/, " ")
   t.include?("--re") ? REPO.match?(t) : t.include?("HOMEBREW_")  && REPO.match?(t)
-end
-# Where a shell word ends: at white space that is neither escaped nor quoted. st carries the state (escape pending, open quote) from one piece of the string to the next.
-word_end = lambda do |str, st|
-  str.each_char do |c|
-    if st[0] then st[0] = false
-    elsif st[1] == "'" then st[1] = nil if c == "'"
-    elsif st[1] == '"'
-      if c == "\\" then st[0] = true
-      elsif c == '"' then st[1] = nil
-      end
-    elsif c == "\\" then st[0] = true
-    elsif c == "'" || c == '"' then st[1] = c
-    elsif c.match?(/\s/) then return true
-    end
-  end
-  false
 end
 check_arg_symbols = lambda do |list, blk, line|
   list.each do |a|
@@ -337,16 +319,37 @@ strs.reverse_each do |n|
   if n[1].is_a?(Array)
     started = false
     first_keg = false
-    st = [false, nil]
+    ended = false
+    esc = false
+    quote = nil
     n[1].each do |p|
       if p.is_a?(Array) && p[0] == :@tstring_content
-        # What the shell sees: an escaped space, tab or newline is white space before the word like any other.
-        d = rb_esc.(p[1])
-        s = started ? d : d.lstrip
-        next if s.empty?
-        started = true
-        break if word_end.(s, st)
+        # What the shell sees of the text: white space that is not escaped or quoted ends the first word (an escaped space, tab or newline before it is skipped like any other),
+        # and a newline, ;, &, | or ( starts a command whose first word is read again.
+        rb_esc.(p[1]).each_char do |c|
+          if esc
+            esc = false
+            started = true unless ended || c == "\n"
+          elsif quote == "'"
+            quote = nil if c == "'"
+          elsif quote == '"'
+            if c == "\\" then esc = true
+            elsif c == '"' then quote = nil
+            end
+          elsif c == "\\"
+            esc = true
+          elsif c == "\n" || c == ";" || c == "&" || c == "|" || c == "("
+            started = false
+            ended = false
+          elsif c.match?(/\s/)
+            ended = true if started
+          else
+            started = true unless ended
+            quote = c if c == "'" || c == '"'
+          end
+        end
       else
+        next if ended
         keg = p.is_a?(Array) && p[0] == :string_embexpr && p[1].is_a?(Array) && p[1].size == 1 && p[1][0].is_a?(Array) && p[1][0][0] == :vcall && p[1][0][1].is_a?(Array) && KEGS.include?(p[1][0][1][1])
         (hold.("xstring-word", 0); break) unless keg
         first_keg = true unless started

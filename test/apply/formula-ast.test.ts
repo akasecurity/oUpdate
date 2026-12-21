@@ -213,6 +213,9 @@ const pins: { rule: string; code: string }[] = [
   { rule: "shell-quote", code: String.raw`system "sh", "-c", "printf '\\162\\165\\142\\171 x.rb' | sh"` },
   { rule: "shell-quote", code: String.raw`system "bash", "-c", "printf 'r\\x75by x.rb' | bash"` },
   { rule: "shell-quote", code: String.raw`${BT}printf '\\162\\165\\142\\171 x.rb' | sh${BT}` },
+  // an escape that makes a newline after a doubled backslash: the backslash is the escaped one, and the decoder (printf) makes the second command line
+  { rule: "shell-quote", code: String.raw`system "sh", "-c", "printf 'u\\012ruby x.rb' | sh"` },
+  { rule: "shell-quote", code: String.raw`${BT}printf 'a\\012ruby x.rb' | sh${BT}` },
   // an escape inside \c, \C- or \M- is read first: the result is the backslash and the newline the shell joins
   { rule: "shell-quote", code: String.raw`system "sh", "-c", "r\\\c\nuby x.rb"` },
   { rule: "shell-quote", code: String.raw`system "sh", "-c", "r\\\C-\nuby x.rb"` },
@@ -223,6 +226,14 @@ const pins: { rule: string; code: string }[] = [
   { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}\t#{g} x.rb${BT}` },
   { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}\x20#{g} x.rb${BT}` },
   { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}\s#{g} x.rb${BT}` },
+  // a built word at the start of a later command: after a newline (written four ways), ;, && or |
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true\n#{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true\x0a#{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true\cj#{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true\012#{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true; #{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true && #{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true | #{g} x.rb${BT}` },
   { rule: "keg-shell", code: String.raw`${BT}#{bin}/x.sh; true${BT}` },
   { rule: "keg-shell", code: `%x(#{bin}/x.sh && true)` },
   { rule: "keg-shell", code: String.raw`${BT}#{bin}/x.sh\x3b true${BT}` },
@@ -258,6 +269,7 @@ const unrun: { rule: string | null; code: string }[] = [
   { rule: "shell-quote", code: String.raw`system "sh", "-c", 'r\x75by x.rb'` },
   { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}\\ #{g} x.rb${BT}` },
   { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}a\\ #{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`y = "ruby"; ${BT}a\\\n#{y}${BT}` },
 ];
 // Rows that print the word through a decoder of the shell's own: held, and whether a shell runs them depends on its printf and echo, so no oracle row.
 const late: { rule: string; code: string }[] = [
@@ -270,19 +282,24 @@ const late: { rule: string; code: string }[] = [
   String.raw`${BT}printf '\\x72\\x75\\x62\\x79 x.rb' | sh${BT}`,
   String.raw`system "bash", "-c", "printf 'r\\u0075by x.rb' | bash"`,
   String.raw`system "sh", "-c", "printf r\\\\165by | sh"`,
+  String.raw`${BT}printf 'a\\x0aruby x.rb' | sh${BT}`,
+  String.raw`system "sh", "-c", "printf 'u\\x0aruby x.rb' | sh"`,
+  String.raw`system "bash", "-c", "printf 'a\\u000aruby x.rb' | bash"`,
 ].map((code) => ({ rule: "shell-quote", code }));
 const benignRows: { rule: null; code: string }[] = [
   `x = File::SEPARATOR`, `puts File.join(a, "b")`, `File.exist?(f)`, `x = ::File.basename(f)`, String.raw`x = ${BT}echo\x20#{c}${BT}`, String.raw`x = ${BT}\ #{bin}/tool --version${BT}`,
+  String.raw`x = ${BT}echo a; ls #{c}${BT}`, String.raw`x = ${BT}echo "a;b" #{c}${BT}`, String.raw`x = ${BT}true\n ls #{c}${BT}`,
   "x = <<~`CMD`\n      #{bin}/tool --version\n    CMD",
 ].map((code) => ({ rule: null, code }));
 // Each change to the Ruby program below turns a row red: the pins, the unrun rows, the late rows or a benign row. The text must occur once in the program.
 const MUTANTS: { name: string; target: string; from: string; to: string }[] = [
-  { name: "no Ruby-escape reading of a shell string", target: "shell-quote", from: `[rb_esc.(t), (late_esc.(t) rescue "")].any?`, to: `[(late_esc.(t) rescue "")].any?` },
-  { name: "no late reading of a shell string", target: "shell-quote", from: `[rb_esc.(t), (late_esc.(t) rescue "")].any?`, to: `[rb_esc.(t)].any?` },
+  { name: "no Ruby-escape reading of a shell string", target: "shell-quote", from: "RUBYWORD.match?(shell_read.(rb_esc.(t))) ||", to: "" },
+  { name: "no late reading of a shell string", target: "shell-quote", from: `|| RUBYWORD.match?((shell_drop.(late_esc.(t)) rescue ""))`, to: "" },
+  { name: "the late reading joins a line continuation after the read", target: "shell-quote", from: `RUBYWORD.match?((shell_drop.(late_esc.(t)) rescue ""))`, to: `RUBYWORD.match?((shell_read.(late_esc.(t)) rescue ""))` },
   { name: "no inner escape after \\c, \\C- or \\M-", target: "shell-quote", from: String.raw`x\h{1,2}|u\h{4}|u\{[\h ]*\}|[0-7]{1,3}|[\s\S])|[\s\S])'`, to: String.raw`[\s\S])|[\s\S])'` },
-  { name: "a backtick's first word is not decoded", target: "xstring-word", from: "d = rb_esc.(p[1])", to: "d = p[1]" },
-  { name: "a backtick's word ends at any white space", target: "xstring-word", from: "break if word_end.(s, st)", to: String.raw`break if s.match?(/\s/)` },
-  { name: "an escaped space does not continue the word", target: "xstring-word", from: "if st[0] then st[0] = false", to: "if false then st[0] = false" },
+  { name: "a backtick's text is not decoded", target: "xstring-word", from: "rb_esc.(p[1]).each_char do |c|", to: "p[1].each_char do |c|" },
+  { name: "a newline, ;, & or | does not start a command", target: "xstring-word", from: String.raw`elsif c == "\n" || c == ";" || c == "&" || c == "|" || c == "("`, to: "elsif false" },
+  { name: "an escaped space does not continue the word", target: "xstring-word", from: "if esc\n            esc = false", to: "if false\n            esc = false" },
   { name: "no keg-shell on a backtick", target: "keg-shell", from: `hold.("keg-shell", 0) if first_keg`, to: `hold.("keg-shell", 0) if false && first_keg` },
   { name: "keg-shell on the raw text only", target: "keg-shell", from: "[t, rb_esc.(t)].any? { |x| SHELLMETA", to: "[t].any? { |x| SHELLMETA" },
   { name: "no bare-class rule", target: "receiver-local", from: "RECV_NAMES.include?(c) && !scoped[n.object_id]", to: "false" },
