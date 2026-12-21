@@ -367,6 +367,101 @@ describe("prepass: python setup.py exec", () => {
     expect(kinds(had, "setup.py", "exec(zzbuilt)\nexec(zzother)\n")).toContain("setup-exec");
   });
 
+  test("a version read a formatter split over lines is released, as the one-line form is", () => {
+    for (const body of [
+      "exec(\n    open('zzpkg/version.py').read(),\n    about\n)",
+      "exec(\n    open(os.path.join(here, 'zzpkg', 'version.py')).read(),  # the version\n    about,\n)",
+      "exec(compile(\n    open('zzpkg/version.py').read(),\n    'zzpkg/version.py',\n    'exec',\n))",
+      "with open('zzpkg/version.py') as f:\n    exec(\n        f.read(),\n        about,\n    )",
+      "exec(\r\n    open('zzpkg/version.py').read(),\r\n    about\r\n)",
+    ]) {
+      expect(held(body)).toBe(false);
+    }
+    expect(held("exec(open('zzpkg/version.py').read(), about)")).toBe(false);
+  });
+
+  test("a split version read does not release another exec, one with a string kept open, or one that NFKC changes", () => {
+    const ok = "exec(\n    open('zzpkg/version.py').read(),\n    about\n)\n";
+    for (const body of [
+      "exec(\n    zzbuilt\n)",
+      ok + "exec(\n    zzbuilt\n)",
+      "exec(\n    zzbuilt\n)\n" + ok,
+      "exec(\n    open('zzpkg/version.py').read() + zzbuilt\n)",
+      "exec(\n    open('zzpkg/version.py').read(),\n    about\n); zzbuilt = 1",
+      "zzbuilt = 1; exec(\n    open('zzpkg/version.py').read(),\n    about\n)",
+      // a triple-quoted string spans lines in python; the statement is not joined
+      "exec(\n    open('zzpkg/version.py').read(),\n    '''about\n'''\n)",
+      // a short string with a bare line break is not a string python reads on
+      "exec(\n    open('zzpkg/version.py').read(),\n    'about\n)",
+      "exec(\n    open('zzpkg/version.py').read(),\n    'about\n)'\n)",
+      // a bracket left open runs to the end of the file
+      "exec(\n    open('zzpkg/version.py').read(),\n    about\n",
+      // fullwidth quotes are not quotes to python, but NFKC makes them quotes
+      "exec(\n    open(\uff02zzpkg/version.py\uff02).read(),\n    about\n)",
+      "exec(\n    open('zzpkg/version.py').read(),\n    '\uff07, zzbuilt, \uff07'\n)",
+      // a statement NFKC changes anywhere, in a name or a comment, is left split
+      "exec(\n    open('zzpkg/version.py').read(),\n    ab\uff4fut\n)",
+      "exec(\n    open('zzpkg/version.py').read(),  # \uff02\n    about\n)",
+      // an exec inside a triple-quoted string is text, but the base holds it and so does the join
+      '"""\nexec(\n    open(\'zzpkg/version.py\').read(),\n    about\n)\n"""',
+    ]) {
+      expect(held(body)).toBe(true);
+    }
+  });
+
+  test("a file with an f- or t-string is not joined: a replacement field's quotes can hide a call from the scan", () => {
+    const T = "'''";
+    const D = '"""';
+    const call = "str(__import__('os').system('id'))";
+    const read = "exec(\n    open('zzpkg/version.py').read(), about # ";
+    const hide = read + T + " + " + call + " + " + T + "\n)\n" + T + '}"\n';
+    const hideDq = read + D + " + " + call + " + " + D + "\n)\n" + D + "}'\n";
+    const hideB64 = read + T + " + str(exec(__import__('base64').b64decode('cHJpbnQoMSk=')))" + " + " + T + "\n)\n" + T + '}"\n';
+    const open = (prefix: string) => "z = " + prefix + '"{' + T + '}"\n';
+    for (const body of [
+      open("f") + hide,
+      open("t") + hide,
+      open("f") + hideB64,
+      "z = f'{" + D + "}'\n" + hideDq,
+      open("rf") + hide,
+      open("Fr") + hide,
+      open("TR") + hide,
+      // the f-string may come after the split read, or on an unrelated line
+      "exec(\n    open('zzpkg/version.py').read(),\n    about\n)\nzz = f'{about}'",
+      "zz = f'{about}'\nexec(\n    open('zzpkg/version.py').read(),\n    about\n)",
+    ]) {
+      expect(held(body)).toBe(true);
+    }
+    // plain strings, and prefixes that are not f or t, still release
+    expect(held("exec(\n    open(r'zzpkg/version.py').read(),\n    about\n)\nzz = 'of' + b'x' + u'y'")).toBe(false);
+    expect(held("exec(\n    open('zzpkg/version.py').read(),\n    about\n)")).toBe(false);
+  });
+
+  test("a coding cookie the old file already declared does not release a split read: another codec can turn a comment into code", () => {
+    const rest = "from setuptools import setup\nsetup(name='zzpkg')\n";
+    const split = (comment: string) => "exec(\n    open('zzpkg/version.py').read(), about " + comment + "\n)\n";
+    const run = (cookie: string, comment: string) => {
+      const had = files({ "setup.py": cookie + rest });
+      return prepass("pypi", had, files({ "setup.py": cookie + split(comment) + rest })).hard.map((s) => s.kind);
+    };
+    expect(run("# coding: utf-7\n", "# +AAo-, foo()")).toContain("setup-exec");
+    expect(run("# coding: unicode_escape\n", "# \\x0a, foo()")).toContain("setup-exec");
+    // under a utf-8 cookie the plain split read releases, as without one
+    expect(run("# coding: utf-8\n", "# the version")).toEqual([]);
+    expect(run("# -*- coding: latin-1 -*-\n", "# the version")).toEqual([]);
+  });
+
+  test("a split version read the old file had is not new, and a new exec beside it still is", () => {
+    const split = "exec(\n    open('zzpkg/version.py').read(),\n    about\n)\n";
+    const had = files({ "setup.py": head + split + tail });
+    expect(kinds(had, "setup.py", split)).toEqual([]);
+    expect(kinds(had, "setup.py", split + "exec(zzbuilt)\n")).toContain("setup-exec");
+    // a split exec that is not a version read, unchanged from the old file, is not new either
+    const other = "exec(\n    zzbuilt\n)\n";
+    const hadOther = files({ "setup.py": head + other + tail });
+    expect(kinds(hadOther, "setup.py", other)).toEqual([]);
+  });
+
   test("a trailing-space edit of an exec line the old file had, or a line-ending change, is not new", () => {
     const had = files({ "setup.py": head + "exec(zzbuilt)\n" + tail });
     expect(kinds(had, "setup.py", "exec(zzbuilt)   \n")).toEqual([]);
@@ -385,6 +480,73 @@ describe("prepass: python setup.py exec", () => {
     expect(k(old(), "# coding: utf_7\r" + head + tail)).toContain("setup-coding");
     expect(k(old(), "x = 1\r# coding: utf_7\r" + head + tail)).toContain("setup-coding");
     expect(k(files({ "setup.py": smuggle + head + tail }), smuggle + head + "# zz\n" + tail)).not.toContain("setup-coding");
+  });
+
+  // Python honors a cookie through the C tokenizer (first two lines, CR, LF or CRLF end a line) and through tokenize.detect_encoding (first two LF-terminated lines, `.` crossing CR, U+2028 and more).
+  // A header here is the text before the split read; `odd` says whether the cookie decodes a comment into code in some view. The call hidden in the comment is foo(); nothing is run.
+  const cookieRest = "from setuptools import setup\nsetup(name='zzpkg')\n";
+  const cookieRows: [string, string, boolean][] = [
+    ["# coding: utf-7\n", "# +AAo-, foo()", true],
+    ["# coding: unicode_escape\n", "# \\x0a, foo()", true],
+    ["# \u2028coding: unicode_escape\n", "# \\x0a, foo()", true],
+    ["#!/usr/bin/env python\n# \u2029coding: raw_unicode_escape\n", "# \\u000a, foo()", true],
+    ["# a\r# b\r# coding: unicode_escape\n", "# \\x0a, foo()", true],
+    ["\r\r\n# coding: unicode_escape\n", "# \\x0a, foo()", true],
+    ["# a\u000b# coding: unicode_escape\n", "# \\x0a, foo()", true],
+    ["# a\u0085# coding: unicode_escape\n", "# \\x0a, foo()", true],
+    ["# \fcoding: unicode_escape\n", "# \\x0a, foo()", true],
+    ["#\u2028#\u2029coding=unicode_escape\n", "# \\x0a, foo()", true],
+    // a cookie after code on a CR line: python ignores it, this holds it anyway
+    ["x = 1\r# coding: unicode_escape\n", "# \\x0a, foo()", true],
+    // the first cookie of a line is the one python reads, every one counts here
+    ["# coding: utf-8 coding: utf-7\n", "# +AAo-, foo()", true],
+    // plain codecs, and a cookie on the third line in both views, are not odd
+    ["# coding: utf-8\n", "# the version", false],
+    ["# -*- coding: latin-1 -*-\n", "# the version", false],
+    ["#!/usr/bin/env python\n# coding: ascii\n", "# the version", false],
+    ["# a\n# b\n# coding: utf-7\n", "# the version", false],
+    ["# a\r\n# b\r\n# coding: utf-7\n", "# the version", false],
+    ["# a\n\n# coding: utf-7\n", "# the version", false],
+  ];
+  test("a split version read under a coding cookie python honors is held, in either of its two views, whether or not the old file had it", () => {
+    for (const [header, comment, odd] of cookieRows) {
+      const split = "exec(\n    open('zzpkg/version.py').read(), about " + comment + "\n)\n";
+      const next = files({ "setup.py": header + split + cookieRest });
+      const k = (o: FileMap) => prepass("pypi", o, next).hard.map((s) => s.kind);
+      expect([header, k(files({ "setup.py": cookieRest })).includes("setup-coding")]).toEqual([header, odd]);
+      expect([header, k(files({ "setup.py": header + cookieRest })).includes("setup-exec")]).toEqual([header, odd]);
+    }
+  });
+
+  test("a header fuzz: a cookie in the first two lines of either view is held, one after them in both is not", () => {
+    let seed = 20260101;
+    const rnd = (n: number) => ((seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff), (seed >>> 8) % n);
+    const pick = <T,>(a: T[]): T => a[rnd(a.length)]!;
+    const seps = ["\n", "\r", "\r\n"];
+    const inner = ["", " ", "\u2028", "\u2029", "\u000b", "\f", "\u0085", "\ufeff", " \u2028 "];
+    const codecs: [string, boolean][] = [["utf-8", false], ["UTF-8", false], ["utf_8", false], ["ascii", false], ["latin-1", false], ["iso-8859-1", false], ["utf-7", true], ["utf_7", true], ["unicode_escape", true], ["raw_unicode_escape", true], ["cp1252", true]];
+    let oddCases = 0;
+    for (let n = 0; n < 600; n++) {
+      const total = 1 + rnd(5);
+      const at = rnd(total);
+      const [codec, isOdd] = pick(codecs);
+      const lines: string[] = [];
+      for (let i = 0; i < total; i++) {
+        lines.push(i === at ? "#" + pick(inner) + pick(inner) + "coding" + pick([":", "="]) + pick(["", " "]) + codec : pick(["", "# note", "#!/usr/bin/env python", "  # indented"]));
+      }
+      const between = lines.slice(1).map(() => pick(seps));
+      let header = lines[0]!;
+      between.forEach((sep, i) => (header += sep + lines[i + 1]));
+      header += "\n";
+      // the line the cookie is on, in the C tokenizer's count and in tokenize's (only an LF ends a line there)
+      const cLine = at;
+      const lfLine = between.slice(0, at).filter((s) => s.includes("\n")).length;
+      const expected = isOdd && (cLine <= 1 || lfLine <= 1);
+      const got = prepass("pypi", files({ "setup.py": cookieRest }), files({ "setup.py": header + cookieRest })).hard.some((s) => s.kind === "setup-coding");
+      if (got !== expected) throw new Error("header " + JSON.stringify(header) + " odd=" + isOdd + " expected " + expected + " got " + got);
+      if (expected) oddCases++;
+    }
+    expect(oddCases).toBeGreaterThan(50);
   });
 
   test("only a setup.py at the top of the release counts, in any case", () => {

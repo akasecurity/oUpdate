@@ -172,13 +172,20 @@ function startupLines(text: string): string[] {
   return text.split(STARTUP_BREAK).map((l) => l.trimEnd());
 }
 
-/** A coding cookie (PEP 263) in the first two lines that names an encoding other than utf-8, ascii or latin-1: another codec can decode a payload inside a comment. Covers only those two lines; used for sitecustomize.py, usercustomize.py and setup.py. */
-function oddCoding(text: string): boolean {
-  for (const l of text.split(/\r\n|[\n\r]/).slice(0, 2)) {
-    const m = /^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)/.exec(l);
-    if (m && !/^(utf-?8(-sig)?|ascii|us-ascii|latin-?1|iso-?8859-?1|l1)$/i.test(m[1]!.replace(/_/g, "-"))) return true;
-  }
+/**
+ * A coding cookie (PEP 263) that names an encoding other than utf-8, ascii or latin-1: another codec can decode a payload inside a comment. Used for sitecustomize.py, usercustomize.py and setup.py.
+ * Python reads the cookie two ways, and this holds when either does: the C tokenizer takes the first two lines, a line ending at CR, LF or CRLF; `tokenize.detect_encoding` (what pip's and setuptools' setup.py
+ * paths use through `tokenize.open`) takes the first two LF-terminated lines, and its `.` crosses a CR, VT, FF, NEL, U+2028 and U+2029. Here a line is a comment when it starts with white space and `#`, the name
+ * search crosses any character, and every `coding:` or `coding=` in the line counts, not only the first. Over-holding is the safe side: a cookie python would not honor (a second line after code) still holds.
+ */
+const PLAIN_CODING_RE = /^(utf-?8(-sig)?|ascii|us-ascii|latin-?1|iso-?8859-?1|l1)$/i;
+function oddCodingLine(line: string): boolean {
+  if (!/^\s*#/.test(line)) return false;
+  for (const m of line.matchAll(/coding[:=][ \t]*([-\w.]+)/g)) if (!PLAIN_CODING_RE.test(m[1]!.replace(/_/g, "-"))) return true;
   return false;
+}
+function oddCoding(text: string): boolean {
+  return text.split(/\r\n|[\n\r]/).slice(0, 2).some(oddCodingLine) || text.split("\n").slice(0, 2).some(oddCodingLine);
 }
 
 // True when a symlink at `path` with this target resolves above the package root (or is absolute).
@@ -230,9 +237,73 @@ function sourceLines(text: string): string[] {
   const lines = (x: string) => x.split(SOURCE_BREAK).map((l) => l.trimEnd());
   return [...lines(t), ...lines(t.replace(/\\(?:\r\n|[\n\r])/g, ""))];
 }
+/**
+ * A version read a formatter split over lines (`exec(` newline `open(..).read(),` newline `about` newline `)`) is one statement to python. Each statement of the text is read here as python reads it
+ * (quotes, brackets, comments and backslash continuations on the raw text); one that spans lines and is the version read is written back as the one line the base already releases.
+ * A file with an f- or t-string anywhere, or a coding cookie other than utf-8, ascii or latin-1, is not joined at all. The scan runs on the raw text, never on the NFKC form (which closes a string python keeps open, or opens one it keeps closed), and a statement that NFKC changes is left split, so it stays held.
+ */
+// A string opening with an f or t prefix (f, t, rf, fr, tr, rt, any case) has replacement fields that may hold quotes of their own (python 3.12 and later), which the scan below does not model.
+const FORMAT_STRING_OPEN_RE = /(?<![\p{L}\p{N}_])(?:[rR][fFtT]|[fFtT][rR]?)['"]/u;
+function joinSplitVersionReads(text: string): string {
+  // a file with one is left split, so every exec in it is held as on the base
+  if (FORMAT_STRING_OPEN_RE.test(text)) return text;
+  // another codec can turn a comment of the file into code before this scan sees it, whether or not the old file declared it too
+  if (oddCoding(text)) return text;
+  const n = text.length;
+  const brk = (i: number) => (text[i] === "\r" && text[i + 1] === "\n" ? 2 : text[i] === "\n" || text[i] === "\r" ? 1 : 0);
+  let out = "";
+  let at = 0;
+  while (at < n) {
+    let i = at;
+    let code = "";
+    let depth = 0;
+    let rows = 1;
+    let quote = "";
+    let long = false;
+    let end = -1;
+    while (i < n && end < 0) {
+      const c = text[i]!;
+      const b = brk(i);
+      if (quote) {
+        if (c === "\\" && i + 1 < n) {
+          if (brk(i + 1)) { rows++; i += 1 + brk(i + 1); code += " "; } else { code += c + text[i + 1]!; i += 2; }
+        } else if (b && !long) end = i;
+        else if (b) { rows++; code += " "; i += b; }
+        else if (c === quote && (!long || (text[i + 1] === quote && text[i + 2] === quote))) { code += long ? quote.repeat(3) : quote; i += long ? 3 : 1; quote = ""; long = false; }
+        else { code += c; i++; }
+      } else if (b) {
+        if (depth > 0) { rows++; code += " "; i += b; } else end = i;
+      } else if (c === "#") {
+        while (i < n && !brk(i)) i++;
+      } else if (c === "\\" && brk(i + 1)) {
+        rows++; i += 1 + brk(i + 1);
+      } else if (c === "'" || c === '"') {
+        long = text[i + 1] === c && text[i + 2] === c;
+        quote = c; code += long ? c.repeat(3) : c; i += long ? 3 : 1;
+      } else {
+        if ("([{".includes(c)) depth++;
+        else if (")]}".includes(c) && depth > 0) {
+          depth--;
+          // a formatter's trailing comma before a closing bracket is not part of the one-line form
+          code = code.replace(/,\s*$/, "");
+        }
+        code += c; i++;
+      }
+    }
+    const stop = end < 0 ? n : end;
+    const raw = text.slice(at, stop);
+    const same = (x: string) => x.normalize("NFKC") === x;
+    out += rows > 1 && same(raw) && VERSION_READ_RE.test(code.trimEnd()) ? code : raw;
+    if (end < 0) break;
+    const b = brk(stop);
+    out += text.slice(stop, stop + b);
+    at = stop + b;
+  }
+  return out;
+}
 function setupExecLines(oldText: string | undefined, newText: string): string[] {
   const had = new Set(sourceLines(oldText ?? ""));
-  return sourceLines(newText).filter((l) => !had.has(l) && !/^[ \t\f]*#/.test(l) && EXEC_CALL_RE.test(l) && !VERSION_READ_RE.test(l));
+  return sourceLines(joinSplitVersionReads(newText)).filter((l) => !had.has(l) && !/^[ \t\f]*#/.test(l) && EXEC_CALL_RE.test(l) && !VERSION_READ_RE.test(l));
 }
 
 const HOOK_BINS = new Set(["node", "nodejs", "npm", "npx", "echo", "sh", "bash", "run", "run-s", "run-p", "run-script", "npm-run-all", "yarn", "pnpm", "bun"]);
