@@ -367,6 +367,59 @@ describe("prepass: python setup.py exec", () => {
     expect(kinds(had, "setup.py", "exec(zzbuilt)\nexec(zzother)\n")).toContain("setup-exec");
   });
 
+  test("a version read a formatter split over lines is released, as the one-line form is", () => {
+    for (const body of [
+      "exec(\n    open('zzpkg/version.py').read(),\n    about\n)",
+      "exec(\n    open(os.path.join(here, 'zzpkg', 'version.py')).read(),  # the version\n    about,\n)",
+      "exec(compile(\n    open('zzpkg/version.py').read(),\n    'zzpkg/version.py',\n    'exec',\n))",
+      "with open('zzpkg/version.py') as f:\n    exec(\n        f.read(),\n        about,\n    )",
+      "exec(\r\n    open('zzpkg/version.py').read(),\r\n    about\r\n)",
+    ]) {
+      expect(held(body)).toBe(false);
+    }
+    expect(held("exec(open('zzpkg/version.py').read(), about)")).toBe(false);
+  });
+
+  test("a split version read does not release another exec, one with a string kept open, or one that NFKC changes", () => {
+    const ok = "exec(\n    open('zzpkg/version.py').read(),\n    about\n)\n";
+    for (const body of [
+      "exec(\n    zzbuilt\n)",
+      ok + "exec(\n    zzbuilt\n)",
+      "exec(\n    zzbuilt\n)\n" + ok,
+      "exec(\n    open('zzpkg/version.py').read() + zzbuilt\n)",
+      "exec(\n    open('zzpkg/version.py').read(),\n    about\n); zzbuilt = 1",
+      "zzbuilt = 1; exec(\n    open('zzpkg/version.py').read(),\n    about\n)",
+      // a triple-quoted string spans lines in python; the statement is not joined
+      "exec(\n    open('zzpkg/version.py').read(),\n    '''about\n'''\n)",
+      // a short string with a bare line break is not a string python reads on
+      "exec(\n    open('zzpkg/version.py').read(),\n    'about\n)",
+      "exec(\n    open('zzpkg/version.py').read(),\n    'about\n)'\n)",
+      // a bracket left open runs to the end of the file
+      "exec(\n    open('zzpkg/version.py').read(),\n    about\n",
+      // fullwidth quotes are not quotes to python, but NFKC makes them quotes
+      "exec(\n    open(\uff02zzpkg/version.py\uff02).read(),\n    about\n)",
+      "exec(\n    open('zzpkg/version.py').read(),\n    '\uff07, zzbuilt, \uff07'\n)",
+      // a statement NFKC changes anywhere, in a name or a comment, is left split
+      "exec(\n    open('zzpkg/version.py').read(),\n    ab\uff4fut\n)",
+      "exec(\n    open('zzpkg/version.py').read(),  # \uff02\n    about\n)",
+      // an exec inside a triple-quoted string is text, but the base holds it and so does the join
+      '"""\nexec(\n    open(\'zzpkg/version.py\').read(),\n    about\n)\n"""',
+    ]) {
+      expect(held(body)).toBe(true);
+    }
+  });
+
+  test("a split version read the old file had is not new, and a new exec beside it still is", () => {
+    const split = "exec(\n    open('zzpkg/version.py').read(),\n    about\n)\n";
+    const had = files({ "setup.py": head + split + tail });
+    expect(kinds(had, "setup.py", split)).toEqual([]);
+    expect(kinds(had, "setup.py", split + "exec(zzbuilt)\n")).toContain("setup-exec");
+    // a split exec that is not a version read, unchanged from the old file, is not new either
+    const other = "exec(\n    zzbuilt\n)\n";
+    const hadOther = files({ "setup.py": head + other + tail });
+    expect(kinds(hadOther, "setup.py", other)).toEqual([]);
+  });
+
   test("a trailing-space edit of an exec line the old file had, or a line-ending change, is not new", () => {
     const had = files({ "setup.py": head + "exec(zzbuilt)\n" + tail });
     expect(kinds(had, "setup.py", "exec(zzbuilt)   \n")).toEqual([]);
