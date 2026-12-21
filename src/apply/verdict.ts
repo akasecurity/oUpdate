@@ -70,7 +70,8 @@ export interface ChunkVerdict {
 
 /** Every answer goes into the log in a box, as the previous updater printed it, so a held update shows what the reviewer said. */
 export function reviewBox(title: string, answer: string): string[] {
-  return [`┌─ ${title}`, ...answer.replace(/\r\n?/g, "\n").split("\n").map((l) => `│ ${l}`), "└─"];
+  // Any other control (a C1 NEL or CSI, ESC) or a line or paragraph separator is a space: the answer starts no log line of its own.
+  return [`┌─ ${title}`, ...answer.replace(/\r\n?/g, "\n").split("\n").map((l) => `│ ${l.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")}`), "└─"];
 }
 
 export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: Grounding; box?: string; chunk?: number; left?: () => number }): Promise<ChunkVerdict> {

@@ -59,3 +59,26 @@ describe("pinFilter", () => {
     expect(pinFilter("brew", ["Foo@2"], { files: file('{"brew":{"acme/tools/foo@2":"1"}}') }).pinned).toEqual(["Foo@2(r)"]);
   });
 });
+
+// The PINNED part reads each "<name>(<why>)" up to the first ")": a parenthesis or "; " in the repo name must not end it or split the row.
+describe("pinFilter: the repo in a pinned entry", () => {
+  test("a repo directory name with parentheses, a '; ' or a newline is encoded", () => {
+    // Fails on: the raw repo name in pinFilter's "<name>(<why>)" (pins.ts).
+    const pinned = pinFilter("brew", ["foo"], { files: [{ repo: "my (copy); x\ny", path: "/r/pins.json", text: '{"brew":{"foo":"1"}}' }] }).pinned;
+    expect(pinned).toEqual(["foo(my [copy], x y)"]);
+  });
+  test("control: a plain repo and a brew pin are as before", () => {
+    expect(pinFilter("brew", ["foo", "bar"], { files: [{ repo: "dotfiles", path: "/r/pins.json", text: '{"brew":{"foo":"1"}}' }], brewPinned: ["bar"] }).pinned).toEqual(["foo(dotfiles)", "bar(brew pin)"]);
+  });
+});
+
+describe("pinFilter: the path in a warning is one line (OUP-642)", () => {
+  test("a path with a newline, a summary header or a line separator starts no log line", () => {
+    // Fails on: the raw f.path in pinFilter's unreadable and not-an-object warnings (pins.ts).
+    const path = "/r/a\n=== x summary ===\n  brew: upgraded: evil\u2028\u0085/pins.json";
+    const w = [...warn([{ repo: "a", path, text: "{" }]), ...warn([{ repo: "a", path, text: '{"brew":[]}' }])];
+    expect(w).toHaveLength(2);
+    for (const l of w) expect(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(l)).toBe(false);
+    expect(w[0]).toBe("WARNING: /r/a === x summary ===   brew: upgraded: evil /pins.json: pins.json unreadable, holds nothing");
+  });
+});

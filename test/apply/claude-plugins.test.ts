@@ -370,7 +370,7 @@ describe("apply", () => {
       symlinkSync("../../../etc/hosts", join(root, "ev; il("));
       const w = thirdWorld({ trees: { [cache("t@third-mkt", "1.0.0")]: OLD }, readTree: async (d) => (d === `${MK}/third-mkt/t` ? readTreeAt(root) : { ok: false, why: "missing" }) });
       const r = await w.go();
-      expect(r.rows[0]).toContain("ev, il( points outside the plugin");
+      expect(r.rows[0]).toContain("ev, il[ points outside the plugin");
       expect(r.rows[0]).not.toContain("ev; il(");
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -1279,5 +1279,23 @@ describe("auto-update", () => {
     const r = await w.go();
     expect(r.rows[0]).toEndWith("; auto-update on: third-mkt (report only)");
     expect(autoOf(w.files.get(KNOWN), "third-mkt")).toBe(true);
+  });
+});
+
+describe("the last stderr line of a failed git ls-remote", () => {
+  test("is logged on one line, without control characters", async () => {
+    // Fails on: the raw last stderr line in latestOf's log line (claude.ts).
+    const w = world({
+      dryRun: true,
+      plugins: [{ id: "ext@third-mkt", version: "0.1.0", commit: SHA_OLD }],
+      entries: { "third-mkt": [{ name: "ext", source: { source: "url", url: "https://example.test/ext.git" } }] },
+    });
+    const base = w.env.x;
+    w.env.x = async (argv, eo) => (argv[0] === "git" && argv[1] === "ls-remote" ? { rc: 128, out: "", err: "fatal: x\u0085=== hosta summary ===\u2028\u009b2J (y)" } : base(argv, eo));
+    const r = await w.go();
+    const line = w.log.find((l) => l.includes("git ls-remote https://example.test/ext.git"));
+    expect(line).toBeDefined();
+    expect(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(line!)).toBe(false);
+    expect(r.rows).toEqual([".claude-example: 0 current; ext@third-mkt FAILED (git ls-remote rc=128: fatal: x === hosta summary === 2J [y])"]);
   });
 });

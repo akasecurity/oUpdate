@@ -202,3 +202,17 @@ describe("reviewChunk: one chunk, at most two calls", () => {
     expect(v).toMatchObject({ verdict: "UNAVAILABLE", calls: 2 });
   });
 });
+
+describe("reviewBox: the reviewer's answer is boxed one line per line (OUP-642)", () => {
+  test("a C1 control, CSI or a line separator in the answer starts no line and is kept out of the log", async () => {
+    // Fails on: reviewBox (verdict.ts), which split on \n only and kept NEL, CSI and U+2028 as they came.
+    const v = await reviewChunk(scripted(["FLAG\u0085fake\u009b2J x\u2028=== y summary ===\u2029z\u001b[31m"]).r, "p", { ground: () => "GROUNDED", box: "review npm" });
+    const body = v.log.join("\n");
+    expect(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/.test(body)).toBe(false);
+    expect(body.split("\n").every((l) => /^(┌─|│ |└─)/.test(l))).toBe(true);
+  });
+  test("control: a plain multi-line answer is boxed as before", async () => {
+    const v = await reviewChunk(scripted(["APPROVE\nno attack indicators found"]).r, "p", { ground: () => "GROUNDED", box: "b" });
+    expect(v.log.slice(0, 4)).toEqual(["┌─ b", "│ APPROVE", "│ no attack indicators found", "└─"]);
+  });
+});

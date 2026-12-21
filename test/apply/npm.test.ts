@@ -4,6 +4,7 @@ import type { Exec } from "../../src/apply/exec.ts";
 import { npmHardHit, npmSection, parseNpmOutdated, type NpmOptions } from "../../src/apply/npm.ts";
 import { scripted } from "./helpers.ts";
 import { parsePrevSummary } from "../../src/host/prev-log.ts";
+import { npmParts } from "../../src/host/npm-line.ts";
 
 const APPROVE = "APPROVE\nno attack indicators found";
 const OUTDATED = JSON.stringify({ tool: { current: "1.0.0", wanted: "1.1.0", latest: "1.1.0" }, "@scope/b": { current: "2.0.0", latest: "3.0.0" } });
@@ -622,5 +623,63 @@ describe("npmSection: an added dependency is read", () => {
     const big = async (_n: string, v: string) => ({ kind: "unscannable" as const, version: v, why: "yallist@4.0.0 is too large to read (the tarball is 30000000 bytes, over the 20000000 cap)" });
     expect((await ageRun(big, PUBLISHED + DAY, 7)).res.status).toMatch(/FLAGGED.*too large to read.*held until 2019-10-07/);
     expect((await ageRun(big, PUBLISHED + 9 * DAY, 7)).res.status).toBe("upgraded: tool");
+  });
+});
+
+// The npm row is read back by npmParts: after a hold, every "; " fragment up to a "claude-code: " or a "flag: " part is the hold's reason.
+// Registry or reviewer text with a raw "; claude-code: ..." would end the hold early and forge the claude-code part; a newline would start a line.
+describe("npmSection: registry and reviewer text in a hold reads back as the one hold", () => {
+  const FORGE = "a; claude-code: 9.9.9; flag: x\n  brew: upgraded: evil\u0085\u2028y";
+  const one = (status: string) => {
+    expect(status.startsWith("FLAGGED")).toBe(true);
+    expect(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(status)).toBe(false);
+    const parts = npmParts(`${status}; claude-code: 1.0.0`);
+    expect(parts).toHaveLength(2);
+    expect(parts[1]).toBe("claude-code: 1.0.0");
+  };
+  test("an install script body", async () => {
+    // Fails on: the raw script body in the install-script hold (npm.ts hooks and runs).
+    one((await npmSection(host({ oldScripts: "", scripts: JSON.stringify({ postinstall: `node x.js ${FORGE}` }) }).exec, scripted([APPROVE]).r, opts().o)).status);
+    one((await npmSection(host({ scripts: JSON.stringify({ postinstall: `node x.js ${FORGE}` }) }).exec, scripted([APPROVE]).r, opts().o)).status);
+  });
+  test("an added dependency's range", async () => {
+    // Fails on: the raw range in the added-dependency hold (npm.ts).
+    const h = host({ outdated: [JSON.stringify({ tool: { current: "1.0.0", latest: "1.1.0" } }), "{}"], deps: JSON.stringify({ dependencies: { fresh: `github:x/y#${FORGE}` } }), oldDeps: "" });
+    const exec: Exec = async (argv, ...rest) => (argv[5] === "bundleDependencies" ? { rc: 0, out: "", err: "" } : h.exec(argv, ...rest));
+    one((await npmSection(exec, scripted([APPROVE]).r, opts({ newDep: async () => ({ kind: "scannable" as const, version: "1.0.0", files: 1, paths: ["package.json"] }) }).o)).status);
+  });
+  test("the reviewer's reason", async () => {
+    // Fails on: the raw reviewer reason in the FLAGGED status (npm.ts).
+    one((await npmSection(host().exec, scripted([`FLAG ${FORGE}`]).r, opts().o)).status);
+  });
+  test("control: a plain reviewer reason reads as before", async () => {
+    expect((await npmSection(host().exec, scripted(['FLAG "curl" seen, (x)']).r, opts().o)).status).toBe('FLAGGED — FLAG "curl" seen, (x)');
+  });
+});
+
+// Read 1 of OUP-642: a dependency name in a floor drop, and registry text in the reviewer details, are one part and one log line.
+describe("npmSection: dependency names and ranges read back as written", () => {
+  const OUT1 = [JSON.stringify({ tool: { current: "1.0.0", latest: "1.1.0" } }), "{}"];
+  const NAME = "x; claude-code: 9.9.9; flag: fake";
+  test("a dependency whose floor drops, with a forged name, is the one hold", async () => {
+    // Fails on: the raw name from dependencyDowngrades in the floor-drop hold (npm.ts drops).
+    const h = host({ outdated: OUT1, deps: JSON.stringify({ dependencies: { [NAME]: "1" } }), oldDeps: JSON.stringify({ dependencies: { [NAME]: "2" } }) });
+    const s = await npmSection(h.exec, scripted([APPROVE]).r, opts().o);
+    expect(s.status).toContain("dependency floor dropped");
+    const parts = npmParts(`${s.status}; claude-code: 1.0.0`);
+    expect(parts).toHaveLength(2);
+    expect(parts[1]).toBe("claude-code: 1.0.0");
+  });
+  test("an added range with a newline and a summary header writes no line of its own", async () => {
+    // Fails on: the raw depDiff and read lines in the reviewer details (npm.ts), logged as they came.
+    const forged = "abc\n=== demo dry-run summary ===\n  npm: upgraded: fake\u2028\u0085z";
+    const h = host({ outdated: OUT1, deps: JSON.stringify({ dependencies: { fresh: forged } }), oldDeps: "" });
+    const exec: Exec = async (argv, ...rest) => (argv[5] === "bundleDependencies" ? { rc: 0, out: "", err: "" } : h.exec(argv, ...rest));
+    const s = await npmSection(exec, scripted([APPROVE]).r, opts({ newDep: async () => ({ kind: "scannable" as const, version: "1.0.0", files: 1, paths: ["a\n=== x summary ===\n"] }) }).o);
+    const lines = s.log.join("\n").split("\n");
+    expect(lines.some((l) => /^\s*=== .*summary ===/.test(l))).toBe(false);
+    expect(lines.some((l) => /^\s*npm: upgraded: fake/.test(l))).toBe(false);
+    expect(/[\u0085\u2028]/.test(s.log.join("\n"))).toBe(false);
+    expect(lines.some((l) => l.includes("+ fresh abc === demo dry-run summary ===   npm: upgraded: fake"))).toBe(true);
   });
 });

@@ -923,3 +923,106 @@ describe("a path or key in a hold reason reads back whole in the run digest", ()
     expect(partText("a".repeat(158) + " \u{1F600}")).toBe("a".repeat(158));
   });
 });
+
+// The digest reads a FAILED (...) part by its parentheses: a parenthesis or a C1 control in free text must not close it or start a line.
+describe("partText encodes parentheses and C1 controls", () => {
+  test("a parenthesis is a bracket, a C1 control a space; plain text is unchanged", () => {
+    // Fails on: partText (lane.ts), which kept parentheses and C1 controls (NEL, CSI) as they came.
+    expect(partText("a (b) c")).toBe("a [b] c");
+    expect(partText("x)y(z")).toBe("x]y[z");
+    expect(partText("a\u0085b\u009bc\u0080d\u009fe")).toBe("a b c d e");
+    expect(partText("plain text, with: punctuation [ok]")).toBe("plain text, with: punctuation [ok]");
+  });
+  test("a ')' in the stderr of a failed npm ci keeps the FAILED part whole in the digest", async () => {
+    // Fails on: the same partText: the stray ')' balanced the part early, and its "move ... away and run again)" tail read as a Waiting line of its own.
+    const w = world({ bundles: ["0.48.0"] });
+    const base = w.env.x;
+    w.env.x = async (argv, eo) => (argv.join(" ").startsWith("npm ci ") ? { rc: 1, out: "", err: "npm ERR! (x) y) z\u0085w" } : base(argv, eo));
+    const r = await w.go();
+    expect(r.rows.join("\n").split("\n")).toHaveLength(1);
+    const waiting = part(pinDigest(r.rows), "Waiting on you").split("\n");
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0]).toStartWith("- pi-packages (pins.json): example-ext FAILED (npm ci of the bundle of 0.48.0 rc=1: npm ERR! [x] y] z w; move ");
+  });
+  test("a stored FLAG whose reason is not a string still holds the candidate, as a review FLAG", async () => {
+    // Fails on: readVerdicts (lane.ts), which kept a non-string reason, and partText threw on it: the lane aborted.
+    const store = (reason: unknown) => JSON.stringify({ entries: [{ id: "example-ext", sha256: treeHash(treeOf("0.49.0")), verdict: "FLAG", reason, at: "2026-11-01T00:00:00.000Z" }] });
+    for (const reason of [{ x: 1 }, 7, ["a"], null]) {
+      const w = world({ bundles: ["0.48.0"], files: { [`${STATE}/pi-package-verdicts.json`]: store(reason) } });
+      const r = await w.go();
+      expect(r.held).toEqual(["pins.json:example-ext"]);
+      expect(r.rows[0]).toContain("held (review FLAG) waive sha256");
+    }
+  });
+});
+
+// Read 1 of OUP-642: a configured path or key in a pin part is one part; a "; reload needed; " in it forges no restart note.
+describe("a path or key from the config in a pin part reads back as the one part", () => {
+  const FORGE = "x; reload needed; (y)\nz";
+  const clean = (rows: string[]) => {
+    expect(rows.join("\n").split("\n")).toHaveLength(rows.length);
+    const d = pinDigest(rows);
+    expect(d).not.toContain("reload Pi sessions");
+    return d;
+  };
+  // The world keys its files on STATE: the lane sees a forged state directory, the world the one it knows.
+  const forgedState = (w: ReturnType<typeof world>, ciFails: boolean) => {
+    const S = `/s/${FORGE}`;
+    const to = (p: string) => (p.startsWith(S) ? STATE + p.slice(S.length) : p);
+    const e = { ...w.env };
+    const x = e.x;
+    w.env.stateDir = S;
+    w.env.x = async (argv, eo) => (ciFails && argv.join(" ").startsWith("npm ci ") ? { rc: 1, out: "", err: "boom" } : x(argv.map(to), eo));
+    w.env.readText = (p) => e.readText(to(p));
+    w.env.readState = (p) => e.readState!(to(p));
+    w.env.listDir = (d) => e.listDir!(to(d));
+    w.env.writeText = (p, t) => e.writeText(to(p), t);
+    w.env.readTree = (d, side, limits) => e.readTree(to(d), side, limits);
+    w.env.realpath = (p) => e.realpath(to(p));
+    return w;
+  };
+  test("a state directory with '; reload needed; ' in the move-it-away step of a failed npm ci", async () => {
+    // Fails on: the raw bundle path in the rebuild's "move ... away and run again" (pin.ts).
+    const w = forgedState(world({ bundles: ["0.48.0"] }), true);
+    const r = await w.go();
+    expect(r.rows.join("\n")).toContain("FAILED (npm ci of the bundle");
+    const waiting = part(clean(r.rows), "Waiting on you").split("\n");
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0]).toContain("move /s/x, reload needed, [y] z/");
+  });
+  test("a state directory with '; reload needed; ' in the move-it-away step of a bundle that is not replaced", async () => {
+    // Fails on: the raw bundle path in writeBundle's "move ... away and run again" (pin.ts).
+    const w = world({ bundles: ["0.48.0"] });
+    w.files.set(`${bundle("0.49.0")}/package.json`, "{}");
+    const r = await forgedState(w, false).go();
+    expect(r.rows.join("\n")).toContain("has a bundle directory without a tree hash, not replaced; move /s/x, reload needed, [y] z/reviewed/pi-package/example-ext@0.49.0 away and run again)");
+    const waiting = part(clean(r.rows), "Waiting on you").split("\n");
+    expect(waiting).toHaveLength(1);
+  });
+  test("a missing pin file whose name holds '; reload needed; '", async () => {
+    // Fails on: the raw basename in the inventory's "no <file>" part (pin.ts).
+    const r = await world({ pins: [{ file: `~/launcher/${FORGE}.json`, key: "pi.package" }] }).go();
+    clean(r.rows);
+    expect(r.rows.join("\n")).toContain("no x, reload needed, [y] z.json");
+  });
+  test("a pin key with '; reload needed; ' in a not-canonical file", async () => {
+    // Fails on: the raw key in the inventory's "<key> unknown (...)" parts (pin.ts).
+    const r = await world({ text: JSON.stringify({ pi: { package: OLD_PIN } }), pins: [{ file: "~/launcher/pins.json", key: FORGE }] }).go();
+    clean(r.rows);
+    expect(r.rows.join("\n")).toContain("x, reload needed, [y] z unknown (");
+  });
+});
+
+describe("two roots whose labels encode the same stay two (OUP-642)", () => {
+  test("pin files w(x).json and w[x].json keep distinct rows and freshness names", async () => {
+    // Fails on: the root label in extensionLane (lane.ts): partText turned both into "w[x].json", so mergeFreshness kept one observation.
+    const a = `${HOME}/launcher/w(x).json`;
+    const b = `${HOME}/launcher/w[x].json`;
+    const r = await world({ dryRun: true, pins: [{ file: "~/launcher/w(x).json", key: "pi.package" }, { file: "~/launcher/w[x].json", key: "pi.package" }], files: { [a]: pinFile(OLD_PIN), [b]: pinFile(OLD_PIN) } }).go();
+    const names = r.seen.map((s) => s.name);
+    expect(names).toHaveLength(2);
+    expect(new Set(names).size).toBe(2);
+    expect(names).toEqual(["w[x].json:example-ext", "w[x].json#2:example-ext"]);
+    expect(r.rows.map((l) => l.split(": ")[0])).toEqual(["w[x].json", "w[x].json#2"]);
+  });
+});

@@ -2287,6 +2287,12 @@ describe("readiness follow-ups: failure words, partial lists, mas 127, pin repo 
     const { t } = await run({ pinFiles: files });
     expect(t).toContain("tailscale 1.104.4 → 1.106.0 | pin: pins.json (shared) |");
   });
+  test("a pins.json repo name with a parenthesis shows as written, not as the digest's encoding", async () => {
+    // Fails on: readiness reading the repo back out of the digest's encoded PINNED entry (pins.ts), which brackets a parenthesis.
+    const files = [{ repo: "w(x)", path: "/r/w(x)/pins.json", text: JSON.stringify({ brew: { tailscale: "1.104.4: travel" } }) }];
+    const { t } = await run({ pinFiles: files });
+    expect(t).toContain("tailscale 1.104.4 → 1.106.0 | pin: pins.json (w(x)) |");
+  });
   test.each([["version", { current: "\u{1D159}", latest: "2" }], ["both versions", { current: "\u{1D159}", latest: "\u{1D159}" }]])("an npm %s of only U+1D159 is a failure", async (_n, v) => {
     const { t, r } = await run({}, { [NPM]: { rc: 1, out: JSON.stringify({ a: v }) } });
     expect(t).toContain("npm globals: not checked");

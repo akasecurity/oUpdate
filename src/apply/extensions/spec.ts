@@ -7,7 +7,7 @@ import { fromRegistry } from "../npm.ts";
 import type { FreshKind } from "../freshness.ts";
 import type { TreeEntry } from "../tree.ts";
 import type { Waiver } from "../../waiver.ts";
-import { partText, rcText, type Run, type Cmd, type ExtensionAdapter, type ExtItem, type ExtLatest, type LaneEnv, type Screen } from "./lane.ts";
+import { logText, partText, rcText, verText, type Run, type Cmd, type ExtensionAdapter, type ExtItem, type ExtLatest, type LaneEnv, type Screen } from "./lane.ts";
 
 /** An argv with {bin}, {root}, {name}, {version} and {source} filled in per item. */
 export interface ArgvTemplate {
@@ -151,12 +151,19 @@ export async function registryLatest(h: { run: Run; log: (l: string) => void }, 
   const v = await h.run([...npm, "view", "--", name, "version"]);
   const got = v.rc === 0 ? v.out.trim().split("\n").at(-1)!.trim() : "";
   if (!EXACT.test(got)) {
-    const why = `npm view ${v.rc === 0 ? "gave no version" : rcText(v.rc)}${v.rc !== 0 && (v.err || v.out).trim() ? `: ${(v.err || v.out).trim().split("\n").at(-1)}` : ""}`;
+    const why = `npm view ${v.rc === 0 ? "gave no version" : rcText(v.rc)}${v.rc !== 0 && (v.err || v.out).trim() ? `: ${logText((v.err || v.out).trim().split("\n").at(-1)!)}` : ""}`;
     h.log(`${name}: ${why}`);
     return { kind: "unknown", why: "npm", failed: partText(why) };
   }
+  // An installed version Bun cannot order (a bare package's own package.json says anything) is not compared: an unknown part, never a throw that ends the lane.
+  let order: number;
+  try {
+    order = Bun.semver.order(got, current);
+  } catch {
+    return { kind: "unknown", why: `installed version ${verText(current)} is not a semantic version, not compared` };
+  }
   // A registry at or below the installed version is current: an update never moves a package back.
-  if (Bun.semver.order(got, current) <= 0) return { kind: "npm", version: current, name: name, byVersion: true, own: false };
+  if (order <= 0) return { kind: "npm", version: current, name: name, byVersion: true, own: false };
   const t = await h.run([...npm, "view", "--", `${name}@${got}`, "dist.tarball"]);
   const tarball = t.rc === 0 ? t.out.trim().split("\n")[0]! : "";
   if (!tarball || !fromRegistry(tarball, registry)) {

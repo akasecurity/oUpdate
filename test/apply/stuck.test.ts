@@ -67,7 +67,7 @@ describe("pinFilter", () => {
   const files = (pins: string) => [{ repo: "example-repo", path: "/repos/example-repo/pins.json", text: pins }];
   test("brew-pinned and repo-pinned formulae are held, the rest kept", () => {
     const r = pinFilter("brew", ["duckdb", "git", "ripgrep", "example/svc/svc"], { brewPinned: ["ripgrep"], files: files(`{"brew": {"duckdb": "1.5.5"}}`) });
-    expect(r).toEqual({ kept: ["git", "example/svc/svc"], pinned: ["duckdb(example-repo)", "ripgrep(brew pin)"], warnings: [] });
+    expect(r).toEqual({ kept: ["git", "example/svc/svc"], pinned: ["duckdb(example-repo)", "ripgrep(brew pin)"], why: new Map([["duckdb", "example-repo"], ["ripgrep", "brew pin"]]), warnings: [] });
   });
   test("a repo pin on a cask holds the cask; brew pins never apply to casks", () => {
     const r = pinFilter("cask", ["brave-browser", "ripgrep", "zoom"], { brewPinned: ["ripgrep"], files: files(`{"cask": {"brave-browser": "1.97"}}`) });
@@ -78,12 +78,12 @@ describe("pinFilter", () => {
   });
   test("an unreadable pins.json is reported, holds nothing, never aborts", () => {
     const r = pinFilter("brew", ["duckdb", "git"], { files: files("{not json") });
-    expect(r).toEqual({ kept: ["duckdb", "git"], pinned: [], warnings: ["WARNING: /repos/example-repo/pins.json: pins.json unreadable, holds nothing"] });
+    expect(r).toEqual({ kept: ["duckdb", "git"], pinned: [], why: new Map(), warnings: ["WARNING: /repos/example-repo/pins.json: pins.json unreadable, holds nothing"] });
   });
   test("a pins.json of null, an array or unreadable text holds nothing and warns", () => {
     for (const text of ["null", "[1]", undefined]) {
       const r = pinFilter("brew", ["duckdb"], { files: [{ repo: "r", path: "/r/pins.json", text }] });
-      expect(r).toEqual({ kept: ["duckdb"], pinned: [], warnings: ["WARNING: /r/pins.json: pins.json unreadable, holds nothing"] });
+      expect(r).toEqual({ kept: ["duckdb"], pinned: [], why: new Map(), warnings: ["WARNING: /r/pins.json: pins.json unreadable, holds nothing"] });
     }
   });
   test("the first holder wins: a brew pin is named before a repo pin, earlier repos before later ones", () => {
