@@ -233,13 +233,15 @@ function sourceLines(text: string): string[] {
 /**
  * A version read a formatter split over lines (`exec(` newline `open(..).read(),` newline `about` newline `)`) is one statement to python. Each statement of the text is read here as python reads it
  * (quotes, brackets, comments and backslash continuations on the raw text); one that spans lines and is the version read is written back as the one line the base already releases.
- * A file with an f- or t-string anywhere is not joined at all. The scan runs on the raw text, never on the NFKC form (which closes a string python keeps open, or opens one it keeps closed), and a statement that NFKC changes is left split, so it stays held.
+ * A file with an f- or t-string anywhere, or a coding cookie other than utf-8, ascii or latin-1, is not joined at all. The scan runs on the raw text, never on the NFKC form (which closes a string python keeps open, or opens one it keeps closed), and a statement that NFKC changes is left split, so it stays held.
  */
 // A string opening with an f or t prefix (f, t, rf, fr, tr, rt, any case) has replacement fields that may hold quotes of their own (python 3.12 and later), which the scan below does not model.
 const FORMAT_STRING_OPEN_RE = /(?<![\p{L}\p{N}_])(?:[rR][fFtT]|[fFtT][rR]?)['"]/u;
 function joinSplitVersionReads(text: string): string {
   // a file with one is left split, so every exec in it is held as on the base
   if (FORMAT_STRING_OPEN_RE.test(text)) return text;
+  // another codec can turn a comment of the file into code before this scan sees it, whether or not the old file declared it too
+  if (oddCoding(text)) return text;
   const n = text.length;
   const brk = (i: number) => (text[i] === "\r" && text[i + 1] === "\n" ? 2 : text[i] === "\n" || text[i] === "\r" ? 1 : 0);
   let out = "";

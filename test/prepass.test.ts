@@ -437,6 +437,20 @@ describe("prepass: python setup.py exec", () => {
     expect(held("exec(\n    open('zzpkg/version.py').read(),\n    about\n)")).toBe(false);
   });
 
+  test("a coding cookie the old file already declared does not release a split read: another codec can turn a comment into code", () => {
+    const rest = "from setuptools import setup\nsetup(name='zzpkg')\n";
+    const split = (comment: string) => "exec(\n    open('zzpkg/version.py').read(), about " + comment + "\n)\n";
+    const run = (cookie: string, comment: string) => {
+      const had = files({ "setup.py": cookie + rest });
+      return prepass("pypi", had, files({ "setup.py": cookie + split(comment) + rest })).hard.map((s) => s.kind);
+    };
+    expect(run("# coding: utf-7\n", "# +AAo-, foo()")).toContain("setup-exec");
+    expect(run("# coding: unicode_escape\n", "# \\x0a, foo()")).toContain("setup-exec");
+    // under a utf-8 cookie the plain split read releases, as without one
+    expect(run("# coding: utf-8\n", "# the version")).toEqual([]);
+    expect(run("# -*- coding: latin-1 -*-\n", "# the version")).toEqual([]);
+  });
+
   test("a split version read the old file had is not new, and a new exec beside it still is", () => {
     const split = "exec(\n    open('zzpkg/version.py').read(),\n    about\n)\n";
     const had = files({ "setup.py": head + split + tail });
