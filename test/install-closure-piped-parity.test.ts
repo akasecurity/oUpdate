@@ -1092,3 +1092,91 @@ describe("OUP-605: a launcher named by a path outside the system's bin directori
     expect(held(line)).toEqual([]);
   });
 });
+
+describe("OUP-608: a runner named by an absolute path outside the system's bin directories is a file of the package, so its unresolved operand holds piped", () => {
+  // A shell or interpreter named by any absolute path was read as the system's runner (`/opt/x/sh x.sh "$x"` read as `sh x.sh "$x"`), and a bare runner with a script operand releases piped, so the line released though `/opt/x/sh` is a file of the package that may run what its argument names (the same line with no pipe holds). An absolute path is the system's runner only in one of the system's standard bin directories (the ones a launcher named by a path is read against); a relative path that climbs to one (`../../bin/sh`) stays the system's runner.
+  // Fails on: stageHazard (install-closure.ts), the hold for a runner named by an absolute path outside STD_BIN with an unresolved variable operand in a pipe stage.
+  const ALL = ["file other/y.js", "file sub/x.js"]; // the whole hold: every changed file
+  const RUNNERS = ["sh", "bash", "zsh", "dash", "ash", "python3", "perl", "ruby", "deno", "php", "SH", "Bash"];
+  const ABS = ["/opt/x/", "/tmp/pkg/", "/local/bin/", "/opt/homebrew/lib/"];
+  test.each([
+    ...ABS.flatMap((d) => RUNNERS.map((r) => `echo "$x" | ${d}${r} x.sh "$x"`)),
+    'echo "$x" | nohup /opt/x/sh x.sh "$x"', 'echo "$x" | env /tmp/pkg/bash x.sh "$x"', 'echo "$x" | timeout 5 /opt/x/python3 x.py "$x"', 'echo "$x" | flock /tmp/l /opt/x/sh x.sh "$x"',
+    '( /opt/x/sh x.sh "$x" )', '( /tmp/pkg/bash x.sh "$x" ) | cat', '/opt/x/sh x.sh "$x" | cat',
+  ])("%s holds", (line) => {
+    expect(held(line)).toEqual(ALL);
+  });
+  // Path-named launchers and commands behind a pipe with an unresolved operand (`./flock`, `./xargs`, `./busybox`, `./cross-env`, `./dotenv`, `./cat`, `./sh x.sh "$x"`) already hold on the parent: pinned here across the directories a package file may sit in.
+  const DIRS = ["./", "sub/", "node_modules/.bin/", "/opt/x/", "../", "/tmp/pkg/"];
+  const NAMED = ['flock /tmp/l cat "$x"', 'xargs cat "$x"', 'busybox cat "$x"', 'cross-env cat "$x"', 'dotenv cat "$x"', 'cat "$x"', 'sh x.sh "$x"'];
+  // A runner from an absolute directory (`/opt/x/sh x.sh "$x"`) is in the rows above: it released on the parent.
+  test.each(DIRS.flatMap((d) => NAMED.filter((l) => !(d.startsWith("/") && l.startsWith("sh "))).map((l) => `echo "$x" | ${d}${l}`)))("%s held before too", (line) => {
+    expect(held(line)).toEqual(ALL);
+  });
+  test.each(['/opt/x/sh x.sh "$x"', '/tmp/pkg/bash x.sh "$x"', '{ /tmp/pkg/bash x.sh "$x"; }'])("unpiped %s held before too", (line) => {
+    expect(held(line)).toEqual(ALL);
+  });
+  // The system's runner and the bare name keep their reading; a package path with no variable operand and a substitution body are not pipe stages with an unresolved operand.
+  test.each([
+    ...["/bin/", "/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/", "/sbin/", "/usr/sbin/", "../../bin/", "../../../usr/bin/", ""].flatMap((d) => ["sh", "bash", "python3", "perl", "SH"].map((r) => `echo "$x" | ${d}${r} x.sh "$x"`)),
+    'echo "$x" | /opt/x/sh x.sh', 'echo hi | /opt/x/sh', 'echo "$x" | /opt/x/bash x.sh README.md', 'x=$(/opt/x/sh x.sh "$y")',
+    'echo "$x" | /usr/bin/xargs cat "$x"', 'echo "$x" | /bin/cat "$x"', 'echo "$x" | xargs cat "$x"', 'echo "$x" | cat "$x"', 'echo "$x" | flock /tmp/l cat "$x"',
+  ])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+
+  // A package path word gets no system tool's exemption by its base name: the build tools' exempt names, the safe flags of a named tool and env's number after an unset name are read only for a bare name or a path in a standard directory.
+  // Fails on: bareVar in stageHazard, the base-name exemption, SAFE_FLAG_SUB and the number exemption read for a package path word.
+  test.each([
+    'echo "$x" | ./patch-package "$x"', 'echo "$x" | /opt/x/patch-package "$x"', 'echo "$x" | sub/node-pre-gyp "$x"', 'echo "$x" | node_modules/.bin/prebuild-install "$x"', 'echo "$x" | ../node-gyp-build "$x"',
+    'echo "$x" | ./cmake -DCMAKE_BUILD_TYPE="$x"', 'echo "$x" | ./ninja -j"$x"', 'echo "$x" | /opt/x/cmake -DCMAKE_BUILD_TYPE="$x"', 'echo "$x" | sub/ninja -j"$x"',
+    'echo "$x" | env -u A ./123 "$x"', 'echo "$x" | env -u A /opt/x/1.5 "$x"',
+  ])("%s holds", (line) => {
+    expect(held(line)).toEqual(ALL);
+  });
+  test.each([
+    'echo "$x" | patch-package "$x"', 'echo "$x" | /usr/local/bin/patch-package "$x"', 'echo "$x" | node-pre-gyp "$x"',
+    'echo "$x" | cmake -DCMAKE_BUILD_TYPE="$x"', 'echo "$x" | /usr/local/bin/cmake -DCMAKE_BUILD_TYPE="$x"', 'echo "$x" | ninja -j"$x"', 'echo "$x" | /opt/homebrew/bin/ninja -j"$x"',
+    'echo "$x" | env -u A 123 "$x"',
+  ])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+  // A standard directory spelled with a doubled slash or a `.` segment is that directory: its runner keeps the system's reading. A `..` is not resolved (a directory on the way may be a link), so a path with one is read as a package path and holds.
+  // Fails on: the doubled slashes and `.` segments collapsed before the standard-directory test of the runner named by an absolute path.
+  test.each(['echo "$x" | /bin/./sh x.sh "$x"', 'echo "$x" | /usr//bin/sh x.sh "$x"', 'echo "$x" | //bin/sh x.sh "$x"', 'echo "$x" | /./usr/bin/bash x.sh "$x"', 'echo "$x" | /usr/bin/.//./sh x.sh "$x"', 'echo "$x" | /usr/bin/./mksh x.sh "$x"', 'echo "$x" | /usr/bin/\\./sh x.sh "$x"'])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+  test.each(['echo "$x" | /usr/bin/../bin/sh x.sh "$x"', 'echo "$x" | /opt/x/../../usr/bin/sh x.sh "$x"', 'echo "$x" | /../bin/sh x.sh "$x"', 'echo "$x" | /tmp/pkg/../../bin/sh x.sh "$x"', 'echo "$x" | /usr/bin/../../opt/x/sh x.sh "$x"', 'echo "$x" | /bin/../opt/x/sh x.sh "$x"', 'echo "$x" | /usr/bin/./../lib/sh x.sh "$x"', 'echo "$x" | /usr/bin/sub/sh x.sh "$x"'])("%s holds", (line) => {
+    expect(held(line)).toEqual(ALL);
+  });
+  // The parent held these, and they still hold: no other reading changes with the runner's. A standard directory spelled another way, a `..` in the path, a name with a backslash or a suffix, and an arithmetic operand of any command word other than an absolute runner keep the parent's reading.
+  // Fails on: a normalised path or the constant-arithmetic mark read anywhere but the absolute-runner hold.
+  test.each([
+    'echo "$x" | /tmp/pkg/../../bin/cat "$x"', 'echo "$x" | /tmp/pkg/../../bin/xargs cat "$x"', 'echo "$x" | /tmp/../bin/cat "$x"',
+    `echo "$x" | /usr/bin/./'\\cat' "$x"`, 'echo "$x" | /usr/bin/./foo\\\\cat "$x"', 'echo "$x" | /usr/bin/./cat@evil "$x"',
+    'echo "$x" | ./cat $((1+))', 'echo "$x" | ./xargs cat $((2#9))', 'echo "$x" | ./cat "$((10#abc))"', 'echo "$x" | ./cat "$((1/0))"',
+    'echo "$x" | ./foo "$((1+2))"', 'echo "$x" | ./nohup cat "$((1<<2))"', 'echo "$x" | foo "$((1+2))"', 'echo "$x" | ./xargs cat "$((1+2))"', 'echo "$x" | ./foo "$((2#101*017))"',
+    'echo "$x" | /usr/bin/./cat "$x"', 'echo "$x" | /usr/./bin/xargs cat "$x"', 'echo "$x" | /usr/\\bin/./cat "$x"', 'echo "$x" | /usr//bin/cmake -DCMAKE_BUILD_TYPE="$x"',
+  ])("%s held before too", (line) => {
+    expect(held(line)).toEqual(ALL);
+  });
+  // An arithmetic expansion of constants only is no unresolved variable for the absolute-runner hold: the line is released as with a plain number (`/opt/x/sh x.sh 3`), as on the parent. Arithmetic that reads a name, a positional parameter or a substitution holds.
+  // Fails on: the constant-arithmetic mark of a word (shellStages) and its use in the absolute-runner hold.
+  test.each(['echo "$x" | /opt/x/sh x.sh "$((1+2))"', 'echo "$x" | /opt/x/sh x.sh $((3*(4-1)))', 'echo "$x" | /opt/x/sh x.sh 3', 'echo "$x" | /opt/x/sh x.sh "$((0x1f))"', 'echo "$x" | /opt/x/sh x.sh "$((0X10 + 1))"', 'echo "$x" | /opt/x/sh x.sh "$((16#ff))"', 'echo "$x" | /tmp/pkg/bash x.sh "$((2#101*017))"', 'echo "$x" | /opt/x/sh x.sh "$((64#@_))"'])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+  test.each(['echo "$x" | /opt/x/sh x.sh "$((x+1))"', 'echo "$x" | /opt/x/sh x.sh "$(( $1 + 1 ))"', 'echo "$x" | /opt/x/sh x.sh "$(( $(id -u) ))"', 'echo "$x" | /opt/x/sh x.sh "$((1+2))$x"', 'echo "$x" | /opt/x/sh x.sh "$((a))"', 'echo "$x" | /opt/x/sh x.sh "$((1+2))" "$y"', 'echo "$x" | /opt/x/sh x.sh "$((0x1f + y))"', 'echo "$x" | /opt/x/sh x.sh "$((16#$y))"', 'echo "$x" | /opt/x/sh x.sh "$((x16#ff))"', 'echo "$x" | /opt/x/sh x.sh "$((0x1fy))"', 'echo "$x" | /opt/x/sh x.sh ${x:-1}'])("%s holds", (line) => {
+    expect(held(line)).toEqual(ALL);
+  });
+
+  // In double quotes a backslash before a character other than $, `, ", \ or a newline stays in the word, and the reader drops it: a word with a backslash in double quotes is never taken for a standard directory, so it holds as a package path (no standard tool's name has one of those characters). Unquoted, the shell drops the backslash too (`/usr/bin/\./sh` runs /usr/bin/./sh): that word keeps the system's reading.
+  // Fails on: the backslash mark of a word (shellStages) and its use in the standard-directory test of the command word.
+  test.each(['echo "$x" | "/usr/\\bin/./cat" "$x"', 'echo "$x" | "/usr/\\bin/cat" "$x"', 'echo "$x" | "/bin/\\sh" x.sh "$x"', 'echo "$x" | "/usr/\\bin/cmake" -DCMAKE_BUILD_TYPE="$x"', 'echo "$x" | "/usr/bin\\/cat" "$x"', 'echo "$x" | /usr/"\\bin"/sh x.sh "$x"'])("%s holds", (line) => {
+    expect(held(line)).toEqual(ALL);
+  });
+  // A runner in a standard directory keeps the system's reading whichever list names it.
+  // Fails on: the absolute-runner hold read for a standard directory.
+  test.each(['echo "$x" | /bin/mksh x.sh "$x"', 'echo "$x" | /usr/bin/yash x.sh "$x"', 'echo "$x" | /usr/local/bin/csh x.sh "$x"', 'echo "$x" | /bin/tcsh x.sh "$x"', 'echo "$x" | A="a\\b" /bin/sh x.sh "$x"', 'echo "$x" | B="\\q" /usr/bin/cat "$x"', 'echo "$x" | "/usr/bin/cat" "$x"', 'echo "$x" | /bin/cat "/usr/\\bin"'])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+});

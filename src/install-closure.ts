@@ -14442,7 +14442,7 @@ function launchedCommand(ws: string[]): string[] | undefined {
 }
 const STAGE_KEYWORD = /^(?:\{|\}|!|if|then|elif|else|do|done|fi|while|until)$/;
 
-type StageWord = { q?: boolean; t: string; sub: boolean; v: boolean; n: string[]; ar: boolean; an: string[]; uq: string[]; un: string[] }; // sub: a command substitution; v: a variable or arithmetic expansion; n: the plain variable names in the word
+type StageWord = { q?: boolean; t: string; sub: boolean; v: boolean; ka?: boolean; bq?: boolean; n: string[]; ar: boolean; an: string[]; uq: string[]; un: string[] }; // sub: a command substitution; v: a variable or arithmetic expansion; ka: every expansion of the word is arithmetic of constants (`$((1+2))`), which resolves; bq: a backslash in double quotes, dropped from t though the shell keeps it before most characters; n: the plain variable names in the word
 
 // `text` with each command substitution replaced by a number, so what is left reads as arithmetic or not.
 function blankSubs(text: string): string {
@@ -14601,6 +14601,8 @@ function shellStagesAt(line: string): StageFeed {
   let quoted = false; // the word has a quoted or escaped part: `"{"` is no group keyword
   let sub = false;
   let v = false;
+  let constArith = true; // every expansion of the word so far is arithmetic of numbers and operators only
+  let keptSlash = false; // a backslash in double quotes: t lacks it, though the shell keeps it before most characters
   let skip = false; // the next word is a redirection operand
   let unsure = false;
   const pend: { delim: string; strip: boolean; quoted: boolean; stage: number }[] = []; // heredocs whose text starts after the line break
@@ -14610,12 +14612,14 @@ function shellStagesAt(line: string): StageFeed {
       skip = false;
       if (hereStr && (sub || v)) nowFedUnres = true;
       hereStr = false;
-    } else words.push({ q: quoted, t: cur, sub, v, n: names, ar: arSub, an: arNames, uq: uqBodies, un: uqNames });
+    } else words.push({ q: quoted, t: cur, sub, v, ka: v && constArith, bq: keptSlash, n: names, ar: arSub, an: arNames, uq: uqBodies, un: uqNames });
     cur = "";
     inWord = false;
     quoted = false;
     sub = false;
     v = false;
+    constArith = true;
+    keptSlash = false;
     names = [];
     arSub = false;
     arNames = [];
@@ -14695,11 +14699,14 @@ function shellStagesAt(line: string): StageFeed {
         return line.length;
       }
       const arith = line.slice(i + 3, e - 2);
+      // A number in any base (`0x1f`, `017`, `16#ff`, `64#@_`) is a constant; a name, a `$` or a substitution is not.
+      if (!/^[\s0-9+\-*\/%()<>=!&|^~?:,]*$/.test(arith.replace(/(?:0[xX][0-9a-fA-F]+|[0-9]+#[0-9A-Za-z@_]+)/g, "0"))) constArith = false;
       if (!nestedBodies(arith, bodies, 0, dq)) unsure = true;
       if (/\$\(|`/.test(arith)) arSub = true; // the raw text: a single-quoted substitution is evaluated too
       arNames.push(...(arith.match(/[A-Za-z_]\w*/g) ?? []));
       return e;
     }
+    constArith = false;
     if (line[i + 1] === "{") {
       const e = endBrace(line, i + 2, dq);
       if (e < 0) {
@@ -14754,6 +14761,7 @@ function shellStagesAt(line: string): StageFeed {
       for (; j < line.length && line[j] !== '"'; ) {
         const d = line[j]!;
         if (d === "\\") {
+          keptSlash = true;
           cur += line[j + 1] ?? "";
           j += 2;
         } else if (d === "`") j = take(j, true, true);
@@ -14968,6 +14976,8 @@ type Hazard = { hit: boolean; inert: boolean; tainted: Set<string>; hot: Set<str
 // Programs that run what their arguments name: one bound by `hash -p` to such a path runs a package file given as an argument.
 // The standard bin directories of a host: a launcher named by a path in one of them is the system's. Any other path word (a relative one, a package's, /opt/x/) is a file of the package.
 const STD_BIN = /^\/(?:s?bin|usr\/(?:local\/)?s?bin|opt\/homebrew\/s?bin)\/[^/]+$/;
+// A runner named by an absolute path in one of those directories, its doubled slashes and `.` segments collapsed (`/usr//bin/sh`, `/bin/./sh`). A `..` is not resolved: a directory on the way may be a link. A backslash in double quotes is kept by the shell and dropped from the word: such a word is no standard path.
+const stdRunnerPath = (w: StageWord): boolean => !w.bq && STD_BIN.test(w.t.replace(/\/(?:\.?\/)+/g, "/"));
 const SYSTEM_RUNNER = /^(?:sh|bash|dash|zsh|ksh|ash|csh|tcsh|fish|node|nodejs|bun|deno|python[0-9.]*|py|perl|ruby|php|lua|env|xargs|busybox|find|awk|gawk|nawk|sed|make|gmake|npm|npx|pnpm|yarn|bunx|corepack|timeout|nohup|nice|sudo|time|exec|command|eval|source|script|expect|osascript|ssh|su|git|tar|zip|unzip|cpio|rsync|curl|wget)$/;
 // Set by stageHazard when a script file run through a renamed option group needs every lane held (the main lane too).
 let stageMain = false;
@@ -15213,9 +15223,10 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
     // The cheap tests first, the pipe test last: it scans every pipe of the line, and a hook of thousands of stages with no variable operand must not scan for each of them.
     const bare = runnerName(head.t.replace(/^\\+/, "").replace(/^.*\//, ""));
     // A name is a positive command (read as what it is) only for a bare word or a path into a system bin directory; a system runner that no branch below reads (lua, fish, ssh, git) and a path word outside the system directories (`./cat`, `./node`) are never one.
-    const named = !path || STD_BIN.test(head.t);
-    const bareVar = rest.some((w, k) => w.v && !exempt(w, rest[k - 1])) && !(named && (STAGE_FILTERS.test(bare) || plainCommand(bare) || (SYSTEM_RUNNER.test(bare) && !UNREAD_RUNNER.test(bare)))) && !(unsetValue && /^[0-9.]+$/.test(bare))
-      && !/^(?:prebuild-install|node-pre-gyp|node-gyp-build(?:-optional(?:-packages)?)?|patch-package)$/.test(bare);
+    // A package path word gets none of the exemptions a name has (the safe flags of a tool, the build tools below, env's number after an unset name): it may read its operands as it likes.
+    const named = !path || (!head.bq && STD_BIN.test(head.t));
+    const bareVar = rest.some((w, k) => w.v && !(named && exempt(w, rest[k - 1]))) && !(named && (STAGE_FILTERS.test(bare) || plainCommand(bare) || (SYSTEM_RUNNER.test(bare) && !UNREAD_RUNNER.test(bare)) || (unsetValue && /^[0-9.]+$/.test(bare))
+      || /^(?:prebuild-install|node-pre-gyp|node-gyp-build(?:-optional(?:-packages)?)?|patch-package)$/.test(bare)));
     const bareUnknown = bareVar && (inPipe() || grouped[at]);
     if (path && !systemRunner) {
       // A path word is a file of the package: it may run what its argument names.
@@ -15223,7 +15234,8 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
       return;
     }
     // The runner's reading below looks at the script word and the code flag only: a substitution in a later operand held as a path word and still holds.
-    if (systemRunner && rest.some(taints)) widen(true);
+    // A runner named by an absolute path outside the system's bin directories (`/opt/x/sh`, `/tmp/pkg/bash`) is a file of the package as well: it is still read as the runner it is named like, and an unresolved variable operand holds it in a pipe stage, as a launcher named so does. An operand of constant arithmetic only (`"$((1+2))"`) is no unresolved variable for this hold.
+    if (systemRunner && (rest.some(taints) || (head.t.startsWith("/") && !stdRunnerPath(head) && bareUnknown && rest.some((w) => w.v && !w.ka)))) widen(true);
     if (STAGE_RUNNER.test(name)) {
       const spec = runnerFlags(name);
       let q = 0;
