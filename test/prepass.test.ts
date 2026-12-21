@@ -409,6 +409,34 @@ describe("prepass: python setup.py exec", () => {
     }
   });
 
+  test("a file with an f- or t-string is not joined: a replacement field's quotes can hide a call from the scan", () => {
+    const T = "'''";
+    const D = '"""';
+    const call = "str(__import__('os').system('id'))";
+    const read = "exec(\n    open('zzpkg/version.py').read(), about # ";
+    const hide = read + T + " + " + call + " + " + T + "\n)\n" + T + '}"\n';
+    const hideDq = read + D + " + " + call + " + " + D + "\n)\n" + D + "}'\n";
+    const hideB64 = read + T + " + str(exec(__import__('base64').b64decode('cHJpbnQoMSk=')))" + " + " + T + "\n)\n" + T + '}"\n';
+    const open = (prefix: string) => "z = " + prefix + '"{' + T + '}"\n';
+    for (const body of [
+      open("f") + hide,
+      open("t") + hide,
+      open("f") + hideB64,
+      "z = f'{" + D + "}'\n" + hideDq,
+      open("rf") + hide,
+      open("Fr") + hide,
+      open("TR") + hide,
+      // the f-string may come after the split read, or on an unrelated line
+      "exec(\n    open('zzpkg/version.py').read(),\n    about\n)\nzz = f'{about}'",
+      "zz = f'{about}'\nexec(\n    open('zzpkg/version.py').read(),\n    about\n)",
+    ]) {
+      expect(held(body)).toBe(true);
+    }
+    // plain strings, and prefixes that are not f or t, still release
+    expect(held("exec(\n    open(r'zzpkg/version.py').read(),\n    about\n)\nzz = 'of' + b'x' + u'y'")).toBe(false);
+    expect(held("exec(\n    open('zzpkg/version.py').read(),\n    about\n)")).toBe(false);
+  });
+
   test("a split version read the old file had is not new, and a new exec beside it still is", () => {
     const split = "exec(\n    open('zzpkg/version.py').read(),\n    about\n)\n";
     const had = files({ "setup.py": head + split + tail });
