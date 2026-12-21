@@ -13,13 +13,16 @@ const DIR = "/home.test/.bun/install/global";
 const PKG = JSON.stringify({ dependencies: { "@example/cli": "^0.166.0", plain: "^1.0.0" } });
 const LS = (cli = "0.166.0", plain = "1.0.0") => `${DIR} node_modules (5 installed)\n├── @example/cli@${cli}\n└── plain@${plain}\n`;
 
-function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; latest?: Record<string, string | undefined>; addRc?: number; lands?: Record<string, string>; scripts?: string; review?: string; lockIntegrity?: string; budgetMs?: number; integrity?: Record<string, string>; viewRc?: number; noLock?: boolean; lock?: string; scriptsRc?: number; newDeps?: string; days?: number; daysNote?: string; nested?: Record<string, string>; readFresh?: boolean; noLockAfter?: number } = {}) {
+function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; latest?: Record<string, string | undefined>; addRc?: number; lands?: Record<string, string>; scripts?: string; review?: string; lockIntegrity?: string; budgetMs?: number; integrity?: Record<string, string>; viewRc?: number; noLock?: boolean; lock?: string; scriptsRc?: number; newDeps?: string; days?: number; daysNote?: string; nested?: Record<string, string>; nestedIntegrity?: string; lockLines?: string[]; dep?: string; readFresh?: boolean; failLockRead?: number } = {}) {
   const calls: string[] = [];
   const ls = [...(o.ls ?? [LS(), LS("0.174.0", "1.0.0")])];
   // bun.lock follows the tree bun last printed: one top-level entry per package with its integrity.
   let lastLs = "";
-  // Entries by lock key: a nested one is "<parent>/<name>", a hoisted one is "<name>"; the package of an entry is the last name of its key.
-  const lock = () => [...parseBunLs(lastLs)].map(([n, v]) => `    "${n}": ["${n}@${v}", "", {}, "${o.lockIntegrity ?? "sha512-good"}"],`).concat(Object.entries(o.nested ?? {}).map(([k, v]) => `    "${k}": ["${k.split("/").at(-1)}@${v}", "", {}, "sha512-dep"],`)).join("\n");
+  // Entries by lock key: a nested one is "<parent>/<name>", a hoisted one is "<name>"; the package of an entry is the last name of its key, a scoped one
+  // (@scope/name) included. A nested entry's integrity is the registry's default unless nestedIntegrity says otherwise; lockLines are added as they are.
+  const keyName = (k: string) => k.match(/(@[^/]+\/)?[^/]+$/)![0];
+  const lock = () => [...parseBunLs(lastLs)].map(([n, v]) => `    "${n}": ["${n}@${v}", "", {}, "${o.lockIntegrity ?? "sha512-good"}"],`).concat(Object.entries(o.nested ?? {}).map(([k, v]) => `    "${k}": ["${keyName(k)}@${v}", "", {}, "${o.nestedIntegrity ?? "sha512-good"}"],`), o.lockLines ?? []).join("\n");
+  const dep = o.dep ?? "fresh";
   const exec: Exec = async (argv) => {
     const line = argv.join(" ");
     calls.push(line);
@@ -33,10 +36,10 @@ function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; lat
     }
     if (argv[1] === "view" && argv[3] === "scripts") return { rc: o.scriptsRc ?? 0, out: o.scripts ?? "", err: "" };
     if (argv[1] === "view" && argv[3] === "dependencies" && o.newDeps && argv[2] === "@example/cli@0.174.0") return { rc: 0, out: o.newDeps, err: "" };
-    if (argv[1] === "install" && argv.includes("--dry-run") && o.newDeps) return { rc: 0, out: JSON.stringify({ add: [{ name: "fresh", version: "1.2.0", path: "/g/lib/node_modules/@example/cli/node_modules/fresh" }], change: [] }), err: "" };
+    if (argv[1] === "install" && argv.includes("--dry-run") && o.newDeps) return { rc: 0, out: JSON.stringify({ add: [{ name: dep, version: "1.2.0", path: `/g/lib/node_modules/@example/cli/node_modules/${dep}` }], change: [] }), err: "" };
     if (argv[1] === "view" && argv[3] === "dist.tarball") return { rc: 0, out: `https://registry.npmjs.org/${argv[2]!.replace(/@[^@]*$/, "")}/-/x.tgz\n`, err: "" };
-    // The registry's integrity is keyed by version: a read of the wrong version gets another value.
-    if (argv[1] === "view" && argv[3] === "dist.integrity") return o.viewRc ? { rc: o.viewRc, out: "", err: "E503" } : { rc: 0, out: `${o.integrity?.[argv[2]!.replace(/^.*@/, "")] ?? "sha512-good"}\n`, err: "" };
+    // The registry's integrity is keyed by name@version, else by version: a read of the wrong version gets another value. "" is an answer with no integrity.
+    if (argv[1] === "view" && argv[3] === "dist.integrity") return o.viewRc ? { rc: o.viewRc, out: "", err: "E503" } : { rc: 0, out: `${o.integrity?.[argv[2]!] ?? o.integrity?.[argv[2]!.replace(/^.*@/, "")] ?? "sha512-good"}\n`, err: "" };
     if (argv[1] === "view") return { rc: 0, out: "", err: "" };
     return { rc: 0, out: "", err: "" };
   };
@@ -48,7 +51,7 @@ function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; lat
   const dir = o.dir ?? DIR;
   const opts = (dryRun: boolean): BunGlobalOptions => ({
     bun: "bun", npm: "npm", host: "hosta", registry: "https://registry.npmjs.org", dryRun,
-    readText: async (p) => (p.endsWith("/bun.lock") && reads.push(p), p === `${dir}/package.json` ? (o.pkg === undefined ? PKG : o.pkg || undefined) : p === `${dir}/bun.lock` && !o.noLock && !(o.noLockAfter !== undefined && reads.length > o.noLockAfter) ? (o.lock ?? lock()) : undefined),
+    readText: async (p) => (p.endsWith("/bun.lock") && reads.push(p), p === `${dir}/package.json` ? (o.pkg === undefined ? PKG : o.pkg || undefined) : p === `${dir}/bun.lock` && !o.noLock && reads.length !== o.failLockRead ? (o.lock ?? lock()) : undefined),
     latest: async (n) => latest[n],
     notify: (t) => void notices.push(t),
     trackStuck: () => [],
@@ -127,9 +130,14 @@ describe("the nested dependency read-back (OUP-609)", () => {
     // Fails on: an unread lock or entry passing as a match (bun-global.ts): the fail-closed side of the npm lane's depsOff.
     expect((await go({})).s.status).toMatch(/FLAGGED — @example\/cli installed fresh unknown, read 1\.2\.0/);
     // With no lock the installed-bytes check already fails first (the lock is what it reads): still FLAGGED, never upgraded.
-    // The lock read that fails is the nested read's own (the third: the outdated pass, the installed read, then this one): its dependencies are unknown, not matched.
-    const late = await go({ nested: { "@example/cli/fresh": "1.2.0" }, noLockAfter: 2 });
-    expect(late.s.status).toMatch(/FLAGGED — @example\/cli installed fresh unknown, read 1\.2\.0/);
+    // One lock read that fails, whichever it is (the test does not lean on the order of the lane's reads): the run is never a clean pass, and the read that
+    // is the nested read-back's own gives its dependencies as unknown, not matched.
+    const whole = await go({ nested: { "@example/cli/fresh": "1.2.0" } });
+    expect(whole.s.status).toBe("upgraded: @example/cli");
+    const statuses: string[] = [];
+    for (let k = 1; k <= whole.h.reads.length; k++) statuses.push((await go({ nested: { "@example/cli/fresh": "1.2.0" }, failLockRead: k })).s.status);
+    for (const st of statuses) expect(st).not.toBe("upgraded: @example/cli");
+    expect(statuses.filter((st) => /FLAGGED — @example\/cli installed fresh unknown, read 1\.2\.0/.test(st))).toHaveLength(1);
     const none = await go({ noLock: true });
     expect(none.s.status).toMatch(/FLAGGED — @example\/cli installed 0\.174\.0 \(bun\.lock integrity unread/);
     expect(none.h.into.failed).toEqual(["@example/cli"]);
@@ -139,6 +147,38 @@ describe("the nested dependency read-back (OUP-609)", () => {
     const h = host({ lands: { "@example/cli": "0.174.0" } });
     const s = await h.go();
     expect(s.status).toBe("upgraded: @example/cli");
+    // The same update with a dependency read reads the lock once more: that read is the read-back, and the run with nothing read makes none.
+    const { h: withDep } = await go({ nested: { "@example/cli/fresh": "1.2.0" } });
+    expect(withDep.reads.length).toBe(h.reads.length + 1);
+    expect(h.calls.filter((c) => c.startsWith("npm view fresh@"))).toEqual([]);
+  });
+  test("a scoped dependency nested under a scoped parent is read under its whole name", async () => {
+    // Fails on: a scoped name cut at its last "/" in the key or the entry (bun-global.ts): @scope/fresh was not found under @example/cli.
+    const scoped = { dep: "@scope/fresh", newDeps: JSON.stringify({ dependencies: { "@scope/fresh": "^1.0.0" } }) };
+    expect((await go({ ...scoped, nested: { "@example/cli/@scope/fresh": "1.2.0" } })).s.status).toBe("upgraded: @example/cli");
+    expect((await go({ ...scoped, nested: { "@example/cli/@scope/fresh": "1.3.0", "@scope/fresh": "1.2.0" } })).s.status).toMatch(/FLAGGED — @example\/cli installed @scope\/fresh 1\.3\.0, read 1\.2\.0/);
+  });
+  test("a nested entry that is there but not of a shape the reader knows is unknown: the hoisted copy does not stand in for it", async () => {
+    // Fails on: the hoisted fallback when the nested key is present but unread (bun-global.ts): an aliased copy under the parent (other@1.3.0) passed on a matching hoisted fresh.
+    const { h, s } = await go({ nested: { fresh: "1.2.0" }, lockLines: ['    "@example/cli/fresh": ["other@1.3.0", "", {}, "sha512-good"],'] });
+    expect(s.status).toMatch(/FLAGGED — @example\/cli installed fresh unknown, read 1\.2\.0/);
+    expect(h.into.failed).toEqual(["@example/cli"]);
+  });
+  test("the dependency's bun.lock integrity is compared with the registry's for the version read: other bytes are FLAGGED", async () => {
+    // Fails on: only the version being compared (bun-global.ts): bun.lock recorded other bytes for fresh 1.2.0 and nothing said so.
+    const bad = await go({ nested: { "@example/cli/fresh": "1.2.0" }, nestedIntegrity: "sha512-other" });
+    expect(bad.s.status).toMatch(/FLAGGED — @example\/cli installed fresh 1\.2\.0 \(bun\.lock integrity sha512-other, the registry's sha512-good\), read 1\.2\.0/);
+    expect(bad.h.into.failed).toEqual(["@example/cli"]);
+    expect(bad.h.calls).toContain("npm view fresh@1.2.0 dist.integrity --registry=https://registry.npmjs.org");
+    // The hoisted copy's integrity is compared the same way.
+    expect((await go({ nested: { fresh: "1.2.0" }, nestedIntegrity: "sha512-other" })).s.status).toMatch(/installed fresh 1\.2\.0 \(bun\.lock integrity sha512-other/);
+  });
+  test("a dependency integrity that cannot be read on either side is FLAGGED as unread, never a match", async () => {
+    // Fails on: an unread integrity passing (bun-global.ts): the parent's own check fails closed, so the dependency's does too.
+    const noReg = await go({ nested: { "@example/cli/fresh": "1.2.0" }, integrity: { "fresh@1.2.0": "" } });
+    expect(noReg.s.status).toMatch(/installed fresh 1\.2\.0 \(bun\.lock integrity sha512-good, the registry's unread\), read 1\.2\.0/);
+    const noLock = await go({ lockLines: ['    "@example/cli/fresh": ["fresh@1.2.0", "", {}],'] });
+    expect(noLock.s.status).toMatch(/installed fresh 1\.2\.0 \(bun\.lock integrity unread, the registry's sha512-good\), read 1\.2\.0/);
   });
 });
 

@@ -5,7 +5,7 @@
 // lane's own review and verify path (npmSection with a globals backend): the registry reads, the structural pre-gate and the
 // model review are npm's; only the install (`bun add -g --registry=<registry> <name>@<version>`, exactly the reviewed version
 // from the reviewed registry) and the installed read are bun's. The installed read checks the bytes too: bun.lock's integrity
-// for the package must be the registry's for that version, so a scoped registry that served other bytes is FLAGGED. The dependencies the review read are read back from bun.lock (the copy nested under the parent, else the hoisted one) and compared like npm's `npm ls` read-back (OUP-609).
+// for the package must be the registry's for that version, so a scoped registry that served other bytes is FLAGGED. The dependencies the review read are read back from bun.lock (the copy nested under the parent, else the hoisted one) and compared like npm's `npm ls` read-back, their integrity with the registry's as well (OUP-609).
 // Fail-closed: a package named in package.json that the tree does not list, one the registry gives no latest for, or a tree
 // that lists packages with no package.json beside it fails the query, as does a header that counts packages above no tree line. A
 // package at the latest version whose bun.lock integrity differs from the registry's (both read) is FLAGGED every run and never
@@ -53,17 +53,30 @@ export function lockIntegrity(lock: string, name: string, version: string): stri
 }
 
 /**
- * The version bun.lock records for a package key: `"<key>": ["<name>@<version>", ...]`. A key is the package's own name for a top-level (hoisted) copy, or
- * `<parent>/<name>` for the copy nested under its parent. Undefined when there is no such entry.
+ * The entry bun.lock records for a package key: `"<key>": ["<name>@<version>", "<registry>", {...}, "sha512-..."]`. A key is the package's own name for a
+ * top-level (hoisted) copy, or `<parent>/<name>` for the copy nested under its parent. Undefined when the key is not there; "unrecognised" when it is, but its
+ * first element is not `<name>@<version>` for that name (an alias to another package, or a shape this reader does not know). The integrity is undefined when
+ * the entry has none.
  */
-export function lockVersion(lock: string, key: string, name: string): string | undefined {
-  const head = `${JSON.stringify(key)}: [${JSON.stringify(`${name}@`).slice(0, -1)}`;
+export function lockEntry(lock: string, key: string, name: string): { version: string; integrity?: string } | "unrecognised" | undefined {
+  const head = `${JSON.stringify(key)}: [`;
+  const pre = `"${name}@`;
   for (const line of lock.split("\n")) {
     const l = line.trim();
     if (!l.startsWith(head)) continue;
-    return l.slice(head.length).match(/^([^"]+)"/)?.[1];
+    const rest = l.slice(head.length);
+    const version = rest.startsWith(pre) ? rest.slice(pre.length).match(/^([^"]+)"/)?.[1] : undefined;
+    if (!version) return "unrecognised";
+    const integrity = l.match(/"(sha\d+-[^"]+)"\],?\s*$/)?.[1];
+    return integrity ? { version, integrity } : { version };
   }
   return undefined;
+}
+
+/** The version of a lock entry (lockEntry), undefined when the key is not there or its entry is unrecognised. */
+export function lockVersion(lock: string, key: string, name: string): string | undefined {
+  const e = lockEntry(lock, key, name);
+  return e && e !== "unrecognised" ? e.version : undefined;
 }
 
 /** A package.json dependency spec the registry serves: a version, range or tag, never an alias, git, file or URL source. */
@@ -191,14 +204,25 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
         }
         return why === undefined ? { map, flagged } : { why, flagged };
       },
-      // The dependencies the review read are the ones that landed: bun's own resolver picked them, and bun.lock says which. The copy nested under the parent wins,
-      // else the hoisted one at the top; a dependency the lock does not list, or a lock that cannot be read, is "unknown", as in the npm lane.
+      // The dependencies the review read are the ones that landed: bun's own resolver picked them, and bun.lock says which. The copy nested under the parent wins
+      // whenever its key is there, else the hoisted one at the top; a dependency the lock does not list, a nested entry of a shape this reader does not know (never
+      // the hoisted copy in its place), or a lock that cannot be read, is "unknown", as in the npm lane. A version that matches has its bytes checked too, like the
+      // parent's: bun.lock's integrity must be the registry's for the version read, and an integrity unread on either side is no match.
       async nested(pkg, read) {
         if (!read.length) return [];
         const t = await tree();
         const lock = t && t !== "missing" ? await readLock(t.dir) : undefined;
-        const have = (n: string) => (lock === undefined ? undefined : lockVersion(lock, `${pkg}/${n}`, n) ?? lockVersion(lock, n, n));
-        return read.filter(([n, v]) => have(n) !== v).map(([n, v]) => `${n} ${have(n) ?? "unknown"}, read ${v}`);
+        const off: string[] = [];
+        for (const [n, v] of read) {
+          const e = lock === undefined ? undefined : lockEntry(lock, `${pkg}/${n}`, n) ?? lockEntry(lock, n, n);
+          if (!e || e === "unrecognised") off.push(`${n} unknown, read ${v}`);
+          else if (e.version !== v) off.push(`${n} ${e.version}, read ${v}`);
+          else {
+            const want = await registryIntegrity(n, v);
+            if (!e.integrity || e.integrity !== want) off.push(`${n} ${v} (bun.lock integrity ${e.integrity ?? "unread"}, the registry's ${want ?? "unread"}), read ${v}`);
+          }
+        }
+        return off;
       },
       install: (pkg, version) => exec([o.bun, "add", "-g", `--registry=${o.registry}`, `${pkg}@${version}`], { ...LOG_ONLY }),
       async installed(pkg) {
