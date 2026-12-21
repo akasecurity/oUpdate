@@ -119,7 +119,7 @@ export type HostCommand =
   | { mode: "owner-waiter"; config: string; host?: string }
   | { mode: "readiness"; config: string; host?: string }
   | { mode: "cruft"; config: string; host?: string }
-  | { mode: "sweep-read"; hosts: string[]; state: string; version: string }
+  | { mode: "sweep-read"; hosts: string[]; state?: string; version: string }
   | { mode: "skills-inventory"; dirs: string[]; host?: string; compare: string[] }
   | { mode: "plugin-inventory"; claude: string[]; codex: string[]; ownOwners: string[]; host?: string; compare: string[] }
   | { mode: "outcome"; config: string; host?: string; previous?: string }
@@ -174,7 +174,10 @@ export function parseHostCommand(argv: string[]): HostCommand {
   return { mode: "gatekeeper", action: modes[0] === "--gatekeeper-approve" ? "approve" : "revert", cask: cask!, config, ...(host ? { host } : {}) };
 }
 
-/** `host --sweep-read --hosts A,B --state DIR VERSION`: the tailscaleSweepRead reader (apply/tailscale-sweep-read.ts); the version is the last word, as the sweep appends it. */
+/**
+ * `host --sweep-read --hosts A,B[=DIR] [--state DIR] VERSION`: the tailscaleSweepRead reader (apply/tailscale-sweep-read.ts); the version is the last word, as the sweep
+ * appends it. A host given as `name=DIR` is read at its own state folder; --state is needed only for a bare name.
+ */
 function parseSweepRead(argv: string[]): Extract<HostCommand, { mode: "sweep-read" }> {
   let hosts: string | undefined;
   let state: string | undefined;
@@ -192,9 +195,10 @@ function parseSweepRead(argv: string[]): Extract<HostCommand, { mode: "sweep-rea
     else words.push(a);
   }
   if (hosts === undefined || !hosts) throw new Error("--sweep-read needs --hosts A,B");
-  if (state === undefined) throw new Error("--sweep-read needs --state DIR");
+  const list = hosts.split(",");
+  if (state === undefined && list.some((h) => !h.includes("="))) throw new Error("--sweep-read needs --state DIR (or name=DIR for every host in --hosts)");
   if (words.length !== 1) throw new Error("--sweep-read needs the version as one last word");
-  return { mode: "sweep-read", hosts: hosts.split(","), state, version: words[0]! };
+  return { mode: "sweep-read", hosts: list, ...(state !== undefined ? { state } : {}), version: words[0]! };
 }
 
 /**
