@@ -75,7 +75,14 @@ describe("formulaReview", () => {
     expect(v).toMatchObject({ rc: 1, calls: 0 });
     expect(v.reason).toStartWith("artifact kind changed source→unknown — manual review");
   });
-  test("C1 an installed prebuilt url is not a kind change, whatever the new artifact is (OUP-568 b)", async () => {
+  test("C1 an installed and a new url both of unknown kind: held, and the hold does not call it a kind change", async () => {
+    // Fails on: the hold text "artifact kind changed unknown→unknown" (formula.ts): nothing changed kind, the kind is unknown on both sides.
+    const v = await review({ oldUrl: UNKNOWN("1.0"), newUrl: UNKNOWN("1.1"), artifact: "unknown" });
+    expect(v).toMatchObject({ rc: 1, calls: 0 });
+    expect(v.reason).toStartWith("artifact kind unknown in the installed and the new formula — manual review (installed formula had ");
+    expect(v.reason).not.toContain("changed");
+  });
+  test("C1 an installed prebuilt url under a new prebuilt or unknown artifact is not a kind change (OUP-568 b; a new source archive is, OUP-633)", async () => {
     const v = await review({ oldUrl: PREBUILT("1.0"), newUrl: UNKNOWN("1.1"), artifact: "unknown" });
     expect(v.rc).toBe(0);
   });
@@ -102,6 +109,14 @@ describe("formulaReview", () => {
   test("C1 an installed source formula staying source is not a kind change (OUP-633 guard)", async () => {
     const v = await review({ oldUrl: SOURCE("1.0"), newUrl: SOURCE("1.1"), artifact: "source" });
     expect(v.rc).toBe(0);
+  });
+  test("the prompt for a source or unknown artifact does not say the source diff is reviewed elsewhere: that review is not in this version, and the update is held", async () => {
+    // Fails on: the source and unknown ARTIFACT_LINE texts (formula.ts) telling the reviewer the upstream source diff "is reviewed separately".
+    for (const f of [{ oldUrl: SOURCE("1.0"), newUrl: SOURCE("1.1"), artifact: "source" as const }, { oldUrl: PREBUILT("1.0"), newUrl: UNKNOWN("1.1"), artifact: "unknown" as const }]) {
+      const p = (await review(f)).prompts[0]!;
+      expect(p).not.toContain("reviewed separately");
+      expect(p).toContain("the upstream source diff is not part of this review, and the update is held until it is reviewed");
+    }
   });
   test("C1 the prompt calls a url move routine only on the same host and artifact kind", async () => {
     expect((await review()).prompts[0]).toContain("same host and the same artifact kind as before");

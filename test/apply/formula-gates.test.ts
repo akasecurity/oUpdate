@@ -136,6 +136,24 @@ describe("artifactKind", () => {
   }
 });
 
+describe("artifactKind: the release path is read from the url without its query and fragment", () => {
+  test.each([
+    ["https://example.org/tool-src.zip?ref=/releases/download/", "prebuilt"],
+    ["https://example.org/tool-src.zip#/releases/download/x", "prebuilt"],
+  ] as const)("%s → %s, as without the query", (url, want) => {
+    // Fails on: the "/releases/download/" test running on the whole url (formula-gates.ts): a query that names the release path turned a .zip into source,
+    // and a listed upstream tap would take its source path.
+    expect(artifactKind(url)).toBe(want);
+    expect(artifactKind(url)).toBe(artifactKind(url.split(/[?#]/)[0]!));
+  });
+  test("a url that is no release and no known shape stays unknown whatever its query names (a guard: it was unknown before the fix too)", () => {
+    expect(artifactKind("https://example.org/dl/tool.bin?x=/releases/download/tool-src.tar.gz")).toBe("unknown");
+  });
+  test("a real release asset with a query keeps its kind", () => {
+    expect(artifactKind("https://github.com/example/tool/releases/download/v1.1/tool-1.1-src.tar.gz?raw=1")).toBe("source");
+  });
+});
+
 describe("artifactKind: a name with both a source and a platform marker (OUP-568 a)", () => {
   const base = "https://github.com/example/tool/releases/download/v1.1/";
   test.each(["tool-src-darwin-arm64.tar.gz", "tool-sources-x86_64.tar.gz", "tool-source-macos.tar.gz", "tool-1.1-src-amd64.zip", "tool-src.dmg", "tool-source.pkg"])("%s is unknown, not source: it may be either", (name) => {
