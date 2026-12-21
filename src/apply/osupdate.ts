@@ -1,11 +1,11 @@
 // The OS-update step (OUP-523): reads the pending macOS update and, only under a go-ahead for this host, drains the host, installs the update without a
-// restart through the privileged helper (scripts/os-update, install row) and restarts with `fdesetup authrestart` through its authrestart row, nothing else.
+// restart through the privileged helper (scripts/os-update, install row) and the helper arms an authenticated restart and restarts through the update path (softwareupdate --restart), nothing else.
 // A marker and a result file are written before the restart (the session is cut by it); the next run reads the operating system version, the services and the
 // boot time and says what happened. Everything here is off by default (osUpdate.enabled=false) and a dry run only reads. A host without FileVault is
 // refused before anything is drained, and one exact install sudoers row per label is what the helper's install is allowed through.
 
 import { join } from "node:path";
-import { isStopping, onStop, type Exec } from "./exec.ts";
+import { isStopping, onStop, STOPPING_NOT_STARTED, type Exec } from "./exec.ts";
 
 export interface OsUpdateConfig {
   enabled: boolean;
@@ -149,7 +149,7 @@ const PASSWORD_WAIT_MS = 660_000;
 const PASSWORD_MAX_OUT = 1024;
 /** Why the password the command printed would be refused by the helper (empty, over 256 bytes, a NUL, CR or LF), or undefined when it is fine. Never says what it was. */
 function passwordShape(out: string): string | undefined {
-  if (out === "" || Buffer.byteLength(out) > 256 || /[\0\r\n]/.test(out)) return "the password command printed something the helper would refuse (empty, over 256 bytes, or a line break or NUL byte)";
+  if (out === "" || Buffer.byteLength(out) > 256 || /[\0-\x08\x0b\x0c\x0e-\x1f]|[\r\n]/.test(out)) return "the password command printed something the helper would refuse (empty, over 256 bytes, a line break or a control byte)";
   // The exec decodes the client's bytes as text: bytes that are not valid UTF-8 would come back altered (U+FFFD), so the helper would get a different password.
   if (out.includes("\uFFFD")) return "the password command printed bytes that are not valid UTF-8 (the exec would alter them)";
   return undefined;
@@ -163,7 +163,7 @@ export const LABEL_OK = /^[A-Za-z0-9][A-Za-z0-9 ._+-]{0,120}$/;
 /** A launchd label. */
 export const SERVICE_OK = /^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$/;
 
-/** The privileged helper (scripts/os-update, installed from `oupdate os-update-grant`): two rows only, `install <label>` and `authrestart`. */
+/** The privileged helper (scripts/os-update, installed from `oupdate os-update-grant`): one row only, `install <label>` (arms the authenticated restart, then installs and restarts). */
 export const OS_HELPER = "/usr/local/sbin/os-update";
 /** One line: the volume owner's account name, read by the helper (never an argument): the account whose password authenticates the install. */
 export const OS_OWNER = "/private/etc/os-update.owner";
@@ -244,12 +244,12 @@ const tailLines = (t: string) => shown(t.trim().split("\n").slice(-3).join(" / "
  * assumes: the version is read, the services are read, the boot time says whether the host restarted at all. The mark of the drain clears itself on a reboot;
  * the undrain here is the safety for a restart that returned 0 while the host stayed up, or a boot time that could not be read.
  */
-async function afterRestart(x: Exec, host: string, cfg: OsUpdateConfig, o: { io: OsUpdateIo; stateDir: string; now: Date }): Promise<{ line: string; log: string[]; failed: string[]; flagged: boolean } | undefined> {
+async function afterRestart(x: Exec, host: string, cfg: OsUpdateConfig, o: { io: OsUpdateIo; stateDir: string; now: Date }): Promise<{ line: string; log: string[]; failed: string[]; flagged: boolean; busy?: true } | undefined> {
   const mp = join(o.stateDir, PENDING_FILE);
   const raw = await o.io.read(mp);
   if (raw === undefined) return undefined;
   const log: string[] = [];
-  const out = (line: string, extra: { failed?: string[]; flagged?: boolean } = {}) => ({ line: shown(line, LINE_MAX), log, failed: extra.failed ?? [], flagged: extra.flagged ?? false });
+  const out = (line: string, extra: { failed?: string[]; flagged?: boolean; busy?: true } = {}) => ({ line: shown(line, LINE_MAX), log, failed: extra.failed ?? [], flagged: extra.flagged ?? false, ...(extra.busy ? { busy: true as const } : {}) });
   let m: Marker;
   try {
     m = JSON.parse(raw) as Marker;
@@ -281,7 +281,7 @@ async function afterRestart(x: Exec, host: string, cfg: OsUpdateConfig, o: { io:
       const bootNow = boot.rc === 0 ? boot.out.trim() : "";
       if (!m.restartIssued && (bootNow === "" || bootNow === m.bootBefore)) {
         // Installed and never restarted: the restart is still owed, with its Do, before the marker goes.
-        bits.push(`${label} installed, restart owed: run as an administrator: sudo fdesetup authrestart`);
+        bits.push(`${label} installed, restart owed: restart the host (an authenticated restart may still be armed)`);
       } else if (m.restartIssued && bootNow !== "" && bootNow === m.bootBefore) {
         failed.push("os:restart");
         bits.push("the restart did not happen (the host has not restarted since the install)");
@@ -306,11 +306,24 @@ async function afterRestart(x: Exec, host: string, cfg: OsUpdateConfig, o: { io:
   if (!m.restartIssued) {
     if (sameBoot || bootNow === "") {
       // The install is done and the restart is owed: said again until someone restarts.
-      return out(`${label} installed, restart owed: run as an administrator: sudo fdesetup authrestart`, { flagged: true });
+      return out(`${label} installed, restart owed: restart the host (an authenticated restart may still be armed)`, { flagged: true });
     }
   } else if (sameBoot) {
+    // The install may still be running (a stop or the timeout cut the call that started it, and root softwareupdate goes on): the host stays drained, the marker stays, nothing is read yet.
+    // pgrep answers 1 only for "no such process": any other answer (it did not run, timed out, an error) is read as running, the safe side for a host that may be restarted.
+    const running = await x(["pgrep", "-x", "softwareupdate"], { soft: true, timeoutMs: 20_000 }).catch(() => ({ rc: 255, out: "" }));
+    if (running.rc !== 1) return out(`${label}: install running or restart owed, host left drained (softwareupdate is still running or could not be checked; the next run reads the version after the boot check)`, { flagged: true, busy: true });
+    // An exit 0 with no restart and the version unchanged is an install that did not apply, not a restart that is owed.
+    const verSame = await x(["/usr/bin/sw_vers", "-productVersion"], { soft: true, timeoutMs: 20_000 }).catch(() => ({ rc: 1, out: "" }));
+    const vSame = verSame.rc === 0 ? verSame.out.trim() : "";
+    if (vSame !== "" && vSame === m.versionBefore && vSame !== m.version) {
+      await undrain();
+      await o.io.remove(mp);
+      await o.io.remove(join(o.stateDir, RESULT_FILE));
+      return out(`${label}: install did not apply (the host has not restarted and still reads ${shown(vSame, 20)}); an authenticated restart may still be armed: the next restart of the host, by anyone, is an unattended authenticated one`, { failed: ["os:not-applied", ...failed], flagged: true });
+    }
     await undrain();
-    return out(`${label}: restart did not happen (the host has not restarted since the install); the update is installed, the restart is owed: run as an administrator: sudo fdesetup authrestart`, { failed: ["os:restart", ...failed], flagged: true });
+    return out(`${label}: restart did not happen (the host has not restarted since the install); the update is installed, the restart is owed: restart the host (an authenticated restart may still be armed)`, { failed: ["os:restart", ...failed], flagged: true });
   } else if (bootNow === "") {
     // The boot time cannot be read: the drain mark may still be live.
     await undrain();
@@ -400,6 +413,8 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
     if (prior) for (const l of prior.log) log.push(l);
     if (prior) note(`os update: ${prior.line}`);
   }
+  // An install that may still be running as root: this run drains, installs, overwrites and undrains nothing.
+  if (prior?.busy) return done(prior.line, { flagged: true });
   const finish = (r: OsUpdateResult): OsUpdateResult => {
     if (!prior) return r;
     const failed = [...prior.failed, ...r.failed];
@@ -477,12 +492,11 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
   if (sup.rc !== 0 || sup.out.trim() !== "true") return refuse("this host does not support an authenticated restart");
   if ((await x(["test", "-x", OS_HELPER], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse(`the privileged helper is not installed at ${OS_HELPER} (oupdate os-update-grant)`);
   if ((await x(["test", "-f", OS_OWNER], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse(`the volume owner file ${OS_OWNER} is missing or not a regular file (oupdate os-update-grant)`);
-  // The helper is world-readable: an old one (before the owner's password) does not name --stdinpass and is refused before any password is released. Whether the installed copy is the pinned one is checked by the grant's own hash, which needs root.
-  if ((await x(["grep", "-qF", "--", "--stdinpass", OS_HELPER], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse(`the privileged helper at ${OS_HELPER} is an old one (it does not take the owner's password): install the grant again (oupdate os-update-grant)`);
+  // The helper is world-readable: an old one does not arm the authenticated restart through a plist (-inputplist; the one before it already took --stdinpass but installed with no restart) and is refused before any password is released. Whether the installed copy is the pinned one is checked by the grant's own hash, which needs root.
+  if ((await x(["grep", "-qF", "--", "-inputplist", OS_HELPER], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse(`the privileged helper at ${OS_HELPER} is an old one (it does not arm the authenticated restart before the install): install the grant again (oupdate os-update-grant)`);
   if ((await x(["test", "-x", cmd[0]!], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse("the drain command is not installed");
   if ((await x(["test", "-x", cfg.passwordCommand[0]!], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse("the password command is not installed");
   if ((await x(["sudo", "-n", "-l", OS_HELPER, "install", pick.label], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse("sudo does not allow the helper's install row for this label without a password");
-  if ((await x(["sudo", "-n", "-l", OS_HELPER, "authrestart"], { soft: true, timeoutMs: 20_000 })).rc !== 0) return refuse("sudo does not allow the helper's authrestart row without a password, so the restart cannot run unattended");
   const verNow = await x(["/usr/bin/sw_vers", "-productVersion"], { soft: true, timeoutMs: 20_000 });
   const bldNow = await x(["/usr/bin/sw_vers", "-buildVersion"], { soft: true, timeoutMs: 20_000 });
   const bootNow = await x(["sysctl", "-n", "kern.boottime"], { soft: true, timeoutMs: 20_000 });
@@ -504,8 +518,10 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
   const release = () => (released ??= x(drainArgv(cfg, host), { soft: true, force: true, timeoutMs: undrainMs(cfg) }).then((r) => (undrainedOk(cfg, r.rc, r.out) ? 0 : r.rc || 1), () => 1));
   const killed = (rc: number) => rc === 137 || rc === 143;
   let restartIssued = false;
+  // Set from just before the install call (the password is released and the helper may arm, install and restart the host as root): a stop then leaves the host drained and the marker in place.
+  let installInFlight = false;
   const offStop = onStop(async (lg) => {
-    if (restartIssued) return;
+    if (restartIssued || installInFlight) return;
     let rc = await release();
     if (killed(rc)) {
       released = undefined;
@@ -541,7 +557,7 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
       else {
         // The owner's password, asked for now (the card waits for a person for minutes): after the drain and the recheck, before anything is recorded. A card that is
         // refused, timed out or expired leaves the go-ahead unused: nothing was installed, so the same go-ahead can try again.
-        const asked = await x([...cfg.passwordCommand, "--why", `oUpdate installs ${label} on ${host}`], { soft: true, timeoutMs: PASSWORD_WAIT_MS, maxBytes: PASSWORD_MAX_OUT });
+        const asked = await x([...cfg.passwordCommand, "--why", `oUpdate installs ${label} on ${host}`], { soft: true, timeoutMs: PASSWORD_WAIT_MS, maxBytes: PASSWORD_MAX_OUT, fifo: true });
         const bad = asked.rc !== 0 || asked.timedOut || asked.truncated ? `the install password was not released (the password command ${asked.timedOut ? "timed out" : asked.truncated ? "printed too much" : asked.spawnFailed ? "did not start" : `exited ${asked.rc}`})` : passwordShape(asked.out);
         if (bad) {
           note(`os update: ${bad}`);
@@ -551,7 +567,14 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
           await io.write(usedPath!, JSON.stringify([...usedAgain, { label: pick.label, ref: go.ref }]));
           await io.write(markerPath, JSON.stringify(marker));
           const secret = asked.out;
+          // The install arms the authenticated restart and then restarts the host through the update path (softwareupdate --restart): this process is cut by that restart,
+          // so everything the next run reads is on disk before the call. A call that fails takes the install and restart marks back below.
+          marker.installed = true;
+          marker.restartIssued = true;
+          await io.write(markerPath, JSON.stringify(marker));
+          installInFlight = true;
           const inst = await x(["sudo", "-n", OS_HELPER, "install", pick.label], { soft: true, timeoutMs: 2 * 3600 * 1000, stdin: `${secret}\n` });
+          installInFlight = false;
           // Whatever the helper printed is shown with the password blanked, whatever it was.
           // A password under 8 bytes, or one that occurs more than once in the text, would show itself by the marks: that text is withheld whole.
           const clean = (t: string) => {
@@ -561,34 +584,55 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
           };
           const result = { label: pick.label, install: { rc: inst.rc, tail: tailLines(clean(`${inst.out}\n${inst.err}`)) }, at: now().toISOString() };
         const instText = `${inst.out}\n${inst.err}`;
-        // Fail closed: an install text that says authentication failed is a failure even when the exit code is 0.
-        const authFailed = /authenticat/i.test(instText) && /failed|incorrect|invalid|not authorized/i.test(instText);
-        if (inst.rc !== 0 || authFailed) {
+        // The helper's own status lines ("the authenticated restart is armed / could not be armed") are not softwareupdate's text: they are cut out wherever they sit in the line.
+        const swText = instText.replace(/os-update: the authenticated restart[^\n]*/g, "");
+        // softwareupdate ran only if the helper said the restart was armed: fdesetup's own errors (before that) are never read as the password being refused.
+        const swRan = /os-update: the authenticated restart is armed/.test(instText);
+        // The restart is part of this call now: an exit 0 is an install whose restart is under way whatever its text says (a text match is a note, never a failure).
+        const authFailed = swRan && /authenticat/i.test(swText) && /failed|incorrect|invalid|not authorized/i.test(swText);
+        // The call ended because the restart began (or the run is being stopped) after the arm: the update is under way, so the marker and the drain stay for the next run to read.
+        // Safe side: after the arm, a stop, a kill or the 2 h timeout leaves the marker and the drain (root softwareupdate may still restart the host); a stop at any point of the call does too (the arm line may not have been read yet).
+        // A stop that came before the call: the helper never started (nothing armed, nothing installed).
+        const notStarted = inst.rc === 143 && inst.err === STOPPING_NOT_STARTED;
+        const restartRace = !notStarted && inst.rc !== 0 && (isStopping() || (swRan && (killed(inst.rc) || inst.timedOut === true)));
+        if (notStarted) {
           await io.remove(markerPath);
           await io.write(join(stateDir, RESULT_FILE), JSON.stringify(result));
-          note(`os update: the install of ${label} ${inst.rc !== 0 ? `exited ${inst.rc}` : "exited 0 but reported an authentication failure"}: ${result.install.tail}`);
-          if (/authenticat/i.test(instText)) note("os update: the install did not start: softwareupdate did not accept the password (the stored password is wrong or the account is not the volume owner); not tried again");
+          note(`os update: the install of ${label} was not started: oupdate was being stopped; nothing armed, nothing installed`);
           note("os update: the go-ahead is used: a new go-ahead is needed to try again");
-          res = done(`${label} FAILED to install (rc ${inst.rc}${inst.rc === 0 ? ", authentication failure reported" : ""}); ${host} undrained`, { failed: ["os:install"], flagged: true });
-        } else {
-          // Everything the next run reads is on disk before the restart: the session that runs it is cut.
-          marker.installed = true;
-          marker.restartIssued = true;
+          res = done(`${label} not installed (a stop came before the install call)`, { failed: ["os:install"], flagged: true });
+        } else if (!swRan && inst.rc === 0) {
+          // Exit 0 without the armed line is not this helper (an old one installs with no restart): nothing restarts, so the marker goes and the host is undrained.
+          await io.remove(markerPath);
           await io.write(join(stateDir, RESULT_FILE), JSON.stringify(result));
-          await io.write(markerPath, JSON.stringify(marker));
-          // Set only once the call returned 0: a stop while it is in flight still releases the mark (a restart that did start ends the process anyway).
-          const rs = await x(["sudo", "-n", OS_HELPER, "authrestart"], { soft: true, timeoutMs: 120_000 });
-          if (rs.rc === 0) {
-            restartIssued = true;
-            keep.restart = true;
-            note(`os update: ${label} installed, the authenticated restart was issued`);
-            res = done(`${label} installed, restart issued on ${host}; the next run reports the result`);
-          } else {
-            marker.restartIssued = false;
-            await io.write(markerPath, JSON.stringify(marker));
-            note(`os update: the restart exited ${rs.rc}: ${tailLines(clean(`${rs.out}\n${rs.err}`))}`);
-            res = done(`${label} installed, restart owed: run as an administrator: sudo fdesetup authrestart`, { flagged: true });
-          }
+          note(`os update: the install call of ${label} exited 0 but the helper did not say that the authenticated restart was armed: an old helper (install the grant again, oupdate os-update-grant); no restart was issued: ${result.install.tail}`);
+          note("os update: the go-ahead is used: a new go-ahead is needed to try again");
+          res = done(`${label} FAILED: the install call exited 0 with no armed restart; nothing restarted, ${host} undrained`, { failed: ["os:install"], flagged: true });
+        } else if (restartRace) {
+          await io.write(join(stateDir, RESULT_FILE), JSON.stringify(result));
+          restartIssued = true;
+          keep.restart = true;
+          note(`os update: the install call of ${label} ended with ${inst.rc}${inst.timedOut ? " (timed out)" : ""}${isStopping() ? " (a stop)" : ""}: softwareupdate may still be running or restarting the host as root; the marker and the drain stay, the next run reads the version after the boot check`);
+          res = done(`${label} install running or restart owed, host left drained (the call ended with rc ${inst.rc}); the next run reports the result`, { flagged: true });
+        } else if (inst.rc !== 0) {
+          await io.remove(markerPath);
+          await io.write(join(stateDir, RESULT_FILE), JSON.stringify(result));
+          note(`os update: the install of ${label} exited ${inst.rc}: ${result.install.tail}`);
+          if (swRan && /authenticat/i.test(swText)) note("os update: the install did not start: softwareupdate did not accept the password (the stored password is wrong or the account is not the volume owner); not tried again");
+          // The arm comes first in the helper: its failure installs nothing; a later failure leaves the arm set, and fdesetup's -delayminutes -1 arm is used by the next restart of the host.
+          if (/could not be armed/.test(instText)) note("os update: the authenticated restart was not armed and nothing was installed");
+          else if (/the authenticated restart is armed/.test(instText)) note("os update: the authenticated restart stays armed: the next restart of the host, by anyone, is an unattended authenticated one (man fdesetup: -delayminutes -1)");
+          else note("os update: the helper did not say that the authenticated restart was armed: it stopped before the arm (nothing installed) or the call did not answer; check the host for an armed restart before restarting it")
+          note("os update: the go-ahead is used: a new go-ahead is needed to try again");
+          res = done(`${label} FAILED to install (rc ${inst.rc}); ${host} undrained`, { failed: ["os:install"], flagged: true });
+        } else {
+          // Returned 0 with the host still up: the restart is the update path's and is under way.
+          await io.write(join(stateDir, RESULT_FILE), JSON.stringify(result));
+          restartIssued = true;
+          keep.restart = true;
+          note(`os update: ${label} installed, the authenticated restart was issued by the update (the host is down about 20 to 40 minutes)`);
+          if (authFailed) note("os update: softwareupdate's text mentions a failed authentication but it exited 0: the restart is under way, the next run checks the version");
+          res = done(`${label} installed, restart issued on ${host}; the next run reports the result`);
         }
         }
       }

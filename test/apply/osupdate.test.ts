@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { OS_HELPER, OS_OWNER, OS_UPDATE_DEFAULTS, goAheadFor, osUpdateStep, parsePendingOs, runningJobs, shown, type GoAhead, type OsUpdateConfig, type OsUpdateIo } from "../../src/apply/osupdate.ts";
-import { killLive, liveGroups, realExec, resetStopping, runStopTasks, type Exec } from "../../src/apply/exec.ts";
+import { killLive, liveGroups, realExec, resetStopping, runStopTasks, STOPPING_NOT_STARTED, type Exec } from "../../src/apply/exec.ts";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -40,6 +40,7 @@ function mem(ev: string[] = [], files: Record<string, string> = {}): OsUpdateIo 
   };
 }
 /** The answers every non-drain command gets in a hand-written exec: the listing, the version, FileVault on and the helper allowed. */
+const HELPER_ARMED = "os-update: the authenticated restart is armed (next restart of this host)\n";
 const pre = (argv: string[]): { rc: number; out: string; err: string } | undefined => {
   const k = argv.join(" ");
   if (k.startsWith("/usr/sbin/softwareupdate")) return { rc: 0, out: LISTING, err: "" };
@@ -47,6 +48,7 @@ const pre = (argv: string[]): { rc: number; out: string; err: string } | undefin
   if (k.startsWith("fdesetup supportsauthrestart")) return { rc: 0, out: "true\n", err: "" };
   if (k.startsWith("sysctl")) return { rc: 0, out: "{ sec = 100 }\n", err: "" };
   if (k.startsWith("/usr/bin/sw_vers")) return { rc: 0, out: "27.2\n", err: "" };
+  if (k.startsWith(`sudo -n ${OS_HELPER} install `)) return { rc: 0, out: HELPER_ARMED, err: "" };
   if (k.startsWith("test -x") || k.startsWith("test -f") || k.startsWith("grep -qF") || k.startsWith("sudo -n")) return { rc: 0, out: "", err: "" };
   if (k.startsWith(PWCMD)) return { rc: 0, out: CANARY, err: "" };
   return undefined;
@@ -70,7 +72,8 @@ function fake(a: Record<string, { rc?: number; out?: string; err?: string; timed
     ev.push(`run ${k}`);
     if (opts?.force) forced.push(k);
     const key = Object.keys(a).filter((p) => k.startsWith(p)).sort((m, n) => n.length - m.length)[0];
-    const r = key ? a[key]! : {};
+    // The helper's install, unless a row says otherwise, arms the restart and exits 0 (the real helper prints the armed line first).
+    const r = key ? a[key]! : k.startsWith(`sudo -n ${OS_HELPER} install `) ? { out: HELPER_ARMED } : {};
     return { rc: r.rc ?? 0, out: r.out ?? "", err: r.err ?? "", ...(r.timedOut ? { timedOut: true } : {}) };
   };
   return { x, calls, forced, seen };
@@ -380,27 +383,27 @@ describe("osUpdateStep", () => {
     const r = await run({ ...BASE, ...NOINST });
     expect(r.forced).toEqual(["/opt/example/drain host undrain hosta"]);
   });
-  test("the only restart the step ever asks for is the helper's authrestart row: no reboot, shutdown, --restart or direct softwareupdate -i", async () => {
-    // Fails on: any other restart or install argv added to the step (osupdate.ts): the argv list of every path names it.
-    const HELPER_AUTH = `sudo -n ${OS_HELPER} authrestart`;
+  test("the only privileged call the step ever makes is the helper's install row (its restart is the update's): no authrestart, reboot, shutdown, --restart or direct softwareupdate -i", async () => {
+    // Fails on: any other restart or install argv added to the step (osupdate.ts), the helper's old authrestart row called again, or an install before the drain: the argv list of every path names it.
+    const HELPER_INSTALL = `sudo -n ${OS_HELPER} install `;
     const all = [
       await run(BASE),
       await run({ ...BASE, "/opt/example/drain host drain": { rc: 1, out: BUSY } }),
       await run(BASE, CFG, { dryRun: true, platform: "darwin" }),
       await run({ ...BASE, ...NOINST }),
-      await run({ ...BASE, [HELPER_AUTH]: { rc: 1 } }),
+      await run({ ...BASE, [HELPER_INSTALL.trim()]: { rc: 1, out: "os-update: the authenticated restart could not be armed (fdesetup exited 1): nothing installed\n" } }),
       await run({ ...BASE, "fdesetup supportsauthrestart": { out: "false\n" } }),
       await run({ ...BASE, "/opt/example/drain host drain": { rc: 2 } }),
     ];
     const seen = all.flatMap((r) => r.calls);
-    expect(seen).toContain(HELPER_AUTH);
+    expect(seen.some((c) => c.startsWith(HELPER_INSTALL))).toBe(true);
     for (const c of seen) {
       expect(/reboot|shutdown|--restart|softwareupdate -i|softwareupdate --install|\bshutdown -r|fdesetup authrestart|credreq/.test(c)).toBe(false);
-      if (/authrestart/.test(c)) expect([HELPER_AUTH, `sudo -n -l ${OS_HELPER} authrestart`, "fdesetup supportsauthrestart"]).toContain(c);
-      if (/^sudo /.test(c)) expect(c.startsWith(`sudo -n ${OS_HELPER} install `) || c === HELPER_AUTH || c.startsWith(`sudo -n -l ${OS_HELPER} `)).toBe(true);
+      if (/authrestart/.test(c)) expect(c).toBe("fdesetup supportsauthrestart");
+      if (/^sudo /.test(c)) expect(c.startsWith(HELPER_INSTALL) || c.startsWith(`sudo -n -l ${OS_HELPER} install `)).toBe(true);
     }
-    // the restart is only ever issued after a drain, on the one path that installed
-    for (const r of all) if (r.calls.includes(HELPER_AUTH)) expect(r.calls.some((c) => c.startsWith("/opt/example/drain host drain"))).toBe(true);
+    // the install (which restarts the host) only ever runs after a drain
+    for (const r of all) if (r.calls.some((c) => c.startsWith(HELPER_INSTALL))) expect(r.calls.some((c) => c.startsWith("/opt/example/drain host drain"))).toBe(true);
   });
 });
 
@@ -536,6 +539,7 @@ describe("apply.osUpdate config", () => {
 });
 
 // The install and the restart (OUP-523): one row group per step of the install.
+// The helper's old authrestart row (OUP-650 removed it: the install row arms and restarts): no run may call it.
 const AUTH = `sudo -n ${OS_HELPER} authrestart`;
 const INSTALL = `sudo -n ${OS_HELPER} install macOS Example 27.2.1-24Z99`;
 const CLIENT = `${PWCMD} --stdout --why oUpdate installs macOS Example 27.2.1-24Z99 on hosta`;
@@ -622,10 +626,9 @@ describe("osUpdateStep: the checks before the drain", () => {
     ["authrestart unsupported", { "fdesetup supportsauthrestart": { out: "false\n" } }, "does not support an authenticated restart"],
     ["the helper missing", { [`test -x ${OS_HELPER}`]: { rc: 1 } }, "privileged helper is not installed"],
     ["the owner file missing", { [`test -f ${OS_OWNER}`]: { rc: 1 } }, "volume owner file"],
-    ["an old helper that does not take the owner's password", { [`grep -qF -- --stdinpass ${OS_HELPER}`]: { rc: 1 } }, "is an old one"],
+    ["an old helper that does not arm the restart before the install (it may still take --stdinpass)", { [`grep -qF -- -inputplist ${OS_HELPER}`]: { rc: 1 } }, "is an old one"],
     ["the drain command missing", { "test -x /opt/example/drain": { rc: 1 } }, "the drain command is not installed"],
     ["sudo refusing the install row", { [`sudo -n -l ${OS_HELPER} install`]: { rc: 1 } }, "install row"],
-    ["sudo refusing the authrestart row", { [`sudo -n -l ${OS_HELPER} authrestart`]: { rc: 1 } }, "cannot run unattended"],
     ["the version unreadable", { "/usr/bin/sw_vers -buildVersion": { rc: 0 }, "/usr/bin/sw_vers": { rc: 1 } }, "could not be read"],
   ] as [string, Record<string, { rc?: number; out?: string }>, string][])("%s: stops before the drain, names the check, nothing was drained", async (_n, a, why) => {
     // Fails on: the matching check in the pre-flight of osUpdateStep (osupdate.ts): the host was drained for an update it could not finish.
@@ -635,6 +638,13 @@ describe("osUpdateStep: the checks before the drain", () => {
     expect(r.calls.some((c) => c.startsWith("/opt/example/drain host drain"))).toBe(false);
     expect(r.calls.some((c) => c.startsWith(`sudo -n ${OS_HELPER}`))).toBe(false);
     expect(r.io.files.size).toBe(0);
+  });
+  test("sudo is asked about the install row only: no `sudo -n -l` of an authrestart row, and a refusal of one would not matter", async () => {
+    // Fails on: an authrestart pre-flight check put back in osUpdateRun (osupdate.ts): the grant has no such row (OUP-650), so the check would refuse every host.
+    const r = await run({ ...BASE, [`sudo -n -l ${OS_HELPER} authrestart`]: { rc: 1 } });
+    expect(r.calls.filter((c) => c.startsWith("sudo -n -l "))).toEqual([`sudo -n -l ${OS_HELPER} install macOS Example 27.2.1-24Z99`]);
+    expect(r.calls.some((c) => /authrestart/.test(c) && c.startsWith("sudo"))).toBe(false);
+    expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 installed, restart issued on hosta; the next run reports the result");
   });
   test("services that cannot be read stop before the drain; none configured is said, not checked", async () => {
     // Fails on: the before-list read (osupdate.ts): an unreadable service list was taken as an empty one.
@@ -647,8 +657,8 @@ describe("osUpdateStep: the checks before the drain", () => {
 });
 
 describe("osUpdateStep: drain, install, restart", () => {
-  test("the whole path: drain, then the marker and the result, then the install, then the restart, and no undrain after it", async () => {
-    // Fails on: the order in osUpdateStep (osupdate.ts): a restart issued before its marker and result were on disk, the install before the drain, or an undrain after the restart.
+  test("the whole path: drain, then the marker, then the install (which restarts the host), then the result, no restart call and no undrain after it", async () => {
+    // Fails on: the order in osUpdateStep (osupdate.ts): the install (the call that restarts) issued before its marker was on disk, the install before the drain, a second restart call, or an undrain after the install.
     const r = await run({ ...BASE, launchctl: { out: LAUNCH(["com.example.svc"]) } }, { ...CFG, services: ["com.example.svc", "com.example.idle"] });
     expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 installed, restart issued on hosta; the next run reports the result");
     const ev = r.ev.filter((e) => !/^run (fdesetup|test|grep|sudo -n -l|sysctl|\/usr\/bin\/sw_vers|\/usr\/sbin\/softwareupdate|launchctl)/.test(e));
@@ -657,25 +667,42 @@ describe("osUpdateStep: drain, install, restart", () => {
       `run ${CLIENT}`,
       "write os-update-go-used.json",
       "write os-update-pending.json",
+      "write os-update-pending.json",
       `run ${INSTALL}`,
       "write os-update-result.json",
-      "write os-update-pending.json",
-      `run ${AUTH}`,
     ]);
+    expect(r.calls.some((c) => c.split(" ").at(-1) === "authrestart")).toBe(false);
     const m = JSON.parse(r.io.files.get(PENDING)!);
     expect(m).toMatchObject({ label: "macOS Example 27.2.1-24Z99", version: "27.2.1", versionBefore: "27.2", ref: "ref-1", installed: true, restartIssued: true, servicesBefore: ["com.example.svc"] });
     expect(JSON.parse(r.io.files.get(RESULT)!).install.rc).toBe(0);
     expect(r.res?.failed).toEqual([]);
     expect(r.calls).not.toContain(UNDRAIN);
   });
-  test("the marker and the result are on disk before the restart argv, in every run that issues it", async () => {
-    // Fails on: writing the marker after the restart (osupdate.ts): the session that runs the helper is cut by the restart and the next run knew nothing.
+  test("the marker, saying installed and restart issued, is on disk before the install call (the call the restart cuts)", async () => {
+    // Fails on: setting installed/restartIssued after the install call (osupdate.ts): the session that runs the helper is cut by the update's restart and the next run read an unfinished install.
+    const ev: string[] = [];
+    const io = mem(ev);
+    const f = fake(BASE, ev);
+    let atInstall: string | undefined;
+    const x: Exec = async (argv, o) => {
+      if (argv.join(" ") === INSTALL) atInstall = io.files.get(PENDING);
+      return f.x(argv, o);
+    };
+    const res = await osUpdateStep(x, "hosta", CFG, opts(io));
+    expect(res?.line).toContain("restart issued");
+    expect(atInstall).toBeDefined();
+    expect(JSON.parse(atInstall!)).toMatchObject({ label: "macOS Example 27.2.1-24Z99", installed: true, restartIssued: true });
+    expect(JSON.parse(io.files.get(PENDING)!)).toMatchObject({ installed: true, restartIssued: true });
+  });
+  test("an install that exits 0: no call ends in authrestart, and the calls run drain, password command, install", async () => {
+    // Fails on: a restart call put back after the install in osUpdateRun (osupdate.ts), or the password asked for before the drain or after the install.
     const r = await run(BASE);
-    const at = r.ev.indexOf(`run ${AUTH}`);
-    expect(at).toBeGreaterThan(0);
-    expect(r.ev.slice(0, at)).toContain("write os-update-pending.json");
-    expect(r.ev.slice(0, at)).toContain("write os-update-result.json");
-    expect(JSON.parse(r.io.files.get(PENDING)!).restartIssued).toBe(true);
+    expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 installed, restart issued on hosta; the next run reports the result");
+    expect(r.calls.filter((c) => c.split(" ").at(-1) === "authrestart")).toEqual([]);
+    const order = r.calls.filter((c) => c.startsWith("/opt/example/drain host drain") || c.startsWith(PWCMD) || c.startsWith(`sudo -n ${OS_HELPER}`));
+    expect(order).toEqual(["/opt/example/drain host drain hosta --timeout 600", CLIENT, INSTALL]);
+    expect(r.calls.at(-1)).toBe(INSTALL);
+    expect(r.res?.log.join("\n")).toContain("os update: macOS Example 27.2.1-24Z99 installed, the authenticated restart was issued by the update (the host is down about 20 to 40 minutes)");
   });
   test("busy (exit 1), exit 0 without DRAINED, a failed drain and no answer: no install, no restart, the mark released", async () => {
     // Fails on: the DRAINED test (osupdate.ts): an install after a drain that did not finish.
@@ -696,17 +723,106 @@ describe("osUpdateStep: drain, install, restart", () => {
     expect(r.io.files.has(PENDING)).toBe(false);
     expect(JSON.parse(r.io.files.get(RESULT)!).install).toMatchObject({ rc: 3 });
   });
-  test("the restart cannot run: no other way is tried, undrain, the install is kept as owed, the exact command is the Do", async () => {
-    // Fails on: the restart rc branch (osupdate.ts): a fallback restart, a lost marker, or an unreleased mark.
-    const r = await run({ ...BASE, [AUTH]: { rc: 1, out: "no credential\n" } });
-    expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 installed, restart owed: run as an administrator: sudo fdesetup authrestart");
+  test("the install fails after the arm: the marker written before the call is removed, undrain, the note says the authenticated restart stays armed, no restart call", async () => {
+    // Fails on: the install failure branch (osupdate.ts): the pre-call marker (installed, restart issued) kept for an install that failed, a fallback restart, an unreleased mark, or the armed restart left unsaid.
+    const r = await run({ ...BASE, [INSTALL]: { rc: 1, out: "os-update: the authenticated restart is armed (next restart of this host)\nInstall failed: not enough free space\n" } });
+    expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 FAILED to install (rc 1); hosta undrained");
+    expect(r.res?.failed).toEqual(["os:install"]);
     expect(r.res?.flagged).toBe(true);
-    expect(r.calls.filter((c) => /authrestart/.test(c) && !/-l|supports/.test(c))).toEqual([AUTH]);
+    expect(r.calls.filter((c) => /authrestart/.test(c) && c !== "fdesetup supportsauthrestart")).toEqual([]);
     expect(r.calls).toContain(UNDRAIN);
-    expect(JSON.parse(r.io.files.get(PENDING)!)).toMatchObject({ installed: true, restartIssued: false });
+    expect(r.io.files.has(PENDING)).toBe(false);
+    const log = r.res?.log.join("\n") ?? "";
+    expect(log).toContain("os update: the authenticated restart stays armed: the next restart of the host, by anyone, is an unattended authenticated one (man fdesetup: -delayminutes -1)");
+    expect(log).not.toContain("was not armed");
   });
-  test("a stop while the install runs releases the mark once, forced, and the killed install leaves no marker", async () => {
-    // Fails on: onStop in osUpdateStep (osupdate.ts): a stopped run left the host drained.
+  test("the install call ending non-zero after the arm because the restart began or the run is stopping: the marker and the drain stay; without the arm line it is a plain failure", async () => {
+    // Fails on: restartRace in the install result check (osupdate.ts): the restart's own shutdown read as a failed install, the marker deleted and the host undrained as it goes down.
+    const ARMED = "os-update: the authenticated restart is armed (next restart of this host)\n";
+    for (const rc of [143, 137]) {
+      const r = await run({ ...BASE, [INSTALL]: { rc, out: ARMED } });
+      expect(r.res?.failed ?? []).toEqual([]);
+      expect(r.res?.flagged).toBe(true);
+      expect(r.res?.line).toContain("install running or restart owed, host left drained");
+      expect(JSON.parse(r.io.files.get(PENDING)!)).toMatchObject({ installed: true, restartIssued: true });
+      expect(r.calls).not.toContain(UNDRAIN);
+    }
+    // The 2 h timeout after the arm: the root softwareupdate may survive the kill, so the host stays drained and the marker stays.
+    const to = await run({ ...BASE, [INSTALL]: { rc: 124, timedOut: true, out: ARMED } });
+    expect(to.res?.failed ?? []).toEqual([]);
+    expect(to.res?.line).toContain("install running or restart owed, host left drained");
+    expect(JSON.parse(to.io.files.get(PENDING)!)).toMatchObject({ installed: true, restartIssued: true });
+    expect(to.calls).not.toContain(UNDRAIN);
+    // A timeout before the arm line was read is an ordinary failure.
+    const toPlain = await run({ ...BASE, [INSTALL]: { rc: 124, timedOut: true, out: "" } });
+    expect(toPlain.res?.failed).toEqual(["os:install"]);
+    const plain = await run({ ...BASE, [INSTALL]: { rc: 143, out: "" } });
+    expect(plain.res?.failed).toEqual(["os:install"]);
+    expect(plain.io.files.has(PENDING)).toBe(false);
+    expect(plain.calls).toContain(UNDRAIN);
+    const other = await run({ ...BASE, [INSTALL]: { rc: 1, out: ARMED + "Install failed\n" } });
+    expect(other.res?.failed).toEqual(["os:install"]);
+    expect(other.io.files.has(PENDING)).toBe(false);
+  });
+  test("an install call that exits 0 without the armed line (an old helper installs with no restart) is a failure: marker removed, undrain, not 'restart issued'", async () => {
+    // Fails on: the exit-0 branch in osUpdateRun (osupdate.ts) taking any exit 0 as an install whose restart is under way: the host stayed drained with no restart coming.
+    for (const out of ["", "Installing macOS Example\nDone\n"]) {
+      const r = await run({ ...BASE, [INSTALL]: { rc: 0, out } });
+      expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 FAILED: the install call exited 0 with no armed restart; nothing restarted, hosta undrained");
+      expect(r.res?.failed).toEqual(["os:install"]);
+      expect(r.res?.flagged).toBe(true);
+      expect(r.io.files.has(PENDING)).toBe(false);
+      expect(r.calls).toContain(UNDRAIN);
+      expect(r.res?.log.join("\n") ?? "").toContain("an old helper (install the grant again, oupdate os-update-grant)");
+    }
+  });
+  test("a stop that came before the install call (the exec refused to start it) is 'not started', not an install under way", async () => {
+    // Fails on: notStarted in osUpdateRun (osupdate.ts): the refusal (rc 143, STOPPING_NOT_STARTED) read by restartRace as an install running, the marker kept and the host reported left drained.
+    const r = await run({ ...BASE, [INSTALL]: { rc: 143, err: STOPPING_NOT_STARTED } });
+    expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 not installed (a stop came before the install call)");
+    expect(r.res?.failed).toEqual(["os:install"]);
+    expect(r.io.files.has(PENDING)).toBe(false);
+    expect(r.res?.log.join("\n") ?? "").toContain("was not started: oupdate was being stopped");
+  });
+  test("the helper's own armed lines are not softwareupdate's text: a failure without an authentication message does not blame the password, and an exit 0 whose text says failed or invalid is still a success", async () => {
+    // Fails on: swText in the install result check (osupdate.ts): "authenticated restart is armed" read as an authentication failure.
+    const failed = await run({ ...BASE, [INSTALL]: { rc: 1, out: "os-update: the authenticated restart is armed (next restart of this host)\nInstall failed: not enough free space\n" } });
+    const flog = failed.res?.log.join("\n") ?? "";
+    expect(flog).not.toContain("did not accept the password");
+    expect(flog).toContain("stays armed");
+    const ok = await run({ ...BASE, [INSTALL]: { rc: 0, out: "os-update: the authenticated restart is armed (next restart of this host)\nSome files failed an optional check; invalid cache ignored\n" } });
+    expect(ok.res?.line).toBe("macOS Example 27.2.1-24Z99 installed, restart issued on hosta; the next run reports the result");
+    expect(ok.io.files.has(PENDING)).toBe(true);
+    // fdesetup's own error (the arm failed, softwareupdate never ran) is never read as the password being refused.
+    const fde = await run({ ...BASE, [INSTALL]: { rc: 1, out: "Error: authentication failed for the owner\nos-update: the authenticated restart could not be armed (fdesetup exited 1): nothing installed\n" } });
+    expect(fde.res?.log.join("\n") ?? "").not.toContain("did not accept the password");
+    const bad = await run({ ...BASE, [INSTALL]: { rc: 1, out: "os-update: the authenticated restart is armed (next restart of this host)\nAuthentication failed\n" } });
+    expect(bad.res?.log.join("\n") ?? "").toContain("did not accept the password");
+  });
+  test("a failed install says whether the restart was armed: 'could not be armed' in the helper text is not armed and nothing installed, any other failure stays armed", async () => {
+    // Fails on: the could-not-be-armed test in osUpdateRun (osupdate.ts): an arm failure reported as a live armed restart, or a failure after the arm reported as nothing armed.
+    const notArmed = await run({ ...BASE, [INSTALL]: { rc: 1, err: "os-update: the authenticated restart could not be armed (fdesetup exited 1): nothing installed\n" } });
+    const nlog = notArmed.res?.log.join("\n") ?? "";
+    expect(notArmed.res?.failed).toEqual(["os:install"]);
+    expect(nlog).toContain("os update: the authenticated restart was not armed and nothing was installed");
+    expect(nlog).not.toContain("stays armed");
+    expect(notArmed.io.files.has(PENDING)).toBe(false);
+    expect(notArmed.calls).toContain(UNDRAIN);
+    const armed = await run({ ...BASE, [INSTALL]: { rc: 3, out: "os-update: the authenticated restart is armed (next restart of this host)\nboom\n" } });
+    const alog = armed.res?.log.join("\n") ?? "";
+    expect(armed.res?.failed).toEqual(["os:install"]);
+    expect(alog).toContain("os update: the authenticated restart stays armed: the next restart of the host, by anyone, is an unattended authenticated one (man fdesetup: -delayminutes -1)");
+    expect(alog).not.toContain("was not armed");
+    expect(armed.io.files.has(PENDING)).toBe(false);
+    // The helper never said it armed (it refused earlier, or sudo refused): no claim either way, and the operator is told to look.
+    const unknown = await run({ ...BASE, [INSTALL]: { rc: 2, err: "os-update: label not in the allow-list\n" } });
+    const ulog = unknown.res?.log.join("\n") ?? "";
+    expect(ulog).toContain("os update: the helper did not say that the authenticated restart was armed");
+    expect(ulog).not.toContain("stays armed");
+    expect(ulog).not.toContain("was not armed");
+  });
+  test("a stop while the install runs leaves the host drained (no forced undrain from the stop task)", async () => {
+    // Fails on: installInFlight in the onStop task (osupdate.ts): a stop while the root helper runs undrained a host that may be restarted under its jobs.
     resetStopping();
     const calls: string[] = [];
     const forced: string[] = [];
@@ -724,13 +840,16 @@ describe("osUpdateStep: drain, install, restart", () => {
     const io = mem();
     const p = osUpdateStep(x, "hosta", CFG, opts(io));
     while (!calls.includes(INSTALL)) await new Promise((r) => setTimeout(r, 1));
+    // The production stop order: killLive sets the stopping flag, then the stop tasks run.
+    await killLive(0);
     await runStopTasks();
-    expect(forced).toEqual([UNDRAIN]);
+    // The helper may be arming, installing and restarting the host as root: a stop while it runs leaves the host drained.
+    expect(forced).toEqual([]);
     free({ rc: 143, out: "", err: "" });
     await p;
     expect(calls).not.toContain(AUTH);
-    expect(calls.filter((c) => c === UNDRAIN)).toHaveLength(1);
-    expect(io.files.has(PENDING)).toBe(false);
+    expect(calls.filter((c) => c === UNDRAIN)).toHaveLength(0);
+    expect(JSON.parse(io.files.get(PENDING)!)).toMatchObject({ installed: true, restartIssued: true });
     resetStopping();
   });
   test("a drain that throws releases the mark and writes nothing", async () => {
@@ -788,10 +907,44 @@ describe("osUpdateStep: the next run after a restart", () => {
   });
   test("the same boot time after a restart that returned 0: restart did not happen, undrain, the marker kept", async () => {
     // Fails on: the boot time compare in afterRestart (osupdate.ts): a restart that never happened read as a version problem, and the drain mark stayed.
-    const r = await after({ sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" } });
+    const r = await after({ sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" }, "pgrep -x softwareupdate": { rc: 1 }, "/usr/bin/sw_vers -productVersion": { out: "27.2.1\n" } });
     expect(r.res?.line).toContain("restart did not happen");
     expect(r.res?.failed).toEqual(["os:restart"]);
     expect(r.calls).toContain(UNDRAIN);
+    expect(r.io.files.has(PENDING)).toBe(true);
+  });
+  test("the same boot, softwareupdate still running: install running or restart owed, host left drained, marker kept, nothing read or undrained", async () => {
+    // Fails on: the pgrep check in afterRestart (osupdate.ts): a running install read as a failed one, undrained under it, the marker dropped.
+    const r = await after({ sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" }, "pgrep -x softwareupdate": { rc: 0, out: "123\n" } });
+    expect(r.res?.line).toContain("install running or restart owed, host left drained");
+    expect(r.res?.failed).toEqual([]);
+    expect(r.calls).not.toContain(UNDRAIN);
+    expect(r.calls).not.toContain("/usr/bin/sw_vers -productVersion");
+    expect(r.io.files.has(PENDING)).toBe(true);
+  });
+  test("softwareupdate still running (or pgrep failing): the run stops there: no listing, no drain, no new install, the marker and the host untouched", async () => {
+    // Fails on: the busy return in osUpdateRun and the pgrep rc test in afterRestart (osupdate.ts): a second run drained and overwrote the marker under a running install, or took a failed pgrep for 'not running'.
+    for (const pg of [{ rc: 0, out: "123\n" }, { rc: 2 }, { rc: 3 }]) {
+      const r = await run({ ...BASE, sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" }, "pgrep -x softwareupdate": pg }, CFG, { dryRun: false, platform: "darwin" }, "hosta", { [PENDING]: marker({}) });
+      expect(r.res?.line).toContain("install running or restart owed, host left drained");
+      expect(r.res?.flagged).toBe(true);
+      expect(r.calls.some((c) => c.includes(" drain ") || c === UNDRAIN || c === INSTALL || c === "/usr/sbin/softwareupdate -l")).toBe(false);
+      expect(JSON.parse(r.io.files.get(PENDING)!)).toMatchObject({ installed: true, restartIssued: true, ref: "ref-1" });
+    }
+  });
+  test("the same boot, not running, the version unchanged: install did not apply (not a restart owed), undrain, marker and result dropped", async () => {
+    // Fails on: the versionBefore compare in afterRestart (osupdate.ts): an exit 0 with no restart and no new version said 'restart owed'.
+    const r = await after({ sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" }, "pgrep -x softwareupdate": { rc: 1 }, "/usr/bin/sw_vers -productVersion": { out: "27.2\n" } });
+    expect(r.res?.line).toContain("install did not apply");
+    expect(r.res?.line).not.toContain("restart owed");
+    expect(r.res?.failed).toEqual(["os:not-applied"]);
+    expect(r.calls).toContain(UNDRAIN);
+    expect(r.io.files.has(PENDING)).toBe(false);
+  });
+  test("the same boot, not running, the new version already read: installed, restart owed (the old report)", async () => {
+    // Fails on: the version-moved case staying a restart owed in afterRestart (osupdate.ts).
+    const r = await after({ sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" }, "pgrep -x softwareupdate": { rc: 1 }, "/usr/bin/sw_vers -productVersion": { out: "27.2.1\n" } });
+    expect(r.res?.line).toContain("the update is installed, the restart is owed");
     expect(r.io.files.has(PENDING)).toBe(true);
   });
   test("a boot time that cannot be read: the safety undrain runs and the version decides", async () => {
@@ -801,9 +954,9 @@ describe("osUpdateStep: the next run after a restart", () => {
     expect(r.res?.line).toContain("installed (27.2.1");
   });
   test("an install done and a restart never issued, host not restarted: restart owed, the Do again, the marker kept", async () => {
-    // Fails on: the restartIssued branch of afterRestart (osupdate.ts): an owed restart went quiet.
+    // Fails on: the restartIssued branch of afterRestart (osupdate.ts): an owed restart went quiet, or its Do still named the removed `sudo fdesetup authrestart`.
     const r = await after({ sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" } }, { restartIssued: false });
-    expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 installed, restart owed: run as an administrator: sudo fdesetup authrestart");
+    expect(r.res?.line).toBe("macOS Example 27.2.1-24Z99 installed, restart owed: restart the host (an authenticated restart may still be armed)");
     expect(r.res?.flagged).toBe(true);
     expect(r.io.files.has(PENDING)).toBe(true);
   });
@@ -940,9 +1093,9 @@ describe("osUpdateStep: the used record fails closed", () => {
   });
 });
 
-describe("osUpdateStep: a stop during the restart call, and an old marker", () => {
-  test("a stop while the authrestart call is in flight releases the mark once, forced, and no other restart is tried", async () => {
-    // Fails on: restartIssued set before the call (osupdate.ts): a stop during the restart call left the host drained.
+describe("osUpdateStep: a stop during the install call (the call that restarts), and an old marker", () => {
+  test("a stop while the install call is in flight leaves the host drained and the marker, and no restart is tried", async () => {
+    // Fails on: the in-process restartIssued set before the install call returned 0 (osupdate.ts): the marker's restartIssued:true, written before the call, made a stop during it leave the host drained.
     resetStopping();
     const calls: string[] = [];
     const forced: string[] = [];
@@ -951,20 +1104,27 @@ describe("osUpdateStep: a stop during the restart call, and an old marker", () =
       const k = argv.join(" ");
       calls.push(k);
       if (o?.force) forced.push(k);
-      if (k === AUTH) return new Promise((res) => (free = res));
+      if (k === INSTALL) return new Promise((res) => (free = res));
       const p = pre(argv);
       if (p) return p;
       if (k.includes(" drain ")) return { rc: 0, out: "DRAINED hosta\n", err: "" };
       return { rc: 0, out: "", err: "" };
     };
-    const p = osUpdateStep(x, "hosta", CFG, opts(mem()));
-    while (!calls.includes(AUTH)) await new Promise((r) => setTimeout(r, 1));
+    const io = mem();
+    const p = osUpdateStep(x, "hosta", CFG, opts(io));
+    while (!calls.includes(INSTALL)) await new Promise((r) => setTimeout(r, 1));
+    expect(JSON.parse(io.files.get(PENDING)!)).toMatchObject({ installed: true, restartIssued: true });
+    // The production stop order: killLive sets the stopping flag, then the stop tasks run.
+    await killLive(0);
     await runStopTasks();
-    expect(forced).toEqual([UNDRAIN]);
+    // The helper may be arming, installing and restarting the host as root: a stop while it runs leaves the host drained.
+    expect(forced).toEqual([]);
     free({ rc: 143, out: "", err: "" });
     await p;
-    expect(calls.filter((c) => c === AUTH)).toHaveLength(1);
-    expect(calls.filter((c) => c === UNDRAIN)).toHaveLength(1);
+    expect(calls.filter((c) => c === INSTALL)).toHaveLength(1);
+    expect(calls.filter((c) => c.split(" ").at(-1) === "authrestart")).toEqual([]);
+    expect(calls.filter((c) => c === UNDRAIN)).toHaveLength(0);
+    expect(JSON.parse(io.files.get(PENDING)!)).toMatchObject({ installed: true, restartIssued: true });
     resetStopping();
   });
   const NEW_BOOT = { sysctl: { out: "{ sec = 999, usec = 0 } Tue Dec 15\n" } };
@@ -1025,7 +1185,7 @@ describe("osUpdateStep: one run at a time, and the whole config is read again", 
     expect(f.calls.filter((c) => c.includes("drain"))).toEqual([]);
     expect(io.files.has(PENDING)).toBe(true);
   });
-  test("a stop during the restart call keeps the lock until the process ends, so no run drains while the stop-time undrain runs", async () => {
+  test("a stop during the install call (the call that restarts) keeps the lock until the process ends, so no run drains while the stop-time undrain runs", async () => {
     // Fails on: the isStopping() guard in the finally of osUpdateStep (osupdate.ts): the lock was released before the stop task's undrain finished.
     resetStopping();
     const calls: string[] = [];
@@ -1033,7 +1193,7 @@ describe("osUpdateStep: one run at a time, and the whole config is read again", 
     const x: Exec = async (argv) => {
       const k = argv.join(" ");
       calls.push(k);
-      if (k === AUTH) return new Promise((res) => (free = res));
+      if (k === INSTALL) return new Promise((res) => (free = res));
       const p = pre(argv);
       if (p) return p;
       if (k.includes(" drain ")) return { rc: 0, out: "DRAINED hosta\n", err: "" };
@@ -1041,7 +1201,7 @@ describe("osUpdateStep: one run at a time, and the whole config is read again", 
     };
     const lock = lockTable();
     const p = osUpdateStep(x, "hosta", CFG, opts(mem(), { lock }));
-    while (!calls.includes(AUTH)) await new Promise((r) => setTimeout(r, 1));
+    while (!calls.includes(INSTALL)) await new Promise((r) => setTimeout(r, 1));
     await killLive();
     const stopped = runStopTasks();
     free({ rc: 143, out: "", err: "" });
@@ -1086,9 +1246,9 @@ describe("osUpdateStep: one run at a time, and the whole config is read again", 
     expect(io.files.size).toBe(0);
   });
   test("a stale marker of an install whose restart was never issued says the restart is owed, with the Do, then is dropped", async () => {
-    // Fails on: the stale branch of afterRestart (osupdate.ts): the owed restart was reported as not applied and its Do was lost.
+    // Fails on: the stale branch of afterRestart (osupdate.ts): the owed restart was reported as not applied, its Do was lost, or the Do still named the removed `sudo fdesetup authrestart`.
     const r = await run({ ...BASE, "/usr/sbin/softwareupdate -l": { out: "No new software available.\n" }, sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" } }, CFG, { dryRun: false, platform: "darwin" }, "hosta", { [PENDING]: marker({ started: new Date(Date.now() - 4 * DAY).toISOString(), restartIssued: false }) });
-    expect(r.res?.line).toContain("restart owed: run as an administrator: sudo fdesetup authrestart");
+    expect(r.res?.line).toContain("restart owed: restart the host (an authenticated restart may still be armed)");
     expect(r.res?.line).toContain("older than 3 days and was dropped");
     expect(r.calls).toContain(UNDRAIN);
     expect(r.res?.failed).not.toContain("os:not-applied");
@@ -1126,6 +1286,9 @@ describe("osUpdateStep: the install password", () => {
     const c = r.seen.find((s) => s.k === CLIENT)!;
     expect(c.argv).toEqual([PWCMD, "--stdout", "--why", WHY]);
     expect(c.opts?.stdin).toBeUndefined();
+    // OUP-648: stdout must be a real FIFO, not Bun's socket (the client refuses a socket and releases nothing).
+    expect(c.opts?.fifo).toBe(true);
+    expect(r.seen.filter((s) => s.opts?.fifo === true).map((s) => s.k)).toEqual([CLIENT]);
     expect(c.opts?.maxBytes).toBeLessThanOrEqual(1024);
     expect(c.opts?.timeoutMs).toBeGreaterThanOrEqual(660_000);
   });
@@ -1143,7 +1306,7 @@ describe("osUpdateStep: the install password", () => {
       success: BASE,
       "wrong password, the helper echoing it": { ...BASE, [INSTALL]: { rc: 1, out: `Failed to authenticate\nPassword: ${CANARY}\n`, err: `bad ${CANARY}` } },
       "install fails": { ...BASE, [INSTALL]: { rc: 3, out: "boom\n" } },
-      "restart cannot run": { ...BASE, [AUTH]: { rc: 1, out: `no credential ${CANARY}\n` } },
+      "the arm fails, the helper echoing it": { ...BASE, [INSTALL]: { rc: 1, out: `os-update: the authenticated restart could not be armed ${CANARY}\n` } },
       "client fails, echoing it on stderr": { ...BASE, [PWCMD]: { rc: 1, out: CANARY, err: `card refused ${CANARY}` } },
     };
     for (const [name, a] of Object.entries(cases)) {
@@ -1168,9 +1331,9 @@ describe("osUpdateStep: the install password", () => {
       expect(leaks(r)).toEqual([]);
     }
   });
-  test("a password the helper would refuse (empty, a line break, a NUL, over 256 bytes) is refused before the helper is run, and not shown", async () => {
+  test("a password the helper would refuse (empty, a line break, a NUL or other control byte, over 256 bytes) is refused before the helper is run, and not shown", async () => {
     // Fails on: the password shape check in osUpdateRun (osupdate.ts): a bad line sent on, or echoed in the status.
-    for (const out of ["", `${CANARY}\n`, `a${CANARY}\r`, `${CANARY}\0x`, `${CANARY}\nmore`, "p".repeat(257), "é".repeat(129)]) {
+    for (const out of ["", `${CANARY}\n`, `a${CANARY}\r`, `${CANARY}\0x`, `${CANARY}\x01x`, `a\x1fb${CANARY}`, `${CANARY}\nmore`, "p".repeat(257), "é".repeat(129)]) {
       const r = await run({ ...BASE, [PWCMD]: { out } });
       expect(r.res?.line).toContain("the password command printed something the helper would refuse");
       expect(r.res?.failed).toEqual(["os:auth"]);
@@ -1182,7 +1345,7 @@ describe("osUpdateStep: the install password", () => {
   });
   test("a wrong password (softwareupdate says it failed to authenticate): the install failed, no restart, no second try, the go-ahead is used and the log says so", async () => {
     // Fails on: the install failure branch in osUpdateRun (osupdate.ts): a retry loop, a restart, or a log that did not say the go-ahead is spent.
-    const r = await run({ ...BASE, [INSTALL]: { rc: 1, out: "Password:\nFailed to authenticate\n" } });
+    const r = await run({ ...BASE, [INSTALL]: { rc: 1, out: "os-update: the authenticated restart is armed (next restart of this host)\nPassword:\nFailed to authenticate\n" } });
     expect(r.res?.failed).toEqual(["os:install"]);
     expect(r.res?.log.join("\n")).toContain("softwareupdate did not accept the password");
     expect(r.res?.log.join("\n")).toContain("the install did not start");
@@ -1207,22 +1370,27 @@ describe("osUpdateStep: the install password", () => {
     const none = await run({ ...BASE, [PWCMD]: { out: "in" }, [INSTALL]: { rc: 1, out: "Mount failed\n" } });
     expect(none.res?.log.join("\n")).toContain("Mount failed");
   });
-  test("an install that exits 0 but says authentication failed is a failure: no restart, the go-ahead used; a plain success text is not", async () => {
-    // Fails on: the authFailed test in osUpdateRun (osupdate.ts): an exit 0 with a failed authentication was taken as an install and the host restarted.
-    for (const out of ["Password:\nFailed to authenticate\n", "authentication is invalid\n", "Not authorized: authentication error\n", "incorrect password, authenticate again\n"]) {
-      const r = await run({ ...BASE, [INSTALL]: { rc: 0, out } });
-      expect(r.res?.failed).toEqual(["os:install"]);
+  test("an install that exits 0 is a restart under way even when its text mentions a failed authentication (a note, never a failure); a plain success text is not", async () => {
+    // Fails on: the exit-0 branch in osUpdateRun (osupdate.ts): an exit 0 whose text matched an authentication word was taken as a failed install (marker removed, host undrained) while the update restarts the host.
+    for (const out of ["Password:\nFailed to authenticate\n", "authentication is invalid\n", "Not authorized: authentication error\n", "incorrect password, authenticate again\n", "1 item failed to verify; authenticated\n"]) {
+      const r = await run({ ...BASE, [INSTALL]: { rc: 0, out: `os-update: the authenticated restart is armed (next restart of this host)
+${out}` } });
+      // The restart is part of the call: an exit 0 is a restart under way whatever the text says; the text is only a note, and the marker stays.
+      expect(r.res?.failed ?? []).toEqual([]);
+      expect(r.res?.line).toContain("restart issued");
       expect(r.calls).not.toContain(AUTH);
-      expect(r.io.files.has(PENDING)).toBe(false);
-      expect(JSON.parse(r.io.files.get(USED)!)).toEqual([{ label: "macOS Example 27.2.1-24Z99", ref: "ref-1" }]);
+      expect(JSON.parse(r.io.files.get(PENDING)!)).toMatchObject({ installed: true, restartIssued: true });
+      if (/authenticat/i.test(out) && /failed|incorrect|invalid|not authorized/i.test(out)) expect(r.res?.log.join("\n")).toContain("mentions a failed authentication but it exited 0");
     }
-    const ok = await run({ ...BASE, [INSTALL]: { rc: 0, out: "Authenticated as the volume owner\nDownloading\nDone\n" } });
+    const ok = await run({ ...BASE, [INSTALL]: { rc: 0, out: "os-update: the authenticated restart is armed (next restart of this host)\nAuthenticated as the volume owner\nDownloading\nDone\n" } });
     expect(ok.res?.failed ?? []).toEqual([]);
-    expect(ok.calls).toContain(AUTH);
+    expect(ok.res?.line).toContain("restart issued");
+    expect(ok.calls).not.toContain(AUTH);
     // A failure word without authentication in the text (a skipped download, say) with exit 0 is not an authentication failure.
-    const other = await run({ ...BASE, [INSTALL]: { rc: 0, out: "One optional download failed, skipped\nDone\n" } });
+    const other = await run({ ...BASE, [INSTALL]: { rc: 0, out: "os-update: the authenticated restart is armed (next restart of this host)\nOne optional download failed, skipped\nDone\n" } });
     expect(other.res?.failed ?? []).toEqual([]);
-    expect(other.calls).toContain(AUTH);
+    expect(other.res?.line).toContain("restart issued");
+    expect(JSON.parse(other.io.files.get(PENDING)!)).toMatchObject({ installed: true, restartIssued: true });
   });
   test("a client that prints bytes that are not valid UTF-8 is refused before the helper, and the go-ahead is not used", async () => {
     // Fails on: the U+FFFD check in passwordShape (osupdate.ts): a password altered by the text decode was sent and spent the go-ahead.
@@ -1257,7 +1425,7 @@ describe("osUpdateStep: the install password", () => {
       const drainer = sh("drainer", 'case "$2" in drain) echo "DRAINED hosta" ;; esac');
       // The client: refuses a tty or a regular file on fd 1 (either would hold the password; the real client refuses them too), prints the raw password with no newline, notes on stderr. (Bun's pipe may be a socket pair, so the check is "neither", not -p.)
       const client = sh("client", `[ -t 1 ] && exit 9\n[ -f /dev/fd/1 ] && exit 9\necho "$@" > ${join(dir, "client.argv")}\necho "a card was approved" >&2\nprintf '%s' '${CANARY.replace(/'/g, "'\\''")}'`);
-      const helper = sh("helper", `echo "$@" > ${join(dir, "helper.argv")}\ncat > ${join(dir, "helper.stdin")}\necho installed`);
+      const helper = sh("helper", `echo "$@" > ${join(dir, "helper.argv")}\ncat > ${join(dir, "helper.stdin")}\necho "os-update: the authenticated restart is armed (next restart of this host)"\necho installed`);
       const x: Exec = async (argv, o) => {
         if (argv[0] === "sudo" && argv[2] === OS_HELPER && argv[3] === "install") return realExec([helper, ...argv.slice(3)], o);
         const p = pre(argv);
@@ -1361,7 +1529,8 @@ describe("osUpdate drain through the hub", () => {
     // Fails on: release() through drainArgv (osupdate.ts): the mark stayed after an install that did not finish.
     const a = await run({ ...HBASE, ...NOINST }, HCFG);
     expect(a.calls).toContain(UNDRAIN_H);
-    const b = await run({ ...HBASE, [AUTH]: { rc: 1, out: "no credential\n" } }, HCFG);
+    // The restart is part of the install call now: one that cannot run is an install that exits 0 without the helper's armed line.
+    const b = await run({ ...HBASE, [INSTALL]: { rc: 0, out: "" } }, HCFG);
     expect(b.calls).toContain(UNDRAIN_H);
   });
   test("an undrain that exits 0 without the undrained line is a failed undrain", async () => {
@@ -1419,10 +1588,11 @@ describe("osUpdate drain through the hub", () => {
   });
   test("the next run undrains through the hub after a restart that did not happen", async () => {
     // Fails on: undrain() (osupdate.ts): the recovery ran the host command, so the hub's mark stayed.
-    const r = await run({ ...HBASE, "/usr/sbin/softwareupdate -l": { out: "No new software available.\n" }, sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" } }, HCFG, { dryRun: false, platform: "darwin" }, "hosta", { [PENDING]: marker() });
+    // The same boot, no softwareupdate running and the version unchanged: the install did not apply (the restart is part of the install call).
+    const r = await run({ ...HBASE, "/usr/sbin/softwareupdate -l": { out: "No new software available.\n" }, sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" }, "pgrep -x softwareupdate": { rc: 1 } }, HCFG, { dryRun: false, platform: "darwin" }, "hosta", { [PENDING]: marker() });
     expect(r.calls).toContain(UNDRAIN_H);
     expect(r.calls.some((c) => c.startsWith(`${HUB} undrain`))).toBe(false);
-    expect(r.res?.failed).toEqual(["os:restart"]);
+    expect(r.res?.failed).toEqual(["os:not-applied"]);
   });
   test("an undrain that says the host was not draining is a release; an empty exit 0 is not", async () => {
     // Fails on: undrainedOk (osupdate.ts): a hub that found no mark left was reported as a failed undrain, here and on the next run.
@@ -1458,8 +1628,8 @@ describe("osUpdate drain through the hub", () => {
   });
   test("the next run's undrain through the hub also needs the undrained line, and gets the long timeout", async () => {
     // Fails on: undrain() (osupdate.ts): an empty answer or a 60 s limit on the recovery undrain.
-    const r = await run({ ...HBASE, "/usr/sbin/softwareupdate -l": { out: "No new software available.\n" }, sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" }, [UNDRAIN_H]: { rc: 0, out: "" } }, HCFG, { dryRun: false, platform: "darwin" }, "hosta", { [PENDING]: marker() });
-    expect(r.res?.failed).toEqual(["os:undrain", "os:restart"].sort((a, b) => (r.res?.failed.indexOf(a) ?? 0) - (r.res?.failed.indexOf(b) ?? 0)));
+    const r = await run({ ...HBASE, "/usr/sbin/softwareupdate -l": { out: "No new software available.\n" }, sysctl: { out: "{ sec = 100, usec = 0 } Mon Dec 14\n" }, "pgrep -x softwareupdate": { rc: 1 }, [UNDRAIN_H]: { rc: 0, out: "" } }, HCFG, { dryRun: false, platform: "darwin" }, "hosta", { [PENDING]: marker() });
+    expect([...(r.res?.failed ?? [])].sort()).toEqual(["os:not-applied", "os:undrain"]);
     expect(r.seen.find((c) => c.k === UNDRAIN_H)!.opts?.timeoutMs).toBe(840_000);
   });
   test("the hub undrain may run as long as the command waits for the hub", async () => {

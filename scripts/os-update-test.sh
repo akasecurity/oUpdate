@@ -13,7 +13,7 @@ for s in su fde; do
   cat > "$D/$s" <<EOS
 #!/bin/bash
 echo "\$@" >> $D/$s.calls
-case " \$* " in *" --stdinpass "*) cat > $D/$s.stdin ;; esac
+case " \$* " in *" --stdinpass "*|*" -inputplist "*) cat > $D/$s.stdin ;; esac
 echo "stub $s output" >&2
 exit \$(cat $D/$s.rc 2>/dev/null || echo 0)
 EOS
@@ -40,8 +40,22 @@ noleak() { # the password is in no argv a stub saw and not in what the helper pr
 reset() { rm -f "$D/su.calls" "$D/fde.calls" "$D/su.rc" "$D/fde.rc" "$D/su.stdin" "$D/fde.stdin"; }
 ok() { if [ "$(calls "$1")" = "$2" ]; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL calls of $1: want [$2] got [$(calls "$1")]"; fi; }
 conf "$L" "macOS Other 28.0-1"; owner "$ME"
-# install: the one allowed argv, no restart option
-reset; tp 0 "$D/h" install "$L"; ok su "-i $L --user $ME --stdinpass"; ok fde ""; stdin_is "$PW"; noleak
+# install: arm the authenticated restart (plist on fdesetup's stdin), then the one softwareupdate call with --restart and the password line twice
+reset; tp 0 "$D/h" install "$L"; ok fde "authrestart -delayminutes -1 -inputplist"; ok su "-i $L --restart --user $ME --stdinpass"; stdin_is "$PW"$'\n'"$PW"; noleak
+if [ "$(cat "$D/fde.stdin")" = "$(printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>Username</key><string>%s</string><key>Password</key><string>%s</string></dict></plist>' "$ME" "$PW")" ]; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL plist on fdesetup stdin: [$(cat "$D/fde.stdin")]"; fi
+# control bytes a plist cannot carry are refused before anything runs
+reset; tn 2 "ab\001cd\n" "$D/h" install "$L"; ok su ""; ok fde ""
+reset; tn 2 "ab\037cd\n" "$D/h" install "$L"; ok su ""; ok fde ""
+reset; tn 0 "ab\tcd\n" "$D/h" install "$L"; ok su "-i $L --restart --user $ME --stdinpass"
+# the helper says the arm happened, on stderr, only after fdesetup returned 0
+reset; tp 0 "$D/h" install "$L"; case "$LASTOUT" in *"the authenticated restart is armed"*) pass=$((pass+1)) ;; *) fail=$((fail+1)); echo "FAIL no armed line: [$LASTOUT]" ;; esac
+reset; echo 6 > "$D/fde.rc"; tp 6 "$D/h" install "$L"; case "$LASTOUT" in *"is armed"*) fail=$((fail+1)); echo "FAIL armed line after a failed arm" ;; *) pass=$((pass+1)) ;; esac
+# the plist is XML-escaped: & < > in the password; softwareupdate gets the raw line twice
+reset; XP='a&b<c>d'; tn 0 "$XP\n" "$D/h" install "$L"; case "$(cat "$D/fde.stdin")" in *"<key>Password</key><string>a&amp;b&lt;c&gt;d</string>"*) pass=$((pass+1)) ;; *) fail=$((fail+1)); echo "FAIL plist escape: [$(cat "$D/fde.stdin")]" ;; esac; stdin_is "$XP"$'\n'"$XP"
+# arm failure: nothing is installed, the arm's exit code comes through, no password in the text
+reset; echo 6 > "$D/fde.rc"; tp 6 "$D/h" install "$L"; ok su ""; noleak
+# softwareupdate failing after the arm: its code comes through (the arm stays, as the helper's header says)
+reset; echo 5 > "$D/su.rc"; tp 5 "$D/h" install "$L"; ok fde "authrestart -delayminutes -1 -inputplist"; noleak
 # a label that is not a whole line of the list: refused, nothing run
 reset; t 2 "$D/h" install "macOS Example"; ok su ""
 reset; t 2 "$D/h" install "macOS Example 27.2.1-24Z9"; ok su ""
@@ -54,15 +68,11 @@ reset; t 2 "$D/h" install "$L" extra; ok su ""
 reset; t 2 "$D/h" install "$L" -R; ok su ""
 # the label check does not depend on the caller's locale: an accented letter and a full-width letter are refused under a UTF-8 locale too
 for bad in "macOS Exampl$(printf '\303\251') 1.0" "macOS $(printf '\357\274\241') 1.0"; do reset; LC_ALL=en_US.UTF-8 t 2 "$D/h" install "$bad"; ok su ""; done
-# authrestart: exactly fdesetup authrestart
-reset; t 0 "$D/h" authrestart; ok fde "authrestart"; ok su ""
-reset; t 2 "$D/h" authrestart extra; ok fde ""
-reset; t 2 "$D/h" authrestart -delayminutes 0; ok fde ""
+# authrestart is no row any more: refused, nothing run
+reset; t 2 "$D/h" authrestart; ok fde ""; ok su ""
 # no other row: no reboot, shutdown, restart, update, empty
-for row in reboot shutdown restart halt "install-restart" "" "-R" "--restart"; do reset; t 2 "$D/h" $row; ok fde ""; ok su ""; done
+for row in reboot shutdown restart halt "install-restart" "authrestart" "" "-R" "--restart"; do reset; t 2 "$D/h" $row; ok fde ""; ok su ""; done
 # the helpers' rc comes through
-reset; echo 5 > "$D/su.rc"; tp 5 "$D/h" install "$L"; noleak
-reset; echo 6 > "$D/fde.rc"; t 6 "$D/h" authrestart
 # the allow-list must be root-only: group-writable, a link, a missing file, an open directory
 reset; conf "$L"; chmod 664 "$D/conf"; t 2 "$D/h" install "$L"; ok su ""
 reset; conf "$L"; rm -f "$D/conf2"; ln -s "$D/conf" "$D/conf2"; setconf "$D/conf2"; t 2 "$D/h" install "$L"; setconf "$D/conf"; ok su ""
@@ -84,12 +94,12 @@ reset; tn 2 "ab\r\n" "$D/h" install "$L"; ok su ""
 reset; tn 2 "a\rb\n" "$D/h" install "$L"; ok su ""
 reset; tn 2 "a\000b\n" "$D/h" install "$L"; ok su ""
 reset; tn 2 "\000\n" "$D/h" install "$L"; ok su ""
-reset; tn 0 "$(printf 'p%.0s' $(seq 1 256))\n" "$D/h" install "$L"; ok su "-i $L --user $ME --stdinpass"
+reset; tn 0 "$(printf 'p%.0s' $(seq 1 256))\n" "$D/h" install "$L"; ok su "-i $L --restart --user $ME --stdinpass"
 reset; tn 2 "$(printf 'p%.0s' $(seq 1 257))\n" "$D/h" install "$L"; ok su ""
 reset; tn 2 "$(printf 'p%.0s' $(seq 1 300))\n" "$D/h" install "$L"; ok su ""
 reset; tn 2 "$(printf 'p%.0s' $(seq 1 5000))" "$D/h" install "$L"; ok su ""
 # a password with every character a shell or an argv reader could take for syntax arrives whole
-reset; SYN="a\"b'c\$d\\e\`f g;h|i&j<k>l*m?n[o]p{q}r(s)t#u~v-w"; tn 0 "$SYN\n" "$D/h" install "$L"; ok su "-i $L --user $ME --stdinpass"; if [ "$(cat "$D/su.stdin")" = "$(printf "$SYN")" ]; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL syntax password changed on the way: [$(cat "$D/su.stdin")]"; fi
+reset; SYN="a\"b'c\$d\\\\e\`f g;h|i&j<k>l*m?n[o]p{q}r(s)t#u~v-w"; tn 0 "$SYN\n" "$D/h" install "$L"; ok su "-i $L --restart --user $ME --stdinpass"; if [ "$(cat "$D/su.stdin")" = "$(printf "$SYN")"$'\n'"$(printf "$SYN")" ]; then pass=$((pass+1)); else fail=$((fail+1)); echo "FAIL syntax password changed on the way: [$(cat "$D/su.stdin")]"; fi
 # a terminal on stdin is refused: no prompt
 reset; python3 - "$D/h" "$L" <<'PY'
 import os, pty, sys
@@ -112,9 +122,7 @@ reset; printf 'one\ntwo\n' > "$D/owner"; chmod 644 "$D/owner"; tp 2 "$D/h" insta
 reset; printf '%s\njunk' "$ME" > "$D/owner"; chmod 644 "$D/owner"; tp 2 "$D/h" install "$L"; ok su ""
 reset; printf '%s\n\n' "$ME" > "$D/owner"; chmod 644 "$D/owner"; tp 2 "$D/h" install "$L"; ok su ""
 reset; owner "$ME"; tp 2 "$D/h" install "$L" --user root; ok su ""
-reset; conf "$L" "macOS Other 28.0-1"; owner "$ME"; tp 0 "$D/h" install "macOS Other 28.0-1"; ok su "-i macOS Other 28.0-1 --user $ME --stdinpass"
+reset; conf "$L" "macOS Other 28.0-1"; owner "$ME"; tp 0 "$D/h" install "macOS Other 28.0-1"; ok su "-i macOS Other 28.0-1 --restart --user $ME --stdinpass"
 # softwareupdate's own text comes through and holds no password (the stub prints its own line only)
 reset; echo 9 > "$D/su.rc"; tp 9 "$D/h" install "$L"; noleak; case "$LASTOUT" in *"stub su output"*) pass=$((pass+1)) ;; *) fail=$((fail+1)); echo "FAIL softwareupdate's text was not passed through: [$LASTOUT]" ;; esac
-# authrestart does not read the allow-list
-reset; rm -f "$D/conf"; t 0 "$D/h" authrestart; ok fde "authrestart"
 echo "pass=$pass fail=$fail"
