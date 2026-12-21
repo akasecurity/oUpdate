@@ -4,7 +4,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { closeRc, isStopping, KILL_GRACE_MS, killLive, liveGroups, onStop, killTree, realExec, resetStopping, snapshotTree, stillRunningAfterTimeout, type Exec } from "../../src/apply/exec.ts";
+import { closeRc, groupAlive, isStopping, KILL_GRACE_MS, KILL_WAIT_MS, killLive, liveGroups, onStop, killTree, realExec, resetStopping, runStopTasks, snapshotTree, stillRunningAfterTimeout, type Exec } from "../../src/apply/exec.ts";
 import { realReleaseLock, realTakeLock } from "../../src/apply/owner-waiter.ts";
 import { applyMain, logPath, ownerWaiterArgv, ownerWaiterMain, parseHostCommand } from "../../src/host/cli.ts";
 import { parsePrevSummary } from "../../src/host/prev-log.ts";
@@ -614,6 +614,105 @@ describe("realExec: process groups (slice 7 re-review)", () => {
       expect(liveGroups()).toEqual([]);
       // Stopping: nothing new starts.
       expect(await realExec(["/bin/sh", "-c", "exit 0"])).toEqual({ rc: 143, out: "", err: "oupdate is stopping: not started" });
+    } finally {
+      resetStopping();
+    }
+  }, 10_000);
+
+  test("a stop waits for a killed group that lingers after SIGKILL before the stop tasks run, and returns as soon as it is gone", async () => {
+    // Mutants caught: the wait after the SIGKILL deleted (the stop task ran while the group was still there), a wait that always runs to its bound.
+    const ready = join(root, "wait1.pid");
+    const p = realExec(["/bin/sh", "-c", `trap "" TERM; sleep 30 & echo $! > ${ready}; wait`]);
+    expect(await until(() => existsSync(ready) && readFileSync(ready, "utf8").trim() !== "", 3000)).toBe(true);
+    expect(liveGroups().length).toBe(1);
+    const pgid = liveGroups()[0]!;
+    const events: string[] = [];
+    let gone = false;
+    const timer = setTimeout(() => {
+      gone = true;
+      events.push("group gone");
+    }, 300);
+    const off = onStop(async () => void events.push("stop task"));
+    try {
+      const t0 = Date.now();
+      await killLive(0, { alive: (pid) => pid === pgid && !gone, waitMs: 5000 });
+      events.push("killLive returned");
+      // It returns once the group is gone, not at the bound.
+      expect(Date.now() - t0).toBeLessThan(2000);
+      await runStopTasks();
+      expect(events).toEqual(["group gone", "killLive returned", "stop task"]);
+      expect((await p).rc).toBe(137);
+    } finally {
+      clearTimeout(timer);
+      off();
+      resetStopping();
+    }
+  }, 10_000);
+
+  test("with two killed groups the stop waits for the one that goes last", async () => {
+    // Mutants caught: the wait ends once any group is gone, or looks only at the first killed group.
+    const ready = [join(root, "two1.pid"), join(root, "two2.pid")];
+    const ps = ready.map((f) => realExec(["/bin/sh", "-c", `trap "" TERM; sleep 30 & echo $! > ${f}; wait`]));
+    expect(await until(() => ready.every((f) => existsSync(f) && readFileSync(f, "utf8").trim() !== ""), 3000)).toBe(true);
+    const groups = liveGroups();
+    expect(groups.length).toBe(2);
+    const t0 = performance.now();
+    // The first killed group goes first, the second 200 ms later.
+    const goneAt = new Map(groups.map((pid, i) => [pid, i === 0 ? 100 : 300]));
+    try {
+      await killLive(0, { alive: (pid) => performance.now() - t0 < (goneAt.get(pid) ?? 0), waitMs: 5000 });
+      const took = performance.now() - t0;
+      expect(took).toBeGreaterThanOrEqual(280);
+      expect(took).toBeLessThan(2000);
+      await Promise.all(ps);
+    } finally {
+      resetStopping();
+    }
+  }, 10_000);
+
+  test("a group that never goes is waited for no longer than the bound", async () => {
+    const ready = join(root, "wait2.pid");
+    const p = realExec(["/bin/sh", "-c", `trap "" TERM; sleep 30 & echo $! > ${ready}; wait`]);
+    expect(await until(() => existsSync(ready) && readFileSync(ready, "utf8").trim() !== "", 3000)).toBe(true);
+    let looks = 0;
+    try {
+      const t0 = Date.now();
+      await killLive(0, { alive: () => (looks++, true), waitMs: 300, pollMs: 20 });
+      const took = Date.now() - t0;
+      expect(took).toBeGreaterThanOrEqual(280);
+      expect(took).toBeLessThan(1000);
+      expect(looks).toBeGreaterThan(2);
+      // The default bound is a few seconds, not more.
+      expect(KILL_WAIT_MS).toBeGreaterThan(0);
+      expect(KILL_WAIT_MS).toBeLessThanOrEqual(5000);
+      await p;
+    } finally {
+      resetStopping();
+    }
+  }, 10_000);
+
+  test("a stop with no live command is not delayed by the wait", async () => {
+    let looks = 0;
+    try {
+      const t0 = Date.now();
+      await killLive(0, { alive: () => (looks++, true), waitMs: 5000 });
+      expect(Date.now() - t0).toBeLessThan(200);
+      expect(looks).toBe(0);
+    } finally {
+      resetStopping();
+    }
+  });
+
+  test("by default killLive returns only once a killed real group is gone", async () => {
+    const pidFile = join(root, "linger.pid");
+    const p = realExec(["/bin/sh", "-c", `trap "" TERM; sleep 30 & echo $! > ${pidFile}; wait`]);
+    expect(await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", 3000)).toBe(true);
+    expect(liveGroups().length).toBe(1);
+    const pgid = liveGroups()[0]!;
+    try {
+      await killLive(0);
+      expect(groupAlive(pgid)).toBe(false);
+      await p;
     } finally {
       resetStopping();
     }
