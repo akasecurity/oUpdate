@@ -242,6 +242,12 @@ const pins: { rule: string; code: string }[] = [
   { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}time\x20#{g} x.rb${BT}` },
   { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}env\x20#{g} x.rb${BT}` },
   { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}exec\x20#{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}/usr/bin/env\x20#{g} x.rb${BT}` },
+  // an interpolation after escape-built white space is held, and so is what follows it: the word after echo is no argument when ; | && or a newline comes next
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}echo\x20#{g};#{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}echo\x20#{g}\x0a#{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}echo\x20#{g}|#{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}echo\x20#{g}&&#{g} x.rb${BT}` },
   { rule: "keg-shell", code: String.raw`${BT}#{bin}/x.sh; true${BT}` },
   { rule: "keg-shell", code: `%x(#{bin}/x.sh && true)` },
   { rule: "keg-shell", code: String.raw`${BT}#{bin}/x.sh\x3b true${BT}` },
@@ -296,9 +302,12 @@ const late: { rule: string; code: string }[] = [
 ].map((code) => ({ rule: "shell-quote", code }));
 // A word the formula builds after an escape that the shell reads as a quote (the held row hides in a $'...' that only some shells read, so no oracle row).
 late.push({ rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true\x20$'\\''\x0a#{g} x.rb${BT}` });
+// Prefix commands that run their argument, and an interpolation after one plain word and an escape-built space or tab: base held them, and no reason is strong enough to release them.
+for (const w of ["ENV", "xcrun", "arch", "caffeinate", "trap", "nohup", "sudo", "time", "echo"]) late.push({ rule: "xstring-word", code: String.raw`x = ${BT}${w}\x20#{c}${BT}` });
+late.push({ rule: "xstring-word", code: String.raw`x = ${BT}echo\t#{c}${BT}` });
 const benignRows: { rule: null; code: string }[] = [
-  `x = File::SEPARATOR`, `puts File.join(a, "b")`, `File.exist?(f)`, `x = ::File.basename(f)`, String.raw`x = ${BT}echo\x20#{c}${BT}`, String.raw`x = ${BT}\ #{bin}/tool --version${BT}`,
-  String.raw`x = ${BT}echo\t#{c}${BT}`, String.raw`x = ${BT}echo a; ls #{c}${BT}`, String.raw`x = ${BT}echo "a;b" #{c}${BT}`, String.raw`x = ${BT}true\n ls #{c}${BT}`,
+  `x = File::SEPARATOR`, `puts File.join(a, "b")`, `File.exist?(f)`, `x = ::File.basename(f)`, String.raw`x = ${BT}\ #{bin}/tool --version${BT}`,
+  String.raw`x = ${BT}echo a; ls #{c}${BT}`, String.raw`x = ${BT}echo "a;b" #{c}${BT}`, String.raw`x = ${BT}true\n ls #{c}${BT}`,
   "x = <<~`CMD`\n      #{bin}/tool --version\n    CMD",
 ].map((code) => ({ rule: null, code }));
 // Each change to the Ruby program below turns a row red: the pins, the unrun rows, the late rows or a benign row. The text must occur once in the program.
@@ -307,9 +316,7 @@ const MUTANTS: { name: string; target: string; from: string; to: string }[] = [
   { name: "no late reading of a shell string", target: "shell-quote", from: `|| RUBYWORD.match?((shell_drop.(late_esc.(t)) rescue ""))`, to: "" },
   { name: "the late reading joins a line continuation after the read", target: "shell-quote", from: `RUBYWORD.match?((shell_drop.(late_esc.(t)) rescue ""))`, to: `RUBYWORD.match?((shell_read.(late_esc.(t)) rescue ""))` },
   { name: "no inner escape after \\c, \\C- or \\M-", target: "shell-quote", from: String.raw`x\h{1,2}|u\h{4}|u\{[\h ]*\}|[0-7]{1,3}|[\s\S])|[\s\S])'`, to: String.raw`[\s\S])|[\s\S])'` },
-  { name: "a backtick's text before the interpolation is not decoded", target: "benign", from: "head += rb_esc.(s)", to: "head += s" },
-  { name: "any text before the interpolation is an argument position", target: "xstring-word", from: "break if w && !XRESERVED.include?(w)", to: "break" },
-  { name: "a reserved word or prefix command is a plain word", target: "xstring-word", from: "break if w && !XRESERVED.include?(w)", to: "break if w" },
+  { name: "an interpolation after escape-built white space is an argument", target: "xstring-word", from: '(hold.("xstring-word", 0); break) unless keg', to: "break unless keg" },
   { name: "an escaped space ends the first word", target: "xstring-word", from: String.raw`break if s.match?(/(?<!\\)\s/)`, to: String.raw`break if s.match?(/\s/)` },
   { name: "no keg-shell on a backtick", target: "keg-shell", from: `hold.("keg-shell", 0) if first_keg`, to: `hold.("keg-shell", 0) if false && first_keg` },
   { name: "keg-shell on the raw text only", target: "keg-shell", from: "[t, rb_esc.(t)].any? { |x| SHELLMETA", to: "[t].any? { |x| SHELLMETA" },
@@ -454,7 +461,7 @@ describe("benign formulas are not held", () => {
     `    odie "run brew update"`, `    ohai "brew upgrade tool"`, `    system "brew", "--version"`, `    puts "eval"`, `    # require "x"\n    # send(m, f)`, `    x = :to_sym.to_proc`.replace(":to_sym.to_proc", ":to_s"),
     `    system "#{bin}/tool", "x"`, `    system "#{bin}/tool --version"`, `    system "sh", "-c", "echo 'hi'"`, `    system "echo", "it's"`, `    x = \`#{bin}/tool --version\``, `    x = \`uname -m\``, `    x = \`ls #{testpath}\``,
     `    [1, 2].inject(:+)`, `    [1, 2].inject(1, :*)`, `    super`, `    super(&:to_s)`, `    super(a, b)`, `    patch :DATA`, `    x = tap.user`, `    x = tap.name`, `    puts File.join(a, "b")`, `    File.exist?(f)`, `    x = File::SEPARATOR`, `    system bin/"tool"`, `    system libexec/"bin/tool", "x"`, String.raw`    x = ${BT}\ #{bin}/tool --version${BT}`, `    x = %x(#{bin}/tool --version)`, "    x = <<~`CMD`\n      #{bin}/tool --version\n    CMD",
-    `    x = ::File.basename(f)`, String.raw`    x = ${BT}echo\x20#{c}${BT}`,
+    `    x = ::File.basename(f)`,
     `    def self.load_all; 1; end`, `    @send = 1`, `    cask_send = 2`, `    keg_only :provided_by_macos`, `    patch :DATA`, `    (var/"log").mkpath`, `    etc.install "tool.conf" => "tool.conf.default"`,
   ];
   test("there are over 50 benign snippets", () => expect(benign.length).toBeGreaterThan(50));
@@ -506,7 +513,7 @@ describe("astHolds fails closed", () => {
   });
   test("the program is parse-only: it never runs a formula word", () => {
     // Fails on: any call in the program that evaluates, loads or runs anything: the only mentions are the words it compares formula names with.
-    const calls = RUBY_AST_HOLD.split("\n").filter((l) => !/^(LOADERS|EVALS|SENDS|FOLDS|SYSTEMS|FORBID|XRESERVED) =/.test(l)).map((l) => l.replace(/"[^"]*"/g, "")).filter((l) => /(^|[^\w:.])(eval|instance_eval|class_eval|module_eval|send|__send__|public_send|load|require|system|exec|spawn|popen)\b|`/.test(l));
+    const calls = RUBY_AST_HOLD.split("\n").filter((l) => !/^(LOADERS|EVALS|SENDS|FOLDS|SYSTEMS|FORBID) =/.test(l)).map((l) => l.replace(/"[^"]*"/g, "")).filter((l) => /(^|[^\w:.])(eval|instance_eval|class_eval|module_eval|send|__send__|public_send|load|require|system|exec|spawn|popen)\b|`/.test(l));
     expect(calls).toEqual(["require "]);
   });
 });
