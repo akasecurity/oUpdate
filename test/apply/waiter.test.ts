@@ -940,6 +940,60 @@ describe("owner waiter", () => {
       await ownerOps(w.env, opts).job(tsJob(), { ignoreFailed: true });
       expect(seen).toBe(STATUS_TIMEOUT_MS);
     });
+    // OUP-656: a queued restart (not a release check) also needs the daemon's own Version to be the release of the keg it expects.
+    const OLD_KEG = `${CELLAR}/tailscale/1.79.0`;
+    const NEW_KEG = `${CELLAR}/tailscale/1.80.2`;
+    const queued = (over: Partial<QueuedOwner> = {}) => tsJob({ keg: OLD_KEG, expect: NEW_KEG, required: false, ...over });
+    const withVersion = (v: unknown) => ({ rc: 0, out: JSON.stringify({ BackendState: "Running", Self: { Online: true }, ...(v === undefined ? {} : { Version: v }) }) });
+    test("a queued restart: status Running and the expected Version (with the build suffix the daemon prints) is healthy", async () => {
+      // Fails on: the version compare in tailscaleRunning (owner-waiter.ts): none, so this row pins the healthy side.
+      const w = rootPidEnv(withVersion("1.80.2-t0a1b2c3d4"));
+      const r = await ownerOps(w.env, opts).job(queued(), { ignoreFailed: true });
+      expect(r.kind).toBe("restarted");
+    });
+    test("a queued restart: status Running but another Version, a missing one or one that is not a version string is not healthy", async () => {
+      // Fails on: the version compare in tailscaleRunning (owner-waiter.ts): a daemon left on the old keg was read as restarted because status said Running.
+      for (const st of [withVersion("1.79.0-t0a1b2c3d4"), withVersion(undefined), withVersion(""), withVersion(12), withVersion(null), withVersion("not a version")]) {
+        const w = rootPidEnv(st);
+        const r = await ownerOps(w.env, opts).job(queued(), { ignoreFailed: true });
+        expect(r.kind).toBe("failed");
+        expect(r.line).toContain("lsof failed on pid 30");
+      }
+    });
+    test("each status call gets what is left of the health wait, and none is made once it is spent", async () => {
+      // Fails on: `if (leftMs <= 0)` and the elapsed time in `left` (owner-waiter.ts): a call with a negative limit, or every call with the full limit.
+      const w = rootPidEnv(status("Starting"));
+      const exec = w.env.exec;
+      const seen: (number | undefined)[] = [];
+      w.env.exec = async (argv, o) => {
+        if (argv[0] === "tailscale") seen.push(o?.timeoutMs);
+        return exec(argv, o);
+      };
+      await ownerOps(w.env, opts).job(tsJob({ healthWithinSec: 5 }), { ignoreFailed: true });
+      expect(seen.length).toBeGreaterThan(1);
+      expect(seen[0]).toBe(5_000);
+      for (let i = 1; i < seen.length; i++) expect(seen[i]!).toBeLessThan(seen[i - 1]!);
+      expect(seen.every((t) => t! > 0 && t! <= 5_000)).toBe(true);
+    });
+    test("a queued restart with no expected keg, and a release check, keep the Running-only read", async () => {
+      // Fails on: `!q.required && q.expect` before the version compare (owner-waiter.ts): a release check (the verify reads its version) or an entry without expect was refused.
+      const a = rootPidEnv(withVersion("1.79.0"));
+      expect((await ownerOps(a.env, opts).job(queued({ expect: undefined }), { ignoreFailed: true })).kind).toBe("restarted");
+      const b = rootPidEnv(withVersion("1.79.0"));
+      expect((await ownerOps(b.env, opts).job(queued({ required: true }), { ignoreFailed: true })).kind).toBe("restarted");
+    });
+    test("the status call is bounded by the time the health wait has left", async () => {
+      // Fails on: the leftMs bound in tailscaleRunning (owner-waiter.ts): a 20 s status call overran healthWithinSec.
+      const w = rootPidEnv(status("Running"));
+      const exec = w.env.exec;
+      const seen: (number | undefined)[] = [];
+      w.env.exec = async (argv, o) => {
+        if (argv[0] === "tailscale") seen.push(o?.timeoutMs);
+        return exec(argv, o);
+      };
+      await ownerOps(w.env, opts).job(tsJob({ healthWithinSec: 5 }), { ignoreFailed: true });
+      expect(seen).toEqual([5_000]);
+    });
     test("another package whose lsof fails is not helped by tailscale status", async () => {
       // Fails on: the fallback applying to any keg, not only the tailscale rack.
       const w = rootPidEnv(status("Running"));

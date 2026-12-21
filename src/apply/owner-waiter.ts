@@ -39,6 +39,7 @@ import { LOG_ONLY, stillRunningAfterTimeout, type Exec } from "./exec.ts";
 import { inTailscaleRack, restartGate } from "./restart-gate.ts";
 import { kegHolders, lsofIncomplete } from "./holders.ts";
 import { STATUS_TIMEOUT_MS, TAILSCALE } from "./tailscale-verify.ts";
+import { sameVersion } from "./tailscale-sweep.ts";
 
 export interface StaleOwner {
   /** A launchd label glob: `*` any run of characters, `?` one. An entry has this or `command`. */
@@ -637,12 +638,20 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     const kick = await env.exec([...sudo, "launchctl", "kickstart", "-k", q.target]);
     return kick.rc !== 0 ? `kickstart rc ${kick.rc}` : undefined;
   };
-  /** `tailscale status --json` exits 0 and says BackendState Running (a status that cannot be run, read or parsed: no). */
-  const tailscaleRunning = async () => {
-    const r = await env.exec([TAILSCALE, "status", "--json"], { timeoutMs: STATUS_TIMEOUT_MS });
+  /**
+   * `tailscale status --json` exits 0 and says BackendState Running (a status that cannot be run, read or parsed: no). `want`, the version of the keg a queued restart expects:
+   * the daemon's own Version must be that release too (a missing, unparseable or other Version: no), so a daemon left on the old keg is not read as restarted.
+   * `leftMs` bounds the call by the time the health wait has left (past it: no call, no). The binary is TAILSCALE: TAILSCALE_BIN when it is an absolute path, else the bare
+   * name found on PATH, so a vendor CLI earlier on PATH answers for the vendor's daemon, not the brew one.
+   */
+  const tailscaleRunning = async (leftMs: number, want?: string) => {
+    if (leftMs <= 0) return false;
+    const r = await env.exec([TAILSCALE, "status", "--json"], { timeoutMs: Math.min(STATUS_TIMEOUT_MS, leftMs) });
     if (r.rc !== 0 || r.timedOut) return false;
     try {
-      return (JSON.parse(r.out) as { BackendState?: unknown } | null)?.BackendState === "Running";
+      const j = JSON.parse(r.out) as { BackendState?: unknown; Version?: unknown } | null;
+      if (j?.BackendState !== "Running") return false;
+      return want === undefined || (typeof j.Version === "string" && sameVersion(j.Version, want));
     } catch {
       return false;
     }
@@ -663,7 +672,9 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
           if (stale === false) return undefined;
           // A root daemon's maps cannot be read by the update user (lsof exits 1): Tailscale's own status is the probe, as the verify reads it (OUP-655). The new pid is already
           // known to be running and not the old one (above); the daemon's version is the verify's check.
-          if (stale === undefined && inTailscaleRack(dirname(dirname(q.keg)), q.keg) && (await tailscaleRunning())) return undefined;
+          // A queued restart (not a release check, whose verify reads the version) also needs the daemon on the keg it expects: its Version is q.expect's.
+          const left = (q.healthWithinSec ? q.healthWithinSec * 1000 : healthMs) - (env.now() - start);
+          if (stale === undefined && inTailscaleRack(dirname(dirname(q.keg)), q.keg) && (await tailscaleRunning(left, !q.required && q.expect ? basename(q.expect) : undefined))) return undefined;
           why = stale ? `pid ${p.pid} still maps ${q.expect ? `a keg other than ${shown(q.expect)}` : "a deleted keg"}` : `lsof failed on pid ${p.pid}`;
         }
       }
