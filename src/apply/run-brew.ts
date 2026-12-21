@@ -15,9 +15,9 @@ import { STUCK_AFTER_RUNS, clearPendingRestart, pendingRestarts, recordPendingRe
 import type { ApplyConfig, ReleaseCheck } from "./config.ts";
 import { scrub } from "../scrub-url.ts";
 import { stripTerminal } from "../review.ts";
-import { LOG_ONLY, STOPPING_NOT_STARTED, onStop, type Exec } from "./exec.ts";
+import { isStopping, LOG_ONLY, STOPPING_NOT_STARTED, onStop, type Exec } from "./exec.ts";
 import { gkCheck, gkRelease, gkSnapshot, realGates, type GkEnv, type GkOptions } from "./gatekeeper.ts";
-import { caskRunning, lsofMaps, type KegEnv } from "./kegs.ts";
+import { caskAppRunning, caskRunning, lsofMaps, type KegEnv } from "./kegs.ts";
 import { appPolicy, howArgv } from "./running-app.ts";
 import { adoptInstalled, candidateRecordHold, staleSweepRecords, asUser, brewView, kegDirFor, failUnauthorized, findCheck, holdPath, holdState, pendingPath, runHook, savePending, trustState, type PendingCheck } from "./release-checks.ts";
 import { pinFilter } from "./pins.ts";
@@ -1313,6 +1313,42 @@ export async function casksSection(rt: RunCtx) {
       const uid = process.getuid?.() ?? 0;
       const secs = rule?.timeoutSec ?? 300;
       const bound = secs * 1000;
+      // A process from the cask is not the app: with an app stop, the app is running only when its bundle's own executable is (a command-line binary or a
+      // helper alone is not); with a launchd stop, only when launchd has the job loaded. Otherwise the quit would do nothing, the start would launch an app
+      // (or load a job) that was not running, and what still runs would make the stop fail on every run: the cask waits, as with no entry. An argv stop is
+      // the operator's own, so any process from the cask counts for it.
+      const stopHow = rule?.stop;
+      if (rule && pids.length && stopHow && !Array.isArray(stopHow)) {
+        let notApp = "";
+        // What cannot be read is a failure, never a quiet wait: a cask deferred on every run is never flagged.
+        let unreadWhy = "";
+        if ("app" in stopHow) {
+          if (!apps.length) unreadWhy = "an app stop is set, but the cask has no app to quit";
+          else if (!caskAppRunning(maps ?? "", apps).length) notApp = "the app is not running";
+        } else {
+          // 113: launchd has no such job (not loaded). Any other answer, or none, says nothing: a mistyped label is 113 too, and is the operator's to fix.
+          const pr = await x(["/bin/launchctl", "print", `gui/${uid}/${stopHow.launchd}`], { soft: true, timeoutMs: bound, ...LOG_ONLY });
+          if (pr.rc === 113 && !pr.timedOut) notApp = `the launchd job ${stopHow.launchd} is not loaded`;
+          else if (pr.rc !== 0 || pr.timedOut) unreadWhy = `whether launchd has the job ${stopHow.launchd} could not be read (launchctl print ${pr.timedOut ? `timed out after ${secs} s` : `exited ${pr.rc}`})`;
+          else {
+            // Loaded is not running: an on-demand job that is idle has nothing to quit, and a bootout and bootstrap would start it. print names the state.
+            const state = pr.out.match(/^\s*state = (.+?)\s*$/m)?.[1];
+            if (state === undefined) unreadWhy = `whether the launchd job ${stopHow.launchd} runs could not be read (launchctl print named no state)`;
+            else if (state !== "running") notApp = `the launchd job ${stopHow.launchd} is loaded and ${state}`;
+          }
+        }
+        if (unreadWhy) {
+          log.push(`  ${cask}: ${unreadWhy}; not touched`);
+          b.failed.push(`cask-stop:${cask}`);
+          b.flagged = true;
+          continue;
+        }
+        if (notApp) {
+          log.push(`  ${cask}: deferred — a process is running from it (pid ${pids.join(" ")}), but ${notApp}: not stopped or started; retried next run`);
+          b.casksRunning.push(cask);
+          continue;
+        }
+      }
       // The start, forced (the exec refuses an unforced command once oupdate is stopping), at most once whoever asks first (the finally, the stop-failed path or
       // a stop task), and never throwing: it answers with why it failed. The form is never picked from the stop's exit code (a stop killed by a signal, or one that
       // returns 36 mid-unload, says nothing about whether launchd still has the job): a launchd start with a plist is one chain, the bootstrap first and, when that
@@ -1343,7 +1379,14 @@ export async function casksSection(rt: RunCtx) {
             b.flagged = true;
             continue;
           }
-          if (idle.rc !== 0 || idle.timedOut) {
+          // A probe that never answers is broken, not a busy app: waiting would keep the cask for ever, never flagged.
+          if (idle.timedOut) {
+            log.push(`  ${cask}: the idle check timed out after ${secs} s; not touched`);
+            b.failed.push(`cask-probe:${cask}`);
+            b.flagged = true;
+            continue;
+          }
+          if (idle.rc !== 0) {
             log.push(`  ${cask}: busy (the idle check says the app is in use): waiting for idle, retried next run`);
             b.casksIdleWait.push(cask);
             continue;
@@ -1387,10 +1430,29 @@ export async function casksSection(rt: RunCtx) {
           }
           if (stopWhy) {
             started = true;
+            // A launchd stop that failed may leave launchd still unloading the job (a bootout that returned 36, or one ended at its bound): the start waits
+            // until launchd has let the job go, read every two seconds up to timeoutSec, so the bootstrap does not meet a job on its way out. A job still
+            // loaded at the end is left to the chain (the bootstrap fails as loaded, the kickstart runs it).
+            if (stopHow && !Array.isArray(stopHow) && "launchd" in stopHow && (sr.rc !== 0 || sr.timedOut)) {
+              const until = Date.now() + bound;
+              for (let i = 0; i < Math.max(1, Math.ceil(secs / 2)); i++) {
+                if (i > 0) await x(["/bin/sleep", "2"], { soft: true, force: true, timeoutMs: 5000, ...LOG_ONLY });
+                const pr = await x(["/bin/launchctl", "print", `gui/${uid}/${stopHow.launchd}`], { soft: true, force: true, timeoutMs: bound, ...LOG_ONLY });
+                // Only "still loaded" (0) is waited on: gone (113), an answer that says neither, the bound, or oupdate stopping (its stop task starts the app) end the wait.
+                if (pr.rc !== 0 || pr.timedOut || Date.now() >= until || isStopping()) break;
+              }
+            }
             const back = await bring();
-            log.push(`  ${cask}: stop failed (${stopWhy}); not updated, ${back === undefined ? "restarted" : `start failed (${back})`}`);
+            // The health check runs here too: after a failed stop it is how an app that did not come back shows.
+            let healthWhy = "";
+            if (back === undefined && rule.health) {
+              const h = await x(rule.health, { soft: true, force: true, timeoutMs: bound, ...LOG_ONLY });
+              if (h.rc !== 0 || h.timedOut) healthWhy = h.timedOut ? `timed out after ${secs} s` : `exited ${h.rc}`;
+            }
+            log.push(`  ${cask}: stop failed (${stopWhy}); not updated, ${back === undefined ? `restarted${healthWhy ? `, health check failed (${healthWhy})` : ""}` : `start failed (${back})`}`);
             b.failed.push(`cask-stop:${cask}`);
             if (back !== undefined) b.failed.push(`cask-start:${cask}`);
+            if (healthWhy) b.failed.push(`cask-health:${cask}`);
             b.flagged = true;
             continue;
           }

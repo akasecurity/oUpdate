@@ -2789,6 +2789,7 @@ describe("runningApps: what happens when a cask's app is running (OUP-625)", () 
   const E = { cask: "app", policy: "restart" as const, probe: ["/opt/x/idle"], stop: ["/opt/x/quit"], start: ["/opt/x/start"], health: ["/opt/x/up"], timeoutSec: 2 };
   const cfg = (e: object = {}) => ({ cfg: { runningApps: [{ ...E, ...e }] } });
   const UP = "brew upgrade --cask --greedy app";
+  const RUN_APP_TOP = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nX 66 u txt REG 1,4 1 2 /Applications/X.app/Contents/MacOS/X\n";
   test("idle: probe, stop, update, start and health run in that order, once each, and the digest says updated and restarted", async () => {
     // Fails on: the restart sequence in casksSection (run-brew.ts): a step missing, repeated or out of order.
     const r = await run({ ...base, lsof: [RUN, LSOF_NONE, LSOF_NONE] }, cfg());
@@ -2853,6 +2854,130 @@ describe("runningApps: what happens when a cask's app is running (OUP-625)", () 
     expect(r.brew).toContain("cask-health:app");
     expect(r.text).toContain("app: updated and restarted, health check failed (exited 1)");
   });
+  // The app itself (the main executable of an app bundle of the cask), and a helper app nested in the bundle.
+  const RUN_APP = RUN_APP_TOP;
+  const RUN_HELPER = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nHelper 67 u txt REG 1,4 1 2 /Applications/X.app/Contents/Library/LoginItems/Helper.app/Contents/MacOS/Helper\n";
+  const APP_FORM = { stop: { app: "X" }, start: { app: "X" } };
+  const LDL = "org.example.app";
+  const LD_FORM = { stop: { launchd: LDL }, start: { launchd: LDL, bootstrap: "/Library/LaunchAgents/org.example.app.plist" } };
+  const PRINT = `/bin/launchctl print gui/${process.getuid?.() ?? 0}/${LDL}`;
+  // launchctl print's answers in turn (the last one repeats): a loaded job that runs prints "state = running", an idle one "state = not running".
+  const RUNNING = { rc: 0, out: "gui/501/org.example.app = {\n\tstate = running\n\tpid = 4242\n}\n" };
+  const IDLE = { rc: 0, out: "gui/501/org.example.app = {\n\tstate = not running\n}\n" };
+  const printAnswers = (seq: { rc: number; out?: string }[]) => (e: HostExec): HostExec => async (argv, o) => {
+    if (argv.join(" ") !== PRINT) return e(argv, o);
+    await e(argv, o);
+    const a = seq.length > 1 ? seq.shift()! : seq[0]!;
+    return { rc: a.rc, out: a.out ?? "", err: "" };
+  };
+  test.each([["only its command-line binary", RUN], ["only a helper app inside the bundle", RUN_HELPER]])("an app stop with %s running: the app is not running, so it is neither quit nor opened; deferred, not failed", async (_n, lsof) => {
+    // Fails on: `restarting` counting any process from the cask (run-brew.ts): the app's quit ran, open -a started an app that was not running, and the
+    // helper still running made the stop "fail" on every run.
+    const r = await run({ ...base, lsof: [lsof, LSOF_NONE, LSOF_NONE] }, cfg(APP_FORM));
+    expect(r.calls.some((c) => c.startsWith("/usr/bin/osascript") || c.startsWith("/usr/bin/open") || c === UP || c.startsWith("/opt/x/"))).toBe(false);
+    expect(r.text).toMatch(/app: deferred — a process is running from it \(pid \d+\), but the app is not running: not stopped or started; retried next run/);
+    expect(r.brew).toContain("casks held (running): app");
+    expect(r.brew).not.toContain("cask-stop");
+    expect(r.rc).toBe(0);
+  });
+  test("an app stop with the app itself running: quit, updated and opened again", async () => {
+    // Fails on: the app check (run-brew.ts) missing the bundle's own executable.
+    const r = await run({ ...base, lsof: [RUN_APP, LSOF_NONE, LSOF_NONE] }, cfg(APP_FORM));
+    expect(r.calls).toContain('/usr/bin/osascript -e tell application "X" to quit');
+    expect(r.calls).toContain(UP);
+    expect(r.calls).toContain("/usr/bin/open -a X");
+    expect(r.text).toContain("app: updated and restarted");
+  });
+  test("a launchd stop whose job is not loaded, with a binary from the cask running: no bootout, no bootstrap of a job its owner unloaded; deferred", async () => {
+    // Fails on: `restarting` counting any process (run-brew.ts): bootout failed (3, not loaded), and the bootstrap start loaded a job the owner had unloaded.
+    const r = await run({ ...base, lsof: [RUN, LSOF_NONE, LSOF_NONE], rc: { [PRINT]: 113 } }, cfg(LD_FORM));
+    expect(r.calls.some((c) => c.includes("launchctl bootout") || c.includes("launchctl bootstrap") || c.includes("launchctl kickstart") || c === UP)).toBe(false);
+    expect(r.text).toContain(`app: deferred — a process is running from it (pid 55), but the launchd job ${LDL} is not loaded: not stopped or started; retried next run`);
+    expect(r.rc).toBe(0);
+  });
+  test.each([["exits 1 (not 113)", { rc: { [PRINT]: 1 } }, "exited 1"], ["times out", { timeout: [PRINT] }, "timed out after 2 s"]])("a launchd print before the stop that %s: launchd's answer is unread, so the cask is FAILED and flagged, never deferred quietly", async (_n, script, why) => {
+    // Fails on: every non-zero print read as "not loaded" (run-brew.ts): a mistyped label or a run outside the GUI session held the cask for ever, unflagged.
+    const r = await run({ ...base, lsof: [RUN, LSOF_NONE, LSOF_NONE], ...script }, cfg(LD_FORM));
+    expect(r.calls.some((c) => c.includes("launchctl bootout") || c.includes("launchctl bootstrap") || c === UP)).toBe(false);
+    expect(r.text).toContain(`app: whether launchd has the job ${LDL} could not be read (launchctl print ${why}); not touched`);
+    expect(r.brew).toContain("cask-stop:app");
+    expect(r.brew).not.toContain("casks held (running): app");
+    expect(r.rc).toBe(1);
+  });
+  test("an app stop for a cask with no app artifact can never act: FAILED and flagged, not deferred for ever", async () => {
+    // Fails on: caskAppRunning over an empty app list (run-brew.ts): the cask waited on every run, never flagged.
+    const r = await run({ ...base, caskApps: { app: [] }, lsof: [RUN, LSOF_NONE, LSOF_NONE] }, cfg(APP_FORM));
+    expect(r.calls.some((c) => c.startsWith("/usr/bin/osascript") || c.startsWith("/usr/bin/open") || c === UP)).toBe(false);
+    expect(r.text).toContain("app: an app stop is set, but the cask has no app to quit; not touched");
+    expect(r.brew).toContain("cask-stop:app");
+    expect(r.rc).toBe(1);
+  });
+  test("a launchd stop whose job is loaded but not running (an on-demand agent), with a binary from the cask running: deferred, no bootout and no bootstrap", async () => {
+    // Fails on: the launchd check reading "loaded" as running (run-brew.ts): the bootout ran, the binary still running made the stop fail, and the bootstrap
+    // started a job that was idle, on every run.
+    const r = await run({ ...base, lsof: [RUN, LSOF_NONE, LSOF_NONE] }, { ...cfg(LD_FORM), wrapExec: printAnswers([IDLE]) });
+    expect(r.calls.some((c) => c.includes("launchctl bootout") || c.includes("launchctl bootstrap") || c === UP)).toBe(false);
+    expect(r.text).toContain(`app: deferred — a process is running from it (pid 55), but the launchd job ${LDL} is loaded and not running: not stopped or started; retried next run`);
+    expect(r.rc).toBe(0);
+  });
+  test("a launchd stop whose job is loaded: bootout, update, bootstrap", async () => {
+    // Fails on: the launchd check (run-brew.ts) reading a loaded job as not loaded.
+    const r = await run({ ...base, lsof: [RUN, LSOF_NONE, LSOF_NONE] }, { ...cfg(LD_FORM), wrapExec: printAnswers([RUNNING]) });
+    expect(r.calls).toContain(PRINT);
+    expect(r.calls).toContain(UP);
+    expect(r.text).toContain("app: updated and restarted");
+  });
+  test("a launchd stop that fails while launchd still has the job: the start waits until launchd has let it go, then the health check runs", async () => {
+    // Fails on: the stop-failed path starting at once (run-brew.ts): a bootout that returned 36 mid-unload met a bootstrap while the job was still loaded,
+    // and no health check said the app was down.
+    const r = await run({ ...base, lsof: [RUN, LSOF_NONE, LSOF_NONE], rc: { [`/bin/launchctl bootout gui/${process.getuid?.() ?? 0}/${LDL}`]: 36 }, }, { ...cfg({ ...LD_FORM, timeoutSec: 10 }), wrapExec: printAnswers([RUNNING, RUNNING, { rc: 113 }]) });
+    expect(r.calls).not.toContain(UP);
+    const boot = r.calls.findIndex((c) => c.includes("launchctl bootstrap"));
+    const prints = r.calls.map((c, i) => (c === PRINT ? i : -1)).filter((i) => i >= 0);
+    // One print before the stop (loaded), then the reads after the failed stop until the job is gone, with a sleep between; the bootstrap after the last.
+    expect(prints).toHaveLength(3);
+    expect(boot).toBeGreaterThan(prints.at(-1)!);
+    expect(r.calls.slice(prints[1]!, prints[2]!)).toContain("/bin/sleep 2");
+    expect(r.calls.indexOf("/opt/x/up")).toBeGreaterThan(boot);
+    expect(r.text).toContain("app: stop failed (exited 36); not updated, restarted");
+    expect(r.brew).toContain("cask-stop:app");
+  });
+  test("a failed launchd stop whose job stays loaded: the wait ends at timeoutSec, then the start chain runs once", async () => {
+    // Fails on: the settle loop (run-brew.ts) waiting past its bound, or never starting the app when launchd keeps the job.
+    const real = Date.now;
+    let t = real();
+    Date.now = () => (t += 3_000);
+    try {
+      const r = await run({ ...base, lsof: [RUN, LSOF_NONE, LSOF_NONE], rc: { [`/bin/launchctl bootout gui/${process.getuid?.() ?? 0}/${LDL}`]: 36 } }, { ...cfg({ ...LD_FORM, timeoutSec: 6 }), wrapExec: printAnswers([RUNNING]) });
+      expect(r.calls.filter((c) => c === PRINT).length).toBeLessThanOrEqual(4);
+      expect(r.calls.filter((c) => c.includes("launchctl bootstrap"))).toHaveLength(1);
+      expect(r.text).toContain("app: stop failed (exited 36); not updated");
+    } finally {
+      Date.now = real;
+    }
+  });
+  test("a failed launchd stop whose print answers neither loaded nor gone: the wait ends at once and the start runs", async () => {
+    // Fails on: the settle loop waiting the whole timeoutSec on a print that cannot answer (run-brew.ts).
+    const r = await run({ ...base, lsof: [RUN, LSOF_NONE, LSOF_NONE], rc: { [`/bin/launchctl bootout gui/${process.getuid?.() ?? 0}/${LDL}`]: 36 }, }, { ...cfg({ ...LD_FORM, timeoutSec: 60 }), wrapExec: printAnswers([RUNNING, { rc: 5 }]) });
+    expect(r.calls.filter((c) => c === "/bin/sleep 2")).toHaveLength(0);
+    expect(r.calls.filter((c) => c.includes("launchctl bootstrap"))).toHaveLength(1);
+  });
+  test("a failed stop runs the health check after the start, and a failed health check is FAILED too", async () => {
+    // Fails on: the stop-failed path skipping health (run-brew.ts): an app that did not come back after a failed stop went unseen.
+    const r = await run({ ...base, lsof: [RUN, LSOF_NONE, LSOF_NONE], rc: { "/opt/x/quit": 1, "/opt/x/up": 1 } }, cfg());
+    expect(r.calls.indexOf("/opt/x/up")).toBeGreaterThan(r.calls.indexOf("/opt/x/start"));
+    expect(r.text).toContain("app: stop failed (exited 1); not updated, restarted, health check failed (exited 1)");
+    expect(r.brew).toContain("cask-health:app");
+  });
+  test("a probe that times out is a failure, flagged, not a busy app waiting for ever", async () => {
+    // Fails on: `idle.timedOut` read as busy (run-brew.ts): a hung probe kept its cask waiting for idle on every run, never flagged.
+    const r = await run({ ...base, lsof: [RUN, LSOF_NONE, LSOF_NONE], timeout: ["/opt/x/idle"] }, { cfg: { stuckAfter: 1, runningApps: [E] } });
+    expect(r.calls.some((c) => c === "/opt/x/quit" || c === UP || c === "/opt/x/start")).toBe(false);
+    expect(r.text).toContain("app: the idle check timed out after 2 s; not touched");
+    expect(r.brew).toContain("cask-probe:app");
+    expect(r.brew).not.toContain("casks waiting for idle");
+    expect(r.rc).toBe(1);
+  });
   test("an app that was not running is just updated: no probe, no stop, no start, no health", async () => {
     // Fails on: the restart steps running without a running process (run-brew.ts): an idle cask was quit and started for nothing.
     const r = await run({ ...base, lsof: [LSOF_NONE] }, cfg());
@@ -2890,13 +3015,16 @@ describe("runningApps: what happens when a cask's app is running (OUP-625)", () 
     ["a launchd label with a plist", { launchd: "org.example.app" }, { launchd: "org.example.app", bootstrap: "/Library/LaunchAgents/org.example.app.plist" }, [`/bin/launchctl bootout gui/${uid}/org.example.app`], [`/bin/launchctl bootstrap gui/${uid} /Library/LaunchAgents/org.example.app.plist`]],
   ])("stop and start given as %s become these argvs", async (_n, stop, start, stopCalls, startCalls) => {
     // Fails on: the stop and start argv builders (running-app.ts): the wrong program, domain or quoting reached the host.
-    const r = await run({ ...base, lsof: [RUN, LSOF_NONE, LSOF_NONE] }, cfg({ stop, start }));
+    // An app stop acts only on the app itself running (its bundle's executable), not on a command-line binary from the cask.
+    const r = await run({ ...base, lsof: ["app" in stop ? RUN_APP_TOP : RUN, LSOF_NONE, LSOF_NONE] }, { ...cfg({ stop, start }), wrapExec: printAnswers([RUNNING]) });
     for (const c of [...stopCalls, ...startCalls]) expect(r.calls).toContain(c);
   });
   test("the start and stop argvs oUpdate builds from an app or launchd form (what the fake exec saw) are not a kill, pkill, killall, launchctl kill or kickstart -k (the config refusal is tested separately; README: the exec layer ends a command that outlives its bound)", async () => {
     // Fails on: a kill argv in the restart path (run-brew.ts, running-app.ts). A command that outlives timeoutSec is ended by the exec layer, not by an argv of ours (README).
     for (const [stop, start] of [[{ launchd: "org.example.app" }, { launchd: "org.example.app", bootstrap: "/Library/LaunchAgents/org.example.app.plist" }], [{ app: "Example" }, { launchd: "org.example.app" }]] as const) {
-      const r = await run({ ...base, lsof: [RUN, LSOF_NONE, LSOF_NONE], timeout: ["/opt/x/quit"] }, cfg({ stop, start }));
+      const r = await run({ ...base, lsof: ["app" in stop ? RUN_APP_TOP : RUN, LSOF_NONE, LSOF_NONE], timeout: ["/opt/x/quit"] }, { ...cfg({ stop, start }), wrapExec: printAnswers([RUNNING]) });
+      // The stop was issued (the app or the job was running): the row checks the argvs of a real stop and start, not of a deferred cask.
+      expect(r.calls.some((c) => c.includes("launchctl bootout") || c.startsWith("/usr/bin/osascript"))).toBe(true);
       expect(r.calls.some((c) => /(^|\/)(kill|pkill|killall)( |$)/.test(c) || c.includes("launchctl kill") || /kickstart (-\w*k|--kill)/.test(c))).toBe(false);
     }
   });
@@ -3019,6 +3147,8 @@ describe("runningApps: what happens when a cask's app is running (OUP-625)", () 
       return async (argv, o2) => {
         const line = argv.join(" ");
         const r = await e(argv, o2);
+        // print: a loaded job runs (the app is up), an unloaded one is no such job.
+        if (line === `/bin/launchctl print ${label}`) return loaded ? { rc: 0, out: `${label} = {\n\tstate = running\n}\n`, err: "" } : { rc: 113, out: "", err: "Could not find service" };
         if (line === `/bin/launchctl bootout ${label}` && r.rc === 0 && !o.stayLoaded) loaded = false;
         if (line.startsWith("/bin/launchctl bootstrap") && r.rc === 0) {
           if (loaded) return { rc: 37, out: "", err: "Bootstrap failed: 37: Operation already in progress (already loaded)" };

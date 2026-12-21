@@ -464,15 +464,53 @@ const LAUNCHD_LABEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$/;
 const APP_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,100}$/;
 const absArgvOf = (a: unknown): a is string[] => Array.isArray(a) && a.length > 0 && a.length <= RESTART_ARGV_MAX && a.every(argWord) && isAbsolute(a[0] as string);
 
-/** An argv that sends a signal: oUpdate sends none, and refuses to be configured to (an operator's other argv is the operator's own). */
+// The programs that signal a process, the launchctl verbs that signal or unload a job (an unload belongs in the {"launchd"} form, whose start is checked
+// against it), the programs that run the rest of their argv as a command, and the ones that run a script given as text.
+const SIGNAL_PROGRAMS = new Set(["kill", "pkill", "killall"]);
+const LAUNCHCTL_REFUSED = new Set(["kill", "stop", "remove", "bootout", "unload"]);
+const WRAPPERS = new Set(["env", "nice", "nohup", "time", "timeout", "gtimeout", "caffeinate", "arch", "sudo", "doas", "command", "exec", "xargs", "stdbuf", "taskpolicy", "script", "sandbox-exec"]);
+const SCRIPT_RUNNERS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "osascript"]);
+// In a script's text: one of the signal programs as a word of its own, a refused launchctl verb, or a kickstart -k.
+const SIGNAL_TEXT = /(?:^|[^\w.-])(?:kill|pkill|killall)(?![\w.-])|launchctl\s+(?:kill|stop|remove|bootout|unload)(?![\w.-])|kickstart\s+(?:-[a-z]*k|--kill)/i;
+
+/**
+ * An argv that sends a signal or unloads a launchd job: oUpdate sends none, and refuses to be configured to (an operator's other argv is the operator's own).
+ * The program's last path part is read without case (the file system ignores it: /bin/KILL is kill); behind a wrapper (env, nice, sudo and the like, or
+ * launchctl asuser) every later word counts as a program and its text is read for the same words (env -S "kill 1"); a shell or osascript has its script
+ * text read too. A kickstart with -k anywhere in the argv is refused whatever runs it. A program that is none of these keeps its arguments.
+ */
 function signalArgv(a: string[]): boolean {
-  const base = a[0]!.split("/").at(-1)!;
-  if (base === "kill" || base === "pkill" || base === "killall") return true;
-  if (base === "launchctl" && a.includes("kill")) return true;
-  return a.includes("kickstart") && a.some((w) => w === "--kill" || /^-[A-Za-z]*k[A-Za-z]*$/.test(w));
+  let wrapped = false;
+  for (let i = 0; i < a.length; i++) {
+    const base = a[i]!.split("/").at(-1)!.toLowerCase();
+    if (SIGNAL_PROGRAMS.has(base)) return true;
+    if (wrapped && SIGNAL_TEXT.test(a[i]!)) return true;
+    if (base === "launchctl") {
+      const verbs = a.slice(i + 1).map((w) => w.toLowerCase());
+      if (verbs.some((v) => LAUNCHCTL_REFUSED.has(v))) return true;
+      // launchctl asuser <uid> <command…> runs a command: what follows is read as behind a wrapper.
+      if (verbs[0] === "asuser") {
+        wrapped = true;
+        i += 2;
+        continue;
+      }
+      break;
+    }
+    if (SCRIPT_RUNNERS.has(base)) {
+      if (a.slice(i + 1).some((w) => SIGNAL_TEXT.test(w))) return true;
+      break;
+    }
+    if (WRAPPERS.has(base)) wrapped = true;
+    else if (!wrapped) break;
+  }
+  return a.some((w) => w.toLowerCase() === "kickstart") && a.some((w) => w === "--kill" || /^-[A-Za-z]*k[A-Za-z]*$/.test(w));
 }
 const noSignal = (a: string[], key: string, where: string): string[] => {
-  if (signalArgv(a)) throw new Error(`${where}.${key} must not be a kill, pkill, killall, launchctl kill or kickstart -k argv (oUpdate sends no signal)`);
+  if (signalArgv(a)) {
+    throw new Error(
+      `${where}.${key} must not be a kill, pkill, killall, launchctl kill, stop, remove, bootout or unload, or kickstart -k argv, behind a wrapper such as env, nice or sudo, or in a shell or osascript script (oUpdate sends no signal; a launchd stop is {"launchd": "<label>"})`,
+    );
+  }
   return a;
 };
 
