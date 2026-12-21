@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { installView } from "../src/install-closure.ts";
 import { prepass } from "../src/prepass.ts";
-import { scaled } from "./machine-speed.ts";
+import { ROW_TIMEOUT_MS, scaled } from "./machine-speed.ts";
+import { settle } from "./settle.ts";
 
 const enc = new TextEncoder();
 // docs/ is left out of the plain widen, so only reading the option's file (or every file) reaches docs/evil.js.
@@ -118,11 +119,15 @@ describe("runner options main already widens or moves on", () => {
   });
   test("a crafted chain of nested runners with value options is read in about the time main takes", () => {
     for (const hook of ["npx --cache npx ".repeat(10000) + "x", "npx --cache npx npx ".repeat(7000) + "x", "npx --shell sh ".repeat(10000) + "-c x"]) {
-      const t0 = performance.now();
-      reaches(hook);
-      expect(performance.now() - t0).toBeLessThan(scaled(1000));
+      // Red only when every one of up to three runs misses the bound (settle): a stalled runner stretches one run, a quadratic read every run.
+      const read = () => {
+        const t0 = performance.now();
+        reaches(hook);
+        return performance.now() - t0;
+      };
+      expect(settle(read, (ms) => ms < scaled(1000)).last).toBeLessThan(scaled(1000));
     }
-  });
+  }, ROW_TIMEOUT_MS);
   test.each(["npx --script-shell node .", "npx --script-shell=bash node ."])("%s: the package's main is read, as on main", (hook) => {
     expect(reaches(hook)).toBe(true);
   });
