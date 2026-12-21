@@ -236,6 +236,14 @@ describe("apply", () => {
     expect(w2.calls.filter((c) => c.startsWith("pi "))).toEqual([]);
   });
 
+  test("a command name from settings.json reaches the part with no separator or parenthesis", async () => {
+    // Fails on: the unsupported command written raw into the FAILED part: ";" splits the part and ")" ends it early.
+    const w = world({});
+    w.files.set(SETTINGS, JSON.stringify({ npmCommand: ["p;nm (x)"], packages: ["npm:example-pi-ext@0.48.0"] }));
+    const r = await w.go();
+    expect(r.rows[0]).toContain("example-pi-ext FAILED (pi uses p,nm [x], not npm)");
+  });
+
   test("a stage that installed another version than the candidate is a FAILED part", async () => {
     // Fails on: the staged version check in stageNpm: a candidate of another version reviewed as the one named.
     const w = world({ stagedVersion: "0.48.9" });

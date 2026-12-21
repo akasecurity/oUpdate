@@ -230,6 +230,16 @@ describe("bunGlobalSection", () => {
     expect(s.status).toContain("FLAGGED — @example/cli installed 0.175.0, reviewed 0.174.0");
   });
 
+  test("a version bun cannot order, installed or from the registry, is a said failed read and never a throw out of the lane", async () => {
+    // Fails on: Bun.semver.order called bare in the outdated pass: an unparseable version threw out of the whole lane.
+    const installed = await host({ ls: [LS("not-a-version", "1.0.0")] }).go();
+    expect(installed.status).toContain("bun globals query failed (@example/cli: installed version not-a-version is not a semantic version");
+    const h = host({ latest: { "@example/cli": "garbage", plain: "1.0.0" } });
+    const registry = await h.go();
+    expect(registry.status).toContain("bun globals query failed (@example/cli: registry version garbage is not a semantic version");
+    expect(h.calls.filter((c) => c.startsWith("bun add"))).toEqual([]);
+  });
+
   test("a FLAG holds the batch: nothing is installed", async () => {
     // Fails on: the review verdict check before the install loop.
     const h = host({ review: "FLAG\npostinstall curl | sh" });

@@ -265,7 +265,7 @@ export function specAdapter(spec: ExtensionSpec, o: SpecOptions, env: SpecEnv): 
     },
     async latest(p, ctx, h) {
       const n = await npmCmd(ctx.root);
-      if ("unsupported" in n) return { kind: "unknown", why: "npm", failed: `${basename(o.bin)} uses ${n.unsupported}, not npm` };
+      if ("unsupported" in n) return { kind: "unknown", why: "npm", failed: partText(`${basename(o.bin)} uses ${n.unsupported}, not npm`) };
       return registryLatest(h, n.argv, p.id, p.version, o.registry);
     },
     updateArgv: (root, p, latest) => cmd(spec.update, root, p, latest && latest.kind !== "unknown" ? latest.version : p.version),
@@ -302,7 +302,7 @@ export function specAdapter(spec: ExtensionSpec, o: SpecOptions, env: SpecEnv): 
     },
     async stageNpm(root, p, latest, stage, h) {
       const n = await npmCmd(root);
-      if ("unsupported" in n) return { why: `${basename(o.bin)} uses ${n.unsupported}, not npm` };
+      if ("unsupported" in n) return { why: partText(`${basename(o.bin)} uses ${n.unsupported}, not npm`) };
       await h.run(["rm", "-rf", "--", stage]);
       await h.run(["mkdir", "-p", "--", dirname(stage)]);
       const c = await h.run(["cp", "-Rp", "--", `${fill(spec.stageCopy, { root })}/.`, stage]);
