@@ -480,7 +480,10 @@ export interface ApplyDeps {
   signals?: SignalSource;
   /** Called after the stop line on a signal (default: process.exit). */
   exit?: (code: number) => void;
-  /** Stops the commands still running on a signal (default: killLive, SIGTERM then SIGKILL; nothing new starts after). */
+  /**
+   * Stops the commands still running on a signal (default: killLive, SIGTERM then SIGKILL; nothing new starts after).
+   * The default returns once the killed process groups are gone, or after KILL_WAIT_MS (3 s), so the stop tasks run after them.
+   */
   stopLive?: () => Promise<void> | void;
   /**
    * Handle SIGHUP (default: only when stdin is a terminal). Under nohup or launchd stdin is not a

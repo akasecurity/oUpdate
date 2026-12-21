@@ -707,6 +707,48 @@ describe("realExec: process groups (slice 7 re-review)", () => {
     }
   });
 
+  test("with no bound given, a group that never goes is waited for KILL_WAIT_MS, not less and not much more", async () => {
+    // Mutants caught: the default bound dropped (no wait) or replaced by another number.
+    const ready = join(root, "wait3.pid");
+    const p = realExec(["/bin/sh", "-c", `trap "" TERM; sleep 30 & echo $! > ${ready}; wait`]);
+    expect(await until(() => existsSync(ready) && readFileSync(ready, "utf8").trim() !== "", 3000)).toBe(true);
+    try {
+      const t0 = performance.now();
+      await killLive(0, { alive: () => true });
+      const took = performance.now() - t0;
+      expect(took).toBeGreaterThanOrEqual(KILL_WAIT_MS - 20);
+      expect(took).toBeLessThan(KILL_WAIT_MS + 1500);
+      await p;
+    } finally {
+      resetStopping();
+    }
+  }, 10_000);
+
+  test("groupAlive looks at the whole group: a member that outlives its leader keeps the group alive", async () => {
+    // Mutant caught: groupAlive checking only the leader's pid (the stop would not wait for a member still running).
+    const { spawn } = await import("node:child_process");
+    const leader = spawn("/bin/sh", ["-c", "sleep 30 >/dev/null 2>&1 </dev/null & echo $!"], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+    let out = "";
+    leader.stdout!.on("data", (d) => (out += String(d)));
+    await new Promise((r) => leader.on("close", r));
+    const pgid = leader.pid!;
+    const member = Number(out.trim());
+    try {
+      expect(member).toBeGreaterThan(0);
+      // The leader has exited and been reaped; its member is still running in the same group.
+      expect(() => process.kill(pgid, 0)).toThrow();
+      expect(groupAlive(pgid)).toBe(true);
+      process.kill(-pgid, "SIGKILL");
+      expect(await until(() => !groupAlive(pgid), 3000)).toBe(true);
+    } finally {
+      try {
+        process.kill(-pgid, "SIGKILL");
+      } catch {
+        // already gone
+      }
+    }
+  }, 10_000);
+
   test("by default killLive returns only once a killed real group is gone", async () => {
     const pidFile = join(root, "linger.pid");
     const p = realExec(["/bin/sh", "-c", `trap "" TERM; sleep 30 & echo $! > ${pidFile}; wait`]);
