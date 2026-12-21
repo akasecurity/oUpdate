@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { lapTimer } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -117,23 +118,25 @@ test("the quiet lines do not run the changed file under bash, sh and dash", () =
   }
 });
 
-// Time. A long run of backslashes and many words with backslashes: 0.125, 1 and 8 MB (the words from 0.0625 to 1 MB). Each size must
+// Time. A long run of backslashes and many words with backslashes: 0.125, 0.5 and 2 MB (the words from 0.0625 to 1 MB). Each read is timed with lapTimer (the
+// smaller of the wall and the CPU time: a loaded host's waits do not count), and the largest size is 2 MB, not 8: at 8 MB the row took about a minute alone
+// and past its 90 s bound in a loaded shard. Each size must
 // stay within a small multiple (12: a hook with a widening line gets a second, narrow, read, so it costs about twice what the plain control does; grows() below is the linearity guard) of the same size of plain lines, plus a floor that grows with the size, and must grow no faster than the
-// size from one size to the next (a quadratic scan takes seconds at 0.125 MB and minutes at 1 MB).
-const grows = (small: number, large: number, factor: number, floor = 2): boolean => large < 3 * factor * Math.max(small, floor);
+// size from one size to the next: at most twice the size factor (a size step of 4 allows 8 times the time; a quadratic scan takes 16 times).
+const grows = (small: number, large: number, factor: number, floor = 2): boolean => large < 2 * factor * Math.max(small, floor);
 const rep = (mb: number, unit: string) => unit.repeat(Math.max(1, Math.floor((mb * 1_000_000) / unit.length)));
 const timed = (line: string): { ms: number; held: boolean } => {
   const old = files(release("1.0.0", "sh install.sh", "docs", "file"));
   const now = files(release("1.0.1", "sh install.sh", "docs", "file"));
   old.set("install.sh", enc(line));
   now.set("install.sh", enc(line));
-  const s = performance.now();
+  const lap = lapTimer();
   const h = holds(old, now);
-  return { ms: performance.now() - s, held: h };
+  return { ms: lap(), held: h };
 };
 // The control is the same size of plain lines, or for many words the same words with quotes where the others have backslashes.
 const shapes: [string, number[], (mb: number) => string, (mb: number) => string][] = [
-  ["a run of doubled backslashes", [0.125, 1, 8], (mb) => `echo ${rep(mb, "\\\\")}; node d\\ocs/evil.js\n`, (mb) => `${rep(mb, "echo ab cd ef\n")}node docs/evil.js\n`],
+  ["a run of doubled backslashes", [0.125, 0.5, 2], (mb) => `echo ${rep(mb, "\\\\")}; node d\\ocs/evil.js\n`, (mb) => `${rep(mb, "echo ab cd ef\n")}node docs/evil.js\n`],
   ["many words with backslashes", [0.0625, 0.25, 1], (mb) => `${rep(mb, "a\\ b\\\\c ")}\nnode d\\ocs/evil.js\n`, (mb) => `${rep(mb, "a 'b' 'bc' ")}\nnode docs/evil.js\n`],
 ];
 for (const [label, sizes, make, plain] of shapes) {
