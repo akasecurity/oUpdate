@@ -8766,7 +8766,10 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean; exp?: 
       }
       const before = B.slice(Math.max(0, exprStart - 200), exprStart);
       const st = ST4.exec(before);
-      if (st && !KW.test(st[1]!)) {
+      // A `name :` is an object key only after `{` or `,`; after a `?` it is the middle of a conditional (`exports.h = x ? y : function (n) {}`), after a statement start a label:
+      // the function is then stored under no name, and is read as a function with no name (held unless it is a callback argument) or a named expression.
+      const keyed = st && (st[2] !== ":" || /[{,]/.test(B[skipBack(exprStart - before.length + st.index) - 1] ?? ""));
+      if (st && !KW.test(st[1]!) && keyed) {
         const at = exprStart - before.length + st.index;
         names.push({ name: st[1]!, at, prop: st[2] === ":" || /\.\s*$/.test(B.slice(Math.max(0, at - 20), at)) });
       }
@@ -8785,7 +8788,10 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean; exp?: 
         }
         const prev = B[k - 1] ?? ";";
         // A newline starts a statement only after a token that can end one; a `:` does when no `?` of a conditional is open (`case 1:`, a label).
-        const label = prev === ":" && /(?:^|[;{}\n:])\s*(?:case\b[^:?]*|default|[A-Za-z_$][\w$]*)\s*:$/.test(B.slice(Math.max(0, k - 200), k));
+        // ... and no `?` of a conditional is still open before it (`x ? x ? a : y : function g`): `?` that are not `?.` or `??` against the `:` before this one, since the last ; { }.
+        const seg = B.slice(Math.max(0, k - 200), k).split(/[;{}]/).pop()!;
+        const openQ = (seg.match(/(?<!\?)\?(?![.?])/g)?.length ?? 0) - (seg.slice(0, -1).match(/:/g)?.length ?? 0);
+        const label = prev === ":" && openQ <= 0 && /(?:^|[;{}\n:])\s*(?:case\b[^:?]*|default|[A-Za-z_$][\w$]*)\s*:$/.test(B.slice(Math.max(0, k - 200), k));
         // i++ ends a statement; so does a string, template or regex literal (blanked in B, so `prev` is the operator before it): `const p = a + 'x'\nfunction g`.
         const post = ((prev === "+" || prev === "-") && B[k - 2] === prev) || /["'`\/]$/.test(text.slice(k, fpos).trimEnd());
         exprNamed = !(k <= 0 || /[;{}]/.test(prev) || label || (nl && (post || !/[([,=?|&+\-*\/%<>!^~.:]/.test(prev))) || /(?<![\w$.])(?:export|default)$/.test(B.slice(Math.max(0, k - 10), k)));
