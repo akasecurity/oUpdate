@@ -1325,3 +1325,21 @@ describe("OUP-588: the wrapper table's unique long prefixes, and the spellings o
     expect(testHeld(line)).toEqual(["file test/setup.js"]);
   });
 });
+
+describe("OUP-583 B: a script path behind flock is read as the command of a piped stage", () => {
+  // flock FILE CMD runs CMD after its own options and the lock file operand; the sink reader did not step it, so `flock /tmp/l ./sub/x.js "$x" | cat` released.
+  // Fails on: unwrapSink's wrapper step (flock is not in the WRAP_STEP table).
+  const wr = ["flock /tmp/l", "flock -x /tmp/l", "flock -n /tmp/l", "flock -w 5 /tmp/l", "flock -w5 /tmp/l", "flock -xn /tmp/l", "flock --exclusive /tmp/l", "flock --timeout=5 /tmp/l", "flock -E 3 /tmp/l", "flock -o /tmp/l", "flock -s /tmp/l"];
+  test.each(wr.flatMap((w) => [`sh -c '${w} ./sub/x.js "$x"'`, `${w} ./sub/x.js "$x"`]))("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toEqual(held(line));
+  });
+  // An option the table does not know (-c takes the command as a string, so no command word follows the file) stops the step: the piped line still holds the file the command names.
+  test.each(["flock --bogus /tmp/l ./sub/x.js", "flock -c 'true' /tmp/l ./sub/x.js"].flatMap((l) => [l, `sh -c '${l.replace(/'/g, "'\\''")}'`]))("%s", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+    expect(held(`${line} | cat`)).toContain("file sub/x.js");
+  });
+  test.each(wr.flatMap((w) => [`sh -c '${w} echo "$a"' | cat`, `${w} echo "$a" | cat`]))("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+});

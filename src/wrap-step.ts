@@ -10,6 +10,8 @@ export const WRAP_STEP: Record<string, WrapStep> = {
   caffeinate: { sf: "dimsu", sv: "tw", operands: 0 },
   arch: { flag: /^-(?:arm64|arm64e|x86_64|x86_64h|i386|32|64|c)$/, sv: "de", val: /^-arch$/, attached: /^-arch=.*$/, operands: 0 },
 };
+// flock FILE CMD: read by the sink reader only (flock is a launcher word of the stage reader, which walks it by its own rules, so it is not in WRAP_STEP). -c takes the command as a string, so no command word follows: it is no entry here, and an option the table does not know stops the step.
+export const FLOCK_STEP: WrapStep = { sf: "sexuonF", sv: "wE", lf: ["shared", "exclusive", "unlock", "nonblock", "nb", "no-fork", "close", "verbose"], lv: ["timeout", "wait", "conflict-exit-code"], operands: 1 };
 // How the table reads a wrapper's options: sf and sv are the short flags and the short value options (they cluster: `timeout -fs KILL`, `caffeinate -it 5`, with the value attached or the next word),
 // lf and lv the long ones (a unique prefix is enough, `--fore`, and a value is `--name=v` or the next word), flag, val and attached the words that are matched whole.
 // operands: the words after the options (timeout's duration, chrt's priority); digits: the operand is stepped only when it is all digits (util-linux chrt: -o, -b, -i and -d take none).
@@ -21,9 +23,9 @@ let wrapStepCalls = 0;
 export function wrapStepCount(): number {
   return wrapStepCalls;
 }
-export function wrapStep(name: string, w: string[], from: number, lenient = false): number | undefined {
+export function wrapStep(name: string, w: string[], from: number, lenient = false, table: WrapStep = WRAP_STEP[name]!): number | undefined {
   wrapStepCalls++;
-  const t = WRAP_STEP[name]!;
+  const t = table;
   const open = (x: string): boolean => /[$`\u0005]/.test(x);
   let i = from;
   while (i < w.length && w[i]!.startsWith("-") && w[i] !== "--") {
