@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { classifyJs, processHazard, provablyStatic } from "../src/install-closure.ts";
 import { lapTimer, ROW_TIMEOUT_MS, scaled } from "./machine-speed.ts";
+import { SETTLE_ATTEMPTS, settle } from "./settle.ts";
 
 // A file with a long run of blank lines must read in linear time. The strict-file check looked for an import or export
 // declaration at the start of a line with a pattern whose whitespace part swallowed the rest of the run at every line break.
@@ -54,15 +55,17 @@ const MB = 8 * 1024 * 1024;
 for (const [name, mk] of SHAPES) {
   test(`8 MB of ${name} reads in linear time`, () => {
     const src = mk(MB);
-    const lap1 = lapTimer();
-    provablyStatic(src);
-    const ms1 = lap1();
-    const lap2 = lapTimer();
-    classifyJs("pkg/lib/x.js", src);
-    const ms2 = lap2();
-    expect(ms1).toBeLessThan(5000);
-    expect(ms2).toBeLessThan(5000);
-  }, ROW_TIMEOUT_MS);
+    const read = () => {
+      const lap1 = lapTimer();
+      provablyStatic(src);
+      const ms1 = lap1();
+      const lap2 = lapTimer();
+      classifyJs("pkg/lib/x.js", src);
+      return Math.max(ms1, lap2());
+    };
+    // Red only when every one of up to three runs misses the bound (settle): a stalled runner stretches one run, a quadratic read every run.
+    expect(settle(read, (ms) => ms < 5000).last).toBeLessThan(5000);
+  }, ROW_TIMEOUT_MS * SETTLE_ATTEMPTS);
 }
 
 // Small enough to run on the quadratic reader too, so this fails there: 64 KiB of blank lines took seconds.

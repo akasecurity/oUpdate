@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
+import { SETTLE_ATTEMPTS, settle } from "./settle.ts";
 
 const enc = new TextEncoder();
 const map = (f: Record<string, string>): FileMap => new Map(Object.entries(f).map(([k, v]) => [k, enc.encode(v)]));
@@ -566,13 +567,20 @@ describe("round 12: unresolvable cd targets, npm exec flags after the command, b
 
   test("3. deep wrapper recursion widens instead of crashing", () => {
     for (const hook of ["npx ".repeat(20000) + "x", "pnpm exec ".repeat(20000) + "x", "npm exec ".repeat(20000)]) {
-      const t = lapTimer();
-      expect(testHeld(hook), hook.slice(0, 12)).toBe(true);
-      expect(t()).toBeLessThan(30000);
+      // Red only when every one of up to three runs misses the bound (settle): a stalled runner stretches one run, a blow-up every run.
+      const { last } = settle(
+        () => {
+          const t = lapTimer();
+          expect(testHeld(hook), hook.slice(0, 12)).toBe(true);
+          return t();
+        },
+        (ms) => ms < 30000,
+      );
+      expect(last).toBeLessThan(30000);
     }
-    // bun's default test timeout is 5 s and these three reads take about 2.5 s on dev, 5.7 s on a CI runner: the test is given three times
-    // the per-hook bound above, so the bound (30 s each) is the line that fails on a blow-up and a slow runner does not trip the default.
-  }, 90_000);
+    // bun's default test timeout is 5 s and these three reads take about 2.5 s on dev, 5.7 s on a CI runner: the test is given the per-hook bound above for
+    // every hook and every run, so the bound (30 s each) is the line that fails on a blow-up and a slow runner does not trip the default.
+  }, 90_000 * SETTLE_ATTEMPTS);
 
   test("3b. a long wrapper chain is read without crashing", () => {
     const t = lapTimer();

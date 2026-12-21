@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { ROW_TIMEOUT_MS, lapTimer } from "./machine-speed.ts";
+import { SETTLE_ATTEMPTS, settle } from "./settle.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -237,12 +238,16 @@ test("an exported function that requires its parameter and is only exported does
 
 test("30000 distinct named functions in a file of about 1 MB are read in bounded time", () => {
   const code = Array.from({ length: 30000 }, (_, i) => `function f${i}(e) { return e }\n`).join("") + `function u(e) { require(e) }\nu(${BX});\nconst pad = "${"x".repeat(250_000)}";\n`;
-  const t0 = lapTimer();
-  holds(nested("1.0.0", code, "x/evil.js"), nested("1.0.1", code, "x/evil.js"));
+  const read = () => {
+    const t0 = lapTimer();
+    holds(nested("1.0.0", code, "x/evil.js"), nested("1.0.1", code, "x/evil.js"));
+    return t0();
+  };
   // 15 s: a hook with a widening line gets a second (narrow) read, so this takes about twice what it did (2 s on build); a quadratic scan takes minutes.
-  expect(t0()).toBeLessThan(15_000);
-  // bun's default test timeout is 5 s; this read took 5.2 s on a CI runner. The test gets twice the bound above, so the bound is what fails.
-}, 30_000);
+  // Red only when every one of up to three runs misses the bound (settle): a stall of a loaded runner stretches one run, a quadratic scan every run.
+  expect(settle(read, (ms) => ms < 15_000).last).toBeLessThan(15_000);
+  // bun's default test timeout is 5 s; this read took 5.2 s on a CI runner. The test gets twice the bound above for each run it may take, so the bound is what fails.
+}, 30_000 * SETTLE_ATTEMPTS);
 
 // Fifth review batch.
 const CR = `const { createRequire } = require("module"); `;

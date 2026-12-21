@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { classifyJs, processHazard, provablyStatic } from "../src/install-closure.ts";
 import { scaled } from "./machine-speed.ts";
+import { SETTLE_ATTEMPTS, settle } from "./settle.ts";
 
 // The kind of a { after a ) depends on the ( that closes it. That ( is found once per file, not by a walk back from every
 // brace, so nested groups before braces read in linear time and the verdicts stay what the walk back gave.
@@ -89,7 +90,7 @@ const time = (src: string, run: (s: string) => unknown): number => {
 // call on five of the six shapes (the long parameter list has one bracket pair) and 100 ms at 128 KiB. A slower-growing one is not caught on a
 // dev machine: a walk back at every 1024th call in thisOrArgumentsLeaks took 10 to 13 s there (it is caught on a runner about 2.6x slower).
 // Each timed read is of its own text: the two reads of a call take the text with `pad` and `pad + 1` spaces at the end (the shape does not change),
-// and the two calls take different pads. Only bracketCache (the last four texts' bracket indexes) and the memo inside each
+// the two calls take different pads, and each retry of settle takes pads of its own. Only bracketCache (the last four texts' bracket indexes) and the memo inside each
 // index survive a call; the pair tables and the paren indexes are dropped when a file's scan ends. So a text read twice would be found warm in
 // bracketCache and a slowdown in building the index would not show.
 const fastest = (src: string, run: (s: string) => unknown, pad: number): number =>
@@ -99,7 +100,11 @@ for (const [name, make] of SHAPES) {
     expect(time(make(128 * 1024), (s) => classifyJs("pkg/lib/x.js", s))).toBeLessThan(scaled(1000));
   });
   test(`8 MB of ${name} reads in under 20 s`, () => {
-    expect(fastest(make(8 * 1024 * 1024), (s) => classifyJs("pkg/lib/x.js", s), 0)).toBeLessThan(20000);
-    expect(fastest(make(8 * 1024 * 1024), (s) => provablyStatic(s), 2)).toBeLessThan(20000);
-  }, 120_000);
+    // Red only when every one of up to three runs (each the faster of two reads) misses the bound (settle): a stalled runner stretches one run, a slow scan every run.
+    // Each run takes new pads, so a retry never finds its texts warm in bracketCache.
+    let k = 0;
+    expect(settle(() => fastest(make(8 * 1024 * 1024), (s) => classifyJs("pkg/lib/x.js", s), 2 * k++), (ms) => ms < 20000).last).toBeLessThan(20000);
+    k = 0;
+    expect(settle(() => fastest(make(8 * 1024 * 1024), (s) => provablyStatic(s), 100 + 2 * k++), (ms) => ms < 20000).last).toBeLessThan(20000);
+  }, 120_000 * SETTLE_ATTEMPTS);
 }

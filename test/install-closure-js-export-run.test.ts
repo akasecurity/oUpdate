@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { classifyJs } from "../src/install-closure.ts";
 import { scaled } from "./machine-speed.ts";
+import { SETTLE_ATTEMPTS, settle } from "./settle.ts";
 
 // A file that hands a child_process run function to its importers (`export { execSync as run } from "node:child_process"`, `export *`,
 // an exported name bound to one, a CommonJS export of one) lets an importer run a command through a name this scan never sees as a
@@ -96,10 +97,14 @@ for (const [name, src] of longQuiet) {
 for (const unit of ["module.exports=", "export default ", "exports["]) {
   test(`a 1 MB file of ${JSON.stringify(unit)} is scanned in under a second`, () => {
     const src = unit.repeat(Math.floor(1_000_000 / unit.length));
-    const t0 = performance.now();
-    classifyJs("scripts/h.js", src);
-    expect(performance.now() - t0).toBeLessThan(scaled(1000));
-  }, 60_000);
+    const read = () => {
+      const t0 = performance.now();
+      classifyJs("scripts/h.js", src);
+      return performance.now() - t0;
+    };
+    // Red only when every one of up to three runs misses the bound (settle): a stalled runner stretches one run, a quadratic scan every run.
+    expect(settle(read, (ms) => ms < scaled(1000)).last).toBeLessThan(scaled(1000));
+  }, 60_000 * SETTLE_ATTEMPTS);
 }
 
 test("a 300 kB run of blank lines before a continued export is scanned in under a second", () => {
