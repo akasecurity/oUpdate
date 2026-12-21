@@ -17531,14 +17531,18 @@ function readsStdin(bin: string, w: string[]): boolean {
 
 // A body with its terminated heredoc bodies cut out, and those bodies keyed by the offset of the end of the line that
 // opened them. A heredoc with no terminator, or past the cap, is left in place and the result is unsure.
-function stripHeredocs(body: string): { text: string; docs: Map<number, string[]>; unsure: boolean } {
+// `seen`: the same bodies as the command reads them: an unquoted heredoc's text after the outer shell's backslash rules (`\$` is `$`, `\`` a backtick, `\\` a backslash, a backslash-newline joins the lines).
+// `ambiguous`: a line ends the text in this reading but not in the shell's, or the other way (see the delimiter test below).
+function stripHeredocs(body: string): { text: string; docs: Map<number, string[]>; seen: Map<number, string[]>; unsure: boolean; ambiguous: boolean } {
   const docs = new Map<number, string[]>();
-  if (!/<<(?!<)/.test(body)) return { text: body, docs, unsure: false };
+  const seen = new Map<number, string[]>();
+  if (!/<<(?!<)/.test(body)) return { text: body, docs, seen, unsure: false, ambiguous: false };
   const lines = body.split("\n");
   const out: string[] = [];
   let pos = 0;
   let count = 0;
   let unsure = false;
+  let ambiguous = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     out.push(line);
@@ -17552,6 +17556,7 @@ function stripHeredocs(body: string): { text: string; docs: Map<number, string[]
     if (marks.length > 0) {
       let j = i + 1;
       const bodies: string[] = [];
+      const views: string[] = [];
       let ok = true;
       for (const m of marks) {
         if (++count > 32) {
@@ -17562,6 +17567,11 @@ function stripHeredocs(body: string): { text: string; docs: Map<number, string[]
         let found = false;
         for (; j < lines.length; j++) {
           const t = m[1] ? lines[j]!.replace(/^\t+/, "") : lines[j]!;
+          // The shell ends the text only at the delimiter alone on its line, and an unquoted heredoc joins a backslash-newline first. The reading here ends it at a line that
+          // is the delimiter with its trailing blanks cut, and does not join: where the two differ (`X `, or `tr\` then `ue` for `true`), the lines after are read as
+          // commands as before and the scan is unsure, so every file is read.
+          if (t.trimEnd() === m[3] && t.replace(/\r$/, "") !== m[3]) ambiguous = true;
+          if (!m[2] && /(?:^|[^\\])(?:\\\\)*\\$/.test(t) && j + 1 < lines.length && (t.slice(0, -1) + (m[1] ? lines[j + 1]!.replace(/^\t+/, "") : lines[j + 1]!)).trimEnd() === m[3]) ambiguous = true;
           if (t.trimEnd() === m[3]) {
             found = true;
             j++;
@@ -17574,16 +17584,44 @@ function stripHeredocs(body: string): { text: string; docs: Map<number, string[]
           break;
         }
         bodies.push(text.join("\n"));
+        views.push(m[2] ? text.join("\n") : text.join("\n").replace(/\\\n/g, "").replace(/\\([$`\\])/g, "$1"));
       }
       if (ok) {
         docs.set(pos + line.length, bodies);
+        seen.set(pos + line.length, views);
         i = j - 1;
       } else unsure = true;
     }
     pos += line.length + 1;
   }
-  return { text: out.join("\n"), docs, unsure };
+  return { text: out.join("\n"), docs, seen, unsure, ambiguous };
 }
+// Which heredoc of a stage (0 for its first) is its standard input: the last redirect of fd 0 wins. -1 when no heredoc is (none, another fd's, or a later `<`, `<<<`, `<&` or `<>` on fd 0).
+function stdinDoc(raw: string[]): number {
+  let k = -1;
+  let n = 0;
+  for (const t of raw) {
+    const m = /^(\d*)(<<<|<<|<>|<&|<)/.exec(t);
+    if (!m) continue;
+    const doc = m[2] === "<<";
+    const at = doc ? n++ : -1;
+    if ((m[1] || "0") === "0") k = at;
+  }
+  return k;
+}
+// A shell that reads its program from standard input: no -c string, no script operand, and no -n (read, not run). Only the options before the first operand count.
+function shellRunsStdin(bin: string, w: string[]): boolean {
+  if (!readsStdin(bin, w)) return false;
+  for (const t of w.slice(1)) {
+    if (t === "--" || !/^[-+]/.test(t)) break;
+    if (/^-[A-Za-z]*n[A-Za-z]*$/.test(t) && !/^-[A-Za-z]*[oO]/.test(t)) return false;
+  }
+  return true;
+}
+// A producer that copies its standard input to its output: cat with no file operand (or `-`), tee.
+const copiesStdin = (lead: string, w: string[]): boolean => lead === "tee" || (lead === "cat" && w.slice(1).every((t) => t === "-" || t.startsWith("-")));
+// An escape that echo or printf turn into a `$` or a backtick (`\044`, `\0044`, `\x24`, `\u0024`): any octal, hex or unicode escape is read as one.
+const MAKES_CHAR = /\\(?:[0-7]|x[0-9A-Fa-f]|[uU][0-9A-Fa-f])/;
 
 function movesRunCore(body: string, dirs: string[] = []): boolean {
   let hit = false;
@@ -17608,7 +17646,13 @@ function movesRunCore(body: string, dirs: string[] = []): boolean {
   const hd = stripHeredocs(body);
   body = hd.text;
   if (hd.unsure) dirs.push(UNSURE);
+  // A heredoc whose end this reading may place where the shell does not: any line may be a command or text, so every file is read.
+  if (hd.ambiguous) {
+    dirs.push(UNSURE);
+    hit = true;
+  }
   let pipeText: string | undefined;
+  let pipeProg: string | undefined; // the fd-0 heredoc a copier stage (cat, tee) hands on to the next stage, as the outer shell hands it
   let fedHit = false;
   let prev: string | undefined;
   let prevArgs: string[] = [];
@@ -17669,6 +17713,7 @@ function movesRunCore(body: string, dirs: string[] = []): boolean {
     if (!piped && !/^(?:\}|fi|done|esac)$/.test(seg)) {
       pipeFiles = [];
       pipeText = undefined;
+      pipeProg = undefined;
     }
     for (let q = 0; q < raw.length; q++) {
       const m = /^\d*<(?!<)(.*)$/.exec(raw[q]!);
@@ -17744,7 +17789,7 @@ function movesRunCore(body: string, dirs: string[] = []): boolean {
       } else textRefs(pipeText, dirs);
     }
     if ((bare || classSink) && prev !== undefined) {
-      if (!/^(?:echo|printf)$/.test(prev) || prevArgs.some((t) => /[$`]/.test(t))) {
+      if (!/^(?:echo|printf)$/.test(prev) || prevArgs.some((t) => /[$`]/.test(t) || MAKES_CHAR.test(t))) {
         hit = true;
         if (/^(?:echo|printf)$/.test(prev)) dirs.push(UNSURE);
         else for (const t of pipeFiles) fedBoth(t);
@@ -17775,13 +17820,21 @@ function movesRunCore(body: string, dirs: string[] = []): boolean {
     // Heredocs opened on this stage take their bodies in order (their text was cut out above). A body fed to a shell is
     // commands, to an interpreter program text; on a producer stage it flows on to the next stage or into a written file.
     let docText: string | undefined;
+    let docProg: string | undefined; // the heredoc on fd 0, as the command reads it
     const marks = (seg.match(/(?<!<)<<(?!<)/g) ?? []).length;
+    const fd0 = stdinDoc(raw);
     if (marks > 0) {
       const le = at >= 0 ? body.indexOf("\n", at) : -1;
       const own = hd.docs.get(le < 0 ? body.length : le)?.splice(0, marks) ?? [];
+      const views = hd.seen.get(le < 0 ? body.length : le)?.splice(0, marks) ?? [];
       if (own.length < marks) dirs.push(UNSURE);
       else docText = own[own.length - 1];
+      if (fd0 >= 0 && views.length === marks) docProg = views[fd0];
     }
+    // The shell's program: the fd-0 heredoc, else the text a copier stage piped on when no redirect of fd 0 replaces the pipe. A program that runs an expansion it cannot
+    // resolve may run any file, test and docs too, as the same text as a -c body does.
+    const prog = docProg ?? (piped && !raw.some((t) => /^0?<(?!<)|^0?<<<|^0?<[&>]/.test(t)) ? pipeProg : undefined);
+    if (isShell && prog !== undefined && /[$`]/.test(prog) && shellRunsStdin(sb, un.words) && bodyEvalsExpansion(prog, 1)) dirs.push(UNSURE);
     if (docText !== undefined) {
       if (SINK_WORD.test(sb)) {
         hit = true;
@@ -17879,6 +17932,7 @@ function movesRunCore(body: string, dirs: string[] = []): boolean {
     }
     prev = b;
     prevArgs = w.slice(1);
+    pipeProg = copiesStdin(un.lead, w) ? docProg : undefined;
     // The producer's words read as one command line (`echo cd test \; node setup.js | sh`).
     if (/^(?:echo|printf)$/.test(b) && movesRun(prevArgs.join(" "), dirs)) fedHit = true;
     for (const t of w.slice(1)) if (/\s/.test(t) && movesRun(t, dirs)) fedHit = true;
