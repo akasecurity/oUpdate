@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { sudoOpt, sudoLookupDir, wrapperValueOpt, wrapStepCount } from "../src/install-closure.ts";
+import { wrapStep } from "../src/wrap-step.ts";
 
 // A line with a pipe after it holds what the same line without the pipe holds: a wrapper around `node -e "$x"` and an expansion in a script word's arguments
 // were read by the unpiped reader only. The controls are piped lines that release, as the unpiped form does: they stay released.
@@ -1178,5 +1179,149 @@ describe("OUP-608: a runner named by an absolute path outside the system's bin d
   // Fails on: the absolute-runner hold read for a standard directory.
   test.each(['echo "$x" | /bin/mksh x.sh "$x"', 'echo "$x" | /usr/bin/yash x.sh "$x"', 'echo "$x" | /usr/local/bin/csh x.sh "$x"', 'echo "$x" | /bin/tcsh x.sh "$x"', 'echo "$x" | A="a\\b" /bin/sh x.sh "$x"', 'echo "$x" | B="\\q" /usr/bin/cat "$x"', 'echo "$x" | "/usr/bin/cat" "$x"', 'echo "$x" | /bin/cat "/usr/\\bin"'])("control: %s stays released", (line) => {
     expect(held(line)).toEqual([]);
+  });
+});
+
+// Only test/setup.js changes, and a package script runs it (`npm run setup`): an unresolved command word may be that line, so the hold reads the test files too.
+const testHeld = (hook: string): string[] => {
+  const base = { "package.json": JSON.stringify({ name: "x", version: "1", scripts: { postinstall: hook, setup: "node test/setup.js" } }) };
+  return prepass("npm", map({ ...base, "test/setup.js": "1" }), map({ ...base, "test/setup.js": "evil()" })).hard.filter((s) => s.kind === "install-script").map((s) => s.detail);
+};
+
+describe("OUP-588: a heredoc fed to a shell runs its unresolved expansion as a command, as a shell's -c body does", () => {
+  // `sh -c '$x'` held test/setup.js; the same text as a heredoc fed to sh released it (the heredoc reader read the body for moves only, not for an unresolved command).
+  // Fails on: the heredoc branch of movesRunCore (install-closure.ts), which reads a body fed to a shell with bodyEvalsExpansion as a -c body is read.
+  test.each([
+    "sh <<'X'\n$x\nX", "sh <<'X' | cat\n$x\nX", "sh <<'X'\ntimeout 5 $x\nX", "sh <<'X' | cat\ntimeout 5 $x\nX", "sh <<'X'\nnice $x\nX", "sh <<X\n$x\nX", "bash <<'X'\n$x\nX",
+    "sh -s <<'X'\n$x\nX", "sh <<-'X'\n\t$x\n\tX", "sh <<'X'\ntrue\n$x\nX", "sh <<'X'\nnode -e \"$x\"\nX",
+    // The body piped on from a producer stage into the shell. Fails on: the pipeText branch of movesRunCore.
+    "cat <<'X' | sh\n$x\nX", "cat <<'X' | bash -s\ntimeout 5 $x\nX",
+  ])("%s holds test/setup.js, as sh -c does", (line) => {
+    expect(testHeld(line)).toContain("file test/setup.js");
+  });
+  test.each(["sh -c '$x'", "sh -c '$x' | cat", "sh -c 'timeout 5 $x' | cat", "$x", "sh <<<'$x'", "sh <<'X'\nsh -c '$x'\nX"])("%s held test/setup.js before too", (line) => {
+    expect(testHeld(line)).toContain("file test/setup.js");
+  });
+  // Controls: a heredoc whose body runs no unresolved command reads no test file, as before.
+  test.each(["sh <<'X'\necho \"$a\"\nX", "sh <<'X'\necho hi\nX", "sh <<'X'\ntimeout 5 echo \"$a\"\nX", "sh <<'X' | cat\necho \"$HOME\"\nX", "cat <<'X'\n$x\nX", "cat <<'X' | sh\necho \"$a\"\nX"])("control: %s reads no test file", (line) => {
+    expect(testHeld(line)).toEqual([]);
+  });
+  // The body counts only when it is the shell's program: its standard input (fd 0, the last redirect of fd 0 wins), with no -c string and no -n.
+  // Fails on: stdinDoc and shellNoExec in movesRunCore (install-closure.ts).
+  test.each([
+    "sh -c true <<'X'\n$x\nX", "sh -n <<'X'\n$x\nX", "bash -n <<'X'\n$x\nX", "sh -en <<'X'\n$x\nX", "sh 3<<'X'\n$x\nX", "sh <<'X' < /dev/null\n$x\nX", "sh <<'X' 0< /dev/null\n$x\nX",
+    "sh <<'X' 3<<'Y'\ntrue\nX\n$x\nY",
+  ])("control: %s reads no test file (the body is not the shell's program)", (line) => {
+    expect(testHeld(line)).toEqual([]);
+  });
+  test.each(["sh < /dev/null <<'X'\n$x\nX", "sh 0<<'X'\n$x\nX", "sh -e <<'X'\n$x\nX", "sh -s -- -n <<'X'\n$x\nX"])("%s holds test/setup.js (the heredoc is the program)", (line) => {
+    expect(testHeld(line)).toContain("file test/setup.js");
+  });
+  // A producer feeds its heredoc on only when it copies its standard input (cat with no file, `cat -`, tee), and only to a consumer whose standard input is the pipe.
+  // Fails on: the copier test of the producer and the consumer's own stdin test in movesRunCore.
+  test.each(["true <<'X' | sh\n$x\nX", "echo <<'X' | sh\n$x\nX", "cat <<'X' | sh <<'Y'\n$x\nX\necho ok\nY", "cat <<'X' | sh < /dev/null\n$x\nX", "cat README.md <<'X' | sh\n$x\nX", "cat <<'X' | sh -c true\n$x\nX"])("control: %s reads no test file", (line) => {
+    expect(testHeld(line)).toEqual([]);
+  });
+  test.each(["cat - <<'X' | sh\n$x\nX", "tee <<'X' | sh\n$x\nX", "cat -u <<'X' | sh\n$x\nX", "cat <<'X' 3<<'Y' | sh\n$x\nX\ntrue\nY"])("%s holds test/setup.js", (line) => {
+    expect(testHeld(line)).toContain("file test/setup.js");
+  });
+  // An unquoted heredoc is read as the outer shell hands it on: `\$` is `$`, `\`` is a backtick, a backslash-newline joins the lines. Fails on: the unquoted-body reading of stripHeredocs.
+  test.each(["sh <<X\n\\$x\nX", "cat <<X | sh\n\\$x\nX", "nice /bin/bash -s <<X\n\\$x\nX", "true | sh <<X\n\\$x\nX", "sh <<-X\n\t\\$x\n\tX", "sh <<X\nnode -e \\\n\"$x\"\nX"])("%s holds test/setup.js", (line) => {
+    expect(testHeld(line)).toContain("file test/setup.js");
+  });
+  test.each(["sh <<'X'\n\\$x\nX", "sh <<X\necho \\$x\nX"])("control: %s reads no test file (`\\$x` reaches the shell as a literal word)", (line) => {
+    expect(testHeld(line)).toEqual([]);
+  });
+  // The fd-0 heredoc is the program when another fd has one too, before or after it. Fails on: stdinDoc.
+  test.each(["sh <<'X' 3<<'Y'\n$x\nX\ntrue\nY", "sh 3<<'Y' <<'X'\ntrue\nY\n$x\nX", "sh <<'X' 2<<'Y'\n$x\nX\ntrue\nY"])("%s holds test/setup.js", (line) => {
+    expect(testHeld(line)).toContain("file test/setup.js");
+  });
+  // Only the delimiter alone on its line ends a heredoc: `true ` (a trailing blank) is a line of the body. Fails on: the delimiter test of stripHeredocs.
+  test.each(["sh <<'true'\ntrue \n$x\ntrue", "sh <<'true'\ntrue\t\n$x\ntrue"])("%s holds test/setup.js", (line) => {
+    expect(testHeld(line)).toContain("file test/setup.js");
+  });
+  // A line that is the delimiter only once its trailing blanks are cut, or once an unquoted heredoc joins a backslash-newline, is read both ways: the lines after it stay
+  // commands (the parent's reading) and the scan is unsure (every file is read). Fails on: the trimmed-match and joined-match tests of stripHeredocs.
+  test.each([
+    ["cat <<'X'\nX \nsh -c '$x'\nX", ["file other/y.js", "file sub/x.js"], ["file test/setup.js"]],
+    ["cat <<'X'\nX \ncd sub; node x.js\nX", ["file other/y.js", "file sub/x.js"], ["file test/setup.js"]],
+    ["cat <<true\ntr\\\nue\ntrue \nsh -c '$x'\ntrue", ["file other/y.js", "file sub/x.js"], ["file test/setup.js"]],
+    ["cat <<true\ntr\\\nue\nsh -c '$x'\ntrue", ["file other/y.js", "file sub/x.js"], ["file test/setup.js"]],
+    ["sh <<'X'\nX\t\nnode sub/x.js\nX", ["file other/y.js", "file sub/x.js"], ["file test/setup.js"]],
+  ] as const)("%s holds every file", (line, files, tests) => {
+    expect(held(line)).toEqual([...files]);
+    expect(testHeld(line)).toEqual([...tests]);
+  });
+  // Controls: a delimiter line with no trailing blank, and a quoted heredoc's backslash-newline (no join), read as before.
+  test.each(["cat <<'X'\necho hi\nX\necho ok", "cat <<'true'\ntr\\\nue\ntrue\necho ok"])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+    expect(testHeld(line)).toEqual([]);
+  });
+  // printf and echo make a `$` or a backtick from an escape (`\044`, `\x24`, `\0140`): the text they pipe into a shell may be any expansion. Fails on: the escape test of the producer's words.
+  test.each(["printf '\\044x\\n' | sh", "printf '\\044x\\n' | bash -s", "printf '\\x24x' | sh", "echo -e '\\x24x' | sh", "echo '\\0044x' | sh"])("%s holds test/setup.js", (line) => {
+    expect(testHeld(line)).toContain("file test/setup.js");
+  });
+  test.each(["printf 'echo hi\\n' | sh", "printf '%s\\n' hi | sh"])("control: %s reads no test file", (line) => {
+    expect(testHeld(line)).toEqual([]);
+  });
+  // A wrapper in front of a shell's -c holds what the bare shell holds, on both fixtures (pinned: equal on the parent).
+  test.each(["nice", "nice -n 5", "timeout 5", "timeout --sig KILL 5", "stdbuf -o0", "caffeinate", "arch -arm64", "setsid", "chrt 1", "ionice -c 3"].flatMap((w) => [`${w} sh -c "$x" | cat`, `${w} sh -c '$x' | cat`]))("%s holds what the unwrapped line holds", (line) => {
+    const bare = line.replace(/^.*?(sh -c)/, "$1");
+    expect(testHeld(line)).toEqual(testHeld(bare));
+    expect(testHeld(line)).toContain("file test/setup.js");
+    expect(held(line)).toEqual(held(bare));
+  });
+});
+
+describe("OUP-588: the wrapper table's unique long prefixes, and the spellings one system rejects", () => {
+  // timeout takes a unique prefix of a long option (`--sig`, `--s`, `--k`, `--fore`), as the system timeout does here (a throwaway script ran behind each): the step reaches the command.
+  // Fails on: the unique-prefix match of wrapStep's long options (an exact match only, or a prefix taken when two options share it).
+  test.each([
+    [["timeout", "--sig", "KILL", "5", "sh"], 4], [["timeout", "--s", "KILL", "5", "sh"], 4], [["timeout", "--k", "2", "5", "sh"], 4], [["timeout", "--s=KILL", "5", "sh"], 3],
+    [["timeout", "--fore", "5", "sh"], 3], [["timeout", "--p", "5", "sh"], 3], [["nice", "--adj", "5", "sh"], 3], [["stdbuf", "--out", "L", "sh"], 3],
+  ] as const)("%p steps to %p", (w, j) => {
+    expect(wrapStep(w[0], [...w], 1)).toBe(j);
+  });
+  // An empty or unknown long name stops the step.
+  test.each([[["timeout", "--", "5", "sh"], 3], [["timeout", "--x", "5", "sh"], undefined], [["timeout", "--fore=1", "5", "sh"], undefined]] as const)("%p reads %p", (w, j) => {
+    expect(wrapStep(w[0], [...w], 1)).toBe(j);
+  });
+  test.each(["timeout --sig KILL 5", "timeout --s KILL 5", "timeout --k 2 5", "timeout --s=KILL 5"].flatMap((w) => [`${w} sh -c '$x' | cat`, `${w} sh -c "$x" | cat`]))("%s holds", (line) => {
+    const bare = line.replace(/^.*?(sh -c)/, "$1");
+    expect(held(line)).toEqual(held(bare));
+    expect(held(line)).toEqual(["file other/y.js", "file sub/x.js"]);
+    expect(testHeld(line)).toEqual(testHeld(bare));
+    expect(testHeld(line)).toEqual(["file test/setup.js"]);
+  });
+  // A prefix two long options share is no option the table takes (`--cl` is ionice's --class and --classdata): the step stops, and the line holds as with an option the table does not know.
+  // Fails on: the hits.length test of wrapStep (a prefix taken when two options share it).
+  // `--class` is a prefix of --classdata too: the table reads it as shared and stops the step, and the line holds as with an option it does not know (the parent's reading, kept).
+  test.each([[["ionice", "--cl", "3", "sh"], undefined], [["ionice", "--class", "3", "sh"], undefined], [["ionice", "--classd", "3", "sh"], 3], [["timeout", "--f", "5", "sh"], 3]] as const)("%p reads %p", (w, j) => {
+    expect(wrapStep(w[0], [...w], 1)).toBe(j);
+  });
+  test.each(["ionice --cl 3 sh -c '$x' | cat", "ionice --cl 3 echo \"$a\" | cat", "ionice --class 3 echo \"$a\" | cat"])("%s holds every file", (line) => {
+    expect(held(line)).toEqual(["file other/y.js", "file sub/x.js"]);
+    expect(testHeld(line)).toEqual(["file test/setup.js"]);
+  });
+  test("ionice --cl 3 sh -c '$x' | cat holds the test file", () => {
+    expect(testHeld("ionice --cl 3 sh -c '$x' | cat")).toEqual(["file test/setup.js"]);
+  });
+  // The same prefixes around a plain body stay released: a prefix the table did not step would hold the line (an option it does not know holds the stage).
+  test.each(["timeout --sig KILL 5", "timeout --s KILL 5", "timeout --k 2 5"].flatMap((w) => [`${w} sh -c 'echo "$a"' | cat`, `${w} echo "$a" | cat`]))("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+  // The system nice takes no long option, its stdbuf no long option and its arch no `--`, and `timeout 5 -- x` runs a command named `--`: the GNU tools take nice --adjustment and
+  // stdbuf --output, so the table keeps them. Each line below runs nothing on this system, yet it holds: the safe direction, kept (a reading that released a line because a tool
+  // rejects its spelling would release it where another system's tool runs it).
+  // The table's own reading of them: the GNU spellings step to the command word; arch steps past `--`; timeout's duration is followed by its command word, here `--`.
+  // Fails on: the long value options of nice and stdbuf, the `--` step of wrapStep, timeout's operand step.
+  test.each([
+    [["nice", "--adj=5", "x"], 2], [["nice", "--adjustment=5", "x"], 2], [["stdbuf", "--output=L", "x"], 2], [["arch", "--", "x"], 2], [["timeout", "5", "--", "x"], 2],
+  ] as const)("%p steps to %p", (w, j) => {
+    expect(wrapStep(w[0], [...w], 1)).toBe(j);
+  });
+  test.each(["nice --adj=5 $x", "nice --adjustment=5 $x", "stdbuf --output=L $x", "arch -- $x", "timeout 5 -- $x", "nice --adj=5 sh -c '$x'", "arch -- sh -c '$x'"].flatMap((l) => [l, `${l} | cat`]))("%s holds every file", (line) => {
+    expect(held(line)).toEqual(["file other/y.js", "file sub/x.js"]);
+    expect(testHeld(line)).toEqual(["file test/setup.js"]);
   });
 });
