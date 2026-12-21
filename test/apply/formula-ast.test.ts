@@ -226,14 +226,22 @@ const pins: { rule: string; code: string }[] = [
   { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}\t#{g} x.rb${BT}` },
   { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}\x20#{g} x.rb${BT}` },
   { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}\s#{g} x.rb${BT}` },
-  // a built word at the start of a later command: after a newline (written four ways), ;, && or |
+  // a built word at the start of a later command, the white space or newline written as an escape: a newline four ways, then a comment, a heredoc, a group, a clause, a reserved word, a prefix command
   { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true\n#{g} x.rb${BT}` },
   { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true\x0a#{g} x.rb${BT}` },
   { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true\cj#{g} x.rb${BT}` },
   { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true\012#{g} x.rb${BT}` },
-  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true; #{g} x.rb${BT}` },
-  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true && #{g} x.rb${BT}` },
-  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true | #{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true\x20#it's\x0a#{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true;#it\x20's\x0a#{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}cat<<E\x0aa\x20b'\x0aE\x0a#{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true;!\x20#{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}{\x20#{g} x.rb;}${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}if\x20true;then\x20#{g} x.rb;fi${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}for\x20i\x20in\x201;do\x20#{g} x.rb;done${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}case\x20x\x20in\x20*)\x20#{g} x.rb;;\x20esac${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}time\x20#{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}env\x20#{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}exec\x20#{g} x.rb${BT}` },
   { rule: "keg-shell", code: String.raw`${BT}#{bin}/x.sh; true${BT}` },
   { rule: "keg-shell", code: `%x(#{bin}/x.sh && true)` },
   { rule: "keg-shell", code: String.raw`${BT}#{bin}/x.sh\x3b true${BT}` },
@@ -286,9 +294,11 @@ const late: { rule: string; code: string }[] = [
   String.raw`system "sh", "-c", "printf 'u\\x0aruby x.rb' | sh"`,
   String.raw`system "bash", "-c", "printf 'a\\u000aruby x.rb' | bash"`,
 ].map((code) => ({ rule: "shell-quote", code }));
+// A word the formula builds after an escape that the shell reads as a quote (the held row hides in a $'...' that only some shells read, so no oracle row).
+late.push({ rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true\x20$'\\''\x0a#{g} x.rb${BT}` });
 const benignRows: { rule: null; code: string }[] = [
   `x = File::SEPARATOR`, `puts File.join(a, "b")`, `File.exist?(f)`, `x = ::File.basename(f)`, String.raw`x = ${BT}echo\x20#{c}${BT}`, String.raw`x = ${BT}\ #{bin}/tool --version${BT}`,
-  String.raw`x = ${BT}echo a; ls #{c}${BT}`, String.raw`x = ${BT}echo "a;b" #{c}${BT}`, String.raw`x = ${BT}true\n ls #{c}${BT}`,
+  String.raw`x = ${BT}echo\t#{c}${BT}`, String.raw`x = ${BT}echo a; ls #{c}${BT}`, String.raw`x = ${BT}echo "a;b" #{c}${BT}`, String.raw`x = ${BT}true\n ls #{c}${BT}`,
   "x = <<~`CMD`\n      #{bin}/tool --version\n    CMD",
 ].map((code) => ({ rule: null, code }));
 // Each change to the Ruby program below turns a row red: the pins, the unrun rows, the late rows or a benign row. The text must occur once in the program.
@@ -297,9 +307,10 @@ const MUTANTS: { name: string; target: string; from: string; to: string }[] = [
   { name: "no late reading of a shell string", target: "shell-quote", from: `|| RUBYWORD.match?((shell_drop.(late_esc.(t)) rescue ""))`, to: "" },
   { name: "the late reading joins a line continuation after the read", target: "shell-quote", from: `RUBYWORD.match?((shell_drop.(late_esc.(t)) rescue ""))`, to: `RUBYWORD.match?((shell_read.(late_esc.(t)) rescue ""))` },
   { name: "no inner escape after \\c, \\C- or \\M-", target: "shell-quote", from: String.raw`x\h{1,2}|u\h{4}|u\{[\h ]*\}|[0-7]{1,3}|[\s\S])|[\s\S])'`, to: String.raw`[\s\S])|[\s\S])'` },
-  { name: "a backtick's text is not decoded", target: "xstring-word", from: "rb_esc.(p[1]).each_char do |c|", to: "p[1].each_char do |c|" },
-  { name: "a newline, ;, & or | does not start a command", target: "xstring-word", from: String.raw`elsif c == "\n" || c == ";" || c == "&" || c == "|" || c == "("`, to: "elsif false" },
-  { name: "an escaped space does not continue the word", target: "xstring-word", from: "if esc\n            esc = false", to: "if false\n            esc = false" },
+  { name: "a backtick's text before the interpolation is not decoded", target: "benign", from: "head += rb_esc.(s)", to: "head += s" },
+  { name: "any text before the interpolation is an argument position", target: "xstring-word", from: "break if w && !XRESERVED.include?(w)", to: "break" },
+  { name: "a reserved word or prefix command is a plain word", target: "xstring-word", from: "break if w && !XRESERVED.include?(w)", to: "break if w" },
+  { name: "an escaped space ends the first word", target: "xstring-word", from: String.raw`break if s.match?(/(?<!\\)\s/)`, to: String.raw`break if s.match?(/\s/)` },
   { name: "no keg-shell on a backtick", target: "keg-shell", from: `hold.("keg-shell", 0) if first_keg`, to: `hold.("keg-shell", 0) if false && first_keg` },
   { name: "keg-shell on the raw text only", target: "keg-shell", from: "[t, rb_esc.(t)].any? { |x| SHELLMETA", to: "[t].any? { |x| SHELLMETA" },
   { name: "no bare-class rule", target: "receiver-local", from: "RECV_NAMES.include?(c) && !scoped[n.object_id]", to: "false" },

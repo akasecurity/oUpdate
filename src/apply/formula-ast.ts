@@ -35,6 +35,8 @@ RECV_NAMES = (READ_RECV + %w[Open3]).freeze
 OWN_FILE = %w[path specified_path formula_files formula_dir const_source_location full_message].freeze
 # Calls that hand back the class they are sent to (or a class reached through it): the result is a receiver the call sites do not see by name.
 SELF_RET = %w[itself dup clone then yield_self tap freeze extend include prepend singleton_class ancestors superclass subclasses included_modules].freeze
+# Words that take a command or a clause after them: a word after one of these is a first word.
+XRESERVED = %w[if then do else elif while until time case for in select function coproc fi done esac env exec command builtin nohup xargs eval sudo nice sh bash zsh dash].freeze
 SHELLMETA = /[;&|<>$\x60(){}\n*?~!]/
 const_tok = lambda do |r|
   r = r[1] if r.is_a?(Array) && r[0] == :top_const_ref
@@ -319,41 +321,28 @@ strs.reverse_each do |n|
   if n[1].is_a?(Array)
     started = false
     first_keg = false
-    ended = false
-    esc = false
-    quote = nil
+    head = ""
     n[1].each do |p|
       if p.is_a?(Array) && p[0] == :@tstring_content
-        # What the shell sees of the text: white space that is not escaped or quoted ends the first word (an escaped space, tab or newline before it is skipped like any other),
-        # and a newline, ;, &, | or ( starts a command whose first word is read again.
-        rb_esc.(p[1]).each_char do |c|
-          if esc
-            esc = false
-            started = true unless ended || c == "\n"
-          elsif quote == "'"
-            quote = nil if c == "'"
-          elsif quote == '"'
-            if c == "\\" then esc = true
-            elsif c == '"' then quote = nil
-            end
-          elsif c == "\\"
-            esc = true
-          elsif c == "\n" || c == ";" || c == "&" || c == "|" || c == "("
-            started = false
-            ended = false
-          elsif c.match?(/\s/)
-            ended = true if started
-          else
-            started = true unless ended
-            quote = c if c == "'" || c == '"'
-          end
-        end
+        s = started ? p[1] : p[1].lstrip
+        next if s.empty?
+        started = true
+        head += rb_esc.(s)
+        # White space written as itself ends the first word; one after a backslash is escaped (to Ruby, or to the shell when the backslash is a doubled one).
+        break if s.match?(/(?<!\\)\s/)
       else
-        next if ended
         keg = p.is_a?(Array) && p[0] == :string_embexpr && p[1].is_a?(Array) && p[1].size == 1 && p[1][0].is_a?(Array) && p[1][0][0] == :vcall && p[1][0][1].is_a?(Array) && KEGS.include?(p[1][0][1][1])
-        (hold.("xstring-word", 0); break) unless keg
+        unless keg
+          # White space the formula spelled with an escape (\x20, \t) is white space to the shell, but only one plain word then a space or tab then the interpolation is an argument.
+          # Anything else the escapes can build (a quote, a comment, a newline, ;, a reserved word, a prefix command) hides where the first word is, so the word is held.
+          w = head[/\A[A-Za-z0-9_.\/-]+(?=[ \t]\z)/]
+          break if w && !XRESERVED.include?(w)
+          hold.("xstring-word", 0)
+          break
+        end
         first_keg = true unless started
         started = true
+        head += "\0"
       end
     end
     # A keg path with text after it is one shell string too: the text around the interpolation is the shell's, and only the first word was read.
