@@ -144,6 +144,163 @@ const RELEASED: [string, string][] = [
 for (const [label, body] of HELD) test(`${label} given a decoded path at its call site holds`, () => expect(held(body)).toBe(true));
 for (const [label, body] of RELEASED) test(`${label} is released`, () => expect(held(body)).toBe(false));
 
+// OUP-587: the loader handed over as the callback itself, a receiver bound to a name, and a receiver another call builds read the receiver as an inline callback
+// over it does: each row holds with a decoded path in place of V and is released with a literal there.
+const RECEIVER: [string, string][] = [
+  ["require given as a map callback", `[V].map(require);\n`],
+  ["require given as a forEach callback", `[V].forEach(require);\n`],
+  ["require given as a then callback", `Promise.resolve(V).then(require);\n`],
+  ["require given as a then callback beside a rejection handler", `Promise.resolve(V).then(require, () => 0);\n`],
+  ["an array bound to a const", `const a = [V];\na.forEach((n) => require(n));\n`],
+  ["an array assigned to a let", `let a;\na = [V];\na.forEach((n) => require(n));\n`],
+  ["a promise bound to a const and given require", `const p = Promise.resolve(V);\np.then(require);\n`],
+  ["an array a parameter receives", `function f(a) { a.forEach((n) => require(n)); }\nf([V]);\n`],
+  ["Object.keys of a computed key", `Object.keys({ [V]: 1 }).forEach((n) => require(n));\n`],
+  ["Object.values of an object", `Object.values({ a: V }).forEach((n) => require(n));\n`],
+  ["Object.values of an object bound to a const", `const o = { a: V };\nObject.values(o).map(require);\n`],
+  ["an alias of require given as a callback", `const r = require;\n[V].map(r);\n`],
+  ["a name bound to a name bound to an array", `const a = [V];\nconst b = a;\nb.forEach(require);\n`],
+  ["Object.values of an object whose quoted key holds a colon and a paren", `Object.values({ "a:(b": V }).forEach(require);\n`],
+  ["Promise.all of an array", `Promise.all([V]).then(require);\n`],
+];
+for (const [label, body] of RECEIVER) {
+  test(`${label} over a decoded path holds`, () => expect(held(body.replaceAll("V", D))).toBe(true));
+  test(`${label} over a literal is released`, () => expect(held(body.replaceAll("V", '"./a.js"'))).toBe(false));
+}
+
+// Shapes the receiver read must not lose (each held on the base for a decoded path, or a dynamic load the read reaches).
+const RECEIVER_MORE: [string, string][] = [
+  ["a promise after an unbraced if", `if (true) Promise.resolve(V).then((n) => require(n));\n`],
+  ["Array.from after an unbraced if", `if (true) Array.from([V]).forEach((n) => require(n));\n`],
+  ["a name called async in Promise.resolve", `const async = V;\nPromise.resolve(async).then((n) => require(n));\n`],
+  ["a name called async as an object value", `const async = V;\nObject.values({ a: async }).map(require);\n`],
+  ["require in parentheses as the callback", `[V].map((require));\n`],
+  ["a parenthesized array receiver", `([V]).map(require);\n`],
+  ["a parenthesized bound array receiver", `const a = [V];\n(a).forEach((n) => require(n));\n`],
+  ["a name bound to a parenthesized array", `const a = ([V]);\na.forEach((n) => require(n));\n`],
+  ["a generator method's computed key", `Object.keys({ *[V]() {} }).map(require);\n`],
+  ["require given to reduce with no initial value", `[V, 1].reduce(require);\n`],
+  ["a reduce callback's accumulator with no initial value", `[V].reduce((acc, n) => require(acc));\n`],
+  ["require after a run of blanks as the callback", `[V].map(require${" ".repeat(40)});\n`],
+  ["a method name after a run of blanks", `[V].${" ".repeat(40)}map(require);\n`],
+  // Fails on: whitespace read as chars at or below an ASCII blank (U+00A0 and U+2028 are blanks too).
+  ["a nonbreaking space after the dot", `[V].\u00a0map((n) => require(n));\n`],
+  ["a nonbreaking space before require", `[V].map(\u00a0require);\n`],
+  ["a line separator before the method", `[V]\u2028.map(require);\n`],
+  // Round 4. Fails on: the key-value split crossing a blanked literal (a template or string value read as empty, or from its middle).
+  ["a template value in Object.values", "Object.values({ a: `${V}` }).map(require);\n"],
+  // Fails on: function\b taking `function$` (a name) for the keyword.
+  ["a name function$", `const function$ = V;\nPromise.resolve(function$).then((n) => require(n));\n`],
+  // Fails on: the lead of a computed key needing a blank between async and *.
+  ["Object.keys of a computed async generator key", `Object.keys({ async*[V]() {} }).forEach((n) => require(n));\n`],
+];
+for (const [label, body] of RECEIVER_MORE) {
+  test(`${label} over a decoded path holds`, () => expect(held(body.replaceAll("V", D))).toBe(true));
+  test(`${label} over a literal is released`, () => expect(held(body.replaceAll("V", '"./a.js"'))).toBe(false));
+}
+// Held for a decoded path; a literal is not read for these (held either way).
+const RECEIVER_HELD: [string, string][] = [
+  ["a spread of a conditional", `[...(true ? [${D}] : [])].map((n) => require(n));\n`],
+  ["a spread of Array.from with a mapper", `[...Array.from([1], () => ${D})].map((n) => require(n));\n`],
+  ["an array pushed to", `const a = [];\na.push(${D});\na.forEach((n) => require(n));\n`],
+  ["an array written by index", `const a = [];\na[0] = ${D};\na.forEach((n) => require(n));\n`],
+  ["a getter Object.values reads", `Object.values({ get a() { return ${D}; } }).map(require);\n`],
+  // Fails on: the getter check reading the blanked key (a quoted getter name).
+  // Round 5. Fails on: the alias lookahead crossing a close paren (`(r = require).resolve(...)` taken for a member of require).
+  ["an alias assigned inside parentheses", `let r;\n(r = require).resolve("./a.js");\n[${D}].map((n) => r(n));\n`],
+  // Fails on: the then check reading the blanked key (a quoted or computed then) or skipping a shorthand then.
+  ["a quoted then method", `Promise.resolve({ "then"(r) { r(${D}); } }).then((n) => require(n));\n`],
+  ["a computed then method", `Promise.resolve({ ["then"](r) { r(${D}); } }).then((n) => require(n));\n`],
+  ["a shorthand then", `function then(r) { r(${D}); }\nPromise.resolve({ then }).then((n) => require(n));\n`],
+  // Fails on: the getter check wanting a blank before a quoted name.
+  ["a quoted getter with no blank", `Array.from({ get"0"() { return ${D}; }, length: 1 }).map((n) => require(n));\n`],
+  // Fails on: a receiver name whose property is assigned later read by its init alone.
+  ["a then assigned after the init", `const a = {};\na.then = (r) => r(${D});\nPromise.resolve(a).then((n) => require(n));\n`],
+  ["a property assigned after the init", `const a = {};\na.p = ${D};\nObject.values(a).map((n) => require(n));\n`],
+  ["another call given the value", `list(${D}).forEach((n) => require(n));\n`],
+  ["a spread of a named array", `const a = [${D}];\n[...a].forEach(require);\n`],
+  ["a spread of a parenthesized array", `[...([${D}])].map((n) => require(n));\n`],
+  ["a template object value in Array.from", "Array.from({ 0: `${${D}}`, length: 1 }).map((n) => require(n));\n"],
+  // Round 7. Fails on: a parenthesized require alias made a file-wide loader name (the run check of a shadowing parameter is skipped).
+  ["a run through a parameter that shadows a parenthesized alias", `const spawn = (require);\nfunction f(spawn) {\n  spawn("./a.js", ${D});\n}\nf((_, a) => require(a));\n`],
+  // Fails on: the new read filling the base read's caches (a cached answer is taken without the depth limit the base read would meet).
+  ["a load past the constant depth after the same name was read by the callback read", `const a = "./a.js";\n[a].map(require);\nrequire(((((((((a)))))))));\n`],
+  ["a wrapper chain 64 deep whose middle parameter the callback read reads first", Array.from({ length: 64 }, (_, j) => `function g${j + 1}(m${j}) {${j === 32 ? " [m32].map(require);" : ""} g${j}(m${j}); }\n`).join("") + `function g0(n) { require(n); }\ng64("./a.js");\n`],
+  ["a load past the constant depth after a callback parameter's read of the same name", `const a = "./a.js";\nconst b = [a];\nb.forEach((n) => require(n));\nrequire(((((((((a)))))))));\n`],
+  // Fails on: a mapper passed by name to Array.from released (only a function written in place was held).
+  ["Array.from with a named mapper", `function f() { return ${D}; }\nArray.from([1], f).map(require);\n`],
+  // Fails on: a then method released in an object read through a named promise (Promise.resolve calls it).
+  ["a thenable through a named promise", `const p = Promise.resolve({ then(r) { r(${D}); } });\np.then(require);\n`],
+  // Round 6: the read fails closed. The base read of these callbacks is kept as a floor (what it held stays held), an object part holds unless it is
+  // one of the named shapes, and a call builds a receiver only for the named callees. Fails on: a then given by name or through a parenthesized name.
+  ["a named function as then", `function run(r) { r(${D}); }\nPromise.resolve({ then: run }).then((n) => require(n));\n`],
+  ["a then assigned through a parenthesized name", `const a = {};\n(a).then = (r) => r(${D});\nPromise.resolve(a).then((n) => require(n));\n`],
+  // Fails on: a call whose callee is not one of the named list read by its arguments (its result comes from its body).
+  ["a call whose result comes from its body", `function list() { return [${D}]; }\nlist().forEach((n) => require(n));\n`],
+  ["Array.from with a mapper", `Array.from([1], () => ${D}).forEach((n) => require(n));\n`],
+  ["a Promise built by its executor", `new Promise((r) => r(${D})).then(require);\n`],
+  // Fails on: an object value that is a call to a name async, or a function expression with more after it, taken for a function value.
+  ["an object value that calls a function named async", `const async = (s) => s;\nObject.values({ a: async(${D}) }).map(require);\n`],
+  ["an object value of a function and-ed with the value", `Object.values({ a: function () {} && ${D} }).map(require);\n`],
+  // Fails on: a part the object read does not parse to its end released (the text need not be valid: the default is to hold).
+  ["an object part not parsed to its end", `Object.values({ a b: 1 }).map(require);\n`],
+  // Fails on: a name that is a parameter read by an outer init of the same name.
+  ["a parameter receiver named like an outer init", `var a = [];\nfunction f(a) { a.forEach((n) => require(n)); }\nf([${D}]);\n`],
+  // Fails on: a function value at the head of a longer expression taken for the whole argument. A literal is held too (as on main).
+  ["a function value and-ed with the value", `Promise.resolve(function () {} && ${D}).then((n) => require(n));\n`],
+  // Fails on: an outer init of the same name read instead of the parameter.
+  ["a parameter named like an outer init", `var a = [];\nfunction f(a) { Array.from(a).map((n) => require(n)); }\nf([${D}]);\n`],
+  ["a parameter named like an outer string", `var a = "";\nfunction f(a) { Promise.resolve(a).then((n) => require(n)); }\nf(${D});\n`],
+  // Fails on: the known inits trusted for a name whose value ran past the scan cap.
+  ["an assignment past the scan cap", `let a = [];\na = [${" ".repeat(2000)}${D}];\nArray.from(a).map((n) => require(n));\n`],
+  // Fails on: a then method skipped (Promise.resolve calls a thenable's then).
+  ["a thenable in Promise.resolve", `Promise.resolve({ then(r) { r(${D}); } }).then((n) => require(n));\n`],
+  // Fails on: FNV taking `async(` for a function value (a call to a function named async). A literal is held too: a call's result is not read.
+  ["a call to a function named async in Promise.resolve", `const async = (s) => s;\nPromise.resolve(async(${D})).then((n) => require(n));\n`],
+  ["a quoted getter Object.values reads", `Object.values({ get "p"() { return ${D}; } }).map(require);\n`],
+  ["an array whose close is past the look-back", `[${D}${" ".repeat(2000)}].map(require);\n`],
+  ["Promise.resolve whose close is past the look-back", `Promise.resolve(${D}${" ".repeat(2000)}).then(require);\n`],
+];
+for (const [label, body] of RECEIVER_HELD) test(`${label} holds`, () => expect(held(body)).toBe(true));
+test("a sum of literals in an object value is released", () => {
+  // Fails on: the key-value split leaving `+ "a.js"` (the first string read as blanks).
+  expect(held(`Object.values({ a: "./" + "a.js" }).map((n) => require(n));\n`)).toBe(false);
+});
+test("an array given a length is released", () => {
+  expect(held(`const a = ["./a.js"];\na.length = 1;\na.map(require);\n`)).toBe(false);
+});
+test("Object.values of a nested literal object is released", () => {
+  // Fails on: a nested object value read as a load reads it (an object literal holds there) and not by its parts.
+  expect(held(`Object.values({ a: { b: "./a.js" } }).map(require);\n`)).toBe(false);
+});
+test("Object.keys of literal keys reads no values", () => {
+  // Fails on: Object.keys reading the values of its object (only the keys reach the callback).
+  expect(held(`Object.keys({ "./a.js": -1 }).map(require);\nObject.keys({ "./a.js": 123n, b: ${D} }).map(require);\n`)).toBe(false);
+});
+test("Object.keys of literal keys whose values are objects is released", () => {
+  expect(held(`Object.keys({ "./a.js": {} }).map(require);\nObject.keys({ "./a.js": { k: 1 } }).map(require);\n`)).toBe(false);
+});
+test("spreads nested 240 deep in each of 64 names are read without a scanner fault", () => {
+  // Fails on: recvHeld recursing once per spread with no depth bound (the 64-name cap counts names only).
+  const body = (v: string) => Array.from({ length: 64 }, (_, i) => `const a${i} = ${"[...".repeat(240)}${i ? `a${i - 1}` : `[${v}]`}${"]".repeat(240)};\n`).join("") + "a63.map(require);\n";
+  expect(held(body(D))).toBe(true);
+}, 30_000);
+test("a receiver bound through 20000 names holds without a scanner fault", () => {
+  const body = `const a0 = [${D}];\n${Array.from({ length: 20000 }, (_, i) => `const a${i + 1} = a${i};\n`).join("")}a20000.forEach(require);\n`;
+  expect(held(body)).toBe(true);
+}, 30_000);
+
+test("a receiver bound through 4000 names holds without a scanner fault", () => {
+  const body = `const a0 = [${D}];\n${Array.from({ length: 4000 }, (_, i) => `const a${i + 1} = a${i};\n`).join("")}a4000.forEach(require);\n`;
+  expect(held(body)).toBe(true);
+});
+test("names bound to each other in a ring are read once", () => {
+  expect(held(`var a = b;\nvar b = a;\na.forEach(require);\n`)).toBe(false);
+});
+test("require.resolve given as a callback loads nothing", () => {
+  expect(held(`[${D}].map(require.resolve);\n`)).toBe(false);
+});
+
 test("30000 loads of distinct callback parameters are read in bounded time", () => {
   // Fails on: a whole-file scan per distinct loaded name in paramRead (quadratic; the budget never trips because only matches were charged).
   const body = Array.from({ length: 30000 }, (_, i) => `[1].map(a${i} => require(a${i}));\n`).join("");

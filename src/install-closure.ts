@@ -8534,38 +8534,49 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean; exp?: 
     return r;
   };
   let paramDepth = 0;
+  let memoOver: Map<string, boolean> | undefined; // while the callback read runs: its own parameter answers, dropped after (see `isolated`)
   const paramHeld = (n: string): boolean => {
-    const memo = paramMemo.get(n);
+    const memo = memoOver?.get(n) ?? paramMemo.get(n);
     if (memo !== undefined) return memo;
     if (paramDepth >= 64) return true; // a chain of wrappers this deep is held, not read to its end
-    paramMemo.set(n, false);
+    (memoOver ?? paramMemo).set(n, false);
     paramDepth++;
     const r = paramRead(n);
     paramDepth--;
-    paramMemo.set(n, r);
+    (memoOver ?? paramMemo).set(n, r);
     return r;
   };
-  const paramRead = (n: string): boolean => {
+  // The text with literals blanked (offsets kept), and the open bracket of a close and the end of the code before an offset on it.
+  const blankOf = (): string => {
     if (blank4 === undefined) {
       xs4 += text.length;
       blank4 = blankLiterals(text);
     }
-    const B = blank4;
+    return blank4;
+  };
+  const openBack = (close: number, B = blankOf()): number => {
+    let d = 0;
+    for (let k = close; k >= 0 && close - k < 2000; k--) {
+      xs4++;
+      const ch = B[k]!;
+      if (ch === ")" || ch === "]" || ch === "}") d++;
+      else if ((ch === "(" || ch === "[" || ch === "{") && --d === 0) return k;
+    }
+    return -1;
+  };
+  // A blank is any JS whitespace or line end (U+00A0, U+2028 and the like too).
+  const blank = (c: string | undefined): boolean => c !== undefined && (c <= " " || (c > "~" && /\s/.test(c)));
+  const skipBack = (i: number, B = blankOf()): number => {
+    while (i > 0 && B[i - 1]! <= " ") i--;
+    return i;
+  };
+  const skipWs = (i: number, B = blankOf()): number => {
+    while (i > 0 && blank(B[i - 1])) i--;
+    return i;
+  };
+  const paramRead = (n: string): boolean => {
+    const B = blankOf();
     const over = (): boolean => xs4 > budget;
-    const openBack = (close: number): number => {
-      let d = 0;
-      for (let k = close; k >= 0 && close - k < 2000; k--) {
-        xs4++;
-        const ch = B[k]!;
-        if (ch === ")" || ch === "]" || ch === "}") d++;
-        else if ((ch === "(" || ch === "[" || ch === "{") && --d === 0) return k;
-      }
-      return -1;
-    };
-    const skipBack = (i: number): number => {
-      while (i > 0 && B[i - 1]! <= " ") i--;
-      return i;
-    };
     // The value passed at position `pos` (a rest parameter: that one and every later one) of each call of a binder; `dflt` is its default.
     const callHeld = (open: number, pos: number, rest: boolean, dflt: string | undefined, shift: number, spread: boolean): boolean => {
       const close = closeAt(B, open);
@@ -8820,37 +8831,6 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean; exp?: 
       if (!(o >= 0 && B[o] === "(" && /[\w$)\]]/.test(B[skipBack(o) - 1] ?? ""))) return true;
       return iterHeld(o, pos);
     };
-    // A callback given to an array or promise method reads the values of the receiver: `[x].forEach((n) => require(n))` loads x. Held when the receiver is an array literal,
-    // `Promise.resolve(x)`, `new Set(x)` or `Array.from(x)` whose element or argument is a value a load would hold; the callback is the first argument, and a reduce callback reads its element at the second place.
-    // A value that names a parameter is read through that parameter's own calls, and its other words are read as they are with the parameter taken for a literal: `function f(p) { Promise.resolve(`${p}`).then((s) => require(s)) } f("x")`
-    // is released, f(<dynamic>) holds, and `[p + <dynamic>]` holds whatever f is called with. A name bound by a value here (an init, a binding) is read by that value, as the load of a bare name reads it, and a word inside a quoted string is no name.
-    const iterVal = (x: string): boolean => {
-      const named = new Set<string>();
-      const masked = x.replace(/(["'])(?:\\.|(?!\1)[^\\])*\1|(?<![\w$.])[A-Za-z_$][\w$]*/g, (m) => {
-        if (!(params.has(m) || otherNew.has(m)) || inits.has(m) || bound.has(m)) return m;
-        named.add(m);
-        return '""';
-      });
-      return [...named].some((q) => paramHeld(q)) || heldArg(masked);
-    };
-    const iterHeld = (open: number, pos: number): boolean => {
-      const m = /\.\s*(forEach|map|filter|some|every|find|flatMap|reduce|then)\s*$/.exec(B.slice(skipBack(open) > 30 ? skipBack(open) - 30 : 0, skipBack(open)));
-      if (!m) return false;
-      if (pos !== (m[1]!.startsWith("reduce") ? 1 : 0)) return false;
-      const dot = skipBack(open) - m[0].length;
-      const e = skipBack(dot);
-      if (B[e - 1] === "]") {
-        const k = openBack(e - 1);
-        return k >= 0 && elems(text.slice(k, e)).some((x) => iterVal(x.trim()));
-      }
-      if (B[e - 1] === ")") {
-        const k = openBack(e - 1);
-        if (k < 0 || !/(?<![\w$.])(?:Promise\s*\.\s*resolve|new\s+Set|Array\s*\.\s*from)\s*$/.test(B.slice(k > 30 ? k - 30 : 0, k))) return false;
-        const a = list(text.slice(k + 1, e - 1))[0] ?? "";
-        return iterVal(a.trim());
-      }
-      return false;
-    };
     // Parameter lists: the (...) before an arrow or a body, by the names they bind.
     if (binders4 === undefined) {
       xs4 += B.length;
@@ -8914,6 +8894,183 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean; exp?: 
       }
     }
     return over();
+  };
+  // A callback given to an array or promise method reads the values of the receiver: `[x].forEach((n) => require(n))` loads x, and so does `[x].map(require)`. The
+  // callback is the first argument, and a reduce callback reads its element at the second place. Held when the receiver holds a value a load would hold:
+  // an element of an array literal, a key or value of an object literal, an argument of the call that builds it (`Promise.resolve(x)`, `new Set(x)`,
+  // `Array.from(x)`, `Object.keys({ [x]: 1 })`, any call by a dotted name), a parameter by its calls, or a name by every value it is given (`const a = [x]; a.forEach(...)`).
+  // A value that names a parameter is read through that parameter's own calls, and its other words are read as they are with the parameter taken for a literal: `function f(p) { Promise.resolve(`${p}`).then((s) => require(s)) } f("x")`
+  // is released, f(<dynamic>) holds, and `[p + <dynamic>]` holds whatever f is called with. A name bound by a value here (an init, a binding) is read by that value, as the load of a bare name reads it, and a word inside a quoted string is no name.
+  const iterVal = (x: string): boolean => {
+    const named = new Set<string>();
+    const masked = x.replace(/(["'])(?:\\.|(?!\1)[^\\])*\1|(?<![\w$.])[A-Za-z_$][\w$]*/g, (m) => {
+      if (!(params.has(m) || otherNew.has(m)) || inits.has(m) || bound.has(m)) return m;
+      named.add(m);
+      return '""';
+    });
+    return [...named].some((q) => paramHeld(q)) || heldArg(masked);
+  };
+  const recvSeen = new Set<string>();
+  // An object literal's part. Released only for the shapes read here in full, each by its own rule:
+  //   (1) a spread: its value read as a receiver;
+  //   (2) `key: value` with a plain, quoted or numeric key: the value (an array or object read as a receiver; anything else as a load reads it);
+  //   (3) `[key]: value`: the key as a load reads it, then the value as in (2);
+  //   (4) a shorthand name: as a load reads it;
+  //   (5) a method `name(...) { ... }` with a plain or quoted name: released.
+  // A part keyed `then` holds (Promise.resolve calls it).
+  // A lead word (async, get, set, *) may come before the key. Under Object.keys only the keys count: (1) its keys and a computed key are read, the
+  // rest released. Any other part (a getter, a setter, a computed or special method, a part this does not parse to its end) holds.
+  const objPartHeld = (e: string, keys: boolean): boolean => {
+    if (e === "") return false;
+    if (e.startsWith("...")) return recvHeld(e.slice(3), keys);
+    const be = blankLiterals(e);
+    // A lead (`async`, `get`, `set`, `*`) is a word before a key, not a key itself (`get: 1`, `get() {}`, a shorthand `get`).
+    let p = 0;
+    let acc: string | undefined;
+    const lw = /^(async|get|set)(?![\w$])\s*/.exec(e);
+    if (lw && !/^(?:[:(,]|$)/.test(e.slice(lw[0].length))) (acc = lw[1]), (p = lw[0].length);
+    const st = /^\*\s*/.exec(e.slice(p));
+    if (st) (acc ??= "*"), (p += st[0].length);
+    let key: string | undefined; // a plain or quoted key, unquoted
+    let rest: number; // the end of the key
+    if (be[p] === "[") {
+      const c = closeAt(be, p);
+      if (c < 0 || iterVal(e.slice(p + 1, c))) return true;
+      rest = c + 1;
+    } else {
+      const k = /^(?:[A-Za-z_$][\w$]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\d[\w.]*)/.exec(e.slice(p));
+      if (!k) return true;
+      key = k[0].replace(/^["']|["']$/g, "");
+      rest = p + k[0].length;
+      if (rest === e.length && !acc) return keys ? false : iterVal(e); // (4)
+    }
+    if (keys) return false; // the key is read; nothing else reaches the callback
+    if (key === "then") return true; // Promise.resolve calls it
+    if (acc === "get" || acc === "set") return true;
+    const after = /^\s*/.exec(be.slice(rest))![0].length + rest;
+    if (be[after] === ":" && !acc) {
+      const v = e.slice(after + 1).trim();
+      if (/^[[{]/.test(v) && closeAt(blankLiterals(v), 0) === v.length - 1) return recvHeld(v);
+      return iterVal(v);
+    }
+    if (be[after] === "(" && key !== undefined) {
+      const c = closeAt(be, after);
+      const o = c < 0 ? -1 : /^\s*\{/.test(be.slice(c + 1)) ? be.indexOf("{", c) : -1;
+      if (o >= 0 && closeAt(be, o) === be.trimEnd().length - 1) return false; // (5)
+    }
+    return true;
+  };
+  // Names given a property after their init (`a.p = x`, `a.then = f`; not `a.length = n`, which adds no value), read on the blanked text.
+  let propSet: Set<string> | undefined;
+  const propNames = (): Set<string> => {
+    const B = blankOf();
+    xs4 += B.length;
+    const out = new Set<string>();
+    for (const m of B.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?:\?\.|\.)\s*(?!length(?![\w$]))[A-Za-z_$][\w$]*\s*(?:\*\*|<<|>>>?|\?\?|\|\||&&|[-+*\/%&|^])?=(?![=>])/g)) out.add(m[1]!);
+    return out;
+  };
+  // `keys`: only the keys reach the callback (Object.keys): an array gives its indices, an object its keys, and a value is never read.
+  const recvHeld = (x: string, keys = false): boolean => {
+    x = x.trim();
+    if ((xs4 += x.length + 20) > budget) return true;
+    const b = blankLiterals(x);
+    if ((b[0] === "[" || b[0] === "{") && closeAt(b, 0) === b.length - 1) {
+      const parts = list(x.slice(1, -1));
+      if (b[0] === "[") return !keys && parts.some((e) => (e.startsWith("...") ? recvHeld(e.slice(3)) : iterVal(e)));
+      return parts.some((e) => objPartHeld(e, keys));
+    }
+    if (b.endsWith(")")) {
+      const k = openBack(b.length - 1, b);
+      if (k < 0) return true;
+      const callee = b.slice(0, k);
+      if (!callee.trim()) return recvHeld(x.slice(k + 1, -1), keys); // a parenthesized value
+      // Only these calls build a receiver from their arguments alone; any other call is read as a load reads it.
+      const cm = /^\s*(?:(Object)\s*\.\s*(keys|values|entries)|Promise\s*\.\s*(?:resolve|all|allSettled|race|any)|Array\s*\.\s*(?:from|of)|new\s+(?:Set|Map))\s*$/.exec(callee);
+      if (!cm) return iterVal(x);
+      const args = list(x.slice(k + 1, -1));
+      if (/^\s*Array\s*\.\s*from/.test(callee) && args.length > 1) return true; // a mapper makes the values, whatever its spelling
+      if (cm[2] === "keys" && args.length === 1 && args[0] !== "" && !args[0]!.startsWith("...")) return recvHeld(args[0]!, true);
+      return args.some((a) => a !== "" && recvHeld(a.replace(/^\.\.\./, "")));
+    }
+    if (/^[A-Za-z_$][\w$]*$/.test(x) && (written.has(x) || (propSet ??= propNames()).has(x))) return true; // changed in place (pushed to, written by index or by property): its values are not all in sight
+    // A name whose values are not all in sight (a value past the scan cap; a parameter, even one named like an init) is read as a load reads it.
+    if (/^[A-Za-z_$][\w$]*$/.test(x) && other.has(x)) return iterVal(x);
+    if (/^[A-Za-z_$][\w$]*$/.test(x) && inits.has(x) && !bound.has(x)) {
+      if (recvSeen.has(x)) return false;
+      if (recvSeen.size >= 64) return true; // a chain of names this deep is held, not read to its end
+      recvSeen.add(x);
+      try {
+        return inits.get(x)!.some((v) => recvHeld(v, keys));
+      } finally {
+        recvSeen.delete(x);
+      }
+    }
+    return iterVal(x);
+  };
+  // `open` is the open paren of a call that takes the callback at place `pos`. A reduce callback reads an element at its second place, and at its first
+  // too when the call gives no initial value. What the read cannot bound (a bracket that does not close within the look-back) is held.
+  // The read the base gave these callbacks, kept as it was: what it held stays held, whatever the read below makes of the receiver.
+  const baseIterHeld = (open: number, pos: number): boolean => {
+    const B = blankOf();
+    const m = /\.\s*(forEach|map|filter|some|every|find|flatMap|reduce|then)\s*$/.exec(B.slice(skipBack(open) > 30 ? skipBack(open) - 30 : 0, skipBack(open)));
+    if (!m) return false;
+    if (pos !== (m[1]!.startsWith("reduce") ? 1 : 0)) return false;
+    const dot = skipBack(open) - m[0].length;
+    const e = skipBack(dot);
+    if (B[e - 1] === "]") {
+      const k = openBack(e - 1);
+      return k >= 0 && elems(text.slice(k, e)).some((x) => iterVal(x.trim()));
+    }
+    if (B[e - 1] === ")") {
+      const k = openBack(e - 1);
+      if (k < 0 || !/(?<![\w$.])(?:Promise\s*\.\s*resolve|new\s+Set|Array\s*\.\s*from)\s*$/.test(B.slice(k > 30 ? k - 30 : 0, k))) return false;
+      const a = list(text.slice(k + 1, e - 1))[0] ?? "";
+      return iterVal(a.trim());
+    }
+    return false;
+  };
+  // The callback read leaves the caches the base read fills (the constants in `seen`, the parameters in paramMemo) as it found them: a cached
+  // answer is taken without the depth limits the base read meets on its own walk, so one the callback read filled early could release what the
+  // base read holds. Its own answers go to copies dropped after it.
+  const isolated = (f: () => boolean): boolean => {
+    if (memoOver) return f();
+    const sv = seen;
+    seen = new Map(sv);
+    memoOver = new Map();
+    try {
+      return f();
+    } finally {
+      seen = sv;
+      memoOver = undefined;
+    }
+  };
+  const iterHeld = (open: number, pos: number): boolean => baseIterHeld(open, pos) || isolated(() => recvIterHeld(open, pos));
+  const recvIterHeld = (open: number, pos: number): boolean => {
+    const B = blankOf();
+    const skipBack = skipWs;
+    const j = skipBack(open);
+    const m = /(?<![\w$])(forEach|map|filter|some|every|find|flatMap|reduce|then)$/.exec(B.slice(Math.max(0, j - 20), j));
+    if (!m) return false;
+    const dot = skipBack(j - m[1]!.length) - 1;
+    if (B[dot] !== ".") return false;
+    if (m[1] === "reduce") {
+      const close = closeAt(B, open);
+      if (pos > 1 || (pos === 0 && close >= 0 && list(text.slice(open + 1, close)).length > 1)) return false;
+    } else if (pos !== 0) return false;
+    const e = skipBack(dot);
+    if (B[e - 1] === "]") {
+      const k = openBack(e - 1);
+      return k < 0 || recvHeld(text.slice(k, e));
+    }
+    // A parenthesized value; a call that builds the receiver, by a dotted name not read off another value; or a name, not a member.
+    const head = B[e - 1] === ")" ? openBack(e - 1) : e;
+    if (head < 0) return true;
+    if (head < e && !/[\w$)\]]/.test(B[skipBack(head) - 1] ?? "")) return recvHeld(text.slice(head, e));
+    const r = /(?:new\s+)?(?<![\w$])[A-Za-z_$][\w$]*(?:\s*\??\.\s*[A-Za-z_$][\w$]*)*\s*$/.exec(B.slice(Math.max(0, head - 200), head));
+    if (!r || (head === e && /\./.test(r[0]))) return false;
+    const s0 = head - r[0].length;
+    if (B[skipBack(s0) - 1] === ".") return false;
+    return recvHeld(text.slice(s0, e));
   };
   const notFn = new Map<string, boolean>(); // per callee name: bound to a parameter or to something that is not a function
   // One call: a load, a run, or (in a file that names child_process) a callee the scan cannot resolve. Returns true to widen.
@@ -9074,7 +9231,28 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean; exp?: 
       }
       pos = end;
       CALL.lastIndex = end;
-      if (!CALL.test(text)) continue;
+      if (!CALL.test(text)) {
+        // The loader itself handed over as a callback, `[x].map(require)`, loads what the receiver holds.
+        if (segs.length === 1 && (t === "require" || loaders.has(t))) {
+          const lb = (i: number): number => {
+            while (i >= 0 && blank(text[i])) i--;
+            return i;
+          };
+          const rb = (i: number): number => {
+            while (i < text.length && blank(text[i])) i++;
+            return i;
+          };
+          // Parentheses around it are no call: `.map((require))`.
+          let q = lb(at - 1);
+          let r = rb(end);
+          while (text[q] === "(" && text[r] === ")" && text[lb(q - 1)] === "(" && /[,)]/.test(text[rb(r + 1)] ?? "")) (q = lb(q - 1)), (r = rb(r + 1));
+          if (text[q] === "(" && /[,)]/.test(text[r] ?? "") && isolated(() => iterHeld(q, 0))) {
+            if (!runOpen.size) return true;
+            widenNew = true;
+          }
+        }
+        continue;
+      }
       let q = at - 1;
       while (q >= 0 && text[q]! <= " ") q--;
       const paren = CALL.lastIndex - 1;
