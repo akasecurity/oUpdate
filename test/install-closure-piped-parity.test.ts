@@ -622,7 +622,7 @@ describe("OUP-578: env --unset, the directory env -P looks the command up in, su
     expect(held(line).length).toBeGreaterThan(0);
   });
   test.each([
-    'echo "$x" | env --un ./sh', 'echo "$x" | env --un /bin/cat', 'echo "$x" | env --un /bin/sh README.md', 'echo "$x" | env -u d /bin/cat README.md', 'echo "$x" | env --un -0C /tmp /bin/cat',
+    'echo "$x" | env --un /bin/cat', 'echo "$x" | env --un /bin/sh README.md', 'echo "$x" | env -u d /bin/cat README.md', 'echo "$x" | env --un -0C /tmp /bin/cat',
   ])("control: %s stays released", (line) => {
     expect(held(line)).toEqual([]);
   });
@@ -1340,6 +1340,84 @@ describe("OUP-583 B: a script path behind flock is read as the command of a pipe
     expect(held(`${line} | cat`)).toContain("file sub/x.js");
   });
   test.each(wr.flatMap((w) => [`sh -c '${w} echo "$a"' | cat`, `${w} echo "$a" | cat`]))("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+});
+
+describe("OUP-607: a path named like a runner, fish, lua, pwsh, a glob and a shell's -s read the piped text they are fed", () => {
+  // `env --un ../../bin/sh` reads its standard input as sh does, but the relative system path was matched as written, so a path that reaches the same directory spelled another way (a doubled or `.` segment, an inner `..`, a directory in another case on a case-insensitive disk, /usr/local/bin) was read as a package file with no operand and released.
+  // The spelling is not normalised (a normalised system runner would release lines the package reading holds): the path stays a package file, and a package file named like a runner is read on as that runner as well.
+  // Fails on: the path branch of stageHazard, which reads a runner's name on to the runner's own reading.
+  test.each([
+    "../../x/../bin/sh", "..//bin/sh", "../.././bin/sh", ".././../bin/sh", "../../bin//sh", "../../bin/./sh", "../../BIN/sh", "../../Usr/Bin/sh", "../../../usr/local/bin/sh",
+    "../x/../../bin/sh", "../../opt/homebrew/bin/bash",
+  ])('echo "$x" | env --un %s holds', (p) => {
+    expect(held(`echo "$x" | env --un ${p}`).length).toBeGreaterThan(0);
+  });
+  // A spelling of a relative system path that the climb test does not read as written stays a package file: its variable operand holds piped, as on the parent, though the canonical `../../bin/sh x.sh "$y"` releases.
+  // The reader keeps the hold where it cannot be sure of a spelling: an option the runner reading does not know (`-Z`, `--weird`) cannot then release the line either.
+  // Fails on: the relative system path in stageHazard read only as written (a normalised spelling read as the system runner releases these).
+  test.each([
+    ...["..//bin/sh", "../.././bin/sh", ".././../bin/sh", "../../bin//sh", "../../bin/./sh", "../../BIN/sh", "../../Usr/Bin/sh", "../../../usr/local/bin/sh", "../../opt/homebrew/bin/bash"].map((p) => `echo "$x" | ${p} x.sh "$y"`),
+    'echo "$x" | ..//bin/sh -Z arg "$y"', 'echo "$x" | ../../BIN/SH --weird arg "$y"', 'echo "$x" | ../bin//python --weird arg "$y"',
+  ])("%s holds, as on the parent", (line) => {
+    expect(held(line)).toEqual(["file other/y.js", "file sub/x.js"]);
+  });
+  // A runner behind `env --un fish` (or lua, pwsh, a quoted word): the word is NAME to GNU env and the command to BSD env. Both readings are kept, so the runner behind it holds as on the parent.
+  // Fails on: addUnsetReadings, which adds the BSD reading of these words as one more stage instead of the walk taking it in place of the GNU one.
+  test.each(['echo "$x" | env --un fish env --un sh', 'echo "$x" | env --un lua env --un sh', 'echo "$x" | env --un pwsh env --un sh', 'echo "$x" | env --un FISH env --un sh', `echo "$x" | env --un 'X*' /usr/bin/env --un /bin/sh`, 'echo "$x" | env --un [s]h env --un sh'])("%s holds, as on the parent", (line) => {
+    expect(held(line)).toEqual(["file other/y.js", "file sub/x.js"]);
+  });
+  // A package file named like a runner (`./lib/sh`) behind env --un: the stage reader returned at the path word, though the same path with no env --un holds (the sink reader reads it as sh).
+  // Fails on: the path branch of stageHazard, which now reads a runner's name on to the runner's own reading.
+  // `env --un ./sh` was a control that released; `echo "$x" | ./sh` holds, and so does it now.
+  test.each(['echo "$x" | env --un ./sh', 'echo "$x" | env --un ./lib/sh', 'echo "$x" | env --un ../x/bin/sh', 'echo "$x" | env --un ./lib/sh -s', 'echo "$x" | env --un ./lib/node'])("%s holds", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // fish, lua and pwsh with no script read their program from standard input (`-` names it as well).
+  // Fails on: STDIN_RUNNER in stageHazard and envUnsetMayRun (the BSD reading addUnsetReadings adds).
+  test.each(['echo "$x" | fish', 'echo "$x" | lua', 'echo "$x" | pwsh', 'echo "$x" | fish -i', 'echo "$x" | lua -', 'echo "$x" | pwsh -', 'echo "$x" | pwsh -NoProfile -Command -', 'echo "$x" | /usr/local/bin/fish', 'echo "$x" | env --un fish', 'echo "$x" | env --un /usr/bin/lua', 'echo "$x" | FISH'])("%s holds", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // Controls, held on the parent too: a path with an inner `..` is a package file (its leading directory, or a directory that may be a link into the package), and its variable operand holds piped.
+  test.each(["./sub/../../bin/sh", "sub/../../bin/sh", "./a/b/../../../bin/sh", "sub/../../../usr/bin/bash"])('echo "$x" | %s x.sh "$y" stays held (a package file)', (p) => {
+    expect(held(`echo "$x" | ${p} x.sh "$y"`).length).toBeGreaterThan(0);
+  });
+  test.each(["../x/../bin/sh", "../node_modules/.bin/../../bin/sh", "../../x/../bin/sh", "../x/../../bin/sh"])('echo "$x" | %s x.sh "$y" stays held (a package file)', (p) => {
+    expect(held(`echo "$x" | ${p} x.sh "$y"`).length).toBeGreaterThan(0);
+  });
+  // A command word with an unquoted glob (`[s]h`, `../../bin/[s]h`) may expand to a runner: fed text the line cannot resolve, it holds, behind env --un too.
+  // Fails on: the glob test of the stage word in stageHazard and envUnsetMayRun.
+  test.each(['echo "$x" | [s]h', 'echo "$x" | ../../bin/[s]h', 'echo "$x" | env --un ../../bin/[s]h', 'echo "$x" | env --un ..//bin/[s]h', 'echo "$x" | env --un [s]h', 'echo "$x" | /bin/s?', 'echo "$x" | /usr/bin/ba*'])("%s holds", (line) => {
+    expect(held(line)).toEqual(["file other/y.js", "file sub/x.js"]);
+  });
+  // A shell given -s, `-` or /dev/stdin, and an interpreter given `-`, read their program from standard input with operands after it, as the same stage with no env --un is read.
+  // Fails on: the stage reader's runner branch, which now asks readsStdin and interpReadsStdin.
+  test.each(['echo "$x" | env --un ..//bin/sh -s -- arg', 'echo "$x" | env --un ..//bin/sh /dev/stdin', 'echo "$x" | env --un .././../bin/node - arg', 'echo "$x" | env --un sh -s -- arg', 'echo "$x" | env --un sh /dev/stdin', 'echo "$x" | env --un /bin/node - arg'])("%s holds", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // fish, lua and pwsh are read by their own options: a value of an option is skipped, `-` (and pwsh's `-Command -`, `-File -`) is standard input, a code option, a script or a version option reads none.
+  // Fails on: stdinProgram (install-closure.ts).
+  test.each(['echo "$x" | fish -C true', 'echo "$x" | fish --init-command=true', 'echo "$x" | lua - arg', 'echo "$x" | lua -i', 'echo "$x" | lua -l m', 'echo "$x" | pwsh -ExecutionPolicy Bypass -Command -', 'echo "$x" | pwsh -File -', 'echo "$x" | pwsh -NoLogo -WorkingDirectory /tmp', 'echo "$x" | fish -Ctrue', 'echo "$x" | fish -C"echo hi"', 'echo "$x" | lua -lm'])("%s holds", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  test.each(['echo "$x" | fish --version', 'echo "$x" | fish -v', 'echo "$x" | fish --command=true', 'echo "$x" | fish -c true', 'echo "$x" | fish -n', 'echo "$x" | pwsh -Version', 'echo "$x" | pwsh -Command Get-Date', 'echo "$x" | pwsh -c true', 'echo "$x" | pwsh -Help', 'echo "$x" | lua -v', 'echo "$x" | lua -e "print(1)"',
+    'echo "$x" | fish -c"echo hi"', 'echo "$x" | fish -ctrue', 'echo "$x" | fish -ic"echo hi"', 'echo "$x" | lua -e"print(1)"'])("control: %s stays released", (line) => {
+    expect(held(line)).toEqual([]);
+  });
+  // A runner named by a package path or a relative system path is read as the runner itself: `bash -c true` and `node -e 1` piped hold on the parent, and so do these spellings now (no narrower than the plain name).
+  test.each(["bash -c true", "node -e 1"].flatMap((c) => [`echo "$x" | ${c}`, `echo "$x" | env --un ${c}`, `echo "$x" | env --un ../../bin/${c}`, `echo "$x" | env --un ../../BIN/${c}`, `echo "$x" | ./lib/${c}`, `echo "$x" | env --un ./lib/${c}`]))("%s holds, as the plain runner does", (line) => {
+    expect(held(line).length).toBeGreaterThan(0);
+  });
+  // Controls. A package path stays a package file after the normalising (`./bin/sh`, `./x/../bin/sh`, `../scripts/bin/sh`, `../bin/../x/sh` reach no system directory): a variable operand behind it holds piped.
+  test.each(["./sh", "./bin/sh", "./x/../bin/sh", "../scripts/bin/sh", "../bin/../x/sh", "sub/../../x/sh"])('control: echo "$x" | %s x.sh "$y" stays held (a package file)', (p) => {
+    expect(held(`echo "$x" | ${p} x.sh "$y"`).length).toBeGreaterThan(0);
+  });
+  test.each([
+    'echo "$x" | fish x.fish', 'echo "$x" | lua x.lua', 'echo "$x" | pwsh -File x.ps1', 'echo "$x" | fish -c "echo hi"',
+    'echo "$x" | env --un ./sh script.sh', 'echo "$x" | env --un ../scripts/bin/sh script.sh', 'echo "$x" | env --un ../../BIN/sh script.sh', 'echo "$x" | env --un cat', 'echo "$x" | env --un ../../../BIN/cat',
+    'echo "$x" | "[s]h" x.sh', 'echo "$x" | env --un ../../bin/sh x.sh arg', 'echo "$x" | lua x.lua -',
+  ])("control: %s stays released", (line) => {
     expect(held(line)).toEqual([]);
   });
 });

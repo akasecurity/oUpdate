@@ -13910,6 +13910,12 @@ function envUnsetNamesCommand(flag: string, next: string | undefined): boolean {
   const n = runnerName(next);
   return SINK_WORD.test(n) || WRAP_BINS.has(n) || STAGE_RUNNER.test(n);
 }
+// env --unset WORD, WORD fish, lua, pwsh or an unquoted glob: the walks read WORD as NAME (GNU env), as before; the stage reader adds the BSD reading, in which WORD is the command, as one more stage (addUnsetReadings).
+function envUnsetMayRun(flag: StageWord, next: StageWord): boolean {
+  const l = longOpt(flag.t, "unset", 2);
+  if (!l || l.eq !== undefined || flag.q || flag.sub || flag.v || envUnsetNamesCommand(flag.t, next.t)) return false;
+  return STDIN_RUNNER.test(runnerName(next.t)) || (!next.q && GLOB_WORD.test(next.t));
+}
 const ENV_STAGE_VALUE_OPT = { test: (w: string): boolean => /^-[0iv]*[uCPa]$/.test(w) || longTakesNext(w, "unset", 1) || longTakesNext(w, "chdir", 1) };
 // env's options that take the next word as a value, read by the one-layer wrapper walk: -u NAME and -P PATH
 // (macOS and GNU), -C DIR, --chdir, -a and --argv0 (GNU), also last in a cluster (`-iu NAME`). A value is never an -S word: `env -a -S '...'` reads the
@@ -14473,6 +14479,40 @@ const LAUNCHER_STAGE = /^(?:flock|cross-env|dotenv|dotenv-cli|env-cmd)$/;
 const MAX_LAUNCHER_WALKS = 16;
 // System programs that run another program or script from their arguments and that no branch of the stage reader reads: never a known name, whatever their place in the plain lists.
 const UNREAD_RUNNER = /^(?:lua|fish|ssh|git|busybox|expect|script|su)$/;
+// Programs that read their program from standard input when no script is named (`-` names it too), read by no branch of the stage reader.
+const STDIN_RUNNER = /^(?:fish|lua|pwsh)$/;
+// An unquoted glob in a command word (`[s]h`, `../../bin/s?`, `/usr/bin/ba*`): the shell expands it to a file it matches, which may be a runner.
+const GLOB_WORD = /[*?]|\[[^\]\/]+\]/;
+// The options of STDIN_RUNNER: `value` takes the next word, `code` names the program (pwsh: `-` as its value is standard input), `quit` runs none; `codeAt` is a short code option with its program attached (`fish -c"echo hi"`, `lua -e"x"`).
+const STDIN_RUNNER_OPTS: Record<string, { value: RegExp; code: RegExp; quit: RegExp; codeAt?: RegExp }> = {
+  fish: { value: /^(?:-[Cdo]|--init-command|--debug|--debug-output|--profile|--profile-startup|--features|-f)$/, code: /^(?:-[a-z]*c|--command)$/, quit: /^(?:-[a-z]*[vhn][a-z]*|--version|--help|--no-execute)$/, codeAt: /^-[a-z]*c./s },
+  lua: { value: /^-l$/, code: /^-e$/, quit: /^-v$/, codeAt: /^-e./s },
+  pwsh: { value: /^-(?:ex|executionpolicy|ep|w|wd|workingdirectory|config|configurationname|custompipename|if|inputformat|o|of|outputformat|windowstyle|settingsfile)$/i, code: /^-(?:c|command|e|ec|encodedcommand|f|file|cwa|commandwithargs)$/i, quit: /^-(?:v|version|h|help|\?)$/i },
+};
+// Whether fish, lua or pwsh given these words (the name first) reads its program from standard input: no script and no code option, `-` as the script, or pwsh's `-Command -` / `-File -`.
+// lua with -e or -v and no script runs no standard input; an option the table does not know is read as a flag with no value.
+function stdinProgram(name: string, w: string[]): boolean {
+  const spec = STDIN_RUNNER_OPTS[name]!;
+  let code = false;
+  for (let j = 1; j < w.length; j++) {
+    const t = w[j]!;
+    const eq = t.indexOf("=");
+    const flag = t.startsWith("--") && eq > 0 ? t.slice(0, eq) : t;
+    if (t === "-") return true;
+    if (t === "--") return w[j + 1] === "-" || (w[j + 1] === undefined && !code);
+    if (!t.startsWith("-")) return false; // a script
+    const attached = flag === t && !spec.code.test(t);
+    if (spec.code.test(flag) || (attached && spec.codeAt?.test(t))) {
+      // the program is the next word, the text after `=`, or the rest of a short option's word
+      const v = !spec.code.test(flag) ? undefined : flag === t ? w[++j] : t.slice(eq + 1);
+      if (name === "pwsh" && v === "-") return true;
+      if (name !== "lua") return false;
+      code = true;
+    } else if (spec.quit.test(flag)) return false;
+    else if (spec.value.test(flag) && flag === t) j++;
+  }
+  return !code;
+}
 const FLOCK_LINE = /^(?:-c|-[A-Za-z]+c)$|^--c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?(?:=|$)/;
 /** flock takes a command line (-c, --command) among its own options, before the file operand; a -c behind it belongs to the command it launches (`flock f sh -c "$x"`), and `flock f -c "line"` keeps `-c` as the command word, which holds on an unresolved operand as any unnamed command does. */
 function flockHasLine(ws: string[]): boolean {
@@ -14624,12 +14664,23 @@ function addUnsetReadings(r: StageFeed): void {
       hit = true;
       return { ...w, t: "-u" };
     });
-    if (!hit) continue;
-    r.stages.push(alt);
-    r.feed.push(r.feed[i] ?? null);
-    r.fed.push(r.fed[i] ?? false);
-    r.fedUnres.push(r.fedUnres[i] ?? false);
-    r.grouped.push(r.grouped[i] ?? false);
+    // The BSD reading of `env --un fish` and the like (envUnsetMayRun): the option is spelled `-i`, which takes no value, so the word after it is the command.
+    let bsd = false;
+    env = false;
+    const runs = st.map((w, k) => {
+      if (binName(w.t) === "env") env = true;
+      if (!env || k + 1 >= st.length || !envUnsetMayRun(w, st[k + 1]!)) return w;
+      bsd = true;
+      return { ...w, t: "-i" };
+    });
+    for (const [add, stage] of [[hit, alt], [bsd, runs]] as const) {
+      if (!add) continue;
+      r.stages.push(stage);
+      r.feed.push(r.feed[i] ?? null);
+      r.fed.push(r.fed[i] ?? false);
+      r.fedUnres.push(r.fedUnres[i] ?? false);
+      r.grouped.push(r.grouped[i] ?? false);
+    }
   }
 }
 // The results of logicalLines and shellStages for one installView call (its wide and its narrow read), dropped when it ends. Only a read made outside any nested span scan is kept:
@@ -15164,6 +15215,11 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
     const head = words[h];
     // The pipe test scans every pipe of the line: it runs last, after the cheaper tests.
     const inPipe = (): boolean => feed[at] != null || feed.some((f) => f != null && f[0] <= at && at < f[1]);
+    // The text fed to the stage (a pipe or a here-string) holds an expansion the line cannot resolve.
+    const fedUnresolved = (): boolean => {
+      const f = feed[at];
+      return (f ? stages.slice(f[0], f[1]).some(holdsUnresolved) : false) || !!(fed[at] && fedUnres[at]);
+    };
     // A launcher named by a path outside the system's bin directories is a file of the package whatever it is called: an unresolved operand behind it holds in a pipe stage, as behind any unnamed command word (the plain command it launches does not release it).
     if (pathLauncher >= 0 && !arithOnly && words.slice(pathLauncher + 1).some((w) => w.v) && (inPipe() || grouped[at])) widen(true);
     // Arithmetic evaluates a substituted value, and a value like a[$(cmd)] runs the command.
@@ -15277,6 +15333,10 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
     if (arithOnly) return;
     // An absolute path to a system runner (`/bin/sh`, `/usr/bin/bash`) is that runner: `env --un /bin/sh` runs it on its standard input as `env --un sh` does.
     const systemRunner = path && (head.t.startsWith("/") || /^(?:\.\.\/)+(?:usr\/)?s?bin\/[^/]+$/.test(head.t)) && STAGE_RUNNER.test(name); // a relative path that climbs to a system bin directory is the system runner too
+    // fish, lua and pwsh with no script read their program from standard input: fed text the line cannot resolve may be any program, as for sh.
+    // An unquoted glob in the command word may expand to a runner, which reads the fed text as sh does.
+    const lower = name.toLowerCase();
+    if (((STDIN_RUNNER.test(lower) && !rest.some((w) => w.sub || w.v) && stdinProgram(lower, [lower, ...rest.map((w) => w.t)])) || (!head.q && GLOB_WORD.test(head.t))) && fedUnresolved()) widen(true);
     // The command word of a pipe stage (behind the launchers the loop above walks) that is no plain filter, plain command, system runner or named tool, with a variable operand the line cannot resolve: it may run the file the variable names, as the
     // same line with no pipe holds (`foo "$x" | cat`, `./run "$x" | cat`, `/abs/foo "$x" | cat`, `nohup foo "$x" | cat`). Only a pipe stage or a stage inside a subshell or brace group: a substitution body or a heredoc line goes through this reader too and keeps what it had, except a stage grouped inside it. A grouped stage follows the piped reading, not the bare one (a redirect or a name outside the plain lists holds in a group).
     // Only the command word of the stage: the launchers flock, cross-env, dotenv and env-cmd are walked to the command they run (launchedCommand), and when that cannot be told the stage keeps the launcher.
@@ -15298,7 +15358,8 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
     if (path && !systemRunner) {
       // A path word is a file of the package: it may run what its argument names.
       if (rest.some(taints) || bareUnknown) widen(true);
-      return;
+      // A package file named like a runner (`./lib/sh`) is read on as that runner as well, as the reader of the same stage with no `env --un` reads it: with no script it reads its standard input.
+      if (!STAGE_RUNNER.test(name)) return;
     }
     // The runner's reading below looks at the script word and the code flag only: a substitution in a later operand held as a path word and still holds.
     // A runner named by an absolute path outside the system's bin directories (`/opt/x/sh`, `/tmp/pkg/bash`) is a file of the package as well: it is still read as the runner it is named like, and an unresolved variable operand holds it in a pipe stage, as a launcher named so does. An operand of constant arithmetic only (`"$((1+2))"`) is no unresolved variable for this hold.
@@ -15413,8 +15474,8 @@ function stageHazard(line: string, depth: number, inherited?: HotLookup, arithOn
         if (r.hit) widen(r.inert);
       }
       if ((codeFlag || skippedOwn) && rest.some(taints)) widen(true);
-      else if (!first || noValue) {
-        // no script: it reads its standard input, which a pipe or a here-string feeds
+      else if (!first || noValue || readsStdin(name, [name, ...rest.map((w) => w.t)]) || interpReadsStdin(name, [name, ...rest.map((w) => w.t)])) {
+        // no script (or -s, `-`, /dev/stdin): it reads its standard input, which a pipe or a here-string feeds
         const f = feed[at];
         const piped = f ? stages.slice(f[0], f[1]).some(holdsUnresolved) : false;
         if (piped || (fed[at] && fedUnres[at])) widen(true);
