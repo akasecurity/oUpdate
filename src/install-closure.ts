@@ -8772,6 +8772,11 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean; exp?: 
       if (st && !KW.test(st[1]!) && keyed) {
         const at = exprStart - before.length + st.index;
         names.push({ name: st[1]!, at, prop: st[2] === ":" || /\.\s*$/.test(B.slice(Math.max(0, at - 20), at)) });
+      } else if (st && !KW.test(st[1]!)) {
+        // The name before a conditional's `:` (or a label) is no name of this function, but a use of it elsewhere held the function before: it still holds.
+        const at = exprStart - before.length + st.index;
+        const seen = new Set([at]);
+        if (callsOf(st[1]!, pos, rest, dflt, seen) || strayUse(st[1]!, true, seen)) return true;
       }
       if (names.some((x) => { const seen = new Set([x.at]); return callsOf(x.name, pos, rest, dflt, seen) || strayUse(x.name, x.prop, seen); })) return true;
       // A named function expression stored under no name this read takes (`exports.h = 1 ? function g(n) {} : 0`, `exports.h = ((function g(n) {}))`) is read as
