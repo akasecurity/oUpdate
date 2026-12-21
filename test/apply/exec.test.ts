@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { brokerCall } from "../../src/targets/broker-client.ts";
-import { FIFO_SCRIPT, LOG_ONLY, LOG_STREAM_BYTES, LSOF_STREAM_BYTES, MAX_STREAM_BYTES, OVER_BOUND_RC, boundOf, fifoArgv, liveGroups, realExec } from "../../src/apply/exec.ts";
+import { FIFO_SCRIPT, LOG_ONLY, LOG_STREAM_BYTES, LSOF_STREAM_BYTES, MAX_STREAM_BYTES, KILL_GRACE_MS, OVER_BOUND_RC, boundOf, fifoArgv, liveGroups, realExec } from "../../src/apply/exec.ts";
 import { lsofMaps } from "../../src/apply/kegs.ts";
 import { gatherSurface } from "../../src/apply/surface.ts";
 import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
@@ -412,6 +412,31 @@ describe("fifo: a command's stdout is a real FIFO (OUP-648)", () => {
       await Bun.sleep(50);
       expect(readdirSync(own), shell).toEqual([]);
     }
+  }, ROW_TIMEOUT_MS);
+  test("a wrapper that is killed outright (SIGKILL: no trap runs) leaves no temp directory: the caller removes it, on a timeout and on a normal end", async () => {
+    // Fails on: the cleanup living only in the wrapper's EXIT trap (exec.ts): on Linux under dash a group SIGTERM sometimes never ran the trap, the stop's SIGKILL ended the wrapper,
+    // and oup-fifo.* stayed (5 of 30 runs of the timeout row on a CI runner).
+    const d = tmp();
+    const s = join(d, "kill-the-wrapper.sh");
+    writeFileSync(s, "#!/bin/sh\nkill -KILL $PPID\nsleep 30\n");
+    chmodSync(s, 0o755);
+    const own = join(d, "tmpdir");
+    mkdirSync(own);
+    const r = await realExec([s], { fifo: true, timeoutMs: 300, soft: true, env: { TMPDIR: own } });
+    expect(r.timedOut).toBe(true);
+    expect(readdirSync(own)).toEqual([]);
+    // The same stop without soft: the directory goes when the SIGKILL after the grace has been sent, not before.
+    const r2 = await realExec([s], { fifo: true, timeoutMs: 300, env: { TMPDIR: own } });
+    expect(r2.timedOut).toBe(true);
+    await Bun.sleep(KILL_GRACE_MS + 500);
+    expect(readdirSync(own)).toEqual([]);
+    // A normal end leaves nothing either, and the command does not see the caller's private variable.
+    const e = join(d, "env.sh");
+    writeFileSync(e, '#!/bin/sh\necho "[${OUP_FIFO_TMP-unset}]"\n');
+    chmodSync(e, 0o755);
+    const ok = await realExec([e], { fifo: true, env: { TMPDIR: own } });
+    expect(ok.out.trim()).toBe("[unset]");
+    expect(readdirSync(own)).toEqual([]);
   }, ROW_TIMEOUT_MS);
   test("a command that runs past the timeout is stopped with its group, the timeout reported", async () => {
     // Fails on: the group kill reaching the wrapper's cat and the command.
