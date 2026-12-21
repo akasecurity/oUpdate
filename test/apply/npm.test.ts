@@ -4,7 +4,7 @@ import type { Exec } from "../../src/apply/exec.ts";
 import { npmHardHit, npmSection, parseNpmOutdated, type NpmOptions } from "../../src/apply/npm.ts";
 import { scripted } from "./helpers.ts";
 import { parsePrevSummary } from "../../src/host/prev-log.ts";
-import { npmParts } from "../../src/host/npm-line.ts";
+import { npmParts, OFF_VERSION } from "../../src/host/npm-line.ts";
 
 const APPROVE = "APPROVE\nno attack indicators found";
 const OUTDATED = JSON.stringify({ tool: { current: "1.0.0", wanted: "1.1.0", latest: "1.1.0" }, "@scope/b": { current: "2.0.0", latest: "3.0.0" } });
@@ -135,6 +135,14 @@ describe("npmSection", () => {
     expect(s.status).toBe('FLAGGED — FLAG');
     expect(h.calls.some((c) => c.startsWith("npm install") || c.startsWith("npm update"))).toBe(false);
     expect(notices).toHaveLength(1);
+  });
+  test("a reviewer reason shaped like an off-version line is not read as one by the digest", async () => {
+    // Fails on: the FLAGGED part written with the reviewer's text as is: "<pkg> installed <v>, reviewed <v>" reads back as an install that already happened.
+    const h = host();
+    const s = await npmSection(h.exec, scripted(["FLAG installed 1.1.0, reviewed 1.0.0"]).r, opts().o);
+    expect(s.status).toStartWith("FLAGGED — ");
+    expect(OFF_VERSION.test(s.status)).toBe(false);
+    expect(s.status).toContain("installed 1.1.0, reviewed 1.0.0");
   });
   test("registry text in an alert is HTML-escaped: a hook body or reviewer reason cannot inject markup", async () => {
     const h = host({ scripts: '{"postinstall": "node <a href=\\"x\\">&b.js"}' });

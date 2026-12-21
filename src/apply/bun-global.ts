@@ -15,6 +15,7 @@
 import { join } from "node:path";
 import type { Reviewer } from "../review.ts";
 import { LOG_ONLY, type Exec } from "./exec.ts";
+import { verText } from "./extensions/lane.ts";
 import { npmSection, type NpmRun, type Outdated } from "./npm.ts";
 import { readNewDependency } from "./npm-newdep.ts";
 
@@ -175,7 +176,17 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
             why ??= `${n}: no latest version from the registry`;
             continue;
           }
-          if (Bun.semver.order(latest, current) > 0) map.set(n, { current, next: latest });
+          // A version Bun cannot order (an installed one is whatever a package.json says, a registry one whatever the registry answers) is a failed read for
+          // this package, said once: never a throw that ends the lane. The packages after it are still checked.
+          let order: number;
+          try {
+            order = Bun.semver.order(latest, current);
+          } catch {
+            const bad = (() => { try { Bun.semver.order(latest, "0.0.0"); return `installed version ${verText(current)}`; } catch { return `registry version ${verText(latest)}`; } })();
+            why ??= `${n}: ${bad} is not a semantic version`;
+            continue;
+          }
+          if (order > 0) map.set(n, { current, next: latest });
           else {
             // A package at the latest version whose bun.lock integrity differs from the registry's (both read) is FLAGGED every run, never
             // reinstalled here: a reinstall would overwrite the evidence, and any hook in the bytes has already run. A person clears it with a

@@ -16,6 +16,7 @@ import { dependencyDowngrades } from "../prepass.ts";
 import { DEFAULTS } from "./config.ts";
 import { isRegistryRange, publishedAt, type NewDep } from "./npm-newdep.ts";
 import { logText } from "./extensions/lane.ts";
+import { OFF_VERSION } from "../host/npm-line.ts";
 
 /** Registry or reviewer text in a hold reason: one line, no ";". The npm row is read back on "; ", and after a hold a fragment that
  *  starts "claude-code: " or "flag: " is a part of its own, so a raw one would end the hold and forge that part. */
@@ -507,6 +508,8 @@ One-line reason if FLAG. 6 lines max.`;
     reason = `FLAG: ${hard} (structural pre-gate)`;
   } else if (v.verdict === "UNAVAILABLE") reason = v.spent ? `review time budget (${o.reviewBudgetMs} ms) spent: manual review` : "reviewer unavailable";
   else if (v.verdict === "FLAG") reason = regText(v.reason ?? "FLAG");
+  // The reviewer's words are free text: one shaped like an off-version line would be read back as an install that already happened.
+  if (reason && OFF_VERSION.test(`FLAGGED — ${reason}`)) reason = `FLAG: ${reason}`;
   if (reason) {
     await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(reason)}\nPackages: ${esc(names.join(" "))}\nLog: ${o.logFile ?? "-"}`);
     log.push(`${label}: flagged — skipping upgrade`);
