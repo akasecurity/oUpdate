@@ -160,10 +160,14 @@ export interface ExtensionAdapter<I extends ExtItem, C = undefined> {
   reviewText(id: string, label: string, upgrade: string): { head: string; tail: string };
 }
 
-/** Free text for a summary part: one line, no "; " (the part separator), at most 160 characters. */
-export const partText = (s: string) => s.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ").replace(/;/g, ",").replace(/\s+/g, " ").trim().slice(0, 160).replace(/[\ud800-\udbff]$/, "").trimEnd();
+/** Tool or file text for a log line: one line (a C0 or C1 control, or a line or paragraph separator, is a space), not cut. */
+export const logText = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ");
+/** Free text for a summary part: one line, no "; " (the part separator), no parenthesis (the digest reads a FAILED (...) part by them; each is a bracket), at most 160 characters. */
+export const partText = (s: string) => logText(s).replace(/;/g, ",").replace(/\(/g, "[").replace(/\)/g, "]").replace(/\s+/g, " ").trim().slice(0, 160).replace(/[\ud800-\udbff]$/, "").trimEnd();
+/** A path or key from the config in a part: encoded as partText is, but never cut, so a step that names it ("move <path> away") stays whole. */
+export const pathText = (s: string) => logText(s).replace(/;/g, ",").replace(/\(/g, "[").replace(/\)/g, "]").replace(/\s+/g, " ").trim();
 /** A version for a part or a log line: kept whole when it holds only the characters of a version (the waive command takes it as written), else encoded as free text with no space or parenthesis, so the digest reads it back as one word. */
-export const verText = (v: string): string => (/^[A-Za-z0-9@+._-]+$/.test(v) ? v : partText(v).replace(/[\s()]/g, "_") || "_");
+export const verText = (v: string): string => (/^[A-Za-z0-9@+._-]+$/.test(v) ? v : partText(v.replace(/[()]/g, "_")).replace(/\s/g, "_") || "_");
 export const rcText = (rc: number | string) => (typeof rc === "number" ? `rc=${rc}` : rc);
 
 const enc = new TextEncoder();
@@ -315,7 +319,11 @@ function readVerdicts(text: string | undefined): VerdictEntry[] | undefined {
   try {
     const j = JSON.parse(text);
     if (!Array.isArray(j?.entries)) return undefined;
-    return j.entries.filter((e: any) => e && typeof e.id === "string" && typeof e.sha256 === "string" && (e.verdict === "APPROVE" || e.verdict === "FLAG") && typeof e.at === "string").slice(-MAX_VERDICTS);
+    // A reason that is not a string is dropped, the entry kept: a FLAG still holds its candidate.
+    return j.entries
+      .filter((e: any) => e && typeof e.id === "string" && typeof e.sha256 === "string" && (e.verdict === "APPROVE" || e.verdict === "FLAG") && typeof e.at === "string")
+      .slice(-MAX_VERDICTS)
+      .map((e: any) => (e.reason === undefined || typeof e.reason === "string" ? e : (({ reason: _r, ...rest }) => rest)(e)));
   } catch {
     return undefined;
   }
@@ -382,8 +390,13 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
 
   env.log.push("", `--- ${adapter.title} ---`);
   const dirs = await expandRoots();
+  // Two roots can encode to one label (w(x) and w[x]): a later one takes "#2", "#3", so its row, tokens and freshness names stay its own.
+  const used = new Set<string>();
   for (const dir of dirs) {
-    const label = partText(adapter.label?.(dir, dirs) ?? (dir.replace(/\/+$/, "").split("/").at(-1) || dir));
+    const base = partText(adapter.label?.(dir, dirs) ?? (dir.replace(/\/+$/, "").split("/").at(-1) || dir));
+    let label = base;
+    for (let n = 2; used.has(label); n++) label = `${base}#${n}`;
+    used.add(label);
     const parts: string[] = [];
     const fail: Fail = (token, text, into = parts) => (res.failed.push(`${adapter.kind}:${label}:${token}`), into.push(text));
     await root(dir, label, parts, fail);
@@ -600,7 +613,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
       }
       const uc = adapter.updateArgv(dir, p, latest);
       const u = await run(uc.argv, { env: uc.env, ...(uc.cwd ? { cwd: uc.cwd } : {}) });
-      for (const l of `${u.out}${u.err}`.split("\n")) if (l.trim()) log(`${p.id}: ${l}`);
+      for (const l of `${u.out}${u.err}`.split("\n")) if (l.trim()) log(`${p.id}: ${logText(l)}`);
       const after = await adapter.own((await env.readText(installedFile).catch(() => undefined)) ?? "", p, dir);
       if (reviewed) {
         // Hashed after every attempt, a failed or timed-out one too: a changed tree that is not the reviewed one is rolled back.

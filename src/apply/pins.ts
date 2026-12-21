@@ -7,6 +7,7 @@
 
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { logText, partText } from "./extensions/lane.ts";
 
 export interface PinFile {
   /** The repo directory's name, reported as the reason. */
@@ -61,8 +62,10 @@ export function readPinFiles(roots: string[]): PinFile[] {
 
 export interface PinResult {
   kept: string[];
-  /** "<name>(<why>)", why being the repo or "brew pin". */
+  /** "<name>(<why>)", why being the repo (encoded for the summary) or "brew pin". */
   pinned: string[];
+  /** Each pinned name's why as the pin file or brew gave it, not encoded: for a reader that shows the name itself. */
+  why: Map<string, string>;
   warnings: string[];
 }
 
@@ -81,23 +84,27 @@ export function pinFilter(kind: "brew" | "cask", names: string[], o: { brewPinne
       j = undefined;
     }
     if (!j || typeof j !== "object" || Array.isArray(j)) {
-      warnings.push(`WARNING: ${f.path}: pins.json unreadable, holds nothing`);
+      warnings.push(`WARNING: ${logText(f.path)}: pins.json unreadable, holds nothing`);
       continue;
     }
     const section = (j as Record<string, unknown>)[kind];
     if (section === undefined) continue;
     if (section && typeof section === "object" && !Array.isArray(section)) {
       for (const n of Object.keys(section)) if (!held.has(key(n))) held.set(key(n), f.repo);
-    } else warnings.push(`WARNING: ${f.path}: "${kind}" is not an object, holds nothing`);
+    } else warnings.push(`WARNING: ${logText(f.path)}: "${kind}" is not an object, holds nothing`);
   }
   const kept: string[] = [];
   const pinned: string[] = [];
+  const whyOf = new Map<string, string>();
   for (const n of names) {
     const why = held.get(key(n));
-    if (why) pinned.push(`${n}(${why})`);
-    else kept.push(n);
+    // The repo is a directory name: encoded, so a parenthesis or "; " in it neither ends the entry nor splits the row.
+    if (why) {
+      pinned.push(`${n}(${partText(why)})`);
+      whyOf.set(n, why);
+    } else kept.push(n);
   }
-  return { kept, pinned, warnings };
+  return { kept, pinned, why: whyOf, warnings };
 }
 
 /** The names a pending query must skip for the pinned entries: each in full and by its last segment. */

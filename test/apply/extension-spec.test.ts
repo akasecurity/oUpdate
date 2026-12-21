@@ -326,7 +326,7 @@ describe("apply: holds and memory", () => {
     const cand = NEW();
     cand.set("dep/binding.gyp", file("{ 'targets': [] }"));
     const { r, w } = await held(cand);
-    expect(r.rows[0]).toMatch(/held \(new or changed binding\.gyp: dep\/binding\.gyp \(npm runs node-gyp rebuild\)\) waive sha256/);
+    expect(r.rows[0]).toMatch(/held \(new or changed binding\.gyp: dep\/binding\.gyp \[npm runs node-gyp rebuild\]\) waive sha256/);
     expect(w.calls.filter((c) => c.startsWith("pi "))).toEqual([]);
   });
 
@@ -408,7 +408,7 @@ describe("apply: holds and memory", () => {
     cand.set("dep/binding.gyp", gyp);
     const w = world({ installed: old, candidate: cand });
     const r = await w.go();
-    expect(r.rows[0]).toMatch(/held \(new or changed package.json next to a binding\.gyp: dep\/package\.json \(npm runs node-gyp rebuild\)\) waive sha256/);
+    expect(r.rows[0]).toMatch(/held \(new or changed package.json next to a binding\.gyp: dep\/package\.json \[npm runs node-gyp rebuild\]\) waive sha256/);
     expect(w.calls.filter((c) => c.startsWith("pi "))).toEqual([]);
     // The same package unchanged does not hold.
     const m = file(pkg("a", "1.0.0"));
@@ -616,5 +616,51 @@ describe("config and ecosystems", () => {
     const r = await extensionLane(adapter as never, env, { review: true });
     expect(r.rows).toEqual(["r: none"]);
     expect(env.log).toContain("--- t ---");
+  });
+});
+
+// A bare package's installed version is its own package.json's text: anything at all.
+describe("an installed version that is not semver", () => {
+  test("is an unknown part of the row, not a crash of the lane, and the other packages are still read", async () => {
+    // Fails on: Bun.semver.order in registryLatest (spec.ts), which throws on a version it cannot parse and aborts the whole lane.
+    const w = world({ dryRun: true, entries: ["npm:bare-ext", "npm:example-pi-ext@0.48.0"], files: { [`${NM}/bare-ext/package.json`]: pkg("bare-ext", "nightly (x); y\nz") } });
+    const r = await w.go();
+    expect(r.rows).toHaveLength(1);
+    expect(r.rows[0]).toContain("example-pi-ext 0.48.0 -> 0.49.0 behind (dry run)");
+    expect(r.rows[0]).toContain("bare-ext unknown (installed version nightly__x_,_y_z is not a semantic version, not compared)");
+    expect(r.complete).toBe(true);
+  });
+  test("control: a semver installed version is compared as before", async () => {
+    const w = world({ dryRun: true, entries: ["npm:bare-ext"], files: { [`${NM}/bare-ext/package.json`]: pkg("bare-ext", "0.9.0") } });
+    expect((await w.go()).rows).toEqual(["agent: 0 current; bare-ext 0.9.0 -> 1.0.0 behind (dry run)"]);
+  });
+});
+
+// The run log is read line by line; a C1 control or a line or paragraph separator in a tool's text is no line of its own.
+describe("tool text in the run log is one line", () => {
+  const SEP = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u2028\u2029]/;
+  test("the last stderr line of a failed npm view is logged without control characters", async () => {
+    // Fails on: the raw last stderr line in registryLatest's log line (spec.ts).
+    const w = world({ dryRun: true, entries: ["npm:example-pi-ext@0.48.0"] });
+    const base = w.env.x;
+    w.env.x = async (argv, eo) => (argv.join(" ").endsWith(" version") && argv.includes("view") ? { rc: 1, out: "", err: "first\nnpm ERR! 404\u0085=== hosta summary ===\u2028\u009b2J" } : base(argv, eo));
+    await w.go();
+    const line = w.log.find((l) => l.includes("npm view"));
+    expect(line).toBeDefined();
+    expect(SEP.test(line!)).toBe(false);
+    expect(line).toContain("npm ERR! 404 === hosta summary ===");
+  });
+  test("each output line of the update is logged without control characters", async () => {
+    // Fails on: the raw tool output lines the lane logs after the update (lane.ts).
+    const w = world({});
+    const base = w.env.x;
+    w.env.x = async (argv, eo) => {
+      const r = await base(argv, eo);
+      return argv[0] === "pi" ? { ...r, out: "ok\u0085=== hosta summary ===\u2028x\r\u009b2J\n" } : r;
+    };
+    await w.go();
+    const lines = w.log.filter((l) => l.includes("summary"));
+    expect(lines.length).toBeGreaterThan(0);
+    for (const l of lines) expect(SEP.test(l)).toBe(false);
   });
 });

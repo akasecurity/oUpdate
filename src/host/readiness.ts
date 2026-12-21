@@ -228,7 +228,8 @@ export async function readiness(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, o: { 
     out.push(rows.length === 0 && all.length > 0 ? `${label}: no row could be read from ${all.length} line(s)` : `${label} outdated (${rows.length}):`);
     const names = rows.map((l) => words(l)[0]!);
     const pins = pinFilter(kind, names, { brewPinned: pinnedQ.rc === 0 ? words(pinnedQ.out) : [], files });
-    const pinWhy = new Map(pins.pinned.map((p) => [p.replace(/\(.*$/s, ""), p.replace(/^[^(]*\(|\)$/g, "")]));
+    // The repo as written: the PINNED entry's text is encoded for the summary, and field() makes it safe for this row.
+    const pinWhy = pins.why;
     for (const l of rows) {
       const n = words(l)[0]!;
       // Each row shows its own versions (a name printed twice is listed twice), so core `alpha` and `other/tap/alpha` never share them.
