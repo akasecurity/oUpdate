@@ -16,6 +16,9 @@ const chain = (n: number, call: string): string => `function g0(n) { return requ
 const diamond = (n: number, call: string): string => `function g0(n) { return require(n); }\n${Array.from({ length: n }, (_, i) => `function g${i + 1}(m${i}) { g${i}(m${i}); g${i}(m${i}); }\n`).join("")}g${n}(${call});\n`;
 
 const HELD: [string, string][] = [
+  // OUP-658: an object key far to the right of its line is still a key (a fixed look-back lost it).
+  ["a named function under a key indented 44 spaces, called through the object", `const o = {\n${" ".repeat(44)}a: function g(n) { return require(n); } };\no.a(${D});\n`],
+  ["a named function under a key after a comma and a line break, called through the object", `const o = { b: 1,\n${" ".repeat(44)}a: function g(n) { return require(n); } };\no.a(${D});\n`],
   // A value that names a parameter is read through that parameter's own calls.
   ["a parameter in an array receiver of a callback", `function f(p) { [p].forEach((n) => require(n)); }\nf(${D});\n`],
   ["a parameter as the value of Promise.resolve", `function f(p) { Promise.resolve(p).then((s) => require(s)); }\nf(${D});\n`],
@@ -327,6 +330,21 @@ const CROSS_HELD: [string, Record<string, string>][] = [
   ["a sibling requiring a function assigned to module.exports", { "lib/m.js": `require("./x.js")(${D});\n`, "lib/x.js": `module.exports = function (n) { return require(n); };\n` }],
   ["an importer of an ES module named export function", { "lib/m.mjs": `import { g } from "./x.mjs";\ng(${D});\n`, "lib/x.mjs": `export function g(n) { return import(n); }\n` }],
   ["an importer of an ES module default export function", { "lib/m.mjs": `import g from "./x.mjs";\ng(${D});\n`, "lib/x.mjs": `export default function g(n) { return import(n); }\n` }],
+  ["a sibling calling a named function expression in the false branch of a conditional export", { "lib/m.js": `require(\"./x.js\").h(${D});\n`, "lib/x.js": `exports.h = x ? y : function g(n) { return require(n); };\n` }],
+  ["a sibling calling an unnamed function expression in the false branch of a conditional export", { "lib/m.js": `require(\"./x.js\").h(${D});\n`, "lib/x.js": `exports.h = x ? y : function (n) { return require(n); };\n` }],
+  ["a sibling calling an arrow in the false branch of a conditional export", { "lib/m.js": `require(\"./x.js\").h(${D});\n`, "lib/x.js": `exports.h = x ? y : (n) => require(n);\n` }],
+  ["a sibling calling a named function expression in the last branch of a nested conditional export", { "lib/m.js": `require(\"./x.js\").h(${D});\n`, "lib/x.js": `exports.h = a ? b : c ? d : function g(n) { return require(n); };\n` }],
+  ["a sibling calling a named function expression in the false branch of a conditional module.exports", { "lib/m.js": `require(\"./x.js\")(${D});\n`, "lib/x.js": `module.exports = x ? y : function g(n) { return require(n); };\n` }],
+  ["a sibling calling an unnamed function expression in the false branch of a conditional module.exports", { "lib/m.js": `require(\"./x.js\")(${D});\n`, "lib/x.js": `module.exports = x ? y : function (n) { return require(n); };\n` }],
+  ["an importer of a named function expression in the false branch of a conditional default export", { "lib/m.mjs": `import h from "./x.mjs";\nh(${D});\n`, "lib/x.mjs": `export default x ? y : function g(n) { return import(n); };\n` }],
+  ["an importer of an unnamed function expression in the false branch of a conditional default export", { "lib/m.mjs": `import h from "./x.mjs";\nh(${D});\n`, "lib/x.mjs": `export default x ? y : function (n) { return import(n); };\n` }],
+  ["an importer of an arrow in the false branch of a conditional default export", { "lib/m.mjs": `import h from "./x.mjs";\nh(${D});\n`, "lib/x.mjs": `export default x ? y : (n) => import(n);\n` }],
+  ["a sibling calling a named function expression after a nested conditional's true branch", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": `exports.h = x ? x ? a : y : function g(n) { return require(n); };\n` }],
+  ["a sibling calling a named function expression after a line break following the question mark", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": `exports.h = x ?\ny : function g(n) { return require(n); };\n` }],
+  // OUP-658 read: the true-branch name of a conditional is no name of the function, but main held the function when that name is used elsewhere; still held.
+  ["a sibling calling a named function in a multi-line conditional object value whose true branch is a declared name", { "lib/m.js": `require("./x.js").load(${D});\n`, "lib/x.js": `const fallback = 1;\nmodule.exports = { load: cond ?\n  fallback : function g(n) { return require(n); } };\n` }],
+  ["a sibling calling a named function after a brace group in the true branch whose last name is declared", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": `const y = 1;\nexports.h = x ? a ? {} : y : function g(n) { return require(n); };\n` }],
+  ["a sibling calling a named function returned from a multi-line conditional in a case clause whose true branch is declared", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": `const y = 1;\nfunction mk(t) { switch (t) { case 1: return c ?\n y : function g(n) { return require(n); }; } }\nexports.h = mk(1);\n` }],
   ["an importer of an ES module exported arrow", { "lib/m.mjs": `import { g } from "./x.mjs";\ng(${D});\n`, "lib/x.mjs": `export const g = (n) => import(n);\n` }],
   // OUP-586: a named function expression assigned to an export is reached through the export, not through its own name.
   ["a sibling calling a named function expression assigned to an export", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": `exports.h = function g(n) { return require(n); };\n` }],
