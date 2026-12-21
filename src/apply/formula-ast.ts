@@ -31,11 +31,14 @@ RUBYWORD = /\b(ruby|irb)\b/
 KEGS = %w[bin sbin libexec prefix etc share pkgshare lib include opt_bin opt_prefix opt_libexec var buildpath testpath].freeze
 ENVDANGER = /\A(RUBY|ENV\z|SHELLOPTS|LD_|DYLD_)/
 READ_RECV = %w[File IO Kernel URI].freeze
-const_of = lambda do |r|
+RECV_NAMES = (READ_RECV + %w[Open3]).freeze
+OWN_FILE = %w[path specified_path formula_files formula_dir const_source_location full_message].freeze
+const_tok = lambda do |r|
   r = r[1] if r.is_a?(Array) && r[0] == :top_const_ref
   r = r[1] if r.is_a?(Array) && r[0] == :var_ref
-  r.is_a?(Array) && r[0] == :@const ? r[1] : nil
+  r.is_a?(Array) && r[0] == :@const ? r : nil
 end
+const_of = lambda { |r| (t = const_tok.(r)) ? t[1] : nil }
 REPO = /(\bbrew\b|HOMEBREW_BREW_FILE).{0,200}--re.{0,6}po|HOMEBREW_(REPOSITORY|LIBRARY)/mi
 CAP = 4096
 out = []
@@ -98,6 +101,13 @@ lit_text = lambda do |n|
   end
   memo[n.object_id] = t
 end
+unesc = lambda do |t|
+  t.gsub(/\\x(\h{1,2})/) { $1.hex.chr(Encoding::UTF_8) }.gsub(/\\u\{(\h+)\}|\\u(\h{4})/) { ($1 || $2).hex.chr(Encoding::UTF_8) }.gsub(/\\([0-7]{1,3})/) { $1.oct.chr(Encoding::UTF_8) }
+end
+# What a shell reads of a string: line continuations, quotes, backslashes, empty substitutions and braces of a plain name are gone.
+shell_text = lambda do |t|
+  unesc.(t.gsub(/\\\r?\n/, "")).gsub(/\$\{\w*\}/, "").gsub("$()", "").delete("\"'\\\\\x60")
+end
 repo_text = lambda do |t|
   t = t.gsub(/\\x(\h{1,2})/) { $1.hex.chr }.gsub(/\\u\{(\h+)\}|\\u(\h{4})/) { ($1 || $2).hex.chr(Encoding::UTF_8) }.gsub(/\\([0-7]{1,3})/) { $1.oct.chr }
   t = t.delete("\"'\\\\\x60").gsub("$()", "").gsub(/\s+/, " ")
@@ -120,9 +130,11 @@ check_arg_symbols = lambda do |list, blk, line|
 end
 keg_ok = lambda do |n|
   next false unless n.is_a?(Array)
-  ident = lambda { |i| i.is_a?(Array) && %i[vcall var_ref].include?(i[0]) && i[1].is_a?(Array) && i[1][0] == :@ident && KEGS.include?(i[1][1]) }
+  # Only a bare method call is the keg: a local variable that carries the same name is whatever the formula assigned to it.
+  ident = lambda { |i| i.is_a?(Array) && i[0] == :vcall && i[1].is_a?(Array) && i[1][0] == :@ident && KEGS.include?(i[1][1]) }
   if n[0] == :binary && n[2] == :/
-    ident.(n[1]) && (t = plain_str.(n[3])) && !t.include?("..")
+    # Pathname#/ with an absolute right side is that side alone.
+    ident.(n[1]) && (t = plain_str.(n[3])) && !t.include?("..") && !t.start_with?("/")
   elsif n[0] == :string_literal && n[1].is_a?(Array) && n[1][0] == :string_content
     n[1][1..-1].all? { |p| p.is_a?(Array) && (p[0] == :@tstring_content && !p[1].include?("..") && !p[1].include?("\\") || p[0] == :string_embexpr && p[1].is_a?(Array) && p[1].size == 1 && ident.(p[1][0])) }
   else
@@ -144,6 +156,7 @@ site = lambda do |name, recv, args, is_blocked, line|
   elsif rc && READ_RECV.include?(rc) && %w[new open read binread readlines foreach for_fd sysopen sysread pread copy_stream].include?(name) then hold.("file-read", line)
   elsif rc && READ_RECV.include?(rc) && %w[method public_method singleton_method].include?(name) && !list.empty? then hold.("file-method", line)
   elsif %w[backtrace backtrace_locations].include?(name) then hold.("own-location", line)
+  elsif OWN_FILE.include?(name) then hold.("own-file", line)
   elsif SYSTEMS.include?(name) || rc == "Open3"
     argv = list.dup
     if argv[0].is_a?(Array) && argv[0][0] == :hash
@@ -152,13 +165,21 @@ site = lambda do |name, recv, args, is_blocked, line|
     end
     argv.each do |a|
       es = a.is_a?(Array) && a[0] == :array && a[1].is_a?(Array) ? a[1] : [a]
-      es.each { |e| v = lit_text.(e); hold.("ruby-argv", line) if v && RUBYWORD.match?(v) }
+      es.each do |e|
+        v = lit_text.(e)
+        next unless v
+        if RUBYWORD.match?(v) then hold.("ruby-argv", line)
+        elsif RUBYWORD.match?(shell_text.(v)) then hold.("shell-quote", line)
+        end
+      end
     end
     first = argv[0]
     first = first[1][0] if first.is_a?(Array) && first[0] == :array && first[1].is_a?(Array) && first[1].size > 0
     unless argv.empty?
       hold.("system-computed", line) unless plain_str.(first) || keg_ok.(first)
       hold.("shell-string", line) if argv.size == 1 && (v = plain_str.(first)) && v.match?(/[;&|<>$\x60(){}\n*?~!]/)
+      # A keg path with text after it is one shell string too: the interpolation is no metacharacter, the text around it is.
+      hold.("keg-shell", line) if argv.size == 1 && first.is_a?(Array) && first[0] == :string_literal && plain_str.(first).nil? && keg_ok.(first) && (v = lit_text.(first)) && v.match?(/[;&|<>$\x60(){}\n*?~!]/)
     end
   elsif LOADERS.include?(name)
     p = name == "autoload" ? list[1] : list[0]
@@ -175,6 +196,7 @@ site = lambda do |name, recv, args, is_blocked, line|
     if f
       v = plain_name.(f)
       hold.("computed-name", line) if v.nil? || FORBID.include?(v)
+      hold.("receiver-local", line) if name == "const_get" && v && RECV_NAMES.include?(v)
     end
   elsif name == "alias_method"
     list.each { |a| v = plain_name.(a); hold.("computed-name", line) if v.nil? || FORBID.include?(v) }
@@ -186,6 +208,7 @@ site = lambda do |name, recv, args, is_blocked, line|
         hold.("computed-name", line) if v.nil? || FORBID.include?(v)
       end
     elsif !is_blocked
+      list.each { |a| hold.("fold-splat", line) if a == [:splat] }
       list.each { |a| hold.("computed-name", line) if a.is_a?(Array) && %i[var_ref vcall call method_add_arg fcall string_literal].include?(a[0]) && plain_name.(a).nil? }
     end
   elsif name == "to_proc"
@@ -199,6 +222,16 @@ until stack.empty?
   n = stack.pop
   next unless n.is_a?(Array)
   case n[0]
+  when :super
+    list, blk = arg_list.(n[1])
+    check_arg_symbols.(list, blk, 0)
+  when :var_ref, :top_const_ref
+    # The formula's own text after __END__ (patch :DATA names a symbol, which is no read).
+    hold.("own-file", 0) if const_of.(n) == "DATA"
+  when :assign, :opassign
+    # A file, process or URL class kept in a variable is a receiver the call sites above do not see by name.
+    rhs = n[0] == :assign ? n[2] : n[3]
+    hold.("receiver-local", 0) if (c = const_of.(rhs)) && RECV_NAMES.include?(c)
   when :alias
     n[1..2].each do |o|
       v = o.is_a?(Array) && o[0] == :symbol_literal && o[1].is_a?(Array) && o[1][0].is_a?(Symbol) && o[1][0] != :symbol ? o[1][1] : plain_sym.(o)
@@ -247,7 +280,26 @@ end
 strs.reverse_each do |n|
   t = lit_text.(n)
   hold.("brew-repository", 0) if t && t.bytesize > 4 && repo_text.(t)
-  hold.("ruby-command", 0) if n[0] == :xstring_literal && t && RUBYWORD.match?(t)
+  next unless n[0] == :xstring_literal
+  if t && RUBYWORD.match?(t) then hold.("ruby-command", 0)
+  elsif t && RUBYWORD.match?(shell_text.(t)) then hold.("shell-quote", 0)
+  end
+  # The first word of a command string is plain text or a keg path.
+  if n[1].is_a?(Array)
+    started = false
+    n[1].each do |p|
+      if p.is_a?(Array) && p[0] == :@tstring_content
+        s = started ? p[1] : p[1].lstrip
+        next if s.empty?
+        started = true
+        break if s.match?(/\s/)
+      else
+        keg = p.is_a?(Array) && p[0] == :string_embexpr && p[1].is_a?(Array) && p[1].size == 1 && p[1][0].is_a?(Array) && p[1][0][0] == :vcall && p[1][0][1].is_a?(Array) && KEGS.include?(p[1][0][1][1])
+        (hold.("xstring-word", 0); break) unless keg
+        started = true
+      end
+    end
+  end
 end
 puts out
 puts "DONE"

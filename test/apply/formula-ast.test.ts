@@ -18,8 +18,24 @@ const held = async (text: string) => {
 
 // The oracle: real Ruby loads or evals the spelling, and a flag file says whether it did. One process per corpus; one fork per spelling.
 const PROBE = String.raw`require "json"
+require "pathname"
 list = JSON.parse(STDIN.read)
 Dir.chdir(ARGV[0])
+# Stand-ins for what a formula has: its keg directory, its own file as the formula API gives it, and the text after __END__.
+class Formula
+  def self.[](_n); new; end
+  def path; Pathname.new("x.rb"); end
+  def specified_path; path; end
+  def tap; self; end
+  def formula_files; [path]; end
+end
+def bin; Pathname.new("lib"); end
+# Homebrew's own system takes a Pathname as an argument.
+module Brewish
+  def system(*a); super(*a.map { |x| x.is_a?(Pathname) ? x.to_s : x }); end
+end
+Object.prepend(Brewish)
+Object.const_set(:DATA, File.open("x.rb"))
 list.each_with_index do |code, i|
   pid = fork do
     ENV["PROBE_I"] = i.to_s
@@ -49,7 +65,7 @@ const loadedBy = async (spellings: string[], word: string): Promise<Set<number>>
   mkdirSync(bin);
   writeFileSync(join(bin, "brew"), `#!/bin/sh\necho "${work}"\n`, { mode: 0o755 });
   Bun.spawnSync(["ln", "-s", ruby, join(bin, "ruby")]);
-  const progs = spellings.map((s) => s.replaceAll("WORD", word));
+  const progs = spellings.map((s) => s.replaceAll("WORD", word).replaceAll("WORKDIR", work));
   const p = Bun.spawn([ruby, "--disable-gems", "-e", PROBE, work, word], {
     stdin: new TextEncoder().encode(JSON.stringify(progs)),
     stdout: "pipe",
@@ -147,6 +163,52 @@ const brew = [
   `system "sh $(brew " +${NL}    "--repo)/x.sh"`, `system "sh $(brew --re" \\${NL}      "po)/x.sh"`, `system "sh $(#{HOMEBREW_BREW_FILE} --repo)/x.sh"`,
   `system "sh $(brew${" ".repeat(250)}--repo)/x.sh"`, `system "sh $(brew${"\t".repeat(250)}--repo)/x.sh"`,
 ];
+
+// One row per rule that is not about a dispatch word: real Ruby does the thing, and the parse holds it by that rule alone. A row another rule also holds would let a mutant of its own rule survive.
+const FLAG = `"flag_#{ENV["PROBE_I"]}"`;
+const pins: { rule: string; code: string }[] = [
+  // quote characters in a shell string hide the word ruby from the argv check
+  { rule: "shell-quote", code: `system "sh", "-c", "r''uby x.rb"` },
+  { rule: "shell-quote", code: `system "sh", "-c", "r\\"\\"uby x.rb"` },
+  { rule: "shell-quote", code: `system "sh", "-c", "r\\x75by x.rb"` },
+  { rule: "shell-quote", code: `system "sh", "-c", "r\${Z}uby x.rb"` },
+  { rule: "shell-quote", code: "\`r''uby x.rb\`" },
+  { rule: "shell-quote", code: `system "sh", "-c", "r\\\nuby x.rb"` },
+  // a splat as the argument of an inject or reduce without a block names the method
+  { rule: "fold-splat", code: `[Kernel, f].inject(*[meth])` },
+  { rule: "fold-splat", code: `[Kernel, f].reduce(*[meth])` },
+  // a keg path that is a local variable, has an absolute right side, or has shell text around it
+  { rule: "system-computed", code: `bin = Pathname.new("lib"); system bin/"x.sh"` },
+  { rule: "system-computed", code: `system bin/"/WORKDIR/x.sh"` },
+  { rule: "keg-shell", code: `system "#{bin}/x.sh; true"` },
+  // a file or process class held in a variable, or fetched by name, is a receiver the call sites do not see
+  { rule: "receiver-local", code: `k = File; File.write(${FLAG}, k.read(f).to_s)` },
+  { rule: "receiver-local", code: `k = Kernel; File.write(${FLAG}, k.open(f).read)` },
+  { rule: "receiver-local", code: `File.write(${FLAG}, Object.const_get(:File).read(f).to_s)` },
+  // finders of the formula's own file the other rules do not name
+  { rule: "own-file", code: `File.write(${FLAG}, "1") if File.exist?(Formula["x"].path)` },
+  { rule: "own-file", code: `File.write(${FLAG}, "1") if File.exist?(Formula["x"].specified_path)` },
+  { rule: "own-file", code: `File.write(${FLAG}, "1") if Formula["x"].tap.formula_files.any? { |q| File.exist?(q) }` },
+  { rule: "own-file", code: `File.write(${FLAG}, "1") if DATA.each_line.first.nil? || File.exist?(DATA.path)` },
+  { rule: "own-file", code: `Object.const_set(:ZedC, 1); File.write(${FLAG}, "1") if Object.const_source_location(:ZedC)` },
+  { rule: "own-file", code: `begin; raise "x"; rescue => e; File.write(${FLAG}, "1") if e.full_message.include?("probe"); end` },
+  // a backtick or %x whose command word is built
+  { rule: "xstring-word", code: 'g = "ru" + "by"; `#{g} x.rb`' },
+  { rule: "xstring-word", code: 'g = "ru" + "by"; `#{g} #{f}`' },
+  { rule: "xstring-word", code: 'g = "ru" + "by"; %x(#{g} x.rb)' },
+  { rule: "xstring-word", code: 'g = "ru"; `#{g}by x.rb`' },
+  { rule: "xstring-word", code: 'x = <<~`CMD`\n      #{ENV.fetch("NOPE", "ruby")} x.rb\n    CMD' },
+  // super with a block argument that is not a plain symbol
+  { rule: "block-argument", code: `Class.new(Array) { def each_with_object(m); s = ("lo" + "ad").to_sym; super(m, &s); end }.new([Kernel]).each_with_object(f)` },
+  // the five rules of the first reader that the shell-string and file-method rules also hold in the one-string and constant-receiver spellings
+  { rule: "computed-name", code: `Object.ancestors.last(2).first.singleton_method("lo" + "ad").call(f)` },
+  { rule: "file-method", code: `File.write(${FLAG}, IO.singleton_method(:read).call(f).to_s)` },
+  { rule: "brew-repository", code: `system "sh", "-c", "sh $(brew${" -x".repeat(50)} --repo)/x.sh"` },
+  { rule: "brew-repository", code: `system "sh", "-c", "sh $(brew --re\${Z}po)/x.sh"` },
+  { rule: "brew-repository", code: `system "sh", "-c", "sh $(brew${" ".repeat(250)}--repo)/x.sh"` },
+  { rule: "brew-repository", code: `system "sh", "-c", "sh $(br$()ew --repo)/x.sh"` },
+  { rule: "brew-repository", code: `system "sh", "-c", "sh $(#{HOMEBREW_BREW_FILE} --repo)/x.sh"` },
+];
 describe("the AST holds what real Ruby loads", () => {
   // These spellings (a line that continues with &&, a backslash after a dispatch word) load only in Ruby 3.4+; the host's system Ruby is older.
   const only40 = portableRubyPath() ? test : test.skip;
@@ -192,6 +254,19 @@ describe("the AST holds what real Ruby loads", () => {
     expect(missed).toEqual([]);
     expect(ran.size).toBeGreaterThan(shell.length * 0.4);
   }, 60_000);
+  test("every pinned row is run by real Ruby", async () => {
+    const ran = await loadedBy(pins.map((p) => p.code), "load");
+    expect(pins.filter((_, i) => !ran.has(i)).map((p) => p.code)).toEqual([]);
+  }, 60_000);
+  test("every pinned row is held by its own rule and by no other", async () => {
+    const wrong: string[] = [];
+    for (const { rule, code } of pins) {
+      const r = await astHolds(`class Tool < Formula\n  def x\n    ${code}\n  end\nend\n`, realRuby);
+      const rules = "holds" in r ? [...new Set(r.holds.map((h) => h.split(" ")[0]))] : [`why: ${r.why}`];
+      if (rules.length !== 1 || rules[0] !== rule) wrong.push(`${rule}: ${code} -> ${rules.join(",")}`);
+    }
+    expect(wrong).toEqual([]);
+  }, 60_000);
   test("the corpus is over 800 spellings", () => {
     expect(["load", "require", "eval"].flatMap(corpus).length + shell.length + third.length + brew.length).toBeGreaterThan(800);
   });
@@ -210,6 +285,12 @@ describe("the AST holds the static forms", () => {
     `    require *x, "json"`, `    require "json", *x`,
     `    IO.sysopen(f)`, `    IO.sysread(f)`, `    IO.pread(f)`, `    IO.copy_stream(f, g)`, `    system({"RUBY_GC" => "1"}, "make")`, `    system({"ENV" => "1"}, "make")`, `    x = "BASH_ENV=/tmp/e"`, `    puts $!`,
     `    Kernel.singleton_method(name).call(f)`, `    define_singleton_method(name, &blk)`, `    Kernel.singleton_method("lo" + "ad")`,
+    `    [x].inject(*a)`, `    [x].reduce(1, *a)`, `    x.inject(y, *a)`, `    k = File`, `    @k = IO`, `    k ||= Kernel`, `    k = ::URI`, `    o = Open3`, `    Object.const_get(:IO)`, `    Object.const_get("Open3")`,
+    `    system "#{bin}/tool && make"`, `    system "#{bin}/tool > /dev/null"`, `    system "#{prefix}/x | sh"`, `    system "sh", "-c", "r'u'by x"`, `    system "sh", "-c", "ru\\"\\"by x"`, `    exec "sh", "-c", "i''rb"`, `    IO.popen(["sh", "-c", "r''uby x"])`,
+    `    system bin/"/etc/x"`, `    system prefix/"/x"`, `    bin = Pathname("/x"); system bin/"y"`, `    libexec = f; system libexec/"y"`, `    system "#{HOMEBREW_PREFIX}/x"`,
+    `    x = \`#{c} y\``, `    x = \`#{c}\``, `    x = %x(#{c} y)`, `    x = \`#{bin}/a#{c} y\``, `    x = \`r'u'by y\``, `    x = \`  #{c} y\``, `    x = <<~\`CMD\`\n      #{c} y\n    CMD`,
+    `    super(&blk)`, `    super(a, &blk)`, `    super a, &blk`, `    super(&:"lo#{}ad")`, `    super(&:load)`,
+    `    DATA.read`, `    ::DATA.read`, `    ::DATA.path`, `    x.path`, `    path`, `    Formula["x"].specified_path`, `    tap.formula_files`, `    tap.formula_dir`, `    Object.const_source_location(:X)`, `    e.full_message`,
   `    begin; raise "x"; rescue; $!.backtrace[0]; end`, `    $@[0]`, `    Thread.current.backtrace`, `    Thread.current.backtrace_locations`, `    HOMEBREW_PREFIX/"Library"`, `    ENV["HOMEBREW_PREFIX"] + "/Library"`, `    File.dirname($0)`, `    $PROGRAM_NAME`,
     `    File.public_method(:binread)`, `    IO.for_fd(IO.sysopen(f)).read`, `    File.method(:read).call(f)`, `    x.each(&blk)`, `    proc(&s)`, `    RubyVM::InstructionSequence.compile_file(f)`, `    system g, f`, `    IO.popen(g)`, `    Process.exec(g)`, `    system "cd / && make"`, `    system "env ruby x"`,
   `    system foo/"x", "a"`, `    system "#{foo}/tool"`, `    system bin/"../x"`, `    system({k => "1"}, "make")`, `    system({"LD_PRELOAD" => "x"}, "make")`, `    system({"SHELLOPTS" => "x"}, "make")`, `    system({"DYLD_LIBRARY_PATH" => "x"}, "make")`, `    system("make", *a, "ruby")`,
@@ -229,6 +310,8 @@ describe("benign formulas are not held", () => {
     `    list.map(&:to_s)`, `    list.each(&:strip)`, `    list.map(&:name).sort`, `    x.to_enum(:each)`, `    x.instance_eval { 1 }`, `    x.instance_eval do\n      1\n    end`,
     `    require "json"`, `    require "fileutils"`, `    alias_method :old_name, :name`, `    alias old_name name`,  `    desc "send the report"`, `    send_notification`, `    puts "load balancer"`, `    system "bash", "-c", "echo brew"`,
     `    odie "run brew update"`, `    ohai "brew upgrade tool"`, `    system "brew", "--version"`, `    puts "eval"`, `    # require "x"\n    # send(m, f)`, `    x = :to_sym.to_proc`.replace(":to_sym.to_proc", ":to_s"),
+    `    system "#{bin}/tool", "x"`, `    system "#{bin}/tool --version"`, `    system "sh", "-c", "echo 'hi'"`, `    system "echo", "it's"`, `    x = \`#{bin}/tool --version\``, `    x = \`uname -m\``, `    x = \`ls #{testpath}\``,
+    `    [1, 2].inject(:+)`, `    [1, 2].inject(1, :*)`, `    super`, `    super(&:to_s)`, `    super(a, b)`, `    patch :DATA`, `    x = tap.user`, `    x = tap.name`, `    puts File.join(a, "b")`, `    File.exist?(f)`, `    x = File::SEPARATOR`, `    system bin/"tool"`, `    system libexec/"bin/tool", "x"`,
     `    def self.load_all; 1; end`, `    @send = 1`, `    cask_send = 2`, `    keg_only :provided_by_macos`, `    patch :DATA`, `    (var/"log").mkpath`, `    etc.install "tool.conf" => "tool.conf.default"`,
   ];
   test("there are over 50 benign snippets", () => expect(benign.length).toBeGreaterThan(50));
@@ -343,7 +426,7 @@ describe("Ripper and Prism read the corpus the same way", () => {
   // Prism ships with the portable Ruby only (Ruby 3.4+): a host without it has nothing to compare, and says so as a skip.
   (portableRubyPath() ? test : test.skip)("every spelling parses in both or in neither", async () => {
     const ruby = portableRubyPath()!;
-    const all = [...["load", "require", "eval"].flatMap((w) => corpus(w).map((c) => c.replaceAll("WORD", w))), ...third, ...brew, ...shell, ...wordless].map((c) => `class Tool < Formula\n  def x\n    ${c}\n  end\nend\n`);
+    const all = [...["load", "require", "eval"].flatMap((w) => corpus(w).map((c) => c.replaceAll("WORD", w))), ...third, ...brew, ...shell, ...wordless, ...pins.map((p) => p.code)].map((c) => `class Tool < Formula\n  def x\n    ${c}\n  end\nend\n`);
     const prog = `require "json"; require "ripper"; require "prism"\nJSON.parse(STDIN.read).each_with_index { |s, i| a = Ripper.sexp(s) ? 1 : 0; b = Prism.parse(s).success? ? 1 : 0; puts i if a != b }`;
     const p = Bun.spawn([ruby, "--disable-gems", "-e", prog], { stdin: new TextEncoder().encode(JSON.stringify(all)), stdout: "pipe", stderr: "ignore" });
     const out = (await new Response(p.stdout).text()).trim();
