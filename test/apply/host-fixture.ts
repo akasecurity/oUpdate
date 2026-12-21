@@ -25,6 +25,8 @@ export interface HostScript {
   installedCasks?: Record<string, { tap: string; sha256?: string; url?: string; outdated?: boolean }>;
   /** A cask's app artifacts (default ["X.app"]). */
   caskApps?: Record<string, string[]>;
+  /** A cask's whole artifacts list as brew prints it (wins over caskApps), e.g. [{ app: ["A.app", { target: "B.app" }], target: "/Applications/B.app" }]. */
+  caskArtifacts?: Record<string, unknown[]>;
   /** Casks whose artifacts include a pkg. */
   sudoCasks?: string[];
   pinned?: string;
@@ -143,7 +145,7 @@ export function fakeHost(s: HostScript = {}) {
       if (rest.startsWith("info --json=v2 --cask ")) {
         const ks = a.slice(3);
         if (ks.length === 1 && (s.sudoCasks ?? []).includes(ks[0]!)) return ok(JSON.stringify({ casks: [{ token: ks[0], artifacts: [{ pkg: ["x.pkg"] }] }] }));
-        return ok(JSON.stringify({ casks: ks.filter((k) => s.caskTaps?.[k]).map((k) => ({ token: k, tap: s.caskTaps![k], artifacts: [{ app: s.caskApps?.[k] ?? ["X.app"] }], ...(s.caskDefs?.[k] ?? {}), ...(upgraded.has(k) ? { installed: installedOf(k), ...(s.bundleAfter?.[k] ? { bundle_short_version: s.bundleAfter[k] } : {}) } : {}) })) }));
+        return ok(JSON.stringify({ casks: ks.filter((k) => s.caskTaps?.[k]).map((k) => ({ token: k, tap: s.caskTaps![k], artifacts: s.caskArtifacts?.[k] ?? [{ app: s.caskApps?.[k] ?? ["X.app"] }], ...(s.caskDefs?.[k] ?? {}), ...(upgraded.has(k) ? { installed: installedOf(k), ...(s.bundleAfter?.[k] ? { bundle_short_version: s.bundleAfter[k] } : {}) } : {}) })) }));
       }
       if (rest.startsWith("info --json=v2 --formula ")) {
         const nm = a.at(-1)!;

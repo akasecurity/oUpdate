@@ -3015,14 +3015,16 @@ describe("runningApps: what happens when a cask's app is running (OUP-625)", () 
     ["a launchd label with a plist", { launchd: "org.example.app" }, { launchd: "org.example.app", bootstrap: "/Library/LaunchAgents/org.example.app.plist" }, [`/bin/launchctl bootout gui/${uid}/org.example.app`], [`/bin/launchctl bootstrap gui/${uid} /Library/LaunchAgents/org.example.app.plist`]],
   ])("stop and start given as %s become these argvs", async (_n, stop, start, stopCalls, startCalls) => {
     // Fails on: the stop and start argv builders (running-app.ts): the wrong program, domain or quoting reached the host.
-    // An app stop acts only on the app itself running (its bundle's executable), not on a command-line binary from the cask.
-    const r = await run({ ...base, lsof: ["app" in stop ? RUN_APP_TOP : RUN, LSOF_NONE, LSOF_NONE] }, { ...cfg({ stop, start }), wrapExec: printAnswers([RUNNING]) });
+    // An app stop acts only on the app itself running (its bundle's executable), not on a command-line binary from the cask; the bundle is the one it names.
+    const named = "app" in stop ? `COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nE 66 u txt REG 1,4 1 2 /Applications/${stop.app}.app/Contents/MacOS/E\n` : RUN;
+    const r = await run({ ...base, ...("app" in stop ? { caskApps: { app: [`${stop.app}.app`] } } : {}), lsof: [named, LSOF_NONE, LSOF_NONE] }, { ...cfg({ stop, start }), wrapExec: printAnswers([RUNNING]) });
     for (const c of [...stopCalls, ...startCalls]) expect(r.calls).toContain(c);
   });
   test("the start and stop argvs oUpdate builds from an app or launchd form (what the fake exec saw) are not a kill, pkill, killall, launchctl kill or kickstart -k (the config refusal is tested separately; README: the exec layer ends a command that outlives its bound)", async () => {
     // Fails on: a kill argv in the restart path (run-brew.ts, running-app.ts). A command that outlives timeoutSec is ended by the exec layer, not by an argv of ours (README).
     for (const [stop, start] of [[{ launchd: "org.example.app" }, { launchd: "org.example.app", bootstrap: "/Library/LaunchAgents/org.example.app.plist" }], [{ app: "Example" }, { launchd: "org.example.app" }]] as const) {
-      const r = await run({ ...base, lsof: ["app" in stop ? RUN_APP_TOP : RUN, LSOF_NONE, LSOF_NONE], timeout: ["/opt/x/quit"] }, { ...cfg({ stop, start }), wrapExec: printAnswers([RUNNING]) });
+      const named = "app" in stop ? `COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nE 66 u txt REG 1,4 1 2 /Applications/${stop.app}.app/Contents/MacOS/E\n` : RUN;
+      const r = await run({ ...base, ...("app" in stop ? { caskApps: { app: [`${stop.app}.app`] } } : {}), lsof: [named, LSOF_NONE, LSOF_NONE], timeout: ["/opt/x/quit"] }, { ...cfg({ stop, start }), wrapExec: printAnswers([RUNNING]) });
       // The stop was issued (the app or the job was running): the row checks the argvs of a real stop and start, not of a deferred cask.
       expect(r.calls.some((c) => c.includes("launchctl bootout") || c.startsWith("/usr/bin/osascript"))).toBe(true);
       expect(r.calls.some((c) => /(^|\/)(kill|pkill|killall)( |$)/.test(c) || c.includes("launchctl kill") || /kickstart (-\w*k|--kill)/.test(c))).toBe(false);
@@ -3210,4 +3212,137 @@ describe("runningApps: what happens when a cask's app is running (OUP-625)", () 
     const r = await run({ ...base, lsof: [RUN, LSOF_NONE, LSOF_NONE], rc: { "/opt/x/idle": 1 } }, cfg());
     expect(JSON.parse(r.files.get("/state.test/last-run.json")!).held).toContain("app");
   });
+});
+
+describe("runningApps follow-ups: the stop app's own bundle, renamed and relocated apps, a refused pre-check, the job's own state line, the settle-wait bounds", () => {
+  const H = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n";
+  const RUN = `${H}gcloud 55 u txt REG 1,4 1 2 /brew/Caskroom/app/1.0/bin/gcloud\n`;
+  const RUN_A = `${H}A 71 u txt REG 1,4 1 2 /Applications/A.app/Contents/MacOS/A\n`;
+  const RUN_B = `${H}B 72 u txt REG 1,4 1 2 /Applications/B.app/Contents/MacOS/B\n`;
+  const base = { casks: "app", caskTaps: { app: "homebrew/cask" }, verbose: "app (1.0) != 1.1" };
+  const E = { cask: "app", policy: "restart" as const, probe: ["/opt/x/idle"], stop: ["/opt/x/quit"], start: ["/opt/x/start"], health: ["/opt/x/up"], timeoutSec: 2 };
+  const cfg = (e: object = {}) => ({ cfg: { runningApps: [{ ...E, ...e }] } });
+  const UP = "brew upgrade --cask --greedy app";
+  const TWO = { caskApps: { app: ["A.app", "B.app"] } };
+  const STOP_A = { stop: { app: "A" }, start: { app: "A" } };
+  const touched = (calls: string[]) => calls.some((c) => c.startsWith("/usr/bin/osascript") || c.startsWith("/usr/bin/open") || c === UP);
+  const LDL = "org.example.app";
+  const LD_FORM = { stop: { launchd: LDL }, start: { launchd: LDL, bootstrap: "/Library/LaunchAgents/org.example.app.plist" } };
+  const PRINT = `/bin/launchctl print gui/${process.getuid?.() ?? 0}/${LDL}`;
+  const BOOTOUT = `/bin/launchctl bootout gui/${process.getuid?.() ?? 0}/${LDL}`;
+  const RUNNING = { rc: 0, out: `gui/501/${LDL} = {\n\tstate = running\n\tpid = 4242\n}\n` };
+  const printAnswers = (seq: { rc: number; out?: string }[]) => (e: HostExec): HostExec => async (argv, o) => {
+    if (argv.join(" ") !== PRINT) return e(argv, o);
+    await e(argv, o);
+    const a = seq.length > 1 ? seq.shift()! : seq[0]!;
+    return { rc: a.rc, out: a.out ?? "", err: "" };
+  };
+  const refuse = (line: string) => (e: HostExec): HostExec => async (argv, o) => (argv.join(" ") === line ? { rc: 143, out: "", err: STOPPING_NOT_STARTED } : e(argv, o));
+
+  // (3) A cask with two apps: the stop quits one by name, so only that app running counts.
+  test("a cask with two apps, an app stop for A, only B running: A is not running, so nothing is quit or opened; deferred, not failed", async () => {
+    // Fails on: the app check over every app of the cask (run-brew.ts): B running made A count as running, the quit of A did nothing, the stop failed on
+    // every run and open -a A launched an app that was not running.
+    const r = await run({ ...base, ...TWO, lsof: [RUN_B, RUN_B, RUN_B] }, cfg(STOP_A));
+    expect(touched(r.calls)).toBe(false);
+    expect(r.text).toMatch(/app: deferred — a process is running from it \(pid 72\), but the app is not running: not stopped or started; retried next run/);
+    expect(r.brew).not.toContain("cask-stop");
+    expect(r.rc).toBe(0);
+  });
+  test("a cask with two apps, an app stop for A, A running: A is quit, updated and opened", async () => {
+    // Fails on: the stop app matched to the wrong bundle (run-brew.ts): the app the stop names, running, was not seen.
+    const r = await run({ ...base, ...TWO, lsof: [RUN_A, LSOF_NONE, LSOF_NONE] }, cfg(STOP_A));
+    expect(r.calls).toContain('/usr/bin/osascript -e tell application "A" to quit');
+    expect(r.calls).toContain(UP);
+    expect(r.calls).toContain("/usr/bin/open -a A");
+    expect(r.text).toContain("app: updated and restarted");
+  });
+  test("an app stop named A.app matches the bundle A.app too", async () => {
+    // Fails on: the name match (run-brew.ts) taking only the bare name: a stop written with the .app suffix never matched its bundle.
+    const r = await run({ ...base, ...TWO, lsof: [RUN_A, LSOF_NONE, LSOF_NONE] }, cfg({ stop: { app: "A.app" }, start: { app: "A.app" } }));
+    expect(r.calls).toContain(UP);
+    expect(r.text).toContain("app: updated and restarted");
+  });
+  test("an app stop that names no app of the cask: FAILED and flagged with the cask's app names, nothing touched", async () => {
+    // Fails on: a stop name matched to nothing (run-brew.ts): any app of the cask running made it quit an app it does not ship, on every run.
+    const r = await run({ ...base, ...TWO, lsof: [RUN_A, RUN_A, RUN_A] }, cfg({ stop: { app: "C" }, start: { app: "C" } }));
+    expect(touched(r.calls)).toBe(false);
+    expect(r.text).toContain('app: the app stop names "C", but the cask\'s apps are A.app, B.app; not touched');
+    expect(r.brew).toContain("cask-stop:app");
+    expect(r.rc).toBe(1);
+  });
+
+  // (6) Where the app is installed: brew's own target (a rename, another appdir), not always /Applications/<name>.
+  test.each([
+    ["renamed by its target (brew's resolved target)", [{ app: ["Tg.app", { target: "Tg Desktop.app" }], target: "/Applications/Tg Desktop.app" }], "/Applications/Tg Desktop.app"],
+    ["renamed by its target (an older brew without the resolved target)", [{ app: ["Tg.app", { target: "Tg Desktop.app" }] }], "/Applications/Tg Desktop.app"],
+    ["installed in another appdir", [{ app: ["X.app"], target: "/Users/u/Applications/X.app" }], "/Users/u/Applications/X.app"],
+  ])("an app %s that is running holds its cask: deferred, not upgraded under the live app", async (_n, arts, where) => {
+    // Fails on: the app paths read as /Applications/<source name> (run-brew.ts): the running app was never seen and the cask was upgraded under it.
+    const live = `${H}X 81 u txt REG 1,4 1 2 ${where}/Contents/MacOS/X\n`;
+    const r = await run({ ...base, caskArtifacts: { app: arts }, lsof: [live, live, live] });
+    expect(r.calls).not.toContain(UP);
+    expect(r.text).toContain("app: deferred — a process is running from it (pid 81); retried next run");
+    expect(r.brew).toContain("casks held (running): app");
+  });
+  test("an app stop matches a renamed app by its installed name", async () => {
+    // Fails on: the stop name matched against the source name only (run-brew.ts): the installed app was never the one the stop quits.
+    const arts = [{ app: ["Tg.app", { target: "Tg Desktop.app" }], target: "/Applications/Tg Desktop.app" }];
+    const live = `${H}Tg 82 u txt REG 1,4 1 2 /Applications/Tg Desktop.app/Contents/MacOS/Tg\n`;
+    const r = await run({ ...base, caskArtifacts: { app: arts }, lsof: [live, LSOF_NONE, LSOF_NONE] }, cfg({ stop: { app: "Tg Desktop" }, start: { app: "Tg Desktop" } }));
+    expect(r.calls).toContain('/usr/bin/osascript -e tell application "Tg Desktop" to quit');
+    expect(r.text).toContain("app: updated and restarted");
+  });
+
+  // (5) A pre-check refused because oupdate is stopping: the app was never stopped.
+  test.each([["the launchd print", PRINT, LD_FORM], ["the idle probe", "/opt/x/idle", {}]])("%s refused because oupdate is stopping: not stopped, not updated, no FAILED", async (_n, line, form) => {
+    // Fails on: a refused (143, not started) pre-check read as an answer (run-brew.ts): the print read as unreadable (cask-stop FAILED), the probe as busy.
+    const r = await run({ ...base, lsof: [RUN, LSOF_NONE, LSOF_NONE] }, { ...cfg(form), wrapExec: refuse(line) });
+    expect(r.text).toContain("app: not stopped (oupdate is stopping); not updated");
+    expect(r.calls.some((c) => c === UP || c === "/opt/x/quit" || c.includes("launchctl bootout") || c === "/opt/x/start")).toBe(false);
+    expect(r.brew).not.toMatch(/cask-stop|cask-probe|waiting for idle/);
+  });
+
+  // (4) The job's own state line, not one in a nested block.
+  test("a launchd print whose nested block says running before the job's own state: the job's own state counts (not running: deferred)", async () => {
+    // Fails on: an unanchored state match (run-brew.ts): a nested "state = running" (a coalition) was read as the job's, and an idle job was booted out.
+    const out = `gui/501/${LDL} = {\n\tactive count = 0\n\tresource coalition = {\n\t\tstate = running\n\t}\n\tstate = not running\n\tjob state = exited\n}\n`;
+    const r = await run({ ...base, lsof: [RUN, LSOF_NONE, LSOF_NONE] }, { ...cfg(LD_FORM), wrapExec: printAnswers([{ rc: 0, out }]) });
+    expect(r.calls.some((c) => c.includes("launchctl bootout") || c === UP)).toBe(false);
+    expect(r.text).toContain(`app: deferred — a process is running from it (pid 55), but the launchd job ${LDL} is loaded and not running: not stopped or started; retried next run`);
+  });
+  test("a launchd print with only a nested state line: the job's state is unread, FAILED", async () => {
+    // Fails on: an unanchored state match (run-brew.ts): a nested line stood in for the missing job state.
+    const out = `gui/501/${LDL} = {\n\tresource coalition = {\n\t\tstate = running\n\t}\n}\n`;
+    const r = await run({ ...base, lsof: [RUN, LSOF_NONE, LSOF_NONE] }, { ...cfg(LD_FORM), wrapExec: printAnswers([{ rc: 0, out }]) });
+    expect(r.calls.some((c) => c.includes("launchctl bootout") || c === UP)).toBe(false);
+    expect(r.text).toContain(`app: whether the launchd job ${LDL} runs could not be read (launchctl print named no state); not touched`);
+    expect(r.brew).toContain("cask-stop:app");
+  });
+
+  // (2) The settle wait after a failed launchd stop has two bounds; each is shown alone.
+  const settle = async (timeoutSec: number, step: number) => {
+    const real = Date.now;
+    let t = real();
+    Date.now = () => (t += step);
+    try {
+      return await run({ ...base, lsof: [RUN, LSOF_NONE, LSOF_NONE], rc: { [BOOTOUT]: 36 } }, { ...cfg({ ...LD_FORM, timeoutSec }), wrapExec: printAnswers([RUNNING]) });
+    } finally {
+      Date.now = real;
+    }
+  };
+  test("the settle wait ends by the clock when its passes are not used up: timeoutSec 60 (30 passes), a clock that jumps 31 s a read", async () => {
+    // Fails on: the clock bound of the settle loop (run-brew.ts): without it the wait ran all 30 passes of a job that stays loaded.
+    const r = await settle(60, 31_000);
+    // One print before the stop, then at most two in the wait (the bound passes after the second clock read).
+    expect(r.calls.filter((c) => c === PRINT).length).toBeLessThanOrEqual(3);
+    expect(r.calls.filter((c) => c.includes("launchctl bootstrap"))).toHaveLength(1);
+  });
+  test("the settle wait ends after its passes when the clock never moves: timeoutSec 6 is three passes", async () => {
+    // Fails on: the pass cap of the settle loop (run-brew.ts): without it a clock that does not advance kept it waiting on a job that stays loaded.
+    const r = await settle(6, 0);
+    expect(r.calls.filter((c) => c === PRINT)).toHaveLength(4);
+    expect(r.calls.filter((c) => c === "/bin/sleep 2")).toHaveLength(2);
+    expect(r.calls.filter((c) => c.includes("launchctl bootstrap"))).toHaveLength(1);
+  }, 20_000);
 });

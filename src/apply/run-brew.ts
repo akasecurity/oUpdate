@@ -18,7 +18,7 @@ import { stripTerminal } from "../review.ts";
 import { isStopping, LOG_ONLY, STOPPING_NOT_STARTED, onStop, type Exec } from "./exec.ts";
 import { gkCheck, gkRelease, gkSnapshot, realGates, type GkEnv, type GkOptions } from "./gatekeeper.ts";
 import { caskAppRunning, caskRunning, lsofMaps, type KegEnv } from "./kegs.ts";
-import { appPolicy, howArgv } from "./running-app.ts";
+import { appPolicy, appsNamed, caskAppPaths, howArgv } from "./running-app.ts";
 import { adoptInstalled, candidateRecordHold, staleSweepRecords, asUser, brewView, kegDirFor, failUnauthorized, findCheck, holdPath, holdState, pendingPath, runHook, savePending, trustState, type PendingCheck } from "./release-checks.ts";
 import { pinFilter } from "./pins.ts";
 import { loadApprovedTaps, outdatedVersions, tapIn } from "./taps.ts";
@@ -27,6 +27,9 @@ import type { TypeBRun } from "./typeb.ts";
 import { handoff } from "./waiter.ts";
 import { formulaPids, ownersNotRunning } from "./run-release.ts";
 import { planKey, type BrewState, type GkOps, type RunCtx, words, uniq, last, named, holdRunningBun, PKG_NAME, DECLARED_DEPS } from "./run-ctx.ts";
+
+/** A command the exec refused because oupdate is already stopping (143, not started): it never ran, so it answered nothing. */
+const refusedStopping = (r: { rc: number; timedOut?: boolean; err: string }) => r.rc === 143 && !r.timedOut && r.err === STOPPING_NOT_STARTED;
 
 const TAIL_LINES = 5;
 const TAIL_WIDTH = 200;
@@ -1254,7 +1257,8 @@ export async function casksSection(rt: RunCtx) {
       let infoWhy = info.rc !== 0 ? `brew info exited ${info.rc}` : "";
       if (!infoWhy) try {
         const arts = (JSON.parse(info.out) as { casks?: { artifacts?: unknown[] }[] }).casks?.[0]?.artifacts ?? [];
-        apps = arts.flatMap((a) => (a && typeof a === "object" && Array.isArray((a as { app?: unknown }).app) ? (a as { app: unknown[] }).app : [])).filter((n): n is string => typeof n === "string").map((n) => `/Applications/${n}`);
+        // Where each app is installed (a rename or another appdir included): a process running from it holds the cask.
+        apps = caskAppPaths(arts);
         needsSudo = arts.some((a) => !!a && typeof a === "object" && ("pkg" in a || "kext" in a));
       } catch {
         infoWhy = "brew info printed no readable data";
@@ -1323,16 +1327,24 @@ export async function casksSection(rt: RunCtx) {
         // What cannot be read is a failure, never a quiet wait: a cask deferred on every run is never flagged.
         let unreadWhy = "";
         if ("app" in stopHow) {
+          // The app the stop quits is the one it names: with two apps in the cask, the other one running is not this app running.
+          const mine = appsNamed(apps, stopHow.app);
           if (!apps.length) unreadWhy = "an app stop is set, but the cask has no app to quit";
-          else if (!caskAppRunning(maps ?? "", apps).length) notApp = "the app is not running";
+          else if (!mine.length) unreadWhy = `the app stop names "${stopHow.app}", but the cask's apps are ${apps.map((p) => p.slice(p.lastIndexOf("/") + 1)).join(", ")}`;
+          else if (!caskAppRunning(maps ?? "", mine).length) notApp = "the app is not running";
         } else {
           // 113: launchd has no such job (not loaded). Any other answer, or none, says nothing: a mistyped label is 113 too, and is the operator's to fix.
           const pr = await x(["/bin/launchctl", "print", `gui/${uid}/${stopHow.launchd}`], { soft: true, timeoutMs: bound, ...LOG_ONLY });
+          if (refusedStopping(pr)) {
+            log.push(`  ${cask}: not stopped (oupdate is stopping); not updated`);
+            continue;
+          }
           if (pr.rc === 113 && !pr.timedOut) notApp = `the launchd job ${stopHow.launchd} is not loaded`;
           else if (pr.rc !== 0 || pr.timedOut) unreadWhy = `whether launchd has the job ${stopHow.launchd} could not be read (launchctl print ${pr.timedOut ? `timed out after ${secs} s` : `exited ${pr.rc}`})`;
           else {
             // Loaded is not running: an on-demand job that is idle has nothing to quit, and a bootout and bootstrap would start it. print names the state.
-            const state = pr.out.match(/^\s*state = (.+?)\s*$/m)?.[1];
+            // The job's own line, one tab in: a nested block (a coalition, an endpoint) has its own "state =" lines, deeper.
+            const state = pr.out.match(/^\tstate = (.+?)\s*$/m)?.[1];
             if (state === undefined) unreadWhy = `whether the launchd job ${stopHow.launchd} runs could not be read (launchctl print named no state)`;
             else if (state !== "running") notApp = `the launchd job ${stopHow.launchd} is loaded and ${state}`;
           }
@@ -1372,6 +1384,10 @@ export async function casksSection(rt: RunCtx) {
       if (restarting) {
         if (rule.probe) {
           const idle = await x(rule.probe, { soft: true, timeoutMs: bound, ...LOG_ONLY });
+          if (refusedStopping(idle)) {
+            log.push(`  ${cask}: not stopped (oupdate is stopping); not updated`);
+            continue;
+          }
           // A probe that could not run (not found, not executable) is a failure to say so, not an app that is busy for ever.
           if (idle.spawnFailed || idle.rc === 126 || idle.rc === 127) {
             log.push(`  ${cask}: the idle check could not run (exited ${idle.rc}); not touched`);
@@ -1409,7 +1425,7 @@ export async function casksSection(rt: RunCtx) {
         if (restarting) {
           const sr = await x(howArgv(rule.stop!, "stop", uid), { soft: true, timeoutMs: bound, ...LOG_ONLY });
           // Refused because oupdate is already stopping: the app was never stopped, so nothing to restore and nothing failed.
-          if (sr.rc === 143 && !sr.timedOut && sr.err === STOPPING_NOT_STARTED) {
+          if (refusedStopping(sr)) {
             started = true;
             log.push(`  ${cask}: not stopped (oupdate is stopping); not updated`);
             continue;

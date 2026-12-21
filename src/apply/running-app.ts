@@ -32,3 +32,31 @@ export function howArgv(how: AppHow, role: "stop" | "start", uid: number): strin
   // A plain kickstart, never -k: -k would kill a job that is still running (a stop that failed leaves it loaded).
   return how.bootstrap !== undefined ? ["/bin/launchctl", "bootstrap", `gui/${uid}`, how.bootstrap] : ["/bin/launchctl", "kickstart", target];
 }
+
+/**
+ * Where each app of a cask is installed, from brew info's artifacts: brew's own resolved `target` (it follows a rename and the configured appdir), else
+ * the app's rename target (`["Src.app", {"target": "Name.app"}]`, an absolute one as is), else its name, under /Applications.
+ */
+export function caskAppPaths(artifacts: unknown[]): string[] {
+  const out: string[] = [];
+  for (const a of artifacts) {
+    if (!a || typeof a !== "object" || !Array.isArray((a as { app?: unknown }).app)) continue;
+    const list = (a as { app: unknown[] }).app;
+    const names = list.filter((n): n is string => typeof n === "string");
+    const resolved = (a as { target?: unknown }).target;
+    if (names.length === 1 && typeof resolved === "string" && resolved.startsWith("/")) {
+      out.push(resolved);
+      continue;
+    }
+    const rename = list.find((x): x is { target: string } => !!x && typeof x === "object" && typeof (x as { target?: unknown }).target === "string")?.target;
+    if (names.length === 1 && rename) out.push(rename.startsWith("/") ? rename : `/Applications/${rename}`);
+    else out.push(...names.map((n) => `/Applications/${n}`));
+  }
+  return out.map((p) => p.replace(/\/+$/, ""));
+}
+
+/** The apps of a cask an `{"app": name}` stop quits: those whose installed bundle is `<name>.app` (or `name`, when it already ends in .app). */
+export function appsNamed(apps: string[], name: string): string[] {
+  const want = name.endsWith(".app") ? name : `${name}.app`;
+  return apps.filter((p) => p.slice(p.lastIndexOf("/") + 1) === want);
+}
