@@ -19,6 +19,25 @@ const HELD: [string, string][] = [
   // OUP-658: an object key far to the right of its line is still a key (a fixed look-back lost it).
   ["a named function under a key indented 44 spaces, called through the object", `const o = {\n${" ".repeat(44)}a: function g(n) { return require(n); } };\no.a(${D});\n`],
   ["a named function under a key after a comma and a line break, called through the object", `const o = { b: 1,\n${" ".repeat(44)}a: function g(n) { return require(n); } };\no.a(${D});\n`],
+  ["a nested export object read through Object.values after an and", `module.exports = { o: x && { h: (n) => require(n) } };\nObject.values(module.exports.o)[0](${D});\n`],
+  ["a nested export object read through Object.values off the export", `module.exports = { o: { h: (n) => require(n) } };\nObject.values(module.exports.o)[0](${D});\n`],
+  ["a nested export object read through Object.values", `module.exports = { o: { h: (n) => require(n) } };\nconst { o } = module.exports;\nObject.values(o)[0](${D});\n`],
+  ["a function given to Object.assign on exports, alone", `Object.assign(exports, { h: (n) => require(n) });\n`],
+  // OUP-657: the result of Object.assign(exports, ...) is the export object itself; used, it leaks.
+  ["a call through the result of Object.assign on exports", `function g(n) { return require(n); }\nexports.h = g;\nObject.assign(exports, {}).h(${D});\n`],
+  ["a call through a const holding the result of Object.assign on exports", `function g(n) { return require(n); }\nexports.h = g;\nconst e = Object.assign(exports, {});\ne.h(${D});\n`],
+  ["a call through a const bound to the result of Object.assign on the next line", `function g(n) { return require(n); }\nexports.h = g;\nconst e =\n  Object.assign(exports, {});\ne.h(${D});\n`],
+  ["a call through the result of Object.assign after an or and a line break", `function g(n) { return require(n); }\nexports.h = g;\nconst e = 0 ||\n  Object.assign(exports, {});\ne.h(${D});\n`],
+  ["a call through an arrow whose body is Object.assign on the next line", `function g(n) { return require(n); }\nexports.h = g;\nconst f = () =>\n  Object.assign(exports, {});\nf().h(${D});\n`],
+  ["a call through the result of Object.assign passed on the next line", `function g(n) { return require(n); }\nexports.h = g;\nuse(\n  Object.assign(exports, {})\n);\nfunction use(e) { e.h(${D}); }\n`],
+  ["a call through a member on the line after Object.assign on exports", `function g(n) { return require(n); }\nexports.h = g;\nObject.assign(exports, {})\n  .h(${D});\n`],
+  ["a call through a member after a long gap after Object.assign on exports", `function g(n) { return require(n); }\nexports.h = g;\nObject.assign(exports, {})${" ".repeat(45)}.h(${D});\n`],
+  ["a call through a function given the result of Object.assign on exports", `function g(n) { return require(n); }\nexports.h = g;\nuse(Object.assign(exports, {}));\nfunction use(e) { e.h(${D}); }\n`],
+  // OUP-657 read: the name before a conditional's colon is no key; the function stays held as on main when the file reaches its own export through an alias.
+  ["a call through an alias of module.exports whose key value is a conditional with an unnamed function", `const e = module.exports = { h: x ? y : function (n) { return require(n); } };\ne.h(${D});\n`],
+  ["a call through an alias of module.exports whose key value is a conditional with a named function", `const e = module.exports = { h: x ? y : function g(n) { return require(n); } };\ne.h(${D});\n`],
+  ["a call through an alias of module.exports whose key value is a conditional with an arrow", `const e = module.exports = { h: x ? y : (n) => require(n) };\ne.h(${D});\n`],
+  ["a call through a var self alias of module.exports whose key value is a conditional", `var self = module.exports = { h: x ? y : function (n) { return require(n); } };\nself["h"](${D});\n`],
   // A value that names a parameter is read through that parameter's own calls.
   ["a parameter in an array receiver of a callback", `function f(p) { [p].forEach((n) => require(n)); }\nf(${D});\n`],
   ["a parameter as the value of Promise.resolve", `function f(p) { Promise.resolve(p).then((s) => require(s)); }\nf(${D});\n`],
@@ -98,6 +117,11 @@ const HELD: [string, string][] = [
   ["the __esModule marker inside a with block", `function g(n) { return require(n); }\nexports.h = g;\nconst o = { Object: { defineProperty(e) { e.h(${D}); } } };\nwith (o) { Object.defineProperty(exports, \"__esModule\", { value: true }); }\n`],
 ];
 const RELEASED: [string, string][] = [
+  // OUP-657: an object given to a call, a parameter default or an array element inside an exported literal is no export.
+  ["a config object given to a call in an exported arrow", `module.exports = { run: () => go({ h: (n) => require(n) }) };\nfunction go(o) { o.h("./a.js"); }\n`],
+  ["an object in a method's parameter default inside an export", `module.exports = { run(opts = { h: (n) => require(n) }) { opts.h("./a.js"); } };\n`],
+  ["an object in an array element inside an export", `module.exports = { plugins: [new P({ h: (n) => require(n) })] };\nfunction P(o) { o.h("./a.js"); }\n`],
+  ["many exported methods sharing a parameter name beside a load called with a literal", `function load(name) { return require(name); }\nload("./a.js");\nmodule.exports = {\n${Array.from({ length: 150 }, (_, i) => `m${i}(name) { return name + ${i}; },`).join("\n")}\n};\n`],
   ["a declaration after a line ending in a regex with a star", `const trim = opts.trim || /^\\s*/\nfunction g(n) { return require(n); }\ng("./a.js");\n`],
   ["a declaration after a second case label on a line", `switch(x){case 1:case 2:function g(n){ return require(n); }g("./a.js")}\n`],
   ["a declaration after a default label then a case label", `switch (x) { default: case 1:\n function g(n) { return require(n); } g("./a.js"); }\n`],
@@ -345,6 +369,16 @@ const CROSS_HELD: [string, Record<string, string>][] = [
   ["a sibling calling a named function in a multi-line conditional object value whose true branch is a declared name", { "lib/m.js": `require("./x.js").load(${D});\n`, "lib/x.js": `const fallback = 1;\nmodule.exports = { load: cond ?\n  fallback : function g(n) { return require(n); } };\n` }],
   ["a sibling calling a named function after a brace group in the true branch whose last name is declared", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": `const y = 1;\nexports.h = x ? a ? {} : y : function g(n) { return require(n); };\n` }],
   ["a sibling calling a named function returned from a multi-line conditional in a case clause whose true branch is declared", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": `const y = 1;\nfunction mk(t) { switch (t) { case 1: return c ?\n y : function g(n) { return require(n); }; } }\nexports.h = mk(1);\n` }],
+  // OUP-657: a function stored under a key of an exported object literal.
+  ["a sibling calling a named function expression in a module.exports object", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": `module.exports = { h: function g(n) { return require(n); } };\n` }],
+  ["a sibling calling an unnamed function expression in a module.exports object", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": `module.exports = { h: function (n) { return require(n); } };\n` }],
+  ["a sibling calling an arrow in a module.exports object", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": `module.exports = { h: (n) => require(n) };\n` }],
+  ["a sibling calling a nested key after an or in a module.exports object", { "lib/m.js": `require("./x.js").o.h(${D});\n`, "lib/x.js": `module.exports = { o: x || { h: (n) => require(n) } };\n` }],
+  ["a sibling calling a method in a module.exports object", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": `module.exports = { h(n) { return require(n); } };\n` }],
+  ["a sibling calling a named function expression given to Object.assign on exports", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": `Object.assign(exports, { h: function g(n) { return require(n); } });\n` }],
+  ["a sibling calling an unnamed function expression given to Object.assign on exports", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": `Object.assign(exports, { h: function (n) { return require(n); } });\n` }],
+  ["a sibling calling an arrow given to Object.assign on exports", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": `Object.assign(exports, { h: (n) => require(n) });\n` }],
+  ["a sibling calling a named function expression given to Object.assign on module.exports", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": `Object.assign(module.exports, { h: function g(n) { return require(n); } });\n` }],
   ["an importer of an ES module exported arrow", { "lib/m.mjs": `import { g } from "./x.mjs";\ng(${D});\n`, "lib/x.mjs": `export const g = (n) => import(n);\n` }],
   // OUP-586: a named function expression assigned to an export is reached through the export, not through its own name.
   ["a sibling calling a named function expression assigned to an export", { "lib/m.js": `require("./x.js").h(${D});\n`, "lib/x.js": `exports.h = function g(n) { return require(n); };\n` }],
@@ -374,6 +408,11 @@ const CROSS_RELEASED: [string, Record<string, string>][] = [
   ["an exported loader no other file requires", { "lib/m.js": "require(\"./a.js\");\n", "lib/x.js": LOADER }],
   ["an exported anonymous loader no other file requires", { "lib/m.js": "require(\"./a.js\");\n", "lib/x.js": `exports.h = function (n) { return require(n); };\n` }],
   ["a named function expression assigned to an export no other file requires", { "lib/m.js": "require(\"./a.js\");\n", "lib/x.js": `exports.h = function g(n) { return require(n); };\n` }],
+  ["a local object inside an exported method, called with a literal, beside a sibling that requires the file", { "lib/m.js": "require(\"./x.js\").run();\n", "lib/x.js": `module.exports = { run() { const o = { j: (n) => require(n) }; o.j("./a.js"); } };\n` }],
+  ["a local object inside an exported function property, called with a literal, beside a sibling that requires the file", { "lib/m.js": "require(\"./x.js\").run();\n", "lib/x.js": `module.exports = { run: function () { const o = { j: function (n) { return require(n); } }; o.j("./a.js"); } };\n` }],
+  ["a local object inside an exported arrow body, called with a literal, beside a sibling that requires the file", { "lib/m.js": "require(\"./x.js\").run();\n", "lib/x.js": `module.exports = { run: () => { const o = { h: (n) => require(n) }; o.h("./a.js"); } };\n` }],
+  ["a local object inside an exported class static block, called with a literal, beside a sibling that requires the file", { "lib/m.js": "require(\"./x.js\").C;\n", "lib/x.js": `module.exports = { C: class { static { const o = { h: (n) => require(n) }; o.h("./a.js"); } } };\n` }],
+  ["a function in a module.exports object no other file requires", { "lib/m.js": "require(\"./a.js\");\n", "lib/x.js": `module.exports = { h: function g(n) { return require(n); } };\n` }],
   ["an ES module export no other file imports", { "lib/m.js": "require(\"./a.js\");\n", "lib/x.js": `export function g(n) { return import(n); }\n` }],
   ["an exported loader beside a sibling that requires a file with a longer name", { "lib/m.js": "require(\"./xy.js\");\n", "lib/xy.js": "module.exports = 2;\n", "lib/x.js": LOADER }],
 ];

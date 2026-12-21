@@ -8511,6 +8511,7 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean; exp?: 
   type Binder4 = { k: number; close: number; i: number; rest: boolean; dflt: string | undefined; method: boolean };
   let binders4: Map<string, Binder4[]> | undefined;
   let expObj4: [number, number][] | undefined;
+  const spans4 = new Map<number, { open: number[]; close: number[]; parent: number[]; kind: ("nested" | "other" | "body")[] }>();
   let leak4: boolean | undefined;
   let obj4: boolean | undefined;
   const paramMemo = new Map<string, boolean>();
@@ -8717,17 +8718,66 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean; exp?: 
     };
     // An export key the raw text has more often than the blanked text (in a string, so a computed key such as exports["h"], or a comment): held.
     const keyMismatch = (key: string | undefined): boolean => key !== undefined && (raw4?.get(key)?.length ?? 0) !== (N4.get(key)?.length ?? 0);
-    const strayUse = (name: string, prop: boolean, seen: Set<number>): boolean => {
-      raw4 ??= index(text, NAME4);
+    // The object literals that are the module's exports: `module.exports = { ... }` and `Object.assign(exports, { ... })` (also module.exports as the target).
+    const expObjects = (): [number, number][] => {
       if (expObj4 === undefined) {
         xs4 += B.length;
         expObj4 = [];
-        for (const m of B.matchAll(/(?<![\w$.])module\s*\.\s*exports\s*=\s*\{/g)) {
+        for (const m of B.matchAll(/(?<![\w$.])module\s*\.\s*exports\s*=\s*\{|(?<![\w$.])Object\s*\.\s*assign\s*\(\s*(?:module\s*\.\s*)?exports\s*,\s*\{/g)) {
           const o = (m.index ?? 0) + m[0].length - 1;
           const c = closeAt(B, o);
           if (c > o) expObj4.push([o, c]);
         }
       }
+      return expObj4;
+    };
+    // A function stored under a key of an exported object literal is an export: held when the file reaches its own export another way, else read in the files that require this one.
+    const exportedKey = (key: string, pos: number): boolean | undefined => {
+      // Only a key of the literal itself or of an object literal nested in it as a value (`o: { h }`, `o: x || { h }`): never one inside a function, method or class body of
+      // an export, nor an object given to a call, a parameter default or an array element. The braces of the literal are read once, kept by offset.
+      const lit = expObjects().find(([o, c]) => pos > o && pos < c);
+      if (!lit) return undefined;
+      let sp = spans4.get(lit[0]);
+      if (!sp) {
+        if ((xs4 += lit[1] - lit[0]) > budget) return true;
+        sp = { open: [], close: [], parent: [], kind: [] };
+        const stack: number[] = [];
+        for (let i = lit[0] + 1; i < lit[1]; i++) {
+          const ch = B[i]!;
+          if (ch === "{") {
+            const prev = B[skipBack(i) - 1] ?? "";
+            sp.open.push(i);
+            sp.close.push(Infinity);
+            sp.parent.push(stack.length ? stack[stack.length - 1]! : -1);
+            sp.kind.push(/[:|&?]/.test(prev) ? "nested" : /[(,=[]/.test(prev) ? "other" : "body");
+            stack.push(sp.open.length - 1);
+          } else if (ch === "}" && stack.length) sp.close[stack.pop()!] = i;
+        }
+        spans4.set(lit[0], sp);
+      }
+      let lo = 0;
+      let hi = sp.open.length - 1;
+      let at = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (sp.open[mid]! < pos) (at = mid), (lo = mid + 1);
+        else hi = mid - 1;
+      }
+      while (at >= 0 && sp.close[at]! < pos) at = sp.parent[at]!;
+      let nested = false;
+      for (let k = at; k >= 0; k = sp.parent[k]!) {
+        if (sp.kind[k] !== "nested") return undefined;
+        nested = true;
+      }
+      // A key of a nested object: the nested object can be reached through any member of the export (Object.values(exports.o)), so it is held.
+      if (nested) return true;
+      if (exportUsed(key) || exportLeak() || keyMismatch(key)) return true;
+      late.exp = true;
+      return false;
+    };
+    const strayUse = (name: string, prop: boolean, seen: Set<number>): boolean => {
+      raw4 ??= index(text, NAME4);
+      expObjects();
       for (const at of raw4.get(name) ?? []) {
         if ((xs4 += 20) > budget) return true;
         if (seen.has(at)) continue;
@@ -8742,7 +8792,7 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean; exp?: 
           if (k !== null) late.exp = true;
           continue;
         }
-        const key = expObj4.some(([o, c]) => at > o && at < c) && /^\s*[,}]/.test(post) ? KEY4.exec(pre) : null;
+        const key = expObjects().some(([o, c]) => at > o && at < c) && /^\s*[,}]/.test(post) ? KEY4.exec(pre) : null;
         if (key) {
           const k = key[1] ?? name;
           if (exportUsed(k) || exportLeak() || keyMismatch(k)) return true;
@@ -8773,7 +8823,8 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean; exp?: 
         if (mm?.[1] === "constructor") return true;
         if (mm && !KW.test(mm[1]!)) names.push({ name: mm[1]!, at: t0 + mm.index, prop: true });
         if (!names.length) return true;
-        return names.some((x) => { const seen = new Set([x.at]); return callsOf(x.name, pos, rest, dflt, seen) || strayUse(x.name, true, seen); });
+        if (names.some((x) => { const seen = new Set([x.at]); return callsOf(x.name, pos, rest, dflt, seen) || strayUse(x.name, true, seen); })) return true;
+        return mm && !KW.test(mm[1]!) ? exportedKey(mm[1]!, t0 + mm.index) === true : false;
       }
       const before = B.slice(Math.max(0, exprStart - 200), exprStart);
       const st = ST4.exec(before);
@@ -8790,6 +8841,11 @@ function constPartsWiden(text: string, late: { all: boolean; wr: boolean; exp?: 
         if (callsOf(st[1]!, pos, rest, dflt, seen) || strayUse(st[1]!, true, seen)) return true;
       }
       if (names.some((x) => { const seen = new Set([x.at]); return callsOf(x.name, pos, rest, dflt, seen) || strayUse(x.name, x.prop, seen); })) return true;
+      // A function stored under a key of an exported object literal (`module.exports = { h: function (n) {} }`, `Object.assign(exports, { h: (n) => ... })`).
+      if (st && !KW.test(st[1]!) && keyed && st[2] === ":" && !/\.\s*$/.test(B.slice(Math.max(0, exprStart - before.length + st.index - 20), exprStart - before.length + st.index))) {
+        const ek = exportedKey(st[1]!, exprStart - before.length + st.index);
+        if (ek !== undefined) return ek;
+      }
       // A named function expression stored under no name this read takes (`exports.h = 1 ? function g(n) {} : 0`, `exports.h = ((function g(n) {}))`) is read as
       // the unnamed form is (an immediate call, a callback argument, else held). A declaration starts a statement: after ; { } or a newline, or export / default.
       let exprNamed = false;
