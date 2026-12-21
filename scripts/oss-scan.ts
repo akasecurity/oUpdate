@@ -3,7 +3,9 @@
 // quoted name, a git server address), tailnet names, secrets and personal emails in git-tracked files.
 // It builds on scripts/scan.ts (home paths, tailnet names, private IPs, non-reserved
 // emails, deny list) and adds hostname and secret rules. A floor of known patterns,
-// not proof. Exit 0 only with no findings.
+// not proof. Exit 0 only with no findings; 1 on a finding; 2 when the scan could not run (a deny list or local
+// patterns file that cannot be used, a failed or empty `git ls-files`, a run below the repository root, or a tracked
+// file missing from the worktree).
 //
 // usage: bun scripts/oss-scan.ts [--json]
 // Env: OUPDATE_SCAN_DENY (file outside the repo, one word per line), as for scan.ts.
@@ -13,7 +15,7 @@
 //      ~/.config/oupdate/scan-patterns.txt. A missing file means the generic rules only (said once); an unreadable
 //      or invalid one exits 2. A finding names the line (local-<n>), never the pattern.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { scanText, type Finding } from "./scan.ts";
@@ -76,6 +78,16 @@ export function loadLocalPatterns(path: string = localPatternsPath(), read: (p: 
   }
   return parseLocalPatterns(text);
 }
+
+/** True when the path exists, a dangling symlink included (git tracks the link, not its target). */
+const lexists = (p: string) => {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 // The scanner and its test hold the patterns and sample hits, so they are not scanned.
 const SELF = new Set(["scripts/oss-scan.ts", "test/oss-scan.test.ts"]);
@@ -140,14 +152,81 @@ export function dropAllowed(findings: Finding[], allow: { rule: string; path: st
   return findings.filter((f) => !allow.some((a) => (a.rule === f.rule || a.rule === "*") && a.path === f.file));
 }
 
-export function scanTracked(deny: string[] = []): { files: number; findings: Finding[] } {
-  const files = new TextDecoder().decode(Bun.spawnSync(["git", "ls-files", "-z"]).stdout).split("\0").filter(Boolean);
-  const findings = files.filter((f) => f !== "bun.lock" && !SELF.has(f) && existsSync(f)).flatMap((f) => {
-    const buf = readFileSync(f);
-    return buf.includes(0) ? [] : ossScanText(f, buf.toString("utf8"), deny);
+/** The scan could not cover the tracked files: a failed or empty listing, or a tracked file the worktree lacks. */
+export class ScanListingError extends Error {}
+
+/**
+ * The tracked paths of the repository at `cwd`, each with what git tracks it as. Throws a
+ * ScanListingError when git cannot start or fails, when `cwd` is below the repository root (git would list only that
+ * subtree), when it lists nothing, or when a record or name cannot be read.
+ */
+/** A tracked path and what git tracks it as: a file, a symlink (mode 120000) or a submodule (mode 160000). */
+type Tracked = { path: string; kind: "file" | "link" | "module" };
+
+function listTracked(cwd: string): Tracked[] {
+  const run = (args: string[]) => {
+    try {
+      return Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+    } catch {
+      return undefined;
+    }
+  };
+  const prefix = run(["rev-parse", "--show-prefix"]);
+  const listed = prefix?.exitCode === 0 && new TextDecoder().decode(prefix.stdout).trim() === "" ? run(["ls-files", "-s", "-z"]) : undefined;
+  let text = "";
+  try {
+    // Fatal: two raw names that are not UTF-8 could decode to one path, and the other would never be checked.
+    if (listed?.exitCode === 0) text = new TextDecoder("utf-8", { fatal: true }).decode(listed.stdout);
+  } catch {
+    throw new ScanListingError("git ls-files listed a name that is not UTF-8, nothing was scanned");
+  }
+  const seen = new Map<string, Tracked["kind"]>();
+  for (const entry of text.split("\0")) {
+    if (entry === "") continue;
+    // "<mode> <object> <stage>\t<path>"; a conflicted path is listed once per stage. Any other record is a listing not
+    // to trust (dropping it would scan less than the index).
+    const m = /^(\d{6}) [0-9a-f]+ \d\t(.+)$/s.exec(entry);
+    if (!m) throw new ScanListingError("git ls-files printed a malformed record, nothing was scanned");
+    seen.set(m[2]!, m[1] === "120000" ? "link" : m[1] === "160000" ? "module" : "file");
+  }
+  if (seen.size === 0) throw new ScanListingError("git ls-files failed or listed no files (run it from the repository root), nothing was scanned");
+  return [...seen].map(([path, kind]) => ({ path, kind }));
+}
+
+/**
+ * Scans the git-tracked files of `cwd` (with that checkout's .publish-hosts and .publish-allow). Throws a
+ * ScanListingError when the listing cannot be had (see listTracked) or a tracked file is missing from the worktree:
+ * a scan that read nothing, or less than the index, must not read as clean. Only a path git tracks as a symlink may
+ * point at nothing (git tracks the link, not its target); it is skipped and counted, as is a submodule (another
+ * repository's tree, not a file to read).
+ */
+export function scanTracked(deny: string[] = [], cwd = "."): { files: number; skipped: number; findings: Finding[] } {
+  const tracked = listTracked(cwd);
+  const at = (f: string) => join(cwd, f);
+  const rules = cwd === "." ? defaultRules() : [...rulesFor(scanHosts(process.env.OUPDATE_SCAN_HOSTS, at(".publish-hosts"))), ...loadLocalPatterns()];
+  // A regular file is found missing by its read itself, so one that vanishes during the scan is missing too.
+  const missing: string[] = [];
+  let skipped = 0;
+  let read = 0;
+  const findings = tracked.flatMap((t) => {
+    if (t.kind === "link" && !lexists(at(t.path))) return (missing.push(t.path), []);
+    if (t.kind === "module" || (t.kind === "link" && !existsSync(at(t.path)))) return (skipped++, []);
+    if (t.path === "bun.lock" || SELF.has(t.path)) return existsSync(at(t.path)) ? [] : (missing.push(t.path), []);
+    let buf: Buffer;
+    try {
+      buf = readFileSync(at(t.path));
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      return (missing.push(t.path), []);
+    }
+    read++;
+    return buf.includes(0) ? [] : ossScanText(t.path, buf.toString("utf8"), deny, rules);
   });
-  const allow = existsSync(".publish-allow") ? parseAllow(readFileSync(".publish-allow", "utf8")) : [];
-  return { files: files.length, findings: dropAllowed(findings, allow) };
+  if (missing.length) throw new ScanListingError(`${missing.length} tracked file(s) missing from the worktree, not scanned: ${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", ..." : ""}`);
+  if (read === 0) throw new ScanListingError("read no file (every tracked path is excluded, a submodule or a link to nothing), nothing was scanned");
+  const allowFile = join(cwd, ".publish-allow");
+  const allow = existsSync(allowFile) ? parseAllow(readFileSync(allowFile, "utf8")) : [];
+  return { files: tracked.length, skipped, findings: dropAllowed(findings, allow) };
 }
 
 if (import.meta.main) {
@@ -165,9 +244,17 @@ if (import.meta.main) {
     console.error(`oss-scan: ${e.message}`);
     process.exit(2);
   }
-  const { files, findings } = scanTracked(deny);
+  let scanned: ReturnType<typeof scanTracked>;
+  try {
+    scanned = scanTracked(deny);
+  } catch (e) {
+    if (!(e instanceof ScanListingError)) throw e;
+    console.error(`oss-scan: ${e.message}`);
+    process.exit(2);
+  }
+  const { files, skipped, findings } = scanned;
   if (process.argv.includes("--json")) console.log(JSON.stringify(findings));
   else for (const f of findings) console.log(`${f.file}:${f.line} ${f.rule}`);
-  console.log(`oss-scan: ${files} files, ${findings.length} findings${deny.length ? `, deny list ${deny.length} words` : ", no deny list"}${local ? `, ${local} local patterns` : ""}`);
+  console.log(`oss-scan: ${files} files${skipped ? `, ${skipped} link${skipped > 1 ? "s" : ""} to nothing skipped` : ""}, ${findings.length} findings${deny.length ? `, deny list ${deny.length} words` : ", no deny list"}${local ? `, ${local} local patterns` : ""}`);
   process.exit(findings.length ? 1 : 0);
 }
