@@ -58,21 +58,36 @@ export function recordStatus(text: string, host: string, version: string): Sweep
   return o.status === "verified" || o.status === "failed" ? o.status : undefined;
 }
 
-/** The reader's lines for the hosts, in the order given, a host named twice read once (at its first place). Throws on a host name, folder or version that is not plain (nothing is run then). */
-export async function sweepReadLines(exec: Exec, hosts: readonly string[], stateDir: string, version: string): Promise<string[]> {
+/** A `--hosts` entry: `host`, read at the --state folder, or `host=DIR`, read at its own folder (hosts run by different users keep their state in different homes). */
+export const splitHostEntry = (e: string): { host: string; dir?: string } => {
+  const i = e.indexOf("=");
+  return i < 0 ? { host: e } : { host: e.slice(0, i), dir: e.slice(i + 1) };
+};
+
+/**
+ * The reader's lines for the hosts, in the order given, a host named twice read once (at its first place). Each entry is `host` (read at `stateDir`) or `host=DIR`.
+ * Throws on a host name, folder or version that is not plain, a bare host with no `stateDir`, or a host given two folders (nothing is run then).
+ */
+export async function sweepReadLines(exec: Exec, hosts: readonly string[], stateDir: string | undefined, version: string): Promise<string[]> {
+  const entries = hosts.map(splitHostEntry);
   // A host named twice, in any letter case, is read once at its first spelling.
-  const seen = new Set<string>();
-  const distinct = hosts.filter((h) => !seen.has(h.toLowerCase()) && seen.add(h.toLowerCase()));
+  const seen = new Map<string, string | undefined>();
+  const distinct = entries.filter((e) => !seen.has(e.host.toLowerCase()) && seen.set(e.host.toLowerCase(), e.dir ?? stateDir));
   if (distinct.length > MAX_HOSTS) throw new Error(`at most ${MAX_HOSTS} hosts are read (got ${distinct.length})`);
-  for (const h of hosts) if (!validHostName(h)) throw new Error(`not a host name: ${shown(h)} (${HOST_RULE})`);
-  if (!validStateDir(stateDir)) throw new Error(`--state must be an absolute folder of letters, digits and . _ + - / (got ${shown(stateDir)})`);
+  for (const e of entries) if (!validHostName(e.host)) throw new Error(`not a host name: ${shown(e.host)} (${HOST_RULE})`);
+  if (stateDir !== undefined && !validStateDir(stateDir)) throw new Error(`--state must be an absolute folder of letters, digits and . _ + - / (got ${shown(stateDir)})`);
+  for (const e of entries) {
+    if (e.dir === undefined && stateDir === undefined) throw new Error(`no state folder for ${shown(e.host)}: give ${e.host}=DIR in --hosts, or --state DIR`);
+    if (e.dir !== undefined && !validStateDir(e.dir)) throw new Error(`the state folder of ${shown(e.host)} must be an absolute folder of letters, digits and . _ + - / (got ${shown(e.dir)})`);
+    if (seen.get(e.host.toLowerCase()) !== (e.dir ?? stateDir)) throw new Error(`${shown(e.host)} is given two state folders`);
+  }
   if (!validVersion(version)) throw new Error(`not a version: ${shown(version)}`);
   // All hosts at once: each may take its full limit, and the sum of them one after another could pass the sweep's own limit on the reader and lose the lines already read.
   const lines = await Promise.all(
-    distinct.map(async (host): Promise<string | undefined> => {
+    distinct.map(async ({ host, dir }): Promise<string | undefined> => {
       let r;
       try {
-        r = await exec(sshArgv(host, stateDir, version), { timeoutMs: SSH_TIMEOUT_MS, maxBytes: RECORD_MAX_BYTES, soft: true });
+        r = await exec(sshArgv(host, (dir ?? stateDir)!, version), { timeoutMs: SSH_TIMEOUT_MS, maxBytes: RECORD_MAX_BYTES, soft: true });
       } catch {
         return undefined;
       }
