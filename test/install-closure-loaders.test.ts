@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { classifyJs, provablyStatic } from "../src/install-closure.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { lapTimer } from "./machine-speed.ts";
 
 // A hook that starts an import declaration is an ES module: its package says so, and it has no require.
 const isEsm = (src: string) => /(?:^|[;\n])\s*import\s+[\w{*"']/.test(src);
@@ -166,15 +167,18 @@ for (const [name, hook] of benign2) {
 }
 
 // The trigger reads the text once: a long benign text must not cost more than a small multiple of reading it.
-const median3 = (make: () => string) => {
-  const xs: number[] = [];
-  for (let i = 0; i < 3; i++) {
-    const src = make();
-    const start = performance.now();
-    classifyJs("h.js", src);
-    xs.push(performance.now() - start);
-  }
-  return xs.sort((a, b) => a - b)[1] ?? 0;
+// One read of a text, timed with lapTimer (the smaller of the wall and the CPU time, so a loaded host's waits do not count); the text is made before the clock starts.
+const readMs = (src: string) => {
+  const lap = lapTimer();
+  classifyJs("h.js", src);
+  return lap();
+};
+// The fastest read of each size over `rounds` rounds that visit every size in turn: load only adds time to a read, and a load that lasts meets each size.
+const fastest = (make: (n: number) => string, sizes: number[], rounds = 3): number[] => {
+  const best = sizes.map(() => Infinity);
+  const texts = sizes.map((n) => make(n));
+  for (let r = 0; r < rounds; r++) sizes.forEach((_, i) => (best[i] = Math.min(best[i]!, readMs(texts[i]!))));
+  return best;
 };
 const shapes: [string, (n: number) => string][] = [
   ["bracket keys in a string beside module", (n) => `require("module");console.log("${"['_load']".repeat(n / 9)}")`],
@@ -196,7 +200,8 @@ const shapes: [string, (n: number) => string][] = [
   ["many selfNames-like binds with long tails", (n) => `${"const s = module.exports.a.b.c;\n".repeat(n / 31)}`],
 ];
 // The same shape at 1 MB, 2 MB and 4 MB (times under 5 ms count as 5; a shape that reads faster than that at 1 MB starts from a larger size): the least-squares slope of log time against log size over the three points is about 1 for a linear read and
-// about 2 for a quadratic one. Observed slopes on these shapes run from 0.6 to 1.3; the bound leaves room for noise and is far below 2.
+// about 2 for a quadratic one. Observed slopes on these shapes run from 0.6 to 1.3; the bound leaves room for noise and is far below 2. Each size's time is the
+// fastest of interleaved rounds (fastest above), and there is no retry: one pass decides.
 const slopeOf = (sizes: number[], times: number[]): number => {
   const xs = sizes.map((n) => Math.log(n));
   const ys = times.map((t) => Math.log(Math.max(t, 5)));
@@ -212,19 +217,12 @@ const slopeOf = (sizes: number[], times: number[]): number => {
 };
 for (const [name, make] of shapes) {
   test(`reading a long text is linear in its size: ${name}`, () => {
-    median3(() => make(1 << 18));
-    // A slow machine inflates one reading: the bound has to fail on every attempt, as a quadratic read does.
-    const slopes: number[] = [];
+    readMs(make(1 << 18));
     // A time under the 5 ms floor hides growth: such a shape starts from a larger size, so the three points sit above the floor.
     let base = 1 << 20;
-    while (base < 1 << 23 && median3(() => make(base)) < 5) base <<= 1;
+    while (base < 1 << 23 && fastest(make, [base])[0]! < 5) base <<= 1;
     const sizes = [base, base * 2, base * 4];
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const slope = slopeOf(sizes, sizes.map((n) => median3(() => make(n))));
-      slopes.push(slope);
-      if (slope < 1.4) break;
-    }
-    expect(Math.min(...slopes)).toBeLessThan(1.4);
+    expect(slopeOf(sizes, fastest(make, sizes))).toBeLessThan(1.4);
   }, 60000);
 }
 

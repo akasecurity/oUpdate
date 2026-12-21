@@ -42,3 +42,24 @@ export const lapTimer = (): (() => number) => {
 
 /** The per-row timeout of a row whose bound is a few seconds: the gate runs the shards without --timeout, so bun's 5 s default would end such a row on its own clock. */
 export const ROW_TIMEOUT_MS = 60_000;
+
+/**
+ * How many times longer a read of the large input takes than a read of the small one, with no retry. The small and the large run in turns (`rounds` of
+ * each), each timed with lapTimer, and the fastest of each size is kept: load from another job only adds time to a run, and a load that lasts hits both
+ * sizes, since they take turns. floorMs keeps a small time near the clock's resolution from inflating the ratio. A linear read gives about large/small,
+ * a quadratic one its square.
+ */
+export const growth = (run: (n: number) => void, small: number, large: number, o: { rounds?: number; floorMs?: number } = {}): number => {
+  run(small);
+  let s = Infinity;
+  let l = Infinity;
+  for (let i = 0; i < (o.rounds ?? 5); i++) {
+    let lap = lapTimer();
+    run(small);
+    s = Math.min(s, lap());
+    lap = lapTimer();
+    run(large);
+    l = Math.min(l, lap());
+  }
+  return l / Math.max(s, o.floorMs ?? 1);
+};

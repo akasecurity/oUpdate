@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { allowFaults } from "./fault-guard.ts";
+import { growth } from "./machine-speed.ts";
 import { classifyJs, scannerFaultCount, setJsScanSteps } from "../src/install-closure.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -282,21 +283,15 @@ for (const [name, post] of [["a pipe", "node . | cat"]] as const) {
 }
 
 // Whitespace around a `Reflect.apply(` call is read in time linear in its length: the callable is read from a non-space on, and the optional `(` of the
-// receiver and the spaces after it are one group. A quadratic read grows 64 times from 8,000 to 64,000 characters, a linear one 8 times.
+// receiver and the spaces after it are one group. A quadratic read grows 64 times from 8,000 to 64,000 characters, a linear one 8 times. The ratio is
+// growth()'s (machine-speed.ts): the fastest of interleaved rounds, so a loaded host does not read as growth, with no retry.
 for (const [name, tail] of [
   ["spaces before a parenthesized callable", (n: number) => `Reflect.apply(${" ".repeat(n)}(Array.prototype.push), args, [1]);\n`],
   ["spaces before a receiver in brackets", (n: number) => `Reflect.apply(Array.prototype.push,${" ".repeat(n)}[args], [1]);\n`],
   ["spaces around a parenthesized receiver", (n: number) => `Reflect.apply(Array.prototype.push,${" ".repeat(n)}(${" ".repeat(n)}[args] ), [1]);\n`],
 ] as const) {
   test(`reading Reflect.apply with ${name} is linear in its size`, () => {
-    const time = (n: number): number => {
-      const t0 = performance.now();
-      classifyJs("lib/x.js", `${CPX}const args = [];\nargs.push(1);\n${tail(n)}`);
-      return performance.now() - t0;
-    };
-    time(1000);
-    const small = Math.max(time(8000), 5);
-    expect(time(64000)).toBeLessThan(small * 24);
+    expect(growth((n) => void classifyJs("lib/x.js", `${CPX}const args = [];\nargs.push(1);\n${tail(n)}`), 8000, 64000)).toBeLessThan(24);
   });
 }
 

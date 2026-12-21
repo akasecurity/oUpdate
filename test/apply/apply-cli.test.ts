@@ -304,8 +304,10 @@ describe("the log file (slice 7 review)", () => {
     const handlers = new Map<string, () => void>();
     const signals = { on: (s: string, f: () => void) => handlers.set(s, f), off: (s: string) => handlers.delete(s) };
     const order: string[] = [];
+    let exited!: () => void;
+    const exitCalled = new Promise<void>((res) => (exited = res));
     const done = applyMain({ mode: "apply", config: c.path, dryRun: false, host: "hosta" }, {
-      exec, fs: h.fs, out: () => {}, signals, exit: (code) => void order.push(`exit ${code}`), stopLive: () => void order.push("stopLive"), now: new Date(2026, 9, 22, 7, 0),
+      exec, fs: h.fs, out: () => {}, signals, exit: (code) => (order.push(`exit ${code}`), exited()), stopLive: () => void order.push("stopLive"), now: new Date(2026, 9, 22, 7, 0),
     });
     await atUpdate;
     const off = onStop(async () => {
@@ -313,7 +315,9 @@ describe("the log file (slice 7 review)", () => {
       order.push("task");
     });
     handlers.get("SIGTERM")!();
-    await Bun.sleep(30);
+    // The exit itself is waited for, not a fixed time: a loaded host takes longer than any small sleep to run the stop task. The cap (inside bun's 5 s row
+    // timeout) only ends a run that never exits, so that it fails on the order, not on the row timeout.
+    await Promise.race([exitCalled, Bun.sleep(4_000)]);
     off();
     expect(order).toEqual(["stopLive", "task", "exit 143"]);
     release();
@@ -641,10 +645,16 @@ describe("realExec: process groups (slice 7 re-review)", () => {
         return true;
       }
     }).length;
+    // The first Bun.spawnSync in a process (the timeout path's ps read, snapshotTree) opens a runtime fd that stays open for the life of the process. It is no
+    // pipe end, and run alone this test would count it as one: open it, and the ordinary spawn's, before the count is taken.
+    snapshotTree(process.pid);
+    await realExec(["/bin/sh", "-c", "exit 0"]);
     const before = fds();
     const r = await realExec(["/bin/sh", "-c", 'trap "" TERM; sleep 30 & wait'], { timeoutMs: 300 });
     expect(r.timedOut).toBe(true);
-    await Bun.sleep(50);
+    // Read again until the count is back, up to 1 s (the cancel is asynchronous; a loaded host takes longer than any fixed sleep), and well inside the
+    // kill grace: the grandchild is only killed at KILL_GRACE_MS, so pipe ends that close then would be the regression, not the fix.
+    await until(() => fds() === before, Math.min(1000, KILL_GRACE_MS / 2));
     expect(fds()).toBe(before);
     await until(() => liveGroups().length === 0, KILL_GRACE_MS + 1500);
   }, 10_000);
