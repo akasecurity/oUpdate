@@ -1,6 +1,8 @@
 // One way to run a command, so every side effect of the host apply can be scripted in tests.
 
+import { mkdtempSync, rmSync } from "node:fs";
 import { constants } from "node:os";
+import { join } from "node:path";
 
 export interface ExecResult {
   rc: number;
@@ -48,7 +50,8 @@ export const FIFO_SCRIPT = [
   "exec 3<&0",
   `trap '[ -z "$oup_d" ] || /bin/rm -rf "$oup_d"' EXIT`,
   "trap 'oup_t=1' TERM INT",
-  `oup_d=$(trap '' TERM INT; exec /usr/bin/mktemp -d "\${TMPDIR:-/tmp}/oup-fifo.XXXXXX") || exit 127`,
+  `oup_d=$(trap '' TERM INT; exec /usr/bin/mktemp -d "\${OUP_FIFO_TMP:-\${TMPDIR:-/tmp}}/oup-fifo.XXXXXX") || exit 127`,
+  "unset OUP_FIFO_TMP",
   '/usr/bin/mkfifo "$oup_d/o" || exit 127',
   '/bin/cat "$oup_d/o" 3<&- & oup_c=$!',
   '"$@" >"$oup_d/o" <&3 3<&- & oup_p=$!',
@@ -353,17 +356,32 @@ export const realExec: Exec = async (argv, opts = {}) => {
   if (stopping && !opts.force) return { rc: 143, out: "", err: STOPPING_NOT_STARTED };
   // The fifo wrapper runs its first word through the shell: only a path (a word with a "/") is a program there, never a builtin such as eval or exec.
   if (opts.fifo && (!argv[0] || !argv[0].includes("/"))) return { rc: 127, out: "", err: "exec fifo needs a command path as its first word", spawnFailed: true };
+  // A fifo run's temp directory is made here, under the TMPDIR the command would get, and handed to the wrapper as its mktemp base: the wrapper's EXIT trap
+  // cleans it up too, but a trap does not run when the wrapper is killed outright (on Linux under dash a group SIGTERM sometimes never ran it, and the stop's
+  // SIGKILL then ended the wrapper with oup-fifo.* left behind), so this caller removes it once the group is confirmed dead.
+  let fifoBase: string | undefined;
+  if (opts.fifo) {
+    try {
+      fifoBase = mkdtempSync(join(opts.env?.TMPDIR ?? process.env.TMPDIR ?? "/tmp", "oup-fifo-run."));
+    } catch {
+      // no base to make: the wrapper makes its own and reports the failure
+    }
+  }
+  const removeFifoBase = () => {
+    if (fifoBase !== undefined) rmSync(fifoBase, { recursive: true, force: true });
+  };
   let p: Bun.Subprocess<"ignore", "pipe", "pipe">;
   try {
     p = Bun.spawn(opts.fifo ? fifoArgv(argv) : argv, {
       stdin: opts.stdin === undefined ? "ignore" : new TextEncoder().encode(opts.stdin),
       stdout: "pipe",
       stderr: "pipe",
-      env: opts.fifo ? withoutBashFunctions({ ...process.env, ...opts.env }) : { ...process.env, ...opts.env },
+      env: opts.fifo ? withoutBashFunctions({ ...process.env, ...opts.env, ...(fifoBase !== undefined ? { OUP_FIFO_TMP: fifoBase } : {}) }) : { ...process.env, ...opts.env },
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
       detached: true,
     } as never) as unknown as Bun.Subprocess<"ignore", "pipe", "pipe">;
   } catch (e) {
+    removeFifoBase();
     return { rc: 127, out: "", err: e instanceof Error ? e.message : String(e), spawnFailed: true };
   }
   const pid = p.pid;
@@ -396,6 +414,7 @@ export const realExec: Exec = async (argv, opts = {}) => {
         killGroup(pid, "SIGKILL");
         killTree(tree);
         live.delete(pid);
+        removeFifoBase();
       }, KILL_GRACE_MS);
     }
     void outR.cancel().catch(() => {});
@@ -413,10 +432,12 @@ export const realExec: Exec = async (argv, opts = {}) => {
       live.delete(pid);
       // Confirm the exit (bounded: 1 s): the group and each killed pid are gone, so the next brew does not meet their lock.
       for (let i = 0; i < 50 && (groupAlive(pid) || tree.some((t) => pidAlive(t.pid))); i++) await new Promise((r) => setTimeout(r, 20));
+      removeFifoBase();
     }
     if (why === "over") return { rc: OVER_BOUND_RC, out: "", err: `output over ${max} bytes: the command was stopped`, truncated: true, pid };
     return { rc: 124, out: text(out), err: text(err), timedOut: true, pid };
   }
   live.delete(pid);
+  removeFifoBase();
   return { rc: closeRc(p.exitCode, p.signalCode as NodeJS.Signals | null), out: text(out), err: text(err) };
 };
