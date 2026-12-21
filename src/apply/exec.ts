@@ -35,19 +35,24 @@ export type Exec = (argv: string[], opts?: { env?: Record<string, string>; timeo
  * leaves with the command's own exit code. The words after `sh` reach the command as its argv, never spliced into the script.
  */
 export const FIFO_SCRIPT = [
-  // The temp directory is never left by a SIGTERM during the start (a slow or loaded host): the cleanup is set first (oup_d emptied, so a value from the
-  // environment is never removed), mktemp runs with TERM and INT ignored so it always prints the name it made, and a TERM or INT that came meanwhile is
-  // only recorded, then acted on once the name is kept.
+  // A SIGTERM or SIGINT at any point never leaves the temp directory or a stuck group (a slow or loaded host reaching a short timeout during the start):
+  // the cleanup is set first (the names emptied, so a value from the environment is never used); until both children run, a signal is only recorded;
+  // mktemp runs with TERM and INT ignored so it always prints the name it made; the command runs in the background and the shell waits for it, since a
+  // wait is cut by a trapped signal and a foreground command is not; the trap then stops both children by pid (one forked after the group signal never
+  // got it) and leaves. `<&0` keeps the command's stdin (a background command's would be /dev/null).
   "oup_d=",
   "oup_t=",
+  "oup_c=",
+  "oup_p=",
   `trap '[ -z "$oup_d" ] || /bin/rm -rf "$oup_d"' EXIT`,
   "trap 'oup_t=1' TERM INT",
   `oup_d=$(trap '' TERM INT; exec /usr/bin/mktemp -d "\${TMPDIR:-/tmp}/oup-fifo.XXXXXX") || exit 127`,
-  "trap 'exit 143' TERM INT",
-  '[ -z "$oup_t" ] || exit 143',
   '/usr/bin/mkfifo "$oup_d/o" || exit 127',
   '/bin/cat "$oup_d/o" & oup_c=$!',
-  '"$@" >"$oup_d/o"; oup_r=$?',
+  '"$@" >"$oup_d/o" <&0 & oup_p=$!',
+  `trap '/bin/kill -TERM "$oup_p" "$oup_c" 2>/dev/null; exit 143' TERM INT`,
+  '[ -z "$oup_t" ] || { /bin/kill -TERM "$oup_p" "$oup_c" 2>/dev/null; exit 143; }',
+  'wait "$oup_p"; oup_r=$?',
   'wait "$oup_c" || exit 125',
   'exit "$oup_r"',
 ].join("; ");

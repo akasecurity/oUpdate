@@ -284,18 +284,68 @@ describe("fifo: a command's stdout is a real FIFO (OUP-648)", () => {
     const r = await realExec([e], { fifo: true, env: { d: "keep", c: "keep", r: "keep" } });
     expect(r.out).toBe("d=keep c=keep r=keep\n");
   });
-  test("the cleanup and a recording TERM trap are set before the temp directory is made; mktemp cannot be stopped half way; a recorded TERM is acted on after", () => {
-    // Fails on: the order of FIFO_SCRIPT (exec.ts): mktemp ran before the traps, so a SIGTERM during the start killed the shell with the default action and left the directory.
-    const at = (s: string) => FIFO_SCRIPT.indexOf(s);
-    expect(FIFO_SCRIPT.startsWith("oup_d=; oup_t=;")).toBe(true);
+  test("the wrapper's order: cleanup first, signals only recorded until both children run, mktemp not stoppable, the command waited for in the background, then stopped by pid", () => {
+    // Fails on: the order of FIFO_SCRIPT (exec.ts): mktemp before the traps left the directory on an early SIGTERM, and a foreground command held a
+    // later SIGTERM until it ended (a child forked after the group signal never got it, so the group lived until the SIGKILL and the directory stayed).
+    const at = (x: string) => FIFO_SCRIPT.indexOf(x);
+    expect(FIFO_SCRIPT.startsWith("oup_d=; oup_t=; oup_c=; oup_p=;")).toBe(true);
     expect(at("EXIT")).toBeGreaterThan(-1);
     expect(at("EXIT")).toBeLessThan(at("mktemp"));
     expect(at("trap 'oup_t=1' TERM INT")).toBeGreaterThan(-1);
     expect(at("trap 'oup_t=1' TERM INT")).toBeLessThan(at("mktemp"));
     expect(FIFO_SCRIPT).toContain("$(trap '' TERM INT; exec /usr/bin/mktemp");
-    expect(at("trap 'exit 143' TERM INT")).toBeGreaterThan(at("mktemp"));
-    expect(at('[ -z "$oup_t" ] || exit 143')).toBeGreaterThan(at("trap 'exit 143' TERM INT"));
+    expect(FIFO_SCRIPT).toContain('"$@" >"$oup_d/o" <&0 & oup_p=$!');
+    const stop = at(`trap '/bin/kill -TERM "$oup_p" "$oup_c" 2>/dev/null; exit 143' TERM INT`);
+    expect(stop).toBeGreaterThan(at("oup_p=$!"));
+    expect(at('[ -z "$oup_t" ] || {')).toBeGreaterThan(stop);
+    expect(at('wait "$oup_p"')).toBeGreaterThan(at('[ -z "$oup_t" ] || {'));
   });
+  test("a SIGTERM to the group up to 12 ms into the start (mkfifo, the forks) ends the group at once and leaves no temp directory", async () => {
+    // Fails on: the foreground command of FIFO_SCRIPT (exec.ts): a pending TERM waited for the command, which forked after the signal and blocked on
+    // the FIFO, so the group lived until the SIGKILL and left oup-fifo.* (6 of 100 under each shell).
+    const d = tmp();
+    const s = join(d, "slow.sh");
+    writeFileSync(s, "#!/bin/sh\nsleep 30\n");
+    chmodSync(s, 0o755);
+    const own = join(d, "tmpdir");
+    mkdirSync(own);
+    const busy = (ms: number) => {
+      const t = performance.now();
+      while (performance.now() - t < ms);
+    };
+    const shells = ["/bin/sh", ...(existsSync("/bin/dash") ? ["/bin/dash"] : [])];
+    for (const shell of shells) {
+      let hung = 0;
+      for (let i = 0; i < 50; i++) {
+        const argv = fifoArgv([s]);
+        argv[0] = shell;
+        const p = Bun.spawn(argv, { env: { ...process.env, TMPDIR: own }, stdout: "pipe", stderr: "pipe", detached: true } as never);
+        for (let w = 0; w < 1000; w++) {
+          try {
+            process.kill(-p.pid, 0);
+            break;
+          } catch {
+            await Bun.sleep(1);
+          }
+        }
+        busy((i % 25) * 0.5);
+        try {
+          process.kill(-p.pid, "SIGTERM");
+        } catch {
+          // already gone
+        }
+        if ((await Promise.race([p.exited, Bun.sleep(1000).then(() => "hung" as const)])) === "hung") hung++;
+        try {
+          process.kill(-p.pid, "SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
+      await Bun.sleep(50);
+      expect(hung, shell).toBe(0);
+      expect(readdirSync(own), shell).toEqual([]);
+    }
+  }, ROW_TIMEOUT_MS);
   test("a SIGTERM to the group in the first milliseconds of the start leaves no temp directory, under dash and the default sh", async () => {
     // Fails on: the same order (exec.ts): with mktemp before the traps, an early SIGTERM left oup-fifo.* behind (7 of 60 under dash, 3 of 60 under sh), and with
     // the traps first but mktemp stoppable about 1 in 100 still did (the name was lost with the read of the command substitution).
