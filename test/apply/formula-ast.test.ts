@@ -164,8 +164,9 @@ const brew = [
   `system "sh $(brew${" ".repeat(250)}--repo)/x.sh"`, `system "sh $(brew${"\t".repeat(250)}--repo)/x.sh"`,
 ];
 
-// One row per rule that is not about a dispatch word: real Ruby does the thing, and the parse holds it by that rule alone. A row another rule also holds would let a mutant of its own rule survive.
+// One row per rule that is not about a dispatch word: real Ruby does the thing, and the parse holds it by that rule alone (three rows hold a bare Kernel in a list, which the receiver-local rule holds too). A row another rule also holds would let a mutant of its own rule survive.
 const FLAG = `"flag_#{ENV["PROBE_I"]}"`;
+const BT = "`";
 const pins: { rule: string; code: string }[] = [
   // quote characters in a shell string hide the word ruby from the argv check
   { rule: "shell-quote", code: `system "sh", "-c", "r''uby x.rb"` },
@@ -175,8 +176,8 @@ const pins: { rule: string; code: string }[] = [
   { rule: "shell-quote", code: "\`r''uby x.rb\`" },
   { rule: "shell-quote", code: `system "sh", "-c", "r\\\nuby x.rb"` },
   // a splat as the argument of an inject or reduce without a block names the method
-  { rule: "fold-splat", code: `[Kernel, f].inject(*[meth])` },
-  { rule: "fold-splat", code: `[Kernel, f].reduce(*[meth])` },
+  { rule: "fold-splat,receiver-local", code: `[Kernel, f].inject(*[meth])` },
+  { rule: "fold-splat,receiver-local", code: `[Kernel, f].reduce(*[meth])` },
   // a keg path that is a local variable, has an absolute right side, or has shell text around it
   { rule: "system-computed", code: `bin = Pathname.new("lib"); system bin/"x.sh"` },
   { rule: "system-computed", code: `system bin/"/WORKDIR/x.sh"` },
@@ -198,8 +199,39 @@ const pins: { rule: string; code: string }[] = [
   { rule: "xstring-word", code: 'g = "ru" + "by"; %x(#{g} x.rb)' },
   { rule: "xstring-word", code: 'g = "ru"; `#{g}by x.rb`' },
   { rule: "xstring-word", code: 'x = <<~`CMD`\n      #{ENV.fetch("NOPE", "ruby")} x.rb\n    CMD' },
+  // an escape that builds the backslash, the newline or the space the shell then reads (the shell joins r, a backslash and a newline into ruby; white space before a word is skipped)
+  { rule: "shell-quote", code: String.raw`system "sh", "-c", "r\\\nuby x.rb"` },
+  { rule: "shell-quote", code: String.raw`system "sh", "-c", "\"r\\\nuby\" x.rb"` },
+  { rule: "shell-quote", code: String.raw`system "sh", "-c", "r\x5c\nuby x.rb"` },
+  { rule: "shell-quote", code: String.raw`system "sh", "-c", "r\OCT\nuby x.rb"`.replace("OCT", "134") },
+  { rule: "shell-quote", code: String.raw`system "sh", "-c", "r\u005c\nuby x.rb"` },
+  { rule: "shell-quote", code: String.raw`system "sh", "-c", "r\\\x0auby x.rb"` },
+  { rule: "shell-quote", code: String.raw`${BT}r\\\nuby x.rb${BT}` },
+  // a single-quoted string keeps its backslash, and the shell then drops it: ru\by is ruby to a shell, though a double-quoted \b is a backspace
+  { rule: "shell-quote", code: String.raw`system "sh", "-c", 'ru\by x.rb'` },
+  // bash reads \x75 inside $'...' as u; outside it a shell reads \x as x
+  { rule: "shell-quote", code: String.raw`system "bash", "-c", "$'r\\x75by' x.rb"` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}\ #{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}\t#{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}\x20#{g} x.rb${BT}` },
+  { rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}\s#{g} x.rb${BT}` },
+  { rule: "keg-shell", code: String.raw`${BT}#{bin}/x.sh; true${BT}` },
+  { rule: "keg-shell", code: `%x(#{bin}/x.sh && true)` },
+  { rule: "keg-shell", code: String.raw`${BT}#{bin}/x.sh > /dev/null${BT}` },
+  { rule: "keg-shell", code: String.raw`${BT}#{bin}/x.sh $(true)${BT}` },
+  { rule: "keg-shell", code: "x = <<~`CMD`\n      #{bin}/x.sh; true\n    CMD" },
+  // a file, process or URL class as a value: in a multiple assignment, a hash, a list, or handed back by a call
+  { rule: "receiver-local", code: `a, b = File, IO; File.write(${FLAG}, a.read(f).to_s)` },
+  { rule: "receiver-local", code: `h = {a: File}; File.write(${FLAG}, h[:a].read(f).to_s)` },
+  { rule: "receiver-local", code: `File.write(${FLAG}, [File].first.read(f).to_s)` },
+  { rule: "receiver-local", code: `File.write(${FLAG}, File.itself.read(f).to_s)` },
+  { rule: "receiver-local", code: `File.write(${FLAG}, File.dup.read(f).to_s)` },
+  { rule: "receiver-local", code: `File.tap { |k| File.write(${FLAG}, k.read(f).to_s) }` },
+  { rule: "receiver-local", code: `File.write(${FLAG}, File.then { |k| k }.read(f).to_s)` },
+  { rule: "receiver-local", code: `File.write(${FLAG}, File.superclass.read(f).to_s)` },
+  { rule: "receiver-local", code: `File.write(${FLAG}, File.ancestors.first.read(f).to_s)` },
   // super with a block argument that is not a plain symbol
-  { rule: "block-argument", code: `Class.new(Array) { def each_with_object(m); s = ("lo" + "ad").to_sym; super(m, &s); end }.new([Kernel]).each_with_object(f)` },
+  { rule: "block-argument,receiver-local", code: `Class.new(Array) { def each_with_object(m); s = ("lo" + "ad").to_sym; super(m, &s); end }.new([Kernel]).each_with_object(f)` },
   // the five rules of the first reader that the shell-string and file-method rules also hold in the one-string and constant-receiver spellings
   { rule: "computed-name", code: `Object.ancestors.last(2).first.singleton_method("lo" + "ad").call(f)` },
   { rule: "file-method", code: `File.write(${FLAG}, IO.singleton_method(:read).call(f).to_s)` },
@@ -208,6 +240,12 @@ const pins: { rule: string; code: string }[] = [
   { rule: "brew-repository", code: `system "sh", "-c", "sh $(brew${" ".repeat(250)}--repo)/x.sh"` },
   { rule: "brew-repository", code: `system "sh", "-c", "sh $(br$()ew --repo)/x.sh"` },
   { rule: "brew-repository", code: `system "sh", "-c", "sh $(#{HOMEBREW_BREW_FILE} --repo)/x.sh"` },
+];
+// Rows real Ruby does not run, with what the parse says. A shell reads r\x75by outside $'...' as rx75by: the double-quoted spelling with an escaped backslash is released. The parse does not keep which quote
+// a string had, so a single-quoted 'r\x75by' reads as the double-quoted escape and stays held: an over-hold that stays, because a formula has no reason to spell a word with a backslash-x.
+const unrun: { rule: string | null; code: string }[] = [
+  { rule: null, code: String.raw`system "sh", "-c", "r\\x75by x.rb"` },
+  { rule: "shell-quote", code: String.raw`system "sh", "-c", 'r\x75by x.rb'` },
 ];
 describe("the AST holds what real Ruby loads", () => {
   // These spellings (a line that continues with &&, a backslash after a dispatch word) load only in Ruby 3.4+; the host's system Ruby is older.
@@ -263,7 +301,18 @@ describe("the AST holds what real Ruby loads", () => {
     for (const { rule, code } of pins) {
       const r = await astHolds(`class Tool < Formula\n  def x\n    ${code}\n  end\nend\n`, realRuby);
       const rules = "holds" in r ? [...new Set(r.holds.map((h) => h.split(" ")[0]))] : [`why: ${r.why}`];
-      if (rules.length !== 1 || rules[0] !== rule) wrong.push(`${rule}: ${code} -> ${rules.join(",")}`);
+      // A row names its rule, or two when it holds a bare Kernel in a list (a value use that the receiver-local rule also holds).
+      if ([...rules].sort().join(",") !== rule.split(",").sort().join(",")) wrong.push(`${rule}: ${code} -> ${rules.join(",")}`);
+    }
+    expect(wrong).toEqual([]);
+  }, 60_000);
+  test("the rows real Ruby does not run are held as said, and by no other rule", async () => {
+    expect([...(await loadedBy(unrun.map((u) => u.code), "load"))]).toEqual([]);
+    const wrong: string[] = [];
+    for (const { rule, code } of unrun) {
+      const r = await astHolds(`class Tool < Formula\n  def x\n    ${code}\n  end\nend\n`, realRuby);
+      const rules = "holds" in r ? [...new Set(r.holds.map((h) => h.split(" ")[0]))] : [`why: ${r.why}`];
+      if (rules.join(",") !== (rule ?? "")) wrong.push(`${rule}: ${code} -> ${rules.join(",")}`);
     }
     expect(wrong).toEqual([]);
   }, 60_000);
@@ -311,7 +360,8 @@ describe("benign formulas are not held", () => {
     `    require "json"`, `    require "fileutils"`, `    alias_method :old_name, :name`, `    alias old_name name`,  `    desc "send the report"`, `    send_notification`, `    puts "load balancer"`, `    system "bash", "-c", "echo brew"`,
     `    odie "run brew update"`, `    ohai "brew upgrade tool"`, `    system "brew", "--version"`, `    puts "eval"`, `    # require "x"\n    # send(m, f)`, `    x = :to_sym.to_proc`.replace(":to_sym.to_proc", ":to_s"),
     `    system "#{bin}/tool", "x"`, `    system "#{bin}/tool --version"`, `    system "sh", "-c", "echo 'hi'"`, `    system "echo", "it's"`, `    x = \`#{bin}/tool --version\``, `    x = \`uname -m\``, `    x = \`ls #{testpath}\``,
-    `    [1, 2].inject(:+)`, `    [1, 2].inject(1, :*)`, `    super`, `    super(&:to_s)`, `    super(a, b)`, `    patch :DATA`, `    x = tap.user`, `    x = tap.name`, `    puts File.join(a, "b")`, `    File.exist?(f)`, `    x = File::SEPARATOR`, `    system bin/"tool"`, `    system libexec/"bin/tool", "x"`,
+    `    [1, 2].inject(:+)`, `    [1, 2].inject(1, :*)`, `    super`, `    super(&:to_s)`, `    super(a, b)`, `    patch :DATA`, `    x = tap.user`, `    x = tap.name`, `    puts File.join(a, "b")`, `    File.exist?(f)`, `    x = File::SEPARATOR`, `    system bin/"tool"`, `    system libexec/"bin/tool", "x"`, String.raw`    x = ${BT}\ #{bin}/tool --version${BT}`, `    x = %x(#{bin}/tool --version)`, "    x = <<~`CMD`\n      #{bin}/tool --version\n    CMD",
+    `    x = ::File.basename(f)`, String.raw`    system "sh", "-c", "echo r\\x75by"`,
     `    def self.load_all; 1; end`, `    @send = 1`, `    cask_send = 2`, `    keg_only :provided_by_macos`, `    patch :DATA`, `    (var/"log").mkpath`, `    etc.install "tool.conf" => "tool.conf.default"`,
   ];
   test("there are over 50 benign snippets", () => expect(benign.length).toBeGreaterThan(50));
