@@ -768,6 +768,39 @@ describe("the shadow report reads the same run log", () => {
   });
 });
 
+describe("the root-copy tailscale daemon part (OUP-701)", () => {
+  const line = (part: string) => `=== studio summary ===\n  brew: nothing to update; ${part}\n`;
+  const waits = (part: string) => section(digest(line(part)), "Waiting on you");
+  test("intended and on the keg's version: a note, never a pinned-copy line", () => {
+    // Fails on: no digest entry for "root copy": the part is unrecognized.
+    const text = digest(line("root copy 1.80.2 (intended)"));
+    expect(text).toContain("tailscale: the daemon runs from the configured root copy, version 1.80.2");
+    expect(section(text, "Waiting on you")).toBe("Nothing waits on you.");
+    expect(text).not.toContain("unrecognized");
+    expect(text).not.toContain("pinned copy");
+  });
+  test("behind the keg: the root step is due, and it waits on you", () => {
+    expect(waits("root copy 1.78.0 (intended), BEHIND the keg 1.80.2: root step due")).toBe("- tailscale: the daemon runs from the configured root copy, version 1.78.0, behind the keg 1.80.2: root step due");
+    expect(digest(line("root copy 1.78.0 (intended), BEHIND the keg 1.80.2: root step due"))).not.toContain("unrecognized");
+  });
+  test("everything the step says besides a plain intended copy waits on you", () => {
+    // Fails on: a root-copy text without its own entry (unrecognized), or one filed as a note.
+    expect(waits("root copy job system/com.example.tailscaled is not running from /opt/tailscale-root/tailscaled-main")).toBe("- tailscale: the root copy's job system/com.example.tailscaled is not running from /opt/tailscale-root/tailscaled-main; check it");
+    expect(waits("root copy (version not read), not compared with the keg")).toBe("- tailscale: the root copy's version was not read, so it was not compared with the keg; check it");
+    expect(waits("root copy 1.80.2, keg version not read, not compared")).toBe("- tailscale: the root copy runs 1.80.2; the keg's version was not read, so they were not compared");
+    expect(waits("root copy 1.99.0, NEWER than the keg 1.80.2")).toBe("- tailscale: the root copy runs 1.99.0, newer than the keg 1.80.2 in use (after a keg rollback?); check it");
+    // A revision of the same release cannot be acted on: a note, never a lasting item.
+    expect(waits("root copy 1.80.2 (intended), keg revision _1 not compared")).toBe("Nothing waits on you.");
+    expect(digest(line("root copy 1.80.2 (intended), keg revision _1 not compared"))).toContain("whether the root step is due is not known");
+  });
+  test("a tailscale check left open when the root copy was set up waits on you, with what to do", () => {
+    // Fails on: the open-check note filed under Notes (the digest's RC_BAD does not match it).
+    const text = "tailscale: a check of 1.80.2 from before the root copy is open: it is kept as it is, nothing is restarted, verified, uninstalled or recorded for it";
+    expect(waits(`release check: ${text}`)).toBe("- tailscale: a check of 1.80.2 from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)");
+    expect(digest(line(`release check: ${text}`))).not.toContain("unrecognized");
+  });
+});
+
 describe("the pinned tailscale daemon part", () => {
   const line = (part: string) => `=== studio summary ===\n  brew: upgraded: tailscale; ${part}\n`;
   test("a pin behind the keg waits on you, named with both versions", () => {

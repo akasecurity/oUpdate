@@ -55,6 +55,8 @@ import { heldFromPinned } from "./pins.ts";
 import { preflight } from "./preflight.ts";
 import { makeRunRecord } from "./run-record.ts";
 import { PINNED_READ_TIMEOUT_MS, pinnedDaemonNote } from "./pinned-daemon.ts";
+import { TAILSCALE } from "./tailscale-verify.ts";
+import { leavesTailscaleAlone } from "./tailscale-root-copy.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { firewallAllow } from "./firewall.ts";
 import { hostname } from "node:os";
@@ -394,7 +396,9 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const seedStopOff = dryRun ? undefined : onStop(async () => keepHelpers());
   /** Formulae whose pending record is unreadable: held from upgrades, their kegs kept from cleanup. */
   const rcBroken: string[] = [];
-  for (const p of await loadPending(rcEnv, log, rcBroken, (cfg.releaseChecks ?? []).map((c) => shortName(c.formula)))) rcPending.set(p.formula, p);
+  // A root-copy host leaves tailscale alone (leavesTailscaleAlone): an open tailscale check is set aside untouched, so no step below recovers, restarts, queues, verifies or records for it.
+  const rcOpenLeft = new Map<string, PendingCheck>();
+  for (const p of await loadPending(rcEnv, log, rcBroken, (cfg.releaseChecks ?? []).map((c) => shortName(c.formula)))) (leavesTailscaleAlone(cfg, p.formula) && !p.ended ? rcOpenLeft : rcPending).set(p.formula, p);
   // A run without the sweep lock does not touch the tailscale check at all (no recovery, no write of its record, nothing from the stale-keg step): it is left out of
   // this run's pending set, and the cleanup protection below is all it does.
   if (sweepLock.held === false) for (const k of [...rcPending.keys()]) if (findCheck(cfg.releaseChecks, k)?.builtin) rcPending.delete(k);
@@ -516,7 +520,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const record = makeRunRecord({ fs, stateDir: cfg.stateDir, host, now, stamp, dryRun, log });
   const rt: RunCtx = {
     opts, cfg, fs, exec, dryRun, now, host, r, tb, log, stamp, b, brewHeld, brewHeldBase, record, x, notify, step, tbEnv, tbOpts, brewFailed, quarantined, installEnv,
-    rcEnv, rcPending, rcBroken, rcThisRun, rcUnchecked, rcJobs, rcRemovedJobs, rcReadFailed, mergeOwners, rcStopOff, stoppingNow, afterOwed, oweAfter, expectedKeg, retiredFor, gatedOutdated, sweepGated, sweepLock,
+    rcEnv, rcPending, rcOpenLeft, rcBroken, rcThisRun, rcUnchecked, rcJobs, rcRemovedJobs, rcReadFailed, mergeOwners, rcStopOff, stoppingNow, afterOwed, oweAfter, expectedKeg, retiredFor, gatedOutdated, sweepGated, sweepLock,
     fresh: makeFreshCollector(), ownerLock, brewMarker, clock, restartOpts, waiterEnv, kegEnv, ownerHanded, helperRunning, helperWithheld, track, recoverTo, releaseRacks, npmFailed, st,
   };
 
@@ -640,12 +644,13 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   await step("brew", "release checks", () => releaseChecksSection(rt));
   // The keg moved, but the daemon launchd runs may be a pinned copy outside it: report it, never touch it (pinned-daemon.ts).
   await step("brew", "pinned daemon", async () => {
-    const pkg = b.upgraded.find((n) => n.split("/").at(-1) === "tailscale");
+    // A root-copy host is reported whether or not the keg moved this run (it is held for now, so it never moves here).
+    const pkg = b.upgraded.find((n) => n.split("/").at(-1) === "tailscale") ?? (cfg.tailscaleRootCopy ? "tailscale" : undefined);
     if (!pkg) return;
     // Every read here is soft and short: a hung one is a missing answer, never a failed brew phase.
     const ask: Exec = (argv, opts) => x(argv, { ...opts, soft: true, timeoutMs: PINNED_READ_TIMEOUT_MS });
     const keg = (await brewView(ask, cfg.brew, pkg))?.current;
-    b.pinnedDaemonNote = await pinnedDaemonNote({ ask, exists: fs.exists, ...(fs.realPath ? { realPath: fs.realPath } : {}), home: fs.home, uid: fs.uid }, { brew: cfg.brew, keg });
+    b.pinnedDaemonNote = await pinnedDaemonNote({ ask, exists: fs.exists, ...(fs.realPath ? { realPath: fs.realPath } : {}), home: fs.home, uid: fs.uid, tailscale: TAILSCALE }, { brew: cfg.brew, keg, ...(cfg.tailscaleRootCopy ? { rootCopy: cfg.tailscaleRootCopy } : {}) });
     if (b.pinnedDaemonNote) log.push(`  ${pkg}: ${b.pinnedDaemonNote}`);
   });
   await step("brew", "linkage check", async () => {

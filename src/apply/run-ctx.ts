@@ -403,6 +403,8 @@ export interface RunCtx {
   installEnv: Record<string, string>;
   rcEnv: ReleaseEnv;
   rcPending: Map<string, PendingCheck>;
+  /** The open tailscale checks of a root-copy host (leavesTailscaleAlone): set aside at load, never in rcPending, so nothing recovers, restarts, verifies or records for them. */
+  rcOpenLeft: Map<string, PendingCheck>;
   rcBroken: string[];
   rcThisRun: Set<string>;
   /** Gated formulae upgraded this run with no check (every owner unloaded on purpose, ownerUnloaded: upgrade), with those owners; never restarted. */

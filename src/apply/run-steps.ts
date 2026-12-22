@@ -27,6 +27,7 @@ import { findCheck, loadPending, ownerPendingOf, pendingText, savePending } from
 import { handoff } from "./waiter.ts";
 import { assembleBrew } from "./run-brew.ts";
 import { PhaseTimeout, last, uniq, type ApplyResult, type RunCtx } from "./run-ctx.ts";
+import { leavesTailscaleAlone } from "./tailscale-root-copy.ts";
 
 /** The failed token of a compose failed-check state that could not be read or written; a service token is compose:<name>. */
 const STATE_TOKEN = "compose-state";
@@ -157,6 +158,8 @@ export async function staleKegStep(rt: RunCtx): Promise<void> {
     // The sweep lock guards tailscale's records: a record of it whose check the config dropped is another run's to decide when this run does not hold the lock (a run with no lock listed for it never has it).
     protectedRacks: new Set([...rt.st.rcLatched.keys()].map((f) => rcPending.get(f)?.rack).filter((r): r is string => !!r)),
     lockedPkgs: new Set([...(rt.sweepLock.held === false ? cfg.riskyKeepPrevious.map(last) : []), ...(rt.sweepLock.held !== true ? [...rcPending.values()].filter((p) => !findCheck(cfg.releaseChecks, p.formula) && p.rack && basename(p.rack) === "tailscale" && aheadOf(p)).map((p) => basename(p.rack)) : [])]),
+    // A root-copy host leaves tailscale alone (leavesTailscaleAlone): a process on a keg of it is reported, never restarted or queued.
+    leftAlonePkgs: new Set(leavesTailscaleAlone(cfg, "tailscale") ? ["tailscale"] : []),
     trackStuck: (still) => track("stale-keg", still) ?? [],
     log,
   });

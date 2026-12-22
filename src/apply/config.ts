@@ -2,14 +2,15 @@
 // the "apply" object of oupdate's config file. Paths must be absolute. An unknown key or a wrong
 // type is an error, so a typo never silently turns a guard off.
 
-import { isAbsolute, join, posix } from "node:path";
+import { basename, isAbsolute, join, posix } from "node:path";
 import { expandEnv } from "../env.ts";
 import type { Caps } from "./chunked.ts";
 import type { DeferredService } from "./waiter.ts";
 import type { LabelRestart } from "./kegs.ts";
 import type { AppBundle } from "./appbundle.ts";
 import { DEFAULT_COOLDOWN_DAYS, DEFAULT_MAX_BYTES, type ReleaseBinary } from "./releasebin.ts";
-import { RESTART_ARGV_MAX, type StaleOwner } from "./owner-waiter.ts";
+import { RESTART_ARGV_MAX, matchOwner, type StaleOwner } from "./owner-waiter.ts";
+import { TAILSCALE_LABELS } from "./restart-gate.ts";
 import { DEFAULT_CANARY_ORDER, DEFAULT_RISKY_KEEP_PREVIOUS, verifyPeers } from "./tailscale-sweep.ts";
 import { DEFAULT_STALE_IMAGE_DAYS, type ContainersConfig } from "./containers.ts";
 import { DEFAULT_CHECK_TIMEOUT_MS, IMAGE_DIGEST, SERVICE_NAME, type ServiceCheck, type ServiceConfig } from "./compose-local.ts";
@@ -246,6 +247,11 @@ export interface ApplyConfig {
   tailscaleVerify?: string[];
   /** argv run before tailscale is upgraded (and its daemon restarted) on this host's turn: exit 0 = not busy, go on; anything else, a timeout or a check that cannot run = held this run, asked again next run. Absent: no check. */
   tailscaleBusyCheck?: string[];
+  /**
+   * The Tailscale daemon runs from a root-owned copy under its own launchd label (not from the Homebrew folder, which the agent user can write). `label` is that job, `program` the copy
+   * it runs, `result` the root step's public result file. A host with it holds every tailscale upgrade for now (tailscale-root-copy.ts).
+   */
+  tailscaleRootCopy?: { label: string; program: string; result?: string };
   /** Per command; a command past it is killed and its phase marked failed. */
   timeoutMs: number;
   /**
@@ -288,7 +294,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "bun", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "runningApps", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "npmNewDependencyDays", "freshness", "claudePlugins", "models", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "osUpdate", "caps",
+  "caskExclude", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "runningApps", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "tailscaleRootCopy", "containers", "npmNewDependencyDays", "freshness", "claudePlugins", "models", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "osUpdate", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
 
@@ -665,6 +671,63 @@ function absArgv(a: Obj, k: string, where: string): string[] | undefined {
 
 const HOST_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
+const ROOT_COPY_LABEL = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,120}$/;
+/** A path in its plain absolute form: no `..`, no `.` segment, no doubled or trailing slash. */
+const plainAbsolute = (p: string) => isAbsolute(p) && posix.normalize(p) === p && !p.endsWith("/");
+
+/**
+ * `tailscaleRootCopy`: the daemon runs from a root-owned copy under its own label. Refused at load: a relative or not plain path; a `program` inside the Homebrew prefix (the agent user
+ * can write there); a `label` that is one of the three known Tailscale labels; tailscale not in riskyKeepPrevious; tailscale in restartHelper.packages or .detached, or a staleOwners entry or
+ * a release check's named owner that matches the label, a staleOwners command that runs the program, a labelRestart entry for the label other than "skip", a deferred service that
+ * matches the program or label, or a runningApps launchd stop or start of the label (each would restart the daemon outside the root step).
+ */
+function tailscaleRootCopy(
+  a: Obj,
+  w: string,
+  c: { brew: string; risky: string[]; restartHelper: RestartHelper | undefined; staleOwners: StaleOwner[] | undefined; labelRestart: LabelRestart | undefined; deferred: DeferredService[]; apps: RunningApp[]; checks: ReleaseCheck[] | undefined },
+): { label: string; program: string; result?: string } | undefined {
+  const v = a.tailscaleRootCopy;
+  if (v === undefined) return undefined;
+  const rw = `${w}.tailscaleRootCopy`;
+  if (!isObj(v)) throw new Error(`${rw} must be an object`);
+  for (const k of Object.keys(v)) if (!["label", "program", "result"].includes(k)) throw new Error(`${rw}: unknown key ${k}`);
+  const label = str(v, "label", rw);
+  if (label === undefined) throw new Error(`${rw}.label is required`);
+  if (!ROOT_COPY_LABEL.test(label)) throw new Error(`${rw}.label must be a launchd label of letters, digits and . _ + - (no spaces or slashes)`);
+  const program = str(v, "program", rw);
+  if (program === undefined) throw new Error(`${rw}.program is required`);
+  const result = str(v, "result", rw);
+  for (const [k, p] of [["program", program], ["result", result]] as const) {
+    if (p === undefined) continue;
+    if (!isAbsolute(p)) throw new Error(`${rw}.${k} must be an absolute path`);
+    if (!plainAbsolute(p)) throw new Error(`${rw}.${k} must be a plain absolute path (no .., no . segment, no doubled or trailing slash)`);
+  }
+  // The Homebrew prefix: two folders above brew when it is an absolute path, and the Apple-silicon default whatever brew is.
+  const prefixes = new Set(["/opt/homebrew"]);
+  if (isAbsolute(c.brew)) prefixes.add(posix.dirname(posix.dirname(c.brew)));
+  for (const prefix of prefixes) {
+    if (prefix !== "/" && (program === prefix || program.startsWith(`${prefix}/`))) throw new Error(`${rw}.program ${program} is inside the Homebrew prefix ${prefix}, which the agent user can write: the root copy must live outside it`);
+  }
+  if (TAILSCALE_LABELS.includes(label)) throw new Error(`${rw}.label ${label} is one of the known Tailscale labels (${TAILSCALE_LABELS.join(", ")}): a root copy runs under its own label`);
+  if (!c.risky.some((q) => q.split("/").at(-1) === "tailscale")) throw new Error(`${rw} is set but tailscale is not in riskyKeepPrevious: the root copy is upgraded only by the tailscale sweep`);
+  const packages = [...(c.restartHelper?.packages ?? []), ...(c.restartHelper?.detached ?? [])];
+  if (packages.some((q) => q.split("/").at(-1) === "tailscale")) throw new Error(`${w}.restartHelper lists tailscale, which would restart the daemon outside the root step that ${rw} replaces`);
+  const entry = c.staleOwners?.findIndex((o) => matchOwner([o], label) !== undefined) ?? -1;
+  if (entry >= 0) throw new Error(`${w}.staleOwners[${entry}] matches ${label}, which would restart the daemon outside the root step that ${rw} replaces`);
+  // A command entry starts with the executable's whole absolute path (a literal, config.ts staleOwner), so its first word is compared with the program whatever arguments follow.
+  const cmd = c.staleOwners?.findIndex((o) => o.command !== undefined && o.command.trim().split(/\s+/)[0] === program) ?? -1;
+  if (cmd >= 0) throw new Error(`${w}.staleOwners[${cmd}] has a command that runs ${program}, which would restart the daemon outside the root step that ${rw} replaces`);
+  // "skip" is the safe value: the label is never restarted here.
+  if (c.labelRestart && Object.hasOwn(c.labelRestart, label) && c.labelRestart[label] !== "skip") throw new Error(`${w}.labelRestart has an entry for ${label} other than "skip", which would restart the daemon outside the root step that ${rw} replaces`);
+  const svc = c.deferred.find((d) => d.name !== "" && (basename(program).includes(d.name) || label.includes(d.name)));
+  if (svc) throw new Error(`${w}.deferred service ${svc.name} would match the root copy (${basename(program)}, ${label}), which the deferred waiter would restart outside the root step that ${rw} replaces`);
+  const app = c.apps.findIndex((r) => [r.stop, r.start].some((h) => h !== undefined && !Array.isArray(h) && "launchd" in h && h.launchd.includes(label)));
+  if (app >= 0) throw new Error(`${w}.runningApps[${app}] stops or starts ${label} through launchd, which would restart the daemon outside the root step that ${rw} replaces`);
+  const named = c.checks?.find((q) => q.owners?.includes(label));
+  if (named) throw new Error(`${w}.releaseChecks (${named.formula}).owners names ${label}, which would restart the daemon outside the root step that ${rw} replaces`);
+  return { label, program, ...(result !== undefined ? { result } : {}) };
+}
+
 /**
  * The keys of the Tailscale sweep, and the release checks of the risky packages: each package of riskyKeepPrevious has a releaseChecks entry (tailscale gets the
  * built-in one: tailscale-verify.ts, run with the host, the state dir and the next two hosts of the order). Any other risky package must bring its own.
@@ -952,7 +1015,10 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
   const host = str(a, "host", w) ?? fallbackHost;
   const releaseChecks = a.releaseChecks !== undefined ? (a.releaseChecks as unknown[]).map((v, i) => releaseCheck(v, i, seenChecks)) : undefined;
   const sweep = tailscaleKeys(a, w, host, stateDir, releaseChecks);
+  const staleOwners = a.staleOwners !== undefined ? (a.staleOwners as unknown[]).map(staleOwner) : undefined;
   const deferred = ((a.deferred as unknown[] | undefined) ?? []).map(service);
+  const apps = runningApps(a, w, inPlaceCasks(a, w));
+  const rootCopy = tailscaleRootCopy(a, w, { brew: str(a, "brew", w) ?? DEFAULTS.brew, risky: sweep.risky, restartHelper, staleOwners, labelRestart, deferred, apps, checks: releaseChecks });
   // A deferred service is handed to its own waiter, which the busy check never reaches: one that would match tailscaled (by name, or inside its process name) is refused.
   const tsDeferred = sweep.busy ? deferred.find((d) => d.name !== "" && "tailscaled".includes(d.name)) : undefined;
   if (tsDeferred) throw new Error(`${w}.deferred service ${tsDeferred.name} would match tailscaled, whose restarts tailscaleBusyCheck gates: the deferred waiter never asks it`);
@@ -979,7 +1045,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     }),
     caskExclude: list(a, "caskExclude", w) ?? [],
     inPlaceCasks: inPlaceCasks(a, w),
-    runningApps: runningApps(a, w, inPlaceCasks(a, w)),
+    runningApps: apps,
     heldByDesign: list(a, "heldByDesign", w) ?? [],
     stuckAfter: posInt(a, "stuckAfter", w) ?? DEFAULTS.stuckAfter,
     sensitive: list(a, "sensitive", w) ?? DEFAULTS.sensitive,
@@ -995,7 +1061,8 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     ...(extensions ? { extensions } : {}),
     ...(cruftBackupPrefixes ? { cruftBackupPrefixes } : {}),
     ...(jobRunners ? { jobRunners } : {}),
-    ...(a.staleOwners !== undefined ? { staleOwners: (a.staleOwners as unknown[]).map(staleOwner) } : {}),
+    ...(staleOwners ? { staleOwners } : {}),
+    ...(rootCopy ? { tailscaleRootCopy: rootCopy } : {}),
     appBundles: ((a.appBundles as unknown[] | undefined) ?? []).map(appBundle),
     releaseBinaries,
     notify: list(a, "notify", w),

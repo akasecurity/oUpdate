@@ -1,0 +1,199 @@
+// A Tailscale daemon that runs from a root-owned copy under its own label (OUP-701): the config keys, the pre-check that reads the host (owner, mode, links, ACL), the report, and the hold.
+// Everything is read through an injected ask/exists, so no test needs root.
+import { describe, expect, test } from "bun:test";
+import { parseApplyConfig } from "../../src/apply/config.ts";
+import { pinnedDaemonNote } from "../../src/apply/pinned-daemon.ts";
+import { pathChain, rootCopyNotReady, type RootCopyEnv } from "../../src/apply/tailscale-root-copy.ts";
+
+const LABEL = "com.example.tailscaled";
+const PROGRAM = "/usr/local/libexec/tailscaled-main";
+const RC = { label: LABEL, program: PROGRAM };
+const cfg = (apply: Record<string, unknown>) => JSON.stringify({ apply: { stateDir: "/state.test", host: "host-a", ...apply } });
+const parse = (apply: Record<string, unknown>) => parseApplyConfig(cfg(apply), "host-a");
+const bad = (apply: Record<string, unknown>) => () => parse(apply);
+
+describe("config: tailscaleRootCopy", () => {
+  test("label and program are enough; result is kept; without the key nothing is added", () => {
+    expect(parse({}).tailscaleRootCopy).toBeUndefined();
+    expect(parse({ tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
+    expect(parse({ tailscaleRootCopy: { ...RC, result: "/var/log/root-step.result" } }).tailscaleRootCopy).toEqual({ ...RC, result: "/var/log/root-step.result" });
+  });
+  test("every config error names its key", () => {
+    expect(bad({ tailscaleRootCopy: "x" })).toThrow("apply.tailscaleRootCopy must be an object");
+    expect(bad({ tailscaleRootCopy: { program: PROGRAM } })).toThrow("apply.tailscaleRootCopy.label is required");
+    expect(bad({ tailscaleRootCopy: { label: LABEL } })).toThrow("apply.tailscaleRootCopy.program is required");
+    expect(bad({ tailscaleRootCopy: { label: "a b", program: PROGRAM } })).toThrow("apply.tailscaleRootCopy.label must be a launchd label");
+    expect(bad({ tailscaleRootCopy: { label: LABEL, program: "libexec/tailscaled" } })).toThrow("apply.tailscaleRootCopy.program must be an absolute path");
+    expect(bad({ tailscaleRootCopy: { ...RC, result: "var/log/x" } })).toThrow("apply.tailscaleRootCopy.result must be an absolute path");
+    expect(bad({ tailscaleRootCopy: { ...RC, program: "/usr/local/libexec/../bin/tailscaled" } })).toThrow("apply.tailscaleRootCopy.program must be a plain absolute path");
+    expect(bad({ tailscaleRootCopy: { ...RC, result: "/var/log//x" } })).toThrow("apply.tailscaleRootCopy.result must be a plain absolute path");
+  });
+  test("`request` is not a key yet", () => {
+    expect(bad({ tailscaleRootCopy: { ...RC, request: ["/opt/ask.test/request"] } })).toThrow("apply.tailscaleRootCopy: unknown key request");
+  });
+  test("a program inside the Homebrew prefix is refused (the default prefix, and the one two folders above an absolute brew)", () => {
+    expect(bad({ tailscaleRootCopy: { ...RC, program: "/opt/homebrew/bin/tailscaled" } })).toThrow("apply.tailscaleRootCopy.program /opt/homebrew/bin/tailscaled is inside the Homebrew prefix /opt/homebrew");
+    expect(bad({ brew: "/srv/brew/bin/brew", tailscaleRootCopy: { ...RC, program: "/srv/brew/libexec/tailscaled" } })).toThrow("inside the Homebrew prefix /srv/brew");
+    expect(parse({ brew: "/srv/brew/bin/brew", tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
+  });
+  test("the label cannot be one of the three known labels", () => {
+    for (const label of ["sh.brew.tailscale", "homebrew.mxcl.tailscale", "com.tailscale.tailscaled"]) {
+      expect(bad({ tailscaleRootCopy: { ...RC, label } })).toThrow(`apply.tailscaleRootCopy.label ${label} is one of the known Tailscale labels`);
+    }
+  });
+  test("tailscale must be risky; the restart helper, a staleOwners entry and a named owner may not restart the daemon", () => {
+    expect(bad({ riskyKeepPrevious: [], tailscaleRootCopy: RC })).toThrow("apply.tailscaleRootCopy is set but tailscale is not in riskyKeepPrevious");
+    expect(bad({ restartHelper: { path: "/usr/local/sbin/helper.test", packages: ["tailscale"] }, tailscaleRootCopy: RC })).toThrow("apply.restartHelper lists tailscale");
+    expect(bad({ restartHelper: { path: "/usr/local/sbin/helper.test", packages: ["x"], detached: ["homebrew/core/tailscale"] }, tailscaleRootCopy: RC })).toThrow("apply.restartHelper lists tailscale");
+    expect(bad({ staleOwners: [{ match: "com.example.*" }], tailscaleRootCopy: RC })).toThrow(`apply.staleOwners[0] matches ${LABEL}`);
+    expect(parse({ staleOwners: [{ match: "org.example.other" }], tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
+    // The other two ways to restart it (OUP-701): a staleOwners entry by command, and a labelRestart entry for the label.
+    expect(bad({ staleOwners: [{ command: `${PROGRAM} *`, restart: ["/opt/restart.test/go"] }], tailscaleRootCopy: RC })).toThrow(`apply.staleOwners[0] has a command that runs ${PROGRAM}`);
+    expect(bad({ staleOwners: [{ command: `${PROGRAM} --state=*`, restart: ["/opt/restart.test/go"] }], tailscaleRootCopy: RC })).toThrow(`apply.staleOwners[0] has a command that runs ${PROGRAM}`);
+    expect(parse({ staleOwners: [{ command: "/opt/other/x *", restart: ["/opt/restart.test/go"] }], tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
+    expect(bad({ labelRestart: { [LABEL]: "kickstart" }, tailscaleRootCopy: RC })).toThrow(`apply.labelRestart has an entry for ${LABEL} other than "skip"`);
+    expect(bad({ labelRestart: { [LABEL]: ["/opt/restart.test/go"] }, tailscaleRootCopy: RC })).toThrow(`other than "skip"`);
+    expect(parse({ labelRestart: { [LABEL]: "skip" }, tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
+    // A deferred service that matches the program's name or the label, and a launchd stop or start of the label.
+    expect(bad({ deferred: [{ name: "tailscaled-main", waiter: "/opt/w.test/w", holdFile: "/opt/w.test/hold", quarantineFile: "/opt/w.test/q", outcomeFile: "/opt/w.test/o", restartLog: "/opt/w.test/l" }], tailscaleRootCopy: RC })).toThrow("apply.deferred service tailscaled-main would match the root copy");
+    expect(bad({ runningApps: [{ cask: "example", policy: "restart", stop: { launchd: LABEL }, start: { launchd: LABEL, bootstrap: "/Library/LaunchDaemons/x.plist" } }], tailscaleRootCopy: RC })).toThrow(`apply.runningApps[0] stops or starts ${LABEL} through launchd`);
+    expect(parse({ labelRestart: { "org.example.other": "skip" }, tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
+    expect(bad({ riskyKeepPrevious: ["tailscale", "gadget"], releaseChecks: [{ formula: "gadget", command: ["/opt/gate.test/check"], owners: [LABEL] }], tailscaleRootCopy: RC })).toThrow(`names ${LABEL}`);
+  });
+});
+
+/** A host as the checks see it: the files that exist, what stat and ls say of each path, the launchd job, the daemon's version. */
+interface Meta { uid?: number; gid?: number; mode?: string; kind?: string; acl?: boolean; unreadable?: boolean; noAcl?: boolean; lsOut?: string }
+function host(o: { plists?: string[]; agentPlists?: string[]; job?: { rc?: number; running?: boolean; program?: string }; meta?: Record<string, Meta>; version?: string | null; statusRc?: number } = {}) {
+  const asked: string[] = [];
+  const plists = new Set([...(o.plists ?? [`/Library/LaunchDaemons/${LABEL}.plist`]), ...(o.agentPlists ?? []).map((l) => `/home.test/Library/LaunchAgents/${l}.plist`)]);
+  const env: RootCopyEnv = {
+    exists: async (p) => plists.has(p),
+    home: "/home.test",
+    uid: 501,
+    tailscale: "tailscale",
+    ask: async (argv) => {
+      const line = argv.join(" ");
+      asked.push(line);
+      if (line === `launchctl print system/${LABEL}`) {
+        const j = o.job ?? {};
+        return j.rc ? { rc: j.rc, out: "" } : { rc: 0, out: `\t${j.running === false ? "state = not running" : "state = running"}\n\tprogram = ${j.program ?? PROGRAM}\n\tpid = 90\n` };
+      }
+      const stat = /^\/usr\/bin\/stat -f %u:%g:%Lp:%HT (\S+)$/.exec(line);
+      if (stat) {
+        const path = stat[1]!;
+        const m = o.meta?.[path] ?? {};
+        if (m.unreadable) return { rc: 1, out: "" };
+        const isFile = path === PROGRAM;
+        return { rc: 0, out: `${m.uid ?? 0}:${m.gid ?? 0}:${m.mode ?? (isFile ? "755" : "755")}:${m.kind ?? (isFile ? "Regular File" : "Directory")}\n` };
+      }
+      const ls = /^\/bin\/ls -lde (\S+)$/.exec(line);
+      if (ls) {
+        const m = o.meta?.[ls[1]!] ?? {};
+        if (m.noAcl) return { rc: 1, out: "" };
+        if (m.lsOut !== undefined) return { rc: 0, out: m.lsOut };
+        return { rc: 0, out: `${ls[1] === PROGRAM ? "-" : "d"}rwxr-xr-x${m.acl ? "+" : " "} 1 root wheel 100 Jan 1 00:00 ${ls[1]}\n` };
+      }
+      if (line === "tailscale status --json") {
+        if (o.statusRc) return { rc: o.statusRc, out: "" };
+        return { rc: 0, out: o.version === null ? "not json" : JSON.stringify({ Version: o.version ?? "1.80.2-tabc" }) };
+      }
+      return { rc: 127, out: "" };
+    },
+  };
+  return { env, asked };
+}
+const notReady = (o: Parameters<typeof host>[0] = {}, current: string | undefined = "1.80.2") => rootCopyNotReady(host(o).env, RC, current);
+
+describe("the pre-check of a root-copy host", () => {
+  test("everything right and the daemon on the keg's version: no reason", async () => {
+    expect(await notReady()).toBe("");
+    expect(pathChain(PROGRAM)).toEqual([PROGRAM, "/usr/local/libexec", "/usr/local", "/usr", "/"]);
+  });
+  test("the label's plist: missing, or a user agent instead of a system daemon", async () => {
+    expect(await notReady({ plists: [] })).toBe(`no plist for the root copy's label ${LABEL} in /Library/LaunchDaemons`);
+    expect(await notReady({ plists: [], agentPlists: [LABEL] })).toContain("a user LaunchAgent, not a system daemon");
+  });
+  test("the job must run, and from `program`", async () => {
+    expect(await notReady({ job: { running: false } })).toBe(`system/${LABEL} is not running`);
+    expect(await notReady({ job: { rc: 113 } })).toBe(`system/${LABEL} is not running`);
+    expect(await notReady({ job: { program: "/opt/homebrew/opt/tailscale/bin/tailscaled" } })).toBe(`system/${LABEL} runs /opt/homebrew/opt/tailscale/bin/tailscaled, not the root copy ${PROGRAM}`);
+  });
+  test("a plist of any known label beside it holds, naming every one found (both daemons would load at boot)", async () => {
+    expect(await notReady({ plists: [`/Library/LaunchDaemons/${LABEL}.plist`, "/Library/LaunchDaemons/com.tailscale.tailscaled.plist"], agentPlists: ["sh.brew.tailscale"] })).toBe(
+      "a plist of a known Tailscale label exists beside the root copy (sh.brew.tailscale, com.tailscale.tailscaled): both daemons would load at boot",
+    );
+  });
+  test("program and every folder above it: an owner that is not root, a group or other write bit, a link, an ACL, a wrong kind", async () => {
+    expect(await notReady({ meta: { [PROGRAM]: { uid: 501 } } })).toBe(`the root copy is not safe: ${PROGRAM} is not owned by root (owner 501)`);
+    expect(await notReady({ meta: { "/usr/local/libexec": { mode: "775" } } })).toBe("the root copy is not safe: /usr/local/libexec is writable by group or others (mode 775)");
+    expect(await notReady({ meta: { "/usr/local": { mode: "757" } } })).toBe("the root copy is not safe: /usr/local is writable by group or others (mode 757)");
+    expect(await notReady({ meta: { "/usr": { uid: 501 } } })).toBe("the root copy is not safe: /usr is not owned by root (owner 501)");
+    expect(await notReady({ meta: { "/usr/local/libexec": { kind: "Symbolic Link" } } })).toBe("the root copy is not safe: /usr/local/libexec is a link");
+    expect(await notReady({ meta: { [PROGRAM]: { kind: "Symbolic Link" } } })).toBe(`the root copy is not safe: ${PROGRAM} is a link`);
+    expect(await notReady({ meta: { [PROGRAM]: { kind: "Directory" } } })).toBe(`the root copy is not safe: ${PROGRAM} is not a regular file`);
+    expect(await notReady({ meta: { "/usr/local": { kind: "Regular File" } } })).toBe("the root copy is not safe: /usr/local is not a directory");
+    expect(await notReady({ meta: { "/usr/local/libexec": { acl: true } } })).toBe("the root copy is not safe: /usr/local/libexec has an ACL");
+    expect(await notReady({ meta: { [PROGRAM]: { mode: "7777" } } })).toContain("is writable by group or others");
+  });
+  test("the ACL is decided by the lines ls prints, not by the character after the mode (an extended attribute prints @, the ACL entries come on the next lines)", async () => {
+    // Fails on: reading only the first line's "+" (an agent-writable folder with an attribute and an ACL passed as root-owned).
+    const dir = "/usr/local/libexec";
+    const first = (c: string) => `drwxr-xr-x${c} 5 root wheel 160 Jan  1 00:00 ${dir}\n`;
+    const entry = " 0: group:everyone allow write,delete_child\n";
+    const check = (lsOut: string) => notReady({ meta: { [dir]: { lsOut } } });
+    expect(await check(first("@") + entry)).toBe(`the root copy is not safe: ${dir} has an ACL`);
+    expect(await check(first("+") + entry)).toBe(`the root copy is not safe: ${dir} has an ACL`);
+    expect(await check(first("@"))).toBe("");
+    expect(await check(first(" "))).toBe("");
+    expect(await check(first("+"))).toBe(`the root copy is not safe: ${dir} has an ACL`);
+    expect(await check(first("%"))).toBe(`the root copy is not safe: ${dir}: its ACL could not be read`);
+    expect(await check("not a listing\n")).toBe(`the root copy is not safe: ${dir}: its ACL could not be read`);
+  });
+  test("an owner, mode or ACL that cannot be read is a hold, never a pass", async () => {
+    expect(await notReady({ meta: { "/usr": { unreadable: true } } })).toBe("the root copy is not safe: /usr: its owner and mode could not be read");
+    expect(await notReady({ meta: { [PROGRAM]: { noAcl: true } } })).toBe(`the root copy is not safe: ${PROGRAM}: its ACL could not be read`);
+    expect(await notReady({ meta: { "/": { mode: "zz7" } } })).toContain("could not be read");
+  });
+  test("the version: older than the keg says the root step is due; unreadable, newer or an unreadable keg hold", async () => {
+    expect(await notReady({ version: "1.78.0-tabc" })).toBe("root copy is on 1.78.0, the keg is on 1.80.2: the root step is due");
+    expect(await notReady({ version: "1.99.0" })).toBe("the root copy runs 1.99.0, not the 1.80.2 in use");
+    expect(await notReady({ version: null })).toBe("the root copy's version could not be read");
+    expect(await notReady({ statusRc: 1 })).toBe("tailscale status exited 1, the root copy's version could not be read");
+    expect(await rootCopyNotReady(host().env, RC, undefined)).toBe("the keg's version in use could not be read");
+    // A revision of the keg (1.80.2_1) is the same release but a new bottle the daemon's version never shows: said, never "equal".
+    expect(await rootCopyNotReady(host().env, RC, "1.80.2_1")).toBe("the root copy is on 1.80.2, the same release as the keg 1.80.2_1; a revision of the keg is not shown in the daemon's version, so whether the root step is due is not known");
+  });
+  test("it only reads: stat, ls, launchctl print and tailscale status", async () => {
+    const h = host();
+    await rootCopyNotReady(h.env, RC, "1.80.2");
+    expect(h.asked.every((l) => /^(\/usr\/bin\/stat |\/bin\/ls -lde |launchctl print |tailscale status --json)/.test(l))).toBe(true);
+  });
+});
+
+describe("the report: a root copy is intended, never a stale pin", () => {
+  const ask = (version: string | null, program = PROGRAM) => async (argv: string[]) => {
+    const line = argv.join(" ");
+    if (line === `launchctl print system/${LABEL}`) return { rc: 0, out: `\tstate = running\n\tprogram = ${program}\n` };
+    if (line === "tailscale status --json") return { rc: 0, out: version === null ? "x" : JSON.stringify({ Version: version }) };
+    return { rc: 1, out: "" };
+  };
+  const note = (version: string | null, keg: string | undefined, program?: string) =>
+    pinnedDaemonNote({ ask: ask(version, program), exists: async () => false, home: "/home.test", uid: 501, tailscale: "tailscale" }, { brew: "brew", keg, rootCopy: RC });
+  test("on the keg's version: intended; behind it: intended and the root step is due", async () => {
+    expect(await note("1.80.2-tabc", "1.80.2")).toBe("root copy 1.80.2 (intended)");
+    expect(await note("1.78.0-tabc", "1.80.2")).toBe("root copy 1.78.0 (intended), BEHIND the keg 1.80.2: root step due");
+    expect(await note("1.80.2-tabc", "1.80.2_1")).toBe("root copy 1.80.2 (intended), keg revision _1 not compared");
+  });
+  test("never intended and never 'keg moved' when the job is not the copy, the version was not read or compared, or the daemon is newer than the keg", async () => {
+    // Fails on: falling back to the pinned reading ("keg moved, daemon on pinned copy") or saying "(intended)" for any of these.
+    const down = (extra: string) => pinnedDaemonNote({ ask: async (a: string[]) => (a.join(" ") === `launchctl print system/${LABEL}` ? { rc: 0, out: extra } : { rc: 1, out: "" }), exists: async () => false, home: "/home.test", uid: 501, tailscale: "tailscale" }, { brew: "brew", keg: "1.80.2", rootCopy: RC });
+    expect(await note("1.80.2", "1.80.2", "/somewhere/else/tailscaled")).toBe(`root copy job system/${LABEL} is not running from ${PROGRAM}`);
+    expect(await down("")).toBe(`root copy job system/${LABEL} is not running from ${PROGRAM}`);
+    expect(await down(`\tstate = not running\n\tprogram = ${PROGRAM}\n`)).toBe(`root copy job system/${LABEL} is not running from ${PROGRAM}`);
+    expect(await note(null, "1.80.2")).toBe("root copy (version not read), not compared with the keg");
+    expect(await note("1.80.2", undefined)).toBe("root copy 1.80.2, keg version not read, not compared");
+    expect(await note("1.80.2", "HEAD-abc")).toBe("root copy 1.80.2, keg version not read, not compared");
+    expect(await note("1.99.0", "1.80.2")).toBe("root copy 1.99.0, NEWER than the keg 1.80.2");
+  });
+});
