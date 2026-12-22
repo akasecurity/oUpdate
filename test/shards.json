@@ -14,6 +14,7 @@
   "test/apply/containers.test.ts",
   "test/apply/extension-pin.test.ts",
   "test/apply/extension-spec.test.ts",
+  "test/apply/model-notices.test.ts",
   "test/apply/tree-limits.test.ts",
   "test/apply/formula.test.ts",
   "test/apply/freshness.test.ts",

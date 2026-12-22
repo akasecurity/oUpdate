@@ -474,6 +474,21 @@ The Gatekeeper one-offs exit 1 when nothing was released or restored. They log t
 
 `oupdate host --readiness [--config FILE] [--host NAME]` is a read-only readiness report: it runs the apply dry run as it is, then prints each outdated formula, cask and npm global with its pin state and the plan the dry run gave it, the free disk on the Homebrew prefix and a DNS and registry probe line. It upgrades, pins and unpins nothing, and sends no notice.
 
+### Model notices
+
+`apply.models` reports whether a model you keep on disk has a newer release on the model hub. It only reads: nothing is downloaded, installed, swapped or written, and no folder or lock file is created. It is off until `models.dirs` names a folder; with none, a run makes no hub request.
+
+```json
+{ "apply": { "models": { "dirs": ["/srv/models"], "sources": { "hand/copy": "org/model" }, "apiKeyEnv": "HUB_TOKEN" } } }
+```
+
+- **Where a model's source comes from.** A model folder `<org>/<model>` under a `dirs` entry is the hub repo id, which is how a hub download is saved. The hub client keeps a record per file in `<folder>/.cache/huggingface/download/<file>.metadata`; its first line is the commit on disk. oUpdate reads those files directly, so it works with the engine stopped and needs no server or key. A single GGUF file inside such a folder is read the same way. A symbolic link is never followed (a linked model folder, `.cache` or record is skipped), a record is read as at most its first 128 bytes of a regular file, and a pipe or device named like a record is never opened.
+- **A model with no record** (copied in by hand) is reported as `source unknown`; oUpdate never guesses a repo from a folder name. To record one, add it to `models.sources` as the folder, either its path under a `dirs` entry (`org/model`) or its whole path, mapped to the repo id. The key may start with `~/` (your home folder, as in `dirs`). The check then asks the hub for that repo and shows `on disk unknown (source recorded by hand)`; there is no commit on disk to compare, so that row is in the run summary only and the digest does not repeat it every day.
+- **What the lines say.** One line per model in the run's summary (`models:` rows), the digest's Notes and the shadow report: `model <repo>: on disk <short commit>, hub <short commit>`. A hub that is rate limited (429), answers 5xx or cannot be reached gives `hub unchecked (<why>)` and the rest of that run's models are not asked; an answer that cannot be read gives `hub unchecked (hub answer unreadable)` for that model only. A repo the hub does not know (401, 403 or 404) gives `hub unknown repo`. None of these is a failure of the run. The whole lookup stops at 120 s (what is left is `unchecked (time limit)`) and when the run is stopping (`unchecked (run stopping)`); one answer is read up to 2 MiB. The digest notes a newer release, the candidate quants, and anything unchecked or unknown.
+- **New quantizations.** When the hub's model card for a repo names a base model, repos that declare that base model as a quantization are listed as `candidate quants for <repo>: ...` (at most five, never the repo itself or one already on disk). A candidate is another model, never an upgrade.
+- **The hub token** is optional (public repos need none): one of `apiKeyEnv`, `apiKeyKeychain` or `apiKeyFile`, as for a reviewer. It is sent only to the hub's own address, and a redirect is an error, so it goes nowhere else.
+- A dry run (`host --apply --dry-run`) lists the same rows; it writes nothing.
+
 ### Firewall allow (macOS)
 
 The macOS application firewall blocks an app that accepts incoming connections unless the app is allowed, and an entry is keyed by the binary's path. A Homebrew formula that is ad-hoc signed gets a new keg path on every upgrade, so each upgrade needs the new path allowed again. `apply.firewallAllow` lists the apps to keep allowed; it is `[]` (the step is off) by default and has no effect off macOS.

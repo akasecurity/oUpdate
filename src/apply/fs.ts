@@ -51,12 +51,16 @@ export interface ApplyFs {
   /** Starts argv in its own process group, stderr appended to a file; returns the pid. */
   spawnDetached(argv: string[], stderrFile: string): Promise<number>;
   pinFiles(roots: string[]): PinFile[];
+  /** One GET of the model hub's read API (model-notices.ts); throws when it cannot be reached. Absent: the models lane reads no hub. */
+  hubGet?(url: string, headers: Record<string, string>): Promise<{ status: number; body: string }>;
   /** A directory's files for a review (tree.ts); absent: the plugins lane reads no tree. */
   readTree?(dir: string, side?: TreeSide, limits?: TreeLimits): Promise<Tree>;
 }
 
 /** The largest property list handed to plutil. */
 export const PLIST_MAX_BYTES = 256 * 1024;
+/** The most of a model hub answer that is read. */
+export const HUB_BODY_MAX = 2 * 1024 * 1024;
 
 export const realFs: ApplyFs = {
   home: homedir(),
@@ -224,4 +228,25 @@ export const realFs: ApplyFs = {
   spawnDetached: realSpawnDetached,
   pinFiles: readPinFiles,
   readTree: async (dir, side, limits) => readTreeAt(dir, side, limits),
+  // A redirect is an error, so a token never goes to another address. The body is read as a stream and cut at HUB_BODY_MAX (the rest is not read);
+  // the 20 s timeout covers the whole request, the body included.
+  hubGet: async (url, headers) => {
+    const res = await fetch(url, { headers, redirect: "error", signal: AbortSignal.timeout(20_000) });
+    const parts: Uint8Array[] = [];
+    let got = 0;
+    const reader = res.body?.getReader();
+    while (reader) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const room = HUB_BODY_MAX - got;
+      if (value.length >= room) {
+        parts.push(value.subarray(0, room));
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      parts.push(value);
+      got += value.length;
+    }
+    return { status: res.status, body: Buffer.concat(parts).toString("utf8") };
+  },
 };

@@ -468,6 +468,16 @@ export function renderDigest(a: DigestInput): string {
   }
   for (const row of run.plugins) laneRow(row, o, PLUGIN_ROW);
   for (const row of run.pi) laneRow(row, o, PI_ROW);
+  // The model notices (apply/model-notices.ts): read only, so every line is a note. A model whose commit on disk is the hub's, and the per-folder
+  // counts, need nothing; a newer release says so, and anything the check could not tell (an unchecked hub, an unknown repo or source) is shown as it is; a hand-recorded source has nothing on disk to compare, so only the summary shows it.
+  for (const t of run.models) {
+    const m = t.match(/^model (\S+): on disk ([0-9a-f]{7}), hub ([0-9a-f]{7})$/);
+    if (m) {
+      if (m[2] !== m[3]) o.notes.push(`models: ${m[1]!} has a newer release on the hub (on disk ${m[2]!}, hub ${m[3]!})`);
+    } else if (/^model \S+: on disk unknown \(source recorded by hand\), hub /.test(t)) {
+      // No commit on disk to compare, so it can never read as current: the summary keeps the row, the digest does not repeat it every day.
+    } else if (!/^\S.*: \d+ models?$/.test(t)) o.notes.push(`models: ${one(t)}`);
+  }
   // The reviewer health line (reviewer-health.ts): the reviewer cannot answer, so every review holds; only the reader can fix its config.
   for (const t of run.reviewer) o.waiting.push(`reviewer: ${one(t)}`);
   // oUpdate's own config backup cleanup (backups.ts): a note; a delete that failed waits on the reader.

@@ -63,7 +63,7 @@ import { handoff, waiterArmed, waiterReport, type DeferredService, type WaiterEn
 import { brewSection, casksSection, appBundlesSection, releaseBinariesSection, cleanup, gkEnv, runtimeRestartStep } from "./run-brew.ts";
 import { releaseChecksSection } from "./run-release.ts";
 import { sweepLockPath } from "./tailscale-sweep.ts";
-import { bunStep, claudeCodeStep, finishRun, npmStep, piPackagesStep, pluginsStep, postUpgradeChecks, staleKegStep } from "./run-steps.ts";
+import { bunStep, claudeCodeStep, finishRun, npmStep, piPackagesStep, modelsStep, pluginsStep, postUpgradeChecks, staleKegStep } from "./run-steps.ts";
 import { isOwnerArgvKey, loadHelperSeeds, saveHelperSeeds, type SeedWithheld } from "./helper-seeds.ts";
 import { PhaseTimeout, last, liveRestartPid, makeNotify, ownerArgvs, newBrewState, PKG_NAME, helperStartTime, seedHelpers, type ApplyOptions, type ApplyResult, type RunCtx, type RunState } from "./run-ctx.ts";
 export { runsUnderBrewBun, holdRunningBun, named, makeNotify } from "./run-ctx.ts";
@@ -680,6 +680,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const ccPart = await claudeCodeStep(rt);
   const plugins = await pluginsStep(rt);
   const pi = await piPackagesStep(rt);
+  const models = await modelsStep(rt);
   await postUpgradeChecks(rt, npmRun);
 
   if (stuckDirty && stuckState !== undefined) {
@@ -694,5 +695,5 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
 
   await keepHelpers();
   seedStopOff?.();
-  return finishRun(rt, { npmRun, npmStatus, ccPart, prevName, plugins, pi, bun: { run: bunRun, status: bunStatus } });
+  return finishRun(rt, { npmRun, npmStatus, ccPart, prevName, plugins, pi, models, bun: { run: bunRun, status: bunStatus } });
 }
