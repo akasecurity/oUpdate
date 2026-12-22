@@ -2,7 +2,7 @@
 // app-bundle steps, and the brew status line.
 
 import { TAILSCALE_LABELS, plistTarget } from "./restart-gate.ts";
-import { ROOT_COPY_UNFINISHED, rootCopyNotReady } from "./tailscale-root-copy.ts";
+import { markFor, rootCopyNotReady } from "./tailscale-root-copy.ts";
 import { keptPath, loadKept, saveKept } from "./kept-kegs.ts";
 import { atCaskVersion, BUNDLE_MARK, prefixedCasks, prefixedCompare } from "./cask-prefix.ts";
 import { applyCaskRule, CASK_APPROVED_FILE, readApproved } from "./cask-strength.ts";
@@ -1079,7 +1079,9 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
   const gated = rt.sweepGated.get(f);
   // The version this upgrade is authorized to install: the one the sweep decided on; a builtin check that no sweep decided (none in a real config) authorizes the candidate read now.
   const authorized = gated ?? (rc.builtin ? view.candidate : undefined);
-  const p: PendingCheck = { formula: f, full, rack, from: view.current, trusted, beforeRan: false, at: stamp, ...(authorized !== undefined ? { gated: authorized } : {}) };
+  // A root-copy host (apply.tailscaleRootCopy): the record carries the mark from its first save, before brew upgrade (tailscale-root-copy.ts): it is worked by the root-copy flow, never set aside.
+  const rootCopyMark = rc.builtin && cfg.tailscaleRootCopy ? markFor(cfg.tailscaleRootCopy, now) : undefined;
+  const p: PendingCheck = { formula: f, full, rack, from: view.current, trusted, beforeRan: false, at: stamp, ...(authorized !== undefined ? { gated: authorized } : {}), ...(rootCopyMark ? { rootCopy: rootCopyMark } : {}) };
   // The config's busy check, right before this formula's own attempt (not at planning: a job can start while earlier formulae upgrade) and before any sweep record or
   // pending write: busy is a plain hold, nothing written, and the next run asks again. The owner restart asks again too (run-release.ts).
   if (gated !== undefined && cfg.tailscaleBusyCheck) {
@@ -1233,12 +1235,12 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
     // Before anything is installed: the daemon is there and runs the version in use now. A host whose daemon is missing, stopped or on another version would fail the
     // restart or the verify after the install (a fleet-visible failure, or a check pending for ever): it is held here, with no record and no effect on the fleet.
     // (A dry run reports the turn only, except on a root-copy host, and for the busy check, which a dry run asks after the release-check holds:)
-    // A host whose daemon runs from a root-owned copy has its own pre-check, run in a dry run too (it only reads), and holds every upgrade for now (tailscale-root-copy.ts).
+    // A host whose daemon runs from a root-owned copy has its own pre-check, run in a dry run too (it only reads), and holds the upgrade with the reason when it is not ready; when it is, the keg alone is upgraded and the check waits for the root step (tailscale-root-copy.ts).
     const rootCopy = cfg.tailscaleRootCopy;
     const notReady = !turn.go
       ? ""
       : rootCopy
-        ? (await rootCopyNotReady({ ask: (argv) => x(argv, { soft: true }), exists: rt.fs.exists, home: rt.fs.home, uid: rt.fs.uid, tailscale: TAILSCALE }, rootCopy, view?.current)) || ROOT_COPY_UNFINISHED
+        ? await rootCopyNotReady({ ask: (argv) => x(argv, { soft: true }), exists: rt.fs.exists, readFile: rt.fs.readFile, home: rt.fs.home, uid: rt.fs.uid, tailscale: TAILSCALE }, rootCopy, view?.current)
         : !rt.dryRun
           ? await daemonNotReady(rt, view?.current)
           : "";

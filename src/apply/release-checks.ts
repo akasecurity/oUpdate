@@ -58,6 +58,11 @@ export interface PendingCheck {
   gated?: string;
   /** The installed version was not the authorized one: a fail with no sweep record of its own (the release was never tested here). */
   unauthorized?: boolean;
+  /**
+   * The mark of the root-copy flow (tailscale-root-copy.ts RootCopyMark: label, program, result, startedAt, superseding), written with the first save of an attempt on a host with apply.tailscaleRootCopy,
+   * before brew upgrade. A marked record waits for the root step and never restarts the daemon; an unmarked open record on such a host is set aside untouched.
+   */
+  rootCopy?: { label: string; program: string; result?: string; startedAt: string; superseding?: true };
   /** The versions whose sweep record is still to be removed (unauthorized or dropped ones): set with the verdict, cleared once the file is gone. */
   invalidate?: string[];
   /**
@@ -811,7 +816,14 @@ export interface Decision {
   stopped?: boolean;
 }
 
-export type OwnerResult = { kind: "ok" | "busy" | "failed"; note: string };
+export type OwnerResult = {
+  kind: "ok" | "busy" | "failed";
+  note: string;
+  /** Said in the result and flagged (the root-copy flow: its setting is gone). */
+  flag?: string;
+  /** The root-copy flow after a rollback: the daemon is not on the restored version, the root step must restore the copy. */
+  rootRestore?: true;
+};
 
 /** The processes mapping a keg of the formula: by pid, with the keg directory each maps. */
 export type KegProcs = { pid: string; keg: string }[];
@@ -911,7 +923,7 @@ export async function resume(
       return o.stopping() && r.kind === "ok" ? { kind: "busy", note: "oupdate is stopping" } : r;
     };
   };
-  const newWaits = (r: OwnerResult): Decision => ({ wait: true, waitWhy: r.note, note: `${f} ${p.to} check waits for its owner (${r.note})` });
+  const newWaits = (r: OwnerResult): Decision => ({ wait: true, waitWhy: r.note, note: p.rootCopy ? `${f} ${p.to} check ${r.note}` : `${f} ${p.to} check waits for its owner (${r.note})`, ...(r.flag ? { flag: r.flag } : {}) });
   const newFailed = async (r: OwnerResult) => {
     // No verdict, the new version kept: after is owed as for a check that could not run, before or not.
     p.after = "run";
@@ -1026,6 +1038,11 @@ export async function resume(
     }
   }
   const restoredFailed = async (rs: OwnerResult) => {
+    if (rs.rootRestore) {
+      // A root-copy host: the keg is back on `from`, the daemon is not. Never a PASS for the restored version; the copy is the root step's to restore.
+      await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, keg rolled back to ${p.from}, ${rs.note}</b>\n${p.to} held. ${p.from} not checked, after not run.\n${scores}\nLog: ${log}`);
+      return end({ note: `${f} ${p.to} FAIL, keg rolled back to ${p.from} (held), ${rs.note}`, failed });
+    }
     await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, rolled back to ${p.from}, owner restart failed</b>\n${rs.note}\n${p.to} held. ${p.from} not checked, after not run.\n${scores}\nLog: ${log}`);
     return end({ note: `${f} ${p.to} FAIL, rolled back to ${p.from} (held), owner restart failed: ${rs.note}`, failed });
   };

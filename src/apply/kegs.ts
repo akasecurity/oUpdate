@@ -971,7 +971,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     }
     // A deferred service goes to its handoff whichever stale keg pins it: its own, or a dependency keg it maps, and whichever row of the pid is met first (deferredOf looks at the
     // whole pid). The handoff is told which service matched. One handoff per service per run, its workers included; a process of another job on the same dependency keg is handled below.
-    // The order is deferredOf's: a listed label, an old keg of a deferred package, the label's name, the process name, the parent.
+    // The order is deferredOf's: a listed label, then the label's name or suffix, then the process name, then an old keg of a deferred package, then the parent.
     const svc = await deferredOf(h.pid, comm);
     if (svc !== undefined) {
       add(stale, h.pkg);

@@ -940,6 +940,17 @@ describe("the root-copy tailscale daemon part (OUP-701)", () => {
     expect(waits(`release check: ${text}`)).toBe("- tailscale: a check of 1.80.2 from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)");
     expect(digest(line(`release check: ${text}`))).not.toContain("unrecognized");
   });
+  test("the root-copy flow's notes: a superseded release that ended is a note, one whose keg could not be put back and a setting that is gone wait on you, each in one line (OUP-701)", () => {
+    // Fails on: digest.ts missing one of the patterns: the note is filed as "release check: ...; read the run log" (a FAIL-like word) or shown as unrecognized.
+    const ended = "tailscale: 1.80.2 superseded by 1.80.3 before the root step ran, keg back on 1.78.0";
+    expect(section(digest(line(`release check: ${ended}`)), "Notes")).toContain("tailscale: 1.80.2 was superseded by 1.80.3 before the root step ran; the keg is back on 1.78.0 and the check ended");
+    expect(waits(`release check: ${ended}`)).toBe("Nothing waits on you.");
+    const stuck = "tailscale: 1.80.2 superseded, not ended: brew link tailscale failed";
+    expect(waits(`release check: ${stuck}`)).toBe("- tailscale: 1.80.2 was superseded but its keg could not be put back (brew link tailscale failed); the way out is in docs/tailscale-upgrades.md");
+    const gone = "tailscale: apply.tailscaleRootCopy is gone while its root-copy check is open";
+    expect(waits(`release check: ${gone}`)).toBe("- tailscale: a root-copy check is open but apply.tailscaleRootCopy is no longer set; set it again or finish by hand (docs/tailscale-upgrades.md)");
+    for (const t of [ended, stuck, gone]) expect(digest(line(`release check: ${t}`))).not.toContain("unrecognized");
+  });
   test("an open check with no version read is still a wait, not a note (OUP-711)", () => {
     // Fails on: the open-check pattern of digest.ts matching one word (`\\S+`): "an unread version" was filed under Notes.
     const text = "tailscale: a check of an unread version from before the root copy is open: it is kept as it is, nothing is restarted, verified, uninstalled or recorded for it";

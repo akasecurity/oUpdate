@@ -56,7 +56,7 @@ import { preflight } from "./preflight.ts";
 import { makeRunRecord } from "./run-record.ts";
 import { PINNED_READ_TIMEOUT_MS, pinnedDaemonNote } from "./pinned-daemon.ts";
 import { TAILSCALE } from "./tailscale-verify.ts";
-import { leavesTailscaleAlone } from "./tailscale-root-copy.ts";
+import { setsAsideOpenRecord } from "./tailscale-root-copy.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { firewallAllow } from "./firewall.ts";
 import { hostname } from "node:os";
@@ -398,7 +398,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const rcBroken: string[] = [];
   // A root-copy host leaves tailscale alone (leavesTailscaleAlone): an open tailscale check is set aside untouched, so no step below recovers, restarts, queues, verifies or records for it.
   const rcOpenLeft = new Map<string, PendingCheck>();
-  for (const p of await loadPending(rcEnv, log, rcBroken, (cfg.releaseChecks ?? []).map((c) => shortName(c.formula)))) (leavesTailscaleAlone(cfg, p.formula) && !p.ended ? rcOpenLeft : rcPending).set(p.formula, p);
+  for (const p of await loadPending(rcEnv, log, rcBroken, (cfg.releaseChecks ?? []).map((c) => shortName(c.formula)))) (setsAsideOpenRecord(cfg, p) ? rcOpenLeft : rcPending).set(p.formula, p);
   // A run without the sweep lock does not touch the tailscale check at all (no recovery, no write of its record, nothing from the stale-keg step): it is left out of
   // this run's pending set, and the cleanup protection below is all it does.
   if (sweepLock.held === false) for (const k of [...rcPending.keys()]) if (findCheck(cfg.releaseChecks, k)?.builtin) rcPending.delete(k);
@@ -516,6 +516,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     deferredTargets: new Set<string>(),
     // The busy gate (restart-gate.ts): every restart of a Tailscale daemon made through these options asks it; the rollback passes ungated.
     ...(cfg.tailscaleBusyCheck ? { busyGate: cfg.tailscaleBusyCheck } : {}),
+    // A root-copy host never restarts tailscale through these options (the restart step, the rollback's restored phase): restarts.ts skips it.
+    ...(cfg.tailscaleRootCopy ? { rootCopy: true } : {}),
   };
 
   const record = makeRunRecord({ fs, stateDir: cfg.stateDir, host, now, stamp, dryRun, log });
@@ -645,13 +647,13 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   await step("brew", "release checks", () => releaseChecksSection(rt));
   // The keg moved, but the daemon launchd runs may be a pinned copy outside it: report it, never touch it (pinned-daemon.ts).
   await step("brew", "pinned daemon", async () => {
-    // A root-copy host is reported whether or not the keg moved this run (it is held for now, so it never moves here).
+    // A root-copy host is reported whether or not the keg moved this run (a run that holds the upgrade does not move it).
     const pkg = b.upgraded.find((n) => n.split("/").at(-1) === "tailscale") ?? (cfg.tailscaleRootCopy ? "tailscale" : undefined);
     if (!pkg) return;
     // Every read here is soft and short: a hung one is a missing answer, never a failed brew phase.
     const ask: Exec = (argv, opts) => x(argv, { ...opts, soft: true, timeoutMs: PINNED_READ_TIMEOUT_MS });
     const keg = (await brewView(ask, cfg.brew, pkg))?.current;
-    b.pinnedDaemonNote = await pinnedDaemonNote({ ask, exists: fs.exists, ...(fs.realPath ? { realPath: fs.realPath } : {}), home: fs.home, uid: fs.uid, tailscale: TAILSCALE }, { brew: cfg.brew, keg, ...(cfg.tailscaleRootCopy ? { rootCopy: cfg.tailscaleRootCopy } : {}) });
+    b.pinnedDaemonNote = await pinnedDaemonNote({ ask, exists: fs.exists, readFile: fs.readFile, ...(fs.realPath ? { realPath: fs.realPath } : {}), home: fs.home, uid: fs.uid, tailscale: TAILSCALE }, { brew: cfg.brew, keg, ...(cfg.tailscaleRootCopy ? { rootCopy: cfg.tailscaleRootCopy } : {}) });
     if (b.pinnedDaemonNote) log.push(`  ${pkg}: ${b.pinnedDaemonNote}`);
   });
   await step("brew", "linkage check", async () => {

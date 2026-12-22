@@ -55,7 +55,7 @@ function itemAdvice(item: string): StaleAdvice[] {
 /**
  * The one advice for a package in the stale-keg note of a whole summary line (the stuck tail names only the package; its note is earlier in the same line). A package in several items (another user's
  * note and this one) gets the strongest: unload, then check, then restart. A package with no item in the note is restarted by hand unless the tail itself names the deferred service that has it and
- * what state its waiter is in (kegs.ts writes `>service:state` after the item; the digest only translates it). Undefined: no item in any note.
+ * what state its waiter is in (kegs.ts writes it inside the item's bracket, ", <service> <state words>"; the digest only translates it). Undefined: no item in any note.
  */
 function staleAdviceOf(line: string, pkg: string): StaleAdvice | undefined {
   const found = new Set<StaleAdvice>();
@@ -295,8 +295,19 @@ const PARTS: Part[] = [
         // A tailscale check left open when the root copy was set up waits on a person for ever (apply.tailscaleRootCopy): decide it or clear it by hand.
         const open = /^tailscale: a check of (.+?) from before the root copy is open/.exec(note);
         // This host's turn is stuck, so every later host waits: a person has to act, on a host with the root-copy key or without it (the note is one fragment, run-brew.ts).
+        // The root-copy flow (tailscale-root-copy.ts): the check waits for the root step, a superseded release ended, the keg is back and the copy is not.
+        const wait = /^tailscale: waiting for the root step to (\S+)(?: \(the daemon is on a third version (\S+)\))?$/.exec(note);
+        const sup = /^tailscale: (\S+) superseded(?: by (\S+))? before the root step ran, keg back on (\S+)$/.exec(note);
+        const supStuck = /^tailscale: (\S+) superseded, not ended: (.+)$/.exec(note);
+        const rest = /^tailscale \S+ FAIL, keg rolled back to (\S+) \(held\), (.+): root restore needed$/.exec(note);
+        const gone = /^tailscale: apply\.tailscaleRootCopy is gone while its root-copy check is open$/.test(note);
         const held = /^tailscale held at this host's turn: (.+?)(?: \(later hosts wait, see docs\/tailscale-upgrades\.md\))?$/.exec(note);
-        if (held) o.waiting.push(`tailscale: held at this host's turn, every later host waits (${one(held[1]!)}); the way out is in docs/tailscale-upgrades.md`);
+        if (wait) o.waiting.push(`tailscale: the keg is on ${wait[1]}, the root step has to run it${wait[2] ? ` (the daemon is on a third version, ${wait[2]})` : ""}; oUpdate restarts nothing and waits with no time limit (docs/tailscale-upgrades.md)`);
+        else if (sup) o.notes.push(`tailscale: ${sup[1]} was superseded${sup[2] ? ` by ${sup[2]}` : ""} before the root step ran; the keg is back on ${sup[3]} and the check ended`);
+        else if (supStuck) o.waiting.push(`tailscale: ${supStuck[1]} was superseded but its keg could not be put back (${one(supStuck[2]!)}); the way out is in docs/tailscale-upgrades.md`);
+        else if (rest) o.waiting.push(`tailscale: the keg is back on ${rest[1]} and the daemon is not (${one(rest[2]!)}): the root step has to restore the copy; the way out is in docs/tailscale-upgrades.md`);
+        else if (gone) o.waiting.push("tailscale: a root-copy check is open but apply.tailscaleRootCopy is no longer set; set it again or finish by hand (docs/tailscale-upgrades.md)");
+        else if (held) o.waiting.push(`tailscale: held at this host's turn, every later host waits (${one(held[1]!)}); the way out is in docs/tailscale-upgrades.md`);
         else if (open) o.waiting.push(`tailscale: a check of ${open[1]} from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)`);
         else if (!RC_BAD.test(note)) o.notes.push(`release check: ${one(note)}`);
         // A FAILED part naming the check already waits on you for it.
@@ -324,6 +335,7 @@ const PARTS: Part[] = [
       else o.notes.push(`tailscale: the daemon runs from the configured root copy, version ${m[1]}`);
     },
   },
+  { re: /^root copy (\d+(?:\.\d+)+) \(intended\), restored from (\d+(?:\.\d+)+), the keg is (\d+(?:\.\d+)+)$/, on: (m, o) => void o.notes.push(`tailscale: the daemon runs from the root copy restored from ${m[2]} (version ${m[1]}); the keg is ${m[3]}`) },
   { re: /^root copy job (\S+) is not running from (\S+)$/, on: (m, o) => void o.waiting.push(`tailscale: the root copy's job ${m[1]} is not running from ${m[2]}; check it`) },
   { re: /^root copy \(version not read\), not compared with the keg$/, on: (_m, o) => void o.waiting.push("tailscale: the root copy's version was not read, so it was not compared with the keg; check it") },
   { re: /^root copy (\d+(?:\.\d+)+), keg version not read, not compared$/, on: (m, o) => void o.waiting.push(`tailscale: the root copy runs ${m[1]}; the keg's version was not read, so they were not compared`) },

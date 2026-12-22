@@ -5,6 +5,7 @@
 import { parsePrintCommand, printedRunning } from "./owner-waiter.ts";
 import { TAILSCALE_LABELS, inTailscaleRack, plistTarget } from "./restart-gate.ts";
 import { baseVersion } from "./tailscale-sweep.ts";
+import { readRootResult } from "./tailscale-root-copy.ts";
 
 export interface PinnedDaemonEnv {
   ask(argv: string[]): Promise<{ rc: number; out: string }>;
@@ -14,6 +15,8 @@ export interface PinnedDaemonEnv {
   uid: number;
   /** The tailscale command line tool: with a root copy, its `status --json` gives the daemon's version (a root-owned copy is not run from here). */
   tailscale?: string;
+  /** The text of a file (the root step's result file); without it the result says nothing. */
+  readFile?(path: string): Promise<string | undefined>;
 }
 
 /** How long one read (brew, launchctl, the pinned program's --version) may take: a hung pinned binary must not stall the run. */
@@ -35,7 +38,7 @@ export function versionBehind(a: string, b: string): boolean {
  * What to say about the tailscale daemon after the keg was upgraded: "" when the daemon runs from the keg (or none is found), else
  * "keg moved, daemon on pinned copy <version>", with " BEHIND the keg <keg>" when the pin is older. `keg` is the keg version, when known.
  */
-export async function pinnedDaemonNote(env: PinnedDaemonEnv, o: { brew: string; keg: string | undefined; rootCopy?: { label: string; program: string } }): Promise<string> {
+export async function pinnedDaemonNote(env: PinnedDaemonEnv, o: { brew: string; keg: string | undefined; rootCopy?: { label: string; program: string; result?: string } }): Promise<string> {
   // A deliberate root copy (apply.tailscaleRootCopy): never read as a stale pin, never "keg moved". What is known is said, and "(intended)" only when the job runs the configured program and
   // its version was read and is not newer than the keg: a job that is not loaded or runs another program, a version that was not read or not compared, and a daemon newer than the keg
   // (the state after a keg rollback) are each their own text, which the digest files under "Waiting on you".
@@ -54,6 +57,11 @@ export async function pinnedDaemonNote(env: PinnedDaemonEnv, o: { brew: string; 
     if (!ver) return "root copy (version not read), not compared with the keg";
     const kegBase = o.keg ? baseVersion(o.keg).match(/^\d+(?:\.\d+)+$/)?.[0] : undefined;
     if (!kegBase) return `root copy ${ver}, keg version not read, not compared`;
+    if (versionBehind(ver, kegBase)) {
+      // The root step restored this copy and said so: it runs that version on purpose, so the root step is not due.
+      const res = await readRootResult({ ask: env.ask as never, exists: env.exists, home: env.home, uid: env.uid, tailscale: env.tailscale ?? "tailscale", ...(env.readFile ? { readFile: env.readFile } : {}) }, o.rootCopy.result);
+      if (res && res.outcome === "RESTORED" && !versionBehind(ver, baseVersion(res.version)) && !versionBehind(baseVersion(res.version), ver)) return `root copy ${ver} (intended), restored from ${baseVersion(res.version)}, the keg is ${kegBase}`;
+    }
     if (versionBehind(ver, kegBase)) return `root copy ${ver} (intended), BEHIND the keg ${kegBase}: root step due`;
     if (versionBehind(kegBase, ver)) return `root copy ${ver}, NEWER than the keg ${kegBase}`;
     // The same release: a revision (_N) of the keg is a new bottle of it, which the daemon's own version string does not show.

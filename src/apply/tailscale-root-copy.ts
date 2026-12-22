@@ -9,6 +9,8 @@ import { baseVersion, sameVersion } from "./tailscale-sweep.ts";
 import { versionBehind } from "./pinned-daemon.ts";
 
 export interface RootCopyEnv {
+  /** The text of a file, or undefined when there is none (the root step's result file). Optional: without it the result file says nothing. */
+  readFile?(path: string): Promise<string | undefined>;
   /** One read of the host: launchctl print, stat, ls, the tailscale CLI. Soft: a timeout or a failure is an answer, never a throw. */
   ask(argv: string[]): Promise<{ rc: number; out: string }>;
   exists(path: string): Promise<boolean>;
@@ -21,10 +23,34 @@ export interface RootCopyEnv {
 export interface RootCopyConfig {
   label: string;
   program: string;
+  /** The root step's public result file (one line, see readRootResult). */
+  result?: string;
 }
 
-/** What a host with the setting is held with once every check passes: the waiting for the root step and the rollback are not built into this version. */
-export const ROOT_COPY_UNFINISHED = "this version of oUpdate cannot finish an upgrade on a root-copy host yet";
+/**
+ * The mark of a record made by the root-copy flow: written with the first save of the attempt, before brew upgrade. A record with the mark is worked by this flow (waiting for the root step,
+ * superseded, rolled back); one without it (an open check from before the setting) is set aside untouched (leavesTailscaleAlone). `startedAt` is an ISO time: a result file counts for this
+ * attempt only when it is stamped at or after that second. `superseding` is set (and saved) before the keg is put back, so a crash resumes the supersede.
+ */
+export interface RootCopyMark {
+  label: string;
+  program: string;
+  result?: string;
+  startedAt: string;
+  superseding?: true;
+}
+
+/** The mark of a pending record, or undefined when it has none or its shape is wrong (a record that cannot be read as marked is set aside, never worked). */
+export const rootCopyMarkOf = (p: { rootCopy?: unknown }): RootCopyMark | undefined => {
+  const m = p.rootCopy as Partial<RootCopyMark> | null | undefined;
+  if (!m || typeof m !== "object") return undefined;
+  if (typeof m.label !== "string" || !m.label || typeof m.program !== "string" || !m.program.startsWith("/") || typeof m.startedAt !== "string" || Number.isNaN(Date.parse(m.startedAt))) return undefined;
+  if (m.result !== undefined && typeof m.result !== "string") return undefined;
+  return { label: m.label, program: m.program, startedAt: m.startedAt, ...(m.result !== undefined ? { result: m.result } : {}), ...(m.superseding === true ? { superseding: true as const } : {}) };
+};
+
+/** The mark for an attempt that starts now. */
+export const markFor = (rc: RootCopyConfig, now: Date): RootCopyMark => ({ label: rc.label, program: rc.program, ...(rc.result !== undefined ? { result: rc.result } : {}), startedAt: now.toISOString() });
 
 /**
  * THE rule of a root-copy host: this run leaves tailscale alone. Asked in two places (run.ts, when the pending records are loaded, and run-steps.ts, for the stale-keg step's leftAlonePkgs);
@@ -32,6 +58,12 @@ export const ROOT_COPY_UNFINISHED = "this version of oUpdate cannot finish an up
  * What it covers: an open check from before the root copy (its record is set aside untouched), and an old job on a keg that is gone (reported, never restarted or queued).
  */
 export const leavesTailscaleAlone = (cfg: { tailscaleRootCopy?: unknown }, name: string): boolean => cfg.tailscaleRootCopy !== undefined && name.split("/").at(-1) === "tailscale";
+
+/**
+ * Which open record is set aside at load: on a root-copy host an UNMARKED open tailscale record (one from before the setting). A record the root-copy flow made carries the mark and is worked;
+ * it is never set aside, whether or not the setting is still on.
+ */
+export const setsAsideOpenRecord = (cfg: { tailscaleRootCopy?: unknown }, p: { formula: string; ended?: boolean; rootCopy?: unknown }): boolean => leavesTailscaleAlone(cfg, p.formula) && !p.ended && rootCopyMarkOf(p) === undefined;
 
 /**
  * The same rule for a queued owner restart (the owner waiter's queue): an entry for a known Tailscale label, or for a keg of the tailscale rack, is left alone on a root-copy host. A restart
@@ -116,9 +148,128 @@ export async function rootCopyNotReady(env: RootCopyEnv, rc: RootCopyConfig, cur
   }
   if (typeof daemon !== "string" || baseVersion(daemon) === "") return "the root copy's version could not be read";
   if (!current || baseVersion(current) === "") return "the keg's version in use could not be read";
-  if (versionBehind(daemon, current)) return `root copy is on ${baseVersion(daemon)}, the keg is on ${baseVersion(current)}: the root step is due`;
+  if (versionBehind(daemon, current)) {
+    // A restored host runs the older copy on purpose (the root step put it back, and said so in its result): never "the root step is due".
+    const restored = await restoredFrom(env, rc, daemon);
+    if (restored) return `root copy was restored from ${restored} and runs it on purpose, the keg is on ${baseVersion(current)}`;
+    return `root copy is on ${baseVersion(daemon)}, the keg is on ${baseVersion(current)}: the root step is due`;
+  }
   if (!sameVersion(daemon, current)) return `the root copy runs ${baseVersion(daemon)}, not the ${baseVersion(current)} in use`;
   // The same release, but a revision (_N) is a new bottle of it, which the daemon's own version string never shows: what is known is said, not "equal".
   if (/_\d+$/.test(current.trim())) return `the root copy is on ${baseVersion(daemon)}, the same release as the keg ${current.trim()}, a revision of the keg is not shown in the daemon's version, so whether the root step is due is not known`;
   return "";
+}
+
+// ---- The root step's result file, and what the daemon says: the reads the waiting, superseded and rollback paths decide from. Every read is soft; what cannot be read is no information. ----
+
+export type RootOutcome = "APPLIED" | "REFRESHED" | "RESTORED" | "UNDONE" | "ROLLED-BACK";
+export interface RootResult {
+  outcome: RootOutcome;
+  /** Whole seconds since the epoch. */
+  at: number;
+  label: string;
+  version: string;
+  text: string;
+}
+const RESULT_LINE = /^(APPLIED|REFRESHED|RESTORED|UNDONE|ROLLED-BACK) (\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)([+-])(\d\d)(\d\d) label=(\S+) version=(\S+) bottle=(\S+) sha256=(\S+)(?: (.*))?$/;
+const RESULT_MAX = 4096;
+
+/**
+ * The root step's result file: ONE line, `<OUTCOME> <time> label=<l> version=<v> bottle=<b> sha256=<s> <free text>`, the time like 2026-12-22T04:33:13-0800 (offset without a colon, whole seconds).
+ * Only a file root owns counts: a regular file (no link), owned by root, not writable by group or others. A file that is missing, unreadable, any other shape, or one an agent could have written is
+ * no information (undefined): never a failure, never a pass.
+ */
+export async function readRootResult(env: RootCopyEnv, path: string | undefined): Promise<RootResult | undefined> {
+  if (!path || !env.readFile) return undefined;
+  const st = await env.ask(["/usr/bin/stat", "-f", "%u:%g:%Lp:%HT", path]);
+  const m = st.rc === 0 ? /^(\d+):(\d+):(\d+):(.+)$/.exec(st.out.trim()) : null;
+  if (!m || !/regular file/i.test(m[4]!) || Number(m[1]) !== 0) return undefined;
+  const mode = parseInt(m[3]!, 8);
+  if (Number.isNaN(mode) || mode & 0o022) return undefined;
+  let text: string | undefined;
+  try {
+    text = await env.readFile(path);
+  } catch {
+    return undefined;
+  }
+  if (text === undefined || text.length > RESULT_MAX) return undefined;
+  const lines = text.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  if (lines.length !== 1) return undefined;
+  const r = RESULT_LINE.exec(lines[0]!);
+  if (!r) return undefined;
+  const at = Date.parse(`${r[2]}-${r[3]}-${r[4]}T${r[5]}:${r[6]}:${r[7]}${r[8]}${r[9]}:${r[10]}`);
+  if (Number.isNaN(at)) return undefined;
+  return { outcome: r[1] as RootOutcome, at: Math.floor(at / 1000), label: r[11]!, version: r[12]!, text: r[15] ?? "" };
+}
+
+/** The version a RESTORED result says the copy was restored from, when the running daemon is on it: the host runs it on purpose. */
+async function restoredFrom(env: RootCopyEnv, rc: RootCopyConfig, daemon: string): Promise<string | undefined> {
+  const r = await readRootResult(env, rc.result);
+  return r && r.outcome === "RESTORED" && sameVersion(daemon, r.version) ? baseVersion(r.version) : undefined;
+}
+
+/** What `launchctl print` and `tailscale status` say of the root-copy daemon now. `version` is undefined when it could not be read. */
+export interface DaemonRead {
+  runsProgram: boolean;
+  version?: string;
+}
+export async function readDaemon(env: RootCopyEnv, mark: { label: string; program: string }): Promise<DaemonRead> {
+  const printed = await env.ask(["launchctl", "print", `system/${mark.label}`]);
+  const runsProgram = printed.rc === 0 && printedRunning(printed.out) && parsePrintCommand(printed.out)[0] === mark.program;
+  const st = await env.ask([env.tailscale, "status", "--json"]);
+  let version: string | undefined;
+  try {
+    const v = st.rc === 0 ? (JSON.parse(st.out) as { Version?: unknown } | null)?.Version : undefined;
+    version = typeof v === "string" && baseVersion(v) !== "" ? v : undefined;
+  } catch {
+    version = undefined;
+  }
+  return { runsProgram, ...(version !== undefined ? { version } : {}) };
+}
+
+export interface RootStepAnswer {
+  kind: "ok" | "busy" | "failed";
+  note: string;
+  /** Said in the result and flagged (the setting is gone). */
+  flag?: string;
+  /** The restore is the root step's: the daemon is not on the version the keg was put back to. */
+  rootRestore?: true;
+}
+
+/**
+ * The answer of restartOwner("new") on a marked record: nothing is restarted, the answer is read. The daemon decides success: the job runs `program` and its version is `to` -> ok. The result file
+ * only explains a failure: ROLLED-BACK for `to`, stamped at or after the attempt began (whole seconds) -> failed (the keg is rolled back and the failure recorded as for any failed verify). Anything
+ * else -> busy: waiting for the root step, with no time limit; a daemon on a third version is named.
+ */
+export async function rootStepForNew(env: RootCopyEnv, mark: RootCopyMark, p: { from: string; to: string }): Promise<RootStepAnswer> {
+  const d = await readDaemon(env, mark);
+  if (d.runsProgram && d.version !== undefined && sameVersion(d.version, p.to)) return { kind: "ok", note: `the daemon runs ${baseVersion(p.to)} from the root copy` };
+  const r = await readRootResult(env, mark.result);
+  if (r && r.outcome === "ROLLED-BACK" && sameVersion(r.version, p.to) && r.at >= Math.floor(Date.parse(mark.startedAt) / 1000)) {
+    return { kind: "failed", note: `the root step rolled back ${baseVersion(p.to)}${r.text ? ` (${r.text.replaceAll(";", ",")})` : ""}` };
+  }
+  const third = d.version !== undefined && !sameVersion(d.version, p.to) && !sameVersion(d.version, p.from) ? ` (the daemon is on a third version ${baseVersion(d.version)})` : "";
+  return { kind: "busy", note: `waiting for the root step to ${baseVersion(p.to)}${third}` };
+}
+
+/**
+ * The answer of restartOwner("restored") on a marked record (the keg is back on `from`): nothing is restarted. The daemon on `from` running the root copy is ok (the restored check runs as for any
+ * rollback, the root step having undone itself). Anything else is failed with "root restore needed": oUpdate cannot restore the copy, and the restored version is never passed.
+ */
+export async function rootStepForRestored(env: RootCopyEnv, mark: RootCopyMark, p: { from: string }): Promise<RootStepAnswer> {
+  const d = await readDaemon(env, mark);
+  if (d.runsProgram && d.version !== undefined && sameVersion(d.version, p.from)) return { kind: "ok", note: `the daemon runs ${baseVersion(p.from)} from the root copy` };
+  const why = d.version === undefined ? "the daemon's version could not be read" : !d.runsProgram ? `the root copy job is not running from ${mark.program}, its version ${baseVersion(d.version)}` : `daemon still on ${baseVersion(d.version)}`;
+  return { kind: "failed", note: `${why}: root restore needed`, rootRestore: true };
+}
+
+/**
+ * Whether a waiting marked record is superseded: the daemon still on `from` (the job running `program`), and brew now offers a release other than `to`. The root step can fetch only the current
+ * release, so a check waiting for `to` would wait for ever. Anything unread (the daemon, the offer) keeps waiting.
+ */
+export async function supersededNow(env: RootCopyEnv, mark: RootCopyMark, p: { from: string; to: string }, offered: string | undefined): Promise<boolean> {
+  if (offered === undefined || offered === p.to) return false;
+  const d = await readDaemon(env, mark);
+  return d.runsProgram && d.version !== undefined && sameVersion(d.version, p.from);
 }
