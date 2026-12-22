@@ -163,7 +163,7 @@ export async function rootCopyNotReady(env: RootCopyEnv, rc: RootCopyConfig, cur
 
 // ---- The root step's result file, and what the daemon says: the reads the waiting, superseded and rollback paths decide from. Every read is soft; what cannot be read is no information. ----
 
-export type RootOutcome = "APPLIED" | "REFRESHED" | "RESTORED" | "UNDONE" | "ROLLED-BACK";
+export type RootOutcome = "APPLIED" | "REFRESHED" | "RESTORED" | "UNDONE" | "ROLLED-BACK" | "FAILED";
 export interface RootResult {
   outcome: RootOutcome;
   /** Whole seconds since the epoch. */
@@ -172,7 +172,7 @@ export interface RootResult {
   version: string;
   text: string;
 }
-const RESULT_LINE = /^(APPLIED|REFRESHED|RESTORED|UNDONE|ROLLED-BACK) (\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)([+-])(\d\d)(\d\d) label=(\S+) version=(\S+) bottle=(\S+) sha256=(\S+)(?: (.*))?$/;
+const RESULT_LINE = /^(APPLIED|REFRESHED|RESTORED|UNDONE|ROLLED-BACK|FAILED) (\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)([+-])(\d\d)(\d\d) label=(\S+) version=(\S+) bottle=(\S+) sha256=(\S+)(?: (.*))?$/;
 const RESULT_MAX = 4096;
 
 /**
@@ -250,8 +250,11 @@ export async function rootStepForNew(env: RootCopyEnv, mark: RootCopyMark, p: { 
   if (r && r.outcome === "ROLLED-BACK" && sameVersion(r.version, p.to) && r.at >= Math.floor(Date.parse(mark.startedAt) / 1000)) {
     return { kind: "failed", note: `the root step rolled back ${p.to}${r.text ? ` (${r.text.replaceAll(";", ",")})` : ""}` };
   }
+  // FAILED (nothing was swapped, or there was no older copy to go back to) for this label, at or after the attempt began, and for this version or none ("-"): the daemon still decides (the check keeps
+  // waiting), but the wait says so and is flagged. Never a rollback and never a failed release: nothing was swapped.
+  const failedNow = r && r.outcome === "FAILED" && r.label === mark.label && r.at >= Math.floor(Date.parse(mark.startedAt) / 1000) && (r.version === "-" || sameVersion(r.version, p.to));
   const third = d.version !== undefined && !sameVersion(d.version, p.to) && !sameVersion(d.version, p.from) ? ` (the daemon is on a third version ${baseVersion(d.version)})` : "";
-  return { kind: "busy", note: `waiting for the root step to ${p.to}${third}` };
+  return { kind: "busy", note: `waiting for the root step to ${p.to}${third}`, ...(failedNow ? { flag: `tailscale: the root step failed${r!.text ? `: ${r!.text.replaceAll(";", ",")}` : ""}` } : {}) };
 }
 
 /**

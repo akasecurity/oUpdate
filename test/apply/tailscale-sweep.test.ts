@@ -602,6 +602,44 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         expect(r.text).toContain("release check tailscale: the root step rolled back 1.80.2 (bottle did not verify)");
         expect(r.text).toContain("tailscale 1.80.2 FAIL, rolled back to 1.78.0 (held");
       });
+      const failedLine = (at: string, v: string, text = "", label = LBL) => `FAILED ${at} label=${label} version=${v} bottle=- sha256=-${text ? ` ${text}` : ""}\n`;
+      const flagOf = (r: { summary: string[] }) => r.summary.join("\n");
+      test("FAILED for this attempt (this version or none): the check keeps waiting, flagged, with the root step's words, no rollback and no failed release", async () => {
+        // Fails on: rootStepForNew not reading FAILED (no flag), or turning it into a rollback or a failed release.
+        const r1 = await first();
+        for (const v of ["1.80.2", "-"]) {
+          const r = await later(r1, "1.78.0-tabc", { result: failedLine(iso(60), v, "no older copy; disk full") });
+          waiting(r);
+          expect(flagOf(r)).toContain("tailscale: the root step failed: no older copy, disk full");
+          expect(r.text).not.toContain("uninstall tailscale");
+          expect(r.files.has("/state.test/release-checks/holds/tailscale.json")).toBe(false);
+          expect(JSON.parse(r.files.get(PEND) as string).verdict).toBeUndefined();
+          expect(r.summary.join("\n")).toContain("release check:");
+          const w = renderDigest({ host: "studio", date: "2026-11-03", log: `=== studio summary ===\n${r.summary.filter((l) => !l.startsWith("===")).map((l) => `  ${l}`).join("\n")}\n` });
+          expect(w).toContain("the root step failed (no older copy, disk full); nothing was swapped and the check keeps waiting");
+          expect(w).not.toContain("unrecognized");
+        }
+      });
+      test("FAILED from before the attempt, for another version, for another label, or no result file at all: waiting, no flag", async () => {
+        // Fails on: the startedAt, version or label comparison of the FAILED branch.
+        const r1 = await first();
+        for (const result of [failedLine(iso(-3600), "1.80.2", "old"), failedLine(iso(60), "1.80.9", "other"), failedLine(iso(60), "1.80.2", "other label", "org.example.other")]) {
+          const r = await later(r1, "1.78.0-tabc", { result });
+          waiting(r);
+          expect(flagOf(r)).not.toContain("the root step failed");
+        }
+        const none = await later(r1, "1.78.0-tabc");
+        waiting(none);
+        expect(flagOf(none)).not.toContain("the root step failed");
+        expect(none.text).not.toContain("unreadable");
+      });
+      test("UNDONE with '-' for version, bottle and sha256 is a known shape: no information, no note", async () => {
+        const r1 = await first();
+        const r = await later(r1, "1.78.0-tabc", { result: `UNDONE ${iso(60)} label=${LBL} version=- bottle=- sha256=-\n` });
+        waiting(r);
+        expect(r.text).not.toContain("unreadable");
+        expect(flagOf(r)).not.toContain("root step failed");
+      });
       test("the same file from before the attempt (same version) is old news: the check goes on waiting", async () => {
         // Fails on: the startedAt comparison (>= the attempt's second) in rootStepForNew.
         const r1 = await first();
