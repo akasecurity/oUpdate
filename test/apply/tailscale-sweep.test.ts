@@ -12,6 +12,7 @@ import { constants, tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { ownerGate, rollbackRestartOpts } from "../../src/apply/run-release.ts";
 import { brewView, failOptLink, installedAbove, invalidateRecord, loadPending, pruneOlderKegs, rollback, runCheck, staleSweepRecords, type ReleaseEnv } from "../../src/apply/release-checks.ts";
+import { TAILSCALE_LABELS } from "../../src/apply/restart-gate.ts";
 import { applyHost, fakeHost, fakeTypeB, testConfig } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
 import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
@@ -493,6 +494,17 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     expect(line).toBe(`  dry-run: release check tailscale: owner restart com.tailscale.tailscaled (system/com.tailscale.tailscaled): ${JSON.stringify(["sudo", "-n", "launchctl", "kickstart", "-k", "system/com.tailscale.tailscaled"])}; not detached`);
     expect(r.log).toContain("  dry-run: release check tailscale: owner restart: as known before the upgrade, the release check would restart the owners below, each only if it has to; a live run may find more with its stale-keg scan, and its other steps may restart services too, one of these included");
     expect(r.calls).toEqual([]);
+  });
+  test("a label added to TAILSCALE_LABELS is a daemon of the release check too: every place reads the one list (OUP-701)", async () => {
+    // Fails on: requiredJobs (run-release.ts) keeping its own copy of the labels: a fourth label's plist would be missed by the owner restart.
+    const label = "org.example.tailscale-daemon";
+    (TAILSCALE_LABELS as string[]).push(label);
+    try {
+      const r = await run({ host: "host-a", daemon: "none", files: { [`/Library/LaunchDaemons/${label}.plist`]: "" } });
+      expect(r.log.some((l) => l.startsWith(`  dry-run: release check tailscale: owner restart ${label} (system/${label}): `))).toBe(true);
+    } finally {
+      (TAILSCALE_LABELS as string[]).pop();
+    }
   });
   test("a built-in check whose opt link cannot be read names no restart: a live run holds the upgrade", async () => {
     // Fails on: the dry-run line naming a restart for an upgrade a live run does not make (upgradeFormula holds it when the built-in check's opt link is not ok).
@@ -2111,5 +2123,23 @@ describe("recordName: two versions never share a file", () => {
     expect(recordName("1.0é")).toBe("1.0_c3_a9.json");
     expect(recordName("1.0\u{1F600}")).toBe("1.0_f0_9f_98_80.json");
     expect(recordName("a_b+1.0-x")).toBe("a_5fb+1.0-x.json");
+  });
+});
+
+describe("the Tailscale daemon labels are spelled in one place (OUP-701)", () => {
+  test("no source file but restart-gate.ts writes one of them out", () => {
+    // Fails on: a call site keeping its own copy of the list (a fourth label would then be missed there). The messages build their label names from TAILSCALE_LABELS.
+    const root = join(import.meta.dir, "../../src");
+    const files: string[] = [];
+    const walk = (d: string) => {
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        if (e.isDirectory()) walk(join(d, e.name));
+        else if (e.name.endsWith(".ts")) files.push(join(d, e.name));
+      }
+    };
+    walk(root);
+    const own = join(root, "apply/restart-gate.ts");
+    const offenders = files.filter((f) => f !== own && TAILSCALE_LABELS.some((l) => readFileSync(f, "utf8").includes(l)));
+    expect(offenders).toEqual([]);
   });
 });
