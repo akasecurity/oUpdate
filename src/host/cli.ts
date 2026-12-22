@@ -129,7 +129,7 @@ export const defaultConfigPath = () => join(homedir(), ".config", "oupdate", "co
 
 /**
  * `oupdate host` arguments: --report-only (the shadow), --apply [--dry-run], a Gatekeeper one-off,
- * --readiness (the read-only latest-readiness report), or --launchd-plist (prints the LaunchDaemon that schedules --apply).
+ * --readiness (the latest-readiness report: nothing upgraded), or --launchd-plist (prints the LaunchDaemon that schedules --apply).
  */
 export function parseHostCommand(argv: string[]): HostCommand {
   const has = (f: string) => argv.includes(f);
@@ -302,7 +302,7 @@ export async function sweepReadMain(c: Extract<HostCommand, { mode: "sweep-read"
   return 0;
 }
 
-/** `host --readiness`: the read-only latest-readiness report (readiness.ts). Prints it; writes nothing. */
+/** `host --readiness`: the latest-readiness report (readiness.ts). Prints it; upgrades and writes nothing of oUpdate's own (its dry run's brew update refreshes Homebrew's tap metadata). */
 export async function readinessMain(c: Extract<HostCommand, { mode: "readiness" }>, deps: { exec: Exec; fs: ApplyFs; now?: Date; out?: (line: string) => void }): Promise<number> {
   const r = await readiness(loadConfig(c), deps.exec, deps.fs, { ...(deps.now ? { now: deps.now } : {}) });
   for (const l of r.lines) (deps.out ?? ((x: string) => console.log(x)))(l);

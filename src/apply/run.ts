@@ -17,8 +17,9 @@
 // the next. Progress is recorded as it happens, so what a stopped step already upgraded is still
 // reported, relinked, restarted and cleaned up. Every log line goes to opts.onLine as it is made.
 //
-// A dry run runs every check and changes nothing on disk: no brew update, no HEAD fetch, no
-// upgrade, restart, cleanup, waiter start or state write, and every notice is logged, never sent.
+// A dry run runs every check and upgrades nothing: no HEAD fetch, no upgrade, restart, cleanup, waiter start or other state write, and every notice is
+// logged, never sent. It does run brew update, which refreshes Homebrew's own tap metadata (OUP-694); oUpdate itself writes only the dry-run log and the
+// freshness record (finishRun).
 // Its header and summary block are named so neither parser takes it for a run.
 //
 // Not ported here (each held or reported, never silently skipped): the HEAD-install review
@@ -210,7 +211,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   // A dry run's header does not carry the updater name, so the shadow parser never takes it for a run.
   const prevName = opts.previousUpdater ?? DEFAULT_COMPAT.previousUpdater;
   log.push(dryRun ? `=== oupdate dry run ${host} ${stamp} ===` : `=== oupdate-${prevName} ${host} ${stamp} ===`);
-  if (dryRun) log.push("dry run: every check runs; nothing is upgraded, restarted, cleaned or written, and notices are logged only");
+  if (dryRun) log.push("dry run: every check runs, brew update included (it refreshes Homebrew's own taps and changes no package); nothing is upgraded, restarted or cleaned, oUpdate writes only this log and the freshness record, and notices are logged only");
   else if (cfg.notify === undefined) log.push("notify: not configured (apply.notify) — notices are logged here, never sent");
 
   // The brew phase's bookkeeping, kept outside each step so a step that stops part-way still reports.

@@ -1,5 +1,5 @@
-// oupdate host --readiness: the "latest-readiness" report of this host (OUP-302 phase 0). Read-only.
-// It runs the apply dry run as it is (src/apply/run.ts: every check, nothing changed, no log file, no
+// oupdate host --readiness: the "latest-readiness" report of this host (OUP-302 phase 0). It upgrades nothing.
+// It runs the apply dry run as it is (src/apply/run.ts: every check, brew update included (tap metadata only), no package changed, no log file, no
 // state write, no notice sent; the app-bundle phase is left out, its dry run still fetches into the
 // state dir) and adds what that run does not print as a table: each outdated brew
 // formula, cask, npm global and App Store app with its pin state and the plan the dry run gave it,
@@ -156,7 +156,9 @@ export async function readiness(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, o: { 
     return "not planned by the dry run (a Type B or unknown-tap package, a deferred cask, or held by another rule: see the dry run below)";
   };
 
-  const out: string[] = [`=== ${cfg.host} latest-readiness (read-only: nothing upgraded, unpinned or written under the state dir; a reviewer call makes and removes a temp dir, and npm may write its own cache; invisible characters such as ZWNJ and ZWJ are removed from the text, Persian and emoji included) ===`];
+  const out: string[] = [`=== ${cfg.host} latest-readiness (nothing upgraded or unpinned, and the freshness record is the only write under the state dir; the dry run's brew update refreshes Homebrew's own tap metadata; a reviewer call makes and removes a temp dir, and npm may write its own cache; invisible characters such as ZWNJ and ZWJ are removed from the text, Persian and emoji included) ===`];
+  // A dry run whose brew update failed read the index as it was: say so, never let a stale list read as current.
+  if (dry.dryUpdateFailed) out.push(`brew update FAILED (rc ${dry.dryUpdateFailed}) in the dry run: the outdated lists below are against the index as it is`);
 
   // Disk and network.
   const pre = await x([cfg.brew, "--prefix"]);

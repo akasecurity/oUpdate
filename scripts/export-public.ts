@@ -55,7 +55,7 @@ bun src/cli.ts review npm ms 2.1.2 2.1.3
 
 ### What it runs
 
-oUpdate has no runtime dependencies; \`bun.lock\` holds only the dev tools (TypeScript and Bun's types). \`review\` and \`gate\` download release archives from the registry and read them with \`bsdtar\`; they never install a package or run its code, and the optional GuardDog layer runs in the container you give it. The network calls go to the package registries, OSV, your reviewer endpoint and, for \`gate\`, your forge. \`image\` reads two images' manifests and config blobs from their container registry and never pulls a layer or runs the image. Nothing runs as root unless you schedule \`host --apply\` as a LaunchDaemon yourself; \`host --apply --dry-run\` runs every check and changes nothing on disk.
+oUpdate has no runtime dependencies; \`bun.lock\` holds only the dev tools (TypeScript and Bun's types). \`review\` and \`gate\` download release archives from the registry and read them with \`bsdtar\`; they never install a package or run its code, and the optional GuardDog layer runs in the container you give it. The network calls go to the package registries, OSV, your reviewer endpoint and, for \`gate\`, your forge. \`image\` reads two images' manifests and config blobs from their container registry and never pulls a layer or runs the image. Nothing runs as root unless you schedule \`host --apply\` as a LaunchDaemon yourself; \`host --apply --dry-run\` runs every check and upgrades nothing; its \`brew update\` refreshes Homebrew's own tap metadata, and oUpdate itself writes only a \`dry-run-\` log and the freshness record (\`freshness.json\` in its state folder).
 
 ### Set up with your agent
 

@@ -64,6 +64,8 @@ function reasonFor(lines: string[], name: string): string {
 interface Out {
   up: Record<string, string[]>;
   updated: string[];
+  /** A dry run's "would upgrade" entries, "<name> <from> -> <to>" each (src/apply/run-brew.ts). */
+  would: string[];
   held: string[];
   /** Formulas the summary says the review could not read; listed as held unless a Type B flag already names them. */
   unreadable: string[];
@@ -99,7 +101,13 @@ const PARTS: Part[] = [
   // The run records only the version after "claude update", never the one before: checked, not "updated".
   { re: /^claude-code: unknown$/, on: (_m, o) => void o.notes.push("claude-code: checked; its version could not be read") },
   { re: /^claude-code: (\S+)$/, on: (m, o) => void o.notes.push(`claude-code: ${one(m[1]!)} (checked)`) },
-  { re: /^(?:nothing to update|nothing approved for upgrade|not run|dry-run OK|not managed here .*)$/, on: () => {} },
+  { re: /^(?:nothing to update|nothing approved for upgrade|not run|dry-run OK|nothing to upgrade in the index as it is|not managed here .*)$/, on: () => {} },
+  // src/apply/run-brew.ts, a dry run: the Type A formulas and casks a live run would upgrade ("<name> <from> -> <to>", joined with ", "; a prefixed cask's from is "bundle <version>", so a field can hold a space, and only ", " separates entries).
+  { re: /^would upgrade: (.*)$/, on: (m, o) => void o.would.push(...m[1]!.split(", ").map(one)) },
+  // A dry run's Type A casks a live run would hold ("<name> (<reason>)", joined with ", "): needs sudo, brew info unreadable, running, processes unreadable, check timed out.
+  { re: /^would hold: (.*)$/, on: (m, o) => void o.held.push(...[...m[1]!.matchAll(/(\S+) \(([^)]*)\)/g)].map((e) => `${one(e[1]!)}: an upgrade is available, but a live run would hold it (${one(e[2]!)})`)) },
+  // The dry run's own brew update failed: its list is the index as it is.
+  { re: /^brew update failed \(rc (\S+)\): the list is against the index as it is$/, on: (m, o) => void o.notes.push(`brew: the dry run's brew update failed (rc ${one(m[1]!)}); its list is against the index as it is, so newer releases may be missing`) },
   { re: /^notify: not configured\b/, on: () => {} },
   { re: /^relinked after upgrade: /, on: () => {} },
   // src/apply/kegs.ts: brew linkage --test exited 1 only for libraries a formula links but does not declare. Nothing is broken.
@@ -424,7 +432,7 @@ export function renderDigest(a: DigestInput): string {
   }
   const dry = lines[at]!.includes("dry-run");
   const body = lines.slice(0, at);
-  const o: Out = { up: {}, updated: [], held: [], unreadable: [], waiting: [], notes: [], apps: new Set(), failed: new Set() };
+  const o: Out = { up: {}, updated: [], would: [], held: [], unreadable: [], waiting: [], notes: [], apps: new Set(), failed: new Set() };
   const heldNames = new Set<string>();
   const run = readRunBlock(lines, at, { host: a.host, end: (l) => /^=== /.test(l) });
 
@@ -491,6 +499,7 @@ export function renderDigest(a: DigestInput): string {
   const list = (title: string, items: string[], none: string) => out.push(`## ${title}`, ...(items.length ? items.map((i) => `- ${i}`) : [none]), "");
   if (dry) out.push("Dry run: nothing was applied.", "");
   list("Updated", dry ? [] : o.updated, "Nothing updated.");
+  if (dry && o.would.length) list("Would update", o.would, "");
   list("Held", o.held, "Nothing is held.");
   list("Waiting on you", o.waiting, "Nothing waits on you.");
   if (o.notes.length) list("Notes", o.notes, "");

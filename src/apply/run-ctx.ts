@@ -73,6 +73,8 @@ export interface ApplyResult {
   rc: 0 | 1;
   /** What the brew phase decided per name, as data (readiness.ts reads it; never parsed back out of the log text). */
   plan: ApplyPlan;
+  /** A dry run's `brew update` failed: its rc, or "timeout" (the run went on against the index as it is). Absent otherwise. */
+  dryUpdateFailed?: string;
 }
 
 /** The key of a name in an ApplyPlan: its kind and the name as brew prints it (the core and cask prefixes dropped). */
@@ -239,6 +241,12 @@ export function newBrewState(dryRun: boolean) {
     started: false,
     /** `brew update` failed (a non-zero exit or a timeout): the holds were never read, so the brew lane's stuck tracking is skipped. */
     updateFailed: false,
+    /** A dry run's `brew update` failed (its rc, or "timeout"): the run went on against the index as it is, and the summary says so. */
+    dryUpdateFailed: "",
+    /** A dry run's Type A formulas and casks the live run would upgrade, "<name> <from> -> <to>" each. */
+    wouldUpgrade: [] as string[],
+    /** A dry run's Type A casks the live run would hold (needs sudo, brew info unreadable, running, processes unreadable): "<name> (<reason>)" each. */
+    wouldHold: [] as string[],
     /** Set when the brew section starts, cleared once the pins are read: a call that times out before then leaves the holds unread, so the brew lane's stuck tracking is skipped. */
     holdsUnread: false,
     sectionDone: false,
