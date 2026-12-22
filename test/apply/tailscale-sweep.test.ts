@@ -610,15 +610,21 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         for (const v of ["1.80.2", "-"]) {
           const r = await later(r1, "1.78.0-tabc", { result: failedLine(iso(60), v, "no older copy; disk full") });
           waiting(r);
-          expect(flagOf(r)).toContain("tailscale: the root step failed: no older copy, disk full");
+          expect(flagOf(r)).toContain("tailscale: the root step failed: no older copy / disk full");
           expect(r.text).not.toContain("uninstall tailscale");
           expect(r.files.has("/state.test/release-checks/holds/tailscale.json")).toBe(false);
           expect(JSON.parse(r.files.get(PEND) as string).verdict).toBeUndefined();
           expect(r.summary.join("\n")).toContain("release check:");
           const w = renderDigest({ host: "studio", date: "2026-11-03", log: `=== studio summary ===\n${r.summary.filter((l) => !l.startsWith("===")).map((l) => `  ${l}`).join("\n")}\n` });
-          expect(w).toContain("the root step failed (no older copy, disk full); nothing was swapped and the check keeps waiting");
+          expect(w).toContain("the root step failed (no older copy / disk full); read the root step's log before anything else: the check keeps waiting");
           expect(w).not.toContain("unrecognized");
         }
+      });
+      test("the root step's words are one piece of a note: commas, semicolons and brackets do not split or join the digest notes", async () => {
+        // Fails on: oneNote in tailscale-root-copy.ts (the digest splits a note at ", ", and an unclosed bracket joins the next note to it).
+        const r = await later(await first(), "1.78.0-tabc", { result: failedLine(iso(60), "1.80.2", "swap refused, tailscaled: busy (retry; no older copy") });
+        expect(flagOf(r)).toContain("tailscale: the root step failed: swap refused / tailscaled: busy retry / no older copy");
+        expect(flagOf(r)).not.toContain("(retry");
       });
       test("FAILED from before the attempt, for another version, for another label, or no result file at all: waiting, no flag", async () => {
         // Fails on: the startedAt, version or label comparison of the FAILED branch.
@@ -790,9 +796,55 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       });
       const waitingOf = (r: { summary: string[] }) => renderDigest({ host: "studio", date: "2026-11-03", log: `=== studio summary ===\n${r.summary.filter((l) => !l.startsWith("===")).map((l) => `  ${l}`).join("\n")}\n` }).split("## Waiting on you")[1] ?? "";
       const notices = (r: { text: string }) => r.text.split("\n").filter((l) => l.startsWith("[notify] 🚨")).length;
+      /** After the rollback's relink the job and the daemon answer as given (before it the first run's ordinary host answers). */
+      const afterRollback = (print: { rc: number; out: string; err?: string }, daemon: string | undefined) => {
+        const base = hostOf("1.80.2-tabc", undefined, { failCheck: true, afterLink: daemon ?? "" });
+        let linked = false;
+        return (l: string) => {
+          if (linked && l === `launchctl print system/${LBL}`) return { err: "", ...print };
+          const r = base(l);
+          if (l === "brew link tailscale") linked = true;
+          return r;
+        };
+      };
+      test("a print that timed out is not 'not running': the version that was read is said, the check waits flagged with no failure notice and no pointer to the restore", async () => {
+        // Fails on: readDaemon turning a timed-out print into "not running" (and the notice and the restore pointer with it), or dropping the version that was read.
+        const r = await later(await first(), afterRollback({ rc: 124, out: "" }, "1.80.2-tabc"));
+        expect(r.text).toContain("tailscale 1.80.2 FAIL, keg rolled back to 1.78.0 (held), the root copy job could not be read (the daemon answering runs 1.80.2), waiting for it");
+        expect(r.text).not.toContain("the root copy job is not running");
+        expect(notices(r)).toBe(0);
+        expect(JSON.parse(r.files.get(PEND) as string).restoredNotice).toBeUndefined();
+        expect(r.summary.join("\n")).toContain("release-check:tailscale");
+        expect(waitingOf(r)).toContain("the root copy job could not be read");
+        expect(waitingOf(r)).not.toContain("root step's restore");
+        expect(restarts(r)).toEqual([]);
+      });
+      test("a print that failed some other way is unread too, and one with no program line is unread", async () => {
+        // Fails on: the rc test of the unread branch (any rc but 113 read as not running) and the missing-program branch.
+        for (const print of [{ rc: 1, out: "", err: "Operation not permitted" }, { rc: 0, out: "\tstate = running\n" }]) {
+          const r = await later(await first(), afterRollback(print, "1.78.0-tabc"));
+          expect(r.text).toContain("the root copy job could not be read (the daemon answering runs 1.78.0), waiting for it");
+          expect(notices(r)).toBe(0);
+        }
+      });
+      test("a job that runs another program names it and ends as root restore needed, with the version that was read", async () => {
+        // Fails on: the "other" branch of rootStepForRestored (waiting instead of failing, or not naming the program).
+        const r = await later(await first(), afterRollback({ rc: 0, out: "\tstate = running\n\tprogram = /elsewhere/ts-copy\n" }, "1.78.0-tabc"));
+        expect(r.text).toContain(`the root copy job runs /elsewhere/ts-copy, not ${PROG}, its version 1.78.0: root restore needed`);
+        expect(notices(r)).toBe(1);
+        expect(r.files.has(PEND)).toBe(false);
+        expect(restarts(r)).toEqual([]);
+      });
+      test("a job that is not running, with a daemon version that was read, says both", async () => {
+        // Fails on: dropping the version read (the not-running branch of rootStepForRestored).
+        const r = await later(await first(), afterRollback({ rc: 113, out: "", err: "Could not find service" }, "1.80.2-tabc"));
+        expect(r.text).toContain("the root copy job is not running (the daemon answering runs 1.80.2), waiting for it");
+        expect(notices(r)).toBe(1);
+        expect(waitingOf(r)).toContain("run the root step's restore only if the daemon is confirmed not on 1.78.0");
+      });
       for (const [name, answer, why] of [
         ["its version cannot be read", { afterLink: "" }, "the daemon's version could not be read"],
-        ["the job is not running", { afterLink: "1.78.0-tabc", jobDown: true }, "the root copy job is not running"],
+        ["the job is not running", { afterLink: "1.78.0-tabc", jobDown: true }, "the root copy job is not running (the daemon answering runs 1.78.0)"],
       ] as const) {
         test(`after the rollback ${name}: the check waits but never quietly: the FAIL note and the flag every run, the failure notice once, a digest line, and a later run that reads it goes on`, async () => {
           // Fails on: release-checks.ts waiting without `failed` (quiet), without the saved notice (sent every run, or never), or the job-down case read as a version.
@@ -818,7 +870,7 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
           expect(waitingOf(r)).toContain("remove the pending record");
           // The next run, the daemon still unread: said again, flagged again, no second notice.
           const again = await later(r, (l) => (l === `launchctl print system/${LBL}` && answer.jobDown ? { rc: 113, out: "", err: "" } : l === "tailscale status --json" ? { rc: 1, out: "", err: "" } : hostOf("1.78.0-tabc")(l)), { extra: { startUpgraded: false, startUninstalled: true, startLinkedBack: true } });
-          expect(again.text).toContain(`${why}, waiting for it`);
+          expect(again.text).toContain(`${answer.jobDown ? "the root copy job is not running" : why}, waiting for it`);
           expect(again.summary.join("\n")).toContain("release-check:tailscale");
           expect(notices(again)).toBe(0);
           const next = await later(again, hostOf("1.78.0-tabc"), { extra: { startUpgraded: false, startUninstalled: true, startLinkedBack: true } });
@@ -904,6 +956,10 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         const gone = await run({ host: "host-a", dry: true, daemon: "none", startUpgraded: true, formulas: "", lsof: lsofNone, files: { ...files, [PEND]: JSON.stringify({ ...record, rootCopy: mark }) }, rootAnswer: hostOf("1.78.0-tabc") });
         expect(gone.text).toContain("pending — would keep waiting and restart nothing: apply.tailscaleRootCopy is no longer set");
         expect(gone.text).not.toContain("would restart its owner");
+        expect(gone.text).not.toContain("put the keg back");
+        // A saved FAIL not rolled back yet: a live run puts the keg back first (restarting nothing), and the dry run says so.
+        const failed = await run({ host: "host-a", dry: true, daemon: "none", startUpgraded: true, formulas: "", lsof: lsofNone, files: { ...files, [PEND]: JSON.stringify({ ...record, rootCopy: mark, verdict: "fail" }) }, rootAnswer: hostOf("1.78.0-tabc") });
+        expect(failed.text).toContain("would put the keg back (the saved FAIL), keep waiting and restart nothing: apply.tailscaleRootCopy is no longer set");
       });
       test("a dry run over a marked record says what a live run would do and changes nothing", async () => {
         const r = await run({ ...base, dry: true, files: { ...files, [PEND]: JSON.stringify({ ...record, rootCopy: mark }) }, rootAnswer: hostOf("1.78.0-tabc") });

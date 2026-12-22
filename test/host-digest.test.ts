@@ -952,8 +952,10 @@ describe("the root-copy tailscale daemon part (OUP-701)", () => {
     expect(waits("release check: tailscale: its root-copy mark cannot be read while its root-copy check is open")).toContain("no longer set or its mark cannot be read");
     expect(waits("release check: tailscale: the daemon runs 1.80.2, not 1.78.0: root restore needed")).toBe("- tailscale: the keg is back on 1.78.0 and the daemon runs 1.80.2: the root step has to restore the copy; the way out is in docs/tailscale-upgrades.md");
     const unread = "tailscale 1.80.2 FAIL, keg rolled back to 1.78.0 (held), the root copy job is not running, waiting for it";
-    expect(waits(`release check: ${unread}`)).toBe("- tailscale: 1.80.2 failed and its keg is back on 1.78.0, but the root copy job is not running; the check waits with no limit: check the job, run the root step's restore, or remove the pending record (docs/tailscale-upgrades.md)");
-    for (const t of [ended, stuck, gone, unread]) expect(digest(line(`release check: ${t}`))).not.toContain("unrecognized");
+    expect(waits(`release check: ${unread}`)).toBe("- tailscale: 1.80.2 failed and its keg is back on 1.78.0, but the root copy job is not running; the check waits with no limit and asks again every run: check the job and the daemon first, run the root step's restore only if the daemon is confirmed not on 1.78.0, or remove the pending record (docs/tailscale-upgrades.md)");
+    const unreadJob = "tailscale 1.80.2 FAIL, keg rolled back to 1.78.0 (held), the root copy job could not be read (the daemon answering runs 1.80.2), waiting for it";
+    expect(waits(`release check: ${unreadJob}`)).toBe("- tailscale: 1.80.2 failed and its keg is back on 1.78.0, but the root copy job could not be read (the daemon answering runs 1.80.2); the check waits with no limit and asks again every run: read the job again (launchctl print) and the daemon, or remove the pending record (docs/tailscale-upgrades.md)");
+    for (const t of [ended, stuck, gone, unread, unreadJob]) expect(digest(line(`release check: ${t}`))).not.toContain("unrecognized");
   });
   test("an open check with no version read is still a wait, not a note (OUP-711)", () => {
     // Fails on: the open-check pattern of digest.ts matching one word (`\\S+`): "an unread version" was filed under Notes.

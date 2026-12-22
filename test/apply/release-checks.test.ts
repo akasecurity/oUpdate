@@ -326,6 +326,27 @@ describe("decide", () => {
   });
 });
 
+describe("a failed root-copy release whose restored copy cannot be read (OUP-701)", () => {
+  test("a stop that arrives while the failure notice is sent leaves it unmarked, so the next run sends it", async () => {
+    // Fails on: release-checks.ts marking restoredNotice without asking stopping() after the notify (a notice made while stopping was never sent, and would never be sent again).
+    const h = env({ check: { "1.2.0": [0] }, dirs: ["/brew/Cellar/gadget/1.2.0"], linked: "1.2.0", kegs: ["1.2.0"] });
+    let stop = false;
+    h.e.notify = async (t) => void (h.notices.push(t), (stop = true));
+    const rec = { ...P, ownerRestarted: true, verdict: "fail" as const, after: "skip" as const, trusted: true, rolledBack: true, rootCopy: { label: "org.example.rootd", program: "/opt/x/ts", startedAt: "2026-10-26T04:00:00Z" } };
+    const busy = { save: async () => {}, restartOwner: async () => ({ kind: "busy" as const, note: "the root copy job is not running" }), scan: async () => [], stopping: () => stop };
+    const d = await resume(h.e, CHECK, rec, busy);
+    expect(d.stopped).toBe(true);
+    expect(h.notices.length).toBe(1);
+    expect((rec as { restoredNotice?: true }).restoredNotice).toBeUndefined();
+    stop = false;
+    h.e.notify = async (t) => void h.notices.push(t);
+    const d2 = await resume(h.e, CHECK, rec, busy);
+    expect(d2.wait).toBe(true);
+    expect(h.notices.length).toBe(2);
+    expect((rec as { restoredNotice?: true }).restoredNotice).toBe(true);
+  });
+});
+
 describe("rollback: review round 3 (3b26f7e)", () => {
   test("2: a rollback killed after the uninstall, before the link: recovery links and trusts again (the opt link is missing, the sole installed version is not taken for it)", async () => {
     // The killed run removed 1.3.0; nothing is linked; only 1.2.0 is installed. It had recorded the trust.

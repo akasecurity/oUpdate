@@ -12,7 +12,7 @@ export interface RootCopyEnv {
   /** The text of a file, or undefined when there is none (the root step's result file). Optional: without it the result file says nothing. */
   readFile?(path: string): Promise<string | undefined>;
   /** One read of the host: launchctl print, stat, ls, the tailscale CLI. Soft: a timeout or a failure is an answer, never a throw. */
-  ask(argv: string[]): Promise<{ rc: number; out: string }>;
+  ask(argv: string[]): Promise<{ rc: number; out: string; err?: string }>;
   exists(path: string): Promise<boolean>;
   home: string;
   uid: number;
@@ -212,12 +212,26 @@ async function restoredFrom(env: RootCopyEnv, rc: RootCopyConfig, daemon: string
 
 /** What `launchctl print` and `tailscale status` say of the root-copy daemon now. `version` is undefined when it could not be read. */
 export interface DaemonRead {
+  /**
+   * What `launchctl print` said of the job, four separate answers: running the program of the mark; not running (the print answered: state not running, or no such service); running another
+   * program (`program`); unread (the print timed out or failed some other way, or had no program line). Never one answer for all four.
+   */
+  job: "running" | "not-running" | "other" | "unread";
   runsProgram: boolean;
+  /** The program the job runs when it is another one. */
+  program?: string;
   version?: string;
 }
 export async function readDaemon(env: RootCopyEnv, mark: { label: string; program: string }): Promise<DaemonRead> {
   const printed = await env.ask(["launchctl", "print", `system/${mark.label}`]);
-  const runsProgram = printed.rc === 0 && printedRunning(printed.out) && parsePrintCommand(printed.out)[0] === mark.program;
+  let job: DaemonRead["job"];
+  let program: string | undefined;
+  // A print that timed out answers rc 124 (never 0 or 113), so it lands in the unread branch with every other failure.
+  if (printed.rc === 0) {
+    program = printedRunning(printed.out) ? parsePrintCommand(printed.out)[0] : undefined;
+    job = !printedRunning(printed.out) ? "not-running" : program === undefined || program === "" ? "unread" : program === mark.program ? "running" : "other";
+  } else job = printed.rc === 113 || /Could not find service/.test(`${printed.out}\n${printed.err ?? ""}`) ? "not-running" : "unread";
+  const runsProgram = job === "running";
   const st = await env.ask([env.tailscale, "status", "--json"]);
   let version: string | undefined;
   try {
@@ -226,7 +240,7 @@ export async function readDaemon(env: RootCopyEnv, mark: { label: string; progra
   } catch {
     version = undefined;
   }
-  return { runsProgram, ...(version !== undefined ? { version } : {}) };
+  return { job, runsProgram, ...(job === "other" ? { program } : {}), ...(version !== undefined ? { version } : {}) };
 }
 
 export interface RootStepAnswer {
@@ -236,7 +250,12 @@ export interface RootStepAnswer {
   flag?: string;
   /** The restore is the root step's: the daemon is not on the version the keg was put back to. */
   rootRestore?: true;
+  /** A wait whose cause is that launchctl could not be read: no failure notice for that alone, and no pointer to the root step's restore. */
+  jobUnread?: true;
 }
+
+/** Free text of the root step as one piece of a note: the digest splits a note at ", " and "; ", and an unclosed bracket would join the next note to it. */
+const oneNote = (t: string) => t.split(/\s*[;,]\s*/).map((x) => x.replace(/[()]/g, "").trim()).filter(Boolean).join(" / ");
 
 /**
  * The answer of restartOwner("new") on a marked record: nothing is restarted, the answer is read. The daemon decides success: the job runs `program` and its version is `to` -> ok. The result file
@@ -254,7 +273,7 @@ export async function rootStepForNew(env: RootCopyEnv, mark: RootCopyMark, p: { 
   // waiting), but the wait says so and is flagged. Never a rollback and never a failed release: nothing was swapped.
   const failedNow = r && r.outcome === "FAILED" && r.label === mark.label && r.at >= Math.floor(Date.parse(mark.startedAt) / 1000) && (r.version === "-" || sameVersion(r.version, p.to));
   const third = d.version !== undefined && !sameVersion(d.version, p.to) && !sameVersion(d.version, p.from) ? ` (the daemon is on a third version ${baseVersion(d.version)})` : "";
-  return { kind: "busy", note: `waiting for the root step to ${p.to}${third}`, ...(failedNow ? { flag: `tailscale: the root step failed${r!.text ? `: ${r!.text.replaceAll(";", ",")}` : ""}` } : {}) };
+  return { kind: "busy", note: `waiting for the root step to ${p.to}${third}`, ...(failedNow ? { flag: `tailscale: the root step failed${r!.text ? `: ${oneNote(r!.text)}` : ""}` } : {}) };
 }
 
 /**
@@ -264,11 +283,15 @@ export async function rootStepForNew(env: RootCopyEnv, mark: RootCopyMark, p: { 
 export async function rootStepForRestored(env: RootCopyEnv, mark: RootCopyMark, p: { from: string }): Promise<RootStepAnswer> {
   const d = await readDaemon(env, mark);
   if (d.runsProgram && d.version !== undefined && sameVersion(d.version, p.from)) return { kind: "ok", note: `the daemon runs ${baseVersion(p.from)} from the root copy` };
-  // A daemon that is still coming up after the root step's own rollback is not a failure: a job that is not running, or a version that cannot be read, waits (asked again next run). It does not
-  // wait quietly: the caller says so every run, sends the failure notice once and the digest files it under "Waiting on you" (release-checks.ts, digest.ts).
-  if (!d.runsProgram) return { kind: "busy", note: "the root copy job is not running" };
-  if (d.version === undefined) return { kind: "busy", note: "the daemon's version could not be read" };
-  return { kind: "failed", note: `daemon still on ${baseVersion(d.version)}: root restore needed`, rootRestore: true };
+  // Four answers, never one: a job that is not running, a job running another program, a job launchctl could not be read for, and a job running the copy whose version is unread. A version that was read
+  // is always said. A wait is never quiet: the caller says so every run, sends the failure notice once (not for an unread launchctl alone), and the digest files it under "Waiting on you".
+  const ver = d.version !== undefined ? baseVersion(d.version) : undefined;
+  const answering = ver !== undefined ? ` (the daemon answering runs ${ver})` : "";
+  if (d.job === "other") return { kind: "failed", note: `the root copy job runs ${d.program}, not ${mark.program}${ver !== undefined ? `, its version ${ver}` : ""}: root restore needed`, rootRestore: true };
+  if (d.job === "unread") return { kind: "busy", note: `the root copy job could not be read${answering}`, jobUnread: true };
+  if (d.job === "not-running") return { kind: "busy", note: `the root copy job is not running${answering}` };
+  if (ver === undefined) return { kind: "busy", note: "the daemon's version could not be read" };
+  return { kind: "failed", note: `daemon still on ${ver}: root restore needed`, rootRestore: true };
 }
 
 /**

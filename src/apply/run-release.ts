@@ -46,7 +46,8 @@ export async function releaseChecksSection(rt: RunCtx) {
     if (dryRun) {
       // (A damaged mark with the setting on is set aside at load as an old record, so only the gone setting reaches here.)
       if (p.rootCopy !== undefined && !cfg.tailscaleRootCopy) {
-        log.push(`  dry-run: release check ${f} ${p.to ?? "?"} pending — would keep waiting and restart nothing: apply.tailscaleRootCopy is no longer set`);
+        // A record with a saved FAIL that is not rolled back yet: a live run puts the keg back first (restarting nothing), then waits.
+        log.push(`  dry-run: release check ${f} ${p.to ?? "?"} pending — would ${p.verdict === "fail" && !p.rolledBack ? "put the keg back (the saved FAIL), " : ""}keep waiting and restart nothing: apply.tailscaleRootCopy is no longer set`);
         continue;
       }
       if (rootCopyMarkOf(p)) {

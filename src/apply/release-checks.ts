@@ -62,9 +62,9 @@ export interface PendingCheck {
    * The mark of the root-copy flow (tailscale-root-copy.ts RootCopyMark: label, program, result, startedAt, superseding), written with the first save of an attempt on a host with apply.tailscaleRootCopy,
    * before brew upgrade. A marked record waits for the root step and never restarts the daemon; an unmarked open record on such a host is set aside untouched.
    */
+  rootCopy?: { label: string; program: string; result?: string; startedAt: string; superseding?: true };
   /** The failure notice of a failed release whose restored root copy cannot be read was sent (once, whatever the later runs say). */
   restoredNotice?: true;
-  rootCopy?: { label: string; program: string; result?: string; startedAt: string; superseding?: true };
   /** The versions whose sweep record is still to be removed (unauthorized or dropped ones): set with the verdict, cleared once the file is gone. */
   invalidate?: string[];
   /**
@@ -825,6 +825,8 @@ export type OwnerResult = {
   flag?: string;
   /** The root-copy flow after a rollback: the daemon is not on the restored version, the root step must restore the copy. */
   rootRestore?: true;
+  /** The root-copy flow after a rollback: launchctl could not be read (a wait; no failure notice for that alone). */
+  jobUnread?: true;
 };
 
 /** The processes mapping a keg of the formula: by pid, with the keg directory each maps. */
@@ -1057,8 +1059,10 @@ export async function resume(
     if (rs.kind === "busy" && p.rootCopy) {
       // The release failed here and its keg is back, but the root copy cannot be read as restored: the wait has no limit, and it is never quiet: the FAIL note and the flag every run (failed),
       // the failure notice once (saved on the record).
-      if (!p.restoredNotice) {
-        await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, keg rolled back to ${p.from}, ${rs.note}</b>\n${p.to} held. ${p.from} is not checked until the root copy can be read: ${rs.note}. The check waits and asks again every run: check the job, run the root step's restore, or remove the pending record (docs/tailscale-upgrades.md).\n${scores}\nLog: ${log}`);
+      if (!p.restoredNotice && !rs.jobUnread) {
+        await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, keg rolled back to ${p.from}, ${rs.note}</b>\n${p.to} held. ${p.from} is not checked until the root copy can be read: ${rs.note}. The check waits and asks again every run: check the job and the daemon first, run the root step's restore only if the daemon is confirmed not on ${p.from}, or remove the pending record (docs/tailscale-upgrades.md).\n${scores}\nLog: ${log}`);
+        // A notice made while oupdate is stopping was never sent: not marked as sent.
+        if (o.stopping()) return { stopped: true };
         p.restoredNotice = true;
         await o.save();
       }
