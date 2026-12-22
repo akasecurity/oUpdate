@@ -1,9 +1,8 @@
 // OUP-326 item 2: <stateDir>/last-run.json, the result of a real run.
 import { describe, expect, test } from "bun:test";
 import type { AppNet } from "../../src/apply/appbundle.ts";
-import { applyHost } from "../../src/apply/run.ts";
 import { isoZone } from "../../src/apply/last-run.ts";
-import { fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
+import { applyHost, fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
 
 const FILE = "/state.test/last-run.json";

@@ -3,7 +3,6 @@ import { describe, expect, test } from "bun:test";
 import { parseApplyConfig } from "../../src/apply/config.ts";
 import type { Exec } from "../../src/apply/exec.ts";
 import { realFs } from "../../src/apply/fs.ts";
-import { applyHost } from "../../src/apply/run.ts";
 import { baseVersion, sameVersion } from "../../src/apply/tailscale-verify.ts";
 import { busyCheck, DEFAULT_CANARY_ORDER, recordDir, isTailscaleCask, parseSweepList, readSweep, recordName, recordPath, sweepTurn, turnFor, verifyPeers } from "../../src/apply/tailscale-sweep.ts";
 import { ATTEMPTS, KILL_GRACE_MS, maxVerifyMs, parseArgs, PING_TIMEOUT_MS, RETRY_WAIT_MS, runCommand, SETTLE_MS, STATUS_TIMEOUT_MS, verify, type Run } from "../../src/apply/tailscale-verify.ts";
@@ -13,7 +12,7 @@ import { constants, tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { ownerGate, rollbackRestartOpts } from "../../src/apply/run-release.ts";
 import { brewView, failOptLink, installedAbove, invalidateRecord, loadPending, pruneOlderKegs, rollback, runCheck, staleSweepRecords, type ReleaseEnv } from "../../src/apply/release-checks.ts";
-import { fakeHost, fakeTypeB, testConfig } from "./host-fixture.ts";
+import { applyHost, fakeHost, fakeTypeB, testConfig } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
 import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
 

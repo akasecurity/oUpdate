@@ -2,9 +2,8 @@
 // (<stateDir>/runs/<YYYYMMDD-HHMMSS>.json). Versions and names only: nothing is read from secrets.
 // A dry run writes nothing. Only exec and the in-memory fs are stubbed (fakeHost); applyHost is real.
 import { describe, expect, test } from "bun:test";
-import { applyHost } from "../../src/apply/run.ts";
 import { makeRunRecord, runRecordPath } from "../../src/apply/run-record.ts";
-import { fakeHost, testConfig } from "./host-fixture.ts";
+import { applyHost, fakeHost, testConfig } from "./host-fixture.ts";
 
 const now = new Date(2026, 10, 19, 8, 30, 5);
 const FILE = runRecordPath("/state.test", now);

@@ -99,6 +99,8 @@ export interface ApplyPlan {
   holds: Record<string, string>;
   typeAHeld: string[];
   typeAUp: string[];
+  /** A Type A name's would-upgrade is conditional: key to the condition (a cask whose update goes through a restart rule). */
+  typeAIf: Record<string, string>;
 }
 
 export class PhaseTimeout extends Error {}
@@ -260,7 +262,7 @@ export function newBrewState(dryRun: boolean) {
     dryUpdateSkipped: false,
     /** A dry run's Type A formulas and casks the live run would upgrade, "<name> <from> -> <to>" each. */
     wouldUpgrade: [] as string[],
-    /** A dry run's Type A casks the live run would hold (needs sudo, brew info unreadable, running, processes unreadable): "<name> (<reason>)" each. */
+    /** A dry run's Type A casks the live run would hold (needs sudo, brew info unreadable, running, processes unreadable, check timed out): "<name> (<reason>)" each. */
     wouldHold: [] as string[],
     /** Set when the brew section starts, cleared once the pins are read: a call that times out before then leaves the holds unread, so the brew lane's stuck tracking is skipped. */
     holdsUnread: false,
@@ -342,7 +344,7 @@ export function newBrewState(dryRun: boolean) {
     /** The formulae whose restarts all exited 0 this run: their old keg is cleaned at the end of the brew phase. */
     runtimeClean: [] as string[],
     /** The decisions as data (ApplyPlan); the first hold of a name stays. */
-    plan: { holds: new Map<string, string>(), typeAHeld: new Set<string>(), typeAUp: new Set<string>() },
+    plan: { holds: new Map<string, string>(), typeAHeld: new Set<string>(), typeAUp: new Set<string>(), typeAIf: new Map<string, string>() },
   };
 }
 

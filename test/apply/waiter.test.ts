@@ -795,6 +795,8 @@ describe("owner waiter", () => {
       expect(await lk.take(lock)).toBe(false);
       expect(readFileSync(`${lock}.info`, "utf8")).toBe("7 holder\n");
     });
+    // The real flock runs on the two systems the repo supports (macOS, and Linux where CI runs): the errno read is a different libc symbol on each.
+    const FLOCK_OS = process.platform === "darwin" || process.platform === "linux";
     describe("held(): is another process holding the lock (OUP-700)", () => {
       test("a path that does not exist is not held, and is not created", async () => {
         const { d, lock } = fresh();
@@ -813,17 +815,29 @@ describe("owner waiter", () => {
         expect(await makeFlockLock({ flock: (_fd, op) => (seen.push(op), 0), pid: 1, startTime: () => "x" }).held(lock)).toBe(false);
         expect(seen).toEqual([1 | 4, 8]);
       });
-      test("a marker file that cannot be opened is unknown, not free and not held", async () => {
-        const { lock } = fresh();
-        writeFileSync(lock, "");
-        chmodSync(lock, 0o000);
+      // A parent folder that cannot be searched makes the open fail with EACCES, which existsSync would have read as "no file": unknown, so it throws. Root searches any folder, so this
+      // cannot be shown as root: it is skipped there, visibly (the runner lists it as skipped).
+      test.skipIf(process.getuid?.() === 0)("a marker whose parent folder cannot be searched is unknown, not free and not held", async () => {
+        const { d, lock } = fresh();
+        const sub = join(d, "locked");
+        mkdirSync(sub);
+        const inner = join(sub, "brew-live.lock");
+        writeFileSync(inner, "");
+        chmodSync(sub, 0o000);
         try {
-          if (process.getuid?.() !== 0) await expect(makeFlockLock({ flock: () => 0, pid: 1, startTime: () => "x" }).held(lock)).rejects.toThrow(/open failed/);
+          await expect(makeFlockLock({ flock: () => 0, pid: 1, startTime: () => "x" }).held(inner)).rejects.toThrow(/open failed/);
         } finally {
-          chmodSync(lock, 0o600);
+          chmodSync(sub, 0o700);
         }
+        expect(lock).toBeTruthy();
       });
-      test.if(process.platform === "darwin")("real flock: held while another process holds it; a holder killed outright (crash) leaves no marker; a leftover info file naming a live pid is not one", async () => {
+      test("a path under a plain file (ENOTDIR) is unknown too, only a missing file is not held", async () => {
+        const { d } = fresh();
+        const file = join(d, "plain");
+        writeFileSync(file, "");
+        await expect(makeFlockLock({ flock: () => 0, pid: 1, startTime: () => "x" }).held(join(file, "brew-live.lock"))).rejects.toThrow(/open failed/);
+      });
+      test.if(FLOCK_OS)("real flock: held while another process holds it; a holder killed outright (crash) leaves no marker; a leftover info file naming a live pid is not one", async () => {
         const { d, lock } = fresh();
         const mod = join(import.meta.dir, "../../src/apply/owner-waiter.ts");
         const child = join(d, "child.ts");
@@ -847,7 +861,7 @@ describe("owner waiter", () => {
         await probe.release(lock);
       }, 30_000);
     });
-    test.if(process.platform === "darwin")("real flock across processes: refused while the holder lives, free once it exits without unlocking", async () => {
+    test.if(FLOCK_OS)("real flock across processes: refused while the holder lives, free once it exits without unlocking", async () => {
       const { d, lock } = fresh();
       const mod = join(import.meta.dir, "../../src/apply/owner-waiter.ts");
       const child = join(d, "child.ts");

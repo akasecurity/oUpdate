@@ -547,8 +547,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   });
 
   // ── brew ──
-  // A live run records that its brew work is under way (a dry run that sees it skips its own brew update). Never waited for and never a failure: a marker that cannot be
-  // taken or written is logged and the run goes on without one.
+  // A live run records that its brew work is under way (a dry run that sees it skips its own brew update). Never a failure: a marker that cannot be taken or written is logged and the run goes on
+  // without one. The take waits a little (below, 160 ms at most) when a dry run's probe holds the lock for an instant.
   if (!dryRun) {
     try {
       // A dry run's probe holds a shared lock for an instant, which refuses this take: a few more tries, a very short wait apart (the one wait a live run makes for it, 160 ms at most).
@@ -647,7 +647,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     b.linkageNote = [await linkageRepair(rt, l.bad, l.note), l.undeclared].filter(Boolean).join("; ");
   });
   // The last step that can run a brew install, upgrade, reinstall or relink is done (the linkage repair's reinstall is the last one: brewSection, relink and restart, deferred
-  // casks, the release checks' upgrade and rollback, then this): the marker goes. Cleanup and the steps below only read brew or restart services.
+  // casks, the release checks' upgrade and rollback, then this): the marker goes. The steps below do not install, upgrade or relink; a named cleanup of old kegs (`brew cleanup <formula>`, after the restarts) runs after the marker goes, and removes only what an install left behind.
   if (brewMarker.held) {
     brewMarker.held = false;
     await ownerLock.release(brewMarker.path).catch(() => undefined);

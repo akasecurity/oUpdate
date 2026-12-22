@@ -5,6 +5,7 @@ import type { ApplyConfig } from "../../src/apply/config.ts";
 import { DEFAULTS } from "../../src/apply/config.ts";
 import type { Exec, ExecResult } from "../../src/apply/exec.ts";
 import type { ApplyFs } from "../../src/apply/fs.ts";
+import { applyHost as applyHostReal } from "../../src/apply/run.ts";
 import type { PinFile } from "../../src/apply/pins.ts";
 import type { awaitingTapApproval, TypeBRun, typeBUpgrades } from "../../src/apply/typeb.ts";
 import { outdatedVersions } from "../../src/apply/taps.ts";
@@ -331,3 +332,10 @@ export function fakeTypeB(rc: 0 | 1 | 2 = 0, kind = "formula-only, prebuilt", un
   };
   return { seen, budgets, typeB: { upgrades, awaiting } };
 }
+
+/**
+ * The owner lock a live run takes in tests: always granted, never the kernel's. A live run takes a marker lock under its state folder (brew-live.lock); a test that left
+ * `ownerLock` out would flock a real file path. Every test that runs applyHost uses `applyHost` from here, which fills it in; a test that scripts the lock passes its own. (Every test file that runs applyHost imports it from here.)
+ */
+export const stubOwnerLock = { take: async () => true, release: async () => {}, held: async () => false };
+export const applyHost: typeof applyHostReal = (cfg, exec, fs, opts) => applyHostReal(cfg, exec, fs, { ownerLock: stubOwnerLock, ...opts });

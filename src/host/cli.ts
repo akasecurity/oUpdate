@@ -302,7 +302,7 @@ export async function sweepReadMain(c: Extract<HostCommand, { mode: "sweep-read"
   return 0;
 }
 
-/** `host --readiness`: the latest-readiness report (readiness.ts). Prints it; upgrades and writes nothing of oUpdate's own (its dry run's brew update, skipped while a live apply is running its brew work, refreshes Homebrew's tap metadata). */
+/** `host --readiness`: the latest-readiness report (readiness.ts). Prints it; upgrades nothing and writes only the freshness record under the state folder (its dry run's brew update, skipped while a live apply is running its brew work, refreshes Homebrew's tap metadata). */
 export async function readinessMain(c: Extract<HostCommand, { mode: "readiness" }>, deps: { exec: Exec; fs: ApplyFs; now?: Date; out?: (line: string) => void }): Promise<number> {
   const r = await readiness(loadConfig(c), deps.exec, deps.fs, { ...(deps.now ? { now: deps.now } : {}) });
   for (const l of r.lines) (deps.out ?? ((x: string) => console.log(x)))(l);

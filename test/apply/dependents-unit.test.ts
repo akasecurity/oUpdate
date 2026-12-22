@@ -1,7 +1,6 @@
 // OUP-326 item 4: outdated formulae that use each other are upgraded as one `brew upgrade a b c`.
 import { describe, expect, test } from "bun:test";
-import { applyHost } from "../../src/apply/run.ts";
-import { fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
+import { applyHost, fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
 
 const upgrades = (calls: string[]) => calls.filter((c) => c.startsWith("brew upgrade"));

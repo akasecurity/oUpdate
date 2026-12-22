@@ -2,9 +2,8 @@
 // A dry run prints what it would refuse; a real run never refuses and never runs the probes.
 // Only exec is stubbed (fakeHost); preflight() and applyHost() are real.
 import { describe, expect, test } from "bun:test";
-import { applyHost } from "../../src/apply/run.ts";
 import { PREFLIGHT_MIN_FREE_GIB, preflight } from "../../src/apply/preflight.ts";
-import { fakeHost, fakeTypeB, testConfig } from "./host-fixture.ts";
+import { applyHost, fakeHost, fakeTypeB, testConfig } from "./host-fixture.ts";
 
 const DF = (gib: number) => ({ rc: 0, out: `Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/d1 971350180 1 ${gib * 1048576} 89% /System/Volumes/Data\n` });
 const CURL = (u: string) => `curl -q -g -sS -o /dev/null -I -m 10 -w %{http_code} -- ${u}`;

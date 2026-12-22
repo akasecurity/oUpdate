@@ -3,11 +3,10 @@
 import { describe, expect, test } from "bun:test";
 import { hostname } from "node:os";
 import { ROW_TIMEOUT_MS, lapTimer } from "../machine-speed.ts";
-import { applyHost } from "../../src/apply/run.ts";
 import { parseHostCommand } from "../../src/host/cli.ts";
 import { hasError, npmQuiet, readiness } from "../../src/host/readiness.ts";
 import type { Exec } from "../../src/apply/exec.ts";
-import { fakeHost, testConfig } from "./host-fixture.ts";
+import { applyHost, fakeHost, testConfig, type HostScript } from "./host-fixture.ts";
 
 const VERBOSE = "alpha (1.0) < 2.0\nbeta (1.0) < 2.0\nhomebrew/core/tailscale (1.104.4) < 1.106.0\n";
 const base = {
@@ -447,6 +446,37 @@ describe("fourth amend: survivors and lows", () => {
     expect(t).toContain("brew update FAILED (rc 1) in the dry run: the outdated lists below are against the index as it is");
     const ok = (await readiness(testConfig({ pinRoots: ["/r"] }), fakeHost(base).exec, fakeHost(base).fs, {})).lines.join("\n");
     expect(ok).not.toContain("brew update FAILED");
+  });
+  test("a failed dry-run brew update is trouble: rc 1; a skipped one and a good one are not", async () => {
+    // Fails on: the failed update being a plain line (readiness.ts), not note(): the report said FAILED and still returned rc 0.
+    const clean: HostScript = { ...base, answers: { ...base.answers, "curl -q -g -sS -o /dev/null -I -m 10 -w %{http_code} -- https://formulae.brew.sh/": { rc: 0, out: "200" }, "mas outdated": { rc: 0, out: "" } } };
+    const go = async (script: HostScript, o: Parameters<typeof readiness>[3] = {}) => {
+      const h = fakeHost(script);
+      return readiness(testConfig({ pinRoots: ["/r"] }), h.exec, h.fs, o);
+    };
+    expect((await go(clean)).rc).toBe(0);
+    expect((await go({ ...clean, answers: { ...clean.answers, "brew update": { rc: 1, out: "error: Failed to fetch tap" } } })).rc).toBe(1);
+    expect((await go(clean, { ownerLock: { take: async () => true, release: async () => {}, held: async () => true } })).rc).toBe(0);
+  });
+  describe("the plan column carries a live run's hold reason and the restart condition for a cask", () => {
+    const caskBase = {
+      ...base, formulas: "", verbose: "", pinned: "", pinFiles: [], casks: "app other", caskTaps: { app: "homebrew/cask", other: "homebrew/cask" },
+      answers: { ...base.answers, "brew outdated --formula --verbose": { rc: 0, out: "" }, "brew outdated --cask --greedy-auto-updates --verbose": { rc: 0, out: "app (1.0) != 1.1\nother (2) != 3\n" } },
+      lsof: ["COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nlaunchd 1 root txt REG 1,4 1 2 /sbin/launchd\n", "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nlaunchd 1 root txt REG 1,4 1 2 /sbin/launchd\n"],
+    };
+    test("a cask a live run would hold says why in its row", async () => {
+      // Fails on: the plan column reading "not planned by the dry run" for a cask the dry run named under would hold.
+      const h = fakeHost({ ...caskBase, sudoCasks: ["app"] });
+      const t = (await readiness(testConfig({}), h.exec, h.fs, {})).lines.join("\n");
+      expect(t).toContain("app 1.0 → 1.1 | pin: none | plan: held (a live run would hold it: needs sudo)");
+      expect(t).toContain("other 2 → 3 | pin: none | plan: Type A, would upgrade");
+    });
+    test("a cask whose update goes through a restart rule carries that condition", async () => {
+      const RUN = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\ngcloud 55 u txt REG 1,4 1 2 /brew/Caskroom/app/1.0/bin/gcloud\n";
+      const h = fakeHost({ ...caskBase, lsof: [RUN, caskBase.lsof[0]!] });
+      const t = (await readiness(testConfig({ runningApps: [{ cask: "app", policy: "restart", stop: ["/opt/app.test/stop"], start: ["/opt/app.test/start"] }] }), h.exec, h.fs, {})).lines.join("\n");
+      expect(t).toContain("app 1.0 → 1.1 | pin: none | plan: Type A, would upgrade (its restart rule quits and restarts the app)");
+    });
   });
   test("a live apply running on the host: readiness skips the dry run's brew update and says so (skipped, not failed)", async () => {
     const h = fakeHost(base);

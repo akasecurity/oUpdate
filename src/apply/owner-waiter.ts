@@ -32,7 +32,7 @@
 // taking never rewrite one file), outcomes/<time>-<pid>-<n>.txt (one per result, read and removed one
 // by one), failed (one label per line), inprogress.json, lock (flocked, never deleted) and lock.info.
 
-import { closeSync, existsSync, mkdirSync, openSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, writeFileSync } from "node:fs";
 import { dlopen, FFIType, read } from "bun:ffi";
 import { basename, dirname, join, resolve } from "node:path";
 import { LOG_ONLY, stillRunningAfterTimeout, type Exec } from "./exec.ts";
@@ -1091,13 +1091,14 @@ export function makeFlockLock(deps: FlockDeps) {
      */
     held: async (path: string): Promise<boolean> => {
       if (held.has(path)) return true;
-      if (!existsSync(path)) return false;
       // Only EWOULDBLOCK says another process holds it. Anything else (a file that cannot be opened, EBADF, EINVAL, ENOLCK, an errno that could not be read) is unknown:
       // it throws, and the caller decides (a dry run runs its update and says the marker could not be read).
       let fd: number;
       try {
         fd = openSync(path, "r");
       } catch (e) {
+        // No such file: nobody has ever taken it, so it is not held (and is not created). Any other failure (a folder that cannot be searched, not a directory) says nothing either way.
+        if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
         throw new Error(`open failed: ${e instanceof Error ? e.message : String(e)}`);
       }
       try {
