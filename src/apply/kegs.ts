@@ -208,6 +208,8 @@ export interface KegOptions {
    * (the run that holds the lock restarts and rolls back; a restart from here would race it).
    */
   lockedPkgs?: ReadonlySet<string>;
+  /** Packages this run leaves alone by rule (a root-copy host's tailscale, tailscale-root-copy.ts): a process on a stale keg of theirs is reported, never restarted, handed off or queued. */
+  leftAlonePkgs?: ReadonlySet<string>;
   /**
    * Racks of records found changed at the early take of the sweep lock (latched for the run): a process that maps any keg of one of them is reported and never restarted, handed off or
    * queued, whichever other stale package's keg it also maps (the row of that other package would otherwise act on the process).
@@ -824,6 +826,13 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
       add(stale, h.pkg);
       mark(h.pkg, "orphans", h.pid);
       add(unresolved, `${h.pkg}(upgraded unchecked, not restarted)`);
+      return;
+    }
+    if (o.leftAlonePkgs?.has(h.pkg)) {
+      log.push(staleLine, `    ${h.pkg}: this host runs its daemon from a root copy (apply.tailscaleRootCopy) — pid ${h.pid} is reported, never restarted or queued here`);
+      add(stale, h.pkg);
+      mark(h.pkg, "reported", h.pid);
+      reportedKegs.add(h.keg);
       return;
     }
     if (o.lockedPkgs?.has(h.pkg)) {

@@ -235,7 +235,10 @@ const PARTS: Part[] = [
     re: /^release check: (.*)$/,
     on: (m, o) => {
       for (const note of rcNotes(m[1]!)) {
-        if (!RC_BAD.test(note)) o.notes.push(`release check: ${one(note)}`);
+        // A tailscale check left open when the root copy was set up waits on a person for ever (apply.tailscaleRootCopy): decide it or clear it by hand.
+        const open = /^tailscale: a check of (\S+) from before the root copy is open/.exec(note);
+        if (open) o.waiting.push(`tailscale: a check of ${open[1]} from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)`);
+        else if (!RC_BAD.test(note)) o.notes.push(`release check: ${one(note)}`);
         // A FAILED part naming the check already waits on you for it.
         else if (!o.failed.has(`release-check:${note.match(/^[^\s:]+/)?.[0] ?? ""}`)) o.waiting.push(`release check: ${one(note)}; read the run log`);
       }
@@ -250,6 +253,21 @@ const PARTS: Part[] = [
       else o.notes.push(`tailscale: the keg moved, the daemon runs a pinned copy ${m[1]}`);
     },
   },
+  // The same note for a daemon that runs from a root-owned copy on purpose (apply.tailscaleRootCopy). A note only when the job runs the configured copy and its version was read and is not
+  // newer than the keg; every other text of the step is a thing to check.
+  {
+    re: /^root copy (\d+(?:\.\d+)+) \(intended\)(?:, BEHIND the keg (\d+(?:\.\d+)+): root step due|, keg revision (_\d+) not compared)?$/,
+    on: (m, o) => {
+      if (m[2] !== undefined) o.waiting.push(`tailscale: the daemon runs from the configured root copy, version ${m[1]}, behind the keg ${m[2]}: root step due`);
+      // A revision of the same release: nothing can be done about it, so it is a note, not something that waits on you.
+      else if (m[3] !== undefined) o.notes.push(`tailscale: the daemon runs from the configured root copy, version ${m[1]}; the keg is a revision (${m[3]}) of that release, which the daemon's version does not show, so whether the root step is due is not known`);
+      else o.notes.push(`tailscale: the daemon runs from the configured root copy, version ${m[1]}`);
+    },
+  },
+  { re: /^root copy job (\S+) is not running from (\S+)$/, on: (m, o) => void o.waiting.push(`tailscale: the root copy's job ${m[1]} is not running from ${m[2]}; check it`) },
+  { re: /^root copy \(version not read\), not compared with the keg$/, on: (_m, o) => void o.waiting.push("tailscale: the root copy's version was not read, so it was not compared with the keg; check it") },
+  { re: /^root copy (\d+(?:\.\d+)+), keg version not read, not compared$/, on: (m, o) => void o.waiting.push(`tailscale: the root copy runs ${m[1]}; the keg's version was not read, so they were not compared`) },
+  { re: /^root copy (\d+(?:\.\d+)+), NEWER than the keg (\d+(?:\.\d+)+)$/, on: (m, o) => void o.waiting.push(`tailscale: the root copy runs ${m[1]}, newer than the keg ${m[2]} in use (after a keg rollback?); check it`) },
   { re: /^GATEKEEPER pending: (.*)$/s, open: /^[^\s:]+: (?:\d+ unapproved|not checked)/, on: (m, o) => { for (const n of m[1]!.split("; ")) o.waiting.push(`Gatekeeper: ${one(n)}`); } },
   { re: /^(\S+) QUARANTINED — unreviewed install, not restarting \((.*)\)$/, on: (m, o) => void o.waiting.push(`${one(m[1]!)}: an unreviewed install is quarantined and not restarted; review it (${one(m[2]!)})`) },
   { re: /^(\S+) quarantined — not restarting \(see (.*)\)$/, on: (m, o) => void o.waiting.push(`${one(m[1]!)}: quarantined and not restarted; review it (${one(m[2]!)})`) },

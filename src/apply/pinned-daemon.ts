@@ -12,6 +12,8 @@ export interface PinnedDaemonEnv {
   realPath?(path: string): Promise<string | undefined>;
   home: string;
   uid: number;
+  /** The tailscale command line tool: with a root copy, its `status --json` gives the daemon's version (a root-owned copy is not run from here). */
+  tailscale?: string;
 }
 
 /** How long one read (brew, launchctl, the pinned program's --version) may take: a hung pinned binary must not stall the run. */
@@ -33,7 +35,31 @@ export function versionBehind(a: string, b: string): boolean {
  * What to say about the tailscale daemon after the keg was upgraded: "" when the daemon runs from the keg (or none is found), else
  * "keg moved, daemon on pinned copy <version>", with " BEHIND the keg <keg>" when the pin is older. `keg` is the keg version, when known.
  */
-export async function pinnedDaemonNote(env: PinnedDaemonEnv, o: { brew: string; keg: string | undefined }): Promise<string> {
+export async function pinnedDaemonNote(env: PinnedDaemonEnv, o: { brew: string; keg: string | undefined; rootCopy?: { label: string; program: string } }): Promise<string> {
+  // A deliberate root copy (apply.tailscaleRootCopy): never read as a stale pin, never "keg moved". What is known is said, and "(intended)" only when the job runs the configured program and
+  // its version was read and is not newer than the keg: a job that is not loaded or runs another program, a version that was not read or not compared, and a daemon newer than the keg
+  // (the state after a keg rollback) are each their own text, which the digest files under "Waiting on you".
+  if (o.rootCopy) {
+    const target = `system/${o.rootCopy.label}`;
+    const printed = await env.ask(["launchctl", "print", target]);
+    if (printed.rc !== 0 || !/state = running/.test(printed.out) || parsePrintCommand(printed.out)[0] !== o.rootCopy.program) return `root copy job ${target} is not running from ${o.rootCopy.program}`;
+    const st = env.tailscale ? await env.ask([env.tailscale, "status", "--json"]) : undefined;
+    let ver: string | undefined;
+    try {
+      const v = st?.rc === 0 ? (JSON.parse(st.out) as { Version?: unknown } | null)?.Version : undefined;
+      ver = typeof v === "string" ? baseVersion(v).match(/^\d+(?:\.\d+)+/)?.[0] : undefined;
+    } catch {
+      ver = undefined;
+    }
+    if (!ver) return "root copy (version not read), not compared with the keg";
+    const kegBase = o.keg ? baseVersion(o.keg).match(/^\d+(?:\.\d+)+$/)?.[0] : undefined;
+    if (!kegBase) return `root copy ${ver}, keg version not read, not compared`;
+    if (versionBehind(ver, kegBase)) return `root copy ${ver} (intended), BEHIND the keg ${kegBase}: root step due`;
+    if (versionBehind(kegBase, ver)) return `root copy ${ver}, NEWER than the keg ${kegBase}`;
+    // The same release: a revision (_N) of the keg is a new bottle of it, which the daemon's own version string does not show.
+    const rev = o.keg ? /_(\d+)$/.exec(o.keg.trim())?.[1] : undefined;
+    return `root copy ${ver} (intended)${rev ? `, keg revision _${rev} not compared` : ""}`;
+  }
   const c = await env.ask([o.brew, "--cellar"]);
   const cellar = c.rc === 0 ? c.out.trim() : "";
   if (!cellar.startsWith("/")) return "";

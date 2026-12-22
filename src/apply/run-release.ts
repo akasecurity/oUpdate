@@ -9,6 +9,7 @@ import { ownerPendingOf, adoptInstalled, asUser, brewView, installedAbove, kegDi
 import { restartUpgraded } from "./restarts.ts";
 import { TAILSCALE_LABELS, plistTarget, tailscaleLabelsOr } from "./restart-gate.ts";
 import { recordPath, recordText } from "./tailscale-sweep.ts";
+import { openCheckText } from "./tailscale-root-copy.ts";
 import { seedWithheld } from "./helper-seeds.ts";
 import { type RunCtx, last, helperStartTime, liveRestartPid, named, noteHelper, ownerArgvKey, ownerArgvs, waiterHolders } from "./run-ctx.ts";
 
@@ -24,6 +25,12 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export async function releaseChecksSection(rt: RunCtx) {
   const { opts, dryRun, now, host, stamp, log, b, x, notify, step, rcEnv, rcPending, mergeOwners, rcStopOff, stoppingNow, afterOwed, expectedKeg, retiredFor, ownerLock, sweepLock, clock, restartOpts, cfg, fs, exec, waiterEnv } = rt;
+  // A root-copy host leaves tailscale alone (leavesTailscaleAlone): an open check from before the root copy was set aside untouched at load. Said here, in a dry run too.
+  for (const p of rt.rcOpenLeft.values()) {
+    const line = openCheckText(p.to ?? p.gated, dryRun);
+    log.push(`  ${dryRun ? "dry-run: " : ""}release check ${p.formula}: ${line}`);
+    b.rcNotes.push(`${p.formula}: ${line}`);
+  }
   if (!rcPending.size) {
     await startDeferredWaiter(rt);
     return;

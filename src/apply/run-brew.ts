@@ -2,6 +2,7 @@
 // app-bundle steps, and the brew status line.
 
 import { TAILSCALE_LABELS, plistTarget } from "./restart-gate.ts";
+import { ROOT_COPY_UNFINISHED, rootCopyNotReady } from "./tailscale-root-copy.ts";
 import { keptPath, loadKept, saveKept } from "./kept-kegs.ts";
 import { atCaskVersion, BUNDLE_MARK, prefixedCasks, prefixedCompare } from "./cask-prefix.ts";
 import { applyCaskRule, CASK_APPROVED_FILE, readApproved } from "./cask-strength.ts";
@@ -396,7 +397,7 @@ export async function brewSection(rt: RunCtx) {
         continue;
       }
       const f = last(n);
-      const open = rcPending.get(f);
+      const open = rcPending.get(f) ?? rt.rcOpenLeft.get(f);
       if (open) {
         // Never a second upgrade over an unfinished one: its from stays the rollback baseline.
         log.push(`  holding ${f} (its release check of ${open.from || "?"} → ${open.to ?? "?"} is not finished — finished first)`);
@@ -1209,8 +1210,16 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
         : { go: false, why: "the version to install could not be read" };
     // Before anything is installed: the daemon is there and runs the version in use now. A host whose daemon is missing, stopped or on another version would fail the
     // restart or the verify after the install (a fleet-visible failure, or a check pending for ever): it is held here, with no record and no effect on the fleet.
-    // (A dry run reports the turn only.)
-    const notReady = turn.go && !rt.dryRun ? await daemonNotReady(rt, view?.current) : "";
+    // (A dry run reports the turn only, except on a root-copy host:)
+    // A host whose daemon runs from a root-owned copy has its own pre-check, run in a dry run too (it only reads), and holds every upgrade for now (tailscale-root-copy.ts).
+    const rootCopy = cfg.tailscaleRootCopy;
+    const notReady = !turn.go
+      ? ""
+      : rootCopy
+        ? (await rootCopyNotReady({ ask: (argv) => x(argv, { soft: true }), exists: rt.fs.exists, home: rt.fs.home, uid: rt.fs.uid, tailscale: TAILSCALE }, rootCopy, view?.current)) || ROOT_COPY_UNFINISHED
+        : !rt.dryRun
+          ? await daemonNotReady(rt, view?.current)
+          : "";
     if (turn.go && notReady) {
       log.push(`  holding ${last(n)} (tailscale sweep: ${notReady}; nothing is installed)`);
       holdOf(b, "formula", n, `tailscale sweep: ${notReady}`);
