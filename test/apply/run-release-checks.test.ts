@@ -417,6 +417,30 @@ describe("release checks in the run", () => {
       const r = await rcRun({ cfg: OWNED, ...scene() });
       expect(r.res.log.some((l) => l.includes("the restarts recorded earlier this run are void"))).toBe(false);
     });
+    test("a pid saved by an earlier run does not override the pid the stale-keg step saw this run (OUP-707)", async () => {
+      // Fails on: `old && q.pid === "?"` in run-release.ts (the saved pid 55 kept): a restart that answered 0 and left the same pid 77 then counted as a new process (77 is not 55).
+      const saved = { formula: "gadget", full: "example/tap/gadget", rack: "/brew/Cellar/gadget", from: "1.2.0", to: "1.3.0", beforeRan: true, upgradeStarted: true, upgraded: true, at: "x", owners: [{ label: LBL, target: `gui/501/${LBL}`, pid: "55", keg: "/brew/Cellar/gadget/1.2.0", named: true }] };
+      // Past its restart the process (same pid number) maps the new keg only, so the scan no longer lists pid 77 on the old one: what decides is the pid.
+      const mk = () => {
+        const sc = scene({ samePidNewKeg: true });
+        let kicked = false;
+        return { ...sc, answer: (line: string, argv: string[]) => {
+          if (line === KICK) kicked = true;
+          if (kicked && argv[0]!.endsWith("lsof") && !argv.includes("-p") && !argv.includes("-iTCP")) return { rc: 0, out: LSOF_HEAD, err: "" };
+          return sc.answer(line, argv);
+        } };
+      };
+      const sc = mk();
+      // The upgrade was made by the earlier run: gadget is installed on 1.3.0 and nothing is outdated now.
+      const r = await rcRun({ cfg: OWNED, ...sc, script: { ...sc.script, formulas: "", verbose: "" }, startLinked: "1.3.0", files: { [PENDING]: JSON.stringify(saved) } });
+      expect(kicks(r)).toBe(1);
+      expect(r.flow).not.toContain("/opt/gate.test/check GATE_VERSION=1.3.0");
+      // The control: with no saved pid the same scene fails the same way (pid 77 recorded this run), so the saved one changes nothing.
+      const sc2 = mk();
+      const r2 = await rcRun({ cfg: OWNED, ...sc2, script: { ...sc2.script, formulas: "", verbose: "" }, startLinked: "1.3.0", files: { [PENDING]: JSON.stringify({ ...saved, owners: [] }) } });
+      expect(kicks(r2)).toBe(1);
+      expect(r2.flow).not.toContain("/opt/gate.test/check GATE_VERSION=1.3.0");
+    });
     for (const how of ["rc", "timeout"] as const) {
       test(`a restart that ${how === "rc" ? "failed" : "timed out"} in the stale-keg step is not recorded: the check restarts the owner itself`, async () => {
         const r = await rcRun({ cfg: OWNED, ...scene({ failFirst: how }) });
@@ -429,6 +453,8 @@ describe("release checks in the run", () => {
       // gadget (A) fails and rolls back; widget (B) names the owner S only; S maps A's old keg, so the stale-keg step restarted it once and recorded it.
       const widgetKegs = new Set(["1.0.0"]);
       let widgetLinked = "1.0.0";
+      // The rollback's uninstall removes gadget's new keg from the disk too, so a service still mapping it is not healthy (the reason the clear() lines exist).
+      let gadgetNewGone = false;
       const base = scene();
       const WCHECK = { ...CHECK, formula: "example/tap/widget", command: ["/opt/gate.test/check-w"], owners: [LBL] };
       const r = await rcRun({
@@ -437,11 +463,14 @@ describe("release checks in the run", () => {
         onFs: (fs) => {
           base.onFs(fs);
           const isDir = fs.isDir;
-          fs.isDir = async (p2) => (p2.startsWith("/brew/Cellar/widget/") ? widgetKegs.has(p2.split("/").at(-1)!) : isDir(p2));
+          fs.isDir = async (p2) => (p2.startsWith("/brew/Cellar/widget/") ? widgetKegs.has(p2.split("/").at(-1)!) : gadgetNewGone && p2 === "/brew/Cellar/gadget/1.3.0" ? false : isDir(p2));
         },
         check: { "1.3.0": [1, 1] },
         answer: (line, argv, opt) => {
           const ok = (out = "") => ({ rc: 0, out, err: "" });
+          if (line === "brew uninstall example/tap/gadget") gadgetNewGone = true;
+          // S's first restart (pid 88) mapped the new gadget keg; the restart after the rollback (pid 99) maps the restored one.
+          if (gadgetNewGone && argv[0]!.endsWith("lsof") && argv.includes("-p") && Number(argv[argv.indexOf("-p") + 1]) > 88) return ok(`${LSOF_HEAD}gadget ${argv[argv.indexOf("-p") + 1]} u txt REG 1,4 1 2 /brew/Cellar/gadget/1.2.0/bin/gadget\n`);
           if (line === "/opt/gate.test/check-w") return ok("score\n");
           if (/^brew info --json=v2 (example\/tap\/)?widget$/.test(line)) return ok(JSON.stringify({ formulae: [{ name: "widget", full_name: "example/tap/widget", tap: "example/tap", keg_only: false, linked_keg: widgetLinked, installed: [...widgetKegs].sort().map((version) => ({ version })), versions: { stable: "2.0.0" }, revision: 0 }] }));
           if (line === "/usr/bin/readlink /brew/opt/widget") return ok(`../Cellar/widget/${widgetLinked}\n`);
@@ -460,6 +489,8 @@ describe("release checks in the run", () => {
       expect(widgetCheck).toBeGreaterThan(link);
       expect(r.calls.slice(link, widgetCheck).filter((c) => c === KICK).length).toBe(1);
       expect(kicks(r)).toBe(2);
+      expect(gadgetNewGone).toBe(true);
+      expect(r.res.log.some((l) => l.includes("not healthy after restart") || l.includes("deleted keg"))).toBe(false);
     });
     test("the rollback's restart still happens after a failed check (the recorded set is not used there)", async () => {
       // Fails only when both are lost: the `phase === "new"` condition of the skip (run-release.ts) and the clearing of the records by the rollback (run.ts kegsChanged): the restored

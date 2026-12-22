@@ -437,13 +437,20 @@ describe("restartUpgraded", () => {
     }
   });
   test("a deferred restart records its target as deferred, a failed scheduling does not (OUP-702)", async () => {
-    // Fails on: the `deferredTargets?.add` after the spawn (restarts.ts): the stale-keg step could then record a restart of a service whose delayed restart is still to come.
+    // Fails on: the `deferredTargets?.add` removed (restarts.ts: the stale-keg step could then record a restart of a service whose delayed restart is still to come), or moved before the
+    // spawn (a scheduling that failed would then count as deferred).
     const ok = env(["/Library/LaunchDaemons/sh.brew.net.plist", HELPER]);
     const set = new Set<string>();
     const restarted = new Set<string>();
     await restartUpgraded(ok.e, ["net"], { deferred: [], helper: { path: HELPER, packages: ["net"], detached: ["net"], delaySec: 5 }, detachedLog: "/log.test", deferredTargets: set, restartedTargets: restarted });
     expect([...set]).toEqual(["system/sh.brew.net"]);
     expect(restarted.size).toBe(0);
+    // The scheduling itself fails (the spawn throws): nothing is deferred, so nothing is recorded as deferred. A missing plist is a refusal before the spawn: the same.
+    const spawnFails = env(["/Library/LaunchDaemons/sh.brew.net.plist", HELPER]);
+    spawnFails.e.spawnDetached = async () => Promise.reject(new Error("no such file"));
+    const failed = new Set<string>();
+    expect(await restartUpgraded(spawnFails.e, ["net"], { deferred: [], helper: { path: HELPER, packages: ["net"], detached: ["net"] }, detachedLog: "/log.test", deferredTargets: failed })).toEqual(["net(FAILED to restart)"]);
+    expect(failed.size).toBe(0);
     const none = env([HELPER]);
     const empty = new Set<string>();
     await restartUpgraded(none.e, ["net"], { deferred: [], helper: { path: HELPER, packages: ["net"], detached: ["net"] }, detachedLog: "/log.test", deferredTargets: empty });
