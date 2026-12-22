@@ -472,6 +472,27 @@ export async function brewSection(rt: RunCtx) {
     formulas = keep;
   }
 
+  // A dry run asks the config's busy check too (it only reads) where a live run does: for a formula the sweep decided on that no release-check hold has stopped (a version held by a release check shows
+  // that hold, never "busy"). It says what a live run would do with the answer: busy, failed and timed out all hold it, as the live attempt does (upgradeFormula, right before the install).
+  if (rt.dryRun && cfg.tailscaleBusyCheck) {
+    const keepAfterBusy: string[] = [];
+    for (const n of formulas) {
+      if (!rt.sweepGated.has(last(n))) {
+        keepAfterBusy.push(n);
+        continue;
+      }
+      const busy = await busyCheck(x, cfg.tailscaleBusyCheck);
+      if (busy) {
+        log.push(`  dry-run: a live run would hold ${last(n)} (tailscale sweep: ${cfg.host} busy (${busy}), held; retry next run)`);
+        holdOf(b, "formula", n, `tailscale sweep: ${cfg.host} busy (${busy})`);
+        continue;
+      }
+      log.push(`  dry-run: the busy check says ${cfg.host} is idle; a live run asks it again right before the install`);
+      keepAfterBusy.push(n);
+    }
+    formulas = keepAfterBusy;
+  }
+
   const brewOk = f.rc === 0 && c.rc === 0;
   // Every outdated row for the freshness record, held, pinned and excluded ones too: a hold is what must show as behind.
   const noteRows = (out: string) =>
@@ -1211,7 +1232,7 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
         : { go: false, why: "the version to install could not be read" };
     // Before anything is installed: the daemon is there and runs the version in use now. A host whose daemon is missing, stopped or on another version would fail the
     // restart or the verify after the install (a fleet-visible failure, or a check pending for ever): it is held here, with no record and no effect on the fleet.
-    // (A dry run reports the turn only, except on a root-copy host:)
+    // (A dry run reports the turn only, except on a root-copy host, and for the busy check, which a dry run asks after the release-check holds:)
     // A host whose daemon runs from a root-owned copy has its own pre-check, run in a dry run too (it only reads), and holds every upgrade for now (tailscale-root-copy.ts).
     const rootCopy = cfg.tailscaleRootCopy;
     const notReady = !turn.go
@@ -1228,16 +1249,6 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
       b.flagged = true;
       b.rcNotes.push(`tailscale held at this host's turn: ${notReady} (later hosts wait, see docs/tailscale-upgrades.md)`);
       continue;
-    }
-    // A dry run asks the config's busy check too (it only reads) and says what a live run would do with the answer: busy, failed and timed out all hold it, as the live attempt does (below, where the install starts).
-    if (turn.go && rt.dryRun && cfg.tailscaleBusyCheck) {
-      const busy = await busyCheck(x, cfg.tailscaleBusyCheck);
-      if (busy) {
-        log.push(`  dry-run: a live run would hold ${last(n)} (tailscale sweep: ${cfg.host} busy (${busy}), held; retry next run)`);
-        holdOf(b, "formula", n, `tailscale sweep: ${cfg.host} busy (${busy})`);
-        continue;
-      }
-      log.push(`  dry-run: the busy check says ${cfg.host} is idle; a live run asks it again right before the install`);
     }
     if (turn.go) {
       keep.push(n);

@@ -1433,6 +1433,15 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       const other = await run({ host: "host-b", busy: 1 });
       expect(other.calls).toEqual([]);
     });
+    test("a version held by a release check shows that hold, and the busy check is not asked (OUP-706)", async () => {
+      // Fails on: the dry-run ask placed in sweepGate, before the release-check holds (run-brew.ts): a busy host named "busy" for a version a live run holds as HELD by release check, and the hold went missing from the summary.
+      const hold = JSON.stringify({ formula: "tailscale", version: "1.80.2", from: "1.78.0", at: "2026-10-25 04:00" });
+      const dry = await run({ host: "host-a", busy: 1, files: { "/state.test/release-checks/holds/tailscale.json": hold } });
+      expect(dry.calls).toEqual([]);
+      expect(dry.text).toContain("holding tailscale 1.80.2 (HELD by release check");
+      expect(dry.text).not.toContain("busy");
+      expect(dry.summary.join("\n")).toContain("HELD by release check: tailscale 1.80.2");
+    });
     test("no busy check set: the dry run asks nothing and says nothing about one", async () => {
       const none = await run({ host: "host-a" });
       expect(none.calls).toEqual([]);

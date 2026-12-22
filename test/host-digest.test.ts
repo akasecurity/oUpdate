@@ -409,6 +409,14 @@ describe("renderDigest: summary parts", () => {
     const mixed = digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: ${note} still running from a deleted keg; restarted onto new keg: redis [tailscale(4 runs, since 2026-10-29) pg(3 runs, since 2026-10-30) ]\n`);
     expect(section(mixed, "Waiting on you")).toContain("- pg: still on a deleted keg for 3 runs since 2026-10-30; restart it by hand");
   });
+  test("an interrupted restart of a job the host now leaves alone waits on you; the dropped queue entry that never began stays a note (OUP-713)", () => {
+    // Fails on: no digest pattern for the interrupted-restart outcome (digest.ts): it was filed under Notes with the idle ones, and a job left unloaded went unseen.
+    const began = digest("=== studio summary ===\n  brew: nothing to update; owner restart waiter: org.example.old restart interrupted before this host moved to a root copy (the waiter stopped mid-restart), not retried: the job may be unloaded, check whether it is loaded\n");
+    expect(section(began, "Waiting on you")).toContain("org.example.old restart interrupted before this host moved to a root copy");
+    const never = digest("=== studio summary ===\n  brew: nothing to update; owner restart waiter: not tried: org.example.old: this host runs its tailscale daemon from a root copy, so the restart queued before it is dropped, never run\n");
+    expect(section(never, "Waiting on you")).not.toContain("not tried");
+    expect(never).toContain("not tried");
+  });
   test("a note after the hold of this host's turn is its own note, not cut into the hold's text (OUP-711)", () => {
     // Fails on: rcNotes joining a following piece that RC_START does not match onto the hold note (digest.ts): `one()` then cut it at 200 characters and the piece was lost.
     const hold = `tailscale held at this host's turn: the root copy is on 1.80.2, the same release as the keg 1.80.2_1, a revision of the keg is not shown in the daemon's version, so whether the root step is due is not known ${"x".repeat(20)} (later hosts wait, see docs/tailscale-upgrades.md)`;

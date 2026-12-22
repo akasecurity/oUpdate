@@ -948,8 +948,9 @@ async function workQueue(env: OwnerWaiterEnv, o: OwnerWaiterOptions): Promise<nu
       }
       await outcome("FAILED: unreadable in-progress record of a stopped owner restart waiter");
     } else if (p.phase === "restarting" && o.leaveAlone?.(p.item) !== undefined) {
-      // A restart of a job this host now leaves alone (the root-copy setting came after it): no rollback line, no failure; its record is dropped and the queue goes on.
-      await outcome(`not tried: ${shown(o.leaveAlone!(p.item)!)}`);
+      // A restart of a job this host now leaves alone (the root-copy setting came after it): never retried and no rollback command, but it had BEGUN (the record is written right before the command runs): said so, with the
+      // way to look, and the digest files it under "Waiting on you". The queue goes on. (An entry that never began is dropped as "not tried" where the queue is read.)
+      await outcome(`${shown(p.item.label)} restart interrupted before this host moved to a root copy (the waiter stopped mid-restart), not retried: the job may be unloaded, check whether it is loaded`);
     } else if (p.phase === "restarting") {
       // The restart may have half happened: never retried, the operator decides. As any failure, it
       // stops the queue for this run; the rest stay queued for a later run.
