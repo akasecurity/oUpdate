@@ -344,6 +344,10 @@ export interface OwnerWaiterEnv {
   /** The URL's HTTP status, 0 when it cannot be fetched. */
   httpStatus(url: string): Promise<number>;
   log(line: string): void;
+  /** Whether a path exists (the restart helper's file). Absent (tests): the helper is taken as there. */
+  exists?(path: string): Promise<boolean>;
+  /** Starts a command detached, its stderr in the file (a restart helper of a package listed in restartHelper.detached). Absent: run in the foreground. */
+  spawnDetached?(argv: string[], stderrFile: string): Promise<number>;
 }
 
 export interface OwnerWaiterOptions {
@@ -370,11 +374,18 @@ export interface OwnerWaiterOptions {
    * apply.restartHelper (a release check only): a job of a package the helper lists is restarted by `sudo -n <helper> <package>` unless a staleOwners entry says
    * otherwise (OUP-645): the plain `sudo -n launchctl kickstart` is not the fallback for a package the helper covers (the user running oupdate has no grant for it).
    */
-  restartHelper?: { path: string; packages: string[]; timeoutSec?: number };
+  restartHelper?: { path: string; packages: string[]; detached?: string[]; timeoutSec?: number };
+  /** Where a detached helper's stderr goes (restartHelper.detached). */
+  detachedLog?: string;
   /** The busy gate (restart-gate.ts), asked right before a Tailscale-owned job's restart (after the idle wait). Absent, or ungated (the rollback): not asked. */
   busyGate?: readonly string[];
   /** The uid a command job's pid must still run as right before its restart (default this process's: the run that queued it runs as the same user). */
   uid?: number;
+}
+
+/** The config's apply.restartHelper as the owner restart takes it (the fields it uses, none undefined). */
+export function helperOption(h: { path: string; packages: string[]; detached?: string[]; timeoutSec?: number }): NonNullable<OwnerWaiterOptions["restartHelper"]> {
+  return { path: h.path, packages: h.packages, ...(h.detached ? { detached: h.detached } : {}), ...(h.timeoutSec !== undefined ? { timeoutSec: h.timeoutSec } : {}) };
 }
 
 const BUSY_BOUND_MS = 2 * 60 * 60_000;
@@ -501,24 +512,29 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
   const derive = (q: QueuedOwner): QueuedOwner | undefined => {
     if (!o.staleOwners) return q;
     const { probe: _p, health: _h, restart: _r, healthWithinSec: _w, restartTimeoutSec: _t, ...base } = q;
+    // The helper covers the package of this job's keg (Cellar/<package>/<version>): its argv, with the helper's own bound.
+    // Only the formula's own service label, in the system domain (as the run's own restart does): another owner keeps its method.
+    const helperRestart = (): Partial<QueuedOwner> | undefined => {
+      const pkg = basename(dirname(q.keg));
+      if (!o.restartHelper?.packages.includes(pkg) || !q.target.startsWith("system/") || !(q.label === `sh.brew.${pkg}` || q.label === `homebrew.mxcl.${pkg}`)) return undefined;
+      return { restart: ["/usr/bin/sudo", "-n", o.restartHelper.path, pkg], ...(o.restartHelper.timeoutSec !== undefined ? { restartTimeoutSec: o.restartHelper.timeoutSec } : {}) };
+    };
     // A command job: the entry with the same glob now, else not tried (never a recorded argv).
     const owner = q.command !== undefined ? o.staleOwners.find((e) => e.command === q.command) : matchOwner(o.staleOwners, q.label);
     // No entry: a named owner is kickstarted; another owner of a release check keeps its recorded launchctl method (as on
     // main), an argv never taken from a record; a queued stale job is not tried.
     if (!owner) {
-      // The helper covers the package of this job's keg (Cellar/<package>/<version>): its argv, with the helper's own bound.
-      // Only the formula's own service label, in the system domain (as the run's own restart does): another owner of the check keeps its method.
-      const pkg = basename(dirname(q.keg));
-      if (o.keepUnmatched && o.restartHelper?.packages.includes(pkg) && q.target.startsWith("system/") && (q.label === `sh.brew.${pkg}` || q.label === `homebrew.mxcl.${pkg}`)) {
-        return { ...base, restart: ["/usr/bin/sudo", "-n", o.restartHelper.path, pkg], ...(o.restartHelper.timeoutSec !== undefined ? { restartTimeoutSec: o.restartHelper.timeoutSec } : {}) };
-      }
+      const viaHelper = o.keepUnmatched ? helperRestart() : undefined;
+      if (viaHelper) return { ...base, ...viaHelper };
       if (q.named) return base;
       if (!o.keepUnmatched) return undefined;
       const { restartTimeoutSec: _rt, probe: _pr, restart, ...kept } = q;
       return Array.isArray(restart) || restart === undefined ? kept : { ...kept, restart };
     }
+    // An entry that names no restart of its own (a probe or health only) leaves the restart to the helper when it covers the package (OUP-685), else the kickstart.
+    const viaHelper = owner.restart ? undefined : helperRestart();
     return {
-      ...base, ...(owner.probe ? { probe: owner.probe } : {}), ...(owner.health ? { health: owner.health } : {}), ...(owner.restart ? { restart: owner.restart } : {}),
+      ...base, ...(owner.probe ? { probe: owner.probe } : {}), ...(owner.health ? { health: owner.health } : {}), ...(owner.restart ? { restart: owner.restart } : {}), ...viaHelper,
       ...(owner.healthWithinSec ? { healthWithinSec: owner.healthWithinSec } : {}), ...(owner.restartTimeoutSec ? { restartTimeoutSec: owner.restartTimeoutSec } : {}),
     };
   };
@@ -620,6 +636,22 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     // A command job has no launchd job to kickstart: only its argv restarts it.
     if (q.command !== undefined && !Array.isArray(q.restart)) return "no restart argv";
     // An argv restart runs as given (its own sudo, if any), in place of launchctl.
+    // The helper's argv (derive) runs only when the helper file is there, else the kickstart stays the fallback (OUP-685); detached for a package listed so.
+    const h = o.restartHelper;
+    const argv = Array.isArray(q.restart) ? q.restart : undefined;
+    const viaHelper = h !== undefined && argv !== undefined && q.command === undefined && argv.length === 4 && argv[0] === "/usr/bin/sudo" && argv[1] === "-n" && argv[2] === h.path && h.packages.includes(argv[3]!);
+    if (viaHelper && env.exists && !(await env.exists(h.path))) {
+      const kick = await env.exec(["sudo", "-n", "launchctl", "kickstart", "-k", q.target]);
+      return kick.rc !== 0 ? `kickstart rc ${kick.rc}` : undefined;
+    }
+    if (viaHelper && argv && h.detached?.includes(argv[3]!) && env.spawnDetached && o.detachedLog) {
+      try {
+        await env.spawnDetached(argv, o.detachedLog);
+        return undefined;
+      } catch {
+        return "restart could not be started";
+      }
+    }
     if (Array.isArray(q.restart)) {
       const r = await env.exec(q.restart, { timeoutMs: q.restartTimeoutSec !== undefined ? q.restartTimeoutSec * 1000 : (o.restartTimeoutMs ?? 120_000), ...LOG_ONLY });
       if (r.timedOut || r.truncated) {
