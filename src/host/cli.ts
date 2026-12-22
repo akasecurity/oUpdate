@@ -463,13 +463,13 @@ export function logPath(template: string, now: Date): string {
   return template.replaceAll("{date}", d);
 }
 
-/** Where a signal handler is registered: the process, or a test's emitter. */
 /** Whether the run handles SIGHUP: `handleHup` when given, else when stdin is a terminal and SIGHUP was not ignored at the start. */
 export function handlesHup(deps: { handleHup?: boolean; stdinIsTTY?: boolean; hupIgnored?: boolean }): boolean {
   return deps.handleHup ?? ((deps.stdinIsTTY ?? !!process.stdin.isTTY) && !(deps.hupIgnored ?? SIGHUP_IGNORED_AT_START === true));
 }
 
 export type StopSignal = "SIGTERM" | "SIGINT" | "SIGHUP";
+/** Where a signal handler is registered: the process, or a test's emitter. */
 export interface SignalSource {
   on(sig: StopSignal, f: () => void): unknown;
   off(sig: StopSignal, f: () => void): unknown;

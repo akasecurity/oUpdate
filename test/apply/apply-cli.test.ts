@@ -545,7 +545,7 @@ describe("the log file (slice 7 review)", () => {
         during.push(SIGS.map((sg) => process.listenerCount(sg)));
         return h.exec(argv, o);
       };
-      await applyMain({ mode: "apply", config: config({}).path, dryRun: true, host: "hosta" }, { exec, fs: h.fs, out: () => {}, stdinIsTTY: tty });
+      await applyMain({ mode: "apply", config: config({}).path, dryRun: true, host: "hosta" }, { exec, fs: h.fs, out: () => {}, stdinIsTTY: tty, hupIgnored: false });
       expect(during[0]).toEqual([before[0]! + 1, before[1]! + 1, before[2]! + (tty ? 1 : 0)]);
       expect(SIGS.map((sg) => process.listenerCount(sg))).toEqual(before);
     });

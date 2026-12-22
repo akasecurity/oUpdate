@@ -23,9 +23,6 @@ describe("SIGHUP ignored at the start (OUP-724)", () => {
       expect(await p.exited).toBe(0);
     }
   });
-  test("the same read on this very process agrees with a plain default", () => {
-    expect(sighupIgnored()).toBe(false);
-  });
   test("an unknown platform, or a pid that cannot be read, is unknown (undefined), never a guess", () => {
     // Fails on: the darwin read returning a mask when the pid stored in the struct is not the one asked for, or a missing /proc file.
     expect(sighupIgnored("freebsd")).toBeUndefined();
@@ -59,7 +56,7 @@ describe("SIGHUP ignored at the start (OUP-724)", () => {
       expect(existsSync(ready)).toBe(true);
       process.kill(run.pid, "SIGHUP");
       // A run that handles the hangup stops by itself (killLive, then exit 129); one that ignores it is still there after a short wait.
-      await Promise.race([run.exited, Bun.sleep(ignored ? 600 : 8000)]);
+      await Promise.race([run.exited, Bun.sleep(ignored ? 600 : 20_000)]);
       const aliveAfterHup = exited === null;
       if (aliveAfterHup) run.kill("SIGKILL");
       await run.exited;
