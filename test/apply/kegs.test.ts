@@ -320,6 +320,13 @@ describe("staleKegCheck: detection", () => {
   }
 });
 
+/** A package with a stale process (pid 20, its old keg) and a fresh one, and the plists in the given folders. */
+function stalePkg(pkg: string, plists: Record<string, string[]>): Fake {
+  return {
+    lsof: [lsofLine("20", `${CELLAR}/${pkg}/1.0_old/bin/${pkg}`), lsofLine("21", `${CELLAR}/${pkg}/1.1/bin/${pkg}`)], dirs: [`${CELLAR}/${pkg}/1.1`], plists, ps: { "20": { comm: pkg, command: pkg, ppid: "1" } },
+  };
+}
+
 describe("staleKegCheck: restart", () => {
   const stale = (pkg: string, pid = "20") => lsofLine(pid, `${CELLAR}/${pkg}/1.0_old/bin/${pkg}`);
   const fresh = (pkg: string, pid = "21") => lsofLine(pid, `${CELLAR}/${pkg}/1.1/bin/${pkg}`);
@@ -636,6 +643,88 @@ describe("staleKegCheck: the label from launchd, by pid", () => {
     expect(calls.some((c) => c.includes("restart-helper"))).toBe(false);
     expect(calls).toContain("sudo -n launchctl kickstart -k system/org.example.agent-daemon");
     expect(v.log).toContain("    restarted system/org.example.agent-daemon");
+  });
+  test("a restart that answered 0 is recorded by its target, in the form the restart step records (system/<label>, gui/<uid>/<label>) (OUP-702)", async () => {
+    // Fails on: the stale-keg step recording nothing in restartedTargets: a release check then restarted the same service a second time.
+    const sys = fakeEnv(base({ out: { [GUI]: gui(["0", "org.example.idle"]), [PRINT]: print(["20", "org.example.agent-daemon"]) } }));
+    const sysSet = new Set<string>();
+    await staleKegCheck(sys.env, { ...opts().o, restartedTargets: sysSet });
+    expect([...sysSet]).toEqual(["system/org.example.agent-daemon"]);
+    const user = fakeEnv(base({ out: { [GUI]: gui(["20", "org.example.serving-watch"]) } }));
+    const userSet = new Set<string>();
+    await staleKegCheck(user.env, { ...opts().o, restartedTargets: userSet });
+    expect([...userSet]).toEqual(["gui/501/org.example.serving-watch"]);
+  });
+  test("the old pid the step saw is recorded with the target, so a later check can tell a replaced process from the same one (OUP-702)", async () => {
+    // Fails on: kegs.ts recording the target with no pid: a named owner's pid is "?" in the check, so "a new pid" proved nothing.
+    const { env } = fakeEnv(base({ out: { [PRINT]: print(["20", "org.example.agent-daemon"]) } }));
+    const pids = new Map<string, string>();
+    await staleKegCheck(env, { ...opts().o, restartedTargets: new Set<string>(), restartedPids: pids });
+    expect([...pids]).toEqual([["system/org.example.agent-daemon", "20"]]);
+  });
+  test("a restart through the helper is recorded only for the package's own service label (OUP-702)", async () => {
+    // Fails on: recording the label found by process name when the helper restarted the package's own service, another job.
+    const files = ["/usr/local/sbin/restart-helper"];
+    const own = fakeEnv({ ...stalePkg("redis", { "/Library/LaunchDaemons": ["sh.brew.redis.plist"] }), files });
+    const ownSet = new Set<string>();
+    await staleKegCheck(own.env, { ...opts({ restartHelper: { path: "/usr/local/sbin/restart-helper", packages: ["redis"] } }).o, restartedTargets: ownSet });
+    expect([...ownSet]).toEqual(["system/sh.brew.redis"]);
+    const other = fakeEnv({ ...stalePkg("redis", { "/Library/LaunchDaemons": ["org.example.redis.plist"] }), files });
+    const otherSet = new Set<string>();
+    await staleKegCheck(other.env, { ...opts({ restartHelper: { path: "/usr/local/sbin/restart-helper", packages: ["redis"] } }).o, restartedTargets: otherSet });
+    expect(other.calls).toContain("sudo -n /usr/local/sbin/restart-helper redis");
+    expect([...otherSet]).toEqual([]);
+  });
+  test("a process that maps another package's stale keg first is not recorded either when the service it is restarted for has a delayed restart to come (OUP-702)", async () => {
+    // Fails on: deciding the detached rule on the package of the keg met first (aaa-lib sorts before redis): the target was recorded though redis' delayed helper restart was still to come.
+    const mk = () => ({
+      lsof: [`${lsofLine("20", `${CELLAR}/aaa-lib/1.0_old/lib/liba.dylib`)}\n${lsofLine("20", `${CELLAR}/redis/1.0_old/bin/redis`)}`, lsofLine("21", `${CELLAR}/redis/1.1/bin/redis`)],
+      dirs: [`${CELLAR}/aaa-lib/1.1`, `${CELLAR}/redis/1.1`], out: { [PRINT]: print(["20", "sh.brew.redis"]) }, ps: { "20": { comm: "redis", command: "redis", ppid: "1" } }, files: ["/usr/local/sbin/restart-helper"],
+    });
+    const rh = { path: "/usr/local/sbin/restart-helper", packages: [], detached: ["redis"] };
+    // The package test alone (the aaa-lib keg first) misses it: the label is the detached package's own service.
+    const a1 = fakeEnv(mk());
+    const s1 = new Set<string>();
+    await staleKegCheck(a1.env, { ...opts({ restartHelper: rh }).o, restartedTargets: s1 });
+    expect(a1.calls).toContain("sudo -n launchctl kickstart -k system/sh.brew.redis");
+    expect(s1.size).toBe(0);
+    // A target the restart step scheduled this run, whatever its label.
+    const a2 = fakeEnv({ ...mk(), out: { [PRINT]: print(["20", "org.example.redis"]) } });
+    const s2 = new Set<string>();
+    await staleKegCheck(a2.env, { ...opts().o, restartedTargets: s2, deferredTargets: new Set(["system/org.example.redis"]) });
+    expect(a2.calls).toContain("sudo -n launchctl kickstart -k system/org.example.redis");
+    expect(s2.size).toBe(0);
+    // Neither applies: recorded (the control, so the two above prove the rule and not a scene that never records).
+    const a3 = fakeEnv({ ...mk(), out: { [PRINT]: print(["20", "org.example.redis"]) } });
+    const s3 = new Set<string>();
+    await staleKegCheck(a3.env, { ...opts().o, restartedTargets: s3 });
+    expect([...s3]).toEqual(["system/org.example.redis"]);
+  });
+  test("a package whose helper restart is detached is never recorded: its own delayed restart is still to come (OUP-702)", async () => {
+    // Fails on: recording the stale-keg step's kickstart for a package in restartHelper.detached: the check then ran across the scheduled restart.
+    const { env, calls } = fakeEnv({ ...stalePkg("redis", { "/Library/LaunchDaemons": ["sh.brew.redis.plist"] }), files: ["/usr/local/sbin/restart-helper"] });
+    const set = new Set<string>();
+    await staleKegCheck(env, { ...opts({ restartHelper: { path: "/usr/local/sbin/restart-helper", packages: [], detached: ["redis"] } }).o, restartedTargets: set });
+    expect(calls).toContain("sudo -n launchctl kickstart -k system/sh.brew.redis");
+    expect(set.size).toBe(0);
+  });
+  test("a failed restart is never recorded, and neither is a dry run's would-restart (OUP-702)", async () => {
+    const failed = fakeEnv(base({ out: { [PRINT]: print(["20", "org.example.agent-daemon"]) }, rc: { "sudo -n launchctl kickstart -k system/org.example.agent-daemon": 1 } }));
+    const set = new Set<string>();
+    await staleKegCheck(failed.env, { ...opts().o, restartedTargets: set });
+    expect(set.size).toBe(0);
+    const dry = fakeEnv(base({ out: { [PRINT]: print(["20", "org.example.agent-daemon"]) } }));
+    await staleKegCheck(dry.env, { ...opts({ dryRun: true }).o, restartedTargets: set });
+    expect(set.size).toBe(0);
+    // A user agent (the gui branch) in a dry run: nothing is restarted, so nothing is recorded; the live run of the same scene records it (the control).
+    const guiOut = { [GUI]: gui(["20", "org.example.serving-watch"]) };
+    const guiDry = fakeEnv(base({ out: guiOut }));
+    await staleKegCheck(guiDry.env, { ...opts({ dryRun: true }).o, restartedTargets: set });
+    expect(guiDry.calls.some((c) => c.includes("kickstart"))).toBe(false);
+    expect(set.size).toBe(0);
+    const guiLive = fakeEnv(base({ out: guiOut }));
+    await staleKegCheck(guiLive.env, { ...opts().o, restartedTargets: set });
+    expect([...set]).toEqual(["gui/501/org.example.serving-watch"]);
   });
   test("a system label that cannot be kickstarted leaves the operator one-liner", async () => {
     const { env } = fakeEnv(base({ lsof: [stale()], out: { [PRINT]: print(["20", "org.example.agent-daemon"]) }, rc: { "sudo -n launchctl kickstart -k system/org.example.agent-daemon": 1 } }));

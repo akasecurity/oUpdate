@@ -436,6 +436,19 @@ describe("restartUpgraded", () => {
       await child.exited;
     }
   });
+  test("a deferred restart records its target as deferred, a failed scheduling does not (OUP-702)", async () => {
+    // Fails on: the `deferredTargets?.add` after the spawn (restarts.ts): the stale-keg step could then record a restart of a service whose delayed restart is still to come.
+    const ok = env(["/Library/LaunchDaemons/sh.brew.net.plist", HELPER]);
+    const set = new Set<string>();
+    const restarted = new Set<string>();
+    await restartUpgraded(ok.e, ["net"], { deferred: [], helper: { path: HELPER, packages: ["net"], detached: ["net"], delaySec: 5 }, detachedLog: "/log.test", deferredTargets: set, restartedTargets: restarted });
+    expect([...set]).toEqual(["system/sh.brew.net"]);
+    expect(restarted.size).toBe(0);
+    const none = env([HELPER]);
+    const empty = new Set<string>();
+    await restartUpgraded(none.e, ["net"], { deferred: [], helper: { path: HELPER, packages: ["net"], detached: ["net"] }, detachedLog: "/log.test", deferredTargets: empty });
+    expect(empty.size).toBe(0);
+  });
   test("a detached restart runs later through the helper, its arguments positional", async () => {
     const { e, calls, spawned } = env(["/Library/LaunchDaemons/sh.brew.net.plist", HELPER]);
     const out = await restartUpgraded(e, ["net"], { deferred: [], helper: { path: HELPER, packages: ["net"], detached: ["net"], delaySec: 5 }, detachedLog: "/log.test" });

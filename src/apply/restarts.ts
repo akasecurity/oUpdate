@@ -53,6 +53,10 @@ export async function restartUpgraded(
     log?: string[];
     /** Filled with the launchd target (domain/label) of each daemon restarted now and ok (a kickstart, or the helper, that answered 0), for the release check's owner restart. */
     restartedTargets?: Set<string>;
+    /** The pid each target recorded by the stale-keg step ran before its restart (kegs.ts): the check's "a new pid" test. */
+    restartedPids?: Map<string, string>;
+    /** Filled with the launchd target of each daemon whose restart this run scheduled for later (detached): the stale-keg step never records a restart of one, its delayed restart is still to come. */
+    deferredTargets?: Set<string>;
   },
 ): Promise<string[]> {
   // `into`: the caller's list, filled as each restart is made, so a stop part-way keeps them.
@@ -138,6 +142,7 @@ export async function restartUpgraded(
               : ["/bin/sh", "-c", `sleep ${h.delaySec ?? 60}; exec sudo -n "$0" "$1"`, h.path, pkg],
             o.detachedLog,
           );
+          o.deferredTargets?.add(`system/${label}`);
           out.push(`${pkg}(sys,deferred)`);
         } catch {
           out.push(`${pkg}(FAILED to restart)`);

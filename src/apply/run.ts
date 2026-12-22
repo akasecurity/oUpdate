@@ -370,6 +370,12 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   // Release checks: the upgrades whose check has not decided (this run's and any a stopped run left),
   // and the staleOwners jobs of their previous kegs, restarted inline before the check.
   const rcEnv: ReleaseEnv = {
+    // A rollback changes a keg: every restart recorded so far is out of date (release-checks.ts rollback).
+    kegsChanged: (formula) => {
+      if (restartOpts.restartedTargets.size) log.push(`  release check ${formula}: a rollback changes a keg, so the restarts recorded earlier this run are void and the next check restarts its owners itself`);
+      restartOpts.restartedTargets.clear();
+      restartOpts.restartedPids.clear();
+    },
     exec: async (argv, o = {}) => cutNote(argv, await exec(argv, { ...o, ...(argv[0] === cfg.brew ? { env: { HOMEBREW_NO_AUTO_UPDATE: "1", ...o.env } } : {}), timeoutMs: o.timeoutMs ?? cfg.timeoutMs })),
     brew: cfg.brew, stateDir: cfg.stateDir, host, logFile: cfg.logFile,
     // Missing is the only "none": a state file or directory that is there but unread throws.
@@ -498,8 +504,11 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const restartOpts = {
     deferred: cfg.deferred, helper: cfg.restartHelper, labelRestart: cfg.labelRestart, staleKegUnlisted: cfg.staleKegUnlisted, detachedLog: join(cfg.stateDir, "restart.log"), ownerHanded, helperRunning,
     staleOwners: cfg.staleOwners, log,
-    // The daemons this run's restart step restarted onto their upgraded keg: the release check's owner restart onto the new version does not restart them again.
+    // The services this run restarted onto the new keg (the restart step's daemons, and the stale-keg step's restarts that answered 0, never one with a delayed restart still to come):
+    // the release check's owner restart onto the new version does not restart them again, it verifies them. A rollback empties both (rcEnv.kegsChanged).
     restartedTargets: new Set<string>(),
+    restartedPids: new Map<string, string>(),
+    deferredTargets: new Set<string>(),
     // The busy gate (restart-gate.ts): every restart of a Tailscale daemon made through these options asks it; the rollback passes ungated.
     ...(cfg.tailscaleBusyCheck ? { busyGate: cfg.tailscaleBusyCheck } : {}),
   };

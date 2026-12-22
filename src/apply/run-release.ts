@@ -420,10 +420,17 @@ export async function releaseChecksSection(rt: RunCtx) {
             p.owners = all;
             await savePending(rcEnv, p);
           }
-          // A daemon this run's restart step already restarted after the upgrade (not busy then: restart-gate.ts) runs the new keg: it is not restarted, or
-          // the busy gate asked, a second time onto the same version. Whether a process is left on a keg it must leave is still the pre-check gate's to see.
-          const again = phase === "new" ? jobs.filter((q) => restartOpts.restartedTargets?.has(q.target)) : [];
-          const fresh = jobs.filter((q) => !again.includes(q));
+          // A service this run already restarted after the upgrade (the restart step's daemons, not busy then: restart-gate.ts; the stale-keg step's restarts, kegs.ts) runs the new
+          // keg: it is not restarted, or the busy gate asked, a second time onto the same version. Whether a process is left on a keg it must leave is still the pre-check gate's to see
+          // (the owner is verified: running, a new pid, on the new keg, healthy). A rollback voids every record (release-checks.ts rollback: kegsChanged).
+          const recorded = phase === "new" ? jobs.filter((q) => restartOpts.restartedTargets?.has(q.target)) : [];
+          const fresh = jobs.filter((q) => !recorded.includes(q));
+          // The pid the stale-keg step saw before its restart, when it kept one, is the pid the owner is checked against ("a new pid"): a named owner has none of its own ("?"), and one
+          // saved by an earlier run is not this run's. A target only the restart step recorded keeps what it had: running, healthy and on the new keg are checked, a new pid is not.
+          const again = recorded.map((q) => {
+            const old = restartOpts.restartedPids?.get(q.target);
+            return old ? { ...q, pid: old } : q;
+          });
           // The formula's helper (step 2's, or the restored phase's own) is still running as root: an owner restart now would race it.
           const running = helperHeld();
           const o = running !== undefined
@@ -634,7 +641,7 @@ async function ownerJobs(rt: RunCtx, jobs: QueuedOwner[], phase: "new" | "restor
   let running: number | undefined;
   let runningArgv: string[] | undefined;
   const lines: string[] = [];
-  // Restarted by this run's restart step: not restarted again, but checked as after a restart here (a daemon dead after its kickstart fails the step).
+  // Restarted by this run's restart step or its stale-keg step: not restarted again, but checked as after a restart here (a daemon dead after its kickstart fails the step).
   for (const q of restartedNow) {
     const r = await ops.restarted(q);
     const line = r.line ?? `${q.label} not checked`;
