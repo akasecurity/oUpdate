@@ -26,7 +26,7 @@ import { cleanOldBackups } from "./backups.ts";
 import { readiness } from "./readiness.ts";
 import { brewPrefix, grantFiles, renderGrant } from "../apply/firewall.ts";
 import { osGrantFiles } from "../apply/osupdate-grant.ts";
-import { ownerDir, realHttpStatus, realReleaseLock, realTakeLock, runOwnerWaiter } from "../apply/owner-waiter.ts";
+import { helperOption, ownerDir, realHttpStatus, realReleaseLock, realTakeLock, runOwnerWaiter } from "../apply/owner-waiter.ts";
 import { realFs } from "../apply/fs.ts";
 import { appRoot, parseLaunchdArgs, stableKegPath, type LaunchdArgs } from "./launchd.ts";
 import { HOST_OK, outcomeLines, type Read } from "./outcome.ts";
@@ -447,9 +447,11 @@ export async function ownerWaiterMain(c: Extract<HostCommand, { mode: "owner-wai
       takeLock: realTakeLock,
       releaseLock: realReleaseLock,
       httpStatus: realHttpStatus,
+      exists: realFs.exists,
+      spawnDetached: realFs.spawnDetached,
       log: (l) => out(`${stamp()} owner waiter ${cfg.host}: ${l}`),
     },
-    { dir: ownerDir(cfg.stateDir), lsof: cfg.lsof, staleOwners: cfg.staleOwners ?? [], ...(cfg.tailscaleBusyCheck ? { busyGate: cfg.tailscaleBusyCheck } : {}) },
+    { dir: ownerDir(cfg.stateDir), lsof: cfg.lsof, staleOwners: cfg.staleOwners ?? [], ...(cfg.restartHelper ? { restartHelper: helperOption(cfg.restartHelper), detachedLog: join(cfg.stateDir, "restart.log") } : {}), ...(cfg.tailscaleBusyCheck ? { busyGate: cfg.tailscaleBusyCheck } : {}) },
   );
 }
 

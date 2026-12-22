@@ -97,6 +97,34 @@ describe("ownerWaiterMain", () => {
     expect(calls).toContain("/opt/busy.test/check");
     expect(calls.some((x) => x.includes("kickstart"))).toBe(false);
   });
+  test("passes the config's restartHelper: a queued job of a package it lists is restarted by the helper, never by sudo launchctl kickstart (OUP-685)", async () => {
+    // Fails on cli.ts ownerWaiterMain (restartHelper not passed to the waiter): `sudo -n launchctl kickstart` ran on a host whose sudoers allows only the helper.
+    const helperPath = join(root, `helper${++n}`);
+    writeFileSync(helperPath, "#!/bin/sh\n");
+    const c = config({ restartHelper: { path: helperPath, packages: ["tailscale"] }, staleOwners: [{ match: "sh.brew.tailscale", probe: ["/opt/probe.test/idle"] }] });
+    const keg = join(c.dir, "Cellar", "tailscale", "1.0");
+    mkdirSync(join(c.dir, "Cellar", "tailscale", "1.1"), { recursive: true });
+    const q = join(c.dir, "state", "owner-restarts", "queue");
+    mkdirSync(q, { recursive: true });
+    writeFileSync(join(q, "system%2Fsh.brew.tailscale.json"), JSON.stringify({ label: "sh.brew.tailscale", target: "system/sh.brew.tailscale", pid: "20", keg }));
+    const calls: string[] = [];
+    let restarted = false;
+    const exec: Exec = async (argv) => {
+      calls.push(argv.join(" "));
+      if (argv[0] === "/usr/bin/sudo" && argv[2] === helperPath) {
+        restarted = true;
+        return { rc: 0, out: "", err: "" };
+      }
+      if (argv[0] === "launchctl") return { rc: 0, out: `system/sh.brew.tailscale = {\n\tstate = running\n\tpid = ${restarted ? 27 : 20}\n}\n`, err: "" };
+      if (argv[0] === "/opt/probe.test/idle") return { rc: 0, out: "", err: "" };
+      if (argv.includes("-iTCP")) return { rc: 1, out: "", err: "" };
+      if (argv[0] === "sudo") return { rc: 1, out: "", err: "sudo: a password is required" };
+      return { rc: 0, out: `COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\ntailscaled ${restarted ? 27 : 20} u txt REG 1,4 1 2 ${join(c.dir, "Cellar", "tailscale", "1.1")}/bin/tailscaled\n`, err: "" };
+    };
+    await ownerWaiterMain({ mode: "owner-waiter", config: c.path }, { exec, out: () => {} });
+    expect(calls).toContain(`/usr/bin/sudo -n ${helperPath} tailscale`);
+    expect(calls.some((x) => x.includes("kickstart"))).toBe(false);
+  });
   test("passes the config's staleOwners: a queued job's restart is the config's, never the queue file's", async () => {
     // A probe that answers idle at once (exit 0): no 60 s idle wait in a test.
     const c = config({ staleOwners: [{ match: "org.example.*", probe: ["/opt/probe.test/idle"], restart: ["/opt/restart.test/from-config"] }] });

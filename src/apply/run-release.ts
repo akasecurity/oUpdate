@@ -4,7 +4,7 @@
 import { type Exec } from "./exec.ts";
 import { basename, dirname, join } from "node:path";
 import { kegHolders, lsofMaps, type Holder, type KegEnv } from "./kegs.ts";
-import { matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, writeQueue, type OwnerWaiterEnv, type QueuedOwner } from "./owner-waiter.ts";
+import { helperOption, matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, writeQueue, type OwnerWaiterEnv, type QueuedOwner } from "./owner-waiter.ts";
 import { ownerPendingOf, adoptInstalled, asUser, brewView, installedAbove, kegDirFor, failOptLink, failUnauthorized, invalidateRecord, pendingText, resume, findCheck, holdFailed, loadPending, pendingPath, readHold, runHook, savePending, type PendingCheck } from "./release-checks.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { recordPath, recordText } from "./tailscale-sweep.ts";
@@ -619,10 +619,10 @@ async function ownerJobs(rt: RunCtx, jobs: QueuedOwner[], phase: "new" | "restor
   const env: OwnerWaiterEnv = {
     exec: waiterEnv.exec, readFile: fs.readFile, writeFile: fs.writeFile, remove: fs.remove, listDir: fs.listDir, isDir: fs.isDir,
     ...(fs.appendFile ? { appendFile: fs.appendFile } : {}),
-    now: clock.now, sleep: clock.sleep, httpStatus: clock.httpStatus, takeLock: async () => true, releaseLock: async () => {},
+    now: clock.now, sleep: clock.sleep, httpStatus: clock.httpStatus, takeLock: async () => true, releaseLock: async () => {}, exists: fs.exists, spawnDetached: fs.spawnDetached,
     log: (l) => log.push(`    owner: ${l}`),
   };
-  const ops = ownerOps(env, { dir: ownerDir(cfg.stateDir), lsof: cfg.lsof, staleOwners: cfg.staleOwners ?? [], keepUnmatched: true, ...(cfg.restartHelper ? { restartHelper: { path: cfg.restartHelper.path, packages: cfg.restartHelper.packages, ...(cfg.restartHelper.timeoutSec !== undefined ? { timeoutSec: cfg.restartHelper.timeoutSec } : {}) } } : {}), ...ownerGate(cfg, phase) });
+  const ops = ownerOps(env, { dir: ownerDir(cfg.stateDir), lsof: cfg.lsof, staleOwners: cfg.staleOwners ?? [], keepUnmatched: true, ...(cfg.restartHelper ? { restartHelper: helperOption(cfg.restartHelper), detachedLog: join(cfg.stateDir, "restart.log") } : {}), ...ownerGate(cfg, phase) });
   let kind: "ok" | "busy" | "failed" = "ok";
   let running: number | undefined;
   let runningArgv: string[] | undefined;

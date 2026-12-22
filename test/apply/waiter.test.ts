@@ -1204,10 +1204,66 @@ describe("owner waiter", () => {
       const w4 = owEnv({ pids: { [BREW]: ["20", "21"] } });
       await ownerOps(w4.env, { ...opts, idleMs: 0, staleOwners: [], keepUnmatched: true, restartHelper: { ...helper, packages: ["other"] } }).job(brew(), { ignoreFailed: true });
       expect(w4.calls).toContain(`sudo -n launchctl kickstart -k ${BREW}`);
-      // Outside a release check (no keepUnmatched) the helper is not consulted.
+      // A job no entry matches, outside a release check (no keepUnmatched), keeps the kickstart default (the helper is not consulted for it).
       const w5 = owEnv({ pids: { [BREW]: ["20", "21"] } });
-      await ownerOps(w5.env, { ...opts, idleMs: 0, staleOwners: [{ match: "sh.brew.bun" }], restartHelper: helper }).job(brew(), { ignoreFailed: true });
+      await ownerOps(w5.env, { ...opts, idleMs: 0, staleOwners: [{ match: "other.*" }], restartHelper: helper }).job(brew(), { ignoreFailed: true });
+      expect(w5.calls).toContain(`sudo -n launchctl kickstart -k ${BREW}`);
       expect(w5.calls.some((c) => c.startsWith("/usr/bin/sudo -n /opt/helper.test"))).toBe(false);
+    });
+    describe("the owner restart goes through apply.restartHelper when it covers the owner's package (OUP-685)", () => {
+      const helper = { path: "/opt/helper.test/restart", packages: ["bun"] };
+      const BREW = "system/sh.brew.bun";
+      const brew = (over: Partial<QueuedOwner> = {}) => host({ label: "sh.brew.bun", target: BREW, restart: undefined, ...over });
+      const withHelper = (present: boolean, s: Script = {}) => {
+        const w = owEnv({ pids: { [BREW]: ["20", "21"] }, restartTarget: BREW, ...s });
+        const inner = w.env.exec;
+        w.env.exists = async (p) => present && p === helper.path;
+        w.env.spawnDetached = async (argv) => {
+          await inner(argv);
+          w.calls.push(`DETACHED ${argv.join(" ")}`);
+          return 1;
+        };
+        return w;
+      };
+      test("a staleOwners entry that names the label but no restart: the helper restarts it, never `sudo launchctl kickstart`", async () => {
+        // Fails on: the matched-entry branch of derive in ownerOps (owner-waiter.ts): the plain sudo kickstart, which a host that allows only the helper refuses.
+        const w = withHelper(true);
+        await ownerOps(w.env, { ...opts, idleMs: 0, staleOwners: [{ match: "sh.brew.bun" }], restartHelper: helper }).job(brew(), { ignoreFailed: true });
+        expect(w.calls).toContain("/usr/bin/sudo -n /opt/helper.test/restart bun");
+        expect(w.calls.some((c) => c.includes("kickstart"))).toBe(false);
+        expect(w.calls.some((c) => c.startsWith("DETACHED"))).toBe(false);
+        // A health check follows the helper, as after any restart.
+        expect(w.calls.findIndex((c) => c.startsWith("launchctl print"))).toBeGreaterThanOrEqual(0);
+        expect(w.calls.at(-1)!.startsWith("/usr/bin/sudo")).toBe(false);
+      });
+      test("the helper's missing file: the kickstart stays the fallback", async () => {
+        // Fails on: the exists check before the helper argv (owner-waiter.ts restartJob): a helper that is not there was run anyway.
+        const w = withHelper(false);
+        await ownerOps(w.env, { ...opts, idleMs: 0, staleOwners: [], keepUnmatched: true, restartHelper: helper }).job(brew({ required: true, named: true }), { ignoreFailed: true });
+        expect(w.calls).toContain(`sudo -n launchctl kickstart -k ${BREW}`);
+        expect(w.calls.some((c) => c.includes("/opt/helper.test"))).toBe(false);
+      });
+      test("a package the helper does not list: the kickstart, with the entry matched or not", async () => {
+        const w = withHelper(true);
+        await ownerOps(w.env, { ...opts, idleMs: 0, staleOwners: [{ match: "sh.brew.bun" }], restartHelper: { ...helper, packages: ["other"] } }).job(brew(), { ignoreFailed: true });
+        expect(w.calls).toContain(`sudo -n launchctl kickstart -k ${BREW}`);
+        expect(w.calls.some((c) => c.includes("/opt/helper.test"))).toBe(false);
+      });
+      test("a package listed in detached: the helper is started detached, then the same health check", async () => {
+        // Fails on: the detached branch of restartJob (owner-waiter.ts): the helper was run in the foreground.
+        const w = withHelper(true);
+        await ownerOps(w.env, { ...opts, idleMs: 0, staleOwners: [{ match: "sh.brew.bun" }], restartHelper: { ...helper, detached: ["bun"] }, detachedLog: "/state.test/restart.log" }).job(brew(), { ignoreFailed: true });
+        expect(w.calls).toContain("DETACHED /usr/bin/sudo -n /opt/helper.test/restart bun");
+        expect(w.calls.filter((c) => c === "/usr/bin/sudo -n /opt/helper.test/restart bun")).toHaveLength(1);
+        expect(w.calls.some((c) => c.includes("kickstart"))).toBe(false);
+        expect(w.calls.lastIndexOf("launchctl print system/sh.brew.bun")).toBeGreaterThan(w.calls.indexOf("DETACHED /usr/bin/sudo -n /opt/helper.test/restart bun"));
+      });
+      test("a staleOwners entry with its own restart still wins over the helper", async () => {
+        const w = withHelper(true);
+        await ownerOps(w.env, { ...opts, idleMs: 0, staleOwners: [{ match: "sh.brew.bun", restart: ["/opt/own.test/restart"] }], restartHelper: helper }).job(brew(), { ignoreFailed: true });
+        expect(w.calls).toContain("/opt/own.test/restart");
+        expect(w.calls.some((c) => c.includes("/opt/helper.test"))).toBe(false);
+      });
     });
     test("a failed restart is said as a failed restart, not as an unhealthy daemon; an unhealthy one after a good restart keeps the old words (OUP-644)", async () => {
       // Fails on: the restartFailed flag of finish (owner-waiter.ts): 'not healthy after restart (kickstart rc 1)' printed for a kickstart that never restarted anything.
