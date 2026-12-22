@@ -828,7 +828,7 @@ export type OwnerResult = {
   rootRestore?: true;
   /** The root-copy flow after a rollback: launchctl could not be read (a wait; no failure notice for that alone). */
   jobUnread?: true;
-  /** The root-copy flow after a rollback: the daemon's version could not be read (the job runs the copy): the notice says to read it again and names no restore. */
+  /** The root-copy flow after a rollback: the daemon's version could not be read (the job runs the copy): no failure notice is sent for it, and the digest says to read it again, naming no restore. */
   versionUnread?: true;
   /** The root-copy flow after a rollback: the job runs another program and the version is unread (check the job, no restore). */
   otherJob?: true;

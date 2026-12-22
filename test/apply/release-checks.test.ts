@@ -350,7 +350,8 @@ describe("a failed root-copy release whose restored copy cannot be read (OUP-701
 });
 
 describe("the failure notice of a restored root copy that cannot be read says what to do only as far as the reads go (OUP-701)", () => {
-  // Fails on: the versionUnread branch of the notice in release-checks.ts (a restore named for a version that was only not read) and the "no daemon answers" clause for any other wait.
+  // Fails on: a notice sent for a failed read alone (job or version unread), a restore named outside the "not running" conditional, the "no daemon answers" clause for any other wait, the other-program and
+  // damaged-mark advice. (The notice body is not in the run log, which keeps only its first line: it is read here, from the unit.)
   const noticeFor = async (rs: { note: string; versionUnread?: true; jobUnread?: true; otherJob?: true}) => {
     const h = env({ check: { "1.2.0": [0] }, dirs: ["/brew/Cellar/gadget/1.2.0"], linked: "1.2.0", kegs: ["1.2.0"] });
     const rec = { ...P, ownerRestarted: true, verdict: "fail" as const, after: "skip" as const, trusted: true, rolledBack: true, rootCopy: { label: "org.example.rootd", program: "/opt/x/ts", startedAt: "2026-10-26T04:00:00Z" } };
@@ -365,7 +366,7 @@ describe("the failure notice of a restored root copy that cannot be read says wh
     expect(down).not.toContain("no daemon answers");
     const none = await noticeFor({ note: "the root copy job is not running and the daemon's version could not be read" });
     expect(none).toContain("restore only if the daemon is confirmed not on 1.2.0 or if no daemon answers at all");
-    const other = await noticeFor({ note: "the root copy job runs /a, not /b, and the daemon's version could not be read", otherJob: true });
+    const other = await noticeFor({ note: "the root copy job runs /a, not /b and the daemon's version could not be read", otherJob: true });
     expect(other).toContain("check the job (it runs another program)");
     expect(other).not.toContain("restore");
     const mark = await noticeFor({ note: "its root-copy mark cannot be read" });

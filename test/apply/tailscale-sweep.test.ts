@@ -900,7 +900,7 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         ["its version cannot be read", { afterLink: "" }, "the daemon's version could not be read", false],
         ["the job is not running", { afterLink: "1.78.0-tabc", jobDown: true }, "the root copy job is not running (the daemon answering runs 1.78.0)", true],
       ] as const) {
-        test(`after the rollback ${name}: the check waits but never quietly: the FAIL note and the flag every run, the failure notice once, a digest line, and a later run that reads it goes on`, async () => {
+        test(`after the rollback ${name}: the check waits but never quietly: the FAIL note and the flag every run, ${sends ? "the failure notice once" : "no failure notice for a failed read alone"}, a digest line, and a later run that reads it goes on`, async () => {
           // Fails on: release-checks.ts waiting without `failed` (quiet), without the saved notice (sent every run, or never), or the job-down case read as a version.
           const base = hostOf("1.80.2-tabc", undefined, { failCheck: true, ...answer });
           const down = (l: string) => (answer.jobDown && l === `launchctl print system/${LBL}` && relinkedSeen() ? { rc: 113, out: "", err: "not found" } : base(l));

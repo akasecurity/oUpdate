@@ -256,7 +256,7 @@ export interface RootStepAnswer {
   jobUnread?: true;
   /** A wait whose cause is another program on the job with the version unread: the notice says to check the job and names no restore. */
   otherJob?: true;
-  /** A wait whose cause is that the daemon's version could not be read (the job runs the copy): the notice says to read it again and names no restore. */
+  /** A wait whose cause is that the daemon's version could not be read (the job runs the copy): no failure notice is sent for it, and the digest says to read it again, naming no restore. */
   versionUnread?: true;
 }
 
@@ -297,20 +297,20 @@ export async function rootStepForNew(env: RootCopyEnv, mark: RootCopyMark, p: { 
 
 /**
  * The answer of restartOwner("restored") on a marked record (the keg is back on `from`): nothing is restarted. The daemon on `from` running the root copy is ok (the restored check runs as for any
- * rollback, the root step having undone itself). A daemon read on another version, or a job running another program, is failed ("root restore needed", or "check the job" when the daemon is on `from`):
- * oUpdate cannot restore the copy, and the restored version is never passed. A job that is not running, a launchctl or a version that could not be read is a wait that says which, flagged every run.
+ * rollback, the root step having undone itself). A daemon read on another version, or a job running another program with the version read, is failed ("root restore needed", or "check the job" when the daemon is on `from`):
+ * oUpdate cannot restore the copy, and the restored version is never passed. A job that is not running, a launchctl or a version that could not be read, or another program with the version unread, is a wait that says which, flagged every run.
  */
 export async function rootStepForRestored(env: RootCopyEnv, mark: RootCopyMark, p: { from: string }): Promise<RootStepAnswer> {
   const d = await readDaemon(env, mark);
   if (d.runsProgram && d.version !== undefined && sameVersion(d.version, p.from)) return { kind: "ok", note: `the daemon runs ${baseVersion(p.from)} from the root copy` };
-  // Four answers, never one: a job that is not running, a job running another program, a job launchctl could not be read for, and a job running the copy whose version is unread. A version that was read
-  // is always said. A wait is never quiet: the caller says so every run, sends the failure notice once (not for an unread launchctl alone), and the digest files it under "Waiting on you".
+  // Five answers, never one: a job that is not running, a job running another program (with the daemon's version read), a job running another program with the version unread, a job launchctl could not be read for, and a job running the copy whose version is unread. A version that was read
+  // is always said. A wait is never quiet: the caller says so every run and the digest files it under "Waiting on you"; the failure notice is sent once for a job not running, another program or a damaged mark, and not for a failed read alone (launchctl, the version).
   const ver = d.version !== undefined ? baseVersion(d.version) : undefined;
   // A failed read says which read failed: with the version unread too, both are said.
   const answering = ver !== undefined ? ` (the daemon answering runs ${ver})` : " and the daemon's version could not be read";
   if (d.job === "other" && d.version !== undefined && sameVersion(d.version, p.from)) return { kind: "failed", note: `the daemon is on ${ver} but not from the root copy (the job runs ${oneNote(d.program ?? "")}, not ${oneNote(mark.program)}): check the job`, rootRestore: true };
   // Another program and the version unread: nothing says the daemon is off the old version, so no restore is named: a wait that says to check the job.
-  if (d.job === "other" && ver === undefined) return { kind: "busy", note: `the root copy job runs ${oneNote(d.program ?? "")}, not ${oneNote(mark.program)}, and the daemon's version could not be read`, otherJob: true };
+  if (d.job === "other" && ver === undefined) return { kind: "busy", note: `the root copy job runs ${oneNote(d.program ?? "")}, not ${oneNote(mark.program)} and the daemon's version could not be read`, otherJob: true };
   if (d.job === "other") return { kind: "failed", note: `the root copy job runs ${oneNote(d.program ?? "")}, not ${oneNote(mark.program)}${ver !== undefined ? `, its version ${ver}` : ""}: root restore needed`, rootRestore: true };
   if (d.job === "unread") return { kind: "busy", note: `the root copy job could not be read${answering}`, jobUnread: true };
   if (d.job === "not-running") return { kind: "busy", note: `the root copy job is not running${answering}` };
