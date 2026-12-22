@@ -57,6 +57,8 @@ export async function restartUpgraded(
     restartedPids?: Map<string, string>;
     /** Filled with the launchd target of each daemon whose restart this run scheduled for later (detached): the stale-keg step never records a restart of one, its delayed restart is still to come. */
     deferredTargets?: Set<string>;
+    /** A host whose daemon runs from a root copy (apply.tailscaleRootCopy): tailscale is never restarted here, by any path (the root step restarts the copy). */
+    rootCopy?: boolean;
   },
 ): Promise<string[]> {
   // `into`: the caller's list, filled as each restart is made, so a stop part-way keeps them.
@@ -67,6 +69,10 @@ export async function restartUpgraded(
     // A stop starts nothing new, a delayed detached restart included.
     if (isStopping()) {
       out.push(`${pkg}(not restarted: oupdate is stopping)`);
+      continue;
+    }
+    if (o.rootCopy && pkg.split("/").at(-1) === "tailscale") {
+      out.push(`${pkg}(not restarted: this host runs its daemon from a root copy)`);
       continue;
     }
     // A deferred service by its name, or by a `label` it lists that is the label this restart would act on (sh.brew.<pkg> or homebrew.mxcl.<pkg>: a formula whose name differs from the entry's).

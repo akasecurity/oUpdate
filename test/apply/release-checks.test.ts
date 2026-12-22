@@ -326,6 +326,72 @@ describe("decide", () => {
   });
 });
 
+describe("a failed root-copy release whose restored copy cannot be read (OUP-701)", () => {
+  test("a stop that arrives while the failure notice is sent leaves it unmarked, so the next run sends it", async () => {
+    // Fails on: release-checks.ts marking restoredNotice without asking stopping() after the notify (a notice made while stopping was never sent, and would never be sent again).
+    const h = env({ check: { "1.2.0": [0] }, dirs: ["/brew/Cellar/gadget/1.2.0"], linked: "1.2.0", kegs: ["1.2.0"] });
+    let stop = false;
+    h.e.notify = async (t) => void (h.notices.push(t), (stop = true));
+    const rec = { ...P, ownerRestarted: true, verdict: "fail" as const, after: "skip" as const, trusted: true, rolledBack: true, rootCopy: { label: "org.example.rootd", program: "/opt/x/ts", startedAt: "2026-10-26T04:00:00Z" } };
+    const busy = { save: async () => {}, restartOwner: async () => ({ kind: "busy" as const, note: "the root copy job is not running and the daemon's version could not be read" }), scan: async () => [], stopping: () => stop };
+    const d = await resume(h.e, CHECK, rec, busy);
+    expect(d.stopped).toBe(true);
+    expect(h.notices.length).toBe(1);
+    // L7: with no daemon read the restore is also right.
+    expect(h.notices[0]).toContain("or if no daemon answers at all, or remove the pending record");
+    expect((rec as { restoredNotice?: true }).restoredNotice).toBeUndefined();
+    stop = false;
+    h.e.notify = async (t) => void h.notices.push(t);
+    const d2 = await resume(h.e, CHECK, rec, busy);
+    expect(d2.wait).toBe(true);
+    expect(h.notices.length).toBe(2);
+    expect((rec as { restoredNotice?: true }).restoredNotice).toBe(true);
+  });
+});
+
+describe("the failure notice of a restored root copy that cannot be read says what to do only as far as the reads go (OUP-701)", () => {
+  // Fails on: a notice sent for a failed read alone (job or version unread), a restore named outside the "not running" conditional, the "no daemon answers" clause for any other wait, the other-program and
+  // damaged-mark advice. (The notice body is not in the run log, which keeps only its first line: it is read here, from the unit.)
+  const noticeFor = async (rs: { note: string; versionUnread?: true; jobUnread?: true; otherJob?: true}) => {
+    const h = env({ check: { "1.2.0": [0] }, dirs: ["/brew/Cellar/gadget/1.2.0"], linked: "1.2.0", kegs: ["1.2.0"] });
+    const rec = { ...P, ownerRestarted: true, verdict: "fail" as const, after: "skip" as const, trusted: true, rolledBack: true, rootCopy: { label: "org.example.rootd", program: "/opt/x/ts", startedAt: "2026-10-26T04:00:00Z" } };
+    await resume(h.e, CHECK, rec, { save: async () => {}, restartOwner: async () => ({ kind: "busy" as const, ...rs }), scan: async () => [], stopping: () => false });
+    return h.notices[0] ?? "";
+  };
+  test("failed reads alone send no notice; a job not running names the restore only as a conditional; another program and a damaged mark send one with their own advice", async () => {
+    expect(await noticeFor({ note: "the daemon's version could not be read", versionUnread: true })).toBe("");
+    expect(await noticeFor({ note: "the root copy job could not be read", jobUnread: true })).toBe("");
+    const down = await noticeFor({ note: "the root copy job is not running (the daemon answering runs 1.3.0)" });
+    expect(down).toContain("restore only if the daemon is confirmed not on 1.2.0, or remove");
+    expect(down).not.toContain("no daemon answers");
+    const none = await noticeFor({ note: "the root copy job is not running and the daemon's version could not be read" });
+    expect(none).toContain("restore only if the daemon is confirmed not on 1.2.0 or if no daemon answers at all");
+    const other = await noticeFor({ note: "the root copy job runs /a, not /b and the daemon's version could not be read", otherJob: true });
+    expect(other).toContain("check the job (it runs another program)");
+    expect(other).not.toContain("restore");
+    const mark = await noticeFor({ note: "its root-copy mark cannot be read" });
+    expect(mark).toContain("fix the record's root-copy mark or remove the pending record");
+    expect(mark).not.toContain("restore");
+  });
+});
+
+describe("the restored check waits for its owner (OUP-701)", () => {
+  // Fails on: the `failed` term of the restored-phase wait for a record with rootCopy (the failed release waited quietly: no flag).
+  const gateBusy = async (rootCopy: boolean) => {
+    const h = env({ check: { "1.2.0": [0] }, dirs: ["/brew/Cellar/gadget/1.2.0"], linked: "1.2.0", kegs: ["1.2.0"] });
+    const rec = { ...P, ownerRestarted: true, verdict: "fail" as const, after: "skip" as const, trusted: true, rolledBack: true, restoredOwnerRestarted: true, ...(rootCopy ? { rootCopy: { label: "org.example.rootd", program: "/opt/x/ts", startedAt: "2026-10-26T04:00:00Z" } } : {}) };
+    return resume(h.e, CHECK, rec, { save: async () => {}, restartOwner: async () => ({ kind: "ok", note: "" }), scan: async () => [{ pid: "9", keg: "/brew/Cellar/gadget/1.3.0" }], stopping: () => false });
+  };
+  test("a root-copy record is flagged while a process still maps the removed keg; another host is unchanged", async () => {
+    const rc = await gateBusy(true);
+    expect(rc.wait).toBe(true);
+    expect(rc.failed).toBeDefined();
+    const plain = await gateBusy(false);
+    expect(plain.wait).toBe(true);
+    expect(plain.failed).toBeUndefined();
+  });
+});
+
 describe("rollback: review round 3 (3b26f7e)", () => {
   test("2: a rollback killed after the uninstall, before the link: recovery links and trusts again (the opt link is missing, the sole installed version is not taken for it)", async () => {
     // The killed run removed 1.3.0; nothing is linked; only 1.2.0 is installed. It had recorded the trust.

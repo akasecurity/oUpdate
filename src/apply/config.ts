@@ -249,7 +249,7 @@ export interface ApplyConfig {
   tailscaleBusyCheck?: string[];
   /**
    * The Tailscale daemon runs from a root-owned copy under its own launchd label (not from the Homebrew folder, which the agent user can write). `label` is that job, `program` the copy
-   * it runs, `result` the root step's public result file. A host with it holds every tailscale upgrade for now (tailscale-root-copy.ts).
+   * it runs, `result` the root step's public result file. A host with it upgrades only the keg and waits for the root step; oUpdate restarts nothing there (tailscale-root-copy.ts).
    */
   tailscaleRootCopy?: { label: string; program: string; result?: string };
   /** Per command; a command past it is killed and its phase marked failed. */

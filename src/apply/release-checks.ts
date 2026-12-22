@@ -39,6 +39,7 @@ import { join, resolve } from "node:path";
 import type { ReleaseCheck } from "./config.ts";
 import { LOG_ONLY, type Exec } from "./exec.ts";
 import type { QueuedOwner } from "./owner-waiter.ts";
+import { restoredLine } from "./tailscale-root-copy.ts";
 import { recordDir, recordPath, recordText, type SweepRecord } from "./tailscale-sweep.ts";
 
 export interface PendingCheck {
@@ -58,6 +59,13 @@ export interface PendingCheck {
   gated?: string;
   /** The installed version was not the authorized one: a fail with no sweep record of its own (the release was never tested here). */
   unauthorized?: boolean;
+  /**
+   * The mark of the root-copy flow (tailscale-root-copy.ts RootCopyMark: label, program, result, startedAt, superseding), written with the first save of an attempt on a host with apply.tailscaleRootCopy,
+   * before brew upgrade. A marked record waits for the root step and never restarts the daemon; an unmarked open record on such a host is set aside untouched.
+   */
+  rootCopy?: { label: string; program: string; result?: string; startedAt: string; superseding?: true };
+  /** The failure notice of a failed release whose restored root copy cannot be read was sent (once, whatever the later runs say). */
+  restoredNotice?: true;
   /** The versions whose sweep record is still to be removed (unauthorized or dropped ones): set with the verdict, cleared once the file is gone. */
   invalidate?: string[];
   /**
@@ -811,7 +819,20 @@ export interface Decision {
   stopped?: boolean;
 }
 
-export type OwnerResult = { kind: "ok" | "busy" | "failed"; note: string };
+export type OwnerResult = {
+  kind: "ok" | "busy" | "failed";
+  note: string;
+  /** Said in the result and flagged (the root-copy flow: its setting is gone). */
+  flag?: string;
+  /** The root-copy flow after a rollback: the daemon is not on the restored version, the root step must restore the copy. */
+  rootRestore?: true;
+  /** The root-copy flow after a rollback: launchctl could not be read (a wait; no failure notice for that alone). */
+  jobUnread?: true;
+  /** The root-copy flow after a rollback: the daemon's version could not be read (the job runs the copy): no failure notice is sent for it, and the digest says to read it again, naming no restore. */
+  versionUnread?: true;
+  /** The root-copy flow after a rollback: the job runs another program and the version is unread (check the job, no restore). */
+  otherJob?: true;
+};
 
 /** The processes mapping a keg of the formula: by pid, with the keg directory each maps. */
 export type KegProcs = { pid: string; keg: string }[];
@@ -911,7 +932,7 @@ export async function resume(
       return o.stopping() && r.kind === "ok" ? { kind: "busy", note: "oupdate is stopping" } : r;
     };
   };
-  const newWaits = (r: OwnerResult): Decision => ({ wait: true, waitWhy: r.note, note: `${f} ${p.to} check waits for its owner (${r.note})` });
+  const newWaits = (r: OwnerResult): Decision => ({ wait: true, waitWhy: r.note, note: p.rootCopy ? `${f} ${p.to} check ${r.note}` : `${f} ${p.to} check waits for its owner (${r.note})`, ...(r.flag ? { flag: r.flag } : {}) });
   const newFailed = async (r: OwnerResult) => {
     // No verdict, the new version kept: after is owed as for a check that could not run, before or not.
     p.after = "run";
@@ -1026,6 +1047,11 @@ export async function resume(
     }
   }
   const restoredFailed = async (rs: OwnerResult) => {
+    if (rs.rootRestore) {
+      // A root-copy host: the keg is back on `from`, the daemon is not. Never a PASS for the restored version; the copy is the root step's to restore.
+      await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, keg rolled back to ${p.from}, ${rs.note}</b>\n${p.to} held. ${p.from} not checked, after not run.\n${scores}\nLog: ${log}`);
+      return end({ note: restoredLine(f, p, rs), failed });
+    }
     await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, rolled back to ${p.from}, owner restart failed</b>\n${rs.note}\n${p.to} held. ${p.from} not checked, after not run.\n${scores}\nLog: ${log}`);
     return end({ note: `${f} ${p.to} FAIL, rolled back to ${p.from} (held), owner restart failed: ${rs.note}`, failed });
   };
@@ -1034,6 +1060,26 @@ export async function resume(
   if (!p.restoredOwnerRestarted) {
     const rs = await o.restartOwner("restored");
     if (o.stopping()) return { stopped: true };
+    // A root-copy host: a daemon version that is not readable yet waits (the check is asked again next run), it does not end the record.
+    if (rs.kind === "busy" && p.rootCopy) {
+      // The release failed here and its keg is back, but the root copy cannot be read as restored: the wait has no limit, and it is never quiet: the FAIL note and the flag every run (failed),
+      // the failure notice once (saved on the record).
+      // A failed read alone (launchctl, the version) sends no failure notice and sets no restoredNotice: the flag and the digest line come every run. A job that is not running, another program with the
+      // version unread, and a mark that cannot be read send it once, each with its own advice; only "not running" names the root step's restore, and only as a conditional.
+      if (!p.restoredNotice && !rs.jobUnread && !rs.versionUnread) {
+        const advice = /^its root-copy mark cannot be read/.test(rs.note)
+          ? "fix the record's root-copy mark or remove the pending record"
+          : rs.otherJob
+            ? "check the job (it runs another program) and the daemon, or remove the pending record"
+            : `check the job and the daemon first, run the root step's restore only if the daemon is confirmed not on ${p.from}${/version could not be read/.test(rs.note) ? " or if no daemon answers at all" : ""}, or remove the pending record`;
+        await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, keg rolled back to ${p.from}, ${rs.note}</b>\n${p.to} held. ${p.from} is not checked until the root copy can be read: ${rs.note}. The check waits and asks again every run: ${advice} (docs/tailscale-upgrades.md).\n${scores}\nLog: ${log}`);
+        // A notice made while oupdate is stopping was never sent: not marked as sent.
+        if (o.stopping()) return { stopped: true };
+        p.restoredNotice = true;
+        await o.save();
+      }
+      return { wait: true, failed, waitWhy: rs.note, note: restoredLine(f, p, rs) };
+    }
     if (rs.kind !== "ok") return restoredFailed(rs);
     restartedRestored = true;
     p.restoredOwnerRestarted = true;
@@ -1046,7 +1092,8 @@ export async function resume(
     if (v.kind === "blocked") {
       const g = v.gate;
       if (g.kind === "failed") return restoredFailed(g);
-      return { wait: true, waitWhy: g.note, note: `${f} ${p.to} FAIL, rolled back to ${p.from} (held), its check waits for its owner (${g.note})` };
+      // A root-copy record is flagged too: the failed release must not wait quietly.
+      return { wait: true, ...(p.rootCopy ? { failed } : {}), waitWhy: g.note, note: `${f} ${p.to} FAIL, rolled back to ${p.from} (held), its check waits for its owner (${g.note})` };
     }
     p.restoredVerdict = v.kind;
     p.after = v.kind === "pass" ? "run" : "skip";

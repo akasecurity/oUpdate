@@ -574,3 +574,17 @@ describe("restartUpgraded", () => {
     }
   });
 });
+
+describe("restartUpgraded on a root-copy host (OUP-701)", () => {
+  test("tailscale is never restarted, whatever plist or helper is there, and another package still is", async () => {
+    // Fails on: restarts.ts (the rootCopy skip): the keg's old plist was kickstarted, or the helper scheduled, on a host whose daemon is the root copy.
+    const files = ["/Library/LaunchDaemons/sh.brew.tailscale.plist", "/Library/LaunchDaemons/sh.brew.other.plist", HELPER];
+    const { e, calls, spawned } = env(files);
+    const out = await restartUpgraded(e, ["tailscale", "homebrew/core/tailscale", "other"], { deferred: [], detachedLog: "/log.test", rootCopy: true, helper: { path: HELPER, packages: ["tailscale", "homebrew/core/tailscale"], detached: ["tailscale", "homebrew/core/tailscale"] } as never });
+    expect(out).toEqual(["tailscale(not restarted: this host runs its daemon from a root copy)", "homebrew/core/tailscale(not restarted: this host runs its daemon from a root copy)", "other(sys)"]);
+    expect(calls).toEqual(["sudo -n launchctl kickstart -k system/sh.brew.other"]);
+    expect(spawned).toEqual([]);
+    const plain = env(files);
+    expect(await restartUpgraded(plain.e, ["tailscale"], { deferred: [], detachedLog: "/log.test" })).toEqual(["tailscale(sys)"]);
+  });
+});

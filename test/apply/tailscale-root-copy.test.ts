@@ -3,7 +3,8 @@
 import { describe, expect, test } from "bun:test";
 import { parseApplyConfig } from "../../src/apply/config.ts";
 import { pinnedDaemonNote } from "../../src/apply/pinned-daemon.ts";
-import { leavesQueuedTailscaleAlone, pathChain, rootCopyNotReady, type RootCopyEnv } from "../../src/apply/tailscale-root-copy.ts";
+import { leavesQueuedTailscaleAlone, pathChain, restoredLine, rootCopyNotReady, rootStepForNew, rootStepForRestored, waitingLine, type RootCopyEnv } from "../../src/apply/tailscale-root-copy.ts";
+import { renderDigest } from "../../src/host/digest.ts";
 
 const LABEL = "com.example.tailscaled";
 const PROGRAM = "/usr/local/libexec/tailscaled-main";
@@ -245,8 +246,10 @@ describe("the pre-check of a root-copy host", () => {
     expect(await notReady({ version: null })).toBe("the root copy's version could not be read");
     expect(await notReady({ statusRc: 1 })).toBe("tailscale status exited 1, the root copy's version could not be read");
     expect(await rootCopyNotReady(host().env, RC, undefined)).toBe("the keg's version in use could not be read");
-    // A revision of the keg (1.80.2_1) is the same release but a new bottle the daemon's version never shows: said, never "equal".
-    expect(await rootCopyNotReady(host().env, RC, "1.80.2_1")).toBe("the root copy is on 1.80.2, the same release as the keg 1.80.2_1, a revision of the keg is not shown in the daemon's version, so whether the root step is due is not known");
+    // A keg that carries a revision (1.80.2_1) is ready when the daemon runs its release (OUP-701: the root step can do no more for it); an upgrade that changes only the revision is held.
+    expect(await rootCopyNotReady(host().env, RC, "1.80.2_1")).toBe("");
+    expect(await rootCopyNotReady(host().env, RC, "1.80.2", "1.80.2_1")).toBe("1.80.2 to 1.80.2_1 differs only by a revision (_N) of the same release, which the running daemon cannot show, so the root step could not be read: held until the next release");
+    expect(await rootCopyNotReady(host().env, RC, "1.80.2", "1.81.0_1")).toBe("");
   });
   test("it only reads: stat, ls, launchctl print and tailscale status", async () => {
     const h = host();
@@ -282,5 +285,93 @@ describe("the report: a root copy is intended, never a stale pin", () => {
     expect(await note("1.80.2", undefined)).toBe("root copy 1.80.2, keg version not read, not compared");
     expect(await note("1.80.2", "HEAD-abc")).toBe("root copy 1.80.2, keg version not read, not compared");
     expect(await note("1.99.0", "1.80.2")).toBe("root copy 1.99.0, NEWER than the keg 1.80.2");
+  });
+});
+
+// The rule (OUP-701): a text names the root step as the thing to do ("has to run it", "restore") only when the reads support it. A read that failed says which read failed, that it is read again at
+// the next run, and names no root action. Every cell goes through the real answer, the real note line and the real digest line.
+describe("what a wait names, by what was read of the job and the daemon", () => {
+  const MARK = { label: LABEL, program: PROGRAM, startedAt: "2026-12-22T04:00:00Z" };
+  const V = { from: "1.78.0", to: "1.80.2", third: "1.79.0" };
+  const jobAnswer = {
+    running: { rc: 0, out: `\tstate = running\n\tprogram = ${PROGRAM}\n` },
+    unread: { rc: 124, out: "" },
+    "not-running": { rc: 113, out: "", err: "Could not find service" },
+    other: { rc: 0, out: "\tstate = running\n\tprogram = /elsewhere/ts-copy\n" },
+  } as const;
+  const verAnswer = (v: "to" | "from" | "third" | "unread") => (v === "unread" ? { rc: 1, out: "" } : { rc: 0, out: JSON.stringify({ Version: `${V[v]}-tabc` }) });
+  const envOf = (job: keyof typeof jobAnswer, v: "to" | "from" | "third" | "unread"): RootCopyEnv => ({
+    ask: async (argv) => (argv[0] === "launchctl" ? jobAnswer[job] : verAnswer(v)),
+    exists: async () => true,
+    home: "/home.test",
+    uid: 501,
+    tailscale: "tailscale",
+  });
+  /** What the digest line asks of the operator. */
+  type Asks = "ROOT STEP" | "RESTORE" | "CONDITIONAL" | "CHECK JOB" | "AGAIN" | "AGAIN JOB" | "AGAIN VERSION" | "-";
+  const asks = (line: string, phase: "waiting" | "restored"): Asks => (/restore only if/.test(line) ? "CONDITIONAL" : /has to run it/.test(line) ? "ROOT STEP" : /has to restore the copy|root restore needed/.test(line) ? "RESTORE" : /check the job/.test(line) ? "CHECK JOB" : phase === "restored" ? (/read the job again/.test(line) ? "AGAIN JOB" : /read the daemon's version again/.test(line) ? "AGAIN VERSION" : "-") : /is read again at the next run/.test(line) ? "AGAIN" : "-");
+  const digestLine = (summaryLine: string) => {
+    const w = renderDigest({ host: "studio", date: "2026-11-03", log: `=== studio summary ===\n  brew: nothing to update; release check: ${summaryLine}\n` }).split("## Waiting on you")[1] ?? "";
+    expect(w).toContain("tailscale");
+    expect(w).not.toContain("unrecognized");
+    // A line of its own (not the generic note), with a way out or the statement that nothing is restarted.
+    expect(w).toMatch(/restarts nothing|asks again every run|the way out is in docs/);
+    return w;
+  };
+  type Cell = [job: keyof typeof jobAnswer, version: "to" | "from" | "third" | "unread", kind: "ok" | "busy" | "failed", asks: Asks];
+  const WAITING: Cell[] = [
+    ["running", "to", "ok", "-"], ["running", "from", "busy", "ROOT STEP"], ["running", "third", "busy", "ROOT STEP"], ["running", "unread", "busy", "AGAIN"],
+    ["unread", "to", "busy", "AGAIN"], ["unread", "from", "busy", "AGAIN"], ["unread", "third", "busy", "AGAIN"], ["unread", "unread", "busy", "AGAIN"],
+    ["not-running", "to", "busy", "CHECK JOB"], ["not-running", "from", "busy", "CHECK JOB"], ["not-running", "third", "busy", "CHECK JOB"], ["not-running", "unread", "busy", "CHECK JOB"],
+    ["other", "to", "busy", "CHECK JOB"], ["other", "from", "busy", "CHECK JOB"], ["other", "third", "busy", "CHECK JOB"], ["other", "unread", "busy", "CHECK JOB"],
+  ];
+  const RESTORED: Cell[] = [
+    ["running", "to", "failed", "RESTORE"], ["running", "from", "ok", "-"], ["running", "third", "failed", "RESTORE"], ["running", "unread", "busy", "AGAIN VERSION"],
+    ["unread", "to", "busy", "AGAIN JOB"], ["unread", "from", "busy", "AGAIN JOB"], ["unread", "third", "busy", "AGAIN JOB"], ["unread", "unread", "busy", "AGAIN JOB"],
+    ["not-running", "to", "busy", "CONDITIONAL"], ["not-running", "from", "busy", "CONDITIONAL"], ["not-running", "third", "busy", "CONDITIONAL"], ["not-running", "unread", "busy", "CONDITIONAL"],
+    ["other", "to", "failed", "RESTORE"], ["other", "from", "failed", "CHECK JOB"], ["other", "third", "failed", "RESTORE"], ["other", "unread", "busy", "CHECK JOB"],
+  ];
+  /** In every cell where a read failed, the line names that read: the job, the version, or both. */
+  const namesFailedReads = (w: string, job: string, version: string) => {
+    if (job === "unread") expect(w).toContain("job could not be read");
+    if (version === "unread") expect(w).toContain("version could not be read");
+  };
+  test("the waiting phase: only a job running the copy with the daemon read on another version names the root step", async () => {
+    // Fails on: any cell's answer or text (jobSuffix and noVersion in rootStepForNew, the wait pattern and its lines in digest.ts).
+    for (const [job, version, kind, want] of WAITING) {
+      const ans = await rootStepForNew(envOf(job, version), MARK, { from: V.from, to: V.to });
+      expect([job, version, ans.kind]).toEqual([job, version, kind]);
+      if (ans.kind === "ok") continue;
+      const w = digestLine(waitingLine("tailscale", ans.note));
+      expect([job, version, asks(w, "waiting")]).toEqual([job, version, want]);
+      namesFailedReads(w, job, version);
+    }
+  });
+  test("a program path with a comma or a bracket is one piece of its note", async () => {
+    // Fails on: oneNote on the program paths (the digest splits a note at ", " and an unclosed bracket joins the next note to it).
+    const env: RootCopyEnv = { ...envOf("running", "from"), ask: async (argv) => (argv[0] === "launchctl" ? { rc: 0, out: "\tstate = running\n\tprogram = /else,where/ts (copy\n" } : verAnswer("third")) };
+    const n = await rootStepForNew(env, MARK, { from: V.from, to: V.to });
+    expect(n.note).toContain("the root copy job runs /else / where/ts copy, not");
+    const r = await rootStepForRestored(env, MARK, { from: V.from });
+    expect(r.note).toContain("the root copy job runs /else / where/ts copy, not");
+    // The digest line keeps the path whole too: one line, the path in it.
+    expect(digestLine(waitingLine("tailscale", n.note))).toContain("the root copy job runs /else / where/ts copy, not");
+    expect(digestLine(restoredLine("tailscale", { to: V.to, from: V.from }, r))).toContain("the root copy job runs /else / where/ts copy, not");
+  });
+  test("the restored phase: only a daemon read on the wrong version, or another program, names the restore; a failed read names none; not running names it only as the conditional sentence", async () => {
+    // Fails on: any cell's answer or text (rootStepForRestored, restoredLine, the unread and rest lines in digest.ts).
+    for (const [job, version, kind, want] of RESTORED) {
+      const ans = await rootStepForRestored(envOf(job, version), MARK, { from: V.from });
+      expect([job, version, ans.kind]).toEqual([job, version, kind]);
+      // The flags the failure notice reads: an unread launchctl sends none, and so does an unread version.
+      expect([job, version, ans.jobUnread === true, ans.versionUnread === true, ans.otherJob === true]).toEqual([job, version, job === "unread", job === "running" && version === "unread", job === "other" && version === "unread"]);
+      if (ans.kind === "ok") continue;
+      // No ", and" after a program name or anywhere: the digest splits a note at ", ".
+      expect([job, version, /, and /.test(ans.note)]).toEqual([job, version, false]);
+      const w = digestLine(restoredLine("tailscale", { to: V.to, from: V.from }, ans));
+      expect([job, version, asks(w, "restored")]).toEqual([job, version, want]);
+      // A failed read says which read failed (a restore needed for a version that WAS read needs no such line).
+      if (ans.kind === "busy") namesFailedReads(w, job, version);
+    }
   });
 });
