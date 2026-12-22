@@ -94,6 +94,11 @@ describe("renderDigest", () => {
     expect(section(mixed, "Would update")).toBe("- app bundle 1.0 -> 1.1\n- git 2.44.0,2.45.0 -> 2.46.0\n- web 1.0 -> 2.0 (if its restart rule's idle check passes)");
     expect(section(mixed, "Held")).toBe("- sudoapp: an upgrade is available, but a live run would hold it (needs sudo)\n- busy: an upgrade is available, but a live run would hold it (running)");
     expect(mixed).not.toContain("unrecognized");
+    // A skipped update is its own note, never "failed".
+    const skipped = digest("=== studio dry-run summary (nothing applied) ===\n  brew: dry-run OK; brew update skipped (a live apply is running on this host): the list is against the index as it is; would upgrade: git 2.45.0 -> 2.46.0\n  npm:  nothing to update\n");
+    expect(skipped).toContain("brew: the dry run's brew update was skipped because a live apply was running on this host; its list is against the index as it is, so newer releases may be missing");
+    expect(skipped).not.toContain("failed");
+    expect(skipped).not.toContain("unrecognized");
     const failed = digest("=== studio dry-run summary (nothing applied) ===\n  brew: dry-run OK; brew update failed (rc 1): the list is against the index as it is\n  npm:  nothing to update\n");
     expect(section(failed, "Notes")).toBe("- brew: the dry run's brew update failed (rc 1); its list is against the index as it is, so newer releases may be missing");
     expect(failed).not.toContain("unrecognized");

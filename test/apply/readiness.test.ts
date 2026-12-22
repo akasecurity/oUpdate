@@ -40,7 +40,7 @@ describe("host --readiness", () => {
     const h = fakeHost(base);
     const r = await readiness(testConfig({ pinRoots: ["/r"] }), h.exec, h.fs, { now: new Date(2026, 10, 18, 9, 0) });
     const t = r.lines.join("\n");
-    expect(t).toContain("=== hosta latest-readiness (nothing upgraded or unpinned, and the freshness record is the only write under the state dir; the dry run's brew update refreshes Homebrew's own tap metadata; a reviewer call makes and removes a temp dir, and npm may write its own cache; invisible characters such as ZWNJ and ZWJ are removed from the text, Persian and emoji included) ===");
+    expect(t).toContain("=== hosta latest-readiness (nothing upgraded or unpinned; the freshness record is the only write under the state dir; the dry run's brew update (skipped during a live apply) refreshes Homebrew's tap metadata; a reviewer call makes and removes a temp dir; npm may write its cache; invisible characters such as ZWNJ and ZWJ are removed, Persian and emoji included) ===");
     expect(t).toContain("alpha 1.0 → 2.0 | pin: none | plan: Type A, would upgrade");
     expect(t).toContain("beta 1.0 → 2.0 | pin: brew pin | plan: held (pinned: brew pin)");
     expect(t).toContain("tailscale 1.104.4 → 1.106.0 | pin: pins.json (shared) | plan: held (pinned: shared)");
@@ -448,9 +448,17 @@ describe("fourth amend: survivors and lows", () => {
     const ok = (await readiness(testConfig({ pinRoots: ["/r"] }), fakeHost(base).exec, fakeHost(base).fs, {})).lines.join("\n");
     expect(ok).not.toContain("brew update FAILED");
   });
+  test("a live apply running on the host: readiness skips the dry run's brew update and says so (skipped, not failed)", async () => {
+    const h = fakeHost(base);
+    const lock = { take: async () => true, release: async () => {}, held: async () => true };
+    const t = (await readiness(testConfig({ pinRoots: ["/r"] }), h.exec, h.fs, { ownerLock: lock })).lines.join("\n");
+    expect(h.calls).not.toContain("brew update");
+    expect(t).toContain("brew update SKIPPED: a live apply is running on this host; the outdated lists below are against the index as it is");
+    expect(t).not.toContain("brew update FAILED");
+  });
   test("the header says what is written: a reviewer temp dir, npm's cache and the freshness record under the state dir", async () => {
     const { r } = await run();
-    expect(r.lines[0]).toContain("under the state dir; the dry run's brew update refreshes Homebrew's own tap metadata; a reviewer call makes and removes a temp dir, and npm may write its own cache; invisible characters such as ZWNJ and ZWJ are removed");
+    expect(r.lines[0]).toContain("under the state dir; the dry run's brew update (skipped during a live apply) refreshes Homebrew's tap metadata; a reviewer call makes and removes a temp dir; npm may write its cache; invisible characters such as ZWNJ and ZWJ are removed");
   });
 });
 

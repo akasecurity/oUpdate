@@ -106,6 +106,8 @@ const PARTS: Part[] = [
   { re: /^would upgrade: (.*)$/, on: (m, o) => void o.would.push(...m[1]!.split(", ").map(one)) },
   // A dry run's Type A casks a live run would hold ("<name> (<reason>)", joined with ", "): needs sudo, brew info unreadable, running, processes unreadable, check timed out.
   { re: /^would hold: (.*)$/, on: (m, o) => void o.held.push(...[...m[1]!.matchAll(/(\S+) \(([^)]*)\)/g)].map((e) => `${one(e[1]!)}: an upgrade is available, but a live run would hold it (${one(e[2]!)})`)) },
+  // The dry run's own brew update was skipped (a live apply on the host held the brew marker): not a failure, the list is the index as it is.
+  { re: /^brew update skipped \(a live apply is running on this host\): the list is against the index as it is$/, on: (_m, o) => void o.notes.push("brew: the dry run's brew update was skipped because a live apply was running on this host; its list is against the index as it is, so newer releases may be missing") },
   // The dry run's own brew update failed: its list is the index as it is.
   { re: /^brew update failed \(rc (\S+)\): the list is against the index as it is$/, on: (m, o) => void o.notes.push(`brew: the dry run's brew update failed (rc ${one(m[1]!)}); its list is against the index as it is, so newer releases may be missing`) },
   { re: /^notify: not configured\b/, on: () => {} },

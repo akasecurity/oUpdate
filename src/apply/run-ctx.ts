@@ -4,6 +4,7 @@
 import type { RunRecord } from "./run-record.ts";
 import type { FreshCollector } from "./freshness.ts";
 import { realpathSync } from "node:fs";
+import { join } from "node:path";
 import type { AppNet } from "./appbundle.ts";
 import type { BinEnv } from "./releasebin.ts";
 import type { Reviewer } from "../review.ts";
@@ -56,7 +57,7 @@ export interface ApplyOptions {
   /** The clock and health fetch of a release check's inline owner restart (default: real). */
   ownerClock?: { now(): number; sleep(ms: number): Promise<void>; httpStatus(url: string): Promise<number> };
   /** The owner waiter's lock, taken around a release check's inline restarts and checks (default: the real flock). */
-  ownerLock?: { take(path: string): Promise<boolean>; release(path: string): Promise<void> };
+  ownerLock?: { take(path: string): Promise<boolean>; release(path: string): Promise<void>; /** Is it held by anyone, without taking it or creating it (a dry run asks this of the brew marker). Absent: never held. */ held?(path: string): Promise<boolean> };
   /** This run's bun binary (default: process.execPath). Homebrew's bun formula is held out of the upgrade set. */
   bunExec?: string;
   /** The previous updater's name the run header and done notice keep (compat.ts; default host-update). */
@@ -75,7 +76,20 @@ export interface ApplyResult {
   plan: ApplyPlan;
   /** A dry run's `brew update` failed: its rc, or "timeout" (the run went on against the index as it is). Absent otherwise. */
   dryUpdateFailed?: string;
+  /** A dry run skipped its `brew update` because a live apply on this host had its brew marker (the run went on against the index as it is). */
+  dryUpdateSkipped?: boolean;
 }
+
+/** A live run takes the brew marker up to this many times, this many ms apart, when a take is refused (a dry run's probe holds a shared lock for an instant). */
+export const BREW_MARKER_TRIES = 5;
+export const BREW_MARKER_WAIT_MS = 40;
+
+/**
+ * The brew marker: a live run holds this kernel flock (owner-waiter.ts, makeFlockLock) from before its brew update until after its last brew install (the deferred casks and
+ * the release checks included); a dry run that finds it held skips its own brew update, so it never moves a tap under a running upgrade. It is per state dir: a dry run with
+ * another state dir (or another user's) cannot see it.
+ */
+export const brewMarkerPath = (stateDir: string) => join(stateDir, "brew-live.lock");
 
 /** The key of a name in an ApplyPlan: its kind and the name as brew prints it (the core and cask prefixes dropped). */
 export const planKey = (kind: "formula" | "cask", name: string) => `${kind}:${name.replace(/^homebrew\/(?:core|cask)\//, "")}`;
@@ -243,6 +257,7 @@ export function newBrewState(dryRun: boolean) {
     updateFailed: false,
     /** A dry run's `brew update` failed (its rc, or "timeout"): the run went on against the index as it is, and the summary says so. */
     dryUpdateFailed: "",
+    dryUpdateSkipped: false,
     /** A dry run's Type A formulas and casks the live run would upgrade, "<name> <from> -> <to>" each. */
     wouldUpgrade: [] as string[],
     /** A dry run's Type A casks the live run would hold (needs sudo, brew info unreadable, running, processes unreadable): "<name> (<reason>)" each. */
@@ -408,6 +423,8 @@ export interface RunCtx {
   /** This host's tailscale sweep lock (a real run with tailscale risky): `held` false means this run leaves tailscale alone, `why` says why. */
   sweepLock: { path: string; held: boolean | undefined; why: string };
   ownerLock: NonNullable<ApplyOptions["ownerLock"]>;
+  /** The live run's brew marker (brewMarkerPath): `held` is whether this run took it. */
+  brewMarker: { path: string; held: boolean };
   clock: NonNullable<ApplyOptions["ownerClock"]>;
   restartOpts: Omit<NonNullable<Parameters<typeof restartUpgraded>[2]>, "into">;
   waiterEnv: WaiterEnv;

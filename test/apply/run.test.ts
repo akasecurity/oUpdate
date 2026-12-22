@@ -37,7 +37,7 @@ const LSOF_NONE = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nlaunchd 1 roo
 const LSOF_HEADER = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n";
 
 type HostExec = ReturnType<typeof fakeHost>["exec"];
-async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string; health?: NonNullable<Reviewer["health"]>; binEnv?: BinEnv; wrapExec?: (e: HostExec) => HostExec; sleeps?: number[]; ownerLock?: { take(path: string): Promise<boolean>; release(path: string): Promise<void> } } = {}) {
+async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string; health?: NonNullable<Reviewer["health"]>; binEnv?: BinEnv; wrapExec?: (e: HostExec) => HostExec; sleeps?: number[]; ownerLock?: { take(path: string): Promise<boolean>; release(path: string): Promise<void>; held?(path: string): Promise<boolean> } } = {}) {
   const h = fakeHost(script);
   const tb = o.tb ?? fakeTypeB(0);
   const lines: string[] = [];
@@ -1302,7 +1302,7 @@ describe("slice 7 review", () => {
     const { answers } = composeAnswers(0);
     const events: string[] = [];
     const r = await run({ answers }, { cfg: composeCfg, ownerLock: { take: async (p) => (events.push(`take ${p}`), false), release: async (p) => void events.push(`release ${p}`) } });
-    expect(events).toEqual(["take /state.test/compose.lock"]);
+    expect(events.filter((e) => !e.includes("brew-live"))).toEqual(["take /state.test/compose.lock"]);
     expect(r.summary.at(-1)).toBe("  containers: flag: compose step skipped, another run of this host holds the compose lock");
     expect(r.calls.filter((c) => c.startsWith("docker compose"))).toEqual([]);
     expect(r.rc).toBe(0);
@@ -1352,7 +1352,7 @@ describe("slice 7 review", () => {
     const { answers } = composeAnswers(0);
     const r = await run({ answers }, { cfg: composeCfg, ownerLock });
     expect(r.calls).toContain("docker compose pull --quiet web");
-    expect(events).toEqual(["take /state.test/compose.lock", "release /state.test/compose.lock"]);
+    expect(events.filter((e) => !e.includes("brew-live"))).toEqual(["take /state.test/compose.lock", "release /state.test/compose.lock"]);
     events.length = 0;
     await run({ answers: composeAnswers(0).answers }, { cfg: composeCfg, dryRun: true, ownerLock });
     expect(events).toEqual([]);
@@ -1365,7 +1365,7 @@ describe("slice 7 review", () => {
     const ownerLock = { take: async (p: string) => (events.push(`take ${p}`), true), release: async (p: string) => void events.push(`release ${p}`) };
     const exec: typeof h.exec = (argv, o) => (argv.join(" ") === "docker compose version" ? Promise.reject(new Error("exec exploded")) : h.exec(argv, o));
     await expect(applyHost(testConfig(composeCfg), exec, h.fs, { dryRun: false, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB, ownerLock, now: new Date(2026, 9, 22, 7, 0) })).rejects.toThrow("exec exploded");
-    expect(events).toEqual(["take /state.test/compose.lock", "release /state.test/compose.lock"]);
+    expect(events.filter((e) => !e.includes("brew-live"))).toEqual(["take /state.test/compose.lock", "release /state.test/compose.lock"]);
   });
   test("compose step: a failed up -d after a pull is rc 1 and a compose:<service> failed token, naming both image ids", async () => {
     // Fails on: composeFailed in the rc of finishRun (run-steps.ts): a service left down by a failed start kept rc 0.
@@ -2271,6 +2271,112 @@ describe("brew update that fails", () => {
     const r = await run({ ...BREW, answers: { "brew update": { rc: 1, out } } });
     const shown = r.log.filter((l) => /^    error: tap \d fetch failed$/.test(l));
     expect(shown).toEqual([3, 4, 5, 6, 7].map((i) => `    error: tap ${i} fetch failed`));
+  });
+});
+
+describe("a dry run never moves the taps while a live apply runs on the host (OUP-700)", () => {
+  const stale = { formulas: "git", formulaTaps: { git: "homebrew/core" }, verbose: "git (2.45.0) < 2.46.0\napp (1.0) != 1.1", casks: "app", caskTaps: { app: "homebrew/cask" }, lsof: [LSOF_NONE, LSOF_NONE] };
+  const MARK = "/state.test/brew-live.lock";
+  /** An owner lock that records who took and released what, in order with the brew calls, and answers `held` for a probe. */
+  const marker = (o: { events?: string[]; heldBy?: boolean; take?: (p: string) => Promise<boolean> | boolean } = {}) => {
+    const events = o.events ?? [];
+    return {
+      events,
+      lock: {
+        take: async (p: string) => (events.push(`take ${p}`), o.take ? o.take(p) : true),
+        release: async (p: string) => void events.push(`release ${p}`),
+        held: async (p: string) => (events.push(`probe ${p}`), o.heldBy ?? false),
+      },
+    };
+  };
+  const tracing = (events: string[]) => (e: HostExec): HostExec => async (argv, o) => {
+    const line = argv.join(" ");
+    if (line === "brew update") events.push("update");
+    else if (/^brew (upgrade|reinstall)\b/.test(line)) events.push(`install ${line}`);
+    return e(argv, o);
+  };
+  test("a live run takes the marker before brew update and releases it after the last brew install, the deferred casks included", async () => {
+    // Fails on: runApply taking no marker at all.
+    const m = marker();
+    const r = await run(stale, { ownerLock: m.lock, wrapExec: tracing(m.events), sleeps: [] });
+    const ev = m.events;
+    expect(ev.indexOf(`take ${MARK}`)).toBeGreaterThanOrEqual(0);
+    expect(ev.indexOf(`take ${MARK}`)).toBeLessThan(ev.indexOf("update"));
+    const installs = ev.flatMap((e, i) => (e.startsWith("install ") ? [i] : []));
+    expect(installs.length).toBeGreaterThan(0);
+    expect(ev.some((e) => e.startsWith("install brew upgrade --cask"))).toBe(true);
+    expect(ev.indexOf(`release ${MARK}`)).toBeGreaterThan(Math.max(...installs));
+    expect(ev.filter((e) => e === `release ${MARK}`)).toHaveLength(1);
+    expect(r.calls).toContain("brew upgrade git");
+    expect(ev.some((e) => e.startsWith("probe"))).toBe(false);
+  });
+  test("a live run whose marker cannot be written logs that and goes on, unchanged, without waiting", async () => {
+    const m = marker({ take: async () => { throw new Error("EACCES"); } });
+    const sleeps: number[] = [];
+    const r = await run(stale, { ownerLock: m.lock, wrapExec: tracing(m.events), sleeps });
+    expect(r.log.some((l) => l.includes("brew marker: not recorded (EACCES)"))).toBe(true);
+    expect(r.calls).toContain("brew upgrade git");
+    expect(r.brew).not.toContain("FAILED");
+    expect(sleeps).toEqual([]);
+    expect(m.events.filter((e) => e.startsWith("take"))).toHaveLength(1);
+    expect(m.events.some((e) => e.startsWith("release"))).toBe(false);
+  });
+  test("a take refused at the instant a dry run's probe held its shared lock is tried again a few times, a very short wait apart (well under a second in all), then taken", async () => {
+    // Fails on: runApply taking the marker once: a probe's microsecond hold left the live run unmarked.
+    let n = 0;
+    const m = marker({ take: async () => ++n > 3 });
+    const sleeps: number[] = [];
+    const r = await run(stale, { ownerLock: m.lock, wrapExec: tracing(m.events), sleeps });
+    expect(m.events.filter((e) => e.startsWith("take"))).toHaveLength(4);
+    expect(sleeps).toEqual([40, 40, 40]);
+    expect(r.log.some((l) => l.includes("brew marker: not recorded"))).toBe(false);
+    expect(m.events.filter((e) => e.startsWith("release"))).toHaveLength(1);
+  });
+  test("a take refused on every try (another live run holds it) is logged as unmarked after the bounded tries, never waited for beyond them, and the run is unchanged", async () => {
+    const m = marker({ take: async () => false });
+    const sleeps: number[] = [];
+    const r = await run(stale, { ownerLock: m.lock, wrapExec: tracing(m.events), sleeps });
+    expect(m.events.filter((e) => e.startsWith("take"))).toHaveLength(5);
+    expect(sleeps).toEqual([40, 40, 40, 40]);
+    expect(sleeps.reduce((a, b) => a + b, 0)).toBeLessThan(1000);
+    expect(r.log.some((l) => l.includes("brew marker: not recorded (another process holds it"))).toBe(true);
+    expect(r.calls).toContain("brew upgrade git");
+    expect(r.brew).not.toContain("FAILED");
+    expect(m.events.some((e) => e.startsWith("release"))).toBe(false);
+  });
+  test("a dry run that finds the marker held skips its brew update, goes on against the index as it is, and says skipped (log and summary), not failed", async () => {
+    // Fails on: the dry-run update step (run-brew.ts) running brew update whatever the marker says.
+    const m = marker({ heldBy: true });
+    const r = await run(stale, { ownerLock: m.lock, wrapExec: tracing(m.events), dryRun: true });
+    expect(m.events.filter((e) => e === "update")).toEqual([]);
+    expect(m.events).toContain(`probe ${MARK}`);
+    expect(r.log.some((l) => l.includes("brew update skipped: a live apply is running its brew work on this host"))).toBe(true);
+    expect(r.log).toContain("dry-run: would upgrade git 2.45.0 -> 2.46.0");
+    expect(r.brew).toContain("brew update skipped (a live apply is running on this host): the list is against the index as it is");
+    expect(r.brew).not.toContain("failed");
+    expect(r.rc).toBe(0);
+    expect(m.events.some((e) => e.startsWith("take"))).toBe(false);
+  });
+  test("a dry run that finds no marker runs brew update as before", async () => {
+    const m = marker({ heldBy: false });
+    const r = await run(stale, { ownerLock: m.lock, wrapExec: tracing(m.events), dryRun: true });
+    expect(m.events.filter((e) => e === "update")).toHaveLength(1);
+    expect(r.brew).not.toContain("skipped");
+  });
+  test("a dry run whose marker probe throws (an error other than would-block) runs its brew update as today and logs that the marker could not be read", async () => {
+    const m = marker();
+    m.lock.held = async () => { throw new Error("flock error 22"); };
+    const r = await run(stale, { ownerLock: m.lock, wrapExec: tracing(m.events), dryRun: true });
+    expect(m.events.filter((e) => e === "update")).toHaveLength(1);
+    expect(r.log.some((l) => l.includes("brew marker: could not be read (flock error 22); this dry run runs its brew update as it would with no live apply"))).toBe(true);
+    expect(r.brew).not.toContain("skipped");
+    expect(r.rc).toBe(0);
+  });
+  test("an empty outdated list in a dry run that skipped its update never reads as nothing to update", async () => {
+    const m = marker({ heldBy: true });
+    const r = await run({ formulas: "", verbose: "" }, { ownerLock: m.lock, dryRun: true });
+    expect(r.log).toContain("brew: nothing to upgrade in the index as it is (this dry run's brew update was skipped)");
+    expect(r.brew).toContain("nothing to upgrade in the index as it is");
   });
 });
 

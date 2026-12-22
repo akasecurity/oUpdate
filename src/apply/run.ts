@@ -18,7 +18,8 @@
 // reported, relinked, restarted and cleaned up. Every log line goes to opts.onLine as it is made.
 //
 // A dry run runs every check and upgrades nothing: no HEAD fetch, no upgrade, restart, cleanup, waiter start or other state write, and every notice is
-// logged, never sent. It does run brew update, which refreshes Homebrew's own tap metadata (OUP-694); oUpdate itself writes only the dry-run log and the
+// logged, never sent. It runs brew update, which refreshes Homebrew's own tap metadata (OUP-694), unless a live apply on this host holds the brew marker (then it is skipped,
+// OUP-700); oUpdate itself writes only the dry-run log and the
 // freshness record (finishRun).
 // Its header and summary block are named so neither parser takes it for a run.
 //
@@ -48,7 +49,7 @@ import { gkCheck, gkRelease, gkRevert, realGates, type GkOptions } from "./gatek
 import { linkageCheck, relinkUpgraded, type KegEnv } from "./kegs.ts";
 import { linkageRepair } from "./reinstall.ts";
 import { type NpmRun } from "./npm.ts";
-import { ownerDir, ownerWaiterReport, psStartTimeUtc, realHttpStatus, realReleaseLock, realTakeLock, type QueuedOwner } from "./owner-waiter.ts";
+import { ownerDir, ownerWaiterReport, psStartTimeUtc, realHttpStatus, realOwnerLock, realReleaseLock, realTakeLock, type QueuedOwner } from "./owner-waiter.ts";
 import { adoptInstalled, brewView, kegDirFor, findCheck, pendingPath, shortName, loadPending, runHook, savePending, type PendingCheck, type ReleaseEnv } from "./release-checks.ts";
 import { heldFromPinned } from "./pins.ts";
 import { preflight } from "./preflight.ts";
@@ -66,7 +67,7 @@ import { releaseChecksSection } from "./run-release.ts";
 import { sweepLockPath } from "./tailscale-sweep.ts";
 import { bunStep, claudeCodeStep, finishRun, npmStep, piPackagesStep, modelsStep, pluginsStep, postUpgradeChecks, staleKegStep } from "./run-steps.ts";
 import { isOwnerArgvKey, loadHelperSeeds, saveHelperSeeds, type SeedWithheld } from "./helper-seeds.ts";
-import { PhaseTimeout, last, liveRestartPid, makeNotify, ownerArgvs, newBrewState, PKG_NAME, helperStartTime, seedHelpers, type ApplyOptions, type ApplyResult, type RunCtx, type RunState } from "./run-ctx.ts";
+import { PhaseTimeout, last, liveRestartPid, makeNotify, ownerArgvs, newBrewState, brewMarkerPath, BREW_MARKER_TRIES, BREW_MARKER_WAIT_MS, PKG_NAME, helperStartTime, seedHelpers, type ApplyOptions, type ApplyResult, type RunCtx, type RunState } from "./run-ctx.ts";
 export { runsUnderBrewBun, holdRunningBun, named, makeNotify } from "./run-ctx.ts";
 export type { GkOps, ApplyOptions, ApplyResult } from "./run-ctx.ts";
 
@@ -136,7 +137,8 @@ export async function gatekeeperAction(cfg: ApplyConfig, exec: Exec, action: "ap
  * the previous keg from cleanup.
  */
 export async function applyHost(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOptions): Promise<ApplyResult> {
-  const ownerLock = opts.ownerLock ?? { take: realTakeLock, release: realReleaseLock };
+  const ownerLock = opts.ownerLock ?? realOwnerLock;
+  const brewMarker = { path: brewMarkerPath(cfg.stateDir), held: false };
   const sweepLock: { path: string; held: boolean | undefined; why: string } = { path: sweepLockPath(cfg.stateDir), held: undefined, why: "" };
   if (!opts.dryRun && cfg.riskyKeepPrevious.some((q) => q.split("/").at(-1) === "tailscale")) {
     try {
@@ -148,8 +150,9 @@ export async function applyHost(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts:
     }
   }
   try {
-    return await osUpdateAfter(cfg, exec, fs, opts, await runApply(cfg, exec, fs, opts, sweepLock));
+    return await osUpdateAfter(cfg, exec, fs, opts, await runApply(cfg, exec, fs, opts, sweepLock, brewMarker));
   } finally {
+    if (brewMarker.held) await ownerLock.release(brewMarker.path).catch(() => undefined);
     if (sweepLock.held) await ownerLock.release(sweepLock.path).catch(() => undefined);
   }
 }
@@ -170,7 +173,7 @@ async function osUpdateAfter(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: Ap
       localHost: opts.localHost ?? hostname().split(".")[0]!,
       stateDir: cfg.stateDir,
       ...(opts.reloadOsUpdate ? { reload: opts.reloadOsUpdate } : {}),
-      lock: opts.ownerLock ?? { take: realTakeLock, release: realReleaseLock },
+      lock: opts.ownerLock ?? realOwnerLock,
       io: { read: async (p) => (fs.readState ? fs.readState(p) : Promise.reject(new Error("the fs has no readState"))), write: (p, t) => fs.writeFile(p, t), remove: (p) => fs.remove(p) },
     });
   } catch (e) {
@@ -182,7 +185,7 @@ async function osUpdateAfter(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: Ap
   return { ...res, log: [...res.log, ...lines], rc: os.failed.length ? 1 : res.rc };
 }
 
-async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOptions, sweepLock: { path: string; held: boolean | undefined; why: string }): Promise<ApplyResult> {
+async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOptions, sweepLock: { path: string; held: boolean | undefined; why: string }, brewMarker: { path: string; held: boolean }): Promise<ApplyResult> {
   const { dryRun } = opts;
   const now = opts.now ?? new Date();
   const today = day(now);
@@ -211,7 +214,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   // A dry run's header does not carry the updater name, so the shadow parser never takes it for a run.
   const prevName = opts.previousUpdater ?? DEFAULT_COMPAT.previousUpdater;
   log.push(dryRun ? `=== oupdate dry run ${host} ${stamp} ===` : `=== oupdate-${prevName} ${host} ${stamp} ===`);
-  if (dryRun) log.push("dry run: every check runs, brew update included (it refreshes Homebrew's own taps and changes no package); nothing is upgraded, restarted or cleaned, oUpdate writes only this log and the freshness record, and notices are logged only");
+  if (dryRun) log.push("dry run: every check runs, and brew update too unless a live apply on this host is running its brew work (it refreshes Homebrew's own taps and changes no package); nothing is upgraded, restarted or cleaned, oUpdate writes only this log and the freshness record, and notices are logged only");
   else if (cfg.notify === undefined) log.push("notify: not configured (apply.notify) — notices are logged here, never sent");
 
   // The brew phase's bookkeeping, kept outside each step so a step that stops part-way still reports.
@@ -379,7 +382,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     ...(fs.realPath ? { realPath: fs.realPath } : {}), ...(fs.isSymlink ? { isSymlink: fs.isSymlink } : {}), ...(fs.kind ? { kind: fs.kind } : {}), riskyKeep: cfg.riskyKeepPrevious.map((q) => q.split("/").at(-1)!),
     notify, log, stamp,
   };
-  const ownerLock = opts.ownerLock ?? { take: realTakeLock, release: realReleaseLock };
+  const ownerLock = opts.ownerLock ?? realOwnerLock;
   const rcPending = new Map<string, PendingCheck>();
   // A stop part-way through a step writes the seeds too (the step's own save would not be reached); registered once rcPending exists, which the covered check reads.
   const seedStopOff = dryRun ? undefined : onStop(async () => keepHelpers());
@@ -505,7 +508,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const rt: RunCtx = {
     opts, cfg, fs, exec, dryRun, now, host, r, tb, log, stamp, b, brewHeld, brewHeldBase, record, x, notify, step, tbEnv, tbOpts, brewFailed, quarantined, installEnv,
     rcEnv, rcPending, rcBroken, rcThisRun, rcUnchecked, rcJobs, rcRemovedJobs, rcReadFailed, mergeOwners, rcStopOff, stoppingNow, afterOwed, oweAfter, expectedKeg, retiredFor, gatedOutdated, sweepGated, sweepLock,
-    fresh: makeFreshCollector(), ownerLock, clock, restartOpts, waiterEnv, kegEnv, ownerHanded, helperRunning, helperWithheld, track, recoverTo, releaseRacks, npmFailed, st,
+    fresh: makeFreshCollector(), ownerLock, brewMarker, clock, restartOpts, waiterEnv, kegEnv, ownerHanded, helperRunning, helperWithheld, track, recoverTo, releaseRacks, npmFailed, st,
   };
 
   // One tiny request to the reviewer before any review (reviewer-health.ts): said in the log and the notice, never a gate.
@@ -544,6 +547,21 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   });
 
   // ── brew ──
+  // A live run records that its brew work is under way (a dry run that sees it skips its own brew update). Never waited for and never a failure: a marker that cannot be
+  // taken or written is logged and the run goes on without one.
+  if (!dryRun) {
+    try {
+      // A dry run's probe holds a shared lock for an instant, which refuses this take: a few more tries, a very short wait apart (the one wait a live run makes for it, 160 ms at most).
+      for (let n = 1; ; n++) {
+        brewMarker.held = await ownerLock.take(brewMarker.path);
+        if (brewMarker.held || n >= BREW_MARKER_TRIES) break;
+        await clock.sleep(BREW_MARKER_WAIT_MS);
+      }
+      if (!brewMarker.held) log.push("brew marker: not recorded (another process holds it, perhaps another live run); a dry run beside this run may run its own brew update");
+    } catch (e) {
+      log.push(`brew marker: not recorded (${e instanceof Error ? e.message : String(e)}); a dry run beside this run may run its own brew update`);
+    }
+  }
   await step("brew", "brew", async () => {
     try {
       await brewSection(rt);
@@ -628,6 +646,12 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     // A formula that only links a library it does not declare is named after it: a note, never a failure or a reinstall.
     b.linkageNote = [await linkageRepair(rt, l.bad, l.note), l.undeclared].filter(Boolean).join("; ");
   });
+  // The last step that can run a brew install, upgrade, reinstall or relink is done (the linkage repair's reinstall is the last one: brewSection, relink and restart, deferred
+  // casks, the release checks' upgrade and rollback, then this): the marker goes. Cleanup and the steps below only read brew or restart services.
+  if (brewMarker.held) {
+    brewMarker.held = false;
+    await ownerLock.release(brewMarker.path).catch(() => undefined);
+  }
   await step("brew", "runtime restarts", () => runtimeRestartStep(rt));
   await step("brew", "firewall allow", async () => {
     if (b.noBrew || !cfg.firewallAllow.length || process.platform !== "darwin") return;

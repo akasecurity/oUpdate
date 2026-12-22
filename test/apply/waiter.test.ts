@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { killLive, realExec, resetStopping, type Exec } from "../../src/apply/exec.ts";
 import { staleKegCheck, type KegEnv } from "../../src/apply/kegs.ts";
 import { STATUS_TIMEOUT_MS } from "../../src/apply/tailscale-verify.ts";
-import { matchOwner, parsePrintCommand, ownerOps, ownerWaiterReport, queueOwners, makeFlockLock, realTakeLock, runOwnerWaiter, TAILSCALE_MAPS_TIMEOUT_MS, type OwnerWaiterEnv, type QueuedOwner } from "../../src/apply/owner-waiter.ts";
+import { matchOwner, parsePrintCommand, ownerOps, ownerWaiterReport, queueOwners, makeFlockLock, realFlock, EWOULDBLOCK, psStartTime, realTakeLock, runOwnerWaiter, TAILSCALE_MAPS_TIMEOUT_MS, type OwnerWaiterEnv, type QueuedOwner } from "../../src/apply/owner-waiter.ts";
 import { handoff, mtimeDayOf, realSpawnDetached, waiterReport, type DeferredService, type WaiterEnv } from "../../src/apply/waiter.ts";
 import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
 
@@ -794,6 +794,58 @@ describe("owner waiter", () => {
       const lk = makeFlockLock({ flock: () => -1, pid: 1, startTime: () => "x" });
       expect(await lk.take(lock)).toBe(false);
       expect(readFileSync(`${lock}.info`, "utf8")).toBe("7 holder\n");
+    });
+    describe("held(): is another process holding the lock (OUP-700)", () => {
+      test("a path that does not exist is not held, and is not created", async () => {
+        const { d, lock } = fresh();
+        const lk = makeFlockLock({ flock: () => EWOULDBLOCK, pid: 1, startTime: () => "x" });
+        expect(await lk.held(lock)).toBe(false);
+        expect(readdirSync(d)).toEqual([]);
+      });
+      test("only would-block is held: a refused shared non-blocking flock with EWOULDBLOCK is held; a granted one is not, and is unlocked again at once; any other error is unknown (it throws)", async () => {
+        const { lock } = fresh();
+        writeFileSync(lock, "");
+        const seen: number[] = [];
+        expect(await makeFlockLock({ flock: (_fd, op) => (seen.push(op), EWOULDBLOCK), pid: 1, startTime: () => "x" }).held(lock)).toBe(true);
+        // EBADF 9, EINVAL 22, ENOLCK 77 (darwin) / 37 (linux), an unreadable errno -1: none of them says another process holds it.
+        for (const err of [9, 22, 77, -1]) await expect(makeFlockLock({ flock: () => err, pid: 1, startTime: () => "x" }).held(lock)).rejects.toThrow(/flock error/);
+        seen.length = 0;
+        expect(await makeFlockLock({ flock: (_fd, op) => (seen.push(op), 0), pid: 1, startTime: () => "x" }).held(lock)).toBe(false);
+        expect(seen).toEqual([1 | 4, 8]);
+      });
+      test("a marker file that cannot be opened is unknown, not free and not held", async () => {
+        const { lock } = fresh();
+        writeFileSync(lock, "");
+        chmodSync(lock, 0o000);
+        try {
+          if (process.getuid?.() !== 0) await expect(makeFlockLock({ flock: () => 0, pid: 1, startTime: () => "x" }).held(lock)).rejects.toThrow(/open failed/);
+        } finally {
+          chmodSync(lock, 0o600);
+        }
+      });
+      test.if(process.platform === "darwin")("real flock: held while another process holds it; a holder killed outright (crash) leaves no marker; a leftover info file naming a live pid is not one", async () => {
+        const { d, lock } = fresh();
+        const mod = join(import.meta.dir, "../../src/apply/owner-waiter.ts");
+        const child = join(d, "child.ts");
+        writeFileSync(child, `import { realTakeLock } from ${JSON.stringify(mod)};\nconst ok = await realTakeLock(${JSON.stringify(lock)});\nconsole.log(ok ? "took" : "refused");\nawait new Promise(() => {});\n`);
+        const holder = Bun.spawn(["bun", child], { stdout: "pipe", stderr: "inherit" });
+        const reader = holder.stdout.getReader();
+        expect(new TextDecoder().decode((await reader.read()).value).trim()).toBe("took");
+        const probe = makeFlockLock({ flock: realFlock, pid: process.pid, startTime: () => "x" });
+        try {
+          expect(await probe.held(lock)).toBe(true);
+        } finally {
+          // The holder is this test's own child: killed outright whatever the probe did (a crash, not a release).
+          holder.kill("SIGKILL");
+          await holder.exited;
+        }
+        // The holder died without releasing: the kernel dropped the lock, whatever the leftover info file says. Its pid is rewritten to this live process's, as a reused pid would be.
+        writeFileSync(`${lock}.info`, `${process.pid} ${psStartTime(process.pid) ?? "?"}\n`);
+        expect(await probe.held(lock)).toBe(false);
+        expect(await probe.take(lock)).toBe(true);
+        expect(await makeFlockLock({ flock: realFlock, pid: 1, startTime: () => "x" }).held(lock)).toBe(true);
+        await probe.release(lock);
+      }, 30_000);
     });
     test.if(process.platform === "darwin")("real flock across processes: refused while the holder lives, free once it exits without unlocking", async () => {
       const { d, lock } = fresh();

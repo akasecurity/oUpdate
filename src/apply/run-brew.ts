@@ -145,7 +145,7 @@ export function assembleBrew(rt: RunCtx): string {
   // A failed query or step says FAILED in front; it is never "nothing approved".
   else core = b.deferredCasks.length || b.failed.length ? "" : "nothing approved for upgrade";
   // Before any prefix is put on the core: a dry run whose brew update failed found nothing to upgrade in the index as it is, which is not "nothing to update".
-  if (b.dryUpdateFailed && core === "nothing to update") core = "nothing to upgrade in the index as it is";
+  if ((b.dryUpdateFailed || b.dryUpdateSkipped) && core === "nothing to update") core = "nothing to upgrade in the index as it is";
   if (b.unknownNote) core = `${b.unknownNote}; ${core}`;
   if (b.headNote) core = `${b.headNote}; ${core}`;
   if (quarantined) core = `${quarantined.name} QUARANTINED — unreviewed install, not restarting (${quarantined.quarantineFile}); ${core}`;
@@ -153,6 +153,7 @@ export function assembleBrew(rt: RunCtx): string {
   // A dry run's brew update that failed: the list is the index as it is, and nothing outdated in it is not "nothing to update".
   if (dryRun && b.wouldUpgrade.length) parts.push(`would upgrade: ${b.wouldUpgrade.join(", ")}`);
   if (dryRun && b.wouldHold.length) parts.push(`would hold: ${b.wouldHold.join(", ")}`);
+  if (b.dryUpdateSkipped) parts.push("brew update skipped (a live apply is running on this host): the list is against the index as it is");
   if (b.dryUpdateFailed) parts.push(`brew update failed (rc ${b.dryUpdateFailed}): the list is against the index as it is`);
   parts.push(...b.firewall);
   if (b.casksUp.length) parts.push(`casks upgraded: ${b.casksUp.join(" ")}`);
@@ -207,14 +208,26 @@ export async function brewSection(rt: RunCtx) {
   if (dryRun) {
     // The same call as the live run (it refreshes Homebrew's own tap metadata, and may migrate a renamed formula or cask, but upgrades no package), so the list below is what a live run
     // would see. A dry run has nothing to protect from a stale tap: it goes on against the index as it is and says so in the log and the summary.
-    const u = await x([cfg.brew, "update"], { ...LOG_ONLY, soft: true });
-    const out = `${u.out}\n${u.err}`;
-    if (u.rc !== 0 || u.timedOut) {
+    // A live apply on this host that is inside its brew work holds the brew marker (run-ctx.ts, brewMarkerPath): a brew update here would move a tap under its upgrades, so it is
+    // skipped, not failed. A probe that cannot be read (anything but would-block) is unknown, not held: the update runs as it did before the marker, and the log says so (a dead run's marker is never held: the kernel drops the lock with the process).
+    let live = false;
+    try {
+      live = (await rt.ownerLock.held?.(rt.brewMarker.path)) === true;
+    } catch (e) {
+      log.push(`  brew marker: could not be read (${e instanceof Error ? e.message : String(e)}); this dry run runs its brew update as it would with no live apply`);
+    }
+    const u = live ? undefined : await x([cfg.brew, "update"], { ...LOG_ONLY, soft: true });
+    if (!u) {
+      b.dryUpdateSkipped = true;
+      log.push("  brew update skipped: a live apply is running its brew work on this host; this dry run goes on against the index as it is, so a release newer than it is not listed");
+    }
+    const out = u ? `${u.out}\n${u.err}` : "";
+    if (u && (u.rc !== 0 || u.timedOut)) {
       b.dryUpdateFailed = u.timedOut ? "timeout" : String(u.rc);
       log.push(`  brew update ${u.timedOut ? "timed out" : `exited ${u.rc}`} — a tap fetch likely failed; this dry run goes on against the index as it is, so a release newer than it is not listed:`);
       log.push(...out.split("\n").filter((l) => /error|fatal|failed/i.test(l)).slice(-5).map((l) => `    ${l}`));
       if (u.rc !== 0 && updateLockHeld(out)) log.push("  brew update: Homebrew's update lock is held by another brew update (a dry run or a live run); this dry run does not wait for it");
-    } else log.push(...out.trimEnd().split("\n").slice(-3));
+    } else if (u) log.push(...out.trimEnd().split("\n").slice(-3));
   } else {
     // Set before the call, so a timeout (which throws) leaves it set; cleared when the update succeeds.
     b.updateFailed = true;
@@ -469,7 +482,7 @@ export async function brewSection(rt: RunCtx) {
       const hq = await x([cfg.brew, "outdated", "--verbose", "--greedy-auto-updates", ...(b.fetchHead ? ["--fetch-HEAD"] : [])]);
       if (hq.rc === 0) noteRows(`${hq.out}${hq.err}\n${prefixedRows}`);
     }
-    log.push(b.dryUpdateFailed ? "brew: nothing to upgrade in the index as it is (this dry run's brew update failed)" : "brew: nothing to update");
+    log.push(b.dryUpdateSkipped ? "brew: nothing to upgrade in the index as it is (this dry run's brew update was skipped)" : b.dryUpdateFailed ? "brew: nothing to upgrade in the index as it is (this dry run's brew update failed)" : "brew: nothing to update");
     if (!b.failed.length) b.nothing = true;
     return;
   }

@@ -32,8 +32,8 @@
 // taking never rewrite one file), outcomes/<time>-<pid>-<n>.txt (one per result, read and removed one
 // by one), failed (one label per line), inprogress.json, lock (flocked, never deleted) and lock.info.
 
-import { closeSync, mkdirSync, openSync, writeFileSync } from "node:fs";
-import { dlopen, FFIType } from "bun:ffi";
+import { closeSync, existsSync, mkdirSync, openSync, writeFileSync } from "node:fs";
+import { dlopen, FFIType, read } from "bun:ffi";
 import { basename, dirname, join, resolve } from "node:path";
 import { LOG_ONLY, stillRunningAfterTimeout, type Exec } from "./exec.ts";
 import { inTailscaleRack, restartGate } from "./restart-gate.ts";
@@ -985,13 +985,34 @@ export function psStartTimeUtc(pid: number): string | undefined {
 
 const LOCK_EX = 2;
 const LOCK_NB = 4;
+const LOCK_SH = 1;
+const LOCK_UN = 8;
+
+/** errno EWOULDBLOCK (EAGAIN): the one flock error that means "another open file description holds the lock". */
+export const EWOULDBLOCK = process.platform === "darwin" ? 35 : 11;
 
 let libcFlock: ((fd: number, op: number) => number) | undefined;
-/** flock(2) from libc through bun:ffi, loaded on first use. */
+/**
+ * flock(2) from libc through bun:ffi, loaded on first use. 0 when it was granted; otherwise the errno it failed with (EWOULDBLOCK when another holder has the lock),
+ * or -1 when the errno cannot be read. Callers that only take the lock treat any non-zero as "not taken"; held() separates the two.
+ */
 export function realFlock(fd: number, op: number): number {
   if (!libcFlock) {
-    const lib = dlopen(process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } });
-    libcFlock = (f, o) => lib.symbols.flock(f, o) as number;
+    const sym = process.platform === "darwin" ? "__error" : "__errno_location";
+    const path = process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6";
+    try {
+      const lib = dlopen(path, { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 }, [sym]: { args: [], returns: FFIType.ptr } });
+      libcFlock = (f, o) => {
+        const rc = lib.symbols.flock(f, o) as number;
+        if (rc === 0) return 0;
+        // Read straight after the call: nothing else runs on this thread in between.
+        const p = (lib.symbols as unknown as Record<string, () => number>)[sym]!();
+        return p ? read.i32(p as never) || -1 : -1;
+      };
+    } catch {
+      const lib = dlopen(path, { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } });
+      libcFlock = (f, o) => ((lib.symbols.flock(f, o) as number) === 0 ? 0 : -1);
+    }
   }
   return libcFlock(fd, op);
 }
@@ -1033,12 +1054,43 @@ export function makeFlockLock(deps: FlockDeps) {
       held.delete(path);
       closeSync(fd);
     },
+    /**
+     * Is the lock held, by this process or another? True only for a would-block; any other error throws (unknown). A read that never creates the file and keeps nothing: a shared non-blocking flock is tried and, if granted,
+     * unlocked at once. The kernel decides, so a holder that died (crash, kill, reboot) holds nothing, and the pid and start time in <path>.info are never consulted:
+     * a reused pid cannot make a dead run's file look held. Cost: for that instant a taker's LOCK_EX|LOCK_NB is refused too.
+     */
+    held: async (path: string): Promise<boolean> => {
+      if (held.has(path)) return true;
+      if (!existsSync(path)) return false;
+      // Only EWOULDBLOCK says another process holds it. Anything else (a file that cannot be opened, EBADF, EINVAL, ENOLCK, an errno that could not be read) is unknown:
+      // it throws, and the caller decides (a dry run runs its update and says the marker could not be read).
+      let fd: number;
+      try {
+        fd = openSync(path, "r");
+      } catch (e) {
+        throw new Error(`open failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      try {
+        const rc = deps.flock(fd, LOCK_SH | LOCK_NB);
+        if (rc === 0) {
+          deps.flock(fd, LOCK_UN);
+          return false;
+        }
+        if (rc === EWOULDBLOCK) return true;
+        throw new Error(`flock error ${rc}`);
+      } finally {
+        closeSync(fd);
+      }
+    },
   };
 }
 
 const realLock = makeFlockLock({ flock: realFlock, pid: process.pid, startTime: psStartTime });
 export const realTakeLock = realLock.take;
 export const realReleaseLock = realLock.release;
+export const realHeldLock = realLock.held;
+/** The default owner lock: the kernel flock above. */
+export const realOwnerLock = { take: realTakeLock, release: realReleaseLock, held: realHeldLock };
 
 export async function realHttpStatus(url: string): Promise<number> {
   try {
