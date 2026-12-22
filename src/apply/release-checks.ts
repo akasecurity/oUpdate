@@ -1060,7 +1060,7 @@ export async function resume(
       // The release failed here and its keg is back, but the root copy cannot be read as restored: the wait has no limit, and it is never quiet: the FAIL note and the flag every run (failed),
       // the failure notice once (saved on the record).
       if (!p.restoredNotice && !rs.jobUnread) {
-        await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, keg rolled back to ${p.from}, ${rs.note}</b>\n${p.to} held. ${p.from} is not checked until the root copy can be read: ${rs.note}. The check waits and asks again every run: check the job and the daemon first, run the root step's restore only if the daemon is confirmed not on ${p.from}, or remove the pending record (docs/tailscale-upgrades.md).\n${scores}\nLog: ${log}`);
+        await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, keg rolled back to ${p.from}, ${rs.note}</b>\n${p.to} held. ${p.from} is not checked until the root copy can be read: ${rs.note}. The check waits and asks again every run: check the job and the daemon first, run the root step's restore only if the daemon is confirmed not on ${p.from} or if no daemon answers at all, or remove the pending record (docs/tailscale-upgrades.md).\n${scores}\nLog: ${log}`);
         // A notice made while oupdate is stopping was never sent: not marked as sent.
         if (o.stopping()) return { stopped: true };
         p.restoredNotice = true;
@@ -1080,7 +1080,8 @@ export async function resume(
     if (v.kind === "blocked") {
       const g = v.gate;
       if (g.kind === "failed") return restoredFailed(g);
-      return { wait: true, waitWhy: g.note, note: `${f} ${p.to} FAIL, rolled back to ${p.from} (held), its check waits for its owner (${g.note})` };
+      // A root-copy record is flagged too: the failed release must not wait quietly.
+      return { wait: true, ...(p.rootCopy ? { failed } : {}), waitWhy: g.note, note: `${f} ${p.to} FAIL, rolled back to ${p.from} (held), its check waits for its owner (${g.note})` };
     }
     p.restoredVerdict = v.kind;
     p.after = v.kind === "pass" ? "run" : "skip";

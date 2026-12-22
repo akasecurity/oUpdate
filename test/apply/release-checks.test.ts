@@ -337,6 +337,8 @@ describe("a failed root-copy release whose restored copy cannot be read (OUP-701
     const d = await resume(h.e, CHECK, rec, busy);
     expect(d.stopped).toBe(true);
     expect(h.notices.length).toBe(1);
+    // L7: with no daemon read the restore is also right.
+    expect(h.notices[0]).toContain("or if no daemon answers at all, or remove the pending record");
     expect((rec as { restoredNotice?: true }).restoredNotice).toBeUndefined();
     stop = false;
     h.e.notify = async (t) => void h.notices.push(t);
@@ -344,6 +346,23 @@ describe("a failed root-copy release whose restored copy cannot be read (OUP-701
     expect(d2.wait).toBe(true);
     expect(h.notices.length).toBe(2);
     expect((rec as { restoredNotice?: true }).restoredNotice).toBe(true);
+  });
+});
+
+describe("the restored check waits for its owner (OUP-701)", () => {
+  // Fails on: the `failed` term of the restored-phase wait for a record with rootCopy (the failed release waited quietly: no flag).
+  const gateBusy = async (rootCopy: boolean) => {
+    const h = env({ check: { "1.2.0": [0] }, dirs: ["/brew/Cellar/gadget/1.2.0"], linked: "1.2.0", kegs: ["1.2.0"] });
+    const rec = { ...P, ownerRestarted: true, verdict: "fail" as const, after: "skip" as const, trusted: true, rolledBack: true, restoredOwnerRestarted: true, ...(rootCopy ? { rootCopy: { label: "org.example.rootd", program: "/opt/x/ts", startedAt: "2026-10-26T04:00:00Z" } } : {}) };
+    return resume(h.e, CHECK, rec, { save: async () => {}, restartOwner: async () => ({ kind: "ok", note: "" }), scan: async () => [{ pid: "9", keg: "/brew/Cellar/gadget/1.3.0" }], stopping: () => false });
+  };
+  test("a root-copy record is flagged while a process still maps the removed keg; another host is unchanged", async () => {
+    const rc = await gateBusy(true);
+    expect(rc.wait).toBe(true);
+    expect(rc.failed).toBeDefined();
+    const plain = await gateBusy(false);
+    expect(plain.wait).toBe(true);
+    expect(plain.failed).toBeUndefined();
   });
 });
 

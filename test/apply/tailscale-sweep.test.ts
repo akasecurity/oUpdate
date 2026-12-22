@@ -646,6 +646,50 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         expect(r.text).not.toContain("unreadable");
         expect(flagOf(r)).not.toContain("root step failed");
       });
+      // The waiting phase with the daemon already on the new version but the job not read as running the copy: what was read is said, and the root step is not blamed.
+      const withPrint = (print: { rc: number; out: string; err?: string }, daemon: string) => {
+        const base = hostOf(daemon);
+        return (l: string) => (l === `launchctl print system/${LBL}` ? { err: "", ...print } : base(l));
+      };
+      const waitDigest = (r: { summary: string[] }) => renderDigest({ host: "studio", date: "2026-11-03", log: `=== studio summary ===\n${r.summary.filter((l) => !l.startsWith("===")).map((l) => `  ${l}`).join("\n")}\n` }).split("## Waiting on you")[1] ?? "";
+      test("daemon already on the new version, print timed out: waits, says the job could not be read, and the digest does not send the operator to the root step", async () => {
+        // Fails on: rootStepForNew dropping what was read (the note said only "waiting for the root step to 1.80.2"), and the digest line for an unread job.
+        const r = await later(await first(), "1.80.2-tabc", { extra: { rootAnswer: withPrint({ rc: 124, out: "" }, "1.80.2-tabc") } });
+        expect(r.text).toContain("tailscale: waiting for the root step to 1.80.2 (the daemon answering runs 1.80.2, but the root copy job could not be read)");
+        expect(r.files.has(PEND)).toBe(true);
+        expect(restarts(r)).toEqual([]);
+        const w = waitDigest(r);
+        expect(w).toContain("the keg is on 1.80.2 and the daemon answering runs 1.80.2, but the root copy job could not be read; it is read again at the next run");
+        expect(w).not.toContain("the root step has to run it");
+        expect(w).not.toContain("unrecognized");
+      });
+      test("daemon already on the new version, job on another program or not running: both are said, with the version", async () => {
+        // Fails on: the other-program and not-running words of jobWhy (and their digest line).
+        const other = await later(await first(), "1.80.2-tabc", { extra: { rootAnswer: withPrint({ rc: 0, out: "\tstate = running\n\tprogram = /elsewhere/ts-copy\n" }, "1.80.2-tabc") } });
+        expect(other.text).toContain(`tailscale: waiting for the root step to 1.80.2 (the daemon answering runs 1.80.2, but the root copy job runs /elsewhere/ts-copy, not ${PROG})`);
+        expect(waitDigest(other)).toContain(`but the root copy job runs /elsewhere/ts-copy, not ${PROG}: check the job`);
+        const down = await later(await first(), "1.80.2-tabc", { extra: { rootAnswer: withPrint({ rc: 113, out: "", err: "Could not find service" }, "1.80.2-tabc") } });
+        expect(down.text).toContain("tailscale: waiting for the root step to 1.80.2 (the daemon answering runs 1.80.2, but the root copy job is not running)");
+        expect(waitDigest(down)).toContain("but the root copy job is not running: check the job");
+        expect(waitDigest(down)).not.toContain("the root step has to run it");
+      });
+      test("job unread with the daemon on another version: the wait says so, the plain wait stays the plain wait", async () => {
+        // Fails on: the jobSuffix of a version that is not `to`.
+        const r = await later(await first(), "1.78.0-tabc", { extra: { rootAnswer: withPrint({ rc: 124, out: "" }, "1.78.0-tabc") } });
+        expect(r.text).toContain("tailscale: waiting for the root step to 1.80.2 (the root copy job could not be read)");
+        expect(waitDigest(r)).toContain("but the root copy job could not be read; it is read again at the next run");
+        const plain = await later(await first(), "1.78.0-tabc");
+        expect(plain.text).toContain("tailscale: waiting for the root step to 1.80.2");
+        expect(plain.text).not.toContain("root copy job");
+        expect(waitDigest(plain)).toContain("the root step has to run it");
+      });
+      test("a print with rc 0 and no state line is unread, not 'not running'; the program is the job's own program line, never the arguments block", async () => {
+        // Fails on: readDaemon taking a missing state as "not running", and parsePrintCommand's first word (the arguments block) as the program.
+        const noState = await later(await first(), "1.80.2-tabc", { extra: { rootAnswer: withPrint({ rc: 0, out: "\tpath = /Library/LaunchDaemons/x.plist\n" }, "1.80.2-tabc") } });
+        expect(noState.text).toContain("(the daemon answering runs 1.80.2, but the root copy job could not be read)");
+        const argsOnly = await later(await first(), "1.80.2-tabc", { extra: { rootAnswer: withPrint({ rc: 0, out: `\tstate = running\n\targuments = {\n\t\t${PROG}\n\t}\n` }, "1.80.2-tabc") } });
+        expect(argsOnly.text).toContain("(the daemon answering runs 1.80.2, but the root copy job could not be read)");
+      });
       test("the same file from before the attempt (same version) is old news: the check goes on waiting", async () => {
         // Fails on: the startedAt comparison (>= the attempt's second) in rootStepForNew.
         const r1 = await first();
@@ -830,7 +874,11 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       test("a job that runs another program names it and ends as root restore needed, with the version that was read", async () => {
         // Fails on: the "other" branch of rootStepForRestored (waiting instead of failing, or not naming the program).
         const r = await later(await first(), afterRollback({ rc: 0, out: "\tstate = running\n\tprogram = /elsewhere/ts-copy\n" }, "1.78.0-tabc"));
-        expect(r.text).toContain(`the root copy job runs /elsewhere/ts-copy, not ${PROG}, its version 1.78.0: root restore needed`);
+        // The daemon is on the old version but not from the root copy: said so (not "the daemon is not on 1.78.0"), the job named.
+        expect(r.text).toContain(`the daemon is on 1.78.0 but not from the root copy (the job runs /elsewhere/ts-copy, not ${PROG}): check the job`);
+        expect(r.text).not.toContain("root restore needed");
+        const third = await later(await first(), afterRollback({ rc: 0, out: "\tstate = running\n\tprogram = /elsewhere/ts-copy\n" }, "1.79.0-tabc"));
+        expect(third.text).toContain(`the root copy job runs /elsewhere/ts-copy, not ${PROG}, its version 1.79.0: root restore needed`);
         expect(notices(r)).toBe(1);
         expect(r.files.has(PEND)).toBe(false);
         expect(restarts(r)).toEqual([]);
@@ -840,7 +888,10 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         const r = await later(await first(), afterRollback({ rc: 113, out: "", err: "Could not find service" }, "1.80.2-tabc"));
         expect(r.text).toContain("the root copy job is not running (the daemon answering runs 1.80.2), waiting for it");
         expect(notices(r)).toBe(1);
-        expect(waitingOf(r)).toContain("run the root step's restore only if the daemon is confirmed not on 1.78.0");
+        expect(waitingOf(r)).toContain("run the root step's restore only if the daemon is confirmed not on 1.78.0, or remove");
+        // The job not running and no daemon answering at all: the restore is also right.
+        const none = await later(await first(), afterRollback({ rc: 113, out: "", err: "Could not find service" }, undefined));
+        expect(waitingOf(none)).toContain("confirmed not on 1.78.0 or if no daemon answers at all, or remove");
       });
       for (const [name, answer, why] of [
         ["its version cannot be read", { afterLink: "" }, "the daemon's version could not be read"],
@@ -959,7 +1010,7 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         expect(gone.text).not.toContain("put the keg back");
         // A saved FAIL not rolled back yet: a live run puts the keg back first (restarting nothing), and the dry run says so.
         const failed = await run({ host: "host-a", dry: true, daemon: "none", startUpgraded: true, formulas: "", lsof: lsofNone, files: { ...files, [PEND]: JSON.stringify({ ...record, rootCopy: mark, verdict: "fail" }) }, rootAnswer: hostOf("1.78.0-tabc") });
-        expect(failed.text).toContain("would put the keg back (the saved FAIL), keep waiting and restart nothing: apply.tailscaleRootCopy is no longer set");
+        expect(failed.text).toContain("would put the keg back (the saved FAIL), then read the daemon and end the check, or wait if it cannot be read, and restart nothing: apply.tailscaleRootCopy is no longer set");
       });
       test("a dry run over a marked record says what a live run would do and changes nothing", async () => {
         const r = await run({ ...base, dry: true, files: { ...files, [PEND]: JSON.stringify({ ...record, rootCopy: mark }) }, rootAnswer: hostOf("1.78.0-tabc") });

@@ -296,7 +296,8 @@ const PARTS: Part[] = [
         const open = /^tailscale: a check of (.+?) from before the root copy is open/.exec(note);
         // This host's turn is stuck, so every later host waits: a person has to act, on a host with the root-copy key or without it (the note is one fragment, run-brew.ts).
         // The root-copy flow (tailscale-root-copy.ts): the check waits for the root step, a superseded release ended, the keg is back and the copy is not.
-        const wait = /^tailscale: waiting for the root step to (\S+)(?: \(the daemon is on a third version (\S+)\))?$/.exec(note);
+        const wait = /^tailscale: waiting for the root step to (\S+)(?: \(the daemon is on a third version (\S+)\))?(?: \(the daemon answering runs (\S+), but ([^()]+)\))?(?: \((the root copy job [^()]+)\))?$/.exec(note);
+        const restOff = /^tailscale \S+ FAIL, keg rolled back to (\S+) \(held\), the daemon is on (\S+) but not from the root copy \((.+)\): check the job$/.exec(note);
         const sup = /^tailscale: (\S+) superseded(?: by (\S+))? before the root step ran, keg back on (\S+)$/.exec(note);
         const supStuck = /^tailscale: (\S+) superseded, not ended: (.+)$/.exec(note);
         const rest = /^tailscale \S+ FAIL, keg rolled back to (\S+) \(held\), (.+): root restore needed$/.exec(note);
@@ -305,12 +306,16 @@ const PARTS: Part[] = [
         const gone = /^tailscale: (?:apply\.tailscaleRootCopy is gone|its root-copy mark cannot be read) while its root-copy check is open$/.test(note);
         const daemonOff = /^tailscale: the daemon runs (\S+), not (\S+): root restore needed$/.exec(note);
         const held = /^tailscale held at this host's turn: (.+?)(?: \(later hosts wait, see docs\/tailscale-upgrades\.md\))?$/.exec(note);
-        if (wait) o.waiting.push(`tailscale: the keg is on ${wait[1]}, the root step has to run it${wait[2] ? ` (the daemon is on a third version, ${wait[2]})` : ""}; oUpdate restarts nothing and waits with no time limit (docs/tailscale-upgrades.md)`);
+        const jobWhy = wait?.[4] ?? wait?.[5];
+        if (wait && jobWhy !== undefined && /could not be read/.test(jobWhy)) o.waiting.push(`tailscale: the keg is on ${wait[1]}${wait[3] ? ` and the daemon answering runs ${wait[3]}` : ""}, but the root copy job could not be read; it is read again at the next run, and oUpdate restarts nothing and waits with no time limit (docs/tailscale-upgrades.md)`);
+        else if (wait && jobWhy !== undefined) o.waiting.push(`tailscale: the keg is on ${wait[1]}${wait[3] ? ` and the daemon answering runs ${wait[3]}` : ""}, but ${one(jobWhy)}: check the job; oUpdate restarts nothing and waits with no time limit (docs/tailscale-upgrades.md)`);
+        else if (wait) o.waiting.push(`tailscale: the keg is on ${wait[1]}, the root step has to run it${wait[2] ? ` (the daemon is on a third version, ${wait[2]})` : ""}; oUpdate restarts nothing and waits with no time limit (docs/tailscale-upgrades.md)`);
+        else if (restOff) o.waiting.push(`tailscale: the keg is back on ${restOff[1]} and the daemon is on ${restOff[2]}, but not from the root copy (${one(restOff[3]!)}): check the job; the way out is in docs/tailscale-upgrades.md`);
         else if (sup) o.notes.push(`tailscale: ${sup[1]} was superseded${sup[2] ? ` by ${sup[2]}` : ""} before the root step ran; the keg is back on ${sup[3]} and the check ended`);
         else if (supStuck) o.waiting.push(`tailscale: ${supStuck[1]} was superseded but its keg could not be put back (${one(supStuck[2]!)}); the way out is in docs/tailscale-upgrades.md`);
         else if (rest) o.waiting.push(`tailscale: the keg is back on ${rest[1]} and the daemon is not (${one(rest[2]!)}): the root step has to restore the copy; the way out is in docs/tailscale-upgrades.md`);
         else if (rootFailed) o.waiting.push(`tailscale: the root step failed${rootFailed[1] ? ` (${one(rootFailed[1])})` : ""}; read the root step's log before anything else: the check keeps waiting and the daemon decides (docs/tailscale-upgrades.md)`);
-        else if (unread) o.waiting.push(`tailscale: ${unread[1]} failed and its keg is back on ${unread[2]}, but ${one(unread[3]!)}; the check waits with no limit and asks again every run: ${/^the root copy job could not be read/.test(unread[3]!) ? "read the job again (launchctl print) and the daemon, or remove the pending record" : `check the job and the daemon first, run the root step's restore only if the daemon is confirmed not on ${unread[2]}, or remove the pending record`} (docs/tailscale-upgrades.md)`);
+        else if (unread) o.waiting.push(`tailscale: ${unread[1]} failed and its keg is back on ${unread[2]}, but ${one(unread[3]!)}; the check waits with no limit and asks again every run: ${/^the root copy job could not be read/.test(unread[3]!) ? "read the job again (launchctl print) and the daemon, or remove the pending record" : `check the job and the daemon first, run the root step's restore only if the daemon is confirmed not on ${unread[2]}${/^the root copy job is not running$/.test(unread[3]!) ? " or if no daemon answers at all" : ""}, or remove the pending record`} (docs/tailscale-upgrades.md)`);
         else if (daemonOff) o.waiting.push(`tailscale: the keg is back on ${daemonOff[2]} and the daemon runs ${daemonOff[1]}: the root step has to restore the copy; the way out is in docs/tailscale-upgrades.md`);
         else if (gone) o.waiting.push("tailscale: a root-copy check is open but apply.tailscaleRootCopy is no longer set or its mark cannot be read; set it again or finish by hand (docs/tailscale-upgrades.md)");
         else if (held) o.waiting.push(`tailscale: held at this host's turn, every later host waits (${one(held[1]!)}); the way out is in docs/tailscale-upgrades.md`);

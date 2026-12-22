@@ -3,7 +3,7 @@
 // own exec and file system, so a test needs no root: an owner, mode or ACL that cannot be read is a hold, never a pass.
 
 import { basename, dirname } from "node:path";
-import { parsePrintCommand, printedRunning } from "./owner-waiter.ts";
+import { parsePrint, parsePrintCommand, printedRunning } from "./owner-waiter.ts";
 import { TAILSCALE_LABELS, plistTarget } from "./restart-gate.ts";
 import { baseVersion, sameVersion } from "./tailscale-sweep.ts";
 import { versionBehind } from "./pinned-daemon.ts";
@@ -228,8 +228,10 @@ export async function readDaemon(env: RootCopyEnv, mark: { label: string; progra
   let program: string | undefined;
   // A print that timed out answers rc 124 (never 0 or 113), so it lands in the unread branch with every other failure.
   if (printed.rc === 0) {
-    program = printedRunning(printed.out) ? parsePrintCommand(printed.out)[0] : undefined;
-    job = !printedRunning(printed.out) ? "not-running" : program === undefined || program === "" ? "unread" : program === mark.program ? "running" : "other";
+    // A print with no state line is unread, not "not running". The program is the job's own `program =` line, never the first word of the arguments block (that is the program's argv, not the job's).
+    const state = parsePrint(printed.out).state;
+    program = /^\tprogram = (.+)$/m.exec(printed.out)?.[1]?.trim();
+    job = state === undefined ? "unread" : state !== "running" ? "not-running" : program === undefined || program === "" ? "unread" : program === mark.program ? "running" : "other";
   } else job = printed.rc === 113 || /Could not find service/.test(`${printed.out}\n${printed.err ?? ""}`) ? "not-running" : "unread";
   const runsProgram = job === "running";
   const st = await env.ask([env.tailscale, "status", "--json"]);
@@ -269,11 +271,15 @@ export async function rootStepForNew(env: RootCopyEnv, mark: RootCopyMark, p: { 
   if (r && r.outcome === "ROLLED-BACK" && sameVersion(r.version, p.to) && r.at >= Math.floor(Date.parse(mark.startedAt) / 1000)) {
     return { kind: "failed", note: `the root step rolled back ${p.to}${r.text ? ` (${r.text.replaceAll(";", ",")})` : ""}` };
   }
-  // FAILED (nothing was swapped, or there was no older copy to go back to) for this label, at or after the attempt began, and for this version or none ("-"): the daemon still decides (the check keeps
-  // waiting), but the wait says so and is flagged. Never a rollback and never a failed release: nothing was swapped.
+  // FAILED (a swap that failed, or no older copy to go back to) for this label, at or after the attempt began, and for this version or none ("-"): the daemon still decides (the check keeps
+  // waiting), but the wait says so and is flagged. Never a rollback and never a failed release by itself; the step's own words say what happened.
   const failedNow = r && r.outcome === "FAILED" && r.label === mark.label && r.at >= Math.floor(Date.parse(mark.startedAt) / 1000) && (r.version === "-" || sameVersion(r.version, p.to));
   const third = d.version !== undefined && !sameVersion(d.version, p.to) && !sameVersion(d.version, p.from) ? ` (the daemon is on a third version ${baseVersion(d.version)})` : "";
-  return { kind: "busy", note: `waiting for the root step to ${p.to}${third}`, ...(failedNow ? { flag: `tailscale: the root step failed${r!.text ? `: ${oneNote(r!.text)}` : ""}` } : {}) };
+  // What was read of the job is said, whatever the version: a daemon already on `to` with a job that cannot be read (or is not running it) must not read as "the root step has to run it".
+  const jobWhy = d.job === "running" ? "" : d.job === "unread" ? "the root copy job could not be read" : d.job === "not-running" ? "the root copy job is not running" : `the root copy job runs ${d.program}, not ${mark.program}`;
+  const onTo = d.version !== undefined && sameVersion(d.version, p.to);
+  const jobSuffix = jobWhy === "" ? "" : onTo ? ` (the daemon answering runs ${baseVersion(p.to)}, but ${jobWhy})` : ` (${jobWhy})`;
+  return { kind: "busy", note: `waiting for the root step to ${p.to}${third}${jobSuffix}`, ...(failedNow ? { flag: `tailscale: the root step failed${r!.text ? `: ${oneNote(r!.text)}` : ""}` } : {}) };
 }
 
 /**
@@ -287,6 +293,7 @@ export async function rootStepForRestored(env: RootCopyEnv, mark: RootCopyMark, 
   // is always said. A wait is never quiet: the caller says so every run, sends the failure notice once (not for an unread launchctl alone), and the digest files it under "Waiting on you".
   const ver = d.version !== undefined ? baseVersion(d.version) : undefined;
   const answering = ver !== undefined ? ` (the daemon answering runs ${ver})` : "";
+  if (d.job === "other" && d.version !== undefined && sameVersion(d.version, p.from)) return { kind: "failed", note: `the daemon is on ${ver} but not from the root copy (the job runs ${d.program}, not ${mark.program}): check the job`, rootRestore: true };
   if (d.job === "other") return { kind: "failed", note: `the root copy job runs ${d.program}, not ${mark.program}${ver !== undefined ? `, its version ${ver}` : ""}: root restore needed`, rootRestore: true };
   if (d.job === "unread") return { kind: "busy", note: `the root copy job could not be read${answering}`, jobUnread: true };
   if (d.job === "not-running") return { kind: "busy", note: `the root copy job is not running${answering}` };
