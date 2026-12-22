@@ -125,6 +125,13 @@ describe("config: tailscaleRootCopy", () => {
     expect(bad({ riskyKeepPrevious: ["tailscale", "gadget"], releaseChecks: [{ ...gate, command: ["/bin/launchctl", "kickstart", LABEL] }], tailscaleRootCopy: RC })).toThrow(`apply.releaseChecks[0].command names ${LABEL}`);
     expect(bad({ restart: { services: [{ name: "svc", command: ["/opt/x.test/go"], order: 1 }], guard: kick }, tailscaleRootCopy: RC })).toThrow(`apply.restart.guard names ${LABEL}`);
     expect(bad({ riskyKeepPrevious: ["tailscale", "gadget"], releaseChecks: [gate], postUpgradeCheck: { gadget: kick }, tailscaleRootCopy: RC })).toThrow(`apply.postUpgradeCheck["gadget"] names ${LABEL}`);
+    // A command that only PRINTS the job loads, also in a guard, a check or a post-upgrade check, with or without a wrapper (OUP-711); starting, stopping and kickstarting stay refused.
+    // Fails on: any word equal to the label refused whatever the command does (config.ts reads): a host with a launchctl print check had no apply run at all.
+    const show = ["/bin/launchctl", "print", `system/${LABEL}`];
+    expect(parse({ restart: { services: [{ name: "svc", command: ["/opt/x.test/go"], order: 1 }], guard: show }, tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
+    expect(parse({ riskyKeepPrevious: ["tailscale", "gadget"], releaseChecks: [gate], postUpgradeCheck: { gadget: ["/usr/bin/sudo", "-n", "/bin/launchctl", "print", `system/${LABEL}`] }, tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
+    expect(parse({ riskyKeepPrevious: ["tailscale", "gadget"], releaseChecks: [{ ...gate, command: ["/bin/launchctl", "list", LABEL] }], tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
+    for (const verb of ["kickstart", "bootout", "stop", "kill"]) expect(bad({ restart: { services: [{ name: "svc", command: ["/opt/x.test/go"], order: 1 }], guard: ["/bin/launchctl", verb, `system/${LABEL}`] }, tailscaleRootCopy: RC })).toThrow(`apply.restart.guard names ${LABEL}`);
     // A probe or health check that only READS the job (launchctl print) is not refused: it cannot restart it.
     expect(parse({ staleOwners: [{ match: "org.example.*", probe: ["/bin/launchctl", "print", `system/${LABEL}`] }], tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
     // An argv that names another job loads; so does one that names it with a longer word.

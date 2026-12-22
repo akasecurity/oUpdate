@@ -754,7 +754,12 @@ function tailscaleRootCopy(
   const app = c.apps.findIndex((r) => [r.stop, r.start].some((h) => h !== undefined && !Array.isArray(h) && "launchd" in h && h.launchd === label));
   if (app >= 0) throw new Error(`${w}.runningApps[${app}] stops or starts ${label} through launchd, which would restart the daemon outside the root step that ${rw} replaces`);
   // A command the operator wrote that names the job: a word equal to the label, or to system/<label> (launchctl kickstart, bootout, stop and the like). What cannot be recognized (a script that does it) is named in the README.
-  const act = c.argvs.find(([, argv]) => argv.some((x) => x === label || x === `system/${label}`));
+  // A command that only PRINTS the job (launchctl print or list, also behind a wrapper) cannot restart it and loads.
+  const reads = (argv: string[]) => {
+    const i = argv.findIndex((x) => basename(x) === "launchctl");
+    return i >= 0 && ["print", "list"].includes(argv[i + 1] ?? "");
+  };
+  const act = c.argvs.find(([, argv]) => argv.some((x) => x === label || x === `system/${label}`) && !reads(argv));
   if (act) throw new Error(`${act[0]} names ${label}, which would restart the daemon outside the root step that ${rw} replaces`);
   const named = c.checks?.find((q) => q.owners?.includes(label));
   if (named) throw new Error(`${w}.releaseChecks (${named.formula}).owners names ${label}, which would restart the daemon outside the root step that ${rw} replaces`);

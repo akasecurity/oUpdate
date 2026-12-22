@@ -952,6 +952,20 @@ describe("owner waiter", () => {
     expect(w.outcome()).toEqual(["restarted org.example.svc"]);
     expect(w.calls).toContain("/usr/sbin/lsof -nP -w -a -p 30 -d txt,mem");
   });
+  test("a record left mid-restart for a job this host now leaves alone (the root-copy setting came after it): dropped as not tried, no rollback line, no failure, the queue goes on (OUP-711)", async () => {
+    // Fails on: the restarting phase not asking leaveAlone (owner-waiter.ts): the next waiter printed a command that starts the old daemon and stopped the queue.
+    const left = item({ label: "org.example.old", target: "gui/501/org.example.old" });
+    const w = owEnv({ files: { [`${Q}/inprogress.json`]: JSON.stringify({ phase: "restarting", item: left, path: "/home.test/Library/LaunchAgents/org.example.old.plist" }) } });
+    const other = item({ label: "org.example.z", target: "gui/501/org.example.z" });
+    w.queue(other);
+    const leaveAlone = (q: { label: string }) => (q.label === "org.example.old" ? q.label : undefined);
+    expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0, leaveAlone })).toBe(0);
+    expect(w.outcome()).toContain("not tried: org.example.old");
+    expect(w.outcome().some((l) => l.includes("rollback") || l.startsWith("FAILED"))).toBe(false);
+    expect(w.files.has(`${Q}/failed`)).toBe(false);
+    expect(w.files.has(`${Q}/inprogress.json`)).toBe(false);
+    expect(w.calls.some((c) => c.includes("org.example.z") && c.includes("kickstart"))).toBe(true);
+  });
   test("review 4: a waiter that dies mid-restart leaves a record; the next waiter marks it FAILED and never restarts it again", async () => {
     const w = owEnv({ kickThrows: true });
     w.queue(item());

@@ -372,6 +372,7 @@ const PARTS: Part[] = [
 // src/apply/run-release.ts and release-checks.ts notes, joined by ", " though a note can carry ", "
 // itself: a piece starts a new note only when it reads as one and does not follow a "(held)".
 const RC_START = /^\S+(?::| \S+ (?:PASS|FAIL|check |not checked)| (?:upgrade changed|not checked|not upgraded|upgraded unchecked|waits for|release check error))/;
+const HOLD_END = "(later hosts wait, see docs/tailscale-upgrades.md)";
 const RC_BAD = /\bFAIL|failed|could not run|unreadable|\berror\b/;
 function rcNotes(text: string): string[] {
   const pieces: string[] = [];
@@ -390,7 +391,8 @@ function rcNotes(text: string): string[] {
   const notes: string[] = [];
   for (const p of pieces) {
     const prev = notes.at(-1);
-    if (prev !== undefined && (prev.endsWith("(held)") || !RC_START.test(p))) notes[notes.length - 1] = `${prev}, ${p}`;
+    // The hold of this host's turn ends at its own closing words: what follows is a note of its own (run-brew.ts), however it begins.
+    if (prev !== undefined && (prev.endsWith("(held)") || (!RC_START.test(p) && !prev.endsWith(HOLD_END)))) notes[notes.length - 1] = `${prev}, ${p}`;
     else notes.push(p);
   }
   return notes;

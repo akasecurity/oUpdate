@@ -397,6 +397,25 @@ describe("renderDigest: summary parts", () => {
     expect(noItem).toContain("- redis: still on a deleted keg for 3 runs since 2026-10-29; restart it by hand");
     expect(noItem).toContain(`- lib: still on a deleted keg for 4 runs since 2026-10-29; ${CHECK}`);
   });
+  test("the stuck tail's advice is read from the whole line: a second part before the tail, or a note that starts with another outcome, still says unload (OUP-711)", () => {
+    // Fails on: the tail's own fragment being searched for the root-copy text (digest.ts readLine): "restart it by hand" was printed for the old daemon.
+    const note = "tailscale(this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand)";
+    const many = digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: ${note} still running from a deleted keg; restarted onto new keg: redis [tailscale(4 runs, since 2026-10-29) ]\n`);
+    expect(section(many, "Waiting on you")).toContain("- tailscale: still on a deleted keg for 4 runs since 2026-10-29; unload that job by hand, it is never restarted here");
+    expect(many).not.toContain("restart it by hand");
+    const reported = digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: tailscale(reported only, pid 7, this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand) still running from a deleted keg; restarted onto new keg: redis [tailscale(4 runs, since 2026-10-29) ]\n`);
+    expect(reported).not.toContain("restart it by hand");
+    // Another package in the tail keeps its own advice.
+    const mixed = digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: ${note} still running from a deleted keg; restarted onto new keg: redis [tailscale(4 runs, since 2026-10-29) pg(3 runs, since 2026-10-30) ]\n`);
+    expect(section(mixed, "Waiting on you")).toContain("- pg: still on a deleted keg for 3 runs since 2026-10-30; restart it by hand");
+  });
+  test("a note after the hold of this host's turn is its own note, not cut into the hold's text (OUP-711)", () => {
+    // Fails on: rcNotes joining a following piece that RC_START does not match onto the hold note (digest.ts): `one()` then cut it at 200 characters and the piece was lost.
+    const hold = `tailscale held at this host's turn: the root copy is on 1.80.2, the same release as the keg 1.80.2_1, a revision of the keg is not shown in the daemon's version, so whether the root step is due is not known ${"x".repeat(20)} (later hosts wait, see docs/tailscale-upgrades.md)`;
+    const text = digest(`=== studio summary ===\n  brew: release check: ${hold}, gadget installed version unreadable, check pending\n`);
+    expect(section(text, "Waiting on you")).toContain("gadget installed version unreadable, check pending");
+    expect(section(text, "Waiting on you")).toContain("held at this host's turn");
+  });
   test("the unload advice is for the tailscale part of a stale-keg note only; another package in the line keeps its restart advice, and another user's old daemon gets the unload advice too (OUP-711)", () => {
     // Fails on: digest.ts giving one advice for the whole STALE KEG line: postgresql was told to be unloaded, or tailscale to be restarted.
     const ts = "tailscale(this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand)";
