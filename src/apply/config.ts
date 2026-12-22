@@ -20,7 +20,14 @@ import type { PiPinConfig } from "./extensions/pin.ts";
 import { TREE_CEILING_BYTES, TREE_CEILING_FILES } from "./tree.ts";
 import { parseFirewallAllow, type FirewallAllow } from "./firewall.ts";
 import { LABEL_OK, OS_UPDATE_DEFAULTS, SERVICE_OK, USER_NAME, type GoAhead, type OsUpdateConfig } from "./osupdate.ts";
+import type { KeyConfig } from "../adapters/reviewer/key.ts";
+import { REPO_ID } from "./model-notices.ts";
 import { validateReviewerSpec, type ReviewerSpec } from "../adapters/reviewer/spec.ts";
+
+export interface ModelsSettings extends KeyConfig {
+  dirs: string[];
+  sources: Record<string, string>;
+}
 
 export interface RestartHelper {
   /** A narrow root helper run as `sudo -n <path> <package>`. */
@@ -181,6 +188,13 @@ export interface ApplyConfig {
    */
   claudePlugins?: ClaudePluginsConfig;
   /**
+   * Model notices (model-notices.ts): report-only, no download. `dirs` are the folders that hold models (absolute, or ~/); the commit of each model on disk
+   * is read from the download records the hub client keeps beside it and compared with the hub's current one. `sources` names the hub repo of a
+   * hand-copied folder (its path under a models folder, or whole, to "<org>/<model>"). A hub token comes from one key source, as a reviewer's does
+   * (apiKeyEnv, apiKeyKeychain or apiKeyFile; public repos need none). Absent, or no dirs: no lane and no network call.
+   */
+  models?: ModelsSettings;
+  /**
    * Declarative extension lanes (extensions/spec.ts), by tool. "pi-package": per agent dir (roots; a trailing "*" lists the
    * directories below it), each package of settings.json against the npm registry, updated after a review of the whole
    * dependency tree. Absent: no lane.
@@ -274,7 +288,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "bun", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "runningApps", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "npmNewDependencyDays", "freshness", "claudePlugins", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "osUpdate", "caps",
+  "caskExclude", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "runningApps", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "containers", "npmNewDependencyDays", "freshness", "claudePlugins", "models", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "osUpdate", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
 
@@ -842,6 +856,37 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     if (!claude && a.claudeCode === undefined) throw new Error(`${pw}.claude is required when ${w}.claudeCode is not set`);
     claudePlugins = { profiles, ownOwners, ...(ownDirs ? { ownDirs } : {}), review: c.review !== false, ...(claude ? { claude } : {}) };
   }
+  let models: ModelsSettings | undefined;
+  if (a.models !== undefined) {
+    const mw = `${w}.models`;
+    const m = a.models;
+    if (!isObj(m)) throw new Error(`${mw} must be an object`);
+    for (const k of Object.keys(m)) if (!["dirs", "sources", "apiKeyEnv", "apiKeyKeychain", "apiKeyFile"].includes(k)) throw new Error(`${mw}: unknown key ${k}`);
+    const dirs = list(m, "dirs", mw) ?? [];
+    dirs.forEach((p, i) => {
+      if (!isAbsolute(p) && !p.startsWith("~/")) throw new Error(`${mw}.dirs[${i}] must be an absolute path or start with ~/`);
+    });
+    const sources: Record<string, string> = {};
+    if (m.sources !== undefined) {
+      if (!isObj(m.sources)) throw new Error(`${mw}.sources must be an object of folder to "<org>/<model>"`);
+      for (const [folder, repo] of Object.entries(m.sources)) {
+        if (!folder || typeof repo !== "string" || !REPO_ID.test(repo)) throw new Error(`${mw}.sources[${JSON.stringify(folder)}] must be a hub repo id "<org>/<model>"`);
+        sources[folder] = repo;
+      }
+    }
+    const keys = ["apiKeyEnv", "apiKeyKeychain", "apiKeyFile"].filter((k) => m[k] !== undefined);
+    if (keys.length > 1) throw new Error(`${mw}: ${keys.join(" and ")} are both set; use one key source`);
+    if (m.apiKeyEnv !== undefined && (typeof m.apiKeyEnv !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(m.apiKeyEnv))) throw new Error(`${mw}.apiKeyEnv must be an environment variable name`);
+    const kc = m.apiKeyKeychain;
+    if (kc !== undefined && !(isObj(kc) && Object.keys(kc).sort().join() === "account,service" && [kc.service, kc.account].every((v) => typeof v === "string" && v.length > 0 && v.length <= 200))) throw new Error(`${mw}.apiKeyKeychain must be {service, account}`);
+    if (m.apiKeyFile !== undefined && (typeof m.apiKeyFile !== "string" || !isAbsolute(m.apiKeyFile))) throw new Error(`${mw}.apiKeyFile must be an absolute path`);
+    models = {
+      dirs, sources,
+      ...(m.apiKeyEnv !== undefined ? { apiKeyEnv: m.apiKeyEnv as string } : {}),
+      ...(kc !== undefined ? { apiKeyKeychain: kc as { service: string; account: string } } : {}),
+      ...(m.apiKeyFile !== undefined ? { apiKeyFile: m.apiKeyFile as string } : {}),
+    };
+  }
   let extensions: ApplyConfig["extensions"];
   if (a.extensions !== undefined) {
     const ew = `${w}.extensions`;
@@ -946,6 +991,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     ...(containers ? { containers } : {}),
     ...(freshness ? { freshness } : {}),
     ...(claudePlugins ? { claudePlugins } : {}),
+    ...(models ? { models } : {}),
     ...(extensions ? { extensions } : {}),
     ...(cruftBackupPrefixes ? { cruftBackupPrefixes } : {}),
     ...(jobRunners ? { jobRunners } : {}),

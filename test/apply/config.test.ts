@@ -64,6 +64,28 @@ describe("parseApplyConfig", () => {
     expect(bad({ profiles: ["/p"], extra: 1 })).toThrow("apply.claudePlugins: unknown key extra");
   });
 
+  test("models: absent by default (no lane, no network); dirs absolute or ~/; sources are folder to <org>/<model>; one key source; bad values an error", () => {
+    // Fails on: the models block in parseApplyConfig (config.ts): the key was refused as unknown, or a bad value was taken.
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta").models).toBeUndefined();
+    const ok = (m: unknown) => parseApplyConfig(cfg({ stateDir: "/state.test", models: m }), "hosta").models;
+    expect(ok({ dirs: ["/srv.test/models", "~/models"], sources: { "hand/copy": "org-x/copy" }, apiKeyEnv: "HUB_TOKEN_TEST" })).toEqual({ dirs: ["/srv.test/models", "~/models"], sources: { "hand/copy": "org-x/copy" }, apiKeyEnv: "HUB_TOKEN_TEST" });
+    expect(ok({})).toEqual({ dirs: [], sources: {} });
+    const bad = (m: unknown) => () => ok(m);
+    expect(bad({ dirs: ["relative"] })).toThrow("apply.models.dirs[0] must be an absolute path or start with ~/");
+    expect(bad({ dirs: ["/m"], sources: { a: "not a repo" } })).toThrow("apply.models.sources");
+    expect(bad({ dirs: ["/m"], apiKeyEnv: "A", apiKeyFile: "/k" })).toThrow("are both set; use one key source");
+    expect(bad({ dirs: ["/m"], extra: 1 })).toThrow("apply.models: unknown key extra");
+    expect(bad("x")).toThrow("apply.models must be an object");
+    expect(bad({ dirs: "/m" })).toThrow("apply.models.dirs");
+    expect(bad({ dirs: [1] })).toThrow("apply.models.dirs");
+    expect(bad({ dirs: ["/m"], sources: ["a"] })).toThrow("apply.models.sources must be an object");
+    expect(bad({ dirs: ["/m"], apiKeyEnv: "bad name" })).toThrow("apply.models.apiKeyEnv must be an environment variable name");
+    expect(bad({ dirs: ["/m"], apiKeyKeychain: { service: "s" } })).toThrow("apply.models.apiKeyKeychain must be {service, account}");
+    expect(bad({ dirs: ["/m"], apiKeyFile: "rel" })).toThrow("apply.models.apiKeyFile must be an absolute path");
+    // A whole-path sources key may start with ~/ (expanded like a dirs entry when the step runs).
+    expect(ok({ dirs: ["~/m"], sources: { "~/m/x": "o/x" } })?.sources).toEqual({ "~/m/x": "o/x" });
+  });
+
   test("claudePlugins.ownDirs: own directory marketplaces, absolute or ~/ paths; absent when not given", () => {
     // Fails on: the ownDirs read in the claudePlugins block (config.ts): the key was refused as unknown, or a relative path was taken.
     const ok = (c: unknown) => parseApplyConfig(cfg({ stateDir: "/state.test", claudeCode: "/bin.test/claude", claudePlugins: c }), "hosta").claudePlugins;

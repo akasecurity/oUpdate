@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { renderDigest } from "../src/host/digest.ts";
 import { summaryLines } from "../src/apply/run-steps.ts";
-import { parsePrevSummary } from "../src/host/prev-log.ts";
+import { parsePrevSummary, readRunBlock } from "../src/host/prev-log.ts";
 
 const QUIET = "=== studio summary ===\n  brew: nothing to update\n  npm:  nothing to update\n";
 const digest = (log: string) => renderDigest({ host: "studio", date: "2026-11-03", log });
@@ -690,6 +690,37 @@ describe("renderDigest: summary parts", () => {
   });
 });
 
+
+describe("the models rows (OUP-691)", () => {
+  const rows = ["/srv/models: 3 models", "model org-a/alpha: on disk 1111111, hub 3333333", "model org-b/beta: on disk 2222222, hub 2222222", "model org-c/gamma: on disk 4444444, hub unchecked (rate limited)", "model delta: source unknown", "candidate quants for org-a/alpha: q-org/base-4bit"];
+  test("summaryLines writes one models: line per row, and the previous-log reader keeps them", () => {
+    // Fails on: the models rows in summaryLines (run-steps.ts) or the models reader in prev-log.ts.
+    const lines = summaryLines("studio", false, "b", "n", "m", undefined, undefined, undefined, undefined, undefined, undefined, rows);
+    expect(lines.filter((l) => l.startsWith("  models: "))).toEqual(rows.map((r) => `  models: ${r}`));
+    expect(summaryLines("studio", false, "b", "n", "m")).toHaveLength(5);
+    expect(readRunBlock(lines, 1, { host: "studio", end: () => false }).models).toEqual(rows);
+  });
+  test("the digest notes a newer release and what could not be told; a current model and the folder count add nothing", () => {
+    const d = digest(`${QUIET}${rows.map((r) => `  models: ${r}\n`).join("")}`);
+    expect(section(d, "Notes")).toBe([
+      "- models: org-a/alpha has a newer release on the hub (on disk 1111111, hub 3333333)",
+      "- models: model org-c/gamma: on disk 4444444, hub unchecked (rate limited)",
+      "- models: model delta: source unknown",
+      "- models: candidate quants for org-a/alpha: q-org/base-4bit",
+    ].join("\n"));
+    expect(d).not.toContain("org-b/beta");
+    expect(section(d, "Waiting on you")).toBe("Nothing waits on you.");
+  });
+});
+
+describe("the models rows of a hand-recorded source (OUP-691)", () => {
+  test("a model whose source was added by hand has no commit on disk to compare: its row stays in the summary and is no daily note in the digest", () => {
+    // Fails on: the models rows in renderDigest (digest.ts): every hand-sourced model became a Note on every run.
+    const d = digest(`${QUIET}  models: model org-y/solo: on disk unknown (source recorded by hand), hub 2222222\n`);
+    expect(section(d, "Notes")).toBe("");
+    expect(d).not.toContain("org-y/solo");
+  });
+});
 
 describe("the shadow report reads the same run log", () => {
   test("an app-bundle flag is not counted as a flagged formula", () => {

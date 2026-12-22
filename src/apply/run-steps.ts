@@ -9,6 +9,8 @@ import { loadKept, saveKept } from "./kept-kegs.ts";
 import { composeChecksStore, composeStep, keptFailureParts } from "./compose-local.ts";
 import { claudePluginsLane, type PluginLaneResult } from "./claude-plugins.ts";
 import { piPackagesLane } from "./extensions/pi.ts";
+import { modelNotices } from "./model-notices.ts";
+import { readApiKey } from "../adapters/reviewer/key.ts";
 import { piPinLane } from "./extensions/pin.ts";
 import { chunkedReview } from "./chunked.ts";
 import type { TreeLimits, TreeSide } from "./tree.ts";
@@ -326,6 +328,35 @@ export async function pluginsStep(rt: RunCtx): Promise<PluginLaneResult | undefi
 }
 
 /**
+ * The model notices (model-notices.ts): read only, no download; undefined when apply.models names no folder (no network call then).
+ * A failure to read the folders or the hub is a row, never a failure of the run.
+ */
+export async function modelsStep(rt: RunCtx): Promise<string[] | undefined> {
+  const { cfg, fs, log, opts } = rt;
+  const mc = cfg.models;
+  if (!mc?.dirs.length || !fs.hubGet) return undefined;
+  const stopping = () => !!opts?.isStopping?.() || execStopping();
+  // A run that is stopping asks nothing; the lane is a notice, never a reason to delay the stop.
+  if (stopping()) return undefined;
+  const { kind, readHead } = fs;
+  if (!kind || !readHead) return ["not completed (no link-safe reader here)"];
+  const hubGet = fs.hubGet.bind(fs);
+  const key = mc.apiKeyEnv || mc.apiKeyKeychain || mc.apiKeyFile ? readApiKey(mc) : undefined;
+  const home = (p: string) => (p.startsWith("~/") ? `${fs.home}${p.slice(1)}` : p);
+  const dirs = mc.dirs.map(home);
+  const sources = Object.fromEntries(Object.entries(mc.sources).map(([folder, repo]) => [home(folder), repo]));
+  let rows: string[];
+  try {
+    rows = await modelNotices({ dirs, sources }, { fs: { isDir: fs.isDir.bind(fs), listDir: fs.listDir.bind(fs), kind: kind.bind(fs), readHead: readHead.bind(fs) }, hubGet, stopping, ...(key?.key ? { token: key.key } : {}) });
+  } catch (e) {
+    rows = [`not completed (${e instanceof Error ? e.message : "error"})`];
+  }
+  if (key?.problem) rows.push(`hub token not used: ${key.problem}`);
+  log.push("", "--- models ---", ...rows.map((r) => `  ${r}`));
+  return rows;
+}
+
+/**
  * The Pi packages lane (extensions/pi.ts), a declarative spec over the generic extension lane. undefined when
  * apply.extensions["pi-package"] is not set. A pi that is named by an absolute path and is not executable is one FAILED row.
  */
@@ -437,7 +468,7 @@ export async function postUpgradeChecks(rt: RunCtx, npmRun: NpmRun): Promise<voi
  * The summary block's lines. A status can carry free text (a reviewer's reason) with line breaks;
  * each lane stays one line, so a reader never meets a continuation line of its own.
  */
-export function summaryLines(host: string, dryRun: boolean, brewStatus: string, npmLine: string, mas: string, containers?: string, reviewer?: string, freshness?: { behind: string[]; loud: string[] }, plugins?: string[], bun?: string, pi?: string[]): string[] {
+export function summaryLines(host: string, dryRun: boolean, brewStatus: string, npmLine: string, mas: string, containers?: string, reviewer?: string, freshness?: { behind: string[]; loud: string[] }, plugins?: string[], bun?: string, pi?: string[], models?: string[]): string[] {
   const flat = (t: string) => t.replace(/\s*[\r\n\u2028\u2029]+\s*/g, " ");
   return [
     "",
@@ -448,6 +479,7 @@ export function summaryLines(host: string, dryRun: boolean, brewStatus: string, 
     ...(containers === undefined ? [] : [`  containers: ${flat(containers)}`]),
     ...(plugins ?? []).map((t) => `  plugins: ${flat(t)}`),
     ...(pi ?? []).map((t) => `  pi-packages: ${flat(t)}`),
+    ...(models ?? []).map((t) => `  models: ${flat(t)}`),
     ...(bun === undefined ? [] : [`  bun:  ${flat(bun)}`]),
     ...(reviewer === undefined ? [] : [`  reviewer: ${flat(reviewer)}`]),
     ...(freshness?.loud ?? []).map((t) => `  ${flat(t)}`),
@@ -475,9 +507,9 @@ async function freshnessOf(rt: RunCtx, today: string, upgraded: { kind: FreshKin
 }
 
 /** The summary block, the done notice and the result. */
-export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: string; ccPart: string | undefined; prevName: string; plugins?: PluginLaneResult; pi?: PluginLaneResult; bun?: { run: NpmRun; status: string | undefined } }): Promise<ApplyResult> {
+export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: string; ccPart: string | undefined; prevName: string; plugins?: PluginLaneResult; pi?: PluginLaneResult; models?: string[]; bun?: { run: NpmRun; status: string | undefined } }): Promise<ApplyResult> {
   const { opts, dryRun, host, log, b, notify, npmFailed, cfg, now } = rt;
-  const { npmRun, npmStatus, ccPart, prevName, plugins, pi } = a;
+  const { npmRun, npmStatus, ccPart, prevName, plugins, pi, models } = a;
   const bunRun = a.bun?.run;
   const bunStatus = a.bun?.status;
   const sink = opts.onLine;
@@ -535,7 +567,7 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   // The freshness record (freshness.ts): read-only evidence, never a change of rc; a stop leaves it out.
   const today = dayOf(now);
   const fresh = opts.isStopping?.() ? undefined : await freshnessOf(rt, today, [...b.upgraded.map((n) => ({ kind: "formula" as const, name: last(n) })), ...b.casksUp.map((n) => ({ kind: "cask" as const, name: last(n) })), ...npmRun.upgraded.map((n) => ({ kind: "npm" as const, name: n })), ...(bunRun?.upgraded ?? []).map((n) => ({ kind: "bun" as const, name: n })), ...(plugins?.updated ?? []).map((u) => ({ kind: "plugin" as const, name: u.name })), ...(pi?.updated ?? []).map((u) => ({ kind: "pi-package" as const, name: u.name }))], rc !== 0);
-  const summary = summaryLines(host, dryRun, brewStatus, npmLine, mas, containers, rt.reviewerLine, fresh && freshnessRows(fresh.behind, fresh.sinceRun, cfg.freshness ?? DEFAULT_FRESHNESS), plugins?.rows, bunStatus, pi?.rows);
+  const summary = summaryLines(host, dryRun, brewStatus, npmLine, mas, containers, rt.reviewerLine, fresh && freshnessRows(fresh.behind, fresh.sinceRun, cfg.freshness ?? DEFAULT_FRESHNESS), plugins?.rows, bunStatus, pi?.rows, models);
   for (const l of summary) sink?.(l);
   // A run being stopped by a signal sends no done notice: its ABORTED line is the last word.
   // A notice that cannot be sent never ends the run: a warning, and the result file is still written.
