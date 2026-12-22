@@ -815,10 +815,12 @@ async function settleRestart(rt: RunCtx, n: string, o: RestartResult) {
   const { b } = rt;
   if (o.state === "done") return void b.runtimeClean.push(n);
   b.runtimePending.add(n);
-  b.runtimeNotes.push(`${n} (${o.state === "busy" ? "guard says busy" : `restart of ${o.service} failed`})`);
-  if (o.state === "failed") await rt.brewFailed(`restart:${o.service}`);
+  // What the step printed (its last line, cleaned by oneNote: no ";", ", " or bracket in it) rides in the note and the notices; it decides nothing.
+  const said = o.said ? `: ${o.said}` : "";
+  b.runtimeNotes.push(`${n} (${o.state === "busy" ? "guard says busy" : `restart of ${o.service} failed`}${said})`);
+  if (o.state === "failed") await rt.brewFailed(`restart:${o.service}`, o.said);
   // A record that stays pending run after run is a failure a person sees (a guard that is never idle shows nothing else).
-  if ((o.runs ?? 0) >= STUCK_AFTER_RUNS && !b.runtimeStuck.has(n)) (b.runtimeStuck.add(n), await rt.brewFailed(`restart-stuck:${n}`));
+  if ((o.runs ?? 0) >= STUCK_AFTER_RUNS && !b.runtimeStuck.has(n)) (b.runtimeStuck.add(n), await rt.brewFailed(`restart-stuck:${n}`, o.said));
 }
 
 /** After the run's other upgrades: the restarts for a runtime formula this run upgraded, then the cleanup of its old keg and of those a retry cleared. Only here does the old keg go, so nothing the run starts later loses its binary. */

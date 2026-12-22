@@ -7,7 +7,7 @@ import { parsePrint, parsePrintCommand, printedRunning } from "./owner-waiter.ts
 import { TAILSCALE_LABELS, plistTarget } from "./restart-gate.ts";
 import { baseVersion, sameVersion } from "./tailscale-sweep.ts";
 import { versionBehind } from "./pinned-daemon.ts";
-import { failureTail } from "./failure-tail.ts";
+import { failureTail, oneNote } from "./failure-tail.ts";
 import { STOPPING_NOT_STARTED } from "./exec.ts";
 
 export interface RootCopyEnv {
@@ -277,9 +277,6 @@ export const waitingLine = (f: string, note: string) => `${f}: ${note}`;
 /** The note of a failed release whose restored copy was answered as `rs` (a wait adds "waiting for it"): the one text the run summary and the digest share. */
 export const restoredLine = (f: string, p: { to?: string; from: string }, rs: { kind: string; note: string }) =>
   `${f} ${p.to} FAIL, keg rolled back to ${p.from} (held), ${rs.note}${rs.kind === "busy" ? ", waiting for it" : ""}`;
-
-/** Free text of the root step as one piece of a note: the digest splits a note at ", " and "; ", and an unclosed bracket would join the next note to it. */
-const oneNote = (t: string) => t.split(/\s*[;,]\s*/).map((x) => x.replace(/[()]/g, "").trim()).filter(Boolean).join(" / ");
 
 /**
  * The answer of restartOwner("new") on a marked record: nothing is restarted, the answer is read. The daemon decides success: the job runs `program` and its version is `to` -> ok. The result file

@@ -398,7 +398,7 @@ export interface RunCtx {
   step: (name: "brew" | "npm", label: string, f: () => Promise<void>) => Promise<void>;
   tbEnv: TypeBEnv;
   tbOpts: TypeBOptions;
-  brewFailed: (name: string) => Promise<void>;
+  brewFailed: (name: string, said?: string) => Promise<void>;
   quarantined: DeferredService | undefined;
   installEnv: Record<string, string>;
   rcEnv: ReleaseEnv;

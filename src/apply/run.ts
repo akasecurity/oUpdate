@@ -355,11 +355,12 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   };
   const tbOpts: TypeBOptions = { officialTaps: cfg.officialTaps, host, logFile: cfg.logFile, notify, caps: cfg.caps, reviewBudgetMs: cfg.reviewBudgetMs, upstreamTaps: cfg.upstreamTaps, allowPrerelease: cfg.allowPrerelease };
 
-  const brewFailed = async (name: string) => {
+  // `said` (a restart step's last line, already cleaned) goes into the notice only: b.failed and the log line keep the bare name, other code compares it.
+  const brewFailed = async (name: string, said?: string) => {
     b.failed.push(name);
     b.flagged = true;
     log.push(`  ${name}: FAILED — continuing`);
-    await notify(`${host} brew FAILED: ${name}; log: ${cfg.logFile ?? "-"}`);
+    await notify(`${host} brew FAILED: ${name}${said ? `: ${said}` : ""}; log: ${cfg.logFile ?? "-"}`);
   };
   let quarantined: DeferredService | undefined;
   for (const s of cfg.deferred) if (!quarantined && (await fs.exists(s.quarantineFile))) quarantined = s;
