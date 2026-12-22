@@ -145,6 +145,9 @@ export interface QueuedOwner {
 
 const globRe = (g: string) => new RegExp(`^${[...g].map((c) => (c === "*" ? ".*" : c === "?" ? "." : c.replace(/[\\^$.|+()[\]{}]/g, "\\$&"))).join("")}$`);
 
+/** Whether a launchd label is the job of a deferred service by name: equal to the name, or ending in ".<name>" (brew's labels end in the package). The stale-keg step and the config's root-copy refusal share this one test. */
+export const labelIsServiceName = (label: string, name: string) => name !== "" && (label === name || label.endsWith(`.${name}`));
+
 /** The first owner whose label glob matches the whole label. */
 export function matchOwner(owners: readonly StaleOwner[] | undefined, label: string): StaleOwner | undefined {
   return owners?.find((o) => o.match !== undefined && globRe(o.match).test(label));

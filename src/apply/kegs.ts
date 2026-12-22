@@ -17,7 +17,7 @@
 import { basename, dirname } from "node:path";
 import { groupAlive, helperTimeoutLine, liveHelperFor, isStopping, LOG_ONLY, LSOF_STREAM_BYTES, stillRunningAfterTimeout, type Exec } from "./exec.ts";
 import { kegHolders, lsofIncomplete, type Holder } from "./holders.ts";
-import { matchCommand, matchOwner, parsePrint, parsePrintCommand, type QueuedOwner, type StaleOwner } from "./owner-waiter.ts";
+import { labelIsServiceName, matchCommand, matchOwner, parsePrint, parsePrintCommand, type QueuedOwner, type StaleOwner } from "./owner-waiter.ts";
 import { inTailscaleRack, restartGate } from "./restart-gate.ts";
 
 export { kegHolders, type Holder };
@@ -235,8 +235,8 @@ export interface KegOptions {
  * How a package's stale holders were handled, in the order the STALE KEG note names them. Counted
  * per launchd target, or per pid for job runner jobs and orphans.
  */
-const CATEGORIES = ["restarted", "waiting", "busy", "failed", "jobs", "orphans", "left", "reported", "rootcopy"] as const;
-type Category = (typeof CATEGORIES)[number];
+export const CATEGORIES = ["restarted", "waiting", "busy", "failed", "jobs", "orphans", "left", "reported", "rootcopy", "unreadlists"] as const;
+export type Category = (typeof CATEGORIES)[number];
 
 /** `--job <id>` of a `<runner> run` command line for one of `runners` ("?" without one), or undefined when it is not one. */
 export function runnerJob(command: string, runners: readonly string[]): string | undefined {
@@ -247,6 +247,9 @@ export function runnerJob(command: string, runners: readonly string[]): string |
 
 /** A root-copy host's old tailscale job on a gone keg: the way out is the job's, never a restart (the digest reads "unload the old job by hand", digest.ts). */
 const ROOT_COPY_ADVICE = "this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand";
+
+/** A pid that may be a deferred service, its label unknown because launchd's lists could not be read: neither restarted nor "to restart by hand" (the digest reads this wording and says to check it once the lists can be read). */
+const UNREAD_LISTS_ADVICE = "launchd's lists unreadable, may be deferred";
 
 /** One category of a package's outcomes, as the STALE KEG note names it. */
 function describeOutcome(c: Category, ids: string[]): string {
@@ -262,7 +265,15 @@ function describeOutcome(c: Category, ids: string[]): string {
     case "reported": return `reported only, not on the restart list${n > 1 ? ` ${n}` : ""}`;
     // A root-copy host's old daemon on a gone keg: the way out is the job's, not a restart (the digest reads this wording, digest.ts).
     case "rootcopy": return `${ROOT_COPY_ADVICE}${n > 1 ? ` ${n}` : ""}`;
+    // A pid that may be a deferred service whose label could not be asked: restarting it by hand would cut the service off. The digest reads this wording (digest.ts).
+    case "unreadlists": return `${UNREAD_LISTS_ADVICE}${n > 1 ? ` ${n}` : ""}`;
   }
+}
+
+/** One package's item of the STALE KEG note: its name, and its outcomes in brackets when it has any ("pkg(outcome, outcome)"). Exported so the digest's tests build their lines from the real writer. */
+export function staleItem(p: string, m: ReadonlyMap<Category, ReadonlySet<string>> | undefined): string {
+  const parts = m ? CATEGORIES.filter((c) => m.has(c)).map((c) => describeOutcome(c, [...m.get(c)!])) : [];
+  return parts.length ? `${p}(${parts.join(", ")})` : p;
 }
 
 const words = (s: string) => s.split(/\s+/).filter(Boolean);
@@ -489,7 +500,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   const deferredByLabel = (label: string): string | undefined => {
     const listed = deferredByListedLabel(label);
     if (listed !== undefined || o.staleOwners?.some((s) => s.match === label)) return listed;
-    return o.deferred.filter((d) => d !== "").find((d) => label === d || label.endsWith(`.${d}`));
+    return o.deferred.filter((d) => d !== "").find((d) => labelIsServiceName(label, d));
   };
   const labeled = Object.values(o.deferredLabels ?? {}).some((l) => l.length > 0);
   /** The version `<prefix>/opt/<pkg>` points at now, read once per package; undefined when the link cannot be read (then every keg of the package counts as old: the safe side is the handoff). A read that times out or throws is such an answer, never a stop of the step. */
@@ -965,7 +976,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     if (labeled && held.some((q) => q.pid === h.pid && o.deferred.includes(q.pkg)) && (await launchdLabel(h.pid)) === undefined && (await ps("ppid", h.pid)).trim() === "1" && (await launchdUnread())) {
       log.push(staleLine, `    launchd's services could not be read, so pid ${h.pid}'s label is unknown, and a deferred service has a label (apply.deferred[].label): pid ${h.pid} maps a keg of a deferred package, so it is reported, never restarted here`);
       add(stale, h.pkg);
-      mark(h.pkg, "reported", h.pid);
+      mark(h.pkg, "unreadlists", h.pid);
       reportedKegs.add(h.keg);
       return;
     }
@@ -1157,9 +1168,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   if (unhanded.length) {
     // Every outcome of the package, counted: none masks another. No ";" inside, the summary parser splits there.
     const named = unhanded.map((p) => {
-      const m = marks.get(p);
-      const parts = m ? CATEGORIES.filter((c) => m.has(c)).map((c) => describeOutcome(c, [...m.get(c)!])) : [];
-      return parts.length ? `${p}(${parts.join(", ")})` : p;
+      return staleItem(p, marks.get(p));
     });
     note = `STALE KEG: ${named.join(" ")} still running from a deleted keg`;
     await send(o, log, `⚠️ <b>${o.host} stale keg</b>\n${unhanded.join(" ")} is serving from a Cellar path brew deleted.\n${unresolved.length ? `Needs an operator: ${unresolved.join(" ")} ` : ""}`);

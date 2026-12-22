@@ -40,6 +40,33 @@ const topLevelWords = (s: string): string[] => {
   if (from < s.length) out.push(s.slice(from));
   return out;
 };
+
+/** The wording kegs.ts gives an old tailscale daemon on a root-copy host, and a pid that may be a deferred service whose launchd label could not be read. */
+const ROOT_COPY_MARK = /this host runs its daemon from a root copy|unload the old job by hand/;
+const UNREAD_LISTS_MARK = /launchd's lists unreadable, may be deferred/;
+type StaleAdvice = "unload" | "check" | "restart";
+/**
+ * What one package's item of a stale-keg note ("pkg(outcome, outcome ...)") is advised, whole item read (an outcome can hold a bracket of its own): a root-copy host's old daemon is unloaded, never
+ * restarted; an item with the unread-lists mark gets that one advice whatever other marks it has (a restart that failed in the run leaves no mark in the note, so the digest cannot tell it from the rest: the run log has each process); anything else is restarted.
+ */
+function itemAdvice(item: string): StaleAdvice[] {
+  return ROOT_COPY_MARK.test(item) ? ["unload"] : UNREAD_LISTS_MARK.test(item) ? ["check"] : ["restart"];
+}
+/** The advice marks of one package in the stale-keg note of a whole summary line (the stuck tail names only the package; its note is earlier in the same line). "restart" when the line names no note for it. */
+function staleAdviceOf(line: string, pkg: string): StaleAdvice[] {
+  const found = new Set<StaleAdvice>();
+  for (const note of line.matchAll(/STALE KEG: ([^;]+?) still running from a deleted keg/g)) {
+    for (const item of topLevelWords(note[1]!)) if (item.slice(0, item.includes("(") ? item.indexOf("(") : undefined) === pkg) for (const a of itemAdvice(item)) found.add(a);
+  }
+  return found.size ? [...found] : ["restart"];
+}
+/** Said for an item with the unread-lists mark, in the note and in the stuck tail alike. */
+const CHECK_ADVICE = "launchd's lists were unreadable, so one of its processes may be a deferred service: read the run log for each process before any restart by hand";
+const STUCK_ADVICE: Record<StaleAdvice, string> = {
+  unload: "unload that job by hand, it is never restarted here",
+  check: CHECK_ADVICE,
+  restart: "restart it by hand",
+};
 // Whole escape sequences (CSI "ESC [ ... letter", OSC "ESC ] ... BEL|ST"), then the remaining controls.
 const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?)/g;
 /**
@@ -297,9 +324,11 @@ const PARTS: Part[] = [
   { re: /^restarted onto new keg: (.*)$/, on: (m, o) => void o.notes.push(`restarted onto the new keg: ${words(m[1]!).map(one).join(", ")}`) },
   { re: /^STALE KEG: (.+) still running from a deleted keg$/, on: (m, o) => {
     // One note names every stale package: "pkg(outcomes) pkg(outcomes)". The advice is per package: a root-copy host's old tailscale daemon is never restarted here (unload that job), any other package is restarted.
-    const unload: string[] = [];
-    const restart: string[] = [];
-    for (const item of topLevelWords(m[1]!)) (/unload the old job by hand/.test(item) ? unload : restart).push(item);
+    const bucket: Record<StaleAdvice, string[]> = { unload: [], check: [], restart: [] };
+    for (const item of topLevelWords(m[1]!)) for (const a of itemAdvice(item)) bucket[a].push(item);
+    const { unload, check, restart } = bucket;
+    // A pid that may be a deferred service, its label unknown while launchd's lists were unreadable: never "restart it by hand", that would cut the service off.
+    if (check.length) o.waiting.push(`${one(check.join(" "))}: still running from a deleted keg; ${CHECK_ADVICE}`);
     if (restart.length) o.waiting.push(`${one(restart.join(" "))}: still running from a deleted keg; restart it (see the run log)`);
     if (unload.length) o.waiting.push(`${one(unload.join(" "))}: still running from a deleted keg; on a root-copy host it is never restarted here, unload that job (see the run log)`);
   } },
@@ -384,9 +413,8 @@ function readLine(text: string, lane: string, o: Out) {
     const st = lane === "brew" ? frag.match(STUCK_TAIL) : null;
     if (st) {
       for (const s of st[2]!.matchAll(STUCK_ITEM)) {
-        // A root-copy host's old daemon is never restarted here: its note says so (kegs.ts), and the advice is to unload that job.
-        const rootCopy = (st[1] ?? "").includes(`${s[1]!}(this host runs its daemon from a root copy`);
-        o.waiting.push(`${one(s[1]!)}: still on a deleted keg for ${s[2]} runs since ${one(s[3]!)}; ${rootCopy ? "unload that job by hand, it is never restarted here" : "restart it by hand"}`);
+        // The advice is read from the whole line, by the helper the note uses: the tail closes the line, after every "; " part, and the package's own item is not in the tail.
+        o.waiting.push(`${one(s[1]!)}: still on a deleted keg for ${s[2]} runs since ${one(s[3]!)}; ${staleAdviceOf(text, s[1]!).map((a) => STUCK_ADVICE[a]).join(" and ")}`);
       }
       frag = (st[1] ?? "").trim();
     }

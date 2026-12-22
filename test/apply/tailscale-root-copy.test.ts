@@ -85,6 +85,23 @@ describe("config: tailscaleRootCopy", () => {
     expect(parse({ deferred: [svc], tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
     expect(parse({ runningApps: [{ cask: "example", policy: "restart", stop: { launchd: `${LABEL}-menu` }, start: { launchd: `${LABEL}-menu`, bootstrap: "/Library/LaunchDaemons/x.plist" } }], tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
   });
+  test("a deferred service whose name is the root copy's label or ends it after a dot is refused; a name only contained in the label loads (OUP-711)", () => {
+    // Fails on: config.ts not testing the label with the stale-keg step's own rule (labelIsServiceName): a root copy labeled com.example.tailscaled beside a service "tailscaled" (or "com.example.tailscaled") loaded, and its process counted as the service's.
+    const mk = (name: string) => ({ name, waiter: "/opt/w.test/w", holdFile: "/opt/w.test/hold", quarantineFile: "/opt/w.test/q", outcomeFile: "/opt/w.test/o", restartLog: "/opt/w.test/l" });
+    expect(bad({ deferred: [mk("tailscaled")], tailscaleRootCopy: { ...RC, program: "/usr/local/libexec/daemon-main" } })).toThrow(`apply.deferred service tailscaled would match the root copy's label ${LABEL}`);
+    expect(bad({ deferred: [mk(LABEL)], tailscaleRootCopy: { ...RC, program: "/usr/local/libexec/daemon-main" } })).toThrow(`apply.deferred service ${LABEL} would match the root copy's label ${LABEL}`);
+    // Only contained in the label (not equal, not after a dot): loads.
+    expect(parse({ deferred: [mk("example"), mk("com.example"), mk("ollama")], tailscaleRootCopy: { ...RC, program: "/usr/local/libexec/daemon-main" } }).tailscaleRootCopy).toEqual({ ...RC, program: "/usr/local/libexec/daemon-main" });
+  });
+  test("a deferred entry for the OLD tailscale daemon is refused with tailscaleRootCopy alone, and with tailscaleBusyCheck alone, each naming the setting that is on (OUP-711)", () => {
+    // Fails on: tsDeferred and tsLabel tested only with tailscaleBusyCheck (config.ts): on a root-copy host such an entry loaded, and a child of the old daemon was handed to the waiter that restarts it beside the copy.
+    const mk = (name: string, label?: string[]) => ({ name, waiter: "/opt/w.test/w", holdFile: "/opt/w.test/hold", quarantineFile: "/opt/w.test/q", outcomeFile: "/opt/w.test/o", restartLog: "/opt/w.test/l", ...(label ? { label } : {}) });
+    const alone = { ...RC, program: "/usr/local/libexec/daemon-main" };
+    expect(bad({ deferred: [mk("tailscale")], tailscaleRootCopy: alone })).toThrow("would match tailscaled, whose old daemon tailscaleRootCopy leaves alone");
+    expect(bad({ deferred: [mk("vpn", ["homebrew.mxcl.tailscale"])], tailscaleRootCopy: alone })).toThrow("names a Tailscale daemon's label");
+    expect(bad({ deferred: [mk("vpn", ["homebrew.mxcl.tailscale"])], tailscaleRootCopy: alone })).toThrow("tailscaleRootCopy leaves alone");
+    expect(parse({ deferred: [mk("vpn", ["com.vendor.vpn"])], tailscaleRootCopy: alone }).tailscaleRootCopy).toEqual(alone);
+  });
   test("a command that names the job is refused wherever it is written: a runningApps argv, a runtime restart, an app bundle's restart, a staleOwners restart argv (OUP-711)", () => {
     // Fails on: config.ts rootCopyArgvs / the `argvs` refusal removed: each of these loaded and could kickstart the copy outside the root step.
     const kick = ["/bin/launchctl", "kickstart", "-k", `system/${LABEL}`];

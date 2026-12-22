@@ -9,7 +9,7 @@ import type { DeferredService } from "./waiter.ts";
 import type { LabelRestart } from "./kegs.ts";
 import type { AppBundle } from "./appbundle.ts";
 import { DEFAULT_COOLDOWN_DAYS, DEFAULT_MAX_BYTES, type ReleaseBinary } from "./releasebin.ts";
-import { RESTART_ARGV_MAX, matchOwner, type StaleOwner } from "./owner-waiter.ts";
+import { RESTART_ARGV_MAX, labelIsServiceName, matchOwner, type StaleOwner } from "./owner-waiter.ts";
 import { TAILSCALE_LABELS } from "./restart-gate.ts";
 import { DEFAULT_CANARY_ORDER, DEFAULT_RISKY_KEEP_PREVIOUS, verifyPeers } from "./tailscale-sweep.ts";
 import { DEFAULT_STALE_IMAGE_DAYS, type ContainersConfig } from "./containers.ts";
@@ -743,9 +743,11 @@ function tailscaleRootCopy(
   if (cmd >= 0) throw new Error(`${w}.staleOwners[${cmd}] has a command that runs ${program}, which would restart the daemon outside the root step that ${rw} replaces`);
   // "skip" is the safe value: the label is never restarted here.
   if (c.labelRestart && Object.hasOwn(c.labelRestart, label) && c.labelRestart[label] !== "skip") throw new Error(`${w}.labelRestart has an entry for ${label} other than "skip", which would restart the daemon outside the root step that ${rw} replaces`);
-  // The deferred matchers compare a package name and the process name, never a label (kegs.ts, restarts.ts): only the program's file name can match.
+  // The deferred matchers compare a package name and the process name with the program's file name, and a launchd label with the service name (equal to it, or ending in ".<name>": the stale-keg step's own test, labelIsServiceName). A name merely CONTAINED in the label matches nothing and loads.
   const svc = c.deferred.find((d) => d.name !== "" && basename(program).includes(d.name));
   if (svc) throw new Error(`${w}.deferred service ${svc.name} would match the root copy (${basename(program)}), which the deferred waiter would restart outside the root step that ${rw} replaces`);
+  const byLabel = c.deferred.find((d) => labelIsServiceName(label, d.name));
+  if (byLabel) throw new Error(`${w}.deferred service ${byLabel.name} would match the root copy's label ${label} (it is the name, or ends in ".${byLabel.name}"), which the deferred waiter would restart outside the root step that ${rw} replaces`);
   // A deferred entry's `label` marks a pid as the service's, which goes to its waiter: the root copy's job would be restarted outside the root step.
   const lab = c.deferred.findIndex((d) => d.label?.includes(label));
   if (lab >= 0) throw new Error(`${w}.deferred[${lab}].label names ${label}, which the deferred waiter would restart outside the root step that ${rw} replaces`);
@@ -1050,12 +1052,14 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
   const deferred = ((a.deferred as unknown[] | undefined) ?? []).map(service);
   const apps = runningApps(a, w, inPlaceCasks(a, w));
   const rootCopy = tailscaleRootCopy(a, w, { brew: str(a, "brew", w) ?? DEFAULTS.brew, risky: sweep.risky, restartHelper, staleOwners, labelRestart, deferred, apps, checks: releaseChecks, argvs: rootCopyArgvs(w, apps, restart, a.appBundles, staleOwners, labelRestart, releaseChecks, postUpgradeCheck) });
-  // A deferred service is handed to its own waiter, which the busy check never reaches: one that would match tailscaled (by name, or inside its process name) is refused.
-  const tsDeferred = sweep.busy ? deferred.find((d) => d.name !== "" && "tailscaled".includes(d.name)) : undefined;
-  if (tsDeferred) throw new Error(`${w}.deferred service ${tsDeferred.name} would match tailscaled, whose restarts tailscaleBusyCheck gates: the deferred waiter never asks it`);
-  // The same through a listed `label`: a deferred entry whose label is a Tailscale daemon's goes to a waiter the busy check never gates.
-  const tsLabel = sweep.busy ? deferred.findIndex((d) => d.label?.some((l) => TAILSCALE_LABELS.includes(l))) : -1;
-  if (tsLabel >= 0) throw new Error(`${w}.deferred[${tsLabel}].label names a Tailscale daemon's label (${TAILSCALE_LABELS.join(", ")}), whose restarts tailscaleBusyCheck gates: the deferred waiter never asks it`);
+  // A deferred service is handed to its own waiter, which neither the busy check nor the root copy's own flow reaches: one that would match tailscaled (by name, or inside its process name) is refused with either setting.
+  const guard = sweep.busy ? "tailscaleBusyCheck" : rootCopy ? "tailscaleRootCopy" : undefined;
+  const why = guard === "tailscaleBusyCheck" ? "whose restarts tailscaleBusyCheck gates: the deferred waiter never asks it" : "whose old daemon tailscaleRootCopy leaves alone: the deferred waiter would restart it outside the root step";
+  const tsDeferred = guard ? deferred.find((d) => d.name !== "" && "tailscaled".includes(d.name)) : undefined;
+  if (tsDeferred) throw new Error(`${w}.deferred service ${tsDeferred.name} would match tailscaled, ${why}`);
+  // The same through a listed `label`: a deferred entry whose label is a Tailscale daemon's goes to a waiter that neither gates.
+  const tsLabel = guard ? deferred.findIndex((d) => d.label?.some((l) => TAILSCALE_LABELS.includes(l))) : -1;
+  if (tsLabel >= 0) throw new Error(`${w}.deferred[${tsLabel}].label names a Tailscale daemon's label (${TAILSCALE_LABELS.join(", ")}), ${why}`);
   return {
     host,
     stateDir,

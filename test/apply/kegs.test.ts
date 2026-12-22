@@ -964,6 +964,9 @@ describe("staleKegCheck: the label from launchd, by pid", () => {
         expect(kicks(job.calls)).toEqual([]);
         expect(job.handoffs).toEqual([]);
         expect(job.v.reported?.size ?? 0).toBeGreaterThan(0);
+        // The note says what to do (not "reported only, not on the restart list", which the digest would turn into "restart it").
+        expect(job.v.note).toContain("launchd's lists unreadable, may be deferred");
+        expect(job.v.note).not.toContain("reported only");
         const client = await run({ ...f, ps: { "30": { comm: "psql", command: "psql", ppid: "500" }, "500": { comm: "zsh", command: "-zsh", ppid: "1" } } }, { deferredLabels: { redis: ["com.vendor.cache-x"] } });
         expect(kicks(client.calls)).toEqual([]);
         expect(client.handoffs).toEqual([]);

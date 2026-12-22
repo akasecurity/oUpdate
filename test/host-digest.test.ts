@@ -2,6 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { renderDigest } from "../src/host/digest.ts";
 import { summaryLines } from "../src/apply/run-steps.ts";
+import { staleItem, type Category } from "../src/apply/kegs.ts";
+
+const CHECK = "launchd's lists were unreadable, so one of its processes may be a deferred service: read the run log for each process before any restart by hand";
 import { parsePrevSummary, readRunBlock } from "../src/host/prev-log.ts";
 
 const QUIET = "=== studio summary ===\n  brew: nothing to update\n  npm:  nothing to update\n";
@@ -341,6 +344,58 @@ describe("renderDigest: summary parts", () => {
     const stuck = digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: ${note} still running from a deleted keg [tailscale(4 runs, since 2026-10-29) ]\n`);
     expect(section(stuck, "Waiting on you")).toContain("- tailscale: still on a deleted keg for 4 runs since 2026-10-29; unload that job by hand, it is never restarted here");
     expect(stuck).not.toContain("restart it by hand");
+  });
+  test("the advice of a stale-keg item is the same in the note and in the stuck tail, for every mark and every place, one package or three (OUP-711)", () => {
+    // Fails on: the tail and the note reading a package's item two ways (digest.ts itemAdvice / staleAdviceOf): a nested bracket in an outcome hid the unread-lists wording from the tail, or an unread-lists item beside another outcome was told to be restarted by hand.
+    type Adv = "unload" | "check" | "restart";
+    // Every input is what kegs.ts prints for those outcomes (staleItem), never typed by hand.
+    const item = (pkg: string, cats: [Category, string[]][]) => staleItem(pkg, new Map(cats.map(([c, ids]) => [c, new Set(ids)])));
+    const rows: { mark: string; name: string; item: string; want: Adv }[] = [
+      { mark: "root", name: "tailscale", item: item("tailscale", [["rootcopy", ["77"]]]), want: "unload" },
+      { mark: "unread", name: "lib", item: item("lib", [["unreadlists", ["5"]]]), want: "check" },
+      { mark: "failed", name: "pg", item: item("pg", [["failed", ["x"]]]), want: "restart" },
+      { mark: "bare", name: "pg", item: item("pg", []), want: "restart" },
+      { mark: "jobs", name: "lib", item: item("lib", [["jobs", ["a (pid 5)"]]]), want: "restart" },
+      { mark: "nested + unread", name: "lib", item: item("lib", [["jobs", ["a (pid 5)"]], ["unreadlists", ["6"]]]), want: "check" },
+      { mark: "failed + unread", name: "lib", item: item("lib", [["failed", ["x"]], ["unreadlists", ["6"]]]), want: "check" },
+      { mark: "orphans + unread", name: "lib", item: item("lib", [["orphans", ["9"]], ["unreadlists", ["6"]]]), want: "check" },
+      { mark: "reported + unread", name: "lib", item: item("lib", [["reported", ["9"]], ["unreadlists", ["6"]]]), want: "check" },
+      { mark: "busy + unread", name: "lib", item: item("lib", [["busy", ["9"]], ["unreadlists", ["6"]]]), want: "check" },
+      { mark: "left + waiting + unread", name: "lib", item: item("lib", [["left", ["9"]], ["waiting", ["8"]], ["unreadlists", ["6"]]]), want: "check" },
+    ];
+    // Real outcome strings carry no ";" and balanced brackets (the summary parser splits on ";").
+    for (const r of rows) expect(r.item).not.toContain(";");
+    const NOTE: Record<Adv, string> = { unload: "on a root-copy host it is never restarted here", check: CHECK, restart: "; restart it (see the run log)" };
+    const TAIL: Record<Adv, string> = { unload: "unload that job by hand", check: CHECK, restart: "restart it by hand" };
+    const fillers = rows.filter((r) => r.mark === "root" || r.mark === "failed");
+    let n = 0;
+    for (const r of rows) {
+      for (const many of [false, true]) {
+        const list = many ? [r, ...fillers.filter((f) => f.name !== r.name)] : [r];
+        const note = list.map((x) => x.item).join(" ");
+        const stuck = list.map((x) => `${x.name}(4 runs, since 2026-10-29) `).join("");
+        for (const place of ["note", "tail own part", "tail after another part"]) {
+          const line = place === "note" ? `STALE KEG: ${note} still running from a deleted keg`
+            : place === "tail own part" ? `STALE KEG: ${note} still running from a deleted keg [${stuck}]`
+            : `STALE KEG: ${note} still running from a deleted keg; example stale — restart handed to waiter (pid 5) [${stuck}]`;
+          const lines = section(digest(`=== studio summary ===\n  brew: nothing to update; ${line}\n`), "Waiting on you").split("\n");
+          for (const x of list) {
+            const mine = lines.filter((l) => (place === "note" ? new RegExp(`(?:^- | )${x.name}(?:\\(|:| )`).test(l) : l.startsWith(`- ${x.name}: still on a deleted keg`)));
+            const phrases = place === "note" ? NOTE : TAIL;
+            for (const adv of ["unload", "check", "restart"] as Adv[]) {
+              const has = mine.some((l) => l.includes(phrases[adv]) && (place !== "note" || l.includes(x.item.slice(0, x.name.length + 1))));
+              expect(has, `${x.mark} (${r.mark}) ${many ? "three" : "one"} ${place} ${x.name} ${adv}`).toBe(x.want === adv);
+            }
+          }
+          n++;
+        }
+      }
+    }
+    expect(n).toBe(rows.length * 2 * 3);
+    // A package the tail names that has no item in any note (a deferred service already at its waiter) keeps "restart it by hand": unchanged from main, its own row (OUP-716).
+    const noItem = section(digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: ${rows[1]!.item} still running from a deleted keg [lib(4 runs, since 2026-10-29) redis(3 runs, since 2026-10-29) ]\n`), "Waiting on you");
+    expect(noItem).toContain("- redis: still on a deleted keg for 3 runs since 2026-10-29; restart it by hand");
+    expect(noItem).toContain(`- lib: still on a deleted keg for 4 runs since 2026-10-29; ${CHECK}`);
   });
   test("the unload advice is for the tailscale part of a stale-keg note only; another package in the line keeps its restart advice, and another user's old daemon gets the unload advice too (OUP-711)", () => {
     // Fails on: digest.ts giving one advice for the whole STALE KEG line: postgresql was told to be unloaded, or tailscale to be restarted.
