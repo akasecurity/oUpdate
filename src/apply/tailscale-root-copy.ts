@@ -119,7 +119,7 @@ async function pathProblem(env: RootCopyEnv, path: string, isProgram: boolean): 
  * three known Tailscale labels has a plist (both daemons would load at boot); `program` and every folder above it are root's, no links, no group or other write, no ACL; the
  * daemon's version is read, and is the keg's. A daemon older than the keg says the root step is due (never a stale copy).
  */
-export async function rootCopyNotReady(env: RootCopyEnv, rc: RootCopyConfig, current: string | undefined): Promise<string> {
+export async function rootCopyNotReady(env: RootCopyEnv, rc: RootCopyConfig, current: string | undefined, candidate?: string): Promise<string> {
   const plist = `/Library/LaunchDaemons/${rc.label}.plist`;
   if (!(await env.exists(plist))) {
     return (await env.exists(`${env.home}/Library/LaunchAgents/${rc.label}.plist`))
@@ -151,12 +151,13 @@ export async function rootCopyNotReady(env: RootCopyEnv, rc: RootCopyConfig, cur
   if (versionBehind(daemon, current)) {
     // A restored host runs the older copy on purpose (the root step put it back, and said so in its result): never "the root step is due".
     const restored = await restoredFrom(env, rc, daemon);
-    if (restored) return `root copy was restored from ${restored} and runs it on purpose, the keg is on ${baseVersion(current)}`;
+    if (restored) return `root copy was restored to ${restored} and runs it on purpose, the keg is on ${baseVersion(current)}`;
     return `root copy is on ${baseVersion(daemon)}, the keg is on ${baseVersion(current)}: the root step is due`;
   }
   if (!sameVersion(daemon, current)) return `the root copy runs ${baseVersion(daemon)}, not the ${baseVersion(current)} in use`;
-  // The same release, but a revision (_N) is a new bottle of it, which the daemon's own version string never shows: what is known is said, not "equal".
-  if (/_\d+$/.test(current.trim())) return `the root copy is on ${baseVersion(daemon)}, the same release as the keg ${current.trim()}, a revision of the keg is not shown in the daemon's version, so whether the root step is due is not known`;
+  // An upgrade that changes only the revision (_N) of the release in use is held: the running daemon cannot show a revision, so a root step for it could not be told from none. A keg that already
+  // carries a revision is ready when the daemon runs its release (the root step cannot do more for it); the next release goes on.
+  if (candidate !== undefined && candidate.trim() !== current.trim() && sameVersion(candidate, current)) return `${current.trim()} to ${candidate.trim()} differs only by a revision (_N) of the same release, which the running daemon cannot show, so the root step could not be read: held until the next release`;
   return "";
 }
 
@@ -247,10 +248,10 @@ export async function rootStepForNew(env: RootCopyEnv, mark: RootCopyMark, p: { 
   if (d.runsProgram && d.version !== undefined && sameVersion(d.version, p.to)) return { kind: "ok", note: `the daemon runs ${baseVersion(p.to)} from the root copy` };
   const r = await readRootResult(env, mark.result);
   if (r && r.outcome === "ROLLED-BACK" && sameVersion(r.version, p.to) && r.at >= Math.floor(Date.parse(mark.startedAt) / 1000)) {
-    return { kind: "failed", note: `the root step rolled back ${baseVersion(p.to)}${r.text ? ` (${r.text.replaceAll(";", ",")})` : ""}` };
+    return { kind: "failed", note: `the root step rolled back ${p.to}${r.text ? ` (${r.text.replaceAll(";", ",")})` : ""}` };
   }
   const third = d.version !== undefined && !sameVersion(d.version, p.to) && !sameVersion(d.version, p.from) ? ` (the daemon is on a third version ${baseVersion(d.version)})` : "";
-  return { kind: "busy", note: `waiting for the root step to ${baseVersion(p.to)}${third}` };
+  return { kind: "busy", note: `waiting for the root step to ${p.to}${third}` };
 }
 
 /**
@@ -260,7 +261,9 @@ export async function rootStepForNew(env: RootCopyEnv, mark: RootCopyMark, p: { 
 export async function rootStepForRestored(env: RootCopyEnv, mark: RootCopyMark, p: { from: string }): Promise<RootStepAnswer> {
   const d = await readDaemon(env, mark);
   if (d.runsProgram && d.version !== undefined && sameVersion(d.version, p.from)) return { kind: "ok", note: `the daemon runs ${baseVersion(p.from)} from the root copy` };
-  const why = d.version === undefined ? "the daemon's version could not be read" : !d.runsProgram ? `the root copy job is not running from ${mark.program}, its version ${baseVersion(d.version)}` : `daemon still on ${baseVersion(d.version)}`;
+  // A daemon that is still coming up after the root step's own rollback is not a failure: an unread version waits (the check is asked again next run).
+  if (d.version === undefined) return { kind: "busy", note: "the daemon's version could not be read, waiting for it" };
+  const why = !d.runsProgram ? `the root copy job is not running from ${mark.program}, its version ${baseVersion(d.version)}` : `daemon still on ${baseVersion(d.version)}`;
   return { kind: "failed", note: `${why}: root restore needed`, rootRestore: true };
 }
 

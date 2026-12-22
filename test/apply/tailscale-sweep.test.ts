@@ -410,23 +410,26 @@ describe("the verify and its record", () => {
 describe("the apply run holds tailscale until it is this host's turn", () => {
   /** A stopped job whose nested block (an endpoint) says "state = running" deeper in: the job's own line is the one tab in (OUP-668). */
   const NESTED_STOPPED = "system/sh.brew.tailscale = {\n\tactive count = 0\n\tpath = /Library/LaunchDaemons/sh.brew.tailscale.plist\n\tstate = not running\n\tendpoints = {\n\t\t\"sh.brew.tailscale\" = {\n\t\t\tstate = running\n\t\t}\n\t}\n}\n";
-  async function run(o: { order?: string[]; stopping?: boolean; reviewed?: string; host: string; read?: string[]; reader?: string; candidate?: string; candidates?: string[]; dry?: boolean; casks?: string; formulas?: string; lock?: boolean | "throws"; lockSeq?: boolean[]; stopAfterTake?: boolean; onTake?: (files: Map<string, string>) => void; onLine?: (line: string, files: Map<string, string>) => void; onRelease?: (files: Map<string, string>) => void; noCheck?: boolean; owners?: boolean; two?: boolean; ownersStray?: boolean; infoFails?: boolean; builtin?: boolean; files?: Record<string, string>; installedList?: string; installed?: string; moveAfterCellar?: string; upgradeRc?: number; risky?: string[]; deps?: Record<string, string>; daemon?: "none" | "stopped" | "old"; detached?: boolean; systemServices?: string; helperRc?: number; probeIdle?: boolean; busy?: number | "throw" | "timeout" | number[]; busyAfter?: string; startUpgraded?: boolean; waiter?: boolean; noOpt?: boolean; optAfter?: "gone" | "unread"; optAfterUpgrade?: boolean; unreadOpt?: boolean; linkedDir?: boolean; currentAfterCellar?: string; failRead?: string[]; failRemove?: string[]; stoppedLabel?: string; statusRc?: number; failWrite?: string[]; lsof?: string[]; ps?: Record<string, { comm?: string; command?: string; ppid?: string }>; daemonAfterPid?: string; daemonAfterDead?: boolean; staleMatch?: string; rootCopy?: { label: string; program: string; result?: string }; rootAnswer?: (line: string, argv: string[]) => { rc: number; out: string; err: string } | undefined; printNested?: boolean; deferred?: NonNullable<Parameters<typeof testConfig>[0]>["deferred"] }) {
-    const h = fakeHost({ formulas: o.formulas ?? "tailscale", verbose: `tailscale (1.78.0) < ${o.reviewed ?? "1.80.2"}\ngood-a (1.0) < 1.1`, formulaTaps: { tailscale: "homebrew/core", "good-a": "homebrew/core" }, dirs: ["/brew/Cellar", "/brew/Cellar/tailscale/1.78.0", ...(o.linkedDir ? ["/brew/var/homebrew/linked"] : [])], ...(o.daemon === "none" ? { ...(o.files ? { files: o.files } : {}) } : { files: { "/Library/LaunchDaemons/sh.brew.tailscale.plist": "", ...o.files } }), ...(o.upgradeRc ? { upgradeRc: { tailscale: o.upgradeRc } } : {}), ...(o.lsof ? { lsof: o.lsof, ps: o.ps } : {}), ...(o.failWrite ? { failWrite: o.failWrite } : {}), ...(o.failRemove ? { failRemove: o.failRemove } : {}), ...(o.failRead ? { failRead: o.failRead } : {}), ...(o.deps ? { deps: o.deps } : {}), ...(o.installedList ? { answers: { "brew list --formula --full-name": { rc: 0, out: o.installedList } } } : {}), ...(o.casks ? { casks: o.casks, caskTaps: { [o.casks]: "homebrew/cask" } } : {}) });
+  async function run(o: { order?: string[]; stopping?: boolean; reviewed?: string; host: string; read?: string[]; reader?: string; candidate?: string; candidates?: string[]; dry?: boolean; casks?: string; formulas?: string; lock?: boolean | "throws"; lockSeq?: boolean[]; stopAfterTake?: boolean; onTake?: (files: Map<string, string>) => void; onLine?: (line: string, files: Map<string, string>) => void; onRelease?: (files: Map<string, string>) => void; noCheck?: boolean; owners?: boolean; two?: boolean; ownersStray?: boolean; infoFails?: boolean; builtin?: boolean; files?: Record<string, string>; installedList?: string; installed?: string; moveAfterCellar?: string; upgradeRc?: number; risky?: string[]; deps?: Record<string, string>; daemon?: "none" | "stopped" | "old"; detached?: boolean; systemServices?: string; helperRc?: number; probeIdle?: boolean; busy?: number | "throw" | "timeout" | number[]; busyAfter?: string; startUpgraded?: boolean; waiter?: boolean; noOpt?: boolean; optAfter?: "gone" | "unread"; optAfterUpgrade?: boolean; unreadOpt?: boolean; linkedDir?: boolean; start?: string; startUninstalled?: boolean; rackList?: string[]; startLinkedBack?: boolean; extraKegs?: string[]; plistAfterUpgrade?: string; currentAfterCellar?: string; failRead?: string[]; failRemove?: string[]; stoppedLabel?: string; statusRc?: number; failWrite?: string[]; lsof?: string[]; ps?: Record<string, { comm?: string; command?: string; ppid?: string }>; daemonAfterPid?: string; daemonAfterDead?: boolean; staleMatch?: string; rootCopy?: { label: string; program: string; result?: string }; rootAnswer?: (line: string, argv: string[]) => { rc: number; out: string; err: string } | undefined; printNested?: boolean; deferred?: NonNullable<Parameters<typeof testConfig>[0]>["deferred"] }) {
+    const h = fakeHost({ formulas: o.formulas ?? "tailscale", verbose: `tailscale (${o.start ?? "1.78.0"}) < ${o.reviewed ?? "1.80.2"}\ngood-a (1.0) < 1.1`, formulaTaps: { tailscale: "homebrew/core", "good-a": "homebrew/core" }, dirs: ["/brew/Cellar", `/brew/Cellar/tailscale/${o.start ?? "1.78.0"}`, ...(o.extraKegs ?? []).map((k) => `/brew/Cellar/tailscale/${k}`), ...(o.linkedDir ? ["/brew/var/homebrew/linked"] : [])], ...(o.daemon === "none" ? { ...(o.files ? { files: o.files } : {}) } : { files: { "/Library/LaunchDaemons/sh.brew.tailscale.plist": "", ...o.files } }), ...(o.upgradeRc ? { upgradeRc: { tailscale: o.upgradeRc } } : {}), ...(o.lsof ? { lsof: o.lsof, ps: o.ps } : {}), ...(o.failWrite ? { failWrite: o.failWrite } : {}), ...(o.failRemove ? { failRemove: o.failRemove } : {}), ...(o.failRead ? { failRead: o.failRead } : {}), ...(o.deps ? { deps: o.deps } : {}), ...(o.installedList ? { answers: { "brew list --formula --full-name": { rc: 0, out: o.installedList } } } : {}), ...(o.casks ? { casks: o.casks, caskTaps: { [o.casks]: "homebrew/cask" } } : {}) });
     const listDir = h.fs.listDir;
-    h.fs.listDir = async (d) => (d.startsWith("/state.test/release-checks") || d === "/state.test/tailscale-sweep" || d.startsWith("/state.test/owner") ? [...h.files.keys()].filter((k) => k.startsWith(`${d}/`)).map((k) => k.slice(d.length + 1)) : listDir(d));
+    h.fs.listDir = async (d) => o.rackList && d === "/brew/Cellar/tailscale" ? o.rackList : (d.startsWith("/state.test/release-checks") || d === "/state.test/tailscale-sweep" || d.startsWith("/state.test/owner") ? [...h.files.keys()].filter((k) => k.startsWith(`${d}/`)).map((k) => k.slice(d.length + 1)) : listDir(d));
     // The installed keg's directory is there (brew's view only counts a keg that is in the Cellar).
     const isDir = h.fs.isDir;
-    h.fs.isDir = async (d) => (o.currentAfterCellar && d === `/brew/Cellar/tailscale/${o.currentAfterCellar}`) || (/^\/brew\/Cellar\/tailscale\/[^/]+$/.test(d) && d.endsWith(`/${o.startUpgraded || upgradedNow() ? (o.installed ?? "1.80.2") : "1.78.0"}`)) || (await isDir(d));
+    h.fs.isDir = async (d) => (o.currentAfterCellar && d === `/brew/Cellar/tailscale/${o.currentAfterCellar}`) || (/^\/brew\/Cellar\/tailscale\/[^/]+$/.test(d) && d.endsWith(`/${uninstalled ? (o.start ?? "1.78.0") : o.startUpgraded || upgradedNow() ? (o.installed ?? "1.80.2") : (o.start ?? "1.78.0")}`)) || (await isDir(d));
     const calls: string[] = [];
     const seen = [...(o.candidates ?? [])];
     const locks: string[] = [];
     const takeAt: number[] = [];
     let upgraded = o.startUpgraded ?? false;
+    // brew uninstall of the new keg really removes it and its opt link; brew link puts the link back on the previous keg.
+    let uninstalled = o.startUninstalled ?? false;
+    let linkedBack = o.startLinkedBack ?? false;
     const upgradedNow = () => upgraded;
     let moved = false;
     let filesAtUpgrade: string[] = [];
     let contentsAtUpgrade = new Map<string, string>();
-    const exec: Exec = async (argv, opt) => {
+    const exec0: Exec = async (argv, opt) => {
       const line = argv.join(" ");
       o.onLine?.(line, h.files);
       // The daemon of the host (real runs ask before anything is installed): running and on the version in use, unless a test says otherwise.
@@ -443,14 +446,14 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       if (o.owners && o.two && line === "launchctl print gui/501/org.example.tailscale.two") return { rc: 0, out: "\tstate = running\n\tpid = 78\n\tpath = /home.test/Library/LaunchAgents/org.example.tailscale.two.plist\n", err: "" };
       if (o.owners && line === "launchctl print gui/501/org.example.tailscale") return { rc: 0, out: "\tstate = running\n\tpid = 77\n\tpath = /home.test/Library/LaunchAgents/org.example.tailscale.plist\n", err: "" };
       if (line === "tailscale status --json" && o.statusRc) return { rc: o.statusRc, out: "", err: "boom" };
-      if (line === "tailscale status --json") return { rc: 0, out: JSON.stringify({ BackendState: "Running", Version: o.daemon === "old" ? "1.70.0-tabc" : "1.78.0-tabc", Self: { Online: true } }), err: "" };
+      if (line === "tailscale status --json") return { rc: 0, out: JSON.stringify({ BackendState: "Running", Version: o.daemon === "old" ? "1.70.0-tabc" : `${o.start ?? "1.78.0"}-tabc`, Self: { Online: true } }), err: "" };
       if (line === "brew upgrade tailscale") { upgraded = true; filesAtUpgrade = [...h.files.keys()]; contentsAtUpgrade = new Map(h.files); }
       if (o.infoFails && line === "brew info --json=v2 tailscale") return { rc: 1, out: "", err: "boom" };
       if (line === "brew info --json=v2 tailscale") {
-        const now = upgraded ? (o.installed ?? "1.80.2") : "1.78.0";
-        return { rc: 0, out: JSON.stringify({ formulae: [{ name: "tailscale", full_name: "tailscale", tap: "homebrew/core", linked_keg: moved && o.currentAfterCellar !== undefined ? o.currentAfterCellar || null : now, installed: upgraded ? [{ version: "1.78.0" }, { version: now }] : moved && o.currentAfterCellar !== undefined ? [{ version: "1.78.0" }, { version: "1.77.0" }] : [{ version: "1.78.0" }], versions: { stable: moved && o.moveAfterCellar ? o.moveAfterCellar : seen.length > 1 ? seen.shift() : (seen[0] ?? o.candidate ?? "1.80.2") } }] }), err: "" };
+        const now = uninstalled ? (linkedBack ? (o.start ?? "1.78.0") : null) : upgraded ? (o.installed ?? "1.80.2") : (o.start ?? "1.78.0");
+        return { rc: 0, out: JSON.stringify({ formulae: [{ name: "tailscale", full_name: "tailscale", tap: "homebrew/core", linked_keg: moved && o.currentAfterCellar !== undefined ? o.currentAfterCellar || null : now, installed: uninstalled ? [{ version: o.start ?? "1.78.0" }] : upgraded ? [{ version: o.start ?? "1.78.0" }, { version: now }] : moved && o.currentAfterCellar !== undefined ? [{ version: "1.78.0" }, { version: "1.77.0" }] : [{ version: "1.78.0" }], versions: { stable: moved && o.moveAfterCellar ? o.moveAfterCellar : seen.length > 1 ? seen.shift() : (seen[0] ?? o.candidate ?? "1.80.2") } }] }), err: "" };
       }
-      if (line === "brew uninstall tailscale") return { rc: 0, out: "", err: "" };
+      if (line === "brew uninstall tailscale") return (uninstalled = true), { rc: 0, out: "", err: "" };
       // The opt link: on the keg in use (the previous one until the upgrade), or what a test says it moved to ("" = the link is gone).
       if (line === "/usr/bin/readlink /brew/opt/tailscale" && o.noOpt) return { rc: 1, out: "", err: "" };
       if (line === "/usr/bin/readlink /brew/opt/tailscale" && o.unreadOpt) return { rc: 124, out: "", err: "" };
@@ -458,7 +461,8 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       if (line === "/usr/bin/readlink /brew/opt/tailscale" && o.optAfter && moved) return o.optAfter === "gone" ? { rc: 1, out: "", err: "" } : { rc: 124, out: "", err: "" };
       if (line === "/usr/bin/readlink /brew/opt/tailscale" && o.optAfterUpgrade && upgraded) return { rc: 1, out: "", err: "" };
       if (line === "/usr/bin/readlink /brew/opt/tailscale") {
-        const cur = moved && o.currentAfterCellar !== undefined ? o.currentAfterCellar : upgraded ? (o.installed ?? "1.80.2") : "1.78.0";
+        if (uninstalled) return linkedBack ? { rc: 0, out: `../Cellar/tailscale/${o.start ?? "1.78.0"}\n`, err: "" } : { rc: 1, out: "", err: "" };
+        const cur = moved && o.currentAfterCellar !== undefined ? o.currentAfterCellar : upgraded ? (o.installed ?? "1.80.2") : (o.start ?? "1.78.0");
         return cur ? { rc: 0, out: `../Cellar/tailscale/${cur}\n`, err: "" } : { rc: 1, out: "", err: "" };
       }
       if (line === "brew --cellar tailscale") moved = true;
@@ -479,6 +483,16 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       }
       return h.exec(argv, opt);
     };
+    const exec: Exec = async (argv, opt) => {
+      const r = await exec0(argv, opt);
+      if (argv.join(" ") === "brew link tailscale" && uninstalled && r.rc === 0) linkedBack = true;
+      return r;
+    };
+    // A plist that appears only once the upgrade has run (after the pre-check of the sweep gate).
+    if (o.plistAfterUpgrade) {
+      const exists = h.fs.exists;
+      h.fs.exists = async (d) => (d === o.plistAfterUpgrade ? upgradedNow() || (await exists(d)) : exists(d));
+    }
     const res = await applyHost(
       testConfig({ host: o.host, logFile: "/log.test/h.log", riskyKeepPrevious: o.risky ?? ["tailscale"], ...(o.rootCopy ? { tailscaleRootCopy: o.rootCopy } : {}), ...(o.deferred ? { deferred: o.deferred } : {}), tailscaleCanaryOrder: o.order ?? ORDER, ...(o.read ? { tailscaleSweepRead: o.read } : {}), ...(o.detached ? { restartHelper: { path: "/x/helper", packages: [], detached: ["tailscale"], delaySec: 0 } } : o.helperRc !== undefined ? { restartHelper: { path: "/x/helper", packages: ["tailscale"] } } : {}), ...(o.busy !== undefined || o.busyAfter ? { tailscaleBusyCheck: ["/x/busy", "--local"] } : {}), ...(o.owners ? { staleOwners: [{ match: o.ownersStray ? "org.example.other" : "org.example.tailscale", probe: ["/opt/svc.test/idle"] }] } : o.staleMatch ? { staleOwners: [{ match: o.staleMatch }] } : {}), releaseChecks: o.risky?.length === 0 || o.noCheck ? [] : [{ formula: "tailscale", command: ["/opt/x/verify"], retries: 1, timeoutSec: 60, ...(o.builtin ?? true ? { builtin: true } : {}) }] }),
       exec, h.fs, { dryRun: o.dry ?? true, ownerClock: (() => { let t = 0; return { now: () => t, sleep: async (ms: number) => void (t += ms), httpStatus: async () => 200 }; })(), ...(o.waiter ? { ownerWaiterArgv: ["/bin/waiter"] } : {}), ...(o.stopping ? { isStopping: () => true } : o.stopAfterTake ? { isStopping: () => locks.some((l) => l.startsWith("take ")) } : {}), ownerLock: { take: async (p) => { if (p.endsWith("brew-live.lock")) return true; locks.push(`take ${p}`); takeAt.push(h.calls.length); o.onTake?.(h.files); if (o.lock === "throws") throw new Error("EROFS: read-only file system"); return o.lockSeq ? (o.lockSeq.shift() ?? true) : (o.lock ?? true); }, release: async (p) => { if (p.endsWith("brew-live.lock")) return; o.onRelease?.(h.files); locks.push(`release ${p}`); } }, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB },
@@ -735,23 +749,30 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         expect(r.text).not.toContain("root restore needed");
         expect(restarts(r)).toEqual([]);
       });
-      test("a daemon that cannot be read after the rollback is not taken for restored", async () => {
+      test("a daemon that cannot be read after the rollback waits: the record is kept, nothing ends flagged as a restore needed, and the next run that reads it goes on", async () => {
+        // Fails on: rootStepForRestored answering failed for an unread version (or release-checks.ts not waiting on it): the record ended with "root restore needed" for a daemon still coming up.
         const r1 = await first();
         const r = await later(r1, hostOf("1.80.2-tabc", undefined, { failCheck: true, afterLink: "" }));
-        expect(r.text).toContain("the daemon's version could not be read: root restore needed");
+        expect(r.text).toContain("the daemon's version could not be read, waiting for it");
+        expect(r.text).not.toContain("root restore needed");
+        expect(JSON.parse(r.files.get(PEND) as string).verdict).toBe("fail");
+        const next = await later(r, hostOf("1.78.0-tabc"), { extra: { startUpgraded: false, startUninstalled: true, startLinkedBack: true } });
+        expect(next.text).toContain("release check tailscale 1.78.0: attempt 1/2 PASS");
+        expect(next.files.has(PEND)).toBe(false);
+        expect(restarts(next)).toEqual([]);
       });
     });
     describe("a restored host, and a host whose setting was removed", () => {
       const restoredResult = (v: string) => `RESTORED 2026-12-20T04:33:13+0000 label=${LBL} version=${v} bottle=b sha256=abc restored by hand\n`;
-      test("RESTORED and the daemon on that version: the report and the hold say restored from 1.70.0, never root step due", async () => {
+      test("RESTORED and the daemon on that version: the report and the hold say restored to 1.70.0, never root step due", async () => {
         // Fails on: pinned-daemon.ts and rootCopyNotReady ignoring a RESTORED result for the version the daemon runs.
         const r = await run({ host: "host-a", dry: false, daemon: "none", files: { ...files, [RESULT]: restoredResult("1.70.0") }, rootCopy: rc, rootAnswer: hostOf("1.70.0-tabc", {}) });
-        expect(r.text).toContain("root copy was restored from 1.70.0 and runs it on purpose, the keg is on 1.78.0");
-        expect(r.text).toContain("tailscale: root copy 1.70.0 (intended), restored from 1.70.0, the keg is 1.78.0");
+        expect(r.text).toContain("root copy was restored to 1.70.0 and runs it on purpose, the keg is on 1.78.0");
+        expect(r.text).toContain("tailscale: root copy 1.70.0 (intended), restored to 1.70.0, the keg is 1.78.0");
         expect(r.text).not.toContain("root step due");
         expect(r.brew.filter((c) => c.startsWith("brew upgrade"))).toEqual([]);
         const w = renderDigest({ host: "studio", date: "2026-11-03", log: `=== studio summary ===\n${r.summary.filter((l) => !l.startsWith("===")).map((l) => `  ${l}`).join("\n")}\n` });
-        expect(w).toContain("restored from 1.70.0");
+        expect(w).toContain("restored to 1.70.0");
         expect(w.split("## Waiting on you")[1] ?? "").not.toContain("root step due");
       });
       test("RESTORED for another version than the one the daemon runs does not excuse the daemon: root step due", async () => {
@@ -762,7 +783,7 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         // Fails on: the marked branch being skipped when the setting is gone (the ordinary restart of the daemon).
         const first = await run({ host: "host-a", dry: false, daemon: "none", files, rootCopy: rc, rootAnswer: hostOf("1.78.0-tabc") });
         const r = await run({ host: "host-a", dry: false, daemon: "none", startUpgraded: true, formulas: "", lsof: ["COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n"], files: asFiles(first.files), rootAnswer: hostOf("1.78.0-tabc") });
-        expect(r.text).toContain("apply.tailscaleRootCopy is no longer set: the check keeps waiting for the root step and never restarts the daemon");
+        expect(r.text).toContain("apply.tailscaleRootCopy is no longer set, the check keeps waiting and never restarts the daemon");
         expect(restarts(r)).toEqual([]);
         expect(r.files.has(PEND)).toBe(true);
         expect(r.summary.join("\n")).toContain("apply.tailscaleRootCopy is gone while its root-copy check is open");
@@ -831,6 +852,197 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
           expect(r.spawned.length).toBe(0);
           files2 = asFiles(r.files);
         }
+      });
+    });
+    describe("what the independent read of the first slice found (OUP-701)", () => {
+      const lsofNone = ["COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n"];
+      const first = (o: Partial<Parameters<typeof run>[0]> = {}) => run({ host: "host-a", dry: false, daemon: "none", files, rootCopy: rc, rootAnswer: hostOf("1.78.0-tabc"), ...o });
+      const later = (r: { files: Map<string, string | Uint8Array> }, answer: (l: string) => { rc: number; out: string; err: string } | undefined, o: Partial<Parameters<typeof run>[0]> = {}) =>
+        run({ host: "host-a", dry: false, daemon: "none", startUpgraded: true, formulas: "", lsof: lsofNone, files: asFiles(r.files), rootCopy: rc, rootAnswer: answer, ...o });
+      const digestOf = (r: { summary: string[] }) => renderDigest({ host: "studio", date: "2026-11-03", log: `=== studio summary ===\n${r.summary.filter((l) => !l.startsWith("===")).map((l) => `  ${l}`).join("\n")}\n` });
+      const waitingOf = (r: { summary: string[] }) => digestOf(r).split("## Waiting on you")[1] ?? "";
+
+      describe("a supersede that stops after the uninstall resumes (M1)", () => {
+        const superseding = async () => {
+          const r1 = await first();
+          const rec = JSON.parse(r1.files.get(PEND) as string);
+          return JSON.stringify({ ...rec, rootCopy: { ...rec.rootCopy, superseding: true }, invalidate: ["1.80.2"] });
+        };
+        test("the new keg gone and the opt link missing: the next run puts the link back and ends the record, no failure", async () => {
+          // Fails on: run-release.ts reading the installed keg of a superseding record (the "opt link is missing" failure) instead of going straight to the rollback.
+          const rec = await superseding();
+          const r = await run({ host: "host-a", dry: false, daemon: "none", startUninstalled: true, formulas: "", lsof: lsofNone, files: { ...files, [PEND]: rec }, rootCopy: rc, rootAnswer: hostOf("1.78.0-tabc"), candidate: "1.80.3" });
+          expect(r.text).toContain("tailscale: 1.80.2 superseded before the root step ran, keg back on 1.78.0");
+          expect(r.text).not.toContain("the opt link is missing");
+          expect(r.text).not.toContain("release-check:tailscale");
+          expect(r.files.has(PEND)).toBe(false);
+          expect(r.files.has("/state.test/release-checks/holds/tailscale.json")).toBe(false);
+        });
+        test("the new keg gone and the link already on the old keg: no 'changed nothing' warning, the record ends", async () => {
+          // Fails on: the to === from step (run-release.ts) running for a superseding record: it said "brew upgrade exited 0 but the version in use is still 1.78.0".
+          const rec = await superseding();
+          const r = await run({ host: "host-a", dry: false, daemon: "none", startUninstalled: true, startLinkedBack: true, formulas: "", lsof: lsofNone, files: { ...files, [PEND]: rec }, rootCopy: rc, rootAnswer: hostOf("1.78.0-tabc"), candidate: "1.80.3" });
+          expect(r.text).toContain("tailscale: 1.80.2 superseded before the root step ran, keg back on 1.78.0");
+          expect(r.text).not.toContain("still 1.78.0");
+          expect(r.files.has(PEND)).toBe(false);
+        });
+        test("a relink that cannot be confirmed is said, flagged, and has no ';' in the note", async () => {
+          const rec = await superseding();
+          const r = await run({ host: "host-a", dry: false, daemon: "none", startUninstalled: true, formulas: "", lsof: lsofNone, files: { ...files, [PEND]: rec }, rootCopy: rc, rootAnswer: (l) => (l === "/usr/bin/readlink /brew/opt/tailscale" ? { rc: 124, out: "", err: "" } : hostOf("1.78.0-tabc")(l)) });
+          expect(r.text).toContain("the opt link could not be read after the relink");
+          expect(r.summary.join("\n")).toMatch(/tailscale: the opt link could not be read after the relink — 1\.78\.0 is not confirmed linked, its restart and check go on/);
+          expect(digestOf(r)).not.toContain("unrecognized");
+        });
+        test("a daemon that reached the new version meanwhile is flagged: root restore needed", async () => {
+          // Fails on: the resumed supersede not reading the daemon again.
+          const rec = await superseding();
+          const r = await run({ host: "host-a", dry: false, daemon: "none", startUninstalled: true, formulas: "", lsof: lsofNone, files: { ...files, [PEND]: rec }, rootCopy: rc, rootAnswer: hostOf("1.80.2-tabc") });
+          expect(r.text).toContain("the daemon runs 1.80.2, not 1.78.0: root restore needed");
+          expect(waitingOf(r)).toContain("the keg is back on 1.78.0 and the daemon runs 1.80.2");
+        });
+      });
+
+      describe("a revision of the same release (M2)", () => {
+        test("an upgrade that changes only the revision is held, with the reason", async () => {
+          // Fails on: rootCopyNotReady not comparing the candidate with the keg in use.
+          const r = await first({ candidate: "1.78.0_1", reviewed: "1.78.0_1", installed: "1.78.0_1" });
+          expect(r.text).toContain("holding tailscale (tailscale sweep: 1.78.0 to 1.78.0_1 differs only by a revision (_N) of the same release, which the running daemon cannot show");
+          expect(r.brew.filter((c) => c.startsWith("brew upgrade"))).toEqual([]);
+          expect([...r.files.keys()].some((k) => k.includes("release-checks/pending"))).toBe(false);
+        });
+        test("a new release with a revision passes after the root step, and the release after it starts", async () => {
+          // Fails on: the leftover "revision keg: not known" hold (rootCopyNotReady), which closed the host after any revision keg.
+          const r1 = await first({ candidate: "1.80.2_1", reviewed: "1.80.2_1", installed: "1.80.2_1" });
+          expect(r1.text).toContain("tailscale: waiting for the root step to 1.80.2_1");
+          const r2 = await later(r1, hostOf("1.80.2-tabc"), { installed: "1.80.2_1" });
+          expect(r2.text).toContain("release check tailscale 1.80.2_1: attempt 1/2 PASS");
+          expect(r2.files.has(PEND)).toBe(false);
+          const r3 = await run({ host: "host-a", dry: false, daemon: "none", start: "1.80.2_1", candidate: "1.81.0", reviewed: "1.81.0", installed: "1.81.0", files, rootCopy: rc, rootAnswer: hostOf("1.80.2-tabc") });
+          expect(r3.brew.filter((c) => c.startsWith("brew upgrade"))).toEqual(["brew upgrade tailscale"]);
+          expect(r3.text).toContain("tailscale: waiting for the root step to 1.81.0");
+          expect(r3.text).not.toContain("a revision of the keg is not shown");
+        });
+      });
+
+      describe("the setting removed, decided once (M4, L4)", () => {
+        const goneNote = "apply.tailscaleRootCopy is gone while its root-copy check is open";
+        const noSetting = (r: { files: Map<string, string | Uint8Array> }, answer: (l: string) => { rc: number; out: string; err: string } | undefined, o: Partial<Parameters<typeof run>[0]> = {}) =>
+          run({ host: "host-a", dry: false, daemon: "none", startUpgraded: true, formulas: "", lsof: lsofNone, files: asFiles(r.files), rootAnswer: answer, ...o });
+        test("waiting: one note, no ';', and the digest reads it", async () => {
+          const r1 = await first();
+          const r = await noSetting(r1, hostOf("1.78.0-tabc"));
+          expect(r.summary.join("\n")).toContain(`tailscale: ${goneNote}`);
+          expect(r.text).not.toContain("never restarts the daemon; set");
+          expect(r.files.has(PEND)).toBe(true);
+          expect(restarts(r)).toEqual([]);
+          expect(digestOf(r)).not.toContain("unrecognized");
+          expect(waitingOf(r)).toContain("a root-copy check is open but apply.tailscaleRootCopy is no longer set");
+        });
+        test("a newer release on offer does not supersede it: nothing is uninstalled, and it says the setting is gone", async () => {
+          // Fails on: the supersede branch running before the setting-gone decision.
+          const r1 = await first();
+          const r = await noSetting(r1, hostOf("1.78.0-tabc"), { candidate: "1.80.3" });
+          expect(r.text).not.toContain("uninstall tailscale");
+          expect(r.text).not.toContain("superseded");
+          expect(r.summary.join("\n")).toContain(goneNote);
+          expect(r.files.has(PEND)).toBe(true);
+        });
+        test("a record already rolled back still gives the answer about the restored daemon, and the setting is flagged", async () => {
+          // Fails on: the restored phase answering "busy: setting gone" (ended as an owner restart failed) instead of "daemon still on 1.80.2: root restore needed".
+          const r1 = await first();
+          const rec = JSON.parse(r1.files.get(PEND) as string);
+          const rolled = { ...rec, verdict: "fail", rolledBack: true, after: "skip", why: "x", tail: ["x"] };
+          const r = await noSetting({ files: new Map([...r1.files, [PEND, JSON.stringify(rolled)]]) }, hostOf("1.80.2-tabc"), { startUpgraded: false, startUninstalled: true, startLinkedBack: true });
+          expect(r.text).toContain("daemon still on 1.80.2: root restore needed");
+          expect(r.summary.join("\n")).toContain(goneNote);
+          expect(r.text).not.toContain("owner restart failed");
+          expect(restarts(r)).toEqual([]);
+        });
+        test("a mark that cannot be read: waiting it is flagged, and once rolled back the restored answer is not the ordinary restart", async () => {
+          // Fails on: restartOwner testing the parsed mark instead of the record's own rootCopy field (L4): the ordinary restart ran for a damaged mark.
+          const r1 = await first();
+          const rec = JSON.parse(r1.files.get(PEND) as string);
+          const waiting = await noSetting({ files: new Map([...r1.files, [PEND, JSON.stringify({ ...rec, rootCopy: { label: "" } })]]) }, hostOf("1.78.0-tabc"));
+          expect(waiting.summary.join("\n")).toContain(goneNote);
+          expect(waiting.files.has(PEND)).toBe(true);
+          const rolled = { ...rec, rootCopy: { label: "" }, verdict: "fail", rolledBack: true, after: "skip", why: "x", tail: ["x"] };
+          const r = await noSetting({ files: new Map([...r1.files, [PEND, JSON.stringify(rolled)]]) }, hostOf("1.78.0-tabc"), { startUpgraded: false, startUninstalled: true, startLinkedBack: true });
+          expect(r.text).toContain("its root-copy mark cannot be read, so nothing is restarted and the check keeps waiting");
+          expect(restarts(r)).toEqual([]);
+          expect(r.files.has(PEND)).toBe(true);
+          expect(digestOf(waiting)).not.toContain("unrecognized");
+        });
+      });
+
+      test("a supersede whose rollback refuses, with ';' in its reason, reaches the digest as one line (M3)", async () => {
+        // Fails on: the reason pushed raw into the note (rollback's refusals carry "; nothing is uninstalled"): the digest showed "unrecognized: nothing is uninstalled...".
+        const r1 = await first();
+        const r = await later(r1, hostOf("1.78.0-tabc"), { candidate: "1.80.3", rackList: ["1.78.0", "1.80.2", "1.99.0"] });
+        expect(r.text).toContain("is superseded but the keg could not be put back");
+        expect(r.summary.join("\n")).toContain("so brew link would pick it, nothing is uninstalled, roll back by hand (docs/tailscale-upgrades.md)");
+        const w = waitingOf(r);
+        expect(w).toContain("was superseded but its keg could not be put back");
+        expect(digestOf(r)).not.toContain("unrecognized");
+      });
+
+      test("the dry run of a ready host says: the keg only, nothing restarted, then the wait; and names no owner restart (M5)", async () => {
+        // Fails on: the dry-run branch of run-brew.ts for a root-copy host (it said "the owner restart, the check" and listed owner restarts).
+        const r = await first({ dry: true });
+        expect(r.text).toContain("dry-run: release check tailscale: would upgrade the keg only to 1.80.2 keeping the previous keg 1.78.0, restart nothing, then wait for the root step");
+        expect(r.text).not.toContain("the owner restart, the check");
+        expect(r.text).not.toContain("release check tailscale: owner restart");
+      });
+
+      describe("whole runs: no path restarts tailscale (M6)", () => {
+        const record = { formula: "tailscale", full: "tailscale", rack: "/brew/Cellar/tailscale", from: "1.78.0", to: "1.80.2", gated: "1.80.2", beforeRan: false, at: "x", upgradeStarted: true, upgraded: true, trusted: false };
+        const mark = { label: LBL, program: PROG, result: RESULT, startedAt: "2026-12-20T00:00:00.000Z" };
+        const queued = `/state.test/owner-restarts/queue/${encodeURIComponent("system/sh.brew.tailscale")}.json`;
+        const services = "system = {\n\tservices = {\n\t\t      77      - \tsh.brew.tailscale\n\t}\n}\n";
+        const lsof = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\ntailscaled 77 root txt REG 1,4 1 2 /brew/Cellar/tailscale/1.78.0/bin/tailscaled\n";
+        const ps = { "77": { comm: "tailscaled", command: "/brew/Cellar/tailscale/1.78.0/bin/tailscaled", ppid: "1" } };
+        const beside = { ...files, "/Library/LaunchDaemons/sh.brew.tailscale.plist": "", [queued]: JSON.stringify({ label: "sh.brew.tailscale", target: "system/sh.brew.tailscale", pid: "77", keg: "/brew/Cellar/tailscale/1.78.0" }), [PEND]: JSON.stringify({ ...record, rootCopy: mark }) };
+        const cmds = (r: { brew: string[] }) => r.brew.filter((c) => /kickstart|bootout|bootstrap|\/x\/helper|sudo/.test(c));
+        const common = { host: "host-a", dry: false, daemon: "none" as const, startUpgraded: true, formulas: "", lsof: [lsof], ps, systemServices: services, staleMatch: "sh.brew.tailscale", waiter: true, rootCopy: rc };
+        test("a marked record beside the known plist, a stale holder and a queued entry: the waiting run and the failed reach check restart nothing, queue or spawn nothing", async () => {
+          // Fails on: run-steps.ts leftAlonePkgs (the stale holder is kickstarted), the queue drop (run-release.ts), the marked branch of restartOwner (the restored phase restarts the plist's job), restarts.ts rootCopy wiring in run.ts.
+          const waiting = await run({ ...common, files: beside, rootAnswer: hostOf("1.78.0-tabc") });
+          expect(cmds(waiting)).toEqual([]);
+          expect(waiting.spawned.length).toBe(0);
+          expect(waiting.files.has(queued)).toBe(false);
+          expect(waiting.text).toContain("tailscale: waiting for the root step to 1.80.2");
+          expect(waiting.text).toMatch(/STALE KEG: tailscale — pid 77/);
+          const failed = await run({ ...common, lsof: lsofNone, files: beside, rootAnswer: hostOf("1.80.2-tabc", undefined, { failCheck: true, afterLink: "1.78.0-tabc" }) });
+          expect(failed.text).toContain("tailscale 1.80.2 FAIL, rolled back to 1.78.0");
+          expect(cmds(failed)).toEqual([]);
+          expect(failed.spawned.length).toBe(0);
+        });
+        test("a known plist that appears after the pre-check: the restart step is reached and still restarts nothing", async () => {
+          // Fails on: run.ts passing rootCopy in restartOpts (the restart step kickstarted the job of the plist that appeared).
+          const r = await first({ plistAfterUpgrade: "/Library/LaunchDaemons/sh.brew.tailscale.plist" });
+          expect(r.brew.filter((c) => c.startsWith("brew upgrade"))).toEqual(["brew upgrade tailscale"]);
+          expect(r.text).toContain("tailscale(not restarted: this host runs its daemon from a root copy)");
+          expect(cmds(r)).toEqual([]);
+        });
+        test("the real attempt after a supersede: the next release is upgraded and waits", async () => {
+          const r1 = await first();
+          const r2 = await later(r1, hostOf("1.78.0-tabc"), { candidate: "1.80.3" });
+          expect(r2.files.has(PEND)).toBe(false);
+          const r3 = await run({ host: "host-a", dry: false, daemon: "none", files: asFiles(r2.files), rootCopy: rc, rootAnswer: hostOf("1.78.0-tabc"), candidate: "1.80.3", reviewed: "1.80.3", installed: "1.80.3" });
+          expect(r3.brew.filter((c) => c.startsWith("brew upgrade"))).toEqual(["brew upgrade tailscale"]);
+          expect(r3.text).toContain("tailscale: waiting for the root step to 1.80.3");
+          expect(JSON.parse(r3.files.get(PEND) as string).to).toBe("1.80.3");
+        });
+      });
+
+      test("a waiter that holds its lock keeps its in-progress record: the run does not read or remove it (L1)", async () => {
+        // Fails on: run-release.ts reading inprogress.json without taking the waiter's lock.
+        const inprogress = "/state.test/owner-restarts/inprogress.json";
+        const item = { label: "sh.brew.tailscale", target: "system/sh.brew.tailscale", pid: "77", keg: "/brew/Cellar/tailscale/1.78.0" };
+        const rec = JSON.stringify({ phase: "restarting", item, path: "/x" });
+        // The sweep lock is taken first (true), then the waiter's lock (held by the waiter: false).
+        const r = await run({ host: "host-a", dry: false, daemon: "none", startUpgraded: true, formulas: "", lsof: lsofNone, waiter: true, lockSeq: [true, false], files: { ...files, [inprogress]: rec }, rootCopy: rc, rootAnswer: hostOf("1.78.0-tabc") });
+        expect(r.files.get(inprogress)).toBe(rec);
+        expect(r.text).not.toContain("may be unloaded");
       });
     });
     test("a daemon older than the keg: the hold says the root step is due", async () => {

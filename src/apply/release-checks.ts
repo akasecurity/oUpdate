@@ -1051,6 +1051,8 @@ export async function resume(
   if (!p.restoredOwnerRestarted) {
     const rs = await o.restartOwner("restored");
     if (o.stopping()) return { stopped: true };
+    // A root-copy host: a daemon version that is not readable yet waits (the check is asked again next run), it does not end the record.
+    if (rs.kind === "busy" && p.rootCopy) return { wait: true, waitWhy: rs.note, note: `${f} ${p.to} FAIL, keg rolled back to ${p.from} (held), ${rs.note}` };
     if (rs.kind !== "ok") return restoredFailed(rs);
     restartedRestored = true;
     p.restoredOwnerRestarted = true;

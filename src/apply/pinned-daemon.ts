@@ -60,7 +60,7 @@ export async function pinnedDaemonNote(env: PinnedDaemonEnv, o: { brew: string; 
     if (versionBehind(ver, kegBase)) {
       // The root step restored this copy and said so: it runs that version on purpose, so the root step is not due.
       const res = await readRootResult({ ask: env.ask as never, exists: env.exists, home: env.home, uid: env.uid, tailscale: env.tailscale ?? "tailscale", ...(env.readFile ? { readFile: env.readFile } : {}) }, o.rootCopy.result);
-      if (res && res.outcome === "RESTORED" && !versionBehind(ver, baseVersion(res.version)) && !versionBehind(baseVersion(res.version), ver)) return `root copy ${ver} (intended), restored from ${baseVersion(res.version)}, the keg is ${kegBase}`;
+      if (res && res.outcome === "RESTORED" && !versionBehind(ver, baseVersion(res.version)) && !versionBehind(baseVersion(res.version), ver)) return `root copy ${ver} (intended), restored to ${baseVersion(res.version)}, the keg is ${kegBase}`;
     }
     if (versionBehind(ver, kegBase)) return `root copy ${ver} (intended), BEHIND the keg ${kegBase}: root step due`;
     if (versionBehind(kegBase, ver)) return `root copy ${ver}, NEWER than the keg ${kegBase}`;

@@ -8,8 +8,8 @@ import { helperOption, matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, s
 import { ownerPendingOf, rollback, adoptInstalled, asUser, brewView, installedAbove, kegDirFor, failOptLink, failUnauthorized, invalidateRecord, pendingText, resume, findCheck, holdFailed, loadPending, pendingPath, readHold, runHook, savePending, type PendingCheck } from "./release-checks.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { TAILSCALE_LABELS, plistTarget, tailscaleLabelsOr } from "./restart-gate.ts";
-import { recordPath, recordText } from "./tailscale-sweep.ts";
-import { leavesQueuedTailscaleAlone, openCheckText, queuedLeftAloneText, rootCopyMarkOf, rootStepForNew, rootStepForRestored, supersededNow, type RootCopyEnv } from "./tailscale-root-copy.ts";
+import { baseVersion, recordPath, recordText, sameVersion } from "./tailscale-sweep.ts";
+import { leavesQueuedTailscaleAlone, openCheckText, queuedLeftAloneText, readDaemon, rootCopyMarkOf, rootStepForNew, rootStepForRestored, supersededNow, type RootCopyEnv } from "./tailscale-root-copy.ts";
 import { TAILSCALE } from "./tailscale-verify.ts";
 import { seedWithheld } from "./helper-seeds.ts";
 import { type RunCtx, last, helperStartTime, liveRestartPid, named, noteHelper, ownerArgvKey, ownerArgvs, waiterHolders } from "./run-ctx.ts";
@@ -219,9 +219,12 @@ export async function releaseChecksSection(rt: RunCtx) {
         b.rcNotes.push(`${f}: after owed by an earlier run`);
         continue;
       }
+      // A supersede that was begun (the mark says so) goes straight to its rollback below: the keg of the release may be gone already, and the opt link missing or already on the old keg, a state the reads
+      // here would take for a failure or for "no upgrade". The rollback itself reads the rack and finishes what is left.
+      const superseding = rootCopyMarkOf(p)?.superseding === true;
       // The tailscale check never trusts a saved version: the installed keg is read now, on every recovery, undecided or saved PASS (a PASS is republished and its older kegs pruned
       // only for the keg that is installed now). A keg that cannot be read keeps the record pending (an upgrade that was started is never dropped before a version is read and decided).
-      if (rc.builtin && (!p.verdict || p.verdict === "pass") && !p.rolledBack && !stoppingNow() && !dryRun) {
+      if (rc.builtin && (!p.verdict || p.verdict === "pass") && !p.rolledBack && !superseding && !stoppingNow() && !dryRun) {
         const seen = await brewView(rcEnv.exec, cfg.brew, p.full, kegDirFor(rcEnv));
         // The version in use is the opt link's keg alone (never linked_keg or the one keg installed): a link that is unread keeps the record pending, one that is positively missing or
         // names no keg is a confirmed fail of the version on the record (a record with none stays pending).
@@ -416,6 +419,17 @@ export async function releaseChecksSection(rt: RunCtx) {
       // A record of the root-copy flow (its mark): no restart of tailscale by any path, the daemon and the root step's result are read instead (tailscale-root-copy.ts).
       const mark = rootCopyMarkOf(p);
       const rce: RootCopyEnv = { ask: (argv) => x(argv, { soft: true }), exists: fs.exists, readFile: fs.readFile, home: fs.home, uid: fs.uid, tailscale: TAILSCALE };
+      // Decided once, here, before anything below can act on the record: a record that carries the flow's mark whose setting is gone (or whose mark cannot be read) keeps waiting, flagged. A record that is
+      // already past the verdict (rolled back, or a saved fail) goes on: its rollback and the answer about the restored daemon are read-only and need no setting.
+      const lost = p.rootCopy === undefined ? undefined : !cfg.tailscaleRootCopy ? "gone" : !mark ? "damaged" : undefined;
+      const lostFlag = lost === "gone" ? `${f}: apply.tailscaleRootCopy is gone while its root-copy check is open` : `${f}: its root-copy mark cannot be read while its root-copy check is open`;
+      if (lost && !p.verdict && !p.rolledBack && !p.ended) {
+        keep = true;
+        log.push(`  release check ${f}: ${lost === "gone" ? "apply.tailscaleRootCopy is no longer set" : "the record's root-copy mark cannot be read"}, the check keeps waiting and never restarts the daemon (docs/tailscale-upgrades.md)`);
+        b.flagged = true;
+        b.rcNotes.push(lostFlag);
+        continue;
+      }
       if (mark && p.from && p.to && !p.verdict && !p.ended && !p.ownerRestarted && !p.rolledBack && !p.unchanged) {
         // Superseded: still waiting, the daemon still on `from`, and brew now offers another release than the one waited for. The root step can fetch only the current release, so the wait would
         // never end. The keg goes back with the ordinary rollback (the step saved first: a crash resumes it), the record ends: no failure, no hold, no notice, and no sweep record of `to` stays.
@@ -431,11 +445,24 @@ export async function releaseChecksSection(rt: RunCtx) {
           if (rb.ok && (await invalidateRecord(rcEnv, p, async () => savePending(rcEnv, p)))) {
             log.push(`  release check ${f}: ${p.to} superseded${offered ? ` by ${offered}` : ""} before the root step ran — keg put back to ${p.from}, the check ended (no hold, no failure)`);
             b.rcNotes.push(`${f}: ${p.to} superseded${offered ? ` by ${offered}` : ""} before the root step ran, keg back on ${p.from}`);
+            // A relink that could not be confirmed, said (the rollback's own note): the record still ends, the run is flagged.
+            if (rb.note) {
+              log.push(`  release check ${f}: ${rb.note}`);
+              b.flagged = true;
+              b.rcNotes.push(`${f}: ${rb.note.replaceAll(";", ",")}`);
+            }
+            // A resumed supersede reads the daemon again: one that reached `to` meanwhile is not on the keg that went back.
+            const d2 = await readDaemon(rce, mark);
+            if (d2.version !== undefined && !sameVersion(d2.version, p.from)) {
+              log.push(`  release check ${f}: the daemon runs ${baseVersion(d2.version)}, not ${p.from}: root restore needed`);
+              b.flagged = true;
+              b.rcNotes.push(`${f}: the daemon runs ${baseVersion(d2.version)}, not ${p.from}: root restore needed`);
+            }
             // Ended with no after owed: the end of this record's turn removes the file (and nothing else is written).
             p.ended = true;
             p.after = "skip";
           } else {
-            const why = rb.ok ? "its sweep record could not be removed" : rb.why;
+            const why = (rb.ok ? "its sweep record could not be removed" : rb.why).replaceAll(";", ",");
             log.push(`  release check ${f}: ${p.to} is superseded but the keg could not be put back: ${why}`);
             b.flagged = true;
             b.rcNotes.push(`${f}: ${p.to} superseded, not ended: ${why}`);
@@ -449,9 +476,15 @@ export async function releaseChecksSection(rt: RunCtx) {
         save: async () => savePending(rcEnv, p),
         stopping: stoppingNow,
         restartOwner: async (phase) => {
-          if (mark) {
+          if (p.rootCopy !== undefined) {
             // Nothing is restarted, by any path, on this record: the answer is read from the daemon and the root step's result file.
-            if (!cfg.tailscaleRootCopy) return { kind: "busy" as const, note: "apply.tailscaleRootCopy is no longer set: the check keeps waiting for the root step and never restarts the daemon; set it again, or finish by hand (docs/tailscale-upgrades.md)", flag: `${f}: apply.tailscaleRootCopy is gone while its root-copy check is open` };
+            // (A record whose setting is gone or whose mark cannot be read never gets to "new": it waits before resume. In "restored" the answer is read-only and still given.)
+            if (!mark) return { kind: "busy" as const, note: "its root-copy mark cannot be read, so nothing is restarted and the check keeps waiting" };
+            if (phase === "new" && !cfg.tailscaleRootCopy) return { kind: "busy" as const, note: "apply.tailscaleRootCopy is no longer set, so nothing is restarted and the check keeps waiting" };
+            if (phase === "restored" && !cfg.tailscaleRootCopy) {
+              b.flagged = true;
+              b.rcNotes.push(lostFlag);
+            }
             const ans = phase === "new" ? await rootStepForNew(rce, mark, { from: p.from, to }) : await rootStepForRestored(rce, mark, { from: p.from });
             if (ans.kind === "failed") log.push(`  release check ${f}: ${ans.note}`);
             return ans;
@@ -622,8 +655,12 @@ async function startDeferredWaiter(rt: RunCtx) {
       // A record a stopped waiter left for a job this host now leaves alone: the run reads it itself (with an empty queue no waiter starts to). A restart that had begun is said, as the waiter says it, with the
       // way to look; one that never began is dropped. Either way the record goes, so the next waiter does not meet it.
       const files = ownerFiles(ownerDir(cfg.stateDir));
+      // Under the waiter's own lock, taken without waiting: a waiter that is alive (one started before the setting) owns its record, and the run leaves it alone.
+      let lockedHere = false;
       try {
-        const left = await fs.readFile(files.inprogress);
+        lockedHere = await rt.ownerLock.take(files.lock);
+        if (!lockedHere) log.push("  owner restart queue: an owner restart waiter holds its lock, so its in-progress record is left to it");
+        const left = lockedHere ? await fs.readFile(files.inprogress) : undefined;
         const rec = left === undefined ? undefined : (JSON.parse(left) as { phase?: unknown; item?: QueuedOwner } | null);
         if (rec?.item && typeof rec.item.label === "string" && typeof rec.item.target === "string" && typeof rec.item.keg === "string" && leavesQueuedTailscaleAlone(cfg, rec.item)) {
           if (rec.phase === "restarting") {
@@ -635,6 +672,8 @@ async function startDeferredWaiter(rt: RunCtx) {
         }
       } catch {
         // an unreadable record is the waiter's to report
+      } finally {
+        if (lockedHere) await rt.ownerLock.release(files.lock).catch(() => undefined);
       }
       const qdir = files.queue;
       for (const n of (await fs.listDir(qdir).catch(() => [] as string[])).filter((x) => x.endsWith(".json"))) {

@@ -454,7 +454,10 @@ export async function brewSection(rt: RunCtx) {
         continue;
       }
       keep.push(n);
-      if (dryRun) {
+      if (dryRun && rc.builtin && cfg.tailscaleRootCopy) {
+        // A root-copy host: the keg only, nothing is restarted, then the wait for the root step (a live run reads the daemon and the root step's result each run).
+        log.push(`  dry-run: release check ${f}: would upgrade the keg only to ${view?.candidate ?? "?"} keeping the previous keg ${view?.current ?? "?"}, restart nothing, then wait for the root step`);
+      } else if (dryRun) {
         const to = view?.candidate ?? "?";
         log.push(`  dry-run: release check ${f}: would run ${rc.before ? `before [${asUser(rc, rc.before).join(" ")}], ` : ""}the upgrade to ${to} keeping the previous keg ${view?.current ?? "?"}, the owner restart, the check [${asUser(rc, rc.command).join(" ")}] with GATE_VERSION=${to}${rc.after ? `, then after [${asUser(rc, rc.after).join(" ")}]` : ""}`);
         // The owner restart named: each owner and the argv a live run would use (read only; run-release.ts).
@@ -1080,7 +1083,8 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
   // The version this upgrade is authorized to install: the one the sweep decided on; a builtin check that no sweep decided (none in a real config) authorizes the candidate read now.
   const authorized = gated ?? (rc.builtin ? view.candidate : undefined);
   // A root-copy host (apply.tailscaleRootCopy): the record carries the mark from its first save, before brew upgrade (tailscale-root-copy.ts): it is worked by the root-copy flow, never set aside.
-  const rootCopyMark = rc.builtin && cfg.tailscaleRootCopy ? markFor(cfg.tailscaleRootCopy, now) : undefined;
+  // The mark's time is this attempt's own (read here, not the run's start): a result line stamped before the attempt began never counts.
+  const rootCopyMark = rc.builtin && cfg.tailscaleRootCopy ? markFor(cfg.tailscaleRootCopy, new Date()) : undefined;
   const p: PendingCheck = { formula: f, full, rack, from: view.current, trusted, beforeRan: false, at: stamp, ...(authorized !== undefined ? { gated: authorized } : {}), ...(rootCopyMark ? { rootCopy: rootCopyMark } : {}) };
   // The config's busy check, right before this formula's own attempt (not at planning: a job can start while earlier formulae upgrade) and before any sweep record or
   // pending write: busy is a plain hold, nothing written, and the next run asks again. The owner restart asks again too (run-release.ts).
@@ -1240,7 +1244,7 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
     const notReady = !turn.go
       ? ""
       : rootCopy
-        ? await rootCopyNotReady({ ask: (argv) => x(argv, { soft: true }), exists: rt.fs.exists, readFile: rt.fs.readFile, home: rt.fs.home, uid: rt.fs.uid, tailscale: TAILSCALE }, rootCopy, view?.current)
+        ? await rootCopyNotReady({ ask: (argv) => x(argv, { soft: true }), exists: rt.fs.exists, readFile: rt.fs.readFile, home: rt.fs.home, uid: rt.fs.uid, tailscale: TAILSCALE }, rootCopy, view?.current, version)
         : !rt.dryRun
           ? await daemonNotReady(rt, view?.current)
           : "";

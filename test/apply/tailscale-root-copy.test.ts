@@ -245,8 +245,10 @@ describe("the pre-check of a root-copy host", () => {
     expect(await notReady({ version: null })).toBe("the root copy's version could not be read");
     expect(await notReady({ statusRc: 1 })).toBe("tailscale status exited 1, the root copy's version could not be read");
     expect(await rootCopyNotReady(host().env, RC, undefined)).toBe("the keg's version in use could not be read");
-    // A revision of the keg (1.80.2_1) is the same release but a new bottle the daemon's version never shows: said, never "equal".
-    expect(await rootCopyNotReady(host().env, RC, "1.80.2_1")).toBe("the root copy is on 1.80.2, the same release as the keg 1.80.2_1, a revision of the keg is not shown in the daemon's version, so whether the root step is due is not known");
+    // A keg that carries a revision (1.80.2_1) is ready when the daemon runs its release (OUP-701: the root step can do no more for it); an upgrade that changes only the revision is held.
+    expect(await rootCopyNotReady(host().env, RC, "1.80.2_1")).toBe("");
+    expect(await rootCopyNotReady(host().env, RC, "1.80.2", "1.80.2_1")).toBe("1.80.2 to 1.80.2_1 differs only by a revision (_N) of the same release, which the running daemon cannot show, so the root step could not be read: held until the next release");
+    expect(await rootCopyNotReady(host().env, RC, "1.80.2", "1.81.0_1")).toBe("");
   });
   test("it only reads: stat, ls, launchctl print and tailscale status", async () => {
     const h = host();
