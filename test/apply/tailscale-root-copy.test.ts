@@ -18,6 +18,14 @@ describe("config: tailscaleRootCopy", () => {
     expect(parse({ tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
     expect(parse({ tailscaleRootCopy: { ...RC, result: "/var/log/root-step.result" } }).tailscaleRootCopy).toEqual({ ...RC, result: "/var/log/root-step.result" });
   });
+  test("a deferred entry's label that equals the root copy's label is refused, naming the key: string form, list form; another label and no setting load (OUP-710)", () => {
+    // Fails on: config.ts `lab` refusal removed: the deferred waiter, handed a pid under the root copy's job, would restart the daemon outside the root step.
+    const svc = { name: "first", waiter: "/opt/w.test/w", holdFile: "/opt/w.test/hold", quarantineFile: "/opt/w.test/q", outcomeFile: "/opt/w.test/o", restartLog: "/opt/w.test/l" };
+    expect(bad({ deferred: [svc, { ...svc, name: "second", label: LABEL }], tailscaleRootCopy: RC })).toThrow(`apply.deferred[1].label names ${LABEL}`);
+    expect(bad({ deferred: [{ ...svc, label: ["com.vendor.one", LABEL] }], tailscaleRootCopy: RC })).toThrow(`apply.deferred[0].label names ${LABEL}`);
+    expect(parse({ deferred: [{ ...svc, label: ["com.vendor.one", `${LABEL}-menu`] }], tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
+    expect(parse({ deferred: [{ ...svc, label: LABEL }] }).deferred[0]!.label).toEqual([LABEL]);
+  });
   test("every config error names its key", () => {
     expect(bad({ tailscaleRootCopy: "x" })).toThrow("apply.tailscaleRootCopy must be an object");
     expect(bad({ tailscaleRootCopy: { program: PROGRAM } })).toThrow("apply.tailscaleRootCopy.label is required");

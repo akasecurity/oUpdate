@@ -5,6 +5,7 @@
 // promise and the summary read back by the host shadow parser.
 import { describe, expect, test } from "bun:test";
 import type { AppNet } from "../../src/apply/appbundle.ts";
+import type { ApplyConfig } from "../../src/apply/config.ts";
 import { KILL_GRACE_MS, STOPPING_NOT_STARTED, isStopping, killLive, realExec, resetStopping, runStopTasks, type Exec } from "../../src/apply/exec.ts";
 import { type GkOps } from "../../src/apply/run.ts";
 import { helperStartTime, newBrewState } from "../../src/apply/run-ctx.ts";
@@ -1055,6 +1056,41 @@ describe("service restarts and the phase order (port 07)", () => {
     expect(r.brew).toContain("good-a(FAILED to restart)");
   });
 
+  test("a deferred package and a library upgraded together: the process on both is handed to the waiter, and the next run with nothing to upgrade, while the waiter still waits, does not kickstart it (OUP-710)", async () => {
+    // Fails on: a deferred process met through a library's row kickstarted (kegs.ts deferredOf: the service's own old keg, deleted or kept, must hand the whole pid over, and the kept one stays old
+    // in a later run that cleans nothing: only the opt link says which keg is in use).
+    const PRINT = "system = {\n\tservices = {\n\t\t      20      - \torg.example.cache\n\t}\n}\n";
+    const GUI = "gui/501 = {\n\tservices = {\n\t}\n}\n";
+    const lsofOf = (rows: string[]) => `COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n${rows.map((p) => `node 20 u txt REG 1,4 1 2 ${p}`).join("\n")}\n`;
+    const HOLDER = `/bin/bash ${SVC.waiter} --holder`;
+    const common = {
+      files: { ...SVC_BREW.files, [SVC.waiter]: "#!/bin/bash\n" },
+      answers: {
+        "launchctl print system": { rc: 0, out: PRINT }, "launchctl print gui/501": { rc: 0, out: GUI },
+        "/usr/bin/readlink /brew/opt/svc": { rc: 0, out: "../Cellar/svc/0.2\n" }, "/usr/bin/readlink /brew/opt/aaa-lib": { rc: 0, out: "../Cellar/aaa-lib/1.1\n" },
+      },
+      ps: { "20": { comm: "node", command: "node cache.js", ppid: "1" } },
+    };
+    const kicks = (calls: string[]) => calls.filter((c) => c.includes("kickstart"));
+    // Run 1: both upgraded. The library's old keg was cleaned; the service's old keg is kept (its restart is left to the waiter).
+    const one = await run({
+      ...common, formulas: "aaa-lib svc", verbose: "aaa-lib (1.0) < 1.1\nsvc (0.1) < 0.2", formulaTaps: { "aaa-lib": "homebrew/core", svc: "example/svc" },
+      dirs: ["/brew/Cellar", "/brew/Cellar/aaa-lib/1.1", "/brew/Cellar/svc/0.2", "/brew/Cellar/svc/0.1"],
+      lsof: [lsofOf(["/brew/Cellar/aaa-lib/1.0/lib/liba.dylib", "/brew/Cellar/svc/0.1/bin/svc"])], rc: { [HOLDER]: 1 },
+    }, { cfg: { deferred: [SVC] } });
+    expect(kicks(one.calls)).toEqual([]);
+    expect(one.spawned.filter((a) => a.includes(SVC.waiter)).length).toBe(1);
+    // Run 2: nothing to upgrade; the waiter is alive. The old library keg is gone and the service's old keg is still on disk, in no rack map.
+    const two = await run({
+      ...common, formulas: "", verbose: "", formulaTaps: {},
+      dirs: ["/brew/Cellar", "/brew/Cellar/aaa-lib/1.1", "/brew/Cellar/svc/0.2", "/brew/Cellar/svc/0.1"],
+      lsof: [lsofOf(["/brew/Cellar/aaa-lib/1.0/lib/liba.dylib", "/brew/Cellar/svc/0.1/bin/svc"])], rc: { [HOLDER]: 0 },
+    }, { cfg: { deferred: [SVC] } });
+    expect(kicks(two.calls)).toEqual([]);
+    expect(two.spawned.filter((a) => a.includes(SVC.waiter))).toEqual([]);
+    expect(two.text).toContain("waiter already running");
+  });
+
   test("leftover drains are recovered before the brew build, stale-keg check after, then linkage", async () => {
     const lsofOut = LSOF_NONE;
     const r = await run({ ...SVC_BREW, files: { ...SVC_BREW.files, [SVC.waiter]: "" }, dirs: ["/brew/Cellar"], lsof: [lsofOut] }, { cfg: { deferred: [SVC] } });
@@ -1745,6 +1781,34 @@ describe("slice 7 re-review", () => {
     expect(h.calls).toContain("sudo -n launchctl kickstart -k system/sh.brew.bun");
     expect(brewLine(res.summary)).not.toContain("FAILED");
     expect(res.summary.join("\n")).toContain("restarted onto new keg: bun");
+  });
+
+  test("a deferred entry's `label` reaches the stale-keg step from the config: a python job under it, on a stale library, goes to the waiter, never kickstarted; without the label it is restarted (OUP-710)", async () => {
+    // Fails on: run-steps.ts `deferredLabels` dropped from the staleKegCheck options: the config's label never reached the check and the service was kickstarted, live requests and all.
+    const lsof = ["COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME", "python 77 u txt REG 1,4 1 2 /brew/Cellar/openssl/1.0_old/lib/libssl.dylib"].join("\n");
+    const print = "system = {\n\tservices = {\n\t\t      77      - \tcom.vendor.example-server\n\t}\n}\n";
+    const entry = { name: "example", waiter: "/conf.test/svc-waiter.sh", holdFile: "/state.test/svc-hold", quarantineFile: "/state.test/svc-q", outcomeFile: "/state.test/svc-out", restartLog: "/state.test/svc.log" };
+    const go = async (deferred: ApplyConfig["deferred"]) => {
+      const h = fakeHost({ dirs: ["/brew/Cellar"], lsof: [lsof], ps: { "77": { comm: "python", ppid: "1" } }, files: { "/conf.test/svc-waiter.sh": "" } });
+      const exec: typeof h.exec = async (argv, o) => (argv.join(" ") === "launchctl print system" ? { rc: 0, out: print, err: "" } : h.exec(argv, o));
+      const res = await applyHost(testConfig({ npm: null, deferred }), exec, h.fs, { dryRun: false, reviewer: scripted([], "APPROVE").r, typeB: fakeTypeB().typeB });
+      return { h, res };
+    };
+    const labeled = await go([{ ...entry, label: ["com.vendor.example-server"] }]);
+    expect(labeled.h.calls.filter((c) => c.includes("kickstart"))).toEqual([]);
+    expect(labeled.res.summary.join("\n")).toContain("example stale");
+    const plain = await go([entry]);
+    expect(plain.res.summary.join("\n")).not.toContain("example stale");
+    expect(plain.h.calls.some((c) => c.includes("kickstart") && c.includes("com.vendor.example-server"))).toBe(true);
+  });
+  test("a formula whose label a deferred entry lists is never kickstarted by the restart step, with a name that differs from the entry's (OUP-710)", async () => {
+    // Fails on: restartUpgraded matching the entry by name only (restarts.ts): the labeled service's formula was kickstarted at once, live requests cut.
+    const h = fakeHost({ formulas: "example-server", verbose: "example-server (0.1) < 0.2", formulaTaps: { "example-server": "homebrew/core" }, files: { "/Library/LaunchDaemons/homebrew.mxcl.example-server.plist": "" } });
+    const entry = { name: "example", waiter: "/conf.test/svc-waiter.sh", holdFile: "/state.test/svc-hold", quarantineFile: "/state.test/svc-q", outcomeFile: "/state.test/svc-out", restartLog: "/state.test/svc.log", label: ["homebrew.mxcl.example-server"] };
+    const res = await applyHost(testConfig({ npm: null, deferred: [entry] }), h.exec, h.fs, { dryRun: false, reviewer: scripted([], "APPROVE").r, typeB: fakeTypeB().typeB });
+    expect(h.calls).toContain("brew upgrade example-server");
+    expect(h.calls.filter((c) => c.includes("kickstart"))).toEqual([]);
+    expect(res.summary.join("\n")).toContain("example-server(deferred to idle waiter)");
   });
 
   test("2: a labelRestart owner command reaches the run's detached spawn, with the label appended", async () => {

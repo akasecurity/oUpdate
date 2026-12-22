@@ -23,6 +23,21 @@ function env(files: string[], rc: Record<string, number> = {}) {
   return { e, calls, spawned };
 }
 
+describe("restartUpgraded: a deferred entry's label (OUP-710)", () => {
+  test("a formula whose label the entry lists is deferred, never kickstarted, with a name that differs; the rollback calls this same function, so it is covered; another label is restarted", async () => {
+    // Fails on: restarts.ts matching the entry by name only: the labeled service's formula was kickstarted at once.
+    const entry = { ...SVC, name: "example", label: ["homebrew.mxcl.example-server"] };
+    const files = ["/Library/LaunchDaemons/homebrew.mxcl.example-server.plist", "/Library/LaunchDaemons/sh.brew.other.plist"];
+    const { e, calls } = env(files);
+    expect(await restartUpgraded(e, ["example-server", "other"], { deferred: [entry], detachedLog: "/log.test" })).toEqual(["example-server(deferred to idle waiter)", "other(sys)"]);
+    expect(calls).toEqual(["sudo -n launchctl kickstart -k system/sh.brew.other"]);
+    // The entry's hold file shows too.
+    const held = env([...files, SVC.holdFile]);
+    expect(await restartUpgraded(held.e, ["example-server"], { deferred: [{ ...entry, holdFile: SVC.holdFile }], detachedLog: "/log.test" })).toEqual(["example-server(on hold, not restarted)"]);
+    expect(held.calls).toEqual([]);
+  });
+});
+
 describe("restartUpgraded", () => {
   test("canonical label first, legacy label after; system via sudo -n, user agents via gui/<uid>", async () => {
     const { e, calls } = env(["/Library/LaunchDaemons/sh.brew.a.plist", "/Library/LaunchDaemons/homebrew.mxcl.b.plist", "/home.test/Library/LaunchAgents/homebrew.mxcl.c.plist"]);

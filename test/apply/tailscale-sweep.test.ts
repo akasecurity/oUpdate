@@ -61,6 +61,12 @@ describe("config keys", () => {
     const svc = (name: string) => ({ name, waiter: "/opt/x/waiter", holdFile: "/h", quarantineFile: "/q", outcomeFile: "/o", restartLog: "/r" });
     for (const name of ["tailscale", "tailscaled", "scale"]) expect(bad({ tailscaleBusyCheck: ["/opt/x/busy"], deferred: [svc(name)] })).toThrow(`deferred service ${name} would match tailscaled`);
     expect(parseApplyConfig(cfg({ stateDir: "/state.test", tailscaleBusyCheck: ["/opt/x/busy"], deferred: [svc("ollama")] }), "h").deferred.map((d) => d.name)).toEqual(["ollama"]);
+    // A listed `label` that is a Tailscale daemon's reaches the waiter the same way (OUP-710).
+    // Fails on: config.ts `tsLabel` refusal removed: { name: "vpn", label: "homebrew.mxcl.tailscale" } loaded, and the daemon went to a waiter the busy check never gates.
+    for (const label of ["homebrew.mxcl.tailscale", "sh.brew.tailscale", "com.tailscale.tailscaled"]) expect(bad({ tailscaleBusyCheck: ["/opt/x/busy"], deferred: [{ ...svc("vpn"), label }] })).toThrow("deferred[0].label names a Tailscale daemon's label");
+    expect(bad({ tailscaleBusyCheck: ["/opt/x/busy"], deferred: [{ ...svc("ollama"), label: ["com.vendor.ok", "sh.brew.tailscale"] }] })).toThrow("deferred[0].label names a Tailscale daemon's label");
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test", tailscaleBusyCheck: ["/opt/x/busy"], deferred: [{ ...svc("ollama"), label: "com.vendor.ok" }] }), "h").deferred[0]!.label).toEqual(["com.vendor.ok"]);
+    expect(parseApplyConfig(cfg({ stateDir: "/state.test", deferred: [{ ...svc("vpn"), label: "homebrew.mxcl.tailscale" }] }), "h").deferred[0]!.label).toEqual(["homebrew.mxcl.tailscale"]);
     expect(bad({ riskyKeepPrevious: 5 })).toThrow("riskyKeepPrevious must be an array");
   });
   test("tailscaleBusyCheck is kept as given; absent, the config has no busy check", () => {
