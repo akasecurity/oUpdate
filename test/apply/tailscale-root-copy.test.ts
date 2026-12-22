@@ -102,6 +102,12 @@ describe("config: tailscaleRootCopy", () => {
     expect(bad({ deferred: [mk("vpn", ["homebrew.mxcl.tailscale"])], tailscaleRootCopy: alone })).toThrow("tailscaleRootCopy leaves alone");
     expect(parse({ deferred: [mk("vpn", ["com.vendor.vpn"])], tailscaleRootCopy: alone }).tailscaleRootCopy).toEqual(alone);
   });
+  test("a stopped job whose nested block says running is not running (OUP-668)", async () => {
+    // Fails on: tailscale-root-copy.ts testing the whole print (`/state = running/`): the stopped root copy job read as running, and the next check went on.
+    expect(await notReady({ job: { nested: true } })).toBe(`system/${LABEL} is not running`);
+    // The real shape of a running job still passes this check.
+    expect(await notReady({ job: {} })).toBe("");
+  });
   test("a command that names the job is refused wherever it is written: a runningApps argv, a runtime restart, an app bundle's restart, a staleOwners restart argv (OUP-711)", () => {
     // Fails on: config.ts rootCopyArgvs / the `argvs` refusal removed: each of these loaded and could kickstart the copy outside the root step.
     const kick = ["/bin/launchctl", "kickstart", "-k", `system/${LABEL}`];
@@ -119,6 +125,18 @@ describe("config: tailscaleRootCopy", () => {
     expect(bad({ riskyKeepPrevious: ["tailscale", "gadget"], releaseChecks: [{ ...gate, command: ["/bin/launchctl", "kickstart", LABEL] }], tailscaleRootCopy: RC })).toThrow(`apply.releaseChecks[0].command names ${LABEL}`);
     expect(bad({ restart: { services: [{ name: "svc", command: ["/opt/x.test/go"], order: 1 }], guard: kick }, tailscaleRootCopy: RC })).toThrow(`apply.restart.guard names ${LABEL}`);
     expect(bad({ riskyKeepPrevious: ["tailscale", "gadget"], releaseChecks: [gate], postUpgradeCheck: { gadget: kick }, tailscaleRootCopy: RC })).toThrow(`apply.postUpgradeCheck["gadget"] names ${LABEL}`);
+    // A command that only PRINTS the job loads, also in a guard, a check or a post-upgrade check, with or without a wrapper (OUP-711); starting, stopping and kickstarting stay refused.
+    // Fails on: any word equal to the label refused whatever the command does (config.ts reads): a host with a launchctl print check had no apply run at all.
+    const show = ["/bin/launchctl", "print", `system/${LABEL}`];
+    expect(parse({ restart: { services: [{ name: "svc", command: ["/opt/x.test/go"], order: 1 }], guard: show }, tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
+    expect(parse({ riskyKeepPrevious: ["tailscale", "gadget"], releaseChecks: [gate], postUpgradeCheck: { gadget: ["/usr/bin/sudo", "-n", "/bin/launchctl", "print", `system/${LABEL}`] }, tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
+    expect(parse({ riskyKeepPrevious: ["tailscale", "gadget"], releaseChecks: [{ ...gate, command: ["/bin/launchctl", "list", LABEL] }], tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
+    // One launchctl word followed by print is no read when another command in the same argv restarts the job (ssh joins its words into one command line).
+    expect(bad({ riskyKeepPrevious: ["tailscale", "gadget"], releaseChecks: [gate], postUpgradeCheck: { gadget: ["/usr/bin/ssh", "root@localhost", "launchctl", "print", `system/${LABEL}`, "||", "launchctl", "kickstart", "-k", `system/${LABEL}`] }, tailscaleRootCopy: RC })).toThrow(`apply.postUpgradeCheck["gadget"] names ${LABEL}`);
+    expect(bad({ riskyKeepPrevious: ["tailscale", "gadget"], releaseChecks: [gate], postUpgradeCheck: { gadget: ["/opt/two.test/run", "launchctl", "print", `system/${LABEL}`, "--", "kickstart", `system/${LABEL}`] }, tailscaleRootCopy: RC })).toThrow(`apply.postUpgradeCheck["gadget"] names ${LABEL}`);
+    // The rule is every launchctl word, not the label word alone: a second launchctl that does something else in the same argv is no read either.
+    expect(bad({ riskyKeepPrevious: ["tailscale", "gadget"], releaseChecks: [gate], postUpgradeCheck: { gadget: ["/opt/two.test/run", "launchctl", "print", `system/${LABEL}`, "launchctl", "bootout", "gui/501/org.example.other"] }, tailscaleRootCopy: RC })).toThrow(`apply.postUpgradeCheck["gadget"] names ${LABEL}`);
+    for (const verb of ["kickstart", "bootout", "stop", "kill"]) expect(bad({ restart: { services: [{ name: "svc", command: ["/opt/x.test/go"], order: 1 }], guard: ["/bin/launchctl", verb, `system/${LABEL}`] }, tailscaleRootCopy: RC })).toThrow(`apply.restart.guard names ${LABEL}`);
     // A probe or health check that only READS the job (launchctl print) is not refused: it cannot restart it.
     expect(parse({ staleOwners: [{ match: "org.example.*", probe: ["/bin/launchctl", "print", `system/${LABEL}`] }], tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
     // An argv that names another job loads; so does one that names it with a longer word.
@@ -129,7 +147,7 @@ describe("config: tailscaleRootCopy", () => {
 
 /** A host as the checks see it: the files that exist, what stat and ls say of each path, the launchd job, the daemon's version. */
 interface Meta { uid?: number; gid?: number; mode?: string; kind?: string; acl?: boolean; unreadable?: boolean; noAcl?: boolean; lsOut?: string }
-function host(o: { plists?: string[]; agentPlists?: string[]; job?: { rc?: number; running?: boolean; program?: string }; meta?: Record<string, Meta>; version?: string | null; statusRc?: number } = {}) {
+function host(o: { plists?: string[]; agentPlists?: string[]; job?: { rc?: number; running?: boolean; program?: string; nested?: boolean }; meta?: Record<string, Meta>; version?: string | null; statusRc?: number } = {}) {
   const asked: string[] = [];
   const plists = new Set([...(o.plists ?? [`/Library/LaunchDaemons/${LABEL}.plist`]), ...(o.agentPlists ?? []).map((l) => `/home.test/Library/LaunchAgents/${l}.plist`)]);
   const env: RootCopyEnv = {
@@ -142,6 +160,7 @@ function host(o: { plists?: string[]; agentPlists?: string[]; job?: { rc?: numbe
       asked.push(line);
       if (line === `launchctl print system/${LABEL}`) {
         const j = o.job ?? {};
+        if (j.nested) return { rc: 0, out: `system/${LABEL} = {\n\tstate = not running\n\tprogram = ${j.program ?? PROGRAM}\n\tendpoints = {\n\t\t"x" = {\n\t\t\tstate = running\n\t\t}\n\t}\n}\n` };
         return j.rc ? { rc: j.rc, out: "" } : { rc: 0, out: `\t${j.running === false ? "state = not running" : "state = running"}\n\tprogram = ${j.program ?? PROGRAM}\n\tpid = 90\n` };
       }
       const stat = /^\/usr\/bin\/stat -f %u:%g:%Lp:%HT (\S+)$/.exec(line);
@@ -248,6 +267,9 @@ describe("the report: a root copy is intended, never a stale pin", () => {
   test("on the keg's version: intended; behind it: intended and the root step is due", async () => {
     expect(await note("1.80.2-tabc", "1.80.2")).toBe("root copy 1.80.2 (intended)");
     expect(await note("1.78.0-tabc", "1.80.2")).toBe("root copy 1.78.0 (intended), BEHIND the keg 1.80.2: root step due");
+    // A stopped job whose nested block says running is not running (OUP-668). Fails on: pinned-daemon.ts testing the whole print.
+    const nestedAsk = async (argv: string[]) => (argv.join(" ") === `launchctl print system/${LABEL}` ? { rc: 0, out: `system/${LABEL} = {\n\tstate = not running\n\tprogram = ${PROGRAM}\n\tendpoints = {\n\t\t"x" = {\n\t\t\tstate = running\n\t\t}\n\t}\n}\n` } : { rc: 1, out: "" });
+    expect(await pinnedDaemonNote({ ask: nestedAsk, exists: async () => false, home: "/home.test", uid: 501, tailscale: "tailscale" }, { brew: "brew", keg: "1.80.2", rootCopy: RC })).toBe(`root copy job system/${LABEL} is not running from ${PROGRAM}`);
     expect(await note("1.80.2-tabc", "1.80.2_1")).toBe("root copy 1.80.2 (intended), keg revision _1 not compared");
   });
   test("never intended and never 'keg moved' when the job is not the copy, the version was not read or compared, or the daemon is newer than the keg", async () => {

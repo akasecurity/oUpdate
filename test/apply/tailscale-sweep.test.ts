@@ -392,7 +392,9 @@ describe("the verify and its record", () => {
 });
 
 describe("the apply run holds tailscale until it is this host's turn", () => {
-  async function run(o: { order?: string[]; stopping?: boolean; reviewed?: string; host: string; read?: string[]; reader?: string; candidate?: string; candidates?: string[]; dry?: boolean; casks?: string; formulas?: string; lock?: boolean | "throws"; lockSeq?: boolean[]; stopAfterTake?: boolean; onTake?: (files: Map<string, string>) => void; onRelease?: (files: Map<string, string>) => void; noCheck?: boolean; owners?: boolean; two?: boolean; ownersStray?: boolean; infoFails?: boolean; builtin?: boolean; files?: Record<string, string>; installedList?: string; installed?: string; moveAfterCellar?: string; upgradeRc?: number; risky?: string[]; deps?: Record<string, string>; daemon?: "none" | "stopped" | "old"; detached?: boolean; systemServices?: string; helperRc?: number; probeIdle?: boolean; busy?: number | "throw" | number[]; busyAfter?: string; startUpgraded?: boolean; waiter?: boolean; noOpt?: boolean; optAfter?: "gone" | "unread"; optAfterUpgrade?: boolean; unreadOpt?: boolean; linkedDir?: boolean; currentAfterCellar?: string; failRead?: string[]; failRemove?: string[]; stoppedLabel?: string; statusRc?: number; failWrite?: string[]; lsof?: string[]; ps?: Record<string, { comm?: string; command?: string; ppid?: string }>; daemonAfterPid?: string; daemonAfterDead?: boolean; staleMatch?: string; rootCopy?: { label: string; program: string; result?: string }; rootAnswer?: (line: string, argv: string[]) => { rc: number; out: string; err: string } | undefined; deferred?: NonNullable<Parameters<typeof testConfig>[0]>["deferred"] }) {
+  /** A stopped job whose nested block (an endpoint) says "state = running" deeper in: the job's own line is the one tab in (OUP-668). */
+  const NESTED_STOPPED = "system/sh.brew.tailscale = {\n\tactive count = 0\n\tpath = /Library/LaunchDaemons/sh.brew.tailscale.plist\n\tstate = not running\n\tendpoints = {\n\t\t\"sh.brew.tailscale\" = {\n\t\t\tstate = running\n\t\t}\n\t}\n}\n";
+  async function run(o: { order?: string[]; stopping?: boolean; reviewed?: string; host: string; read?: string[]; reader?: string; candidate?: string; candidates?: string[]; dry?: boolean; casks?: string; formulas?: string; lock?: boolean | "throws"; lockSeq?: boolean[]; stopAfterTake?: boolean; onTake?: (files: Map<string, string>) => void; onRelease?: (files: Map<string, string>) => void; noCheck?: boolean; owners?: boolean; two?: boolean; ownersStray?: boolean; infoFails?: boolean; builtin?: boolean; files?: Record<string, string>; installedList?: string; installed?: string; moveAfterCellar?: string; upgradeRc?: number; risky?: string[]; deps?: Record<string, string>; daemon?: "none" | "stopped" | "old"; detached?: boolean; systemServices?: string; helperRc?: number; probeIdle?: boolean; busy?: number | "throw" | "timeout" | number[]; busyAfter?: string; startUpgraded?: boolean; waiter?: boolean; noOpt?: boolean; optAfter?: "gone" | "unread"; optAfterUpgrade?: boolean; unreadOpt?: boolean; linkedDir?: boolean; currentAfterCellar?: string; failRead?: string[]; failRemove?: string[]; stoppedLabel?: string; statusRc?: number; failWrite?: string[]; lsof?: string[]; ps?: Record<string, { comm?: string; command?: string; ppid?: string }>; daemonAfterPid?: string; daemonAfterDead?: boolean; staleMatch?: string; rootCopy?: { label: string; program: string; result?: string }; rootAnswer?: (line: string, argv: string[]) => { rc: number; out: string; err: string } | undefined; printNested?: boolean; deferred?: NonNullable<Parameters<typeof testConfig>[0]>["deferred"] }) {
     const h = fakeHost({ formulas: o.formulas ?? "tailscale", verbose: `tailscale (1.78.0) < ${o.reviewed ?? "1.80.2"}\ngood-a (1.0) < 1.1`, formulaTaps: { tailscale: "homebrew/core", "good-a": "homebrew/core" }, dirs: ["/brew/Cellar", "/brew/Cellar/tailscale/1.78.0", ...(o.linkedDir ? ["/brew/var/homebrew/linked"] : [])], ...(o.daemon === "none" ? { ...(o.files ? { files: o.files } : {}) } : { files: { "/Library/LaunchDaemons/sh.brew.tailscale.plist": "", ...o.files } }), ...(o.upgradeRc ? { upgradeRc: { tailscale: o.upgradeRc } } : {}), ...(o.lsof ? { lsof: o.lsof, ps: o.ps } : {}), ...(o.failWrite ? { failWrite: o.failWrite } : {}), ...(o.failRemove ? { failRemove: o.failRemove } : {}), ...(o.failRead ? { failRead: o.failRead } : {}), ...(o.deps ? { deps: o.deps } : {}), ...(o.installedList ? { answers: { "brew list --formula --full-name": { rc: 0, out: o.installedList } } } : {}), ...(o.casks ? { casks: o.casks, caskTaps: { [o.casks]: "homebrew/cask" } } : {}) });
     const listDir = h.fs.listDir;
     h.fs.listDir = async (d) => (d.startsWith("/state.test/release-checks") || d === "/state.test/tailscale-sweep" || d.startsWith("/state.test/owner") ? [...h.files.keys()].filter((k) => k.startsWith(`${d}/`)).map((k) => k.slice(d.length + 1)) : listDir(d));
@@ -410,7 +412,7 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     const exec: Exec = async (argv, opt) => {
       const line = argv.join(" ");
       // The daemon of the host (real runs ask before anything is installed): running and on the version in use, unless a test says otherwise.
-      if (!upgraded && /^launchctl print system\/(sh\.brew|homebrew\.mxcl|com\.tailscale)/.test(line) && o.daemon !== "none") return o.daemon === "stopped" || (o.stoppedLabel && line.endsWith(o.stoppedLabel)) ? { rc: 113, out: "", err: "not found" } : { rc: 0, out: "\tstate = running\n\tpid = 99\n", err: "" };
+      if (!upgraded && /^launchctl print system\/(sh\.brew|homebrew\.mxcl|com\.tailscale)/.test(line) && o.daemon !== "none") return o.daemon === "stopped" || (o.stoppedLabel && line.endsWith(o.stoppedLabel)) ? { rc: 113, out: "", err: "not found" } : { rc: 0, out: o.printNested ? NESTED_STOPPED : "\tstate = running\n\tpid = 99\n", err: "" };
       if (upgraded && !o.daemonAfterPid && /^launchctl print system\/(sh\.brew|homebrew\.mxcl|com\.tailscale)/.test(line) && o.daemon !== "none") return o.daemon === "stopped" || (o.stoppedLabel && line.endsWith(o.stoppedLabel)) ? { rc: 113, out: "", err: "not found" } : { rc: 0, out: "\tstate = running\n\tpid = 99\n", err: "" };
       // The daemon after the upgrade (a test that follows it past the restart): running on a new pid, with no connection open (idle).
       const rootAnswer = o.rootAnswer?.(line, argv);
@@ -452,6 +454,7 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       if (argv[0] === "/x/busy") {
         calls.push(line);
         if (o.busy === "throw") throw new Error("spawn ENOENT");
+        if (o.busy === "timeout") return { rc: 1, out: "", err: "", timedOut: true };
         // busyAfter: busy once that call has been made (a job that starts while the run goes on); a list: one answer per call.
         const rc = o.busyAfter ? (h.calls.some((l) => l.startsWith(o.busyAfter!)) ? 1 : 0) : Array.isArray(o.busy) ? (o.busy.shift() ?? 0) : (o.busy ?? 0);
         return { rc, out: rc ? "1 job running\n" : "", err: "" };
@@ -654,6 +657,10 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         const tsLines = waiting.split("\n").filter((l) => /^- tailscale.*deleted keg/.test(l));
         expect(tsLines.length).toBeGreaterThan(0);
         for (const l of tsLines) { expect(l).toContain("unload"); expect(l).not.toContain("restart it by hand"); }
+        // The service the waiter has is told to wait for it, not to be restarted by hand (OUP-716).
+        const exLines = waiting.split("\n").filter((l) => /^- example.*deleted keg/.test(l));
+        expect(exLines.length).toBeGreaterThan(0);
+        for (const l of exLines) { expect(l).toContain("example's waiter restarts it at an idle moment"); expect(l).not.toContain("restart it by hand"); }
       });
       test("no open check, but an old job on a keg that is gone (a hand upgrade): reported, never restarted or queued", async () => {
         // Fails on: leftAlonePkgs missing from the stale-keg step (run-steps.ts): the job was kickstarted or queued for the owner waiter.
@@ -1355,6 +1362,12 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     const bad = await run({ host: "host-h", dry: false, formulas: "good-a", files: { "/state.test/release-checks/pending/tailscale.json": "{" } });
     expect(bad.optsOf("brew upgrade").some((o) => o?.env?.HOMEBREW_NO_INSTALL_CLEANUP === "1")).toBe(true);
   });
+  test("a stopped daemon whose nested block says running is not running: the three-label check reads the job's own state line only (OUP-668)", async () => {
+    // Fails on: run-brew.ts daemonNotReady testing the whole print (`/state = running/`): the stopped job read as running and tailscale was upgraded.
+    const r = await run({ host: "host-a", dry: false, printNested: true });
+    expect(r.text).toContain("holding tailscale (tailscale sweep: system/sh.brew.tailscale is not running");
+    expect(r.brew.some((l) => l.startsWith("brew upgrade"))).toBe(false);
+  });
   test("before anything is installed the daemon must be there, running, and on the version in use: otherwise tailscale is held with no record and no effect on the fleet", async () => {
     for (const [daemon, why] of [["none", "no tailscale daemon plist found (sh.brew.tailscale, homebrew.mxcl.tailscale, com.tailscale.tailscaled)"], ["stopped", "system/sh.brew.tailscale is not running"], ["old", "the daemon runs 1.70.0-tabc, not the 1.78.0 in use"]] as const) {
       const r = await run({ host: "host-a", dry: false, daemon });
@@ -1385,7 +1398,7 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     daemonAfterPid: "100", lsof: ["COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\ntailscaled 100 root txt REG 1,4 1 2 /brew/Cellar/tailscale/1.80.2/bin/tailscaled\n"],
     ps: { "100": { comm: "tailscaled", command: "/brew/Cellar/tailscale/1.80.2/bin/tailscaled", ppid: "1" } },
   };
-  test("a busy check that exits 0 lets the turn go on; it is not run when the turn is not this host's, nor in a dry run", async () => {
+  test("a busy check that exits 0 lets the turn go on; it is not run when the turn is not this host's", async () => {
     const go = await run({ host: "host-a", dry: false, busy: 0, ...daemonOnNew });
     // Asked first right before the install (then before each restart of the daemon).
     expect(go.calls[0]).toBe("/x/busy --local");
@@ -1395,8 +1408,50 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     const wait = await run({ host: "host-b", dry: false, busy: 1 });
     expect(wait.calls).toEqual([]);
     expect(wait.text).toContain("holding tailscale (tailscale sweep: waiting for host-a: tailscaleSweepRead not set)");
-    const dry = await run({ host: "host-a", busy: 1 });
-    expect(dry.calls).toEqual([]);
+  });
+  describe("a dry run asks the busy check and says what a live run would do with the answer (OUP-706)", () => {
+    // Fails on: run-brew.ts sweepGate (the dry-run busy ask removed): the dry run listed tailscale as an upgrade that a live run holds.
+    test("busy: held, with the check's own words, and not listed as an upgrade", async () => {
+      const dry = await run({ host: "host-a", busy: 1 });
+      expect(dry.calls).toEqual(["/x/busy --local"]);
+      expect(dry.text).toContain("dry-run: a live run would hold tailscale (tailscale sweep: host-a busy (the busy check exited 1: 1 job running), held; retry next run)");
+      expect(dry.text).not.toContain("dry-run: would upgrade tailscale");
+      expect(dry.brew.some((l) => l.startsWith("brew upgrade"))).toBe(false);
+    });
+    test("a check that fails, cannot run or times out is a hold, said as the live run says it", async () => {
+      const failed = await run({ host: "host-a", busy: 2 });
+      expect(failed.text).toContain("a live run would hold tailscale (tailscale sweep: host-a busy (the busy check exited 2: 1 job running)");
+      const threw = await run({ host: "host-a", busy: "throw" });
+      expect(threw.text).toContain("a live run would hold tailscale (tailscale sweep: host-a busy (the busy check could not run: spawn ENOENT)");
+      const timed = await run({ host: "host-a", busy: "timeout" });
+      expect(timed.text).toContain("a live run would hold tailscale (tailscale sweep: host-a busy (the busy check timed out)");
+      // The live run on the same check holds it with the same reason.
+      const live = await run({ host: "host-a", dry: false, busy: "timeout" });
+      expect(live.text).toContain("holding tailscale (tailscale sweep: host-a busy (the busy check timed out), held; retry next run)");
+    });
+    test("idle: the answer is named and tailscale stays an upgrade; the check is not asked when it is not this host's turn", async () => {
+      const idle = await run({ host: "host-a", busy: 0 });
+      expect(idle.calls).toEqual(["/x/busy --local"]);
+      expect(idle.text).toContain("dry-run: the busy check says host-a is idle; a live run asks it again right before the install");
+      expect(idle.text).toContain("dry-run: would upgrade tailscale");
+      const other = await run({ host: "host-b", busy: 1 });
+      expect(other.calls).toEqual([]);
+    });
+    test("a version held by a release check shows that hold, and the busy check is not asked (OUP-706)", async () => {
+      // Fails on: the dry-run ask placed in sweepGate, before the release-check holds (run-brew.ts): a busy host named "busy" for a version a live run holds as HELD by release check, and the hold went missing from the summary.
+      const hold = JSON.stringify({ formula: "tailscale", version: "1.80.2", from: "1.78.0", at: "2026-10-25 04:00" });
+      const dry = await run({ host: "host-a", busy: 1, files: { "/state.test/release-checks/holds/tailscale.json": hold } });
+      expect(dry.calls).toEqual([]);
+      expect(dry.text).toContain("holding tailscale 1.80.2 (HELD by release check");
+      expect(dry.text).not.toContain("busy");
+      expect(dry.summary.join("\n")).toContain("HELD by release check: tailscale 1.80.2");
+    });
+    test("no busy check set: the dry run asks nothing and says nothing about one", async () => {
+      const none = await run({ host: "host-a" });
+      expect(none.calls).toEqual([]);
+      expect(none.text).not.toContain("busy");
+      expect(none.text).toContain("dry-run: would upgrade tailscale");
+    });
   });
   test("a host that turns busy after the turn was decided (a job started while earlier formulae upgraded) holds tailscale right before its install: nothing upgraded, nothing written", async () => {
     // Failed on the first version of the busy check (asked during candidate filtering, before the queue): the 0 it read before good-a upgraded let tailscale upgrade.

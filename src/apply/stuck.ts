@@ -17,6 +17,15 @@ export interface Tracked {
  */
 export const STUCK_SINCE = String.raw`\((\d{1,9}) runs, since ([^\s()]{1,40})\)`;
 
+/**
+ * What a stuck stale-keg package says of the deferred service that has it, as the tail writes it inside the item's bracket: "(3 runs, since 2026-12-22, redis waits for idle)". One list for the writer (kegs.ts) and
+ * the reader (digest.ts), so a state added here without its digest text fails the typecheck.
+ */
+export const HELD_STATE_WORDS = { waiting: "waits for idle", hold: "on hold", quarantined: "quarantined", failed: "waiter not started" } as const;
+export type HeldState = keyof typeof HELD_STATE_WORDS;
+/** The stale-keg tail's item bracket: STUCK_SINCE with the optional ", <service> <state words>" before the closing bracket. Captures: runs, date, service, words. */
+export const STUCK_TAIL_SINCE = String.raw`\((\d{1,9}) runs, since ([^\s()]{1,40})(?:, ([^\s,()]{1,80}) (${Object.values(HELD_STATE_WORDS).join("|")}))?\)`;
+
 export function trackStuck(state: string, lane: string, pending: string[], o: { today: string; after: number; exclude?: string[] }): Tracked {
   const rows = state.split("\n").filter(Boolean).map((l) => l.split("\t"));
   const kept = rows.filter((r) => r[0] !== lane);

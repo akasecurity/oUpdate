@@ -13,6 +13,7 @@ import { spawn } from "node:child_process";
 import { closeSync, mkdirSync, openSync, statSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { isStopping, type Exec } from "./exec.ts";
+import type { HeldState } from "./stuck.ts";
 
 export interface DeferredService {
   /** As notes name it, e.g. the package. */
@@ -75,23 +76,34 @@ export const HOLDER_TIMEOUT_MS = 30_000;
  * the note. Only a stop (the probe refused or killed by it) starts nothing.
  */
 export async function handoff(env: WaiterEnv, s: DeferredService, keg: string, dryRun: boolean, o: { holderTimeoutMs?: number } = {}): Promise<string> {
-  if (await env.exists(s.quarantineFile)) return `${s.name} quarantined — not restarting (see ${s.quarantineFile})`;
-  if (await env.exists(s.holdFile)) return `${s.name} on hold — not restarting (see ${s.holdFile})`;
-  if (dryRun) return `${s.name} stale — dry-run: would hand ${s.name} to ${basename(s.waiter)}`;
-  if (!(await env.exists(s.waiter))) return `${s.name} stale — FAILED: ${s.waiter} missing, nothing will restart it`;
-  if (isStopping()) return `${s.name} stale — not handed off: oupdate is stopping`;
+  return (await handoffResult(env, s, keg, dryRun, o)).note;
+}
+
+/** The note, and the state the run knows for the stuck tail: waiting (handed to its waiter, or one already running), hold, quarantined, failed (no waiter script, or it did not start). None for a dry run and for "oupdate is stopping". */
+export interface HandoffResult {
+  note: string;
+  state?: HeldState;
+}
+
+/** handoff(), with the state of each outcome set where the outcome is decided (never read back from the note). */
+export async function handoffResult(env: WaiterEnv, s: DeferredService, keg: string, dryRun: boolean, o: { holderTimeoutMs?: number } = {}): Promise<HandoffResult> {
+  if (await env.exists(s.quarantineFile)) return { note: `${s.name} quarantined — not restarting (see ${s.quarantineFile})`, state: "quarantined" };
+  if (await env.exists(s.holdFile)) return { note: `${s.name} on hold — not restarting (see ${s.holdFile})`, state: "hold" };
+  if (dryRun) return { note: `${s.name} stale — dry-run: would hand ${s.name} to ${basename(s.waiter)}` };
+  if (!(await env.exists(s.waiter))) return { note: `${s.name} stale — FAILED: ${s.waiter} missing, nothing will restart it`, state: "failed" };
+  if (isStopping()) return { note: `${s.name} stale — not handed off: oupdate is stopping` };
   const holder = await env.exec(["/bin/bash", s.waiter, "--holder"], { timeoutMs: o.holderTimeoutMs ?? HOLDER_TIMEOUT_MS });
-  if (holder.rc === 0) return `${s.name} stale — waiter already running (pid ${holder.out.trim()})`;
+  if (holder.rc === 0) return { note: `${s.name} stale — waiter already running (pid ${holder.out.trim()})`, state: "waiting" };
   // A stop that began during the probe (it may be why the probe failed): start nothing.
-  if (isStopping()) return `${s.name} stale — not handed off: oupdate is stopping`;
+  if (isStopping()) return { note: `${s.name} stale — not handed off: oupdate is stopping` };
   const probe = holder.timedOut || holder.rc === 124 ? " (holder check timed out)" : "";
   let pid: number;
   try {
     pid = await env.spawnDetached(["/bin/bash", s.waiter, keg], s.restartLog);
   } catch (e) {
-    return `${s.name} stale — FAILED to start the waiter (${e instanceof Error ? e.message : "error"}), nothing will restart it`;
+    return { note: `${s.name} stale — FAILED to start the waiter (${e instanceof Error ? e.message : "error"}), nothing will restart it`, state: "failed" };
   }
-  return `${s.name} stale — restart handed to waiter (pid ${pid})${probe}`;
+  return { note: `${s.name} stale — restart handed to waiter (pid ${pid})${probe}`, state: "waiting" };
 }
 
 /**

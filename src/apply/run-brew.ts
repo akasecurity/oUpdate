@@ -27,6 +27,7 @@ import { loadApprovedTaps, outdatedVersions, tapIn } from "./taps.ts";
 import { reviewedVersion, typeAReview, versionMismatch } from "./typea.ts";
 import type { TypeBRun } from "./typeb.ts";
 import { handoff } from "./waiter.ts";
+import { parsePrint, printedRunning } from "./owner-waiter.ts";
 import { describeOwnerRestarts, formulaPids, ownersNotRunning } from "./run-release.ts";
 import { planKey, type BrewState, type GkOps, type RunCtx, words, uniq, last, named, holdRunningBun, PKG_NAME, DECLARED_DEPS } from "./run-ctx.ts";
 
@@ -469,6 +470,27 @@ export async function brewSection(rt: RunCtx) {
       }
     }
     formulas = keep;
+  }
+
+  // A dry run asks the config's busy check too (it only reads) where a live run does: for a formula the sweep decided on that no release-check hold has stopped (a version held by a release check shows
+  // that hold, never "busy"). It says what a live run would do with the answer: busy, failed and timed out all hold it, as the live attempt does (upgradeFormula, right before the install).
+  if (rt.dryRun && cfg.tailscaleBusyCheck) {
+    const keepAfterBusy: string[] = [];
+    for (const n of formulas) {
+      if (!rt.sweepGated.has(last(n))) {
+        keepAfterBusy.push(n);
+        continue;
+      }
+      const busy = await busyCheck(x, cfg.tailscaleBusyCheck);
+      if (busy) {
+        log.push(`  dry-run: a live run would hold ${last(n)} (tailscale sweep: ${cfg.host} busy (${busy}), held; retry next run)`);
+        holdOf(b, "formula", n, `tailscale sweep: ${cfg.host} busy (${busy})`);
+        continue;
+      }
+      log.push(`  dry-run: the busy check says ${cfg.host} is idle; a live run asks it again right before the install`);
+      keepAfterBusy.push(n);
+    }
+    formulas = keepAfterBusy;
   }
 
   const brewOk = f.rc === 0 && c.rc === 0;
@@ -1210,7 +1232,7 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
         : { go: false, why: "the version to install could not be read" };
     // Before anything is installed: the daemon is there and runs the version in use now. A host whose daemon is missing, stopped or on another version would fail the
     // restart or the verify after the install (a fleet-visible failure, or a check pending for ever): it is held here, with no record and no effect on the fleet.
-    // (A dry run reports the turn only, except on a root-copy host:)
+    // (A dry run reports the turn only, except on a root-copy host, and for the busy check, which a dry run asks after the release-check holds:)
     // A host whose daemon runs from a root-owned copy has its own pre-check, run in a dry run too (it only reads), and holds every upgrade for now (tailscale-root-copy.ts).
     const rootCopy = cfg.tailscaleRootCopy;
     const notReady = !turn.go
@@ -1253,7 +1275,7 @@ async function daemonNotReady(rt: RunCtx, current: string | undefined): Promise<
   if (!targets.length) return `no tailscale daemon plist found (${labels.join(", ")})`;
   for (const target of targets) {
     const printed = await x(["launchctl", "print", target], { soft: true });
-    if (printed.rc !== 0 || !/state = running/.test(printed.out)) return `${target} is not running`;
+    if (printed.rc !== 0 || !printedRunning(printed.out)) return `${target} is not running`;
   }
   const st = await x([TAILSCALE, "status", "--json"], { soft: true });
   if (st.rc !== 0) return `tailscale status exited ${st.rc}, the daemon's version could not be read`;
@@ -1483,7 +1505,7 @@ export async function casksSection(rt: RunCtx) {
           else {
             // Loaded is not running: an on-demand job that is idle has nothing to quit, and a bootout and bootstrap would start it. print names the state.
             // The job's own line, one tab in: a nested block (a coalition, an endpoint) has its own "state =" lines, deeper.
-            const state = pr.out.match(/^\tstate = (.+?)\s*$/m)?.[1];
+            const state = parsePrint(pr.out).state;
             if (state === undefined) unreadWhy = `whether the launchd job ${stopHow.launchd} runs could not be read (launchctl print named no state)`;
             else if (state !== "running") notApp = `the launchd job ${stopHow.launchd} is loaded and ${state}`;
           }

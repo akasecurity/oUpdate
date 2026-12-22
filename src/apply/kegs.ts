@@ -17,6 +17,8 @@
 import { basename, dirname } from "node:path";
 import { groupAlive, helperTimeoutLine, liveHelperFor, isStopping, LOG_ONLY, LSOF_STREAM_BYTES, stillRunningAfterTimeout, type Exec } from "./exec.ts";
 import { kegHolders, lsofIncomplete, type Holder } from "./holders.ts";
+import { HELD_STATE_WORDS, type HeldState } from "./stuck.ts";
+import type { HandoffResult } from "./waiter.ts";
 import { labelIsServiceName, matchCommand, matchOwner, parsePrint, parsePrintCommand, type QueuedOwner, type StaleOwner } from "./owner-waiter.ts";
 import { inTailscaleRack, restartGate } from "./restart-gate.ts";
 
@@ -162,8 +164,8 @@ export interface KegOptions {
   deferred: string[];
   /** The exact launchd labels of a deferred service's job (apply.deferred[].label), by service name: a pid under one is that service's, whatever its name or kegs. */
   deferredLabels?: Readonly<Record<string, readonly string[]>>;
-  /** Hands a deferred service's stale keg over; returns the note for the summary, if any. Called in a dry run too: it must honour dryRun itself. */
-  handoff: (keg: string, service: string) => Promise<string | undefined>;
+  /** Hands a deferred service's stale keg over; returns the note for the summary, if any, with the state of the handoff when it has one (a bare string has none). Called in a dry run too: it must honour dryRun itself. */
+  handoff: (keg: string, service: string) => Promise<string | HandoffResult | undefined>;
   /** A narrow root helper that restarts a daemon by package name, for the packages it allows. */
   restartHelper?: { path: string; packages: string[]; detached?: string[]; timeoutSec?: number };
   /** Labels whose restart belongs to their owner, matched literally; checked before the helper and kickstart. */
@@ -248,7 +250,7 @@ export function runnerJob(command: string, runners: readonly string[]): string |
 /** A root-copy host's old tailscale job on a gone keg: the way out is the job's, never a restart (the digest reads "unload the old job by hand", digest.ts). */
 const ROOT_COPY_ADVICE = "this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand";
 
-/** A pid that may be a deferred service, its label unknown because launchd's lists could not be read: neither restarted nor "to restart by hand" (the digest reads this wording and says to check it once the lists can be read). */
+/** A pid that may be a deferred service, its label unknown because launchd's lists could not be read: neither restarted nor "to restart by hand" (the digest reads this wording and says that launchd's lists were unreadable, so one of its processes may be a deferred service: read the run log for each process before any restart by hand). */
 const UNREAD_LISTS_ADVICE = "launchd's lists unreadable, may be deferred";
 
 /** One category of a package's outcomes, as the STALE KEG note names it. */
@@ -405,6 +407,16 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   const handoffNotes: { pkg?: string; text: string }[] = [];
   const addNote = (text: string, pkg?: string) => void (handoffNotes.some((n) => n.text === text) || handoffNotes.push({ pkg, text }));
   const deferredHanded = new Set<string>();
+  // What each service's handoff said this run, and which services hold each stale package (its own keg, or a dependency keg a service maps): the stuck tail names them.
+  const svcState = new Map<string, HeldState | undefined>();
+  const heldByServices = new Map<string, Set<string>>();
+  const heldBy = (pkg: string, svc: string) => void (heldByServices.get(pkg) ?? heldByServices.set(pkg, new Set()).get(pkg)!).add(svc);
+  /** The service and state to name for a package: the worst of its services (quarantined, hold, failed, waiting); none when no service of it has a state. */
+  const heldState = (pkg: string): { svc: string; state: HeldState } | undefined => {
+    const rank: HeldState[] = ["quarantined", "hold", "failed", "waiting"];
+    const all = [...(heldByServices.get(pkg) ?? [])].flatMap((svc) => (svcState.get(svc) ? [{ svc, state: svcState.get(svc)! }] : []));
+    return all.sort((a, b) => rank.indexOf(a.state) - rank.indexOf(b.state))[0];
+  };
   /** pid+package pairs left alone on purpose (this run, a user process): the re-scan does not count them. */
   const leftAlone = new Set<string>();
   const pair = (pid: string, pkg: string) => `${pid}\t${pkg}`;
@@ -606,9 +618,11 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
       if (deferredHanded.has(dsvc)) log.push("    already handed to the waiter this run");
       else {
         const n = await o.handoff(keg, dsvc);
-        if (n) addNote(n);
+        if (n) addNote(typeof n === "string" ? n : n.note);
         deferredHanded.add(dsvc);
+        svcState.set(dsvc, typeof n === "string" ? undefined : n?.state);
       }
+      heldBy(pkg, dsvc);
       return;
     }
     const target = system ? `system/${label}` : `gui/${env.uid}/${label}`;
@@ -966,9 +980,11 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
       if (deferredHanded.has(svc)) log.push("    already handed to the waiter this run");
       else {
         const n = await o.handoff(h.keg, svc);
-        if (n) addNote(n);
+        if (n) addNote(typeof n === "string" ? n : n.note);
         deferredHanded.add(svc);
+        svcState.set(svc, typeof n === "string" ? undefined : n?.state);
       }
+      heldBy(h.pkg, svc);
       return;
     }
     // Entries have labels but launchd's lists could not be read: a pid that maps any keg of a deferred package may be the service under a label no one could ask for, so it is reported, never restarted.
@@ -1180,7 +1196,13 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   // An owner's handoff for a package the re-scan found gone is done: "restarted onto new keg" says so.
   const kept = handoffNotes.filter((n) => n.pkg === undefined || !resolved.includes(n.pkg)).map((n) => n.text).join("; ");
   if (kept) note = `${note ? `${note}; ` : ""}${kept}`;
-  if (stuck.length) note = `${note} [${stuck.join(" ")} ]`;
+  // Each stuck package a deferred service holds says which service and in what state, inside its bracket: "pkg(3 runs, since D, redis waits for idle)" (the digest translates the words; the run knows, the digest does not guess).
+  const tail = stuck.map((e) => {
+    const p = still.filter((q) => e.startsWith(`${q}(`)).sort((a, b) => b.length - a.length)[0];
+    const held = p === undefined ? undefined : heldState(p);
+    return held ? `${e.slice(0, -1)}, ${held.svc} ${HELD_STATE_WORDS[held.state]})` : e;
+  });
+  if (stuck.length) note = `${note} [${tail.join(" ")} ]`;
   return fin({ note, log, unresolved: unresolvedKegs, reported: reportedKegs, holders: stalePkgs, ...(blind ? { blind } : {}) });
 }
 

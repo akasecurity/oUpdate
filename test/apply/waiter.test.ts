@@ -7,8 +7,8 @@ import { join } from "node:path";
 import { killLive, realExec, resetStopping, type Exec } from "../../src/apply/exec.ts";
 import { staleKegCheck, type KegEnv } from "../../src/apply/kegs.ts";
 import { STATUS_TIMEOUT_MS } from "../../src/apply/tailscale-verify.ts";
-import { matchOwner, parsePrintCommand, ownerOps, ownerWaiterReport, queueOwners, makeFlockLock, realFlock, EWOULDBLOCK, psStartTime, realTakeLock, runOwnerWaiter, TAILSCALE_MAPS_TIMEOUT_MS, type OwnerWaiterEnv, type QueuedOwner } from "../../src/apply/owner-waiter.ts";
-import { handoff, mtimeDayOf, realSpawnDetached, waiterReport, type DeferredService, type WaiterEnv } from "../../src/apply/waiter.ts";
+import { matchOwner, parsePrintCommand, printedRunning, ownerOps, ownerWaiterReport, queueOwners, makeFlockLock, realFlock, EWOULDBLOCK, psStartTime, realTakeLock, runOwnerWaiter, TAILSCALE_MAPS_TIMEOUT_MS, type OwnerWaiterEnv, type QueuedOwner } from "../../src/apply/owner-waiter.ts";
+import { handoff, handoffResult, mtimeDayOf, realSpawnDetached, waiterReport, type DeferredService, type WaiterEnv } from "../../src/apply/waiter.ts";
 import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
 
 const root = mkdtempSync(join(tmpdir(), "oupdate-waiter-"));
@@ -80,6 +80,28 @@ describe("handoff", () => {
     const note = await handoff(env, f.s, "/k", false);
     expect(note).toBe("svc stale — FAILED to start the waiter (spawn refused), nothing will restart it");
     expect(note).toMatch(TROUBLE_RE);
+  });
+  test("handoffResult gives the state of every outcome handoff() decides, and none for a dry run or a stop; handoff() is its note (OUP-716)", async () => {
+    // Fails on: a return place of handoffResult (waiter.ts) without its state: the stuck tail then names no state and the digest says "restart it by hand" for a service its waiter has.
+    const res = async (setup: (f: ReturnType<typeof fixture>) => Promise<{ note: string; state?: string }>) => (await setup(fixture())).state;
+    expect(await res((f) => handoffResult(f.env, f.s, "/k", false))).toBe("waiting");
+    expect(await res(async (f) => { writeFileSync(f.s.holdFile, ""); return handoffResult(f.env, f.s, "/k", false); })).toBe("hold");
+    expect(await res(async (f) => { writeFileSync(f.s.quarantineFile, ""); return handoffResult(f.env, f.s, "/k", false); })).toBe("quarantined");
+    expect(await res(async (f) => { writeFileSync(f.s.quarantineFile, ""); writeFileSync(f.s.holdFile, ""); return handoffResult(f.env, f.s, "/k", false); })).toBe("quarantined");
+    expect(await res((f) => handoffResult(f.env, { ...f.s, waiter: join(f.s.waiter, "missing") }, "/k", false))).toBe("failed");
+    expect(await res((f) => handoffResult({ ...f.env, spawnDetached: async () => { throw new Error("spawn refused"); } }, f.s, "/k", false))).toBe("failed");
+    expect(await res((f) => handoffResult({ ...f.env, exec: async () => ({ rc: 0, out: "7\n", err: "", timedOut: false }) as Awaited<ReturnType<Exec>> }, f.s, "/k", false))).toBe("waiting");
+    expect(await res((f) => handoffResult(f.env, f.s, "/k", true))).toBeUndefined();
+    // A stop: nothing is started, and the state is none.
+    killLive();
+    try {
+      expect(await res((f) => handoffResult(f.env, f.s, "/k", false))).toBeUndefined();
+    } finally {
+      resetStopping();
+    }
+    // handoff() is the note of handoffResult().
+    const f = fixture();
+    expect(await handoff(f.env, f.s, "/k", true)).toBe((await handoffResult(f.env, f.s, "/k", true)).note);
   });
   test("a dry run with a hold still says on hold (the hold is checked first)", async () => {
     const f = fixture();
@@ -951,6 +973,20 @@ describe("owner waiter", () => {
     expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0 })).toBe(0);
     expect(w.outcome()).toEqual(["restarted org.example.svc"]);
     expect(w.calls).toContain("/usr/sbin/lsof -nP -w -a -p 30 -d txt,mem");
+  });
+  test("a record left mid-restart for a job this host now leaves alone (the root-copy setting came after it): dropped with its own words (it had begun: the job may be unloaded), no rollback line, no failure, the queue goes on (OUP-711)", async () => {
+    // Fails on: the restarting phase not asking leaveAlone (owner-waiter.ts): the next waiter printed a command that starts the old daemon and stopped the queue.
+    const left = item({ label: "org.example.old", target: "gui/501/org.example.old" });
+    const w = owEnv({ files: { [`${Q}/inprogress.json`]: JSON.stringify({ phase: "restarting", item: left, path: "/home.test/Library/LaunchAgents/org.example.old.plist" }) } });
+    const other = item({ label: "org.example.z", target: "gui/501/org.example.z" });
+    w.queue(other);
+    const leaveAlone = (q: { label: string }) => (q.label === "org.example.old" ? q.label : undefined);
+    expect(await runOwnerWaiter(w.env, { ...opts, idleMs: 0, leaveAlone })).toBe(0);
+    expect(w.outcome()).toContain("org.example.old restart interrupted before this host moved to a root copy (the waiter stopped mid-restart), not retried: the job may be unloaded, check whether it is loaded");
+    expect(w.outcome().some((l) => l.includes("rollback") || l.startsWith("FAILED"))).toBe(false);
+    expect(w.files.has(`${Q}/failed`)).toBe(false);
+    expect(w.files.has(`${Q}/inprogress.json`)).toBe(false);
+    expect(w.calls.some((c) => c.includes("org.example.z") && c.includes("kickstart"))).toBe(true);
   });
   test("review 4: a waiter that dies mid-restart leaves a record; the next waiter marks it FAILED and never restarts it again", async () => {
     const w = owEnv({ kickThrows: true });
@@ -1839,6 +1875,20 @@ describe("owner waiter", () => {
     expect(await runOwnerWaiter(c.env, opts)).toBe(0);
     expect(c.outcome()).toEqual(["held: org.example.svc not running"]);
     expect(c.calls.some((x) => x.includes("kickstart"))).toBe(false);
+  });
+});
+
+describe("printedRunning (OUP-668)", () => {
+  const nested = "\tendpoints = {\n\t\t\"x\" = {\n\t\t\tstate = running\n\t\t}\n\t}\n";
+  test("the job's own state line only: system and gui shapes run; a nested block's state never counts", () => {
+    // Fails on: printedRunning testing the whole output: a stopped job whose nested block says running read as running.
+    for (const t of ["system/org.example.d", "gui/501/org.example.a"]) {
+      expect(printedRunning(`${t} = {\n\tactive count = 1\n\tstate = running\n\tpid = 20\n}\n`)).toBe(true);
+      expect(printedRunning(`${t} = {\n\tstate = not running\n${nested}}\n`)).toBe(false);
+      expect(printedRunning(`${t} = {\n\tstate = waiting\n${nested}}\n`)).toBe(false);
+      expect(printedRunning(`${t} = {\n${nested}\tstate = running\n}\n`)).toBe(true);
+    }
+    expect(printedRunning("")).toBe(false);
   });
 });
 

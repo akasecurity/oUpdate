@@ -24,7 +24,7 @@ import { bunGlobalSection } from "./bun-global.ts";
 import { npmRegistry } from "../adapters/ecosystem/npm.ts";
 import { ownerDir, queueOwners } from "./owner-waiter.ts";
 import { findCheck, loadPending, ownerPendingOf, pendingText, savePending } from "./release-checks.ts";
-import { handoff } from "./waiter.ts";
+import { handoffResult } from "./waiter.ts";
 import { assembleBrew } from "./run-brew.ts";
 import { PhaseTimeout, last, uniq, type ApplyResult, type RunCtx } from "./run-ctx.ts";
 import { leavesTailscaleAlone } from "./tailscale-root-copy.ts";
@@ -91,8 +91,8 @@ export async function staleKegStep(rt: RunCtx): Promise<void> {
     // Recorded as made: kept if the re-scan after it stops the step.
     handoff: async (keg, name) => {
       const d = cfg.deferred.find((s) => s.name === name);
-      const n = d ? await handoff(waiterEnv, d, keg, dryRun) : `${name} stale — no deferred service of that name, not handed off`;
-      if (n) b.handoffNotes.push(n);
+      const n = d ? await handoffResult(waiterEnv, d, keg, dryRun) : { note: `${name} stale — no deferred service of that name, not handed off` };
+      b.handoffNotes.push(n.note);
       return n;
     },
     restartHelper: cfg.restartHelper,

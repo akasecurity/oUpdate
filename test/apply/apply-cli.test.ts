@@ -852,13 +852,22 @@ describe("realExec: process groups (slice 7 re-review)", () => {
     // pipe end, and run alone this test would count it as one: open it, and the ordinary spawn's, before the count is taken.
     snapshotTree(process.pid);
     await realExec(["/bin/sh", "-c", "exit 0"]);
-    const before = fds();
+    // The ends of earlier tests' calls can still be closing (a count of 9 fell to 7 with nothing of this test's open): take the first count only once it has held for five reads in a row (250 ms), up to 3 s (unsettled after that, the last count is used, and only a rise fails).
+    let before = fds();
+    let held = 0;
+    for (let i = 0; i < 60 && held < 5; i++) {
+      await Bun.sleep(50);
+      const now = fds();
+      held = now === before ? held + 1 : 0;
+      before = now;
+    }
     const r = await realExec(["/bin/sh", "-c", 'trap "" TERM; sleep 30 & wait'], { timeoutMs: 300 });
     expect(r.timedOut).toBe(true);
     // Read again until the count is back, up to 1 s (the cancel is asynchronous; a loaded host takes longer than any fixed sleep), and well inside the
-    // kill grace: the grandchild is only killed at KILL_GRACE_MS, so pipe ends that close then would be the regression, not the fix.
-    await until(() => fds() === before, Math.min(1000, KILL_GRACE_MS / 2));
-    expect(fds()).toBe(before);
+    // kill grace: the grandchild is only killed at KILL_GRACE_MS, so pipe ends that close then would be the regression, not the fix. Only MORE open than before fails: fewer is an
+    // earlier call's end that closed meanwhile.
+    await until(() => fds() <= before, Math.min(1000, KILL_GRACE_MS / 2));
+    expect(fds()).toBeLessThanOrEqual(before);
     await until(() => liveGroups().length === 0, KILL_GRACE_MS + 1500);
   }, 10_000);
 

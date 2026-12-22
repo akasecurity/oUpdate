@@ -7,7 +7,7 @@
 // reviewer's free-text reason), so a fragment that starts no known part is joined back to the part
 // before it when that part can hold one; anything else is shown as unrecognized, never dropped.
 
-import { STUCK_SINCE } from "../apply/stuck.ts";
+import { HELD_STATE_WORDS, STUCK_SINCE, STUCK_TAIL_SINCE, type HeldState } from "../apply/stuck.ts";
 import { stripTerminal } from "../review.ts";
 import { npmParts, OFF_VERSION } from "./npm-line.ts";
 import { readRunBlock } from "./prev-log.ts";
@@ -52,14 +52,27 @@ type StaleAdvice = "unload" | "check" | "restart";
 function itemAdvice(item: string): StaleAdvice[] {
   return ROOT_COPY_MARK.test(item) ? ["unload"] : UNREAD_LISTS_MARK.test(item) ? ["check"] : ["restart"];
 }
-/** The advice marks of one package in the stale-keg note of a whole summary line (the stuck tail names only the package; its note is earlier in the same line). "restart" when the line names no note for it. */
-function staleAdviceOf(line: string, pkg: string): StaleAdvice[] {
+/**
+ * The one advice for a package in the stale-keg note of a whole summary line (the stuck tail names only the package; its note is earlier in the same line). A package in several items (another user's
+ * note and this one) gets the strongest: unload, then check, then restart. A package with no item in the note is restarted by hand unless the tail itself names the deferred service that has it and
+ * what state its waiter is in (kegs.ts writes `>service:state` after the item; the digest only translates it). Undefined: no item in any note.
+ */
+function staleAdviceOf(line: string, pkg: string): StaleAdvice | undefined {
   const found = new Set<StaleAdvice>();
   for (const note of line.matchAll(/STALE KEG: ([^;]+?) still running from a deleted keg/g)) {
     for (const item of topLevelWords(note[1]!)) if (item.slice(0, item.includes("(") ? item.indexOf("(") : undefined) === pkg) for (const a of itemAdvice(item)) found.add(a);
   }
-  return found.size ? [...found] : ["restart"];
+  for (const a of ["unload", "check", "restart"] as const) if (found.has(a)) return a;
+  return undefined;
 }
+/** What the tail says of the service that has a stuck package, by the state kegs.ts wrote (a Record over the shared state list: a state added there without its text here fails the typecheck). */
+const HELD_ADVICE: Record<HeldState, (svc: string) => string> = {
+  waiting: (svc) => `${svc}'s waiter restarts it at an idle moment: wait; if it stays, read ${svc}'s restart log`,
+  hold: (svc) => `${svc} is on hold: lift the hold when you want it restarted`,
+  quarantined: (svc) => `${svc} is quarantined: review it first, don't restart it by hand`,
+  failed: (svc) => `${svc}'s waiter did not start: read the run log`,
+};
+const heldStateOf = (words: string): HeldState | undefined => (Object.keys(HELD_STATE_WORDS) as HeldState[]).find((k) => HELD_STATE_WORDS[k] === words);
 /** Said for an item with the unread-lists mark, in the note and in the stuck tail alike. */
 const CHECK_ADVICE = "launchd's lists were unreadable, so one of its processes may be a deferred service: read the run log for each process before any restart by hand";
 const STUCK_ADVICE: Record<StaleAdvice, string> = {
@@ -337,6 +350,7 @@ const PARTS: Part[] = [
   { re: /^LINKAGE CHECK FAILED: /, on: (m, o) => void o.waiting.push(`${one(m.input!)}; read the run log`) },
   { re: /^STALE-KEG CHECK FAILED: /, on: (m, o) => void o.waiting.push(`${one(m.input!)}; read the run log`) },
   { re: /^owner restart (?:waiter )?FAILED\b/, on: (m, o) => void o.waiting.push(one(m.input!)) },
+  { re: /^owner restart waiter: .*restart interrupted before this host moved to a root copy/, on: (m, o) => void o.waiting.push(one(m.input!)) },
   { re: /^owner restart (?:waiter:|waiter started|waiter starts after|waiter deferred|for the release check:)/, on: (m, o) => void o.notes.push(one(m.input!)) },
   { re: /^\S+ waiter: /, open: true, on: (m, o) => void (/FAILED/.test(m.input!) ? o.waiting : o.notes).push(one(m.input!)) },
   { re: /^(?:LINKAGE FAILED|UNLINKED KEG): /, open: /^fix: /, on: (m, o) => void o.waiting.push(one(m.input!)) },
@@ -372,6 +386,7 @@ const PARTS: Part[] = [
 // src/apply/run-release.ts and release-checks.ts notes, joined by ", " though a note can carry ", "
 // itself: a piece starts a new note only when it reads as one and does not follow a "(held)".
 const RC_START = /^\S+(?::| \S+ (?:PASS|FAIL|check |not checked)| (?:upgrade changed|not checked|not upgraded|upgraded unchecked|waits for|release check error))/;
+const HOLD_END = "(later hosts wait, see docs/tailscale-upgrades.md)";
 const RC_BAD = /\bFAIL|failed|could not run|unreadable|\berror\b/;
 function rcNotes(text: string): string[] {
   const pieces: string[] = [];
@@ -390,7 +405,8 @@ function rcNotes(text: string): string[] {
   const notes: string[] = [];
   for (const p of pieces) {
     const prev = notes.at(-1);
-    if (prev !== undefined && (prev.endsWith("(held)") || !RC_START.test(p))) notes[notes.length - 1] = `${prev}, ${p}`;
+    // The hold of this host's turn ends at its own closing words: what follows is a note of its own (run-brew.ts), however it begins.
+    if (prev !== undefined && (prev.endsWith("(held)") || (!RC_START.test(p) && !prev.endsWith(HOLD_END)))) notes[notes.length - 1] = `${prev}, ${p}`;
     else notes.push(p);
   }
   return notes;
@@ -400,8 +416,9 @@ const UNRECOGNIZED: Part = { re: /^/, on: (m, o) => void o.waiting.push(`unrecog
 // The bun globals lane writes the npm lane's parts (npmSection with a bun backend).
 const partFor = (frag: string, lane: string) => PARTS.find((p) => (!p.lane || p.lane === (lane === "bun" ? "npm" : lane)) && p.re.test(frag));
 
-const STUCK_ITEM = new RegExp(`([^\\s(\\]]+)${STUCK_SINCE} `, "g");
-const STUCK_TAIL = new RegExp(`^(?:(.*?) )?\\[((?:[^\\s(\\]]+${STUCK_SINCE} )+)\\]$`);
+// An item's bracket may end with ", <service> <state words>" (kegs.ts: the deferred service that has the package, and what its waiter is doing); the stale-keg tail has its own pattern, STUCK_SINCE serves the brew items too.
+const STUCK_ITEM = new RegExp(`([^\\s(\\]]+)${STUCK_TAIL_SINCE} `, "g");
+const STUCK_TAIL = new RegExp(`^(?:(.*?) )?\\[((?:[^\\s(\\]]+${STUCK_TAIL_SINCE} )+)\\]$`);
 
 /** One summary line's parts: split on the writers' "; ", joined back where a part carries "; " itself. */
 function readLine(text: string, lane: string, o: Out) {
@@ -414,7 +431,12 @@ function readLine(text: string, lane: string, o: Out) {
     if (st) {
       for (const s of st[2]!.matchAll(STUCK_ITEM)) {
         // The advice is read from the whole line, by the helper the note uses: the tail closes the line, after every "; " part, and the package's own item is not in the tail.
-        o.waiting.push(`${one(s[1]!)}: still on a deleted keg for ${s[2]} runs since ${one(s[3]!)}; ${staleAdviceOf(text, s[1]!).map((a) => STUCK_ADVICE[a]).join(" and ")}`);
+        const adv = staleAdviceOf(text, s[1]!);
+        const state = s[5] !== undefined ? heldStateOf(s[5]) : undefined;
+        const held = s[4] !== undefined && state !== undefined ? HELD_ADVICE[state](one(s[4])) : undefined;
+        // A service that has it AND another process of it that needs a person: one sentence, never both advices side by side.
+        const says = held === undefined ? STUCK_ADVICE[adv ?? "restart"] : adv === "restart" ? `${held}; another process also holds it: read the run log for each process before any restart by hand` : adv === undefined ? held : STUCK_ADVICE[adv];
+        o.waiting.push(`${one(s[1]!)}: still on a deleted keg for ${s[2]} runs since ${one(s[3]!)}; ${says}`);
       }
       frag = (st[1] ?? "").trim();
     }

@@ -2,10 +2,11 @@
 // resolution and restart paths had no source tests; the "restart" block below is new.
 import { describe, expect, test } from "bun:test";
 import { killLive, LOG_ONLY, LSOF_STREAM_BYTES, realExec, resetStopping, type Exec } from "../../src/apply/exec.ts";
-import { trackStuck } from "../../src/apply/stuck.ts";
+import { HELD_STATE_WORDS, trackStuck, type HeldState } from "../../src/apply/stuck.ts";
+import { renderDigest } from "../../src/host/digest.ts";
 import { caskRunning, kegHolders, linkageCheck, lsofMaps, relinkUpgraded, staleKegCheck, type KegEnv, type KegOptions } from "../../src/apply/kegs.ts";
 import type { QueuedOwner } from "../../src/apply/owner-waiter.ts";
-import { handoff as realHandoff, type DeferredService, type WaiterEnv } from "../../src/apply/waiter.ts";
+import { handoff as realHandoff, handoffResult, type DeferredService, type WaiterEnv } from "../../src/apply/waiter.ts";
 
 const CELLAR = "/brew/Cellar";
 // A status reader's trouble words: a note that must alarm has to contain one of them.
@@ -785,10 +786,13 @@ describe("staleKegCheck: the label from launchd, by pid", () => {
         lsof: [lsofLine("20", `${CELLAR}/example-server/1.0_old/bin/example-server`)], dirs: [`${CELLAR}/example-server/1.1`],
         rc: { [PRINT]: 1, [GUI]: 1 }, plists: { "/Library/LaunchDaemons": ["homebrew.mxcl.example-server.plist"] }, ps: { "20": { comm: "python", command: "python server.py", ppid: "1" } },
       };
-      const r = await run(f, { deferred: ["example"], deferredLabels: { example: ["homebrew.mxcl.example-server"] }, handoff: async (_keg, name) => (names.push(name), "handed") });
+      let st = "";
+      const r = await run(f, { deferred: ["example"], deferredLabels: { example: ["homebrew.mxcl.example-server"] }, handoff: async (_keg, name) => (names.push(name), { note: `${name} stale — restart handed to waiter (pid 5)`, state: "waiting" as const }), trackStuck: (s) => { const t = trackStuck(st, "stale-keg", s, { today: "2026-12-22", after: 1 }); st = t.state; return t.stuck; } });
       expect(kicks(r.calls)).toEqual([]);
       expect(names).toEqual(["example"]);
       expect(r.v.log.join("\n")).toContain("is the job of deferred service example");
+      // This route names the service in the stuck tail too (OUP-716).
+      expect(r.v.note).toContain(`example-server(1 runs, since 2026-12-22, example ${HELD_STATE_WORDS.waiting}) ]`);
     });
     test("the library's stale keg is met first: handed over once, never kickstarted", async () => {
       const r = await run(scene([[LIB, "20"], [SVC, "20"]]));
@@ -809,6 +813,51 @@ describe("staleKegCheck: the label from launchd, by pid", () => {
         expect(kicks(r.calls)).toEqual([]);
         expect(spawned).toEqual([]);
         expect(r.v.log.join("\n") + r.v.note).toMatch(/redis (on hold|quarantined) — not restarting/);
+      }
+    });
+    test("the stuck tail names the service that has each stuck package and its waiter's state, for the service itself and for a library it holds, and the digest turns each into its advice (OUP-716)", async () => {
+      // Fails on: kegs.ts not writing the held state into the tail, or the digest guessing it from names: the stuck line told a held, quarantined or waiting service to be restarted by hand.
+      const svc: DeferredService = { name: "redis", waiter: "/opt/w.test/waiter", holdFile: "/opt/w.test/hold", quarantineFile: "/opt/w.test/quarantine", outcomeFile: "/opt/w.test/outcome", restartLog: "/opt/w.test/log" };
+      const states: { name: string; env: Partial<{ present: string[]; holder: number; spawnFails: boolean }>; state: HeldState; says: string }[] = [
+        { name: "handed to a new waiter", env: {}, state: "waiting", says: "redis's waiter restarts it at an idle moment: wait; if it stays, read redis's restart log" },
+        { name: "waiter already running", env: { holder: 0 }, state: "waiting", says: "redis's waiter restarts it at an idle moment: wait; if it stays, read redis's restart log" },
+        { name: "on hold", env: { present: ["/opt/w.test/hold"] }, state: "hold", says: "redis is on hold: lift the hold when you want it restarted" },
+        { name: "quarantined", env: { present: ["/opt/w.test/quarantine"] }, state: "quarantined", says: "redis is quarantined: review it first, don't restart it by hand" },
+        { name: "waiter script missing", env: { present: [] }, state: "failed", says: "redis's waiter did not start: read the run log" },
+        { name: "waiter failed to start", env: { spawnFails: true }, state: "failed", says: "redis's waiter did not start: read the run log" },
+      ];
+      for (const st of states) {
+        for (const shape of ["service itself", "library it holds"]) {
+          const wenv = { exists: async (p: string) => (st.env.present ?? [svc.waiter]).includes(p), exec: async () => ({ rc: st.env.holder ?? 1, out: "7", err: "" }), spawnDetached: async () => { if (st.env.spawnFails) throw new Error("boom"); return 1; } } as unknown as WaiterEnv;
+          let state = "";
+          const rows: [string, string][] = shape === "service itself" ? [[SVC, "20"]] : [[LIB, "20"], [CURRENT, "20"]];
+          const again = rows.map(([path, pid]) => lsofLine(pid, path)).join("\n");
+          const r = await run(scene(rows, "sh.brew.redis", { lsof: [again, again] }), { handoff: async (keg) => handoffResult(wenv, svc, keg, false), trackStuck: (s) => { const t = trackStuck(state, "stale-keg", s, { today: "2026-12-22", after: 1 }); state = t.state; return t.stuck; } });
+          const pkg = shape === "service itself" ? "redis" : "aaa-lib";
+          const tail = r.v.note.slice(r.v.note.indexOf("["));
+          expect(tail, `${st.name} / ${shape}`).toBe(`[${pkg}(1 runs, since 2026-12-22, redis ${HELD_STATE_WORDS[st.state]}) ]`);
+          const line = renderDigest({ host: "studio", date: "2026-12-22", log: `=== studio summary ===\n  brew: nothing to update; ${r.v.note}\n` });
+          expect(line, `${st.name} / ${shape}`).toContain(`- ${pkg}: still on a deleted keg for 1 runs since 2026-12-22; ${st.says}`);
+          expect(line, `${st.name} / ${shape}`).not.toContain("since 2026-12-22; restart it by hand");
+        }
+      }
+      // A handoff note with no state (a dry run says "would hand"): no suffix, the tail reads as before.
+      let s2 = "";
+      const dry = await run(scene([[SVC, "20"]], "sh.brew.redis", { lsof: [lsofLine("20", SVC), lsofLine("20", SVC)] }), { handoff: async () => ({ note: "redis stale — not handed off: oupdate is stopping" }), trackStuck: (s) => { const t = trackStuck(s2, "stale-keg", s, { today: "2026-12-22", after: 1 }); s2 = t.state; return t.stuck; } });
+      expect(dry.v.note).toContain("[redis(1 runs, since 2026-12-22) ]");
+    });
+    test("a library held by two services names the worst state of them (quarantined, hold, failed, waiting) in the tail (OUP-716)", async () => {
+      // Fails on: heldState (kegs.ts) taking the first service or the best state: the line said "wait" for a library whose other service is on hold or quarantined.
+      for (const [other, want] of [["quarantined", `valkey ${HELD_STATE_WORDS.quarantined}`], ["hold", `valkey ${HELD_STATE_WORDS.hold}`], ["failed", `valkey ${HELD_STATE_WORDS.failed}`], ["waiting", `redis ${HELD_STATE_WORDS.waiting}`]] as const) {
+        const f = scene([[LIB, "20"], [LIB, "21"]], "sh.brew.redis", { ps: { "20": { comm: "node", command: "node a.js", ppid: "1" }, "21": { comm: "node", command: "node b.js", ppid: "1" } } });
+        f.out = { [PRINT]: print(["20", "sh.brew.redis"], ["21", "sh.brew.valkey"]) };
+        f.plistPid = null;
+        const again = `${lsofLine("20", LIB)}\n${lsofLine("21", LIB)}`;
+        f.lsof = [again, again];
+        let st = "";
+        const say = (svc: string) => ({ note: `${svc} handoff`, state: svc === "valkey" && other !== "waiting" ? other : ("waiting" as const) });
+        const r = await run(f, { deferred: ["redis", "valkey"], handoff: async (_keg, svc) => say(svc), trackStuck: (s) => { const t = trackStuck(st, "stale-keg", s, { today: "2026-12-22", after: 1 }); st = t.state; return t.stuck; } });
+        expect(r.v.note, other).toContain(`aaa-lib(1 runs, since 2026-12-22, ${want}) ]`);
       }
     });
     test("a pid of another job that maps the same stale library is still restarted; the deferred one is handed over once", async () => {

@@ -412,6 +412,12 @@ export function parsePrint(out: string): { pid?: string; state?: string; path?: 
   return r;
 }
 
+/**
+ * Whether `launchctl print` says the job itself is running: its own "state = running" line, one tab in. A test of the whole output would take a nested block's state line (a coalition,
+ * an endpoint, a spawned process) for the job's, and read a stopped job as running. Every reader of a print's state uses this or parsePrint.
+ */
+export const printedRunning = (out: string): boolean => parsePrint(out).state === "running";
+
 /** The program and the arguments `launchctl print` shows for a job (what launchd runs, not a guess from the label). */
 export function parsePrintCommand(out: string): string[] {
   const r: string[] = [];
@@ -941,6 +947,10 @@ async function workQueue(env: OwnerWaiterEnv, o: OwnerWaiterOptions): Promise<nu
         return 1;
       }
       await outcome("FAILED: unreadable in-progress record of a stopped owner restart waiter");
+    } else if (p.phase === "restarting" && o.leaveAlone?.(p.item) !== undefined) {
+      // A restart of a job this host now leaves alone (the root-copy setting came after it): never retried and no rollback command, but it had BEGUN (the record is written right before the command runs): said so, with the
+      // way to look, and the digest files it under "Waiting on you". The queue goes on. (An entry that never began is dropped as "not tried" where the queue is read.)
+      await outcome(`${shown(p.item.label)} restart interrupted before this host moved to a root copy (the waiter stopped mid-restart), not retried: the job may be unloaded, check whether it is loaded`);
     } else if (p.phase === "restarting") {
       // The restart may have half happened: never retried, the operator decides. As any failure, it
       // stops the queue for this run; the rest stay queued for a later run.
