@@ -33,6 +33,9 @@ ENVDANGER = /\A(RUBY|ENV\z|SHELLOPTS|LD_|DYLD_)/
 READ_RECV = %w[File IO Kernel URI].freeze
 RECV_NAMES = (READ_RECV + %w[Open3]).freeze
 OWN_FILE = %w[path specified_path formula_files formula_dir const_source_location full_message].freeze
+# Calls that hand back the class they are sent to (or a class reached through it): the result is a receiver the call sites do not see by name.
+SELF_RET = %w[itself dup clone then yield_self tap freeze extend include prepend singleton_class ancestors superclass subclasses included_modules].freeze
+SHELLMETA = /[;&|<>$\x60(){}\n*?~!]/
 const_tok = lambda do |r|
   r = r[1] if r.is_a?(Array) && r[0] == :top_const_ref
   r = r[1] if r.is_a?(Array) && r[0] == :var_ref
@@ -101,13 +104,37 @@ lit_text = lambda do |n|
   end
   memo[n.object_id] = t
 end
-unesc = lambda do |t|
-  t.gsub(/\\x(\h{1,2})/) { $1.hex.chr(Encoding::UTF_8) }.gsub(/\\u\{(\h+)\}|\\u(\h{4})/) { ($1 || $2).hex.chr(Encoding::UTF_8) }.gsub(/\\([0-7]{1,3})/) { $1.oct.chr(Encoding::UTF_8) }
+ESCAPES = { "n" => "\n", "t" => "\t", "s" => " ", "r" => "\r", "e" => "\e", "a" => "\a", "b" => "\b", "f" => "\f", "v" => "\v" }.freeze
+# What follows \c, \C- and \M-: an escape of its own (decoded first, then the control or meta bit) or one character.
+INNER = '(?:\\\\(?:[CM]-|c)){0,2}(?:\\\\(?:x\h{1,2}|u\h{4}|u\{[\h ]*\}|[0-7]{1,3}|[\s\S])|[\s\S])'
+# What Ruby makes of a double-quoted (or backtick) string's escapes, in one left-to-right pass: an escaped backslash stays one backslash, and an escape that builds a backslash,
+# a newline or a space is what the shell then reads.
+ESC_RE = /\\(?:x(\h{1,2})|u(\h{4})|u\{([\h ]*)\}|([0-7]{1,3})|(\r?\n)|C-(#{INNER})|c(#{INNER})|M-(#{INNER})|([\s\S]))/
+rb_esc = lambda do |t|
+  t.gsub(ESC_RE) do
+    m = $~
+    if m[1] then (m[1].hex.chr(Encoding::UTF_8) rescue "?")
+    elsif m[2] then (m[2].hex.chr(Encoding::UTF_8) rescue "?")
+    elsif m[3] then m[3].split.map { |h| (h.hex.chr(Encoding::UTF_8) rescue "?") }.join
+    elsif m[4] then ((m[4].oct & 255).chr(Encoding::UTF_8) rescue "?")
+    elsif m[5] then ""
+    elsif m[6] || m[7] then ((rb_esc.(m[6] || m[7]).ord & 0x9f).chr rescue "?")
+    elsif m[8] then rb_esc.(m[8])
+    else ESCAPES.fetch(m[9], m[9])
+    end
+  end
 end
-# What a shell reads of a string: line continuations, quotes, backslashes, empty substitutions and braces of a plain name are gone.
-shell_text = lambda do |t|
-  unesc.(t.gsub(/\\\r?\n/, "")).gsub(/\$\{\w*\}/, "").gsub("$()", "").delete("\"'\\\\\x60")
+# What a shell reads of a string's value: a line continuation (a backslash that is not itself escaped, then a newline), then quotes, backslashes,
+# empty substitutions and braces of a plain name are gone.
+shell_drop = lambda { |v| v.gsub(/\$\{\w*\}/, "").gsub("$()", "").delete("\"'\\\\\x60") }
+shell_read = lambda { |v| shell_drop.(v.gsub(/\\(\r?\n|[\s\S])/) { $1.end_with?("\n") ? "" : $& }) }
+# The text as written, with its \xHH, \NNN and \uHHHH read and its backslashes then dropped, and no line continuation after the read: a newline such an escape makes is the decoder's own. A string the shell hands on to a decoder of its own (printf, echo, $'...') is read
+# after the quotes with the backslash in front of its escape still there, so this reading holds r\\x75by whatever quote the formula put it in; the parse does not keep which.
+late_esc = lambda do |t|
+  t.gsub(/\\\r?\n/, "").gsub(/\\x(\h{1,2})/) { $1.hex.chr(Encoding::UTF_8) }.gsub(/\\u\{(\h+)\}|\\u(\h{4})/) { ($1 || $2).hex.chr(Encoding::UTF_8) }.gsub(/\\([0-7]{1,3})/) { $1.oct.chr(Encoding::UTF_8) }
 end
+# A decode that raises (a code point past the last one) is a hold: the reading is read unrescued, as it was before this one.
+shell_ruby = lambda { |t| RUBYWORD.match?(shell_read.(rb_esc.(t))) || (RUBYWORD.match?(shell_drop.(late_esc.(t))) rescue true) }
 repo_text = lambda do |t|
   t = t.gsub(/\\x(\h{1,2})/) { $1.hex.chr }.gsub(/\\u\{(\h+)\}|\\u(\h{4})/) { ($1 || $2).hex.chr(Encoding::UTF_8) }.gsub(/\\([0-7]{1,3})/) { $1.oct.chr }
   t = t.delete("\"'\\\\\x60").gsub("$()", "").gsub(/\s+/, " ")
@@ -169,7 +196,7 @@ site = lambda do |name, recv, args, is_blocked, line|
         v = lit_text.(e)
         next unless v
         if RUBYWORD.match?(v) then hold.("ruby-argv", line)
-        elsif RUBYWORD.match?(shell_text.(v)) then hold.("shell-quote", line)
+        elsif shell_ruby.(v) then hold.("shell-quote", line)
         end
       end
     end
@@ -177,9 +204,9 @@ site = lambda do |name, recv, args, is_blocked, line|
     first = first[1][0] if first.is_a?(Array) && first[0] == :array && first[1].is_a?(Array) && first[1].size > 0
     unless argv.empty?
       hold.("system-computed", line) unless plain_str.(first) || keg_ok.(first)
-      hold.("shell-string", line) if argv.size == 1 && (v = plain_str.(first)) && v.match?(/[;&|<>$\x60(){}\n*?~!]/)
+      hold.("shell-string", line) if argv.size == 1 && (v = plain_str.(first)) && SHELLMETA.match?(v)
       # A keg path with text after it is one shell string too: the interpolation is no metacharacter, the text around it is.
-      hold.("keg-shell", line) if argv.size == 1 && first.is_a?(Array) && first[0] == :string_literal && plain_str.(first).nil? && keg_ok.(first) && (v = lit_text.(first)) && v.match?(/[;&|<>$\x60(){}\n*?~!]/)
+      hold.("keg-shell", line) if argv.size == 1 && first.is_a?(Array) && first[0] == :string_literal && plain_str.(first).nil? && keg_ok.(first) && (v = lit_text.(first)) && SHELLMETA.match?(v)
     end
   elsif LOADERS.include?(name)
     p = name == "autoload" ? list[1] : list[0]
@@ -217,10 +244,16 @@ site = lambda do |name, recv, args, is_blocked, line|
   end
 end
 strs = []
+scoped = {}
 stack = [tree]
 until stack.empty?
   n = stack.pop
   next unless n.is_a?(Array)
+  if (n[0] == :call || n[0] == :command_call) && n[1].is_a?(Array)
+    scoped[n[1].object_id] = true unless SELF_RET.include?(name_of.(n[3]))
+  elsif n[0] == :const_path_ref && n[1].is_a?(Array)
+    scoped[n[1].object_id] = true
+  end
   case n[0]
   when :super
     list, blk = arg_list.(n[1])
@@ -228,10 +261,9 @@ until stack.empty?
   when :var_ref, :top_const_ref
     # The formula's own text after __END__ (patch :DATA names a symbol, which is no read).
     hold.("own-file", 0) if const_of.(n) == "DATA"
-  when :assign, :opassign
-    # A file, process or URL class kept in a variable is a receiver the call sites above do not see by name.
-    rhs = n[0] == :assign ? n[2] : n[3]
-    hold.("receiver-local", 0) if (c = const_of.(rhs)) && RECV_NAMES.include?(c)
+    # A file, process or URL class used as a value (kept in a variable, a list, a hash, handed on or returned by a call) is a receiver the call sites above do not see by name.
+    # Only the receiver of a call and the scope of a :: name are the class itself.
+    hold.("receiver-local", line_of.(const_tok.(n))) if (c = const_of.(n)) && RECV_NAMES.include?(c) && !scoped[n.object_id]
   when :alias
     n[1..2].each do |o|
       v = o.is_a?(Array) && o[0] == :symbol_literal && o[1].is_a?(Array) && o[1][0].is_a?(Symbol) && o[1][0] != :symbol ? o[1][1] : plain_sym.(o)
@@ -282,23 +314,29 @@ strs.reverse_each do |n|
   hold.("brew-repository", 0) if t && t.bytesize > 4 && repo_text.(t)
   next unless n[0] == :xstring_literal
   if t && RUBYWORD.match?(t) then hold.("ruby-command", 0)
-  elsif t && RUBYWORD.match?(shell_text.(t)) then hold.("shell-quote", 0)
+  elsif t && shell_ruby.(t) then hold.("shell-quote", 0)
   end
   # The first word of a command string is plain text or a keg path.
   if n[1].is_a?(Array)
     started = false
+    first_keg = false
     n[1].each do |p|
       if p.is_a?(Array) && p[0] == :@tstring_content
         s = started ? p[1] : p[1].lstrip
         next if s.empty?
         started = true
-        break if s.match?(/\s/)
+        # White space written as itself ends the first word; one after a backslash is escaped (to Ruby, or to the shell when the backslash is a doubled one).
+        # White space an escape builds (\x20, \t, \n) does not end it here: the word after it is held, as it is whatever the escapes then build (a quote, a comment, a newline, a reserved word).
+        break if s.match?(/(?<!\\)\s/)
       else
         keg = p.is_a?(Array) && p[0] == :string_embexpr && p[1].is_a?(Array) && p[1].size == 1 && p[1][0].is_a?(Array) && p[1][0][0] == :vcall && p[1][0][1].is_a?(Array) && KEGS.include?(p[1][0][1][1])
         (hold.("xstring-word", 0); break) unless keg
+        first_keg = true unless started
         started = true
       end
     end
+    # A keg path with text after it is one shell string too: the text around the interpolation is the shell's, and only the first word was read.
+    hold.("keg-shell", 0) if first_keg && t && [t, rb_esc.(t)].any? { |x| SHELLMETA.match?(x.rstrip) }
   end
 end
 puts out
