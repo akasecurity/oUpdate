@@ -3,7 +3,7 @@
 // the pinned daemon is never touched.
 
 import { parsePrintCommand } from "./owner-waiter.ts";
-import { TAILSCALE_LABELS, inTailscaleRack } from "./restart-gate.ts";
+import { TAILSCALE_LABELS, inTailscaleRack, plistTarget } from "./restart-gate.ts";
 import { baseVersion } from "./tailscale-sweep.ts";
 
 export interface PinnedDaemonEnv {
@@ -48,10 +48,8 @@ export async function pinnedDaemonNote(env: PinnedDaemonEnv, o: { brew: string; 
   // The Cellar may itself be a link: both sides are compared resolved.
   const root = await resolve(cellar);
   for (const label of TAILSCALE_LABELS) {
-    let target: string;
-    if (await env.exists(`/Library/LaunchDaemons/${label}.plist`)) target = `system/${label}`;
-    else if (await env.exists(`${env.home}/Library/LaunchAgents/${label}.plist`)) target = `gui/${env.uid}/${label}`;
-    else continue;
+    const target = await plistTarget(env, label);
+    if (!target) continue;
     const printed = await env.ask(["launchctl", "print", target]);
     if (printed.rc !== 0) continue;
     const program = parsePrintCommand(printed.out)[0];

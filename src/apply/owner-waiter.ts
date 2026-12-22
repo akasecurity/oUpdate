@@ -870,7 +870,7 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     return { kind: "failed", line: `FAILED: ${shown(q.label)} ${restartFailed ? "restart failed" : "not healthy after restart"} (${why}) — ${rollback(q, plist)}` };
   };
   /**
-   * A job another step restarted this run (the restart step's kickstart onto the upgraded keg): not restarted again, but held to the same check as after
+   * A job another step restarted this run (the restart step's or the stale-keg step's restart onto the upgraded keg): not restarted again, but held to the same check as after
    * the waiter's own restart (health: a pid other than the job's queued one, running, the health URL, no keg but `expect` mapped). Not healthy is a
    * failed job, marked failed, as after its own restart.
    */

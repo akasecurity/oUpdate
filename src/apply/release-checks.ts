@@ -292,6 +292,11 @@ export interface ReleaseEnv {
   notify(text: string): Promise<void>;
   log: string[];
   stamp: string;
+  /**
+   * Called when a rollback is about to change, or has changed, a keg of `formula` (before its uninstall, and for a rollback a stopped run began, at its start): every restart recorded
+   * earlier in the run is out of date then (a service that mapped the rejected keg is restarted again by the next check, not trusted).
+   */
+  kegsChanged?(formula: string): void;
 }
 
 /**
@@ -506,6 +511,8 @@ export async function rollback(env: ReleaseEnv, p: PendingCheck, save: () => Pro
   if (newer.length) return refuse(`${newer.join(", ")} in ${p.rack} is newer than ${p.from} (or not told apart from it), so brew link would pick it`);
   if (resumed) {
     if (p.trusted === undefined) return { ok: false, why: `${p.to} was removed by a stopped run before its trust state was recorded — trust and link by hand`, removed: true };
+    // The link below changes the kegs again after the restarts this run recorded.
+    env.kegsChanged?.(p.formula);
   } else {
     // The tailscale check (or any record with an authorized version) uninstalls only the keg the opt link itself names: what brew's fallback links (linked_keg, the one keg installed) name
     // while the link is bad is not known to be the installed one, whatever the record says. A link that could not be read is not a refusal: nothing is uninstalled and a later run asks again.
@@ -521,6 +528,9 @@ export async function rollback(env: ReleaseEnv, p: PendingCheck, save: () => Pro
       p.trusted = trusted;
       await save();
     }
+    // The restarts recorded so far this run are void from here, whether the uninstall, the relink or the restored restart then succeeds or not: called before the uninstall is tried,
+    // so an uninstall that fails half-way is covered too. Not called by a refusal above: nothing was changed then.
+    env.kegsChanged?.(p.formula);
     if (!(await step([env.brew, "uninstall", v.full]))) return { ok: false, why: `brew uninstall ${v.full} failed`, removed: false };
   }
   // A keg-only formula: link --force writes the opt link, unlink takes the prefix links away again.

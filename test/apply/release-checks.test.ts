@@ -4,7 +4,7 @@ import { describe, expect, test } from "bun:test";
 import type { ReleaseCheck } from "../../src/apply/config.ts";
 import { realExec, type Exec } from "../../src/apply/exec.ts";
 import { join } from "node:path";
-import { asUser, holdPath, resume, runCheck, runHook, type KegProcs, type PendingCheck, type ReleaseEnv } from "../../src/apply/release-checks.ts";
+import { asUser, holdPath, resume, rollback, runCheck, runHook, type KegProcs, type PendingCheck, type ReleaseEnv } from "../../src/apply/release-checks.ts";
 
 /** resume from an upgraded record whose owner was restarted, with every step saved in memory; `st.after` mirrors the record's. */
 async function decide(e: ReleaseEnv, rc: ReleaseCheck, p: PendingCheck & { to: string }, restart: (keg: string) => Promise<{ ok: boolean; note: string }>, st: { after?: "run" | "skip" }) {
@@ -199,6 +199,57 @@ describe("decide", () => {
     expect(st.after).toBe("run");
     expect(h.notices[0]).toContain("release check FAILED: gadget 1.3.0 — rolled back to 1.2.0");
     expect(h.notices[0]).toContain("final score 0.1");
+  });
+  describe("a rollback tells the run its kegs changed, on every path (OUP-702)", () => {
+    const PR = { ...P };
+    test("a rollback that completes", async () => {
+      // Fails on: rollback() not calling kegsChanged: the restarts recorded before the rejected keg stayed trusted for the next check.
+      const h = env();
+      const seen: string[] = [];
+      h.e.kegsChanged = (f) => void seen.push(f);
+      expect((await rollback(h.e, PR)).ok).toBe(true);
+      expect(seen).toEqual(["gadget"]);
+    });
+    test("the uninstall is done and the relink fails", async () => {
+      const h = env({ rc: { "brew link example/tap/gadget": 1 } });
+      const seen: string[] = [];
+      h.e.kegsChanged = (f) => void seen.push(f);
+      expect((await rollback(h.e, PR)).ok).toBe(false);
+      expect(h.calls).toContain("brew uninstall example/tap/gadget");
+      expect(seen).toEqual(["gadget"]);
+    });
+    test("a rollback a stopped run began (the new keg already gone) is finished, and voids too", async () => {
+      const h = env({ dirs: ["/brew/Cellar/gadget/1.2.0"], kegs: ["1.2.0"], linked: "" });
+      const seen: string[] = [];
+      h.e.kegsChanged = (f) => void seen.push(f);
+      await rollback(h.e, { ...PR, trusted: false });
+      expect(h.calls.some((c) => c.startsWith("brew uninstall"))).toBe(false);
+      expect(seen).toEqual(["gadget"]);
+    });
+    test("a rollback refused after the checks of the rack and of the opt link, before the uninstall, voids nothing", async () => {
+      // Fails on: the call placed before the refusals: the log would say a keg changed beside "nothing is uninstalled".
+      const newer = env();
+      newer.e.listDir = async () => ["1.2.0", "1.3.0", "1.4.0"];
+      const a: string[] = [];
+      newer.e.kegsChanged = (f) => void a.push(f);
+      const r1 = await rollback(newer.e, PR);
+      expect(r1.ok).toBe(false);
+      expect(newer.calls.some((c) => c.startsWith("brew uninstall"))).toBe(false);
+      const moved = env({ linked: "1.2.0" });
+      const b: string[] = [];
+      moved.e.kegsChanged = (f) => void b.push(f);
+      const r2 = await rollback(moved.e, PR);
+      expect(r2.ok).toBe(false);
+      expect(moved.calls.some((c) => c.startsWith("brew uninstall"))).toBe(false);
+      expect([a, b]).toEqual([[], []]);
+    });
+    test("a rollback refused before any keg is touched changes nothing and voids nothing", async () => {
+      const h = env({ dirs: ["/brew/Cellar/gadget/1.3.0"] });
+      const seen: string[] = [];
+      h.e.kegsChanged = (f) => void seen.push(f);
+      expect((await rollback(h.e, PR)).ok).toBe(false);
+      expect(seen).toEqual([]);
+    });
   });
   test("a formula trusted before the uninstall is trusted again", async () => {
     const h = env({ check: { "1.3.0": [1, 1] }, trusted: ["example/tap/gadget"] });

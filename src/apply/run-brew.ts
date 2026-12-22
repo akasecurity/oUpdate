@@ -1,6 +1,7 @@
 // The brew phase's steps of the host apply run (run.ts drives them): the section itself, cleanup, the cask and
 // app-bundle steps, and the brew status line.
 
+import { TAILSCALE_LABELS, plistTarget } from "./restart-gate.ts";
 import { keptPath, loadKept, saveKept } from "./kept-kegs.ts";
 import { atCaskVersion, BUNDLE_MARK, prefixedCasks, prefixedCompare } from "./cask-prefix.ts";
 import { applyCaskRule, CASK_APPROVED_FILE, readApproved } from "./cask-strength.ts";
@@ -1232,13 +1233,13 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
 /** Why the tailscale daemon of this host is not ready for an upgrade (no plist, not running, or running a version other than the one in use), or "" when it is. */
 async function daemonNotReady(rt: RunCtx, current: string | undefined): Promise<string> {
   const { x, fs } = rt;
-  const labels = ["sh.brew.tailscale", "homebrew.mxcl.tailscale", "com.tailscale.tailscaled"];
+  const labels = TAILSCALE_LABELS;
   // The same labels and places the owner restart requires: every plist that exists, one target each (the system daemon before the user agent). One that is not running
   // would fail the restart after the install, and a fleet `failed` with it.
   const targets: string[] = [];
   for (const label of labels) {
-    if (await fs.exists(`/Library/LaunchDaemons/${label}.plist`)) targets.push(`system/${label}`);
-    else if (await fs.exists(`${fs.home}/Library/LaunchAgents/${label}.plist`)) targets.push(`gui/${fs.uid}/${label}`);
+    const target = await plistTarget(fs, label);
+    if (target) targets.push(target);
   }
   if (!targets.length) return `no tailscale daemon plist found (${labels.join(", ")})`;
   for (const target of targets) {

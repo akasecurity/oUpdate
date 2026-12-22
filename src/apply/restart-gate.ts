@@ -14,6 +14,19 @@ import { busyCheck } from "./tailscale-sweep.ts";
 /** The launchd labels of a Tailscale daemon (Homebrew's two and the vendor's). */
 export const TAILSCALE_LABELS: readonly string[] = ["sh.brew.tailscale", "homebrew.mxcl.tailscale", "com.tailscale.tailscaled"];
 
+/** The label names as a "no daemon" note prints them: "a, b or c". */
+export const tailscaleLabelsOr = (): string => `${TAILSCALE_LABELS.slice(0, -1).join(", ")} or ${TAILSCALE_LABELS.at(-1)}`;
+
+/**
+ * Where launchd holds `label` by its plist: `system/<label>` when /Library/LaunchDaemons/<label>.plist exists, else `gui/<uid>/<label>` when ~/Library/LaunchAgents/<label>.plist does, else
+ * undefined. The system daemon wins over the user agent. One copy of the lookup for the callers that all read it this way; a caller that needs a default or only the domain derives it.
+ */
+export async function plistTarget(env: { exists: (path: string) => Promise<boolean>; home: string; uid: number }, label: string): Promise<string | undefined> {
+  if (await env.exists(`/Library/LaunchDaemons/${label}.plist`)) return `system/${label}`;
+  if (await env.exists(`${env.home}/Library/LaunchAgents/${label}.plist`)) return `gui/${env.uid}/${label}`;
+  return undefined;
+}
+
 /** Whether a path (a keg, or a file in one) is in the tailscale rack of `cellar`. */
 export const inTailscaleRack = (cellar: string, path: string) => `${path}/`.startsWith(`${cellar}/tailscale/`);
 

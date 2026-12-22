@@ -7,6 +7,7 @@ import { kegHolders, lsofMaps, type Holder, type KegEnv } from "./kegs.ts";
 import { helperOption, matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, shownArgv, shownLabel, writeQueue, type OwnerWaiterEnv, type QueuedOwner } from "./owner-waiter.ts";
 import { ownerPendingOf, adoptInstalled, asUser, brewView, installedAbove, kegDirFor, failOptLink, failUnauthorized, invalidateRecord, pendingText, resume, findCheck, holdFailed, loadPending, pendingPath, readHold, runHook, savePending, type PendingCheck } from "./release-checks.ts";
 import { restartUpgraded } from "./restarts.ts";
+import { TAILSCALE_LABELS, plistTarget, tailscaleLabelsOr } from "./restart-gate.ts";
 import { recordPath, recordText } from "./tailscale-sweep.ts";
 import { seedWithheld } from "./helper-seeds.ts";
 import { type RunCtx, last, helperStartTime, liveRestartPid, named, noteHelper, ownerArgvKey, ownerArgvs, waiterHolders } from "./run-ctx.ts";
@@ -411,7 +412,7 @@ export async function releaseChecksSection(rt: RunCtx) {
           const jobs = await requiredJobs(rt, f, keg, expect);
           // A risky tailscale with no daemon to restart (no plist found, no stale-keg job) cannot be shown to run the new version: could not run, never a pass.
           if (!jobs.length && phase === "new" && f === "tailscale" && cfg.riskyKeepPrevious.some((q) => q.split("/").at(-1) === "tailscale")) {
-            return { kind: "busy" as const, note: "no tailscale daemon found to restart (no sh.brew.tailscale, homebrew.mxcl.tailscale or com.tailscale.tailscaled plist)" };
+            return { kind: "busy" as const, note: `no tailscale daemon found to restart (no ${tailscaleLabelsOr()} plist)` };
           }
           // The whole set on the record before any restart: a resumed rollback restarts the same owners.
           const all = mergeOwners(p.owners ?? [], jobs);
@@ -419,10 +420,17 @@ export async function releaseChecksSection(rt: RunCtx) {
             p.owners = all;
             await savePending(rcEnv, p);
           }
-          // A daemon this run's restart step already restarted after the upgrade (not busy then: restart-gate.ts) runs the new keg: it is not restarted, or
-          // the busy gate asked, a second time onto the same version. Whether a process is left on a keg it must leave is still the pre-check gate's to see.
-          const again = phase === "new" ? jobs.filter((q) => restartOpts.restartedTargets?.has(q.target)) : [];
-          const fresh = jobs.filter((q) => !again.includes(q));
+          // A service this run already restarted after the upgrade (the restart step's daemons, not busy then: restart-gate.ts; the stale-keg step's restarts, kegs.ts) runs the new
+          // keg: it is not restarted, or the busy gate asked, a second time onto the same version. Whether a process is left on a keg it must leave is still the pre-check gate's to see
+          // (the owner is verified: running, a new pid, on the new keg, healthy). A rollback voids every record (release-checks.ts rollback: kegsChanged).
+          const recorded = phase === "new" ? jobs.filter((q) => restartOpts.restartedTargets?.has(q.target)) : [];
+          const fresh = jobs.filter((q) => !recorded.includes(q));
+          // The pid the stale-keg step saw before its restart, when it kept one, is the pid the owner is checked against ("a new pid"): a named owner has none of its own ("?"), and one
+          // saved by an earlier run is not this run's. A target only the restart step recorded keeps what it had: running, healthy and on the new keg are checked, a new pid is not.
+          const again = recorded.map((q) => {
+            const old = restartOpts.restartedPids?.get(q.target);
+            return old ? { ...q, pid: old } : q;
+          });
           // The formula's helper (step 2's, or the restored phase's own) is still running as root: an owner restart now would race it.
           const running = helperHeld();
           const o = running !== undefined
@@ -633,7 +641,7 @@ async function ownerJobs(rt: RunCtx, jobs: QueuedOwner[], phase: "new" | "restor
   let running: number | undefined;
   let runningArgv: string[] | undefined;
   const lines: string[] = [];
-  // Restarted by this run's restart step: not restarted again, but checked as after a restart here (a daemon dead after its kickstart fails the step).
+  // Restarted by this run's restart step or its stale-keg step: not restarted again, but checked as after a restart here (a daemon dead after its kickstart fails the step).
   for (const q of restartedNow) {
     const r = await ops.restarted(q);
     const line = r.line ?? `${q.label} not checked`;
@@ -686,7 +694,8 @@ export async function ownersNotRunning(rt: RunCtx, labels: readonly string[], de
 /** The domain launchd would hold the label in by its plist: system for /Library/LaunchDaemons, gui/<uid> for ~/Library/LaunchAgents, else system. */
 async function plistDomain(rt: RunCtx, label: string): Promise<string> {
   const { fs } = rt;
-  return (await fs.exists(`/Library/LaunchDaemons/${label}.plist`)) ? "system" : (await fs.exists(`${fs.home}/Library/LaunchAgents/${label}.plist`)) ? `gui/${fs.uid}` : "system";
+  const target = await plistTarget(fs, label);
+  return target ? target.slice(0, -(label.length + 1)) : "system";
 }
 
 type PrintAnswer = { rc: number; out: string; err?: string; timedOut?: boolean };
@@ -893,10 +902,9 @@ async function requiredJobs(rt: RunCtx, f: string, keg: string, expect?: string,
   // entry matches (see ownerOps' derive); the formula's own service label is added below only when an entry matches it.
   const named = new Set(findCheck(cfg.releaseChecks, f)?.owners ?? []);
   for (const label of [`sh.brew.${f}`, `homebrew.mxcl.${f}`]) {
-    const where = (await fs.exists(`/Library/LaunchDaemons/${label}.plist`)) ? "system" : (await fs.exists(`${fs.home}/Library/LaunchAgents/${label}.plist`)) ? `gui/${fs.uid}` : "";
-    if (!where) continue;
+    const target = await plistTarget(fs, label);
+    if (!target) continue;
     const owner = matchOwner(cfg.staleOwners, label);
-    const target = `${where}/${label}`;
     if (owner && !jobs.some((q) => q.target === target)) {
       jobs.push({ label, target, pid: "?", keg, required: true, named: true, ...(expect ? { expect } : {}), ...(owner.probe ? { probe: owner.probe } : {}), ...(owner.health ? { health: owner.health } : {}),
         ...(owner.restart ? { restart: owner.restart } : {}), ...(owner.healthWithinSec ? { healthWithinSec: owner.healthWithinSec } : {}) });
@@ -905,19 +913,18 @@ async function requiredJobs(rt: RunCtx, f: string, keg: string, expect?: string,
   }
   // Tailscale: the daemon on this host is named by the plist it runs from (the Homebrew service, or the vendor's system daemon), and its restart is required:
   // a verify that passes against a daemon nothing restarted onto the new keg would record the host verified on a version it never ran.
-  const daemons = cfg.riskyKeepPrevious.some((q) => q.split("/").at(-1) === "tailscale") && f === "tailscale" ? ["sh.brew.tailscale", "homebrew.mxcl.tailscale", "com.tailscale.tailscaled"] : [];
+  const daemons = cfg.riskyKeepPrevious.some((q) => q.split("/").at(-1) === "tailscale") && f === "tailscale" ? TAILSCALE_LABELS : [];
   for (const label of daemons) {
-    const where = (await fs.exists(`/Library/LaunchDaemons/${label}.plist`)) ? "system" : (await fs.exists(`${fs.home}/Library/LaunchAgents/${label}.plist`)) ? `gui/${fs.uid}` : "";
-    if (!where || jobs.some((q) => q.label === label)) continue;
+    const target = await plistTarget(fs, label);
+    if (!target || jobs.some((q) => q.label === label)) continue;
     const owner = matchOwner(cfg.staleOwners, label);
-    jobs.push({ label, target: `${where}/${label}`, pid: "?", keg, required: true, named: true, ...(expect ? { expect } : {}), ...(owner?.probe ? { probe: owner.probe } : {}), ...(owner?.health ? { health: owner.health } : {}),
+    jobs.push({ label, target, pid: "?", keg, required: true, named: true, ...(expect ? { expect } : {}), ...(owner?.probe ? { probe: owner.probe } : {}), ...(owner?.health ? { health: owner.health } : {}),
       ...(owner?.restart ? { restart: owner.restart } : {}), ...(owner?.healthWithinSec ? { healthWithinSec: owner.healthWithinSec } : {}) });
     named.add(label);
   }
   // The check's named owners: always required, matched literally, with the staleOwners entry's probe/health/restart when one matches.
   for (const label of findCheck(cfg.releaseChecks, f)?.owners ?? []) {
-    const where = (await fs.exists(`/Library/LaunchDaemons/${label}.plist`)) ? "system" : (await fs.exists(`${fs.home}/Library/LaunchAgents/${label}.plist`)) ? `gui/${fs.uid}` : "system";
-    const target = `${where}/${label}`;
+    const target = (await plistTarget(fs, label)) ?? `system/${label}`;
     const had = jobs.findIndex((q) => q.label === label);
     if (had >= 0) {
       jobs[had] = { ...jobs[had]!, required: true, named: true };

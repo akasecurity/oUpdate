@@ -349,6 +349,192 @@ describe("release checks in the run", () => {
     expect(r.writes).toEqual(["/state.test/freshness.json"]); // only the freshness record
     expect(r.res.log).toContain("  dry-run: release check gadget: would run before [svcctl off --now], the upgrade to 1.3.0 keeping the previous keg 1.2.0, the owner restart, the check [/opt/gate.test/check] with GATE_VERSION=1.3.0, then after [svcctl on]");
   });
+  describe("one restart per service per run (OUP-702)", () => {
+    const LBL = "org.example.gadget";
+    const AGENT = `/home.test/Library/LaunchAgents/${LBL}.plist`;
+    const KICK = `launchctl kickstart -k gui/501/${LBL}`;
+    const OLD = `${LSOF_HEAD}gadget 77 u txt REG 1,4 1 2 /brew/Cellar/gadget/1.2.0/bin/gadget\n`;
+    /** A named owner with a custom label and no staleOwners entry, running from the previous keg: the stale-keg step restarts it, then the check names it again. */
+    const scene = (o: { failFirst?: "rc" | "timeout"; keepOld?: boolean; samePidNewKeg?: boolean } = {}) => {
+      let kicked = 0;
+      let tried = 0;
+      return {
+        script: { lsof: [OLD], ps: { "77": { comm: "gadget", command: "gadget serve", ppid: "1" } } },
+        onFs: (fs: ApplyFs) => {
+          const exists = fs.exists;
+          fs.exists = async (p: string) => p === AGENT || exists(p);
+        },
+        answer: (line: string, argv: string[]) => {
+          if (line === KICK) {
+            tried++;
+            if (tried === 1 && o.failFirst === "timeout") return { rc: 143, out: "", err: "", timedOut: true };
+            if (tried === 1 && o.failFirst === "rc") return { rc: 1, out: "", err: "" };
+            kicked++;
+            return { rc: 0, out: "", err: "" };
+          }
+          if (line === "launchctl print gui/501") return { rc: 0, out: `gui/501 = {\n\tservices = {\n\t\t      77      - \t${LBL}\n\t}\n}\n`, err: "" };
+          if (line === `launchctl print gui/501/${LBL}`) {
+            return { rc: 0, out: `\tstate = running\n\tpid = ${kicked && !o.keepOld && !o.samePidNewKeg ? 77 + 11 * kicked : 77}\n\tpath = ${AGENT}\n`, err: "" };
+          }
+          if (argv[0]!.endsWith("lsof") && argv.includes("-iTCP")) return { rc: 1, out: "", err: "" };
+          if (argv[0]!.endsWith("lsof") && argv.includes("-p")) {
+            const pid = argv[argv.indexOf("-p") + 1];
+            return { rc: 0, out: `${LSOF_HEAD}gadget ${pid} u txt REG 1,4 1 2 /brew/Cellar/gadget/${pid === "77" && !(o.samePidNewKeg && kicked) ? "1.2.0" : "1.3.0"}/bin/gadget\n`, err: "" };
+          }
+          return undefined;
+        },
+      };
+    };
+    const OWNED = { releaseChecks: [{ ...CHECK, owners: [LBL] }] };
+    const kicks = (r: { calls: string[] }) => r.calls.filter((c) => c === KICK).length;
+
+    test("reproduction: a named owner the stale-keg step restarted is restarted only once; the check still verifies it", async () => {
+      // Fails on: kegs.ts recording nothing in restartedTargets (two kickstarts of one target before the fix); the check must still run on the verified owner.
+      const r = await rcRun({ cfg: OWNED, ...scene() });
+      expect(kicks(r)).toBe(1);
+      expect(r.flow).toContain("/opt/gate.test/check GATE_VERSION=1.3.0");
+      expect(r.res.log).toContain(`  release check owner: ${LBL} restarted this run after the upgrade, healthy — not restarted again`);
+    });
+    test("a restart that answered 0 while the process stays on the old keg never lets the check pass: it is verified, not trusted", async () => {
+      // Fails on: the recorded target skipping the verification (the check would run against a process still on the retired keg).
+      const r = await rcRun({ cfg: OWNED, ...scene({ keepOld: true }) });
+      expect(kicks(r)).toBe(1);
+      expect(r.flow).not.toContain("/opt/gate.test/check GATE_VERSION=1.3.0");
+      expect(r.res.log.some((l) => l.includes("release check owner:") && /FAILED|not healthy|still on/.test(l))).toBe(true);
+    });
+    test("the pid the stale-keg step saw is carried to the check: a restart that answered 0 but left the same pid is not taken for a new process", async () => {
+      // Fails on: the recorded owner keeping the pid "?" of a named owner, for which "a new pid" proved nothing.
+      const r = await rcRun({ cfg: OWNED, ...scene({ samePidNewKeg: true }) });
+      expect(kicks(r)).toBe(1);
+      expect(r.flow).not.toContain("/opt/gate.test/check GATE_VERSION=1.3.0");
+    });
+    test("a rollback voids the recorded restarts: the log says so, and the rollback's own restart still happens (OUP-702)", async () => {
+      // Fails on: no kegsChanged call in rollback (release-checks.ts): a later check would trust a restart made before the keg it ran on was rejected.
+      const r = await rcRun({ cfg: OWNED, ...scene(), check: { "1.3.0": [1, 1], "1.2.0": [0] } });
+      expect(r.res.log).toContain("  release check gadget: a rollback changes a keg, so the restarts recorded earlier this run are void and the next check restarts its owners itself");
+    });
+    test("no rollback, no voiding line", async () => {
+      const r = await rcRun({ cfg: OWNED, ...scene() });
+      expect(r.res.log.some((l) => l.includes("the restarts recorded earlier this run are void"))).toBe(false);
+    });
+    for (const how of ["rc", "timeout"] as const) {
+      test(`a restart that ${how === "rc" ? "failed" : "timed out"} in the stale-keg step is not recorded: the check restarts the owner itself`, async () => {
+        const r = await rcRun({ cfg: OWNED, ...scene({ failFirst: how }) });
+        expect(kicks(r)).toBe(2);
+        expect(r.flow).toContain("/opt/gate.test/check GATE_VERSION=1.3.0");
+      });
+    }
+    test("a rollback of one check voids the record for the next: the service that mapped the rejected keg is restarted again, then the next check runs (two formulas)", async () => {
+      // Fails on: both clear() lines of rcEnv.kegsChanged (run.ts) deleted: S stays recorded, is only verified, maps the deleted gadget keg and fails the next check's owner step.
+      // gadget (A) fails and rolls back; widget (B) names the owner S only; S maps A's old keg, so the stale-keg step restarted it once and recorded it.
+      const widgetKegs = new Set(["1.0.0"]);
+      let widgetLinked = "1.0.0";
+      const base = scene();
+      const WCHECK = { ...CHECK, formula: "example/tap/widget", command: ["/opt/gate.test/check-w"], owners: [LBL] };
+      const r = await rcRun({
+        cfg: { releaseChecks: [CHECK, WCHECK] },
+        script: { ...base.script, formulas: "gadget\nwidget", verbose: "example/tap/gadget (1.2.0) < 1.3.0\nexample/tap/widget (1.0.0) < 2.0.0", formulaTaps: { gadget: "example/tap", widget: "example/tap" } },
+        onFs: (fs) => {
+          base.onFs(fs);
+          const isDir = fs.isDir;
+          fs.isDir = async (p2) => (p2.startsWith("/brew/Cellar/widget/") ? widgetKegs.has(p2.split("/").at(-1)!) : isDir(p2));
+        },
+        check: { "1.3.0": [1, 1] },
+        answer: (line, argv, opt) => {
+          const ok = (out = "") => ({ rc: 0, out, err: "" });
+          if (line === "/opt/gate.test/check-w") return ok("score\n");
+          if (/^brew info --json=v2 (example\/tap\/)?widget$/.test(line)) return ok(JSON.stringify({ formulae: [{ name: "widget", full_name: "example/tap/widget", tap: "example/tap", keg_only: false, linked_keg: widgetLinked, installed: [...widgetKegs].sort().map((version) => ({ version })), versions: { stable: "2.0.0" }, revision: 0 }] }));
+          if (line === "/usr/bin/readlink /brew/opt/widget") return ok(`../Cellar/widget/${widgetLinked}\n`);
+          if (line === "brew --cellar widget") return ok("/brew/Cellar/widget\n");
+          if (line === "brew upgrade example/tap/widget") {
+            widgetKegs.add("2.0.0");
+            widgetLinked = "2.0.0";
+            return ok();
+          }
+          return base.answer(line, argv);
+        },
+      });
+      const link = r.calls.indexOf("brew link example/tap/gadget");
+      const widgetCheck = r.calls.indexOf("/opt/gate.test/check-w");
+      expect(link).toBeGreaterThan(-1);
+      expect(widgetCheck).toBeGreaterThan(link);
+      expect(r.calls.slice(link, widgetCheck).filter((c) => c === KICK).length).toBe(1);
+      expect(kicks(r)).toBe(2);
+    });
+    test("the rollback's restart still happens after a failed check (the recorded set is not used there)", async () => {
+      // Fails only when both are lost: the `phase === "new"` condition of the skip (run-release.ts) and the clearing of the records by the rollback (run.ts kegsChanged): the restored
+      // version's owner would then not be restarted. Each alone leaves this test green (the other still empties or ignores the record).
+      const r = await rcRun({ cfg: OWNED, ...scene(), check: { "1.3.0": [1, 1], "1.2.0": [0] } });
+      const rolled = r.calls.indexOf("brew link example/tap/gadget");
+      expect(rolled).toBeGreaterThan(-1);
+      expect(r.calls.lastIndexOf(KICK)).toBeGreaterThan(rolled);
+      expect(kicks(r)).toBe(2);
+    });
+    test("a dry run restarts nothing", async () => {
+      const r = await rcRun({ cfg: OWNED, ...scene(), dryRun: true });
+      expect(kicks(r)).toBe(0);
+      expect(r.flow).toEqual([]);
+    });
+    describe("a label that is also the formula's own service, restarted by the run's restart step (cases not changed here)", () => {
+      const HELPER = "/usr/local/sbin/helper.test";
+      const SVC_LABEL = "sh.brew.gadget";
+      const SVC_PLIST = `/Library/LaunchDaemons/${SVC_LABEL}.plist`;
+      const sys = () => {
+        let kicked = 0;
+        return {
+          onFs: (fs: ApplyFs) => {
+            const exists = fs.exists;
+            fs.exists = async (p: string) => p === SVC_PLIST || p === HELPER || exists(p);
+          },
+          answer: (line: string, argv: string[]) => {
+            if (line === `sudo -n launchctl kickstart -k system/${SVC_LABEL}` || line === `sudo -n ${HELPER} gadget`) {
+              kicked++;
+              return { rc: 0, out: "", err: "" };
+            }
+            if (line === `launchctl print system/${SVC_LABEL}`) return { rc: 0, out: `\tstate = running\n\tpid = ${77 + 11 * kicked}\n\tpath = ${SVC_PLIST}\n`, err: "" };
+            if (argv[0]!.endsWith("lsof") && argv.includes("-iTCP")) return { rc: 1, out: "", err: "" };
+            if (argv[0]!.endsWith("lsof") && argv.includes("-p")) return { rc: 0, out: `${LSOF_HEAD}gadget ${argv[argv.indexOf("-p") + 1]} u txt REG 1,4 1 2 /brew/Cellar/gadget/1.3.0/bin/gadget\n`, err: "" };
+            return undefined;
+          },
+        };
+      };
+      const NAMED = { releaseChecks: [{ ...CHECK, owners: [SVC_LABEL] }] };
+      /** Every restart of the one service in the run: the detached starts, the helper runs and the kickstarts. */
+      const restartsOf = (r: { calls: string[]; spawned: string[][] }) => ({
+        detached: r.spawned.length,
+        inline: r.calls.filter((c) => c === `sudo -n ${HELPER} gadget` || c === `sudo -n launchctl kickstart -k system/${SVC_LABEL}`).length,
+      });
+      test("a target the restart step recorded is voided by a rollback too (the older gap)", async () => {
+        // Fails on: no kegsChanged on the rollback path: the restart step's record stayed trusted after the keg it restarted onto was rejected.
+        const r = await rcRun({ cfg: NAMED, ...sys(), check: { "1.3.0": [1, 1], "1.2.0": [0] } });
+        expect(r.res.log).toContain("  release check gadget: a rollback changes a keg, so the restarts recorded earlier this run are void and the next check restarts its owners itself");
+      });
+      test("(b) a detached restart helper for the package, the label also named in owners: the step schedules a deferred restart and the check starts a second detached one, and does not run its command this run (pinned as it is today, not changed by OUP-702)", async () => {
+        const r = await rcRun({ cfg: { ...NAMED, restartHelper: { path: HELPER, packages: ["gadget"], detached: ["gadget"] } }, ...sys() });
+        expect(restartsOf(r)).toEqual({ detached: 2, inline: 0 });
+        expect(r.flow).not.toContain("/opt/gate.test/check GATE_VERSION=1.3.0");
+      });
+      test("(b) with a stale process the scan sees: the stale-keg step's kickstart is not recorded, the check does what it did before (OUP-702)", async () => {
+        // Fails on: recording the stale-keg step's restart of a package in restartHelper.detached: the check then ran across the scheduled restart.
+        const scene = sys();
+        const answer = scene.answer;
+        const r = await rcRun({
+          cfg: { ...NAMED, restartHelper: { path: HELPER, packages: ["gadget"], detached: ["gadget"] } },
+          ...scene,
+          script: { lsof: [`${LSOF_HEAD}gadget 77 u txt REG 1,4 1 2 /brew/Cellar/gadget/1.2.0/bin/gadget\n`], ps: { "77": { comm: "gadget", command: "gadget serve", ppid: "1" } } },
+          answer: (line, argv) => (line === "launchctl print system" ? { rc: 0, out: `system = {\n\tservices = {\n\t\t      77      - \t${SVC_LABEL}\n\t}\n}\n`, err: "" } : answer(line, argv)),
+        });
+        expect(r.calls).toContain(`sudo -n launchctl kickstart -k system/${SVC_LABEL}`);
+        expect(r.res.log.some((l) => l.includes("restarted this run after the upgrade"))).toBe(false);
+        expect(r.spawned.length).toBe(2);
+      });
+      test("(c) a labelRestart command for the label, also named in owners: the step hands it to the command and the check restarts it too, then runs (pinned as it is today, not changed by OUP-702)", async () => {
+        const r = await rcRun({ cfg: { ...NAMED, labelRestart: { [SVC_LABEL]: ["/opt/handoff.test/restart"] } }, ...sys() });
+        expect(restartsOf(r)).toEqual({ detached: 1, inline: 1 });
+        expect(r.flow).toContain("/opt/gate.test/check GATE_VERSION=1.3.0");
+      });
+    });
+  });
   test("a staleOwners job on the previous keg is restarted inline before the check, never queued for the waiter", async () => {
     const gui = "gui/501 = {\n\tservices = {\n\t\t      77      - \torg.example.gadget\n\t}\n}\n";
     let prints = 0;

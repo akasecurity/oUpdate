@@ -101,6 +101,10 @@ export async function staleKegStep(rt: RunCtx): Promise<void> {
     helperRunning,
     detachedLog: join(cfg.stateDir, "restart.log"),
     staleOwners: cfg.staleOwners,
+    // The targets restarted here are not restarted again by a release check's owner restart (it verifies them).
+    restartedTargets: rt.restartOpts.restartedTargets,
+    restartedPids: rt.restartOpts.restartedPids,
+    deferredTargets: rt.restartOpts.deferredTargets,
     ownerFailed: st.owners.failed,
     ownerBusy: st.owners.busy,
     // The tailscale sweep's busy check: the old daemon is not restarted off its keg while the host is busy.

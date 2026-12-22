@@ -163,7 +163,7 @@ export interface KegOptions {
   /** Hands a deferred service's stale keg over; returns the note for the summary, if any. Called in a dry run too: it must honour dryRun itself. */
   handoff: (keg: string, service: string) => Promise<string | undefined>;
   /** A narrow root helper that restarts a daemon by package name, for the packages it allows. */
-  restartHelper?: { path: string; packages: string[]; timeoutSec?: number };
+  restartHelper?: { path: string; packages: string[]; detached?: string[]; timeoutSec?: number };
   /** Labels whose restart belongs to their owner, matched literally; checked before the helper and kickstart. */
   labelRestart?: LabelRestart;
   /** A label not in labelRestart: "kickstart" (absent too) restarts it, "report" only names it in the note. */
@@ -215,6 +215,16 @@ export interface KegOptions {
   protectedRacks?: ReadonlySet<string>;
   /** Receives lsof's completeness for the caller (its `clean` is set by the scan). */
   scanOut?: { clean?: boolean };
+  /**
+   * The launchd targets this run restarted (system/<label>, gui/<uid>/<label>: the form restarts.ts records): a restart that answered 0 is added, never a failed or timed-out one or a dry run's.
+   * A release check does not restart a named owner again that is in it; it still verifies it. Recorded only when the restart is certain to be the last one this service needs for the
+   * upgrade: not for a package whose helper restart is detached (its own delayed restart is still to come), and through the helper only for the package's own service label.
+   */
+  restartedTargets?: Set<string>;
+  /** The pid each recorded target ran before its restart (the old process): the check's "a new pid" test needs it, a named owner has none of its own. */
+  restartedPids?: Map<string, string>;
+  /** The targets whose restart this run scheduled for later (restarts.ts): never recorded, whichever package's keg the process was met on. */
+  deferredTargets?: Set<string>;
 }
 
 /**
@@ -518,7 +528,26 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     },
   });
   const nothing = (said: string): Outcome => ({ said, record: () => {} });
-  const restartedOutcome = (target: string): Outcome => ({ said: "restarted", record: (p) => mark(p, "restarted", target) });
+  // Called only after a restart that answered 0 (a dry run and a failed restart never reach it). The target is recorded for the run unless that restart is not the last one the service
+  // needs: a package whose helper restart is detached still has its delayed restart to come, and the helper restarts the package's own service, so any other label it was reached by is
+  // not known to have been restarted. When in doubt it is not recorded: one restart too many is acceptable, one too few is not.
+  const restartedOutcome = (target: string, pkg: string, label: string, pid: string, viaHelper: boolean): Outcome => {
+    const short = pkg.split("/").at(-1)!;
+    // Decided by the service, not only by the package of the keg the process was met on (a process that maps a library's old keg first): the target the restart step scheduled this run,
+    // a label that is the own service of any detached package (a delayed restart an earlier run scheduled), and the package itself.
+    const detached =
+      o.deferredTargets?.has(target) === true ||
+      (o.restartHelper?.detached ?? []).some((d) => {
+        const n = d.split("/").at(-1)!;
+        return n === short || label === `sh.brew.${n}` || label === `homebrew.mxcl.${n}`;
+      });
+    const ownService = label === `sh.brew.${short}` || label === `homebrew.mxcl.${short}`;
+    if (!detached && (!viaHelper || ownService)) {
+      o.restartedTargets?.add(target);
+      if (/^\d+$/.test(pid)) o.restartedPids?.set(target, pid);
+    }
+    return { said: "restarted", record: (p) => mark(p, "restarted", target) };
+  };
   /**
    * A target already handled this run, met again on a keg a release check keeps: its owner is queued
    * for this keg too (once per target and keg). Undefined when the label is no owner or the keg is not one.
@@ -717,6 +746,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
       let helperRunning = false;
       let helperPid = 0;
       let helperTried = false;
+      let viaHelper = false;
       if (o.dryRun) {
         log.push(`    dry-run: would kickstart ${target}`);
         kicked = true;
@@ -729,6 +759,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
           if (hr.rc === 0 && !hr.timedOut && !hr.truncated) {
             log.push(`    restarted ${target} (via ${basename(o.restartHelper.path)})`);
             kicked = true;
+            viaHelper = true;
           } else {
             // A helper under sudo runs as root: oupdate cannot kill it. While it runs, no second restart (kickstart) races it.
             const alive = await stillRunningAfterTimeout(hr, env.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))));
@@ -754,7 +785,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
           kicked = true;
         }
       }
-      if (kicked) return o.dryRun ? nothing("said it would kickstart") : restartedOutcome(target);
+      if (kicked) return o.dryRun ? nothing("said it would kickstart") : restartedOutcome(target, pkg, label, pid, viaHelper);
       // The manual line, and the config that restarts it unattended from the next run: a staleOwners argv through the host's root helper.
       if (!helperRunning) log.push(`    cannot restart unattended — run: sudo launchctl kickstart -k ${target}`, `    to restart it unattended: an apply.staleOwners entry {"match": "${label}", "restart": ["/usr/bin/sudo", "-n", "<root restart helper>", ...]} (a helper sudo lets this user run without a password)`);
       return { said: "failed to restart", record: (p) => add(unresolved, helperRunning ? `${p}(restart helper pid ${helperPid} still running)` : `${p}(${target})`) };
@@ -765,7 +796,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     }
     if ((await env.exec(["launchctl", "kickstart", "-k", target])).rc === 0) {
       log.push(`    restarted ${target}`);
-      return restartedOutcome(target);
+      return restartedOutcome(target, pkg, label, pid, false);
     }
     log.push(`    cannot restart — run: launchctl kickstart -k ${target}`);
     return { said: "failed to restart", record: (p) => add(unresolved, `${p}(gui/${label})`) };
