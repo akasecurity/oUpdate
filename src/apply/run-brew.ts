@@ -117,6 +117,15 @@ function breakerOpen(rt: RunCtx): boolean {
   return true;
 }
 
+/** How many times, and how long apart, a live run retries a brew update that found Homebrew's update lock held. */
+export const UPDATE_LOCK_RETRIES = 4;
+export const UPDATE_LOCK_WAIT_MS = 30_000;
+/** What `brew update` prints when its lock is held: "Another `brew update` process is already running." (Homebrew Library/Homebrew/utils/lock.sh, lock(), called as `lock update` in cmd/update.sh). */
+const updateLockHeld = (text: string) => /Another `brew update` process is already running/.test(text);
+
+/** A running cask whose update goes through its restart rule: the rule's idle check decides in a live run, so a dry run says so. */
+const RULE_CONDITION = " (if its restart rule's idle check passes)";
+
 export function assembleBrew(rt: RunCtx): string {
   const { dryRun, b, notify, step, quarantined, cfg } = rt;
   // Casks deferred but never tried (a step stopped first) are still listed as deferred.
@@ -135,10 +144,17 @@ export function assembleBrew(rt: RunCtx): string {
   else if (pendingCasks.length) core = `casks deferred: ${pendingCasks.join(" ")}`;
   // A failed query or step says FAILED in front; it is never "nothing approved".
   else core = b.deferredCasks.length || b.failed.length ? "" : "nothing approved for upgrade";
+  // Before any prefix is put on the core: a dry run whose brew update failed found nothing to upgrade in the index as it is, which is not "nothing to update".
+  if ((b.dryUpdateFailed || b.dryUpdateSkipped) && core === "nothing to update") core = "nothing to upgrade in the index as it is";
   if (b.unknownNote) core = `${b.unknownNote}; ${core}`;
   if (b.headNote) core = `${b.headNote}; ${core}`;
   if (quarantined) core = `${quarantined.name} QUARANTINED — unreviewed install, not restarting (${quarantined.quarantineFile}); ${core}`;
   const parts: string[] = [];
+  // A dry run's brew update that failed: the list is the index as it is, and nothing outdated in it is not "nothing to update".
+  if (dryRun && b.wouldUpgrade.length) parts.push(`would upgrade: ${b.wouldUpgrade.join(", ")}`);
+  if (dryRun && b.wouldHold.length) parts.push(`would hold: ${b.wouldHold.join(", ")}`);
+  if (b.dryUpdateSkipped) parts.push("brew update skipped (a live apply is running on this host): the list is against the index as it is");
+  if (b.dryUpdateFailed) parts.push(`brew update failed (rc ${b.dryUpdateFailed}): the list is against the index as it is`);
   parts.push(...b.firewall);
   if (b.casksUp.length) parts.push(`casks upgraded: ${b.casksUp.join(" ")}`);
   if (b.casksSudo.length) parts.push(`casks need sudo: ${b.casksSudo.join(" ")}`);
@@ -189,11 +205,40 @@ export async function brewSection(rt: RunCtx) {
 
   // 1. Sync the formula repo. A failed update ends the brew phase: the outdated list and any upgrade
   // would run against a stale tap.
-  if (dryRun) log.push("dry-run: brew update skipped — the outdated list is against the taps as they are");
-  else {
+  if (dryRun) {
+    // The same call as the live run (it refreshes Homebrew's own tap metadata, and may migrate a renamed formula or cask, but upgrades no package), so the list below is what a live run
+    // would see. A dry run has nothing to protect from a stale tap: it goes on against the index as it is and says so in the log and the summary.
+    // A live apply on this host that is inside its brew work holds the brew marker (run-ctx.ts, brewMarkerPath): a brew update here would move a tap under its upgrades, so it is
+    // skipped, not failed. A probe that cannot be read (anything but would-block) is unknown, not held: the update runs as it did before the marker, and the log says so (a dead run's marker is never held: the kernel drops the lock with the process).
+    let live = false;
+    try {
+      live = (await rt.ownerLock.held?.(rt.brewMarker.path)) === true;
+    } catch (e) {
+      log.push(`  brew marker: could not be read (${e instanceof Error ? e.message : String(e)}); this dry run runs its brew update as it would with no live apply`);
+    }
+    const u = live ? undefined : await x([cfg.brew, "update"], { ...LOG_ONLY, soft: true });
+    if (!u) {
+      b.dryUpdateSkipped = true;
+      log.push("  brew update skipped: a live apply is running its brew work on this host; this dry run goes on against the index as it is, so a release newer than it is not listed");
+    }
+    const out = u ? `${u.out}\n${u.err}` : "";
+    if (u && (u.rc !== 0 || u.timedOut)) {
+      b.dryUpdateFailed = u.timedOut ? "timeout" : String(u.rc);
+      log.push(`  brew update ${u.timedOut ? "timed out" : `exited ${u.rc}`} — a tap fetch likely failed; this dry run goes on against the index as it is, so a release newer than it is not listed:`);
+      log.push(...out.split("\n").filter((l) => /error|fatal|failed/i.test(l)).slice(-5).map((l) => `    ${l}`));
+      if (u.rc !== 0 && updateLockHeld(out)) log.push("  brew update: Homebrew's update lock is held by another brew update (a dry run or a live run); this dry run does not wait for it");
+    } else if (u) log.push(...out.trimEnd().split("\n").slice(-3));
+  } else {
     // Set before the call, so a timeout (which throws) leaves it set; cleared when the update succeeds.
     b.updateFailed = true;
-    const u = await x([cfg.brew, "update"], { ...LOG_ONLY });
+    let u = await x([cfg.brew, "update"], { ...LOG_ONLY });
+    // brew update takes a non-blocking lock, so one that starts beside another (a dry run's, say) exits non-zero at once with the lock message. That is waited out, a few
+    // times; any other failure, and a timeout (which throws above), is not retried.
+    for (let n = 1; u.rc !== 0 && updateLockHeld(`${u.out}\n${u.err}`) && n <= UPDATE_LOCK_RETRIES; n++) {
+      log.push(`  brew update: Homebrew's update lock is held by another brew update; retry ${n} of ${UPDATE_LOCK_RETRIES} in ${UPDATE_LOCK_WAIT_MS / 1000} s`);
+      await rt.clock.sleep(UPDATE_LOCK_WAIT_MS);
+      u = await x([cfg.brew, "update"], { ...LOG_ONLY });
+    }
     const out = `${u.out}\n${u.err}`;
     if (u.rc !== 0) {
       log.push(`  brew update exited ${u.rc} — a tap fetch likely failed; no formula or cask is upgraded against a stale tap:`);
@@ -437,7 +482,7 @@ export async function brewSection(rt: RunCtx) {
       const hq = await x([cfg.brew, "outdated", "--verbose", "--greedy-auto-updates", ...(b.fetchHead ? ["--fetch-HEAD"] : [])]);
       if (hq.rc === 0) noteRows(`${hq.out}${hq.err}\n${prefixedRows}`);
     }
-    log.push("brew: nothing to update");
+    log.push(b.dryUpdateSkipped ? "brew: nothing to upgrade in the index as it is (this dry run's brew update was skipped)" : b.dryUpdateFailed ? "brew: nothing to upgrade in the index as it is (this dry run's brew update failed)" : "brew: nothing to update");
     if (!b.failed.length) b.nothing = true;
     return;
   }
@@ -542,7 +587,8 @@ export async function brewSection(rt: RunCtx) {
   const caskDefs = new Map<string, { sha256?: unknown; url?: unknown }>();
   const unknownC: { pkg: string; tap: string }[] = [];
   if (casks.length) {
-    const info = await x([cfg.brew, "info", "--json=v2", "--cask", ...casks]);
+    // A dry run reads a timeout as an unreadable answer (every cask unresolved, logged below) rather than ending the section before its formulas are named; the live run throws as before.
+    const info = await x([cfg.brew, "info", "--json=v2", "--cask", ...casks], dryRun ? { soft: true } : undefined);
     const tapOf = new Map<string, string>();
     if (info.rc === 0) try {
       for (const e of (JSON.parse(info.out) as { casks?: { token?: unknown; tap?: unknown; sha256?: unknown; url?: unknown }[] }).casks ?? []) {
@@ -642,14 +688,46 @@ export async function brewSection(rt: RunCtx) {
     keptCasks = await notWaiting(rt, keptCasks, true);
     if (!typeA.length && !keptCasks.length) log.push("Type A: nothing left to upgrade after holds");
     else if (dryRun) {
-      log.push(`dry-run: would upgrade Type A formulas=[${typeA.join(" ")}] casks=[${keptCasks.join(" ")}]`);
+      const row = (n: string, kind: "<" | "!=") => {
+        const [from, to] = outdatedVersions(n, verbose, kind).split("→");
+        return `${n} ${(from || "?").replace(/,\s*/g, ",")} -> ${to || "?"}`;
+      };
+      // The formulas first, before any cask check: what a cask check does (even a timeout) never costs the formulas their lines, summary entries or plan.
+      for (const n of typeA) {
+        b.wouldUpgrade.push(row(n, "<"));
+        log.push(`dry-run: would upgrade ${row(n, "<")}`);
+        b.plan.typeAUp.add(planKey("formula", n));
+      }
+      // The checks the live run makes on each cask before it upgrades it (readCask, shared with casksSection): a cask it would hold is named as held, with the
+      // reason. A check that times out holds that cask only. A cask with a restart rule and a running app depends on the rule's own idle check, which a dry run does not run.
+      const caskHeld = new Map<string, { short: string; log: string }>();
+      const conditional = new Set<string>();
       for (const k of keptCasks) {
+        const c = await readCask(rt, k, true);
+        if (c.timedOut) caskHeld.set(k, { short: "check timed out", log: "a check of it (brew info, brew --caskroom or the process scan) timed out" });
+        else if (c.infoWhy) caskHeld.set(k, { short: "brew info unreadable", log: `${c.infoWhy}, so whether it needs sudo is unknown` });
+        else if (c.needsSudo) caskHeld.set(k, { short: "needs sudo", log: "it needs sudo (pkg/kext); a live run flags it for manual upgrade" });
+        else if (c.unread && !c.listed) caskHeld.set(k, { short: "processes unreadable", log: `the processes running from it could not be read (${c.unread})` });
+        else if (c.pids.length && !c.inPlace && !c.rule) caskHeld.set(k, { short: "running", log: `a process is running from it (pid ${c.pids.join(" ")}); a live run defers it` });
+        else if (c.pids.length && !c.inPlace && c.rule) conditional.add(k);
+      }
+      const goCasks = keptCasks.filter((k) => !caskHeld.has(k));
+      log.push(`dry-run: would upgrade Type A formulas=[${typeA.join(" ")}] casks=[${goCasks.join(" ")}]`);
+      for (const n of goCasks) {
+        const text = `${row(n, "!=")}${conditional.has(n) ? RULE_CONDITION : ""}`;
+        b.wouldUpgrade.push(text);
+        log.push(`dry-run: would upgrade ${text}`);
+        b.plan.typeAUp.add(planKey("cask", n));
+      }
+      for (const [k, why] of caskHeld) {
+        b.wouldHold.push(`${k} (${why.short})`);
+        log.push(`dry-run: would hold ${row(k, "!=")}: ${why.log}`);
+      }
+      for (const k of goCasks) {
         const p = b.prefixed.get(k);
         if (p) log.push(`dry-run: would reinstall ${k} (bundle ${p.bundle} behind the cask's ${p.version}; brew upgrade will not take it)`);
       }
       for (const unit of (await upgradeUnits(rt, typeA, outdatedAll)).filter((u) => u.length > 1)) log.push(`dry-run: would upgrade as one unit: ${unit.join(" ")}`);
-      for (const n of typeA) b.plan.typeAUp.add(planKey("formula", n));
-      for (const n of keptCasks) b.plan.typeAUp.add(planKey("cask", n));
     }
     else {
       // Recorded before the formula upgrades, so a stop part-way still leaves the casks to their phase.
@@ -1230,6 +1308,64 @@ export async function releaseBinariesSection(rt: RunCtx) {
   }
 }
 
+/**
+ * The read-only checks that decide whether a deferred Type A cask is upgraded now: its `brew info` (whether a pkg or kext needs sudo, and where its apps
+ * are), then the processes running from it (the caskroom path and one strict lsof scan, fresh per cask). The live upgrade and a dry run's list both
+ * use it, so a dry run names as held the casks the live run holds (all but the restart-rule case, below). It changes nothing and records nothing; the
+ * callers log and act. A cask with a restart rule and a running app is NOT decided here: the rule's own idle check, app and job lookups run only in a live run,
+ * so a dry run lists it as would-upgrade with that condition. `soft` (the dry run): a command that times out returns with `timedOut` set instead of
+ * throwing, so one slow check holds one cask and the rest of the dry run goes on; the live run keeps throwing, as it always did.
+ */
+async function readCask(rt: RunCtx, cask: string, soft = false) {
+  const { cfg, log, b } = rt;
+  let timedOut = false;
+  const x: RunCtx["x"] = soft
+    ? async (argv, o) => {
+        const res = await rt.x(argv, { ...o, soft: true });
+        if (res.timedOut) timedOut = true;
+        return res;
+      }
+    : rt.x;
+  // A pkg or kext artifact needs sudo, which an unattended run does not have.
+  const info = await x([cfg.brew, "info", "--json=v2", "--cask", cask]);
+  let needsSudo = false;
+  let apps: string[] = [];
+  let infoWhy = info.rc !== 0 ? `brew info exited ${info.rc}` : "";
+  if (!infoWhy) try {
+    const arts = (JSON.parse(info.out) as { casks?: { artifacts?: unknown[] }[] }).casks?.[0]?.artifacts ?? [];
+    // Where each app is installed (a rename or another appdir included): a process running from it holds the cask.
+    apps = caskAppPaths(arts);
+    needsSudo = arts.some((a) => !!a && typeof a === "object" && ("pkg" in a || "kext" in a));
+  } catch {
+    infoWhy = "brew info printed no readable data";
+  }
+  const prefixed = b.prefixed.get(cask);
+  if (infoWhy || needsSudo || timedOut) return { infoWhy, needsSudo, apps, room: "", maps: undefined as string | undefined, unread: "", listed: false, rule: undefined, prefixed, pids: [] as string[], inPlace: false, timedOut };
+  // An upgrade removes the cask's binaries and app: one with a process running from it waits for the next run.
+  const rq = await x([cfg.brew, "--caskroom"]);
+  const room = rq.rc === 0 ? rq.out.trim() : "";
+  const lsofRead: { clean?: boolean; why?: string; dirty?: string } = {};
+  // One full scan per cask, fresh on purpose (an earlier cask's upgrade changes what runs); each holds up to ~3.6x its output (up to
+  // ~460 MiB at the 128 MiB bound) until it ends. Not hoisted: a per-run scan could miss a process started since.
+  // Strict and complete: exit 0, nothing on stderr, the header, at least one process, every row whole, the last line
+  // ended. Anything less is not a scan: a process missing from it would let its cask upgrade.
+  const read = room.startsWith("/") ? await lsofMaps({ exec: x } as KegEnv, cfg.lsof, log, true, lsofRead) : undefined;
+  const maps = lsofRead.clean ? read : undefined;
+  // inPlaceCasks matches brew's short cask name exactly (case-sensitive); a tap-qualified entry never matches.
+  // The policy of the cask: its runningApps entry, else inPlaceCasks (a "*" there lists every cask that reaches this point: the exclusions were
+  // applied above, so an excluded cask never gets here), else wait. A prefixed cask is reinstalled in place never: inPlaceCasks does not apply, "*"
+  // included; only a restart entry can update it while it runs.
+  const pol = appPolicy(cfg, cask);
+  const rule = pol.entry?.policy === "restart" ? pol.entry : undefined;
+  const listed = pol.policy === "in-place" && !prefixed;
+  // lsof failing or printing less than a complete scan, or `brew --caskroom` failing, is never "none running" (fail
+  // closed): not upgraded, FAILED, retried next run. A listed cask upgrades with processes running anyway.
+  const unread = maps !== undefined ? "" : room.startsWith("/") ? `lsof ${lsofRead.why ?? lsofRead.dirty ?? "failed"}` : `brew --caskroom ${rq.rc !== 0 ? `exited ${rq.rc}` : "printed no path"}`;
+  const pids = maps === undefined ? [] : caskRunning(maps, room, cask, apps);
+  const inPlace = pids.length > 0 && listed;
+  return { infoWhy, needsSudo, apps, room, maps, unread, listed, rule, prefixed, pids, inPlace, timedOut };
+}
+
 export async function casksSection(rt: RunCtx) {
   const { opts, dryRun, host, log, b, x, notify, brewFailed, installEnv, cfg, exec } = rt;
   if (!b.deferredCasks.length) return;
@@ -1250,19 +1386,7 @@ export async function casksSection(rt: RunCtx) {
         b.breakerSkipped.push(cask);
         continue;
       }
-      // A pkg or kext artifact needs sudo, which an unattended run does not have.
-      const info = await x([cfg.brew, "info", "--json=v2", "--cask", cask]);
-      let needsSudo = false;
-      let apps: string[] = [];
-      let infoWhy = info.rc !== 0 ? `brew info exited ${info.rc}` : "";
-      if (!infoWhy) try {
-        const arts = (JSON.parse(info.out) as { casks?: { artifacts?: unknown[] }[] }).casks?.[0]?.artifacts ?? [];
-        // Where each app is installed (a rename or another appdir included): a process running from it holds the cask.
-        apps = caskAppPaths(arts);
-        needsSudo = arts.some((a) => !!a && typeof a === "object" && ("pkg" in a || "kext" in a));
-      } catch {
-        infoWhy = "brew info printed no readable data";
-      }
+      const { infoWhy, needsSudo, apps, room, maps, unread, listed, rule, prefixed, pids, inPlace } = await readCask(rt, cask);
       if (infoWhy) {
         log.push(`  ${cask}: not upgraded — ${infoWhy}, so whether it needs sudo is unknown; retried next run`);
         b.failed.push(`cask-info:${cask}`);
@@ -1274,28 +1398,6 @@ export async function casksSection(rt: RunCtx) {
         b.casksSudo.push(cask);
         continue;
       }
-      // An upgrade removes the cask's binaries and app: one with a process running from it waits for the next run.
-      const rq = await x([cfg.brew, "--caskroom"]);
-      const room = rq.rc === 0 ? rq.out.trim() : "";
-      const lsofRead: { clean?: boolean; why?: string; dirty?: string } = {};
-      // One full scan per cask, fresh on purpose (an earlier cask's upgrade changes what runs); each holds up to ~3.6x its output (up to
-      // ~460 MiB at the 128 MiB bound) until it ends. Not hoisted: a per-run scan could miss a process started since.
-      // Strict and complete: exit 0, nothing on stderr, the header, at least one process, every row whole, the last line
-      // ended. Anything less is not a scan: a process missing from it would let its cask upgrade.
-      const read = room.startsWith("/") ? await lsofMaps({ exec: x } as KegEnv, cfg.lsof, log, true, lsofRead) : undefined;
-      const maps = lsofRead.clean ? read : undefined;
-      // inPlaceCasks matches brew's short cask name exactly (case-sensitive); a tap-qualified entry never matches.
-      // The policy of the cask: its runningApps entry, else inPlaceCasks (a "*" there lists every cask that reaches this point: the exclusions were
-      // applied above, so an excluded cask never gets here), else wait. A prefixed cask is reinstalled in place never: inPlaceCasks does not apply, "*"
-      // included; only a restart entry can update it while it runs.
-      const prefixed = b.prefixed.get(cask);
-      const pol = appPolicy(cfg, cask);
-      const rule = pol.entry?.policy === "restart" ? pol.entry : undefined;
-      const listed = pol.policy === "in-place" && !prefixed;
-      // lsof failing or printing less than a complete scan, or `brew --caskroom` failing, is never "none running" (fail
-      // closed): not upgraded, FAILED, retried next run.
-      // A listed cask upgrades with processes running anyway, so it goes on, said in the log.
-      const unread = maps !== undefined ? "" : room.startsWith("/") ? `lsof ${lsofRead.why ?? lsofRead.dirty ?? "failed"}` : `brew --caskroom ${rq.rc !== 0 ? `exited ${rq.rc}` : "printed no path"}`;
       if (unread && listed) log.push(`  ${cask}: the processes running from it could not be read (${unread}); process check skipped (inPlaceCasks), attempting the upgrade`);
       if (unread && !listed) {
         log.push(`  ${cask}: not upgraded — the processes running from it could not be read (${unread}); retried next run`);
@@ -1304,8 +1406,6 @@ export async function casksSection(rt: RunCtx) {
         b.flagged = true;
         continue;
       }
-      const pids = maps === undefined ? [] : caskRunning(maps, room, cask, apps);
-      const inPlace = pids.length > 0 && listed;
       if (pids.length && !inPlace && !rule) {
         log.push(`  ${cask}: deferred — a process is running from it (pid ${pids.join(" ")}); retried next run`);
         b.casksRunning.push(cask);

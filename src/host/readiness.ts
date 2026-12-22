@@ -1,5 +1,5 @@
-// oupdate host --readiness: the "latest-readiness" report of this host (OUP-302 phase 0). Read-only.
-// It runs the apply dry run as it is (src/apply/run.ts: every check, nothing changed, no log file, no
+// oupdate host --readiness: the "latest-readiness" report of this host (OUP-302 phase 0). It upgrades nothing.
+// It runs the apply dry run as it is (src/apply/run.ts: every check, brew update included unless a live apply holds the brew marker (tap metadata only), no package changed, no log file, no
 // state write, no notice sent; the app-bundle phase is left out, its dry run still fetches into the
 // state dir) and adds what that run does not print as a table: each outdated brew
 // formula, cask, npm global and App Store app with its pin state and the plan the dry run gave it,
@@ -12,7 +12,7 @@ import type { Exec } from "../apply/exec.ts";
 import type { ApplyFs } from "../apply/fs.ts";
 import { pinFilter } from "../apply/pins.ts";
 import { applyHost } from "../apply/run.ts";
-import { planKey } from "../apply/run-ctx.ts";
+import { planKey, type ApplyOptions } from "../apply/run-ctx.ts";
 import type { AppNet } from "../apply/appbundle.ts";
 import { parseNpmOutdated } from "../apply/npm.ts";
 import { outdatedVersions } from "../apply/taps.ts";
@@ -121,7 +121,7 @@ export interface ReadinessResult {
   rc: 0 | 1;
 }
 
-export async function readiness(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, o: { now?: Date; /** A test seam: the app-bundle network (never reached, app bundles are left out). */ appNet?: AppNet }): Promise<ReadinessResult> {
+export async function readiness(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, o: { now?: Date; /** A test seam: the app-bundle network (never reached, app bundles are left out). */ appNet?: AppNet; /** A test seam: the owner lock the dry run probes for a live apply's brew marker (default: the real flock). */ ownerLock?: ApplyOptions["ownerLock"] }): Promise<ReadinessResult> {
   let trouble = false;
   const note = (s: string) => {
     trouble = true;
@@ -139,7 +139,7 @@ export async function readiness(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, o: { 
 
   // The OS-update step is the run's own, never part of a readiness read: it would run softwareupdate -l (up to 120 s) here.
   // The dry run's own npm calls (outdated, view) get the same notifier-off environment as the reads above.
-  const dry = await applyHost({ ...cfg, appBundles: [], releaseBinaries: [], osUpdate: { ...cfg.osUpdate, enabled: false } }, npmQuiet(cfg.npm, exec), fs, { dryRun: true, skipPreflight: true, ...(o.now ? { now: o.now } : {}), ...(o.appNet ? { appNet: o.appNet } : {}) });
+  const dry = await applyHost({ ...cfg, appBundles: [], releaseBinaries: [], osUpdate: { ...cfg.osUpdate, enabled: false } }, npmQuiet(cfg.npm, exec), fs, { dryRun: true, skipPreflight: true, ...(o.now ? { now: o.now } : {}), ...(o.appNet ? { appNet: o.appNet } : {}), ...(o.ownerLock ? { ownerLock: o.ownerLock } : {}) });
   const dryLines = [...dry.log, ...dry.summary].flatMap((l) => l.split(/\r?\n/));
   if (dry.rc !== 0) trouble = true;
 
@@ -156,7 +156,10 @@ export async function readiness(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, o: { 
     return "not planned by the dry run (a Type B or unknown-tap package, a deferred cask, or held by another rule: see the dry run below)";
   };
 
-  const out: string[] = [`=== ${cfg.host} latest-readiness (read-only: nothing upgraded, unpinned or written under the state dir; a reviewer call makes and removes a temp dir, and npm may write its own cache; invisible characters such as ZWNJ and ZWJ are removed from the text, Persian and emoji included) ===`];
+  const out: string[] = [`=== ${cfg.host} latest-readiness (nothing upgraded or unpinned; the freshness record is the only write under the state dir; the dry run's brew update (skipped during a live apply) refreshes Homebrew's tap metadata; a reviewer call makes and removes a temp dir; npm may write its cache; invisible characters such as ZWNJ and ZWJ are removed, Persian and emoji included) ===`];
+  // A dry run whose brew update failed read the index as it was: say so, never let a stale list read as current.
+  if (dry.dryUpdateSkipped) out.push("brew update SKIPPED: a live apply is running on this host; the outdated lists below are against the index as it is");
+  if (dry.dryUpdateFailed) out.push(`brew update FAILED (rc ${dry.dryUpdateFailed}) in the dry run: the outdated lists below are against the index as it is`);
 
   // Disk and network.
   const pre = await x([cfg.brew, "--prefix"]);

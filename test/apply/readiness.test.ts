@@ -40,7 +40,7 @@ describe("host --readiness", () => {
     const h = fakeHost(base);
     const r = await readiness(testConfig({ pinRoots: ["/r"] }), h.exec, h.fs, { now: new Date(2026, 10, 18, 9, 0) });
     const t = r.lines.join("\n");
-    expect(t).toContain("=== hosta latest-readiness (read-only: nothing upgraded, unpinned or written under the state dir; a reviewer call makes and removes a temp dir, and npm may write its own cache; invisible characters such as ZWNJ and ZWJ are removed from the text, Persian and emoji included) ===");
+    expect(t).toContain("=== hosta latest-readiness (nothing upgraded or unpinned; the freshness record is the only write under the state dir; the dry run's brew update (skipped during a live apply) refreshes Homebrew's tap metadata; a reviewer call makes and removes a temp dir; npm may write its cache; invisible characters such as ZWNJ and ZWJ are removed, Persian and emoji included) ===");
     expect(t).toContain("alpha 1.0 → 2.0 | pin: none | plan: Type A, would upgrade");
     expect(t).toContain("beta 1.0 → 2.0 | pin: brew pin | plan: held (pinned: brew pin)");
     expect(t).toContain("tailscale 1.104.4 → 1.106.0 | pin: pins.json (shared) | plan: held (pinned: shared)");
@@ -54,12 +54,13 @@ describe("host --readiness", () => {
     expect(t).toContain("=== hosta dry-run summary (nothing applied) ===");
   });
 
-  test("changes nothing but the freshness record: no other write, no spawn, and no upgrade, install, pin, update or cleanup command", async () => {
+  test("changes nothing but the freshness record: no other write, no spawn, and no upgrade, install, pin or cleanup command (its dry run's brew update refreshes tap metadata only, OUP-694)", async () => {
     const h = fakeHost(base);
     await readiness(testConfig({ pinRoots: ["/r"] }), h.exec, h.fs, {});
     expect(h.writes).toEqual(["/state.test/freshness.json"]); // only the freshness record
     expect(h.spawned).toEqual([]);
-    expect(h.calls.filter((c) => /^brew (upgrade|install|pin|unpin|update|cleanup|services)|^npm (install|update|uninstall)|^mas (upgrade|install)|^claude update/.test(c))).toEqual([]);
+    expect(h.calls.filter((c) => /^brew (upgrade|install|pin|unpin|cleanup|services)|^npm (install|update|uninstall)|^mas (upgrade|install)|^claude update/.test(c))).toEqual([]);
+    expect(h.calls.filter((c) => c === "brew update")).toHaveLength(1);
   });
 
   test("a mas that answers is listed; a failed disk or probe is said, never skipped", async () => {
@@ -296,6 +297,8 @@ describe("what stays reported", () => {
       ...base,
       formulas: "dup",
       casks: "dup",
+      // A complete process scan with nothing from the cask: the dry run lists the cask as would-upgrade only when the live run would not hold it.
+      lsof: ["COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nlaunchd 1 root txt REG 1,4 1 2 /sbin/launchd\n"],
       pinned: "dup\n",
       pinFiles: [],
       formulaTaps: { dup: "homebrew/core" },
@@ -437,9 +440,25 @@ describe("fourth amend: survivors and lows", () => {
     expect([...cut].length).toBeLessThanOrEqual(401);
     expect(r.lines.every((l) => [...l].length <= 401)).toBe(true);
   });
-  test("the header says what is written: a reviewer temp dir and npm's cache, nothing under the state dir", async () => {
+  test("a dry-run brew update that failed is said in the report: the lists are against the index as it is", async () => {
+    // Fails on: readiness.ts (the dry run's failed brew update was not carried into the report): a stale list read as current.
+    const h = fakeHost({ ...base, answers: { "brew update": { rc: 1, out: "error: Failed to fetch tap" } } });
+    const t = (await readiness(testConfig({ pinRoots: ["/r"] }), h.exec, h.fs, {})).lines.join("\n");
+    expect(t).toContain("brew update FAILED (rc 1) in the dry run: the outdated lists below are against the index as it is");
+    const ok = (await readiness(testConfig({ pinRoots: ["/r"] }), fakeHost(base).exec, fakeHost(base).fs, {})).lines.join("\n");
+    expect(ok).not.toContain("brew update FAILED");
+  });
+  test("a live apply running on the host: readiness skips the dry run's brew update and says so (skipped, not failed)", async () => {
+    const h = fakeHost(base);
+    const lock = { take: async () => true, release: async () => {}, held: async () => true };
+    const t = (await readiness(testConfig({ pinRoots: ["/r"] }), h.exec, h.fs, { ownerLock: lock })).lines.join("\n");
+    expect(h.calls).not.toContain("brew update");
+    expect(t).toContain("brew update SKIPPED: a live apply is running on this host; the outdated lists below are against the index as it is");
+    expect(t).not.toContain("brew update FAILED");
+  });
+  test("the header says what is written: a reviewer temp dir, npm's cache and the freshness record under the state dir", async () => {
     const { r } = await run();
-    expect(r.lines[0]).toContain("under the state dir; a reviewer call makes and removes a temp dir, and npm may write its own cache; invisible characters such as ZWNJ and ZWJ are removed");
+    expect(r.lines[0]).toContain("under the state dir; the dry run's brew update (skipped during a live apply) refreshes Homebrew's tap metadata; a reviewer call makes and removes a temp dir; npm may write its cache; invisible characters such as ZWNJ and ZWJ are removed");
   });
 });
 

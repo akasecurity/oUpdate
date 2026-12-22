@@ -460,14 +460,17 @@ async function explore(c: Case) {
       dryRun: false, reviewer: scripted([], "APPROVE").r, typeB: fakeTypeB().typeB, now: new Date(2026, 9, 26, 4, 0),
       ownerClock: { now: () => clockT, sleep: async (ms) => void (clockT += ms), httpStatus: async () => 200 },
       ownerLock: {
-        take: async () => {
+        take: async (path) => {
+          if (path.endsWith("brew-live.lock")) return true; // the brew marker (OUP-700) is not one of the scripted locks
           const e = await enter("lock take");
           if (e.skip) return true;
           const busy = e.fault?.kind === "busy" || c.faults.some((f) => f.persistent && f.kind === "busy" && f.run <= run);
           await crashAfter(e.fault);
           return !busy;
         },
-        release: async () => void (await enter("lock release")),
+        release: async (path) => {
+          if (!path.endsWith("brew-live.lock")) await enter("lock release");
+        },
       },
     });
     // A SIGTERM runs the stop path; any other run leaves its stop tasks unrun (the process exits).

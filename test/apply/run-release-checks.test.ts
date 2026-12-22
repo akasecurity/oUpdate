@@ -177,11 +177,13 @@ async function rcRun(o: Rc = {}) {
     ...(o.cfgArgv ? { ownerWaiterArgv: o.cfgArgv } : {}),
     ownerLock: {
       take: async (path) => {
+        if (path.endsWith("brew-live.lock")) return true; // the brew marker (OUP-700) is not one of the scripted locks
         const got = locks.length ? locks.shift()! : true;
         h.calls.push(`lock ${path} ${got ? "taken" : "busy"}`);
         return got;
       },
       release: async (path) => {
+        if (path.endsWith("brew-live.lock")) return;
         h.calls.push(`unlock ${path}`);
         if (o.lockReleaseThrows) throw new Error("EIO: lock release failed");
       },

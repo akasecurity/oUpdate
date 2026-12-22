@@ -7,7 +7,8 @@ import { describe, expect, test } from "bun:test";
 import type { AppNet } from "../../src/apply/appbundle.ts";
 import { KILL_GRACE_MS, STOPPING_NOT_STARTED, isStopping, killLive, realExec, resetStopping, runStopTasks, type Exec } from "../../src/apply/exec.ts";
 import { applyHost, type GkOps } from "../../src/apply/run.ts";
-import { helperStartTime } from "../../src/apply/run-ctx.ts";
+import { helperStartTime, newBrewState } from "../../src/apply/run-ctx.ts";
+import { assembleBrew } from "../../src/apply/run-brew.ts";
 import { pendingPath } from "../../src/apply/release-checks.ts";
 import type { Reviewer } from "../../src/review.ts";
 import { parsePrevSummary } from "../../src/host/prev-log.ts";
@@ -36,11 +37,11 @@ const LSOF_NONE = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nlaunchd 1 roo
 const LSOF_HEADER = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n";
 
 type HostExec = ReturnType<typeof fakeHost>["exec"];
-async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string; health?: NonNullable<Reviewer["health"]>; binEnv?: BinEnv; wrapExec?: (e: HostExec) => HostExec; ownerLock?: { take(path: string): Promise<boolean>; release(path: string): Promise<void> } } = {}) {
+async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string; health?: NonNullable<Reviewer["health"]>; binEnv?: BinEnv; wrapExec?: (e: HostExec) => HostExec; sleeps?: number[]; ownerLock?: { take(path: string): Promise<boolean>; release(path: string): Promise<void>; held?(path: string): Promise<boolean> } } = {}) {
   const h = fakeHost(script);
   const tb = o.tb ?? fakeTypeB(0);
   const lines: string[] = [];
-  const res = await applyHost(testConfig(o.cfg), o.wrapExec ? o.wrapExec(h.exec) : h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, ...(o.binEnv ? { binEnv: o.binEnv } : {}), ownerLock: o.ownerLock ?? { take: async () => true, release: async () => {} }, reloadOsUpdate: async () => testConfig(o.cfg).osUpdate, localHost: "hosta", onLine: (l) => void lines.push(l), now: new Date(2026, 9, 22, 7, 0) });
+  const res = await applyHost(testConfig(o.cfg), o.wrapExec ? o.wrapExec(h.exec) : h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, ...(o.binEnv ? { binEnv: o.binEnv } : {}), ownerLock: o.ownerLock ?? { take: async () => true, release: async () => {} }, ...(o.sleeps ? { ownerClock: { now: () => Date.now(), sleep: async (ms: number) => void o.sleeps!.push(ms), httpStatus: async () => 200 } } : {}), reloadOsUpdate: async () => testConfig(o.cfg).osUpdate, localHost: "hosta", onLine: (l) => void lines.push(l), now: new Date(2026, 9, 22, 7, 0) });
   const text = [...res.log, ...res.summary].join("\n");
   return { ...res, ...h, tb, text, lines, brew: brewLine(res.summary), npm: npmLine(res.summary) };
 }
@@ -189,8 +190,9 @@ describe("tap approval in the brew phase (port 03)", () => {
     expect(r.log.some((l) => l.startsWith("[dry-run — not notified] ⚠️ hosta brew FLAGGED — awaiting tap approval"))).toBe(true);
     expect(r.text).not.toContain("[notify]");
     expect(r.calls.some((c) => c.startsWith("send-notice"))).toBe(false);
-    // Nothing that changes the host: no tap sync, HEAD fetch, upgrade, cleanup, restart or write.
-    expect(r.calls.filter((c) => /^brew (update|upgrade|cleanup|link|unlink)\b|--fetch-HEAD|launchctl|^sudo|^npm (update|install)|^spawn/.test(c))).toEqual([]);
+    // Nothing that changes the host: no HEAD fetch, upgrade, cleanup, restart or write. The one brew update refreshes tap metadata only (OUP-694).
+    expect(r.calls.filter((c) => c === "brew update")).toHaveLength(1);
+    expect(r.calls.filter((c) => /^brew (upgrade|cleanup|link|unlink)\b|--fetch-HEAD|launchctl|^sudo|^npm (update|install)|^spawn/.test(c))).toEqual([]);
     expect(r.writes).toEqual(["/state.test/freshness.json"]); // the freshness record is the one write a dry run makes
     expect(r.log).toContain("dry-run: would upgrade Type A formulas=[good-a] casks=[]");
     expect(r.plan.typeAUp).toEqual(["formula:good-a"]);
@@ -394,7 +396,7 @@ describe("stuck tracking in the run (port 04)", () => {
 
   test("plan record: a Type A cask is recorded as would-upgrade, and a sensitive major cask as held, under the cask kind", async () => {
     const r = await run(
-      { casks: "good-c git", verbose: "good-c (1.0) != 1.1\ngit (1.0) != 3.0", caskTaps: { "good-c": "homebrew/cask", git: "homebrew/cask" } },
+      { casks: "good-c git", verbose: "good-c (1.0) != 1.1\ngit (1.0) != 3.0", caskTaps: { "good-c": "homebrew/cask", git: "homebrew/cask" }, lsof: [LSOF_NONE] },
       { dryRun: true },
     );
     expect(r.plan.typeAUp).toEqual(["cask:good-c"]);
@@ -1300,7 +1302,7 @@ describe("slice 7 review", () => {
     const { answers } = composeAnswers(0);
     const events: string[] = [];
     const r = await run({ answers }, { cfg: composeCfg, ownerLock: { take: async (p) => (events.push(`take ${p}`), false), release: async (p) => void events.push(`release ${p}`) } });
-    expect(events).toEqual(["take /state.test/compose.lock"]);
+    expect(events.filter((e) => !e.includes("brew-live"))).toEqual(["take /state.test/compose.lock"]);
     expect(r.summary.at(-1)).toBe("  containers: flag: compose step skipped, another run of this host holds the compose lock");
     expect(r.calls.filter((c) => c.startsWith("docker compose"))).toEqual([]);
     expect(r.rc).toBe(0);
@@ -1350,7 +1352,7 @@ describe("slice 7 review", () => {
     const { answers } = composeAnswers(0);
     const r = await run({ answers }, { cfg: composeCfg, ownerLock });
     expect(r.calls).toContain("docker compose pull --quiet web");
-    expect(events).toEqual(["take /state.test/compose.lock", "release /state.test/compose.lock"]);
+    expect(events.filter((e) => !e.includes("brew-live"))).toEqual(["take /state.test/compose.lock", "release /state.test/compose.lock"]);
     events.length = 0;
     await run({ answers: composeAnswers(0).answers }, { cfg: composeCfg, dryRun: true, ownerLock });
     expect(events).toEqual([]);
@@ -1363,7 +1365,7 @@ describe("slice 7 review", () => {
     const ownerLock = { take: async (p: string) => (events.push(`take ${p}`), true), release: async (p: string) => void events.push(`release ${p}`) };
     const exec: typeof h.exec = (argv, o) => (argv.join(" ") === "docker compose version" ? Promise.reject(new Error("exec exploded")) : h.exec(argv, o));
     await expect(applyHost(testConfig(composeCfg), exec, h.fs, { dryRun: false, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB, ownerLock, now: new Date(2026, 9, 22, 7, 0) })).rejects.toThrow("exec exploded");
-    expect(events).toEqual(["take /state.test/compose.lock", "release /state.test/compose.lock"]);
+    expect(events.filter((e) => !e.includes("brew-live"))).toEqual(["take /state.test/compose.lock", "release /state.test/compose.lock"]);
   });
   test("compose step: a failed up -d after a pull is rc 1 and a compose:<service> failed token, naming both image ids", async () => {
     // Fails on: composeFailed in the rc of finishRun (run-steps.ts): a service left down by a failed start kept rc 0.
@@ -2269,6 +2271,389 @@ describe("brew update that fails", () => {
     const r = await run({ ...BREW, answers: { "brew update": { rc: 1, out } } });
     const shown = r.log.filter((l) => /^    error: tap \d fetch failed$/.test(l));
     expect(shown).toEqual([3, 4, 5, 6, 7].map((i) => `    error: tap ${i} fetch failed`));
+  });
+});
+
+describe("a dry run never moves the taps while a live apply runs on the host (OUP-700)", () => {
+  const stale = { formulas: "git", formulaTaps: { git: "homebrew/core" }, verbose: "git (2.45.0) < 2.46.0\napp (1.0) != 1.1", casks: "app", caskTaps: { app: "homebrew/cask" }, lsof: [LSOF_NONE, LSOF_NONE] };
+  const MARK = "/state.test/brew-live.lock";
+  /** An owner lock that records who took and released what, in order with the brew calls, and answers `held` for a probe. */
+  const marker = (o: { events?: string[]; heldBy?: boolean; take?: (p: string) => Promise<boolean> | boolean } = {}) => {
+    const events = o.events ?? [];
+    return {
+      events,
+      lock: {
+        take: async (p: string) => (events.push(`take ${p}`), o.take ? o.take(p) : true),
+        release: async (p: string) => void events.push(`release ${p}`),
+        held: async (p: string) => (events.push(`probe ${p}`), o.heldBy ?? false),
+      },
+    };
+  };
+  const tracing = (events: string[]) => (e: HostExec): HostExec => async (argv, o) => {
+    const line = argv.join(" ");
+    if (line === "brew update") events.push("update");
+    else if (/^brew (upgrade|reinstall)\b/.test(line)) events.push(`install ${line}`);
+    return e(argv, o);
+  };
+  test("a live run takes the marker before brew update and releases it after the last brew install, the deferred casks included", async () => {
+    // Fails on: runApply taking no marker at all.
+    const m = marker();
+    const r = await run(stale, { ownerLock: m.lock, wrapExec: tracing(m.events), sleeps: [] });
+    const ev = m.events;
+    expect(ev.indexOf(`take ${MARK}`)).toBeGreaterThanOrEqual(0);
+    expect(ev.indexOf(`take ${MARK}`)).toBeLessThan(ev.indexOf("update"));
+    const installs = ev.flatMap((e, i) => (e.startsWith("install ") ? [i] : []));
+    expect(installs.length).toBeGreaterThan(0);
+    expect(ev.some((e) => e.startsWith("install brew upgrade --cask"))).toBe(true);
+    expect(ev.indexOf(`release ${MARK}`)).toBeGreaterThan(Math.max(...installs));
+    expect(ev.filter((e) => e === `release ${MARK}`)).toHaveLength(1);
+    expect(r.calls).toContain("brew upgrade git");
+    expect(ev.some((e) => e.startsWith("probe"))).toBe(false);
+  });
+  test("a live run whose marker cannot be written logs that and goes on, unchanged, without waiting", async () => {
+    const m = marker({ take: async () => { throw new Error("EACCES"); } });
+    const sleeps: number[] = [];
+    const r = await run(stale, { ownerLock: m.lock, wrapExec: tracing(m.events), sleeps });
+    expect(r.log.some((l) => l.includes("brew marker: not recorded (EACCES)"))).toBe(true);
+    expect(r.calls).toContain("brew upgrade git");
+    expect(r.brew).not.toContain("FAILED");
+    expect(sleeps).toEqual([]);
+    expect(m.events.filter((e) => e.startsWith("take"))).toHaveLength(1);
+    expect(m.events.some((e) => e.startsWith("release"))).toBe(false);
+  });
+  test("a take refused at the instant a dry run's probe held its shared lock is tried again a few times, a very short wait apart (well under a second in all), then taken", async () => {
+    // Fails on: runApply taking the marker once: a probe's microsecond hold left the live run unmarked.
+    let n = 0;
+    const m = marker({ take: async () => ++n > 3 });
+    const sleeps: number[] = [];
+    const r = await run(stale, { ownerLock: m.lock, wrapExec: tracing(m.events), sleeps });
+    expect(m.events.filter((e) => e.startsWith("take"))).toHaveLength(4);
+    expect(sleeps).toEqual([40, 40, 40]);
+    expect(r.log.some((l) => l.includes("brew marker: not recorded"))).toBe(false);
+    expect(m.events.filter((e) => e.startsWith("release"))).toHaveLength(1);
+  });
+  test("a take refused on every try (another live run holds it) is logged as unmarked after the bounded tries, never waited for beyond them, and the run is unchanged", async () => {
+    const m = marker({ take: async () => false });
+    const sleeps: number[] = [];
+    const r = await run(stale, { ownerLock: m.lock, wrapExec: tracing(m.events), sleeps });
+    expect(m.events.filter((e) => e.startsWith("take"))).toHaveLength(5);
+    expect(sleeps).toEqual([40, 40, 40, 40]);
+    expect(sleeps.reduce((a, b) => a + b, 0)).toBeLessThan(1000);
+    expect(r.log.some((l) => l.includes("brew marker: not recorded (another process holds it"))).toBe(true);
+    expect(r.calls).toContain("brew upgrade git");
+    expect(r.brew).not.toContain("FAILED");
+    expect(m.events.some((e) => e.startsWith("release"))).toBe(false);
+  });
+  test("a dry run that finds the marker held skips its brew update, goes on against the index as it is, and says skipped (log and summary), not failed", async () => {
+    // Fails on: the dry-run update step (run-brew.ts) running brew update whatever the marker says.
+    const m = marker({ heldBy: true });
+    const r = await run(stale, { ownerLock: m.lock, wrapExec: tracing(m.events), dryRun: true });
+    expect(m.events.filter((e) => e === "update")).toEqual([]);
+    expect(m.events).toContain(`probe ${MARK}`);
+    expect(r.log.some((l) => l.includes("brew update skipped: a live apply is running its brew work on this host"))).toBe(true);
+    expect(r.log).toContain("dry-run: would upgrade git 2.45.0 -> 2.46.0");
+    expect(r.brew).toContain("brew update skipped (a live apply is running on this host): the list is against the index as it is");
+    expect(r.brew).not.toContain("failed");
+    expect(r.rc).toBe(0);
+    expect(m.events.some((e) => e.startsWith("take"))).toBe(false);
+  });
+  test("a dry run that finds no marker runs brew update as before", async () => {
+    const m = marker({ heldBy: false });
+    const r = await run(stale, { ownerLock: m.lock, wrapExec: tracing(m.events), dryRun: true });
+    expect(m.events.filter((e) => e === "update")).toHaveLength(1);
+    expect(r.brew).not.toContain("skipped");
+  });
+  test("a dry run whose marker probe throws (an error other than would-block) runs its brew update as today and logs that the marker could not be read", async () => {
+    const m = marker();
+    m.lock.held = async () => { throw new Error("flock error 22"); };
+    const r = await run(stale, { ownerLock: m.lock, wrapExec: tracing(m.events), dryRun: true });
+    expect(m.events.filter((e) => e === "update")).toHaveLength(1);
+    expect(r.log.some((l) => l.includes("brew marker: could not be read (flock error 22); this dry run runs its brew update as it would with no live apply"))).toBe(true);
+    expect(r.brew).not.toContain("skipped");
+    expect(r.rc).toBe(0);
+  });
+  test("an empty outdated list in a dry run that skipped its update never reads as nothing to update", async () => {
+    const m = marker({ heldBy: true });
+    const r = await run({ formulas: "", verbose: "" }, { ownerLock: m.lock, dryRun: true });
+    expect(r.log).toContain("brew: nothing to upgrade in the index as it is (this dry run's brew update was skipped)");
+    expect(r.brew).toContain("nothing to upgrade in the index as it is");
+  });
+});
+
+describe("a live run survives Homebrew's update lock being held (OUP-698)", () => {
+  const LOCK_ERR = "Error: Another `brew update` process is already running.\nPlease wait for it to finish or terminate it to continue.\n";
+  const stale = { formulas: "git", formulaTaps: { git: "homebrew/core" }, verbose: "git (2.45.0) < 2.46.0" };
+  /** brew update answers the first `held` calls with the lock message (rc 1), the rest as the fixture does. */
+  const lockFor = (held: number, seen: { n: number }) => (e: HostExec): HostExec => async (argv, o) => {
+    if (argv.join(" ") === "brew update") {
+      seen.n++;
+      if (seen.n <= held) return { rc: 1, out: "", err: LOCK_ERR };
+    }
+    return e(argv, o);
+  };
+  test("the lock message, then success: it waits, retries, logs the retry, and the run upgrades as usual", async () => {
+    // Fails on: the live update step (run-brew.ts) ending the brew phase at the first non-zero brew update.
+    const seen = { n: 0 };
+    const sleeps: number[] = [];
+    const r = await run(stale, { wrapExec: lockFor(1, seen), sleeps });
+    expect(seen.n).toBe(2);
+    expect(sleeps).toEqual([30000]);
+    expect(r.log.some((l) => l.includes("brew update: Homebrew's update lock is held by another brew update; retry 1 of 4 in 30 s"))).toBe(true);
+    expect(r.calls).toContain("brew upgrade git");
+    expect(r.brew).toContain("upgraded");
+    expect(r.brew).not.toContain("FAILED");
+  });
+  test("the lock held on every try: bounded retries, then it fails exactly as before (brew phase ends, nothing upgraded)", async () => {
+    const seen = { n: 0 };
+    const sleeps: number[] = [];
+    const r = await run(stale, { wrapExec: lockFor(99, seen), sleeps });
+    expect(seen.n).toBe(5);
+    expect(sleeps).toEqual([30000, 30000, 30000, 30000]);
+    expect(r.log).toContain("  brew update exited 1 — a tap fetch likely failed; no formula or cask is upgraded against a stale tap:");
+    expect(r.calls.filter((c) => c.startsWith("brew upgrade"))).toEqual([]);
+    expect(r.brew).toContain("FAILED");
+    expect(r.rc).toBe(1);
+  });
+  test("any other failure is not retried and does not wait", async () => {
+    const seen = { n: 0 };
+    const sleeps: number[] = [];
+    const other = (e: HostExec): HostExec => async (argv, o) => (argv.join(" ") === "brew update" ? (seen.n++, { rc: 1, out: "", err: "Error: Failed to fetch https://example.invalid/tap\n" }) : e(argv, o));
+    const r = await run(stale, { wrapExec: other, sleeps });
+    expect(seen.n).toBe(1);
+    expect(sleeps).toEqual([]);
+    expect(r.brew).toContain("FAILED");
+  });
+  test("a message that only mentions another lock is not the update lock", async () => {
+    const seen = { n: 0 };
+    const sleeps: number[] = [];
+    const other = (e: HostExec): HostExec => async (argv, o) => (argv.join(" ") === "brew update" ? (seen.n++, { rc: 1, out: "", err: "Error: Another `brew upgrade` process is already running.\n" }) : e(argv, o));
+    await run(stale, { wrapExec: other, sleeps });
+    expect(seen.n).toBe(1);
+    expect(sleeps).toEqual([]);
+  });
+  test("a timeout is not retried: it throws as before", async () => {
+    const sleeps: number[] = [];
+    const r = await run({ ...stale, timeout: ["brew update"] }, { sleeps });
+    expect(sleeps).toEqual([]);
+    expect(r.brew).toContain("FAILED");
+  });
+  test("a dry run with the lock held goes on against the index as it is, never waits, and the log says the lock was held", async () => {
+    const seen = { n: 0 };
+    const sleeps: number[] = [];
+    const r = await run(stale, { wrapExec: lockFor(99, seen), sleeps, dryRun: true });
+    expect(seen.n).toBe(1);
+    expect(sleeps).toEqual([]);
+    expect(r.log.some((l) => l.includes("brew update: Homebrew's update lock is held by another brew update"))).toBe(true);
+    expect(r.log).toContain("dry-run: would upgrade git 2.45.0 -> 2.46.0");
+    expect(r.brew).toContain("brew update failed (rc 1)");
+    expect(r.rc).toBe(0);
+  });
+});
+
+describe("a dry run names what a live run would upgrade (OUP-694)", () => {
+  /** A host whose tap index is stale: nothing is outdated until `brew update` has run, then git and libnghttp2 are. */
+  const stale = (extra: Partial<HostScript> = {}) => {
+    const script: HostScript = { formulas: "", verbose: "", formulaTaps: { git: "homebrew/core", libnghttp2: "homebrew/core" }, ...extra };
+    const wrapExec = (inner: HostExec): HostExec => async (argv, opts) => {
+      const res = await inner(argv, opts);
+      if (argv.join(" ") === "brew update" && res.rc === 0) {
+        script.formulas = "git libnghttp2";
+        script.verbose = "git (2.45.0) < 2.46.0\nlibnghttp2 (1.61.0) < 1.62.0";
+      }
+      return res;
+    };
+    return { script, wrapExec };
+  };
+  const MUTATING = /^brew (upgrade|reinstall|cleanup|services|autoremove)\b|^(sudo|launchctl)\b/;
+
+  test("the dry run runs brew update before it lists what is outdated, and names each Type A formula with both versions", async () => {
+    // Fails on: the dry-run skip of brew update (run-brew.ts): a stale index said nothing was outdated, and the live run then upgraded git and libnghttp2.
+    const { script, wrapExec } = stale();
+    const r = await run(script, { dryRun: true, wrapExec });
+    expect(r.calls.indexOf("brew update")).toBeGreaterThanOrEqual(0);
+    expect(r.calls.indexOf("brew update")).toBeLessThan(r.calls.indexOf("brew outdated --formula"));
+    expect(r.log).toContain("dry-run: would upgrade git 2.45.0 -> 2.46.0");
+    expect(r.log).toContain("dry-run: would upgrade libnghttp2 1.61.0 -> 1.62.0");
+    expect(r.brew).toContain("would upgrade: git 2.45.0 -> 2.46.0, libnghttp2 1.61.0 -> 1.62.0");
+    expect(r.brew).not.toContain("nothing to update");
+    expect(r.log.some((l) => l.includes("brew update skipped"))).toBe(false);
+  });
+
+  test("a Type A cask gets the same line", async () => {
+    const strong = { sha256: "a".repeat(64), url: "https://e.test/app" };
+    const r = await run({ lsof: [LSOF_NONE], casks: "app", caskTaps: { app: "homebrew/cask" }, verbose: "app (1.0) != 1.1", caskDefs: { app: strong }, installedCasks: { app: { tap: "homebrew/cask", ...strong } } }, { dryRun: true });
+    expect(r.log).toContain("dry-run: would upgrade app 1.0 -> 1.1");
+    expect(r.brew).toContain("would upgrade: app 1.0 -> 1.1");
+  });
+
+  test("the live run is unchanged: brew update once, upgrades after it, the summary says upgraded", async () => {
+    const { script, wrapExec } = stale();
+    const r = await run(script, { wrapExec });
+    expect(r.calls.filter((c) => c === "brew update")).toHaveLength(1);
+    expect(r.calls).toContain("brew upgrade git");
+    expect(r.brew).toContain("upgraded: git libnghttp2");
+    expect(r.brew).not.toContain("would upgrade");
+  });
+
+  test("a brew update that fails in a dry run: the run goes on against the index as it is, says so in the log and the summary, and never claims nothing", async () => {
+    // Fails on: the failed-update handling for a dry run (run-brew.ts): the update was never tried, or its failure ended the phase.
+    const out = "error: Failed to fetch tap\nfatal: could not read from remote";
+    for (const [name, script] of [["index has nothing", { formulas: "", verbose: "" }], ["index has an older list", { formulas: "git", verbose: "git (2.45.0) < 2.45.1", formulaTaps: { git: "homebrew/core" } }]] as const) {
+      const r = await run({ ...script, answers: { "brew update": { rc: 1, out } } }, { dryRun: true });
+      expect(r.calls).toContain("brew outdated --formula");
+      expect(r.log.some((l) => /brew update exited 1/.test(l) && /index as it is/.test(l))).toBe(true);
+      expect(r.log).toContain("    error: Failed to fetch tap");
+      expect(r.brew).toContain("brew update failed (rc 1): the list is against the index as it is");
+      expect(r.brew).not.toMatch(/(^|; )nothing to update/);
+      expect(r.brew).not.toContain("FAILED: update");
+      expect(r.rc).toBe(0);
+      if (name === "index has an older list") expect(r.brew).toContain("would upgrade: git 2.45.0 -> 2.45.1");
+    }
+  });
+
+  test("a brew update that times out in a dry run is the same: the run goes on and says so", async () => {
+    const r = await run({ formulas: "", verbose: "", timeout: ["brew update"] }, { dryRun: true });
+    expect(r.calls).toContain("brew outdated --formula");
+    expect(r.brew).toContain("brew update failed (rc timeout): the list is against the index as it is");
+    expect(r.brew).not.toMatch(/(^|; )nothing to update/);
+  });
+
+  describe("a dry run lists as held what a live run would hold", () => {
+    const RUN = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\ngcloud 55 u txt REG 1,4 1 2 /brew/Caskroom/app/1.0/bin/gcloud\n";
+    const base = { casks: "app other", caskTaps: { app: "homebrew/cask", other: "homebrew/cask" }, verbose: "app (1.0) != 1.1\nother (2) != 3" };
+    test("a cask that needs sudo (pkg or kext) is would-hold with its reason, not would-upgrade, and the live run holds the same one", async () => {
+      // Fails on: the dry-run cask list (run-brew.ts) taking every kept cask as would-upgrade, though casksSection holds a pkg cask.
+      const script = { ...base, lsof: [LSOF_NONE], sudoCasks: ["app"] };
+      const r = await run(script, { dryRun: true });
+      expect(r.log.some((l) => l.startsWith("dry-run: would hold app 1.0 -> 1.1: it needs sudo"))).toBe(true);
+      expect(r.log).toContain("dry-run: would upgrade other 2 -> 3");
+      expect(r.log).not.toContain("dry-run: would upgrade app 1.0 -> 1.1");
+      expect(r.brew).toContain("would upgrade: other 2 -> 3");
+      expect(r.brew).toContain("would hold: app (needs sudo)");
+      expect(r.brew).not.toContain("would upgrade: app");
+      const live = await run(script);
+      expect(live.brew).toContain("casks need sudo: app");
+    });
+    test("a cask whose brew info cannot be read is would-hold too", async () => {
+      const r = await run({ ...base, lsof: [LSOF_NONE], rc: { "brew info --json=v2 --cask app": 1 } }, { dryRun: true });
+      expect(r.brew).toContain("would hold: app (brew info unreadable)");
+      expect(r.log.some((l) => l.startsWith("dry-run: would hold app 1.0 -> 1.1: brew info exited 1"))).toBe(true);
+      expect(r.brew).toContain("would upgrade: other 2 -> 3");
+    });
+    test("a cask with a process running from it is would-hold (the live run defers it), and the rest are would-upgrade", async () => {
+      const r = await run({ ...base, lsof: [RUN, LSOF_NONE] }, { dryRun: true });
+      expect(r.log.some((l) => l.startsWith("dry-run: would hold app 1.0 -> 1.1: a process is running from it (pid 55)"))).toBe(true);
+      expect(r.brew).toContain("would hold: app (running)");
+      expect(r.brew).toContain("would upgrade: other 2 -> 3");
+      expect(r.brew).not.toContain("would upgrade: app");
+      expect(r.calls.filter((c) => /^brew (upgrade|reinstall|cleanup)/.test(c))).toEqual([]);
+    });
+    test("processes that cannot be read hold the cask unless inPlaceCasks lists it", async () => {
+      // A scan with a header and no process is not a complete scan (a process missing from it would let its cask upgrade).
+      const r = await run({ ...base, lsof: [LSOF_HEADER] }, { dryRun: true });
+      expect(r.brew).toContain("would hold: app (processes unreadable), other (processes unreadable)");
+      expect(r.brew).not.toContain("would upgrade: app");
+    });
+  });
+
+  describe("what a dry run lists when a cask check cannot finish or is conditional", () => {
+    const RUN = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\ngcloud 55 u txt REG 1,4 1 2 /brew/Caskroom/app/1.0/bin/gcloud\n";
+    const mixed = { formulas: "git", formulaTaps: { git: "homebrew/core" }, casks: "app other", caskTaps: { app: "homebrew/cask", other: "homebrew/cask" }, verbose: "git (2.45.0) < 2.46.0\napp (1.0) != 1.1\nother (2) != 3", lsof: [LSOF_NONE] };
+    // The fixture's timeout list matches by prefix, so the per-cask info (exactly "... --cask app") is timed out through wrapExec, never the batched tier-split one ("... app other").
+    const infoOnly = (e: HostExec): HostExec => async (argv, o) => (argv.join(" ") === "brew info --json=v2 --cask app" ? { rc: 143, out: "", err: "", timedOut: true } : e(argv, o));
+    for (const [what, line] of [["brew info", ""], ["brew --caskroom", "brew --caskroom"]] as const) {
+      test(`a ${what} that times out for one cask holds that cask ("check timed out") and the dry run goes on: formulas named, plan filled, rc unchanged`, async () => {
+        // Fails on: the cask loop in the dry-run branch (run-brew.ts): x() threw on the timeout and ended the brew section before any formula was named.
+        const r = await run({ ...mixed, timeout: line ? [line] : [] }, line ? { dryRun: true } : { dryRun: true, wrapExec: infoOnly });
+        expect(r.log).toContain("dry-run: would upgrade git 2.45.0 -> 2.46.0");
+        expect(r.brew).toContain("would upgrade: git 2.45.0 -> 2.46.0");
+        expect(r.brew).toContain("app (check timed out)");
+        expect(r.brew).not.toContain("timeout:");
+        expect(r.plan.typeAUp).toContain("formula:git");
+        expect(r.plan.typeAUp).not.toContain("cask:app");
+        expect(r.rc).toBe(0);
+        expect(r.calls.filter((c) => /^brew (upgrade|reinstall|cleanup)/.test(c))).toEqual([]);
+      });
+    }
+    test("the batched cask-tap read timing out in a dry run leaves every cask unresolved, and the formulas are still named", async () => {
+      const r = await run({ ...mixed, timeout: ["brew info --json=v2 --cask app other"] }, { dryRun: true });
+      expect(r.log).toContain("dry-run: would upgrade git 2.45.0 -> 2.46.0");
+      expect(r.log).toContain("  WARNING: could not read cask tap data from brew — treating all pending casks as unverified");
+      expect(r.rc).toBe(0);
+    });
+    test("the live run keeps throwing on that timeout (its phase fails, as before)", async () => {
+      const r = await run({ ...mixed, timeout: ["brew info --json=v2 --cask app"] });
+      expect(r.brew).toContain("FAILED");
+      expect(r.rc).toBe(1);
+    });
+    test("a lsof scan that times out holds the cask the same way", async () => {
+      const r = await run({ ...mixed, lsof: [], timeout: ["/usr/sbin/lsof"] }, { dryRun: true });
+      expect(r.brew).toContain("would hold: app (check timed out), other (check timed out)");
+      expect(r.brew).toContain("would upgrade: git 2.45.0 -> 2.46.0");
+    });
+    test("a running cask with a restart rule is would-upgrade with its condition, in the log and the summary; the rule's own commands are not run", async () => {
+      const rule = { cask: "app", policy: "restart" as const, probe: ["/opt/app.test/idle"], stop: ["/opt/app.test/stop"], start: ["/opt/app.test/start"] };
+      const r = await run({ ...mixed, lsof: [RUN, LSOF_NONE] }, { dryRun: true, cfg: { runningApps: [rule] } });
+      expect(r.log).toContain("dry-run: would upgrade app 1.0 -> 1.1 (if its restart rule's idle check passes)");
+      expect(r.brew).toContain("would upgrade: git 2.45.0 -> 2.46.0, app 1.0 -> 1.1 (if its restart rule's idle check passes), other 2 -> 3");
+      expect(r.calls.some((c) => c.startsWith("/opt/app.test/"))).toBe(false);
+      expect(r.plan.typeAUp).toContain("cask:app");
+    });
+    test("an in-place cask (inPlaceCasks) with a process running is plain would-upgrade", async () => {
+      const r = await run({ ...mixed, lsof: [RUN, LSOF_NONE] }, { dryRun: true, cfg: { inPlaceCasks: ["app"] } });
+      expect(r.log).toContain("dry-run: would upgrade app 1.0 -> 1.1");
+      expect(r.brew).toContain("app 1.0 -> 1.1, other 2 -> 3");
+      expect(r.brew).not.toContain("if its restart rule");
+      expect(r.brew).not.toContain("would hold");
+    });
+    test("a held cask is left out of the readiness plan, the would-upgrade line and the reinstall line", async () => {
+      const r = await run({ ...mixed, sudoCasks: ["app"] }, { dryRun: true });
+      expect(r.plan.typeAUp).toEqual(expect.arrayContaining(["formula:git", "cask:other"]));
+      expect(r.plan.typeAUp).not.toContain("cask:app");
+      expect(r.log).toContain("dry-run: would upgrade Type A formulas=[git] casks=[other]");
+    });
+    test("a prefixed cask (bundle version behind the cask's) is named with its bundle as the from-version", async () => {
+      const INFO = "brew info --installed --cask --json=v2";
+      const info = { rc: 0, out: JSON.stringify({ formulae: [], casks: [{ token: "browser-x", version: "1.101.63.0,201.63", installed: "1.100.62.0,200.62", bundle_short_version: "158.1.100.62", auto_updates: true, outdated: false }] }) };
+      const r = await run({ casks: "", caskTaps: { "browser-x": "homebrew/cask" }, answers: { [INFO]: info }, lsof: [LSOF_NONE] }, { dryRun: true });
+      expect(r.log).toContain("dry-run: would upgrade browser-x bundle 158.1.100.62 -> 1.101.63.0,201.63");
+      expect(r.brew).toContain("would upgrade: browser-x bundle 158.1.100.62 -> 1.101.63.0,201.63");
+      expect(r.log.some((l) => l.startsWith("dry-run: would reinstall browser-x"))).toBe(true);
+    });
+  });
+
+  test("a formula with several installed kegs and a prefixed cask each read as one entry", async () => {
+    const r = await run({ formulas: "git", verbose: "git (2.44.0, 2.45.0) < 2.46.0", formulaTaps: { git: "homebrew/core" } }, { dryRun: true });
+    expect(r.log).toContain("dry-run: would upgrade git 2.44.0,2.45.0 -> 2.46.0");
+    expect(r.brew).toContain("would upgrade: git 2.44.0,2.45.0 -> 2.46.0");
+  });
+
+  test("a dry run whose brew update failed and which found nothing outdated never says nothing to update, quarantined service or not", () => {
+    // Fails on: the order in assembleBrew (run-brew.ts): the quarantine prefix made the core no longer match, so "nothing to update" showed beside the quarantine note.
+    const b = newBrewState(true);
+    b.nothing = true;
+    b.dryUpdateFailed = "1";
+    const rt = { dryRun: true, b, notify: async () => {}, step: async () => {}, quarantined: { name: "example-svc", quarantineFile: "/q/example-svc" }, cfg: {} } as never;
+    const line = assembleBrew(rt);
+    expect(line).toContain("example-svc QUARANTINED");
+    expect(line).toContain("nothing to upgrade in the index as it is");
+    expect(line).not.toContain("nothing to update");
+  });
+
+  test("the log line for an empty outdated list says the same after a failed dry-run update", async () => {
+    const r = await run({ formulas: "", verbose: "", answers: { "brew update": { rc: 1, out: "error: x" } } }, { dryRun: true });
+    expect(r.log).toContain("brew: nothing to upgrade in the index as it is (this dry run's brew update failed)");
+    expect(r.log).not.toContain("brew: nothing to update");
+  });
+
+  test("a dry run still never upgrades, reinstalls, cleans up, restarts a service or uses sudo", async () => {
+    // Fails on: any mutating call added to the dry-run path along with brew update.
+    const r = await run(BREW, { dryRun: true });
+    const stalePlan = stale();
+    const r2 = await run(stalePlan.script, { dryRun: true, wrapExec: stalePlan.wrapExec });
+    expect(r2.calls.filter((c) => MUTATING.test(c))).toEqual([]);
+    expect(r.calls.filter((c) => MUTATING.test(c))).toEqual([]);
+    expect(r.calls.some((c) => c === "brew update")).toBe(true);
   });
 });
 

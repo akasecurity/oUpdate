@@ -82,6 +82,29 @@ describe("renderDigest", () => {
     expect(renderDigest({ host: "studio", date: "2026-11-03", log })).toContain("Dry run: nothing was applied.");
   });
 
+  test("a dry run names what a live run would upgrade, and a failed brew update says the list was against the index as it was (OUP-694)", () => {
+    // Fails on: the dry-run parts in digest.ts: the names were shown as an unrecognized line, or not at all.
+    const would = digest("=== studio dry-run summary (nothing applied) ===\n  brew: dry-run OK; would upgrade: git 2.45.0 -> 2.46.0, libnghttp2 1.61.0 -> 1.62.0\n  npm:  nothing to update\n");
+    expect(would).toContain("Dry run: nothing was applied.");
+    expect(section(would, "Updated")).toBe("Nothing updated.");
+    expect(section(would, "Would update")).toBe("- git 2.45.0 -> 2.46.0\n- libnghttp2 1.61.0 -> 1.62.0");
+    expect(would).not.toContain("unrecognized");
+    // A prefixed cask's from-version is "bundle <version>" (a space inside the entry), and a cask a live run would hold is a held line, not an update.
+    const mixed = digest("=== studio dry-run summary (nothing applied) ===\n  brew: dry-run OK; would upgrade: app bundle 1.0 -> 1.1, git 2.44.0,2.45.0 -> 2.46.0, web 1.0 -> 2.0 (if its restart rule's idle check passes); would hold: sudoapp (needs sudo), busy (running)\n  npm:  nothing to update\n");
+    expect(section(mixed, "Would update")).toBe("- app bundle 1.0 -> 1.1\n- git 2.44.0,2.45.0 -> 2.46.0\n- web 1.0 -> 2.0 (if its restart rule's idle check passes)");
+    expect(section(mixed, "Held")).toBe("- sudoapp: an upgrade is available, but a live run would hold it (needs sudo)\n- busy: an upgrade is available, but a live run would hold it (running)");
+    expect(mixed).not.toContain("unrecognized");
+    // A skipped update is its own note, never "failed".
+    const skipped = digest("=== studio dry-run summary (nothing applied) ===\n  brew: dry-run OK; brew update skipped (a live apply is running on this host): the list is against the index as it is; would upgrade: git 2.45.0 -> 2.46.0\n  npm:  nothing to update\n");
+    expect(skipped).toContain("brew: the dry run's brew update was skipped because a live apply was running on this host; its list is against the index as it is, so newer releases may be missing");
+    expect(skipped).not.toContain("failed");
+    expect(skipped).not.toContain("unrecognized");
+    const failed = digest("=== studio dry-run summary (nothing applied) ===\n  brew: dry-run OK; brew update failed (rc 1): the list is against the index as it is\n  npm:  nothing to update\n");
+    expect(section(failed, "Notes")).toBe("- brew: the dry run's brew update failed (rc 1); its list is against the index as it is, so newer releases may be missing");
+    expect(failed).not.toContain("unrecognized");
+    expect(digest("=== studio dry-run summary (nothing applied) ===\n  brew: nothing to upgrade in the index as it is; brew update failed (rc 1): the list is against the index as it is\n  npm:  nothing to update\n")).not.toContain("unrecognized");
+  });
+
   // Slow-regex bounds: the old patterns took seconds to minutes on these inputs.
   test("a slash-heavy body line does not make the reason lookup slow", () => {
     const flags = ["fancy", "other", "third"].map((n) => `[notify] ⚠️ studio Type B FLAG — ${n}`).join("\n");

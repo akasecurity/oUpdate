@@ -12,7 +12,7 @@ const REINSTALL = (n: string) => `brew reinstall --formula --build-from-source $
  * linkage: the output of each successive `brew linkage --test` call (rc 1 with that output; "" is clean, rc 0).
  * Everything else is the scripted host.
  */
-async function run(o: { names?: string[]; linkage: string[]; script?: HostScript; dryRun?: boolean; cfg?: Parameters<typeof testConfig>[0]; reinstallRc?: Record<string, number>; timeout?: string[]; bunExec?: string; linkageTimesOutOn?: number; installed?: string[]; stopping?: () => boolean; secondRc?: number; secondListRc?: number }) {
+async function run(o: { names?: string[]; linkage: string[]; script?: HostScript; dryRun?: boolean; cfg?: Parameters<typeof testConfig>[0]; reinstallRc?: Record<string, number>; timeout?: string[]; bunExec?: string; linkageTimesOutOn?: number; installed?: string[]; stopping?: () => boolean; secondRc?: number; secondListRc?: number; /** Marker events (OUP-700): the owner lock records take/release here, in order with each brew reinstall. */ events?: string[] }) {
   const names = o.names ?? ["good-a"];
   const h = fakeHost({ ...o.script, answers: { ...o.script?.answers, "brew list --formula": { rc: 0, out: `${names.join("\n")}\n` }, "brew list --formula --full-name": { rc: 0, out: `${[...names, ...(o.installed ?? [])].join("\n")}\n` } }, ...(o.timeout ? { timeout: o.timeout } : {}), rc: { ...o.script?.rc, ...Object.fromEntries(Object.entries(o.reinstallRc ?? {}).map(([n, rc]) => [REINSTALL(n), rc])) } });
   let n = 0;
@@ -26,12 +26,29 @@ async function run(o: { names?: string[]; linkage: string[]; script?: HostScript
       if (o.secondRc !== undefined && n >= 2) return { rc: o.secondRc, out: "", err: "" };
       return out ? { rc: 1, out, err: "" } : { rc: 0, out: "", err: "" };
     }
+    if (o.events && argv[0] === "brew" && argv[1] === "reinstall") o.events.push(`reinstall ${argv.at(-1)}`);
     return h.exec(argv, opts);
   };
-  const res = await applyHost(testConfig({ logFile: "/log.test/h.log", ...o.cfg }), exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB, now: new Date(2026, 9, 22, 7, 0), ...(o.bunExec ? { bunExec: o.bunExec } : {}), ...(o.stopping ? { isStopping: o.stopping } : {}) });
+  const res = await applyHost(testConfig({ logFile: "/log.test/h.log", ...o.cfg }), exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB, now: new Date(2026, 9, 22, 7, 0), ...(o.bunExec ? { bunExec: o.bunExec } : {}), ...(o.stopping ? { isStopping: o.stopping } : {}), ...(o.events ? { ownerLock: { take: async (p: string) => (o.events!.push(`take ${p}`), true), release: async (p: string) => void o.events!.push(`release ${p}`) } } : {}) });
   const lr = h.files.get("/state.test/last-run.json");
   return { ...res, ...h, text: [...res.log, ...res.summary].join("\n"), lastRun: lr === undefined ? undefined : JSON.parse(lr) };
 }
+describe("the brew marker covers the linkage repair's reinstall (OUP-700)", () => {
+  test("a live run that reaches a linkage repair still holds the marker at the reinstall, and releases it after", async () => {
+    // Fails on: the release in run.ts coming after "release checks": the linkage check's `brew reinstall --build-from-source` then ran with no marker, and a dry run's brew update could move the tap under it.
+    const events: string[] = [];
+    const r = await run({ linkage: [BAD("good-a"), ""], events });
+    expect(reinstalls(r.calls)).toEqual([REINSTALL("good-a")]);
+    const take = events.findIndex((e) => e.startsWith("take ") && e.endsWith("brew-live.lock"));
+    const re = events.indexOf("reinstall good-a");
+    const rel = events.findIndex((e) => e.startsWith("release ") && e.endsWith("brew-live.lock"));
+    expect(take).toBeGreaterThanOrEqual(0);
+    expect(re).toBeGreaterThan(take);
+    expect(rel).toBeGreaterThan(re);
+    expect(events.filter((e) => e.startsWith("release ") && e.endsWith("brew-live.lock"))).toHaveLength(1);
+  });
+});
+
 const reinstalls = (calls: string[]) => calls.filter((c) => c.startsWith("brew reinstall"));
 
 describe("linkage then reinstall (OUP-326)", () => {
