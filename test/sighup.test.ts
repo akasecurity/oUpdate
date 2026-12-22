@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { handlesHup } from "../src/host/cli.ts";
 import { parseSigIgn, sighupIgnored, stopSignalsToHandle } from "../src/sighup.ts";
 
 const SIGHUP_MODULE = join(import.meta.dir, "../src/sighup.ts");
@@ -83,4 +84,29 @@ describe("SIGHUP ignored at the start (OUP-724)", () => {
     expect(r.signal).toBeNull();
     expect(r.code === 129 || r.code === 2).toBe(true);
   }, 30_000);
+
+  // `oupdate host`'s default: a terminal on stdin AND SIGHUP not ignored. A real terminal for the child comes from script(1) (BSD and util-linux flags differ).
+  const HOST_PROBE = `import { handlesHup } from ${JSON.stringify(join(import.meta.dir, "../src/host/cli.ts"))}; console.log("handles=" + handlesHup({}) + " tty=" + !!process.stdin.isTTY);`;
+  const underTerminal = async (ignored: boolean) => {
+    const inner = `${ignored ? 'trap "" HUP; ' : ""}exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(HOST_PROBE)}`;
+    const argv = process.platform === "darwin" ? ["script", "-q", "/dev/null", "sh", "-c", inner] : ["script", "-qec", `sh -c ${JSON.stringify(inner)}`, "/dev/null"];
+    const p = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+    const out = await new Response(p.stdout).text();
+    await p.exited;
+    return /handles=\w+ tty=\w+/.exec(out)?.[0];
+  };
+  const haveScript = Bun.spawnSync(["sh", "-c", "command -v script"]).exitCode === 0;
+  test.skipIf(!haveScript)("under a real terminal: SIGHUP is handled by default, and not when it was ignored at the start", async () => {
+    // Fails on: handlesHup ignoring the ignored-at-start read (nohup on macOS leaves stdin a terminal, so the old default stopped a nohup run).
+    expect(await underTerminal(false)).toBe("handles=true tty=true");
+    expect(await underTerminal(true)).toBe("handles=false tty=true");
+  }, 30_000);
+  test("handlesHup: handleHup wins; else a terminal and not ignored (unknown counts as not ignored)", () => {
+    // Fails on: any term of handlesHup (the handleHup override, the terminal test, the ignored test).
+    expect(handlesHup({ handleHup: true, stdinIsTTY: false, hupIgnored: true })).toBe(true);
+    expect(handlesHup({ handleHup: false, stdinIsTTY: true, hupIgnored: false })).toBe(false);
+    expect(handlesHup({ stdinIsTTY: true, hupIgnored: false })).toBe(true);
+    expect(handlesHup({ stdinIsTTY: true, hupIgnored: true })).toBe(false);
+    expect(handlesHup({ stdinIsTTY: false, hupIgnored: false })).toBe(false);
+  });
 });

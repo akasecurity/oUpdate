@@ -551,6 +551,22 @@ describe("the log file (slice 7 review)", () => {
     });
   }
 
+  test("a terminal on stdin does not make SIGHUP handled when it was ignored at the start (nohup on macOS keeps the terminal)", async () => {
+    // Fails on: handlesHup in src/host/cli.ts without the hupIgnored term (the run registers SIGHUP and a hangup stops a nohup run).
+    const before = process.listenerCount("SIGHUP");
+    const seen: number[] = [];
+    const h = fakeHost();
+    const exec: Exec = async (argv, o) => (seen.push(process.listenerCount("SIGHUP")), h.exec(argv, o));
+    await applyMain({ mode: "apply", config: config({}).path, dryRun: true, host: "hosta" }, { exec, fs: h.fs, out: () => {}, stdinIsTTY: true, hupIgnored: true });
+    expect(seen[0]).toBe(before);
+    seen.length = 0;
+    await applyMain({ mode: "apply", config: config({}).path, dryRun: true, host: "hosta" }, { exec, fs: h.fs, out: () => {}, stdinIsTTY: true, hupIgnored: false });
+    expect(seen[0]).toBe(before + 1);
+    seen.length = 0;
+    await applyMain({ mode: "apply", config: config({}).path, dryRun: true, host: "hosta" }, { exec, fs: h.fs, out: () => {}, stdinIsTTY: true, hupIgnored: true, handleHup: true });
+    expect(seen[0]).toBe(before + 1);
+  });
+
   test("a second signal writes no second stop line and stops once", async () => {
     // Mutant caught: the `if (stopCode !== undefined) return` guard removed (two ABORTED lines, two stops, two exits).
     const log = join(root, "twice.log");
