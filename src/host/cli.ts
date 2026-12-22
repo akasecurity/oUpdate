@@ -7,6 +7,7 @@
 // one-offs for a cask's quarantine: no review, no upgrade. --stale-owners-waiter is the detached owner
 // restart waiter the apply run starts (see apply/owner-waiter.ts); not meant to be run by hand.
 
+import { SIGHUP_IGNORED_AT_START } from "../sighup.ts";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { homedir, hostname, userInfo } from "node:os";
@@ -462,8 +463,13 @@ export function logPath(template: string, now: Date): string {
   return template.replaceAll("{date}", d);
 }
 
-/** Where a signal handler is registered: the process, or a test's emitter. */
+/** Whether the run handles SIGHUP: `handleHup` when given, else when stdin is a terminal and SIGHUP was not ignored at the start. */
+export function handlesHup(deps: { handleHup?: boolean; stdinIsTTY?: boolean; hupIgnored?: boolean }): boolean {
+  return deps.handleHup ?? ((deps.stdinIsTTY ?? !!process.stdin.isTTY) && !(deps.hupIgnored ?? SIGHUP_IGNORED_AT_START === true));
+}
+
 export type StopSignal = "SIGTERM" | "SIGINT" | "SIGHUP";
+/** Where a signal handler is registered: the process, or a test's emitter. */
 export interface SignalSource {
   on(sig: StopSignal, f: () => void): unknown;
   off(sig: StopSignal, f: () => void): unknown;
@@ -489,12 +495,14 @@ export interface ApplyDeps {
    */
   stopLive?: () => Promise<void> | void;
   /**
-   * Handle SIGHUP (default: only when stdin is a terminal). Under nohup or launchd stdin is not a
-   * terminal, and a hangup keeps its default (or nohup's ignore) instead of stopping the run.
+   * Handle SIGHUP (default: only when stdin is a terminal and SIGHUP was not ignored when the process started). Under launchd stdin is not a terminal; under nohup it can be one (macOS nohup leaves
+   * stdin alone), but nohup ignores SIGHUP, and handling it would turn that ignore into a stop. In both a hangup keeps its default (or nohup's ignore) instead of stopping the run.
    */
   handleHup?: boolean;
   /** Whether stdin is a terminal (default: process.stdin.isTTY); decides the SIGHUP default. */
   stdinIsTTY?: boolean;
+  /** Whether SIGHUP was ignored at the start (default: read from the OS at load, src/sighup.ts; unknown counts as not ignored). */
+  hupIgnored?: boolean;
 }
 
 /**
@@ -566,7 +574,7 @@ export async function applyMain(c: Extract<HostCommand, { mode: "apply" | "gatek
   const stopped = (why: string) =>
     emit(real ? `=== ABORTED: ${label} on ${cfg.host} ${why} — this run did NOT complete ===` : `=== STOPPED: ${label} on ${cfg.host} ${why} — not a run, nothing more was done ===`, true);
   const signals = deps.signals ?? process;
-  const handleHup = deps.handleHup ?? (deps.stdinIsTTY ?? !!process.stdin.isTTY);
+  const handleHup = handlesHup(deps);
   const sigs: StopSignal[] = handleHup ? ["SIGTERM", "SIGINT", "SIGHUP"] : ["SIGTERM", "SIGINT"];
   const handlers = sigs.map((sig) => {
     const f = () => {

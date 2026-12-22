@@ -347,6 +347,7 @@
   "test/install-closure-param.test.ts",
   "test/reviewer-key.test.ts",
   "test/setup.test.ts",
-  "test/deploy.test.ts"
+  "test/deploy.test.ts",
+  "test/sighup.test.ts"
  ]
 }

@@ -202,25 +202,41 @@ describe("the verify and its record", () => {
   };
   const args = { host: "host-b", state: "/state.test", peers: ["host-c", "host-d"] };
   test("running, self online and every peer answering: exit 0 and a verified record", async () => {
-    const h = harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 host-c": { rc: 0 }, "ping --c 3 host-d": { rc: 0 } });
+    const h = harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 --until-direct=false host-c": { rc: 0 }, "ping --c 3 --until-direct=false host-d": { rc: 0 } });
     expect(await verify(args, h.deps)).toBe(0);
     expect(h.writes).toEqual([[recordPath("/state.test", "1.80.2"), `${JSON.stringify({ host: "host-b", version: "1.80.2", status: "verified", at: "2026-11-27T12:00:00.000Z" })}\n`]]);
   });
   test("a stopped backend, an offline self or every peer silent: exit 1 and a failed record", async () => {
     for (const h of [
       harness({ "status --json": { rc: 0, out: STATUS({ BackendState: "Stopped" }) } }),
-      harness({ "status --json": { rc: 0, out: STATUS({ Online: false }) }, "ping --c 3 host-c": { rc: 0 }, "ping --c 3 host-d": { rc: 0 } }),
-      harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 host-c": { rc: 1 }, "ping --c 3 host-d": { rc: 1 } }),
+      harness({ "status --json": { rc: 0, out: STATUS({ Online: false }) }, "ping --c 3 --until-direct=false host-c": { rc: 0 }, "ping --c 3 --until-direct=false host-d": { rc: 0 } }),
+      harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 --until-direct=false host-c": { rc: 1 }, "ping --c 3 --until-direct=false host-d": { rc: 1 } }),
     ]) {
       expect(await verify(args, h.deps)).toBe(1);
       expect(JSON.parse(h.writes[0]![1]).status).toBe("failed");
     }
   });
+  test("a pong that came through a relay is an answer: the CLI exits 1 for it unless --until-direct=false is given, and the verify gives it", async () => {
+    // Fails on: the ping argv of tailscale-verify.ts localReach lacking --until-direct=false (the fake CLI, like the real one, exits 1 "direct connection not established" after a relayed pong).
+    const pings: string[][] = [];
+    const cli: Run = async (argv) => {
+      if (argv[1] === "status") return { rc: 0, out: STATUS({}) };
+      pings.push(argv);
+      const direct = argv.includes("--until-direct=false");
+      return { rc: direct ? 0 : 1, out: "pong from host-c via DERP(example) in 41ms\n" };
+    };
+    const deps = { ...harness({}).deps, run: cli };
+    expect(await verify(args, deps)).toBe(0);
+    expect(pings[0]).toEqual([expect.any(String), "ping", "--c", "3", "--until-direct=false", "host-c"]);
+    // No answer at all stays a failure, with the flag as without it.
+    const silent: Run = async (argv) => (argv[1] === "status" ? { rc: 0, out: STATUS({}) } : { rc: 1, out: "no reply\n" });
+    expect(await verify(args, { ...deps, run: silent })).toBe(1);
+  });
   test("one peer answering is enough: the second is pinged only after the first failed, and one silent peer does not fail a healthy host", async () => {
-    const first = harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 host-c": { rc: 0 } });
+    const first = harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 --until-direct=false host-c": { rc: 0 } });
     expect(await verify(args, first.deps)).toBe(0);
-    expect(first.ran.some((l) => l.endsWith("ping --c 3 host-d"))).toBe(false);
-    const second = harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 host-c": { rc: 1 }, "ping --c 3 host-d": { rc: 0 } });
+    expect(first.ran.some((l) => l.endsWith("ping --c 3 --until-direct=false host-d"))).toBe(false);
+    const second = harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 --until-direct=false host-c": { rc: 1 }, "ping --c 3 --until-direct=false host-d": { rc: 0 } });
     expect(await verify(args, second.deps)).toBe(0);
     expect(JSON.parse(second.writes[0]![1]).status).toBe("verified");
   });
@@ -228,13 +244,13 @@ describe("the verify and its record", () => {
     const hung = harness({ "status --json": { rc: 124 } });
     expect(await verify(args, hung.deps)).toBe(1);
     expect(JSON.parse(hung.writes[0]![1]).status).toBe("failed");
-    const ping = harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 host-c": { rc: 124 }, "ping --c 3 host-d": { rc: 124 } });
+    const ping = harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 --until-direct=false host-c": { rc: 124 }, "ping --c 3 --until-direct=false host-d": { rc: 124 } });
     expect(await verify(args, ping.deps)).toBe(1);
     const garbage = harness({ "status --json": { rc: 0, out: "null" } });
     expect(await verify(args, garbage.deps)).toBe(1);
     const missing = harness({ "status --json": { rc: undefined } });
     expect(await verify(args, missing.deps)).toBe(2);
-    const noPing = harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 host-c": { rc: undefined } });
+    const noPing = harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 --until-direct=false host-c": { rc: undefined } });
     expect(await verify(args, noPing.deps)).toBe(2);
     expect(noPing.writes).toEqual([]);
   });
@@ -297,17 +313,17 @@ describe("the verify and its record", () => {
     expect(g.ran).toEqual([]);
   });
   test("a failed status command is a failure though its stdout says Running (nonzero exit is never a pass)", async () => {
-    const h = harness({ "status --json": { rc: 1, out: STATUS({}) }, "ping --c 3 host-c": { rc: 0 }, "ping --c 3 host-d": { rc: 0 } });
+    const h = harness({ "status --json": { rc: 1, out: STATUS({}) }, "ping --c 3 --until-direct=false host-c": { rc: 0 }, "ping --c 3 --until-direct=false host-d": { rc: 0 } });
     expect(await verify(args, h.deps)).toBe(1);
     expect(JSON.parse(h.writes[0]![1]).status).toBe("failed");
   });
   test("a daemon that is not the new version (a system daemon left on the old keg) fails the verify, though status and ping pass", async () => {
     for (const Version of ["1.78.0", "1.80.20", "1.80.2x"]) {
-      const h = harness({ "status --json": { rc: 0, out: STATUS({ Version }) }, "ping --c 3 host-c": { rc: 0 }, "ping --c 3 host-d": { rc: 0 } });
+      const h = harness({ "status --json": { rc: 0, out: STATUS({ Version }) }, "ping --c 3 --until-direct=false host-c": { rc: 0 }, "ping --c 3 --until-direct=false host-d": { rc: 0 } });
       expect(await verify(args, h.deps)).toBe(1);
       expect(JSON.parse(h.writes[0]![1]).status).toBe("failed");
     }
-    expect(await verify(args, harness({ "status --json": { rc: 0, out: STATUS({ Version: "1.80.2" }) }, "ping --c 3 host-c": { rc: 0 }, "ping --c 3 host-d": { rc: 0 } }).deps)).toBe(0);
+    expect(await verify(args, harness({ "status --json": { rc: 0, out: STATUS({ Version: "1.80.2" }) }, "ping --c 3 --until-direct=false host-c": { rc: 0 }, "ping --c 3 --until-direct=false host-d": { rc: 0 } }).deps)).toBe(0);
   });
   test("a host with no peer cannot pass or fail: exit 2, no record, an older record of the version removed", async () => {
     const h = harness({ "status --json": { rc: 0, out: STATUS({}) } });
@@ -320,7 +336,7 @@ describe("the verify and its record", () => {
     const h = harness({ "status --json": { rc: undefined } });
     expect(await verify(args, h.deps)).toBe(2);
     expect(h.removed).toEqual([recordPath("/state.test", "1.80.2")]);
-    const ok = harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 host-c": { rc: 0 }, "ping --c 3 host-d": { rc: 0 } });
+    const ok = harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 --until-direct=false host-c": { rc: 0 }, "ping --c 3 --until-direct=false host-d": { rc: 0 } });
     await verify(args, ok.deps);
     expect(ok.removed).toEqual([]);
   });
@@ -341,7 +357,7 @@ describe("the verify and its record", () => {
     expect(down.slept).toEqual([SETTLE_MS, RETRY_WAIT_MS, RETRY_WAIT_MS]);
   });
   test("an error inside the verify is exit 2, never the exit 1 an uncaught error would give: a failed write, a failed removal", async () => {
-    const w = harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 host-c": { rc: 0 }, "ping --c 3 host-d": { rc: 0 } });
+    const w = harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 --until-direct=false host-c": { rc: 0 }, "ping --c 3 --until-direct=false host-d": { rc: 0 } });
     w.deps.write = async () => { throw new Error("ENOSPC"); };
     expect(await verify(args, w.deps)).toBe(2);
     const rm = harness({ "status --json": { rc: undefined } });
@@ -352,12 +368,12 @@ describe("the verify and its record", () => {
     const down = harness({ "status --json": { rc: 0, out: STATUS({ Online: false }) } });
     down.deps.write = async () => { throw new Error("ENOSPC"); };
     expect(await verify(args, down.deps)).toBe(1);
-    const up = harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 host-c": { rc: 0 }, "ping --c 3 host-d": { rc: 0 } });
+    const up = harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 --until-direct=false host-c": { rc: 0 }, "ping --c 3 --until-direct=false host-d": { rc: 0 } });
     up.deps.write = async () => { throw new Error("ENOSPC"); };
     expect(await verify(args, up.deps)).toBe(2);
   });
   test("a verify of a restored version answers and writes nothing: no record, no removal", async () => {
-    const ok = harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 host-c": { rc: 0 }, "ping --c 3 host-d": { rc: 0 } });
+    const ok = harness({ "status --json": { rc: 0, out: STATUS({}) }, "ping --c 3 --until-direct=false host-c": { rc: 0 }, "ping --c 3 --until-direct=false host-d": { rc: 0 } });
     expect(await verify(args, { ...ok.deps, record: false })).toBe(0);
     const down = harness({ "status --json": { rc: 0, out: STATUS({ Online: false }) } });
     expect(await verify(args, { ...down.deps, record: false })).toBe(1);

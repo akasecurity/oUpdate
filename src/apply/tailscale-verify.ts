@@ -3,7 +3,7 @@
 // Exit 0: reach verified (the host's record says verified); 1: reach failed (the record says failed, the release check rolls back); 2: could not run (no
 // record, an older record for this version is removed, the new version stays and the sweep waits at this host). Without `-- argv` the verify is local:
 // `tailscale status --json` must exit 0 and say BackendState Running, Self.Online and a daemon Version equal to GATE_VERSION (the daemon serving the CLI is
-// the new one, not a system daemon left on the old keg), then `tailscale ping --c 3 <peer>` must answer from at least one peer (all peers failing is a failed reach; none to ping is exit 2). A tailscale command that hangs past its limit or exits nonzero is a failed reach (exit 1); exit 2 is only for a tailscale that cannot be started.
+// the new one, not a system daemon left on the old keg), then `tailscale ping --c 3 --until-direct=false <peer>` must answer from at least one peer (all peers failing is a failed reach; none to ping is exit 2). A tailscale command that hangs past its limit or exits nonzero is a failed reach (exit 1); exit 2 is only for a tailscale that cannot be started.
 // The whole check is tried up to ATTEMPTS times before a failure is the verdict, so the record is written once, from the final verdict (the release check
 // runs it with no retry of its own). With `-- argv` that command decides (exit 0 pass, 1 fail, anything else could not run), e.g. one that runs the ping
 // from a peer.
@@ -95,7 +95,9 @@ async function localReach(run: Run, peers: string[], version: string, log: (s: s
   }
   // One peer answering is enough (a peer asleep or rebooting is not this host's failure); every peer failing while this host is online is a failed reach.
   for (const p of peers) {
-    const r = await run([TAILSCALE, "ping", "--c", "3", p]);
+    // --until-direct=false: the CLI exits 1 ("direct connection not established") when every pong came through a relay, though the peer answered. An answer through a relay is an answer; the three pings
+    // are always sent (3 x the CLI's 5 s wait for a pong is up to about 20 s, inside PING_TIMEOUT_MS); no answer at all is still rc 1.
+    const r = await run([TAILSCALE, "ping", "--c", "3", "--until-direct=false", p]);
     if (r.rc === undefined) return 2;
     if (r.rc === 0 && !r.cut) return 0;
     log(r.rc === 0 ? `tailscale ping ${p}: the output is longer than the verify reads — not an answer` : `tailscale ping ${p}: rc ${r.rc}`);
