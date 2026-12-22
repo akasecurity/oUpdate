@@ -182,6 +182,16 @@ describe("staleKegCheck: detection", () => {
     expect((await staleKegCheck(fakeEnv({ lsof, dirs: [] }).env, opts().o)).blind).toBe(true);
     expect((await staleKegCheck(fakeEnv({ lsof, dirs: [], psAll: "" }).env, opts().o)).blind).toBeUndefined();
   });
+  test("another user's old daemon of a package this host leaves alone (a root-copy host's tailscale) gets the unload advice, in the log and in the note (OUP-711)", async () => {
+    // Fails on: otherUsersStale / the note ignoring leftAlonePkgs (kegs.ts): the digest then told the operator to restart the old daemon, which brings it up beside the root copy.
+    const psAll = `  30   0 ${CELLAR}/tailscale/1.0_old/bin/tailscaled --state=/x`;
+    const { env, calls } = fakeEnv({ lsof: [lsofLine("5", "/usr/lib/libSystem.B.dylib")], dirs: [], psAll });
+    const v = await staleKegCheck(env, opts({ leftAlonePkgs: new Set(["tailscale"]) }).o);
+    expect(v.note).toBe("STALE KEG: tailscale(another user's pid 30, this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand) still running from a deleted keg");
+    expect(v.log.join("\n")).toContain("this host leaves tailscale alone (root copy): unload that old job by hand");
+    expect(v.log.join("\n")).not.toContain("restart it as that user");
+    expect(calls.some((c) => c.includes("kickstart"))).toBe(false);
+  });
   test("another user's process on a deleted keg (lsof cannot list it) is named in the note, never restarted", async () => {
     // Fails on: staleKegCheck reading only lsof's maps, which list no process of another user: the note stayed empty.
     const psAll = [

@@ -235,7 +235,7 @@ export interface KegOptions {
  * How a package's stale holders were handled, in the order the STALE KEG note names them. Counted
  * per launchd target, or per pid for job runner jobs and orphans.
  */
-const CATEGORIES = ["restarted", "waiting", "busy", "failed", "jobs", "orphans", "left", "reported"] as const;
+const CATEGORIES = ["restarted", "waiting", "busy", "failed", "jobs", "orphans", "left", "reported", "rootcopy"] as const;
 type Category = (typeof CATEGORIES)[number];
 
 /** `--job <id>` of a `<runner> run` command line for one of `runners` ("?" without one), or undefined when it is not one. */
@@ -244,6 +244,9 @@ export function runnerJob(command: string, runners: readonly string[]): string |
   if (!named || !/\srun(\s|$)/.test(command)) return undefined;
   return command.match(/\s--job\s+(\S+)/)?.[1] ?? "?";
 }
+
+/** A root-copy host's old tailscale job on a gone keg: the way out is the job's, never a restart (the digest reads "unload the old job by hand", digest.ts). */
+const ROOT_COPY_ADVICE = "this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand";
 
 /** One category of a package's outcomes, as the STALE KEG note names it. */
 function describeOutcome(c: Category, ids: string[]): string {
@@ -257,6 +260,8 @@ function describeOutcome(c: Category, ids: string[]): string {
     case "orphans": return `orphans ${n}: pid ${ids.join(" ")}, add a staleOwners command entry`;
     case "left": return `restart left to its owner${n > 1 ? ` ${n}` : ""}`;
     case "reported": return `reported only, not on the restart list${n > 1 ? ` ${n}` : ""}`;
+    // A root-copy host's old daemon on a gone keg: the way out is the job's, not a restart (the digest reads this wording, digest.ts).
+    case "rootcopy": return `${ROOT_COPY_ADVICE}${n > 1 ? ` ${n}` : ""}`;
   }
 }
 
@@ -297,7 +302,7 @@ export interface StaleKegResult {
  * child started in another login, say), so `ps` names them by the keg path in their command line. Read-only: they are
  * reported, never restarted. Run as root lsof already sees every process, so nothing is asked. A ps that fails is a log line.
  */
-async function otherUsersStale(env: KegEnv, cellar: string, log: string[], isKept: (keg: string) => boolean = () => false, keptPkgs: ReadonlySet<string> = new Set()): Promise<{ found: Map<string, string[]>; blind: boolean; optHolders: Set<string> }> {
+async function otherUsersStale(env: KegEnv, cellar: string, log: string[], isKept: (keg: string) => boolean = () => false, keptPkgs: ReadonlySet<string> = new Set(), leftAlone: ReadonlySet<string> = new Set()): Promise<{ found: Map<string, string[]>; blind: boolean; optHolders: Set<string> }> {
   const found = new Map<string, string[]>();
   const optHolders = new Set<string>();
   if (env.uid === 0) return { found, blind: false, optHolders };
@@ -326,7 +331,7 @@ async function otherUsersStale(env: KegEnv, cellar: string, log: string[], isKep
       const keg = `${prefix}${pkg}/${ver}`;
       const kept = isKept(keg);
       if (!kept && (await env.isDir(keg))) continue;
-      log.push(`  STALE KEG: ${pkg} — pid ${m[1]} (uid ${m[2]}) still running from ${ver}, ${kept ? "the old keg kept because its restart was not made cleanly" : "which no longer exists"}; another user's process: not restarted here, restart it as that user`);
+      log.push(`  STALE KEG: ${pkg} — pid ${m[1]} (uid ${m[2]}) still running from ${ver}, ${kept ? "the old keg kept because its restart was not made cleanly" : "which no longer exists"}; another user's process: not restarted here, ${leftAlone.has(pkg) ? "this host leaves tailscale alone (root copy): unload that old job by hand" : "restart it as that user"}`);
       found.set(pkg, [...(found.get(pkg) ?? []), m[1]!]);
       break;
     }
@@ -364,9 +369,9 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   }
   const held = kegHolders(maps, cellar);
   const keptPkgs = new Set([...(o.keptRacks?.keys() ?? [])].map((r) => basename(r)));
-  const { found: others, blind, optHolders } = await otherUsersStale(env, cellar, log, isKept, keptPkgs);
+  const { found: others, blind, optHolders } = await otherUsersStale(env, cellar, log, isKept, keptPkgs, o.leftAlonePkgs);
   for (const p of [...others.keys(), ...optHolders]) stalePkgs.add(p);
-  const othersNote = others.size ? `STALE KEG: ${[...others].map(([p, pids]) => `${p}(another user's pid ${pids.join(" ")})`).join(" ")} still running from a deleted keg` : "";
+  const othersNote = others.size ? `STALE KEG: ${[...others].map(([p, pids]) => `${p}(another user's pid ${pids.join(" ")}${o.leftAlonePkgs?.has(p) ? `, ${ROOT_COPY_ADVICE}` : ""})`).join(" ")} still running from a deleted keg` : "";
   /** Another user's stale process leads the note: the stuck tail (" [ ... ]") stays last. */
   const fin = (r: StaleKegResult): StaleKegResult => (othersNote ? { ...r, note: r.note ? `${othersNote}; ${r.note}` : othersNote } : r);
   // A row from an earlier run clears only when this run saw everything: lsof answered completely and every keg a process
@@ -922,7 +927,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     if (o.leftAlonePkgs?.has(h.pkg)) {
       log.push(staleLine, `    ${h.pkg}: this host runs its daemon from a root copy (apply.tailscaleRootCopy) — pid ${h.pid} is reported, never restarted or queued here`);
       add(stale, h.pkg);
-      mark(h.pkg, "reported", h.pid);
+      mark(h.pkg, "rootcopy", h.pid);
       reportedKegs.add(h.keg);
       return;
     }

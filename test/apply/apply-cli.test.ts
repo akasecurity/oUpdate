@@ -97,6 +97,40 @@ describe("ownerWaiterMain", () => {
     expect(calls).toContain("/opt/busy.test/check");
     expect(calls.some((x) => x.includes("kickstart"))).toBe(false);
   });
+  test("a root-copy host: a tailscale restart queued before the setting is dropped with an outcome line, never run; another job's entry is still worked (OUP-711)", async () => {
+    // Fails on: cli.ts ownerWaiterMain (`leaveAlone` not passed) or owner-waiter.ts workQueue (the `leaveAlone` check dropped): the old daemon was kickstarted by a waiter that was queued before the setting.
+    const c = config({ tailscaleRootCopy: { label: "com.example.tailscaled", program: "/usr/local/libexec/tailscaled-main" }, staleOwners: [{ match: "sh.brew.tailscale", probe: ["/opt/probe.test/idle"] }, { match: "org.example.*", probe: ["/opt/probe.test/idle"] }] });
+    const q = join(c.dir, "state", "owner-restarts", "queue");
+    mkdirSync(q, { recursive: true });
+    const keg = join(c.dir, "Cellar", "tailscale", "1.0");
+    writeFileSync(join(q, "system%2Fsh.brew.tailscale.json"), JSON.stringify({ label: "sh.brew.tailscale", target: "system/sh.brew.tailscale", pid: "20", keg }));
+    writeFileSync(join(q, "gui%2F501%2Forg.example.svc.json"), JSON.stringify({ label: "org.example.svc", target: "gui/501/org.example.svc", pid: "21", keg: join(c.dir, "Cellar", "bun", "1.0_old") }));
+    const calls: string[] = [];
+    const exec: Exec = async (argv) => (calls.push(argv.join(" ")), { rc: 1, out: "", err: "" });
+    await ownerWaiterMain({ mode: "owner-waiter", config: c.path }, { exec, out: () => {} });
+    const outs = join(c.dir, "state", "owner-restarts", "outcomes");
+    const lines = readdirSync(outs).map((x) => readFileSync(join(outs, x), "utf8"));
+    expect(lines.some((l) => /^not tried: sh\.brew\.tailscale: .*root copy.*dropped, never run\n$/.test(l))).toBe(true);
+    expect(calls.filter((x) => x.includes("sh.brew.tailscale"))).toEqual([]);
+    expect(readdirSync(q)).toEqual([]);
+    // The other job was looked at (its owner is asked about), so the rule drops tailscale only.
+    expect(calls.some((x) => x.includes("org.example.svc"))).toBe(true);
+  });
+  test("a root-copy host: an in-progress record left by a waiter killed before it acted (phase waiting) goes back to the queue and is dropped, never run (OUP-711)", async () => {
+    // Fails on: the in-progress record worked directly instead of through the queue read (owner-waiter.ts): the old daemon was restarted by a resumed record.
+    const c = config({ tailscaleRootCopy: { label: "com.example.tailscaled", program: "/usr/local/libexec/tailscaled-main" }, staleOwners: [{ match: "sh.brew.tailscale", probe: ["/opt/probe.test/idle"] }] });
+    const dir = join(c.dir, "state", "owner-restarts");
+    mkdirSync(join(dir, "queue"), { recursive: true });
+    const item = { label: "sh.brew.tailscale", target: "system/sh.brew.tailscale", pid: "20", keg: join(c.dir, "Cellar", "tailscale", "1.0") };
+    writeFileSync(join(dir, "inprogress.json"), JSON.stringify({ phase: "waiting", item }));
+    const calls: string[] = [];
+    const exec: Exec = async (argv) => (calls.push(argv.join(" ")), { rc: 1, out: "", err: "" });
+    await ownerWaiterMain({ mode: "owner-waiter", config: c.path }, { exec, out: () => {} });
+    const outs = join(dir, "outcomes");
+    expect(readdirSync(outs).map((x) => readFileSync(join(outs, x), "utf8")).some((l) => /^not tried: sh\.brew\.tailscale: .*dropped, never run\n$/.test(l))).toBe(true);
+    expect(calls.filter((x) => x.includes("sh.brew.tailscale") || x.includes("kickstart"))).toEqual([]);
+    expect(readdirSync(join(dir, "queue"))).toEqual([]);
+  });
   test("passes the config's restartHelper: a queued job of a package it lists is restarted by the helper, never by sudo launchctl kickstart (OUP-685)", async () => {
     // Fails on cli.ts ownerWaiterMain (restartHelper not passed to the waiter): `sudo -n launchctl kickstart` ran on a host whose sudoers allows only the helper.
     const helperPath = join(root, `helper${++n}`);

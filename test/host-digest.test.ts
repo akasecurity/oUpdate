@@ -332,6 +332,25 @@ describe("renderDigest: summary parts", () => {
     expect(section(text, "Waiting on you")).toBe("- pg: still on a deleted keg for 4 runs since 2026-10-29; restart it by hand");
   });
 
+  test("a root-copy host's old daemon on a deleted keg waits with the advice to unload that job, never to restart it, in the first run and in the stuck tail (OUP-711)", () => {
+    // Fails on: digest.ts giving "restart it" for the note kegs.ts writes for a root-copy host (describeOutcome "rootcopy").
+    const note = "tailscale(this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand)";
+    const first = digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: ${note} still running from a deleted keg\n`);
+    expect(section(first, "Waiting on you")).toBe("- tailscale(this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand): still running from a deleted keg; on a root-copy host it is never restarted here, unload that job (see the run log)");
+    expect(first).not.toContain("restart it");
+    const stuck = digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: ${note} still running from a deleted keg [tailscale(4 runs, since 2026-10-29) ]\n`);
+    expect(section(stuck, "Waiting on you")).toContain("- tailscale: still on a deleted keg for 4 runs since 2026-10-29; unload that job by hand, it is never restarted here");
+    expect(stuck).not.toContain("restart it by hand");
+  });
+  test("the unload advice is for the tailscale part of a stale-keg note only; another package in the line keeps its restart advice, and another user's old daemon gets the unload advice too (OUP-711)", () => {
+    // Fails on: digest.ts giving one advice for the whole STALE KEG line: postgresql was told to be unloaded, or tailscale to be restarted.
+    const ts = "tailscale(this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand)";
+    const both = digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: postgresql(FAILED 1) ${ts} still running from a deleted keg\n`);
+    expect(section(both, "Waiting on you")).toBe("- postgresql(FAILED 1): still running from a deleted keg; restart it (see the run log)\n- tailscale(this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand): still running from a deleted keg; on a root-copy host it is never restarted here, unload that job (see the run log)");
+    const other = digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: tailscale(another user's pid 77, this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand) still running from a deleted keg\n`);
+    expect(section(other, "Waiting on you")).toContain("unload that job");
+    expect(other).not.toContain("restart it (see the run log)");
+  });
   test("services on hold or deferred after an upgrade show as held, with the reason", () => {
     const text = digest("=== studio summary ===\n  brew: upgraded: redis svc other pg; restarted: redis(sys) svc(on hold, not restarted) other(deferred to idle waiter) pg(FAILED to restart)\n");
     expect(section(text, "Held")).toBe("- svc: on hold, not restarted\n- other: not restarted (deferred to idle waiter)");
@@ -798,6 +817,28 @@ describe("the root-copy tailscale daemon part (OUP-701)", () => {
     const text = "tailscale: a check of 1.80.2 from before the root copy is open: it is kept as it is, nothing is restarted, verified, uninstalled or recorded for it";
     expect(waits(`release check: ${text}`)).toBe("- tailscale: a check of 1.80.2 from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)");
     expect(digest(line(`release check: ${text}`))).not.toContain("unrecognized");
+  });
+  test("an open check with no version read is still a wait, not a note (OUP-711)", () => {
+    // Fails on: the open-check pattern of digest.ts matching one word (`\\S+`): "an unread version" was filed under Notes.
+    const text = "tailscale: a check of an unread version from before the root copy is open: it is kept as it is, nothing is restarted, verified, uninstalled or recorded for it";
+    expect(waits(`release check: ${text}`)).toBe("- tailscale: a check of an unread version from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)");
+  });
+  test("the hold note of this host's turn and an open check in one line: no fragment is unrecognized, the open check still waits with what to do (OUP-711)", () => {
+    // Fails on: run-brew.ts and tailscale-root-copy.ts writing "; " inside the hold note (the digest splits the line on it): the second half showed as "unrecognized: docs/...".
+    const hold = "tailscale held at this host's turn: the root copy is on 1.80.2, the same release as the keg 1.80.2_1, a revision of the keg is not shown in the daemon's version, so whether the root step is due is not known (later hosts wait, see docs/tailscale-upgrades.md)";
+    const open = "tailscale: a check of 1.80.2 from before the root copy is open: it is kept as it is, nothing is restarted, verified, uninstalled or recorded for it";
+    const text = digest(`=== studio summary ===\n  brew: release check: ${hold}, ${open}\n`);
+    expect(text).not.toContain("unrecognized");
+    expect(section(text, "Waiting on you")).toBe("- tailscale: held at this host's turn, every later host waits (the root copy is on 1.80.2, the same release as the keg 1.80.2_1, a revision of the keg is not shown in the daemon's version, so whether the root step is due is not known); the way out is in docs/tailscale-upgrades.md\n- tailscale: a check of 1.80.2 from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)");
+  });
+  test("a host WITHOUT the root-copy key whose turn is held waits on you, also when another package upgraded in the same run (OUP-711)", () => {
+    // Fails on: no digest pattern for the hold of this host's turn: the one-fragment note was filed under Notes, and every later host waited with nothing under "Waiting on you".
+    const hold = "tailscale held at this host's turn: system/sh.brew.tailscale is not running (later hosts wait, see docs/tailscale-upgrades.md)";
+    for (const core of ["upgraded: other", "nothing to update"]) {
+      const text = digest(`=== studio summary ===\n  brew: ${core}; release check: ${hold}\n`);
+      expect(section(text, "Waiting on you")).toBe("- tailscale: held at this host's turn, every later host waits (system/sh.brew.tailscale is not running); the way out is in docs/tailscale-upgrades.md");
+      expect(text).not.toContain("unrecognized");
+    }
   });
 });
 

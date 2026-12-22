@@ -368,6 +368,8 @@ export interface OwnerWaiterOptions {
    * kickstart), never from the queue file. Absent (tests): the queued restart.
    */
   staleOwners?: readonly StaleOwner[];
+  /** A queued entry the run leaves alone by rule (a root-copy host's tailscale, tailscale-root-copy.ts): dropped with an outcome line, never worked. */
+  leaveAlone?: (q: QueuedOwner) => string | undefined;
   /** A release check's inline restart: an owner no entry matches, not named, keeps the job as recorded (never dropped mid-check). */
   keepUnmatched?: boolean;
   /**
@@ -968,6 +970,13 @@ async function workQueue(env: OwnerWaiterEnv, o: OwnerWaiterOptions): Promise<nu
     // A queue entry never says it is a release check's (named, required): those are set only inline, from the config.
     delete q.named;
     delete q.required;
+    // A restart queued before the root-copy setting existed must not run after it: dropped here, right before anything acts on it.
+    const alone = o.leaveAlone?.(q);
+    if (alone !== undefined) {
+      await env.remove(file);
+      await outcome(`not tried: ${shown(alone)}`);
+      continue;
+    }
     // The job as the config names it now: what runs, and what a stopped waiter's record names, is that.
     const d = ops.derive(q);
     if (!d) {

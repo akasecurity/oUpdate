@@ -403,7 +403,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   // this run's pending set, and the cleanup protection below is all it does.
   if (sweepLock.held === false) for (const k of [...rcPending.keys()]) if (findCheck(cfg.releaseChecks, k)?.builtin) rcPending.delete(k);
   // A restart helper an earlier run left running as root (its record names the pid and start time): held for this run too.
-  seedHelpers(rcPending.values(), helperRunning, helperStartTime);
+  // The set-aside tailscale record's helper counts too: a root restart still running from before the setting holds the waiter for other owners, as it did (the record itself is never written).
+  seedHelpers([...rcPending.values(), ...rcOpenLeft.values()], helperRunning, helperStartTime);
   await loadHelperSeeds(fs, helperSeedFile, helperRunning, psStartTimeUtc, helperWithheld, log).catch((e) => log.push(`  WARNING: ${helperSeedFile} not read (${e instanceof Error ? e.message : "error"})`));
   const rcThisRun = new Set<string>();
   const rcUnchecked = new Map<string, { owners: string[]; name: string; ran?: boolean }>();

@@ -2,6 +2,7 @@
 // This is the check before anything is installed: every part must be right, or tailscale is held with the one reason that failed. Everything here only reads, through the run's
 // own exec and file system, so a test needs no root: an owner, mode or ACL that cannot be read is a hold, never a pass.
 
+import { basename, dirname } from "node:path";
 import { parsePrintCommand } from "./owner-waiter.ts";
 import { TAILSCALE_LABELS, plistTarget } from "./restart-gate.ts";
 import { baseVersion, sameVersion } from "./tailscale-sweep.ts";
@@ -26,11 +27,21 @@ export interface RootCopyConfig {
 export const ROOT_COPY_UNFINISHED = "this version of oUpdate cannot finish an upgrade on a root-copy host yet";
 
 /**
- * THE rule of a root-copy host: this run leaves tailscale alone. Asked by every place that restarts, queues, recovers, verifies or records something for tailscale (the stale-keg step's
- * leftAlonePkgs, the loading of the pending records, the release check section; see README, Host apply): true for the package named (a name or a tap-qualified name) when the setting is on.
+ * THE rule of a root-copy host: this run leaves tailscale alone. Asked in two places (run.ts, when the pending records are loaded, and run-steps.ts, for the stale-keg step's leftAlonePkgs);
+ * the release check section reads the map the first one sets aside, and the sweep gate reads the key itself (run-brew.ts). True for the package named (a name or a tap-qualified name) when the setting is on.
  * What it covers: an open check from before the root copy (its record is set aside untouched), and an old job on a keg that is gone (reported, never restarted or queued).
  */
 export const leavesTailscaleAlone = (cfg: { tailscaleRootCopy?: unknown }, name: string): boolean => cfg.tailscaleRootCopy !== undefined && name.split("/").at(-1) === "tailscale";
+
+/**
+ * The same rule for a queued owner restart (the owner waiter's queue): an entry for a known Tailscale label, or for a keg of the tailscale rack, is left alone on a root-copy host. A restart
+ * queued before the setting existed must not run after it, by the waiter or by a run: asked right before the waiter acts and where the queue is read (owner-waiter.ts, run-release.ts).
+ */
+export const leavesQueuedTailscaleAlone = (cfg: { tailscaleRootCopy?: unknown }, q: { label: string; target: string; keg: string }): boolean =>
+  cfg.tailscaleRootCopy !== undefined && (TAILSCALE_LABELS.some((l) => q.label === l || q.target.endsWith(`/${l}`)) || basename(dirname(q.keg)) === "tailscale");
+
+/** What the waiter or a run logs for a queued entry it drops under the rule. */
+export const queuedLeftAloneText = (label: string): string => `${label}: this host runs its tailscale daemon from a root copy (apply.tailscaleRootCopy), so the restart queued before it is dropped, never run`;
 
 /** What a run says about a tailscale check that was open when the setting was turned on (a dry run says what a live run does not do). */
 export const openCheckText = (version: string | undefined, dry: boolean): string =>
@@ -108,6 +119,6 @@ export async function rootCopyNotReady(env: RootCopyEnv, rc: RootCopyConfig, cur
   if (versionBehind(daemon, current)) return `root copy is on ${baseVersion(daemon)}, the keg is on ${baseVersion(current)}: the root step is due`;
   if (!sameVersion(daemon, current)) return `the root copy runs ${baseVersion(daemon)}, not the ${baseVersion(current)} in use`;
   // The same release, but a revision (_N) is a new bottle of it, which the daemon's own version string never shows: what is known is said, not "equal".
-  if (/_\d+$/.test(current.trim())) return `the root copy is on ${baseVersion(daemon)}, the same release as the keg ${current.trim()}; a revision of the keg is not shown in the daemon's version, so whether the root step is due is not known`;
+  if (/_\d+$/.test(current.trim())) return `the root copy is on ${baseVersion(daemon)}, the same release as the keg ${current.trim()}, a revision of the keg is not shown in the daemon's version, so whether the root step is due is not known`;
   return "";
 }

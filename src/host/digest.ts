@@ -23,6 +23,23 @@ const MAX_REASON = 200;
 /** Longest Behind list in the digest; the rest is a "+N more" row (the run log and last-run.json keep every package). */
 const BEHIND_ROWS = 20;
 const words = (s: string) => s.split(/\s+/).filter(Boolean);
+/** The space-separated items of a stale-keg note, a space inside a bracket kept: "a(x y) b(z)" is two items. */
+const topLevelWords = (s: string): string[] => {
+  const out: string[] = [];
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === "(") depth++;
+    else if (c === ")") depth = Math.max(0, depth - 1);
+    else if (c === " " && depth === 0) {
+      if (i > from) out.push(s.slice(from, i));
+      from = i + 1;
+    }
+  }
+  if (from < s.length) out.push(s.slice(from));
+  return out;
+};
 // Whole escape sequences (CSI "ESC [ ... letter", OSC "ESC ] ... BEL|ST"), then the remaining controls.
 const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?)/g;
 /**
@@ -236,8 +253,11 @@ const PARTS: Part[] = [
     on: (m, o) => {
       for (const note of rcNotes(m[1]!)) {
         // A tailscale check left open when the root copy was set up waits on a person for ever (apply.tailscaleRootCopy): decide it or clear it by hand.
-        const open = /^tailscale: a check of (\S+) from before the root copy is open/.exec(note);
-        if (open) o.waiting.push(`tailscale: a check of ${open[1]} from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)`);
+        const open = /^tailscale: a check of (.+?) from before the root copy is open/.exec(note);
+        // This host's turn is stuck, so every later host waits: a person has to act, on a host with the root-copy key or without it (the note is one fragment, run-brew.ts).
+        const held = /^tailscale held at this host's turn: (.+?)(?: \(later hosts wait, see docs\/tailscale-upgrades\.md\))?$/.exec(note);
+        if (held) o.waiting.push(`tailscale: held at this host's turn, every later host waits (${one(held[1]!)}); the way out is in docs/tailscale-upgrades.md`);
+        else if (open) o.waiting.push(`tailscale: a check of ${open[1]} from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)`);
         else if (!RC_BAD.test(note)) o.notes.push(`release check: ${one(note)}`);
         // A FAILED part naming the check already waits on you for it.
         else if (!o.failed.has(`release-check:${note.match(/^[^\s:]+/)?.[0] ?? ""}`)) o.waiting.push(`release check: ${one(note)}; read the run log`);
@@ -275,7 +295,14 @@ const PARTS: Part[] = [
   { re: /^(\S+) stale — (.*)$/, on: (m, o) => (/FAILED|not handed off/.test(m[2]!) ? o.waiting : o.notes).push(`${one(m[1]!)}: still runs an old version; ${one(m[2]!)}`) },
   // src/apply/kegs.ts notes.
   { re: /^restarted onto new keg: (.*)$/, on: (m, o) => void o.notes.push(`restarted onto the new keg: ${words(m[1]!).map(one).join(", ")}`) },
-  { re: /^STALE KEG: (.+) still running from a deleted keg$/, on: (m, o) => void o.waiting.push(`${one(m[1]!)}: still running from a deleted keg; restart it (see the run log)`) },
+  { re: /^STALE KEG: (.+) still running from a deleted keg$/, on: (m, o) => {
+    // One note names every stale package: "pkg(outcomes) pkg(outcomes)". The advice is per package: a root-copy host's old tailscale daemon is never restarted here (unload that job), any other package is restarted.
+    const unload: string[] = [];
+    const restart: string[] = [];
+    for (const item of topLevelWords(m[1]!)) (/unload the old job by hand/.test(item) ? unload : restart).push(item);
+    if (restart.length) o.waiting.push(`${one(restart.join(" "))}: still running from a deleted keg; restart it (see the run log)`);
+    if (unload.length) o.waiting.push(`${one(unload.join(" "))}: still running from a deleted keg; on a root-copy host it is never restarted here, unload that job (see the run log)`);
+  } },
   { re: /^STALE KEG: (\S+) handed to (\S+) \((.*)\)$/, on: (m, o) => void o.notes.push(`${one(m[1]!)}: on a deleted keg, its restart handed to ${one(m[2]!)} (${one(m[3]!)})`) },
   { re: /^STALE KEG: (\S+) not handed to (.*)$/, on: (m, o) => void o.waiting.push(`${one(m[1]!)}: still on a deleted keg and not handed to ${one(m[2]!)}; restart it`) },
   { re: /^LINKAGE CHECK FAILED: /, on: (m, o) => void o.waiting.push(`${one(m.input!)}; read the run log`) },
@@ -356,7 +383,11 @@ function readLine(text: string, lane: string, o: Out) {
     // kegs.ts ends its note with " [<pkg>(N runs, since D) ... ]": the packages stale run after run. Only the brew lane carries it (the stale-keg step), so reviewer text in another lane cannot forge one.
     const st = lane === "brew" ? frag.match(STUCK_TAIL) : null;
     if (st) {
-      for (const s of st[2]!.matchAll(STUCK_ITEM)) o.waiting.push(`${one(s[1]!)}: still on a deleted keg for ${s[2]} runs since ${one(s[3]!)}; restart it by hand`);
+      for (const s of st[2]!.matchAll(STUCK_ITEM)) {
+        // A root-copy host's old daemon is never restarted here: its note says so (kegs.ts), and the advice is to unload that job.
+        const rootCopy = (st[1] ?? "").includes(`${s[1]!}(this host runs its daemon from a root copy`);
+        o.waiting.push(`${one(s[1]!)}: still on a deleted keg for ${s[2]} runs since ${one(s[3]!)}; ${rootCopy ? "unload that job by hand, it is never restarted here" : "restart it by hand"}`);
+      }
       frag = (st[1] ?? "").trim();
     }
     if (!frag) continue;

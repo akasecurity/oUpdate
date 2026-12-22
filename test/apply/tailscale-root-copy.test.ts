@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { parseApplyConfig } from "../../src/apply/config.ts";
 import { pinnedDaemonNote } from "../../src/apply/pinned-daemon.ts";
-import { pathChain, rootCopyNotReady, type RootCopyEnv } from "../../src/apply/tailscale-root-copy.ts";
+import { leavesQueuedTailscaleAlone, pathChain, rootCopyNotReady, type RootCopyEnv } from "../../src/apply/tailscale-root-copy.ts";
 
 const LABEL = "com.example.tailscaled";
 const PROGRAM = "/usr/local/libexec/tailscaled-main";
@@ -25,6 +25,17 @@ describe("config: tailscaleRootCopy", () => {
     expect(bad({ deferred: [{ ...svc, label: ["com.vendor.one", LABEL] }], tailscaleRootCopy: RC })).toThrow(`apply.deferred[0].label names ${LABEL}`);
     expect(parse({ deferred: [{ ...svc, label: ["com.vendor.one", `${LABEL}-menu`] }], tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
     expect(parse({ deferred: [{ ...svc, label: LABEL }] }).deferred[0]!.label).toEqual([LABEL]);
+  });
+  test("a queued entry is tailscale's by its label, by its target alone, or by its keg alone; another job is not, and nothing is dropped without the setting (OUP-711)", () => {
+    // Fails on: leavesQueuedTailscaleAlone (tailscale-root-copy.ts) testing the label only, or the target only, or the keg only: a custom-label job on the tailscale rack, or a known target with another label, was still restarted.
+    const on = { tailscaleRootCopy: RC };
+    const q = (label: string, target: string, keg: string) => ({ label, target, keg });
+    expect(leavesQueuedTailscaleAlone(on, q("sh.brew.tailscale", "gui/501/other", "/c/Cellar/other/1.0"))).toBe(true);
+    expect(leavesQueuedTailscaleAlone(on, q("org.example.custom", "system/sh.brew.tailscale", "/c/Cellar/other/1.0"))).toBe(true);
+    expect(leavesQueuedTailscaleAlone(on, q("org.example.custom", "gui/501/org.example.custom", "/c/Cellar/tailscale/1.0"))).toBe(true);
+    expect(leavesQueuedTailscaleAlone(on, q("org.example.custom", "gui/501/org.example.custom", "/c/Cellar/tailscale-extra/1.0"))).toBe(false);
+    expect(leavesQueuedTailscaleAlone(on, q("org.example.custom", "gui/501/org.example.custom", "/c/Cellar/other/1.0"))).toBe(false);
+    expect(leavesQueuedTailscaleAlone({}, q("sh.brew.tailscale", "system/sh.brew.tailscale", "/c/Cellar/tailscale/1.0"))).toBe(false);
   });
   test("every config error names its key", () => {
     expect(bad({ tailscaleRootCopy: "x" })).toThrow("apply.tailscaleRootCopy must be an object");
@@ -68,6 +79,35 @@ describe("config: tailscaleRootCopy", () => {
     expect(parse({ labelRestart: { "org.example.other": "skip" }, tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
     expect(bad({ riskyKeepPrevious: ["tailscale", "gadget"], releaseChecks: [{ formula: "gadget", command: ["/opt/gate.test/check"], owners: [LABEL] }], tailscaleRootCopy: RC })).toThrow(`names ${LABEL}`);
   });
+  test("a deferred service is refused by the program's file name only, never by a label; a runningApps launchd entry only by the exact label (OUP-711)", () => {
+    // Fails on: config.ts `label.includes(d.name)` kept (a service named "example" refused beside com.example.tailscaled) and `h.launchd.includes(label)` kept (a menu-bar app's label refused as the daemon's).
+    const svc = { name: "example", waiter: "/opt/w.test/w", holdFile: "/opt/w.test/hold", quarantineFile: "/opt/w.test/q", outcomeFile: "/opt/w.test/o", restartLog: "/opt/w.test/l" };
+    expect(parse({ deferred: [svc], tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
+    expect(parse({ runningApps: [{ cask: "example", policy: "restart", stop: { launchd: `${LABEL}-menu` }, start: { launchd: `${LABEL}-menu`, bootstrap: "/Library/LaunchDaemons/x.plist" } }], tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
+  });
+  test("a command that names the job is refused wherever it is written: a runningApps argv, a runtime restart, an app bundle's restart, a staleOwners restart argv (OUP-711)", () => {
+    // Fails on: config.ts rootCopyArgvs / the `argvs` refusal removed: each of these loaded and could kickstart the copy outside the root step.
+    const kick = ["/bin/launchctl", "kickstart", "-k", `system/${LABEL}`];
+    expect(bad({ runningApps: [{ cask: "example", policy: "restart", stop: ["/opt/x.test/quit"], start: ["/bin/launchctl", "kickstart", `system/${LABEL}`] }], tailscaleRootCopy: RC })).toThrow(`apply.runningApps[0].start names ${LABEL}`);
+    expect(bad({ restart: { services: [{ name: "svc", command: kick, order: 1 }] }, tailscaleRootCopy: RC })).toThrow(`apply.restart.services[0].command names ${LABEL}`);
+    expect(bad({ appBundles: [{ name: "x", app: "/Applications/X.app", repo: "own/x", asset: "x", restart: kick }], tailscaleRootCopy: RC })).toThrow(`apply.appBundles[0].restart names ${LABEL}`);
+    expect(bad({ staleOwners: [{ command: "/opt/other/x *", restart: kick }], tailscaleRootCopy: RC })).toThrow(`apply.staleOwners[0].restart names ${LABEL}`);
+    // The hooks and the other owners' argvs too (OUP-711): labelRestart for ANOTHER label, a release check's command/before/after, restart.guard, a probe or health.
+    // Fails on: rootCopyArgvs reading only four places (config.ts): each of these loaded and could restart the copy outside the root step.
+    const kickSudo = ["/usr/bin/sudo", "-n", "/bin/launchctl", "kickstart", "-k", `system/${LABEL}`];
+    const gate = { formula: "gadget", command: ["/opt/gate.test/check"] };
+    expect(bad({ labelRestart: { "org.example.app": kickSudo }, tailscaleRootCopy: RC })).toThrow(`apply.labelRestart["org.example.app"] names ${LABEL}`);
+    expect(bad({ riskyKeepPrevious: ["tailscale", "gadget"], releaseChecks: [{ ...gate, before: kick }], tailscaleRootCopy: RC })).toThrow(`apply.releaseChecks[0].before names ${LABEL}`);
+    expect(bad({ riskyKeepPrevious: ["tailscale", "gadget"], releaseChecks: [{ ...gate, after: kick }], tailscaleRootCopy: RC })).toThrow(`apply.releaseChecks[0].after names ${LABEL}`);
+    expect(bad({ riskyKeepPrevious: ["tailscale", "gadget"], releaseChecks: [{ ...gate, command: ["/bin/launchctl", "kickstart", LABEL] }], tailscaleRootCopy: RC })).toThrow(`apply.releaseChecks[0].command names ${LABEL}`);
+    expect(bad({ restart: { services: [{ name: "svc", command: ["/opt/x.test/go"], order: 1 }], guard: kick }, tailscaleRootCopy: RC })).toThrow(`apply.restart.guard names ${LABEL}`);
+    expect(bad({ riskyKeepPrevious: ["tailscale", "gadget"], releaseChecks: [gate], postUpgradeCheck: { gadget: kick }, tailscaleRootCopy: RC })).toThrow(`apply.postUpgradeCheck["gadget"] names ${LABEL}`);
+    // A probe or health check that only READS the job (launchctl print) is not refused: it cannot restart it.
+    expect(parse({ staleOwners: [{ match: "org.example.*", probe: ["/bin/launchctl", "print", `system/${LABEL}`] }], tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
+    // An argv that names another job loads; so does one that names it with a longer word.
+    expect(parse({ restart: { services: [{ name: "svc", command: ["/bin/launchctl", "kickstart", "-k", `system/${LABEL}-menu`], order: 1 }] }, tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
+  });
+
 });
 
 /** A host as the checks see it: the files that exist, what stat and ls say of each path, the launchd job, the daemon's version. */
@@ -170,7 +210,7 @@ describe("the pre-check of a root-copy host", () => {
     expect(await notReady({ statusRc: 1 })).toBe("tailscale status exited 1, the root copy's version could not be read");
     expect(await rootCopyNotReady(host().env, RC, undefined)).toBe("the keg's version in use could not be read");
     // A revision of the keg (1.80.2_1) is the same release but a new bottle the daemon's version never shows: said, never "equal".
-    expect(await rootCopyNotReady(host().env, RC, "1.80.2_1")).toBe("the root copy is on 1.80.2, the same release as the keg 1.80.2_1; a revision of the keg is not shown in the daemon's version, so whether the root step is due is not known");
+    expect(await rootCopyNotReady(host().env, RC, "1.80.2_1")).toBe("the root copy is on 1.80.2, the same release as the keg 1.80.2_1, a revision of the keg is not shown in the daemon's version, so whether the root step is due is not known");
   });
   test("it only reads: stat, ls, launchctl print and tailscale status", async () => {
     const h = host();

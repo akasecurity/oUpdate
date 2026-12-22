@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { parseApplyConfig } from "../../src/apply/config.ts";
 import type { Exec } from "../../src/apply/exec.ts";
 import { realFs } from "../../src/apply/fs.ts";
+import { psStartTime } from "../../src/apply/owner-waiter.ts";
 import { baseVersion, sameVersion } from "../../src/apply/tailscale-verify.ts";
 import { busyCheck, DEFAULT_CANARY_ORDER, recordDir, isTailscaleCask, parseSweepList, readSweep, recordName, recordPath, sweepTurn, turnFor, verifyPeers } from "../../src/apply/tailscale-sweep.ts";
 import { ATTEMPTS, KILL_GRACE_MS, maxVerifyMs, parseArgs, PING_TIMEOUT_MS, RETRY_WAIT_MS, runCommand, SETTLE_MS, STATUS_TIMEOUT_MS, verify, type Run } from "../../src/apply/tailscale-verify.ts";
@@ -481,7 +482,7 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         // Fails on: sweepGate (run-brew.ts) letting a root-copy host through to the upgrade, or the hold text.
         const r = await run({ host: "host-a", dry, daemon: "none", files, rootCopy: { label: LBL, program: PROG }, rootAnswer: (l, argv) => root()(l) });
         expect(r.text).toContain("holding tailscale (tailscale sweep: this version of oUpdate cannot finish an upgrade on a root-copy host yet; nothing is installed)");
-        expect(r.calls.filter((c) => c.startsWith("brew upgrade"))).toEqual([]);
+        expect(r.brew.filter((c) => c.startsWith("brew upgrade"))).toEqual([]);
         expect([...r.files.keys()].some((k) => k.includes("release-checks") || k.includes("tailscale-sweep"))).toBe(false);
         expect(r.text).not.toContain("release check tailscale:");
       });
@@ -500,12 +501,12 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       expect(writable.text).toContain("the root copy is not safe: /usr/local/libexec is writable by group or others (mode 775)");
       const unread = await run({ host: "host-a", dry: false, daemon: "none", files, rootCopy: { label: LBL, program: PROG }, rootAnswer: (l) => root("1.78.0", (x) => (x.startsWith("/usr/bin/stat") && x.endsWith(" /usr") ? { rc: 1, out: "", err: "" } : undefined))(l) });
       expect(unread.text).toContain("the root copy is not safe: /usr: its owner and mode could not be read");
-      expect(unread.calls.filter((c) => c.startsWith("brew upgrade"))).toEqual([]);
+      expect(unread.brew.filter((c) => c.startsWith("brew upgrade"))).toEqual([]);
     });
     test("the pinned-daemon step reports the copy in a run where nothing was upgraded (the run.ts change)", async () => {
       // Fails on: run.ts (the pinned daemon step) returning when tailscale was not upgraded this run: the host with the setting was then never reported.
       const r = await run({ host: "host-a", dry: false, daemon: "none", files, rootCopy: { label: LBL, program: PROG }, rootAnswer: (l) => root("1.78.0-tabc")(l) });
-      expect(r.calls.filter((c) => c.startsWith("brew upgrade"))).toEqual([]);
+      expect(r.brew.filter((c) => c.startsWith("brew upgrade"))).toEqual([]);
       expect(r.text).toContain("tailscale: root copy 1.78.0 (intended)");
       expect(r.text).not.toContain("keg moved");
       const behind = await run({ host: "host-a", dry: false, daemon: "none", files, rootCopy: { label: LBL, program: PROG }, rootAnswer: (l) => root("1.70.0-tabc")(l) });
@@ -528,7 +529,7 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       /** Nothing is restarted, queued, recovered, verified or recorded for tailscale, and the open record is the file it was. */
       const untouched = (r: Awaited<ReturnType<typeof run>>, record: unknown) => {
         expect(r.files.get(PENDING)).toBe(JSON.stringify(record));
-        expect(r.calls.filter((c) => /kickstart|svcctl|brew (uninstall|link|upgrade)[^\n]*tailscale/.test(c))).toEqual([]);
+        // r.calls holds only the sweep reader's and busy check's calls; r.brew is every command the run made.
         expect(r.brew.filter((l) => /kickstart|brew (uninstall|link|upgrade)[^\n]*tailscale/.test(l))).toEqual([]);
         expect([...r.files.keys()].some((k) => /tailscale-sweep\/.*\.json$|holds\/|owner-restarts\/queue/.test(k))).toBe(false);
         expect(r.text).not.toContain("release-check:tailscale");
@@ -555,19 +556,95 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         untouched(r, rec);
         expect(r.text).toContain("a check of 1.80.2 from before the root copy is open");
       });
+      test("a dry run removes nothing from the queue: the drop of a queued tailscale entry belongs to a live run (OUP-711)", async () => {
+        // Fails on: the drop moved out of the `!dryRun` block (run-release.ts): a dry run deleted a queued entry.
+        const ts = `/state.test/owner-restarts/queue/${encodeURIComponent("system/sh.brew.tailscale")}.json`;
+        const r = await run({ ...base, dry: true, waiter: true, files: { ...files0(false), [ts]: JSON.stringify({ label: "sh.brew.tailscale", target: "system/sh.brew.tailscale", pid: "20", keg: "/brew/Cellar/tailscale/1.78.0" }) } });
+        expect(r.files.has(ts)).toBe(true);
+        expect(r.spawned.length).toBe(0);
+      });
+      test("a root restart helper still running from the set-aside record holds the waiter for another owner's queued restart for WAITER_WITHHELD_RUNS runs, then the waiter starts; the record is never written (OUP-711)", async () => {
+        // Fails on: the seed file's count lost for a helper the set-aside record seeded first (helper-seeds.ts loadHelperSeeds): the count restarted at 0 every run and the waiter never started.
+        const child = Bun.spawn(["/bin/sleep", "120"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+        try {
+          const rec = JSON.stringify({ ...open, helperPid: child.pid, helperStarted: psStartTime(child.pid) });
+          const other = `/state.test/owner-restarts/queue/${encodeURIComponent("gui/501/org.example.svc")}.json`;
+          let files: Record<string, string> = { ...files0(false), [PENDING]: rec, [other]: JSON.stringify({ label: "org.example.svc", target: "gui/501/org.example.svc", pid: "20", keg: "/brew/Cellar/bun/1.0" }) };
+          const started: boolean[] = [];
+          for (let n = 1; n <= 6; n++) {
+            const r = await run({ ...base, dry: false, waiter: true, files });
+            started.push(r.spawned.length > 0);
+            if (n === 1) expect(r.text).toContain("owner restart waiter not started: a restart helper");
+            expect(r.files.get(PENDING)).toBe(rec);
+            files = Object.fromEntries([...r.files.entries()].map(([k, v]) => [k, typeof v === "string" ? v : new TextDecoder().decode(v as Uint8Array)]));
+          }
+          expect(started.slice(0, 3)).toEqual([false, false, false]);
+          expect(started.slice(3).some(Boolean)).toBe(true);
+        } finally {
+          child.kill("SIGKILL");
+          await child.exited;
+        }
+      }, 60_000);
+      test("the hold note of this host's turn has no \";\" in it: the summary line is split there, and the digest would show a broken fragment (OUP-711)", async () => {
+        // Fails on: run-brew.ts writing "(later hosts wait; docs/tailscale-upgrades.md)": the digest read "docs/tailscale-upgrades.md)" as an unrecognized part.
+        const r = await run({ ...base, dry: false, files: { ...files0(true), [PENDING]: JSON.stringify(open) } });
+        expect(r.text).toMatch(/tailscale held at this host's turn: [^;\n]*\(later hosts wait, see docs\/tailscale-upgrades\.md\)/);
+      });
+      test("an ENDED record on a root-copy host stays where it is loaded (it may publish a verdict already decided): nothing is restarted, verified, uninstalled, linked, upgraded or queued for tailscale (OUP-711)", async () => {
+        // Fails on: the ended record reaching a restart, a rollback or the queue (release-checks.ts / run-release.ts): the old daemon was kickstarted or the new keg uninstalled on a host that leaves tailscale alone.
+        const ended = { ...open, ended: true };
+        const r = await run({ ...base, dry: false, files: { ...files0(false), [PENDING]: JSON.stringify(ended) } });
+        expect(r.brew.filter((l) => /kickstart|svcctl|brew (uninstall|link|upgrade)[^\n]*tailscale/.test(l))).toEqual([]);
+        expect([...r.files.keys()].some((k) => /owner-restarts\/queue/.test(k))).toBe(false);
+        expect(r.text).not.toContain("release-check:tailscale");
+      });
+      test("brew cleanup never names tailscale on such a host, with the open record set aside (OUP-711)", async () => {
+        // Fails on: cleanup skipping tailscale through rcPending alone (run-brew.ts): the set-aside record is not there, so the previous keg the daemon runs from would be removed.
+        const r = await run({ ...base, dry: false, installedList: "good-a\ntailscale\n", files: { ...files0(true), [PENDING]: JSON.stringify(open) } });
+        const cleanups = r.brew.filter((l) => l.startsWith("brew cleanup"));
+        expect(cleanups.length).toBeGreaterThan(0);
+        expect(cleanups.filter((l) => l.split(" ").includes("tailscale"))).toEqual([]);
+        untouched(r, open);
+      });
+      test("removing the setting with an open check left resumes it the old way: the record is loaded again, not set aside (OUP-711)", async () => {
+        // Fails on: the set-aside applied whatever the config (run.ts `leavesTailscaleAlone` read from a stored flag): the record never reached the release check section.
+        const { rootCopy: _r, rootAnswer: _a, ...without } = base;
+        const r = await run({ ...without, dry: false, files: { ...files0(false), [PENDING]: JSON.stringify(open) } });
+        expect(r.text).not.toContain("from before the root copy is open");
+        expect(r.text).toMatch(/release check tailscale|release-check:tailscale|checked this run/);
+      });
       test("a dry run says it leaves the open check alone, never that it would restart its owner", async () => {
         const r = await run({ ...base, dry: true, files: { ...files0(true), [PENDING]: JSON.stringify(open) } });
         expect(r.text).toContain("dry-run: release check tailscale: a check of 1.80.2 from before the root copy is open: a live run keeps it as it is, nothing is restarted, verified, uninstalled or recorded for it");
         expect(r.text).not.toContain("would restart its owner");
         expect(r.files.get(PENDING)).toBe(JSON.stringify(open));
       });
+      test("an owner restart queued for tailscale before the setting is dropped where the run reads the queue, with a log line; another job's entry stays and starts the waiter (OUP-711)", async () => {
+        // Fails on: run-release.ts startDeferredWaiter (the root-copy drop of leavesQueuedTailscaleAlone removed): the waiter this run started restarted the old daemon.
+        const entry = (label: string, target: string, keg: string) => JSON.stringify({ label, target, pid: "20", keg });
+        const dir = "/state.test/owner-restarts/queue";
+        const ts = `${dir}/${encodeURIComponent("system/sh.brew.tailscale")}.json`;
+        const other = `${dir}/${encodeURIComponent("gui/501/org.example.svc")}.json`;
+        const r = await run({ ...base, dry: false, waiter: true, files: { ...files0(false), [ts]: entry("sh.brew.tailscale", "system/sh.brew.tailscale", "/brew/Cellar/tailscale/1.78.0"), [other]: entry("org.example.svc", "gui/501/org.example.svc", "/brew/Cellar/bun/1.0") } });
+        expect(r.files.has(ts)).toBe(false);
+        expect(r.files.has(other)).toBe(true);
+        expect(r.text).toContain("owner restart queue: sh.brew.tailscale: this host runs its tailscale daemon from a root copy");
+        expect(r.spawned.length).toBe(1);
+        // Only tailscale's entry is in the way: a queue holding it alone starts no waiter.
+        const only = await run({ ...base, dry: false, waiter: true, files: { ...files0(false), [ts]: entry("sh.brew.tailscale", "system/sh.brew.tailscale", "/brew/Cellar/tailscale/1.78.0") } });
+        expect(only.files.has(ts)).toBe(false);
+        expect(only.spawned.length).toBe(0);
+      });
       test("no open check, but an old job on a keg that is gone (a hand upgrade): reported, never restarted or queued", async () => {
         // Fails on: leftAlonePkgs missing from the stale-keg step (run-steps.ts): the job was kickstarted or queued for the owner waiter.
         const gone = lsof.replace("1.78.0", "1.77.0");
         const r = await run({ ...base, dry: false, lsof: [gone], ps: { "77": { comm: "tailscaled", command: "/brew/Cellar/tailscale/1.77.0/bin/tailscaled", ppid: "1" } }, files: files0(true) });
-        expect(r.calls.filter((c) => /kickstart/.test(c))).toEqual([]);
+        expect(r.brew.filter((c) => /kickstart/.test(c))).toEqual([]);
         expect([...r.files.keys()].some((k) => k.includes("owner-restarts/queue"))).toBe(false);
         expect(r.text).toContain("pid 77 is reported, never restarted or queued here");
+        // The reason shown is this host's, not "not on the restart list", and the way out is the job's (OUP-711).
+        expect(r.text).toContain("tailscale(this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand)");
+        expect(r.text).not.toContain("reported only, not on the restart list");
       });
     });
     test("without the setting the three-label check is unchanged", async () => {

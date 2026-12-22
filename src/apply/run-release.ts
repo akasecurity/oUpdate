@@ -9,7 +9,7 @@ import { ownerPendingOf, adoptInstalled, asUser, brewView, installedAbove, kegDi
 import { restartUpgraded } from "./restarts.ts";
 import { TAILSCALE_LABELS, plistTarget, tailscaleLabelsOr } from "./restart-gate.ts";
 import { recordPath, recordText } from "./tailscale-sweep.ts";
-import { openCheckText } from "./tailscale-root-copy.ts";
+import { leavesQueuedTailscaleAlone, openCheckText, queuedLeftAloneText } from "./tailscale-root-copy.ts";
 import { seedWithheld } from "./helper-seeds.ts";
 import { type RunCtx, last, helperStartTime, liveRestartPid, named, noteHelper, ownerArgvKey, ownerArgvs, waiterHolders } from "./run-ctx.ts";
 
@@ -566,6 +566,21 @@ async function startDeferredWaiter(rt: RunCtx) {
     // Entries only (`.json`): a stray file in the directory is no job. A waiter started from entries left by an earlier run is started only under the sweep lock this run
     // holds or takes here (another run may be working them, and the waiter checks owners and pids, not that lock). A waiter started for this run's own queued owners drains
     // the whole queue, as on main: that start is not gated here.
+    // A root-copy host leaves tailscale alone: a restart queued for it before the setting existed is dropped where the run reads the queue, never worked by the waiter this run starts.
+    if (cfg.tailscaleRootCopy) {
+      const qdir = ownerFiles(ownerDir(cfg.stateDir)).queue;
+      for (const n of (await fs.listDir(qdir).catch(() => [] as string[])).filter((x) => x.endsWith(".json"))) {
+        try {
+          const q = JSON.parse((await fs.readFile(join(qdir, n))) ?? "") as QueuedOwner;
+          if (leavesQueuedTailscaleAlone(cfg, q)) {
+            await fs.remove(join(qdir, n));
+            log.push(`  owner restart queue: ${queuedLeftAloneText(q.label)}`);
+          }
+        } catch {
+          // an unreadable entry is the waiter's to report
+        }
+      }
+    }
     const left = (await fs.listDir(ownerFiles(ownerDir(cfg.stateDir)).queue).catch(() => [] as string[])).filter((n) => n.endsWith(".json"));
     // A run that took no sweep lock at all (the config lists no tailscale check, or no removed record is pending) takes it for this check alone and lets it go after the start.
     let entries = left;
