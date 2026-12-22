@@ -53,7 +53,15 @@ bun src/cli.ts review npm ms 2.1.2 2.1.3
 
 `bin` in `package.json` maps `oupdate` to `src/cli.ts`, so `bun link` gives you an `oupdate` command.
 
-On a Mac with Homebrew, `brew install akasecurity/tap/oupdate` installs a release tag and an `oupdate` command in one step (Homebrew installs Bun with it). The formula pins one release tag and is bumped by hand after a release, so it can trail the newest tag; `brew upgrade oupdate` picks up each bump. Then run `oupdate setup` once.
+On a Mac with Homebrew, these commands install a release tag and an `oupdate` command (Homebrew installs Bun with it):
+
+```sh
+brew tap akasecurity/oupdate
+brew trust --formula akasecurity/oupdate/oupdate
+brew install oupdate
+```
+
+Newer Homebrew asks you to trust a tap's formula before it loads it; older versions have no `brew trust`, so skip that step there. The formula pins one release tag and is bumped by hand after a release, so it can trail the newest tag; `brew upgrade oupdate` picks up each bump. Then run `oupdate setup` once.
 
 ### What it runs
 
