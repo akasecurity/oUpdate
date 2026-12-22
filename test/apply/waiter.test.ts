@@ -8,7 +8,7 @@ import { killLive, realExec, resetStopping, type Exec } from "../../src/apply/ex
 import { staleKegCheck, type KegEnv } from "../../src/apply/kegs.ts";
 import { STATUS_TIMEOUT_MS } from "../../src/apply/tailscale-verify.ts";
 import { matchOwner, parsePrintCommand, printedRunning, ownerOps, ownerWaiterReport, queueOwners, makeFlockLock, realFlock, EWOULDBLOCK, psStartTime, realTakeLock, runOwnerWaiter, TAILSCALE_MAPS_TIMEOUT_MS, type OwnerWaiterEnv, type QueuedOwner } from "../../src/apply/owner-waiter.ts";
-import { handoff, mtimeDayOf, realSpawnDetached, waiterReport, type DeferredService, type WaiterEnv } from "../../src/apply/waiter.ts";
+import { handoff, handoffResult, mtimeDayOf, realSpawnDetached, waiterReport, type DeferredService, type WaiterEnv } from "../../src/apply/waiter.ts";
 import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
 
 const root = mkdtempSync(join(tmpdir(), "oupdate-waiter-"));
@@ -80,6 +80,28 @@ describe("handoff", () => {
     const note = await handoff(env, f.s, "/k", false);
     expect(note).toBe("svc stale — FAILED to start the waiter (spawn refused), nothing will restart it");
     expect(note).toMatch(TROUBLE_RE);
+  });
+  test("handoffResult gives the state of every outcome handoff() decides, and none for a dry run or a stop; handoff() is its note (OUP-716)", async () => {
+    // Fails on: a return place of handoffResult (waiter.ts) without its state: the stuck tail then names no state and the digest says "restart it by hand" for a service its waiter has.
+    const res = async (setup: (f: ReturnType<typeof fixture>) => Promise<{ note: string; state?: string }>) => (await setup(fixture())).state;
+    expect(await res((f) => handoffResult(f.env, f.s, "/k", false))).toBe("waiting");
+    expect(await res(async (f) => { writeFileSync(f.s.holdFile, ""); return handoffResult(f.env, f.s, "/k", false); })).toBe("hold");
+    expect(await res(async (f) => { writeFileSync(f.s.quarantineFile, ""); return handoffResult(f.env, f.s, "/k", false); })).toBe("quarantined");
+    expect(await res(async (f) => { writeFileSync(f.s.quarantineFile, ""); writeFileSync(f.s.holdFile, ""); return handoffResult(f.env, f.s, "/k", false); })).toBe("quarantined");
+    expect(await res((f) => handoffResult(f.env, { ...f.s, waiter: join(f.s.waiter, "missing") }, "/k", false))).toBe("failed");
+    expect(await res((f) => handoffResult({ ...f.env, spawnDetached: async () => { throw new Error("spawn refused"); } }, f.s, "/k", false))).toBe("failed");
+    expect(await res((f) => handoffResult({ ...f.env, exec: async () => ({ rc: 0, out: "7\n", err: "", timedOut: false }) as Awaited<ReturnType<Exec>> }, f.s, "/k", false))).toBe("waiting");
+    expect(await res((f) => handoffResult(f.env, f.s, "/k", true))).toBeUndefined();
+    // A stop: nothing is started, and the state is none.
+    killLive();
+    try {
+      expect(await res((f) => handoffResult(f.env, f.s, "/k", false))).toBeUndefined();
+    } finally {
+      resetStopping();
+    }
+    // handoff() is the note of handoffResult().
+    const f = fixture();
+    expect(await handoff(f.env, f.s, "/k", true)).toBe((await handoffResult(f.env, f.s, "/k", true)).note);
   });
   test("a dry run with a hold still says on hold (the hold is checked first)", async () => {
     const f = fixture();

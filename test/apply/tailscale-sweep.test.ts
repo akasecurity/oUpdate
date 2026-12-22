@@ -657,6 +657,10 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         const tsLines = waiting.split("\n").filter((l) => /^- tailscale.*deleted keg/.test(l));
         expect(tsLines.length).toBeGreaterThan(0);
         for (const l of tsLines) { expect(l).toContain("unload"); expect(l).not.toContain("restart it by hand"); }
+        // The service the waiter has is told to wait for it, not to be restarted by hand (OUP-716).
+        const exLines = waiting.split("\n").filter((l) => /^- example.*deleted keg/.test(l));
+        expect(exLines.length).toBeGreaterThan(0);
+        for (const l of exLines) { expect(l).toContain("example's waiter restarts it at an idle moment"); expect(l).not.toContain("restart it by hand"); }
       });
       test("no open check, but an old job on a keg that is gone (a hand upgrade): reported, never restarted or queued", async () => {
         // Fails on: leftAlonePkgs missing from the stale-keg step (run-steps.ts): the job was kickstarted or queued for the owner waiter.

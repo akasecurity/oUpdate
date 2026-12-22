@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { renderDigest } from "../src/host/digest.ts";
 import { summaryLines } from "../src/apply/run-steps.ts";
 import { staleItem, type Category } from "../src/apply/kegs.ts";
+import { HELD_STATE_WORDS, type HeldState } from "../src/apply/stuck.ts";
 
 const CHECK = "launchd's lists were unreadable, so one of its processes may be a deferred service: read the run log for each process before any restart by hand";
 import { parsePrevSummary, readRunBlock } from "../src/host/prev-log.ts";
@@ -391,11 +392,50 @@ describe("renderDigest: summary parts", () => {
         }
       }
     }
-    expect(n).toBe(rows.length * 2 * 3);
+    // A literal, so a row dropped from the list fails here (11 marks x 2 sizes x 3 places).
+    expect(n).toBe(66);
     // A package the tail names that has no item in any note (a deferred service already at its waiter) keeps "restart it by hand": unchanged from main, its own row (OUP-716).
     const noItem = section(digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: ${rows[1]!.item} still running from a deleted keg [lib(4 runs, since 2026-10-29) redis(3 runs, since 2026-10-29) ]\n`), "Waiting on you");
     expect(noItem).toContain("- redis: still on a deleted keg for 3 runs since 2026-10-29; restart it by hand");
     expect(noItem).toContain(`- lib: still on a deleted keg for 4 runs since 2026-10-29; ${CHECK}`);
+  });
+  test("the stuck tail's `, <service> <state words>` is translated, and a tail without it reads as before; a package in two notes gets one advice (OUP-716)", () => {
+    // Fails on: the digest ignoring the words kegs.ts writes (a held, quarantined or waiting service was told to be restarted by hand), or guessing them from names; and on a union of the advices of two notes.
+    const tail = (items: string, note = "") => section(digest(`=== studio summary ===\n  brew: nothing to update; ${note}[${items} ]\n`), "Waiting on you");
+    const says: Record<HeldState, string> = {
+      waiting: "redis's waiter restarts it at an idle moment: wait; if it stays, read redis's restart log",
+      hold: "redis is on hold: lift the hold when you want it restarted",
+      quarantined: "redis is quarantined: review it first, don't restart it by hand",
+      failed: "redis's waiter did not start: read the run log",
+    };
+    for (const [state, text] of Object.entries(says) as [HeldState, string][]) {
+      // The package is the service, or a library it holds (a name with "@").
+      for (const pkg of ["redis", "openssl@3"]) {
+        const w = tail(`${pkg}(3 runs, since 2026-10-29, redis ${HELD_STATE_WORDS[state]})`);
+        expect(w, `${state} ${pkg}`).toContain(`- ${pkg}: still on a deleted keg for 3 runs since 2026-10-29; ${text}`);
+      }
+    }
+    // An older run's tail, no part: as today.
+    expect(tail("redis(3 runs, since 2026-10-29)")).toContain("- redis: still on a deleted keg for 3 runs since 2026-10-29; restart it by hand");
+    // Several items, each with its own part or none.
+    const many = tail(`redis(3 runs, since 2026-10-29, redis ${HELD_STATE_WORDS.hold}) pg(4 runs, since 2026-10-30) openssl@3(3 runs, since 2026-10-29, redis ${HELD_STATE_WORDS.waiting})`);
+    expect(many).toContain("- redis: still on a deleted keg for 3 runs since 2026-10-29; redis is on hold");
+    expect(many).toContain("- pg: still on a deleted keg for 4 runs since 2026-10-30; restart it by hand");
+    expect(many).toContain("- openssl@3: still on a deleted keg for 3 runs since 2026-10-29; redis's waiter restarts it");
+    // The words are the ones in the shared list only: another text after the date is no item (the tail is shown as an unrecognized part, never read as advice).
+    expect(tail("redis(3 runs, since 2026-10-29, redis is fine)")).not.toContain("waiter restarts");
+    // L1: the same package also has a restart item in the note (another process of it needs a person): ONE sentence.
+    const both = tail(`redis(3 runs, since 2026-10-29, redis ${HELD_STATE_WORDS.waiting})`, "STALE KEG: redis(another user's pid 9) still running from a deleted keg; ");
+    expect(both).toContain("- redis: still on a deleted keg for 3 runs since 2026-10-29; redis's waiter restarts it at an idle moment: wait; if it stays, read redis's restart log; another process also holds it: read the run log for each process before any restart by hand");
+    // The root-copy and unread-lists advice stay stronger than a waiter's.
+    const root = tail(`tailscale(3 runs, since 2026-10-29, redis ${HELD_STATE_WORDS.waiting})`, "STALE KEG: tailscale(this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand) still running from a deleted keg; ");
+    expect(root).toContain("unload that job by hand");
+    expect(root).not.toContain("waiter");
+    // Two notes, one with the unread-lists mark: the one advice of the strongest mark, never "restart it by hand" beside it.
+    const two = section(digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: lib(FAILED 1) still running from a deleted keg; STALE KEG: lib(launchd's lists unreadable, may be deferred) still running from a deleted keg [lib(4 runs, since 2026-10-29) ]\n`), "Waiting on you");
+    expect(two).toContain(`- lib: still on a deleted keg for 4 runs since 2026-10-29; ${CHECK}`);
+    expect(two).not.toContain(" and restart it by hand");
+    expect(two).not.toContain("lib: still on a deleted keg for 4 runs since 2026-10-29; restart it by hand");
   });
   test("the stuck tail's advice is read from the whole line: a second part before the tail, or a note that starts with another outcome, still says unload (OUP-711)", () => {
     // Fails on: the tail's own fragment being searched for the root-copy text (digest.ts readLine): "restart it by hand" was printed for the old daemon.
