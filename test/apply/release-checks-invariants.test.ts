@@ -34,8 +34,7 @@ import type { ReleaseCheck } from "../../src/apply/config.ts";
 import type { Exec, ExecResult } from "../../src/apply/exec.ts";
 import type { ApplyFs } from "../../src/apply/fs.ts";
 import { isStopping, killLive, resetStopping, runStopTasks } from "../../src/apply/exec.ts";
-import { applyHost } from "../../src/apply/run.ts";
-import { fakeHost, fakeTypeB, testConfig } from "./host-fixture.ts";
+import { applyHost, fakeHost, fakeTypeB, testConfig } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
 
 const OLD = "1.1.0";

@@ -743,6 +743,13 @@ describe("the models rows of a hand-recorded source (OUP-691)", () => {
     expect(section(d, "Notes")).toBe("");
     expect(d).not.toContain("org-y/solo");
   });
+  test("a hand-recorded row whose hub answer was not a commit (an unknown repo, an unchecked hub) stays a Note: only the answer that needs nothing is dropped", () => {
+    // Fails on: the hand-recorded match (digest.ts) ending at "hub ", which dropped every answer, so a typo in the source or a hub that could not be asked was never shown.
+    const unknown = digest(`${QUIET}  models: model org-y/solo: on disk unknown (source recorded by hand), hub unknown repo\n`);
+    expect(section(unknown, "Notes")).toContain("models: model org-y/solo: on disk unknown (source recorded by hand), hub unknown repo");
+    const unchecked = digest(`${QUIET}  models: model org-y/solo: on disk unknown (source recorded by hand), hub unchecked (rate limited)\n`);
+    expect(section(unchecked, "Notes")).toContain("hub unchecked (rate limited)");
+  });
 });
 
 describe("the shadow report reads the same run log", () => {

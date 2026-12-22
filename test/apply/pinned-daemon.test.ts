@@ -1,8 +1,7 @@
 // The brew lane upgraded the tailscale keg, but the daemon runs a pinned copy outside brew: say so, and say when the pin is behind the keg. Report only.
 import { describe, expect, test } from "bun:test";
 import { PINNED_READ_TIMEOUT_MS, pinnedDaemonNote, versionBehind } from "../../src/apply/pinned-daemon.ts";
-import { applyHost } from "../../src/apply/run.ts";
-import { fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
+import { applyHost, fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
 
 const CELLAR = "/brew/Cellar";

@@ -170,6 +170,8 @@ export async function modelNotices(cfg: ModelsConfig, env: ModelsEnv): Promise<s
   };
 
   interface Found { repo?: string; rel: string; commit?: string }
+  // A key written with a trailing slash names the same folder as without (a path pasted from a shell).
+  const sources = new Map(Object.entries(cfg.sources).map(([k, v]) => [stripSlash(k), v] as const));
   const found: Found[] = [];
   for (const raw of cfg.dirs) {
     const dir = stripSlash(raw);
@@ -187,7 +189,7 @@ export async function modelNotices(cfg: ModelsConfig, env: ModelsEnv): Promise<s
       const commit = await recordedCommit(env, dir, u);
       // A repo comes from the record only when the folder is <org>/<model>; a loose file or a folder with no org names none.
       const fromRecord = commit && REPO_ID.test(u.rel) ? u.rel : undefined;
-      const named = cfg.sources[u.rel] ?? cfg.sources[stripSlash(u.path)];
+      const named = sources.get(stripSlash(u.rel)) ?? sources.get(stripSlash(u.path));
       if (fromRecord) found.push({ repo: fromRecord, rel: u.rel, commit });
       else if (named && REPO_ID.test(named)) found.push({ repo: named, rel: u.rel, ...(commit ? { commit } : {}) });
       else found.push({ rel: u.rel });

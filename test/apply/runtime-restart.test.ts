@@ -3,8 +3,7 @@ import { describe, expect, test } from "bun:test";
 import type { RuntimeRestart } from "../../src/apply/config.ts";
 import type { Exec } from "../../src/apply/exec.ts";
 import { pendingRestartDir, pendingRestarts, runRestarts } from "../../src/apply/runtime-restart.ts";
-import { applyHost } from "../../src/apply/run.ts";
-import { fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
+import { applyHost, fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
 
 const BIN = "/brew/Cellar/bun/1.2.0/bin/bun";

@@ -3,7 +3,6 @@ import { describe, expect, test } from "bun:test";
 import { parseApplyConfig } from "../../src/apply/config.ts";
 import type { Exec } from "../../src/apply/exec.ts";
 import { realFs } from "../../src/apply/fs.ts";
-import { applyHost } from "../../src/apply/run.ts";
 import { baseVersion, sameVersion } from "../../src/apply/tailscale-verify.ts";
 import { busyCheck, DEFAULT_CANARY_ORDER, recordDir, isTailscaleCask, parseSweepList, readSweep, recordName, recordPath, sweepTurn, turnFor, verifyPeers } from "../../src/apply/tailscale-sweep.ts";
 import { ATTEMPTS, KILL_GRACE_MS, maxVerifyMs, parseArgs, PING_TIMEOUT_MS, RETRY_WAIT_MS, runCommand, SETTLE_MS, STATUS_TIMEOUT_MS, verify, type Run } from "../../src/apply/tailscale-verify.ts";
@@ -13,7 +12,7 @@ import { constants, tmpdir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { ownerGate, rollbackRestartOpts } from "../../src/apply/run-release.ts";
 import { brewView, failOptLink, installedAbove, invalidateRecord, loadPending, pruneOlderKegs, rollback, runCheck, staleSweepRecords, type ReleaseEnv } from "../../src/apply/release-checks.ts";
-import { fakeHost, fakeTypeB, testConfig } from "./host-fixture.ts";
+import { applyHost, fakeHost, fakeTypeB, testConfig } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
 import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
 
@@ -486,6 +485,20 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     const r = await run({ host: "host-a" });
     expect(r.text).not.toContain("tailscale sweep:");
     expect(r.text).toContain("dry-run: release check tailscale: would run");
+  });
+  test("the dry run names the daemon a tailscale release check restarts (the vendor's daemon by its plist), and nothing runs", async () => {
+    // Fails on: the dry-run line saying only "the owner restart" for tailscale.
+    const r = await run({ host: "host-a", daemon: "none", files: { "/Library/LaunchDaemons/com.tailscale.tailscaled.plist": "" } });
+    const line = r.log.find((l) => l.startsWith("  dry-run: release check tailscale: owner restart com.tailscale"));
+    expect(line).toBe(`  dry-run: release check tailscale: owner restart com.tailscale.tailscaled (system/com.tailscale.tailscaled): ${JSON.stringify(["sudo", "-n", "launchctl", "kickstart", "-k", "system/com.tailscale.tailscaled"])}; not detached`);
+    expect(r.log).toContain("  dry-run: release check tailscale: owner restart: as known before the upgrade, the release check would restart the owners below, each only if it has to; a live run may find more with its stale-keg scan, and its other steps may restart services too, one of these included");
+    expect(r.calls).toEqual([]);
+  });
+  test("a built-in check whose opt link cannot be read names no restart: a live run holds the upgrade", async () => {
+    // Fails on: the dry-run line naming a restart for an upgrade a live run does not make (upgradeFormula holds it when the built-in check's opt link is not ok).
+    const r = await run({ host: "host-a", unreadOpt: true, daemon: "none", files: { "/Library/LaunchDaemons/com.tailscale.tailscaled.plist": "" } });
+    expect(r.log).toContain("  dry-run: release check tailscale: owner restart: not named (the opt link does not give a version in use, so a live run holds this upgrade)");
+    expect(r.log.some((l) => l.startsWith("  dry-run: release check tailscale: owner restart com.tailscale"))).toBe(false);
   });
   test("a stale line (another version) does not authorize this host, and a failed line for another version does not stop it", async () => {
     const stale = await run({ host: "host-b", read: ["/x/read"], reader: "host-a 1.78.0\n" });

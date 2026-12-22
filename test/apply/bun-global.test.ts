@@ -4,8 +4,7 @@ import { describe, expect, test } from "bun:test";
 import type { Exec } from "../../src/apply/exec.ts";
 import { bunGlobalSection, lockVersion, parseBunLs, type BunGlobalOptions } from "../../src/apply/bun-global.ts";
 import type { NpmRun } from "../../src/apply/npm.ts";
-import { applyHost } from "../../src/apply/run.ts";
-import { fakeHost, fakeTypeB, testConfig } from "./host-fixture.ts";
+import { applyHost, fakeHost, fakeTypeB, testConfig } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
 
 const APPROVE = "APPROVE\nno attack indicators found";

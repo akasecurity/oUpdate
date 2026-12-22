@@ -25,7 +25,7 @@ import { loadApprovedTaps, outdatedVersions, tapIn } from "./taps.ts";
 import { reviewedVersion, typeAReview, versionMismatch } from "./typea.ts";
 import type { TypeBRun } from "./typeb.ts";
 import { handoff } from "./waiter.ts";
-import { formulaPids, ownersNotRunning } from "./run-release.ts";
+import { describeOwnerRestarts, formulaPids, ownersNotRunning } from "./run-release.ts";
 import { planKey, type BrewState, type GkOps, type RunCtx, words, uniq, last, named, holdRunningBun, PKG_NAME, DECLARED_DEPS } from "./run-ctx.ts";
 
 /** A command the exec refused because oupdate is already stopping (143, not started): it never ran, so it answered nothing. */
@@ -124,7 +124,8 @@ export const UPDATE_LOCK_WAIT_MS = 30_000;
 const updateLockHeld = (text: string) => /Another `brew update` process is already running/.test(text);
 
 /** A running cask whose update goes through its restart rule: the rule's idle check decides in a live run, so a dry run says so. */
-const RULE_CONDITION = " (if its restart rule's idle check passes)";
+const RULE_IDLE = "if its restart rule's idle check passes";
+const RULE_QUITS = "its restart rule quits and restarts the app";
 
 export function assembleBrew(rt: RunCtx): string {
   const { dryRun, b, notify, step, quarantined, cfg } = rt;
@@ -144,15 +145,15 @@ export function assembleBrew(rt: RunCtx): string {
   else if (pendingCasks.length) core = `casks deferred: ${pendingCasks.join(" ")}`;
   // A failed query or step says FAILED in front; it is never "nothing approved".
   else core = b.deferredCasks.length || b.failed.length ? "" : "nothing approved for upgrade";
-  // Before any prefix is put on the core: a dry run whose brew update failed found nothing to upgrade in the index as it is, which is not "nothing to update".
+  // Before any prefix is put on the core: a dry run whose brew update failed or was skipped found nothing to upgrade in the index as it is, which is not "nothing to update".
   if ((b.dryUpdateFailed || b.dryUpdateSkipped) && core === "nothing to update") core = "nothing to upgrade in the index as it is";
   if (b.unknownNote) core = `${b.unknownNote}; ${core}`;
   if (b.headNote) core = `${b.headNote}; ${core}`;
   if (quarantined) core = `${quarantined.name} QUARANTINED — unreviewed install, not restarting (${quarantined.quarantineFile}); ${core}`;
   const parts: string[] = [];
-  // A dry run's brew update that failed: the list is the index as it is, and nothing outdated in it is not "nothing to update".
   if (dryRun && b.wouldUpgrade.length) parts.push(`would upgrade: ${b.wouldUpgrade.join(", ")}`);
   if (dryRun && b.wouldHold.length) parts.push(`would hold: ${b.wouldHold.join(", ")}`);
+  // A dry run's brew update that failed or was skipped: the list is the index as it is, and nothing outdated in it is not "nothing to update" (the core says so above).
   if (b.dryUpdateSkipped) parts.push("brew update skipped (a live apply is running on this host): the list is against the index as it is");
   if (b.dryUpdateFailed) parts.push(`brew update failed (rc ${b.dryUpdateFailed}): the list is against the index as it is`);
   parts.push(...b.firewall);
@@ -453,6 +454,16 @@ export async function brewSection(rt: RunCtx) {
       if (dryRun) {
         const to = view?.candidate ?? "?";
         log.push(`  dry-run: release check ${f}: would run ${rc.before ? `before [${asUser(rc, rc.before).join(" ")}], ` : ""}the upgrade to ${to} keeping the previous keg ${view?.current ?? "?"}, the owner restart, the check [${asUser(rc, rc.command).join(" ")}] with GATE_VERSION=${to}${rc.after ? `, then after [${asUser(rc, rc.after).join(" ")}]` : ""}`);
+        // The owner restart named: each owner and the argv a live run would use (read only; run-release.ts).
+        // Soft: a read that times out is "not named", never a throw that would end the brew section before the later formulas and casks are named. (The other reads on this path,
+        // brewView above and requiredJobs' file checks, already do not throw or never run a command.)
+        // A built-in check whose opt link is not "ok" is held by a live run (upgradeFormula: "the version in use could not be read"): no restart is named for an upgrade that does not run.
+        const optHeld = rc.builtin && view?.optState !== "ok";
+        const cel = optHeld ? undefined : await x([cfg.brew, "--cellar", f], { soft: true });
+        const rackDir = cel && cel.rc === 0 && !cel.timedOut ? cel.out.trim() : "";
+        if (optHeld) log.push(`  dry-run: release check ${f}: owner restart: not named (the opt link does not give a version in use, so a live run holds this upgrade)`);
+        else if (view?.current && rackDir.startsWith("/")) log.push(...(await describeOwnerRestarts(rt, f, join(rackDir, view.current))));
+        else log.push(`  dry-run: release check ${f}: owner restart: not named (the cellar or the version in use could not be read)`);
       }
     }
     formulas = keep;
@@ -586,8 +597,10 @@ export async function brewSection(rt: RunCtx) {
   const typeBCasks: string[] = [];
   const caskDefs = new Map<string, { sha256?: unknown; url?: unknown }>();
   const unknownC: { pkg: string; tap: string }[] = [];
+  // A dry run whose batched cask lookup timed out: every cask is held as "check timed out" below, none is classified (an unreadable answer is not an unknown tap).
+  const infoTimedOut: string[] = [];
   if (casks.length) {
-    // A dry run reads a timeout as an unreadable answer (every cask unresolved, logged below) rather than ending the section before its formulas are named; the live run throws as before.
+    // A dry run does not end the section on a timeout, so its formulas are still named: every cask is then held as "check timed out" (below), none is classified; the live run throws as before.
     const info = await x([cfg.brew, "info", "--json=v2", "--cask", ...casks], dryRun ? { soft: true } : undefined);
     const tapOf = new Map<string, string>();
     if (info.rc === 0) try {
@@ -600,8 +613,10 @@ export async function brewSection(rt: RunCtx) {
     } catch {
       // an empty map: every cask below is unresolved
     }
-    if (!tapOf.size) log.push("  WARNING: could not read cask tap data from brew — treating all pending casks as unverified");
-    for (const k of casks) {
+    if (dryRun && info.timedOut) log.push("  WARNING: the batched lookup of the casks' taps timed out — this dry run holds every pending cask as \"check timed out\"");
+    else if (!tapOf.size) log.push("  WARNING: could not read cask tap data from brew — treating all pending casks as unverified");
+    if (dryRun && info.timedOut) infoTimedOut.push(...casks);
+    else for (const k of casks) {
       const tap = tapOf.get(k);
       if (tap === undefined) unknownC.push({ pkg: k, tap: "tap-unresolved" });
       else if (tapIn(tap, cfg.officialTaps)) keptCasks.push(k);
@@ -659,15 +674,15 @@ export async function brewSection(rt: RunCtx) {
   }
 
   // 5. Type A: the deterministic version policy holds only what it names; the rest upgrades.
-  if (typeA.length || keptCasks.length) {
+  if (typeA.length || keptCasks.length || infoTimedOut.length) {
     const all = [...typeA, ...keptCasks];
-    log.push(`--- Type A review (${all.length} packages) ---`);
+    if (all.length) log.push(`--- Type A review (${all.length} packages) ---`);
     // Each kind reads only its own rows: an excluded cask row that shares a formula's name is not a second row for the formula.
     const af = typeAReview(typeA, verbose, cfg.sensitive, "<");
     const ac = typeAReview(keptCasks, verbose, cfg.sensitive, "!=");
     const heldAll = [...af.held, ...ac.held.filter((n) => !af.held.includes(n))];
     const a = { held: heldAll, text: heldAll.length ? `FLAG\nHOLD: ${heldAll.join(" ")}\nSensitive major increase or unverifiable version baseline.` : "APPROVE" };
-    log.push("┌─ Type A review", ...a.text.split("\n").map((l) => `│ ${l}`), "└─");
+    if (all.length) log.push("┌─ Type A review", ...a.text.split("\n").map((l) => `│ ${l}`), "└─");
     if (a.held.length) {
       b.flagged = true;
       // The held set is kept per kind: a same-name formula and cask are held only by their own review.
@@ -686,7 +701,7 @@ export async function brewSection(rt: RunCtx) {
     }
     typeA = await notWaiting(rt, typeA);
     keptCasks = await notWaiting(rt, keptCasks, true);
-    if (!typeA.length && !keptCasks.length) log.push("Type A: nothing left to upgrade after holds");
+    if (!typeA.length && !keptCasks.length && !infoTimedOut.length) log.push("Type A: nothing left to upgrade after holds");
     else if (dryRun) {
       const row = (n: string, kind: "<" | "!=") => {
         const [from, to] = outdatedVersions(n, verbose, kind).split("→");
@@ -699,28 +714,40 @@ export async function brewSection(rt: RunCtx) {
         b.plan.typeAUp.add(planKey("formula", n));
       }
       // The checks the live run makes on each cask before it upgrades it (readCask, shared with casksSection): a cask it would hold is named as held, with the
-      // reason. A check that times out holds that cask only. A cask with a restart rule and a running app depends on the rule's own idle check, which a dry run does not run.
+      // reason. A check that times out holds that cask, and when it is one every cask shares (--caskroom, the process scan) the rest too. A cask with a restart rule and a running app depends on the rule's own idle check, which a dry run does not run.
       const caskHeld = new Map<string, { short: string; log: string }>();
-      const conditional = new Set<string>();
+      const conditional = new Map<string, string>();
+      for (const k of infoTimedOut) caskHeld.set(k, { short: "check timed out", log: "the batched lookup of the casks' taps timed out, so nothing is known of it" });
+      // --caskroom and the process scan are the same for every cask: once one of them timed out, the rest are held as timed out without asking again (each ask costs a full timeout).
+      let sharedTimedOut = false;
       for (const k of keptCasks) {
+        if (sharedTimedOut) {
+          caskHeld.set(k, { short: "check timed out", log: "a check shared by every cask (brew --caskroom or the process scan) timed out earlier in this dry run and was not asked again" });
+          continue;
+        }
         const c = await readCask(rt, k, true);
+        if (c.timedOut === "shared") sharedTimedOut = true;
         if (c.timedOut) caskHeld.set(k, { short: "check timed out", log: "a check of it (brew info, brew --caskroom or the process scan) timed out" });
         else if (c.infoWhy) caskHeld.set(k, { short: "brew info unreadable", log: `${c.infoWhy}, so whether it needs sudo is unknown` });
         else if (c.needsSudo) caskHeld.set(k, { short: "needs sudo", log: "it needs sudo (pkg/kext); a live run flags it for manual upgrade" });
         else if (c.unread && !c.listed) caskHeld.set(k, { short: "processes unreadable", log: `the processes running from it could not be read (${c.unread})` });
         else if (c.pids.length && !c.inPlace && !c.rule) caskHeld.set(k, { short: "running", log: `a process is running from it (pid ${c.pids.join(" ")}); a live run defers it` });
-        else if (c.pids.length && !c.inPlace && c.rule) conditional.add(k);
+        else if (c.pids.length && !c.inPlace && c.rule) conditional.set(k, c.rule.probe?.length ? RULE_IDLE : RULE_QUITS);
       }
       const goCasks = keptCasks.filter((k) => !caskHeld.has(k));
       log.push(`dry-run: would upgrade Type A formulas=[${typeA.join(" ")}] casks=[${goCasks.join(" ")}]`);
       for (const n of goCasks) {
-        const text = `${row(n, "!=")}${conditional.has(n) ? RULE_CONDITION : ""}`;
+        const cond = conditional.get(n);
+        const text = `${row(n, "!=")}${cond ? ` (${cond})` : ""}`;
+        if (cond) b.plan.typeAIf.set(planKey("cask", n), cond);
         b.wouldUpgrade.push(text);
         log.push(`dry-run: would upgrade ${text}`);
         b.plan.typeAUp.add(planKey("cask", n));
       }
       for (const [k, why] of caskHeld) {
         b.wouldHold.push(`${k} (${why.short})`);
+        // A check that timed out says nothing of what a live run would do: its checks may answer.
+        if (!b.plan.holds.has(planKey("cask", k))) b.plan.holds.set(planKey("cask", k), why.short === "check timed out" ? "not known whether a live run would upgrade it: check timed out" : `a live run would hold it: ${why.short}`);
         log.push(`dry-run: would hold ${row(k, "!=")}: ${why.log}`);
       }
       for (const k of goCasks) {
@@ -1314,15 +1341,17 @@ export async function releaseBinariesSection(rt: RunCtx) {
  * use it, so a dry run names as held the casks the live run holds (all but the restart-rule case, below). It changes nothing and records nothing; the
  * callers log and act. A cask with a restart rule and a running app is NOT decided here: the rule's own idle check, app and job lookups run only in a live run,
  * so a dry run lists it as would-upgrade with that condition. `soft` (the dry run): a command that times out returns with `timedOut` set instead of
- * throwing, so one slow check holds one cask and the rest of the dry run goes on; the live run keeps throwing, as it always did.
+ * throwing, so a slow check holds the casks it covers (one, or every cask for a check they share) and the rest of the dry run goes on; the live run keeps throwing, as it always did.
  */
 async function readCask(rt: RunCtx, cask: string, soft = false) {
   const { cfg, log, b } = rt;
-  let timedOut = false;
+  // false, or which read timed out: "info" (this cask's own brew info) or "shared" (--caskroom or the process scan: the same for every cask, so the dry run does not ask again).
+  // Written by the closure below, so typed as the union (a plain `false` initialiser would narrow it to false here).
+  let timedOut = false as false | "info" | "shared";
   const x: RunCtx["x"] = soft
     ? async (argv, o) => {
         const res = await rt.x(argv, { ...o, soft: true });
-        if (res.timedOut) timedOut = true;
+        if (res.timedOut) timedOut = argv[1] === "info" ? "info" : "shared";
         return res;
       }
     : rt.x;

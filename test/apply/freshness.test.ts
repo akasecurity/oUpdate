@@ -1,9 +1,8 @@
 // The freshness record: per package, the day it was first seen outdated, kept in <stateDir>/freshness.json and shown in
 // the summary (behind: rows, FRESHNESS: lines), the digest and last-run.json. Only the clock (`now`) and the process edge are stubbed.
 import { describe, expect, test } from "bun:test";
-import { applyHost } from "../../src/apply/run.ts";
 import { parseApplyConfig } from "../../src/apply/config.ts";
-import { fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
+import { applyHost, fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
 import { freshnessRows, recordFreshness, type FreshKind } from "../../src/apply/freshness.ts";
 import { scripted } from "./helpers.ts";
 import { renderDigest } from "../../src/host/digest.ts";

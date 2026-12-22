@@ -1,8 +1,7 @@
 // OUP-326 item 3: formulae `brew linkage --test` names are reinstalled from source once, then tested again.
 import { describe, expect, test } from "bun:test";
-import { applyHost } from "../../src/apply/run.ts";
 import type { Exec } from "../../src/apply/exec.ts";
-import { fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
+import { applyHost, fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
 
 const BAD = (...names: string[]) => names.map((n) => `==> Checking ${n} linkage\nMissing libraries:\n  libx.dylib\n`).join("");
