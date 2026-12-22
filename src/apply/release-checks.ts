@@ -66,6 +66,8 @@ export interface PendingCheck {
   rootCopy?: { label: string; program: string; result?: string; startedAt: string; superseding?: true };
   /** The failure notice of a failed release whose restored root copy cannot be read was sent (once, whatever the later runs say). */
   restoredNotice?: true;
+  /** The request for the root step (apply.tailscaleRootCopy.request): the time it was saved, written BEFORE the command starts, and how it ended (none: it may not have gone out). Once per record, never repeated. */
+  rootRequest?: { at: string; done?: { how: "exit" | "timeout" | "cannot-start"; rc?: number; line?: string } };
   /** The versions whose sweep record is still to be removed (unauthorized or dropped ones): set with the verdict, cleared once the file is gone. */
   invalidate?: string[];
   /**

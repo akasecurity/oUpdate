@@ -7,6 +7,8 @@ import { parsePrint, parsePrintCommand, printedRunning } from "./owner-waiter.ts
 import { TAILSCALE_LABELS, plistTarget } from "./restart-gate.ts";
 import { baseVersion, sameVersion } from "./tailscale-sweep.ts";
 import { versionBehind } from "./pinned-daemon.ts";
+import { failureTail } from "./failure-tail.ts";
+import { STOPPING_NOT_STARTED } from "./exec.ts";
 
 export interface RootCopyEnv {
   /** The text of a file, or undefined when there is none (the root step's result file). Optional: without it the result file says nothing. */
@@ -25,6 +27,8 @@ export interface RootCopyConfig {
   program: string;
   /** The root step's public result file (one line, see readRootResult). */
   result?: string;
+  /** The command that asks for the root step: run as the agent user, at most once per attempt, with the version waited for as its one appended word (rootRequestStep). */
+  request?: string[];
 }
 
 /**
@@ -258,6 +262,13 @@ export interface RootStepAnswer {
   otherJob?: true;
   /** A wait whose cause is that the daemon's version could not be read (the job runs the copy): no failure notice is sent for it, and the digest says to read it again, naming no restore. */
   versionUnread?: true;
+  /**
+   * The reads support asking for the root step: the job runs the copy, the daemon's version was read and is still the old one, and the root step has not failed for this attempt. Set on a wait only;
+   * it is the one place the decision to ask is made (rootRequestStep).
+   */
+  askable?: true;
+  /** The root step's RESTORED or UNDONE result for this attempt: somebody took the root step back on purpose, so nothing asks for it. */
+  takenBack?: "RESTORED" | "UNDONE";
 }
 
 /** The line a waiting marked record puts in the run summary (the digest reads it): the formula's name, then the answer's note. */
@@ -292,7 +303,153 @@ export async function rootStepForNew(env: RootCopyEnv, mark: RootCopyMark, p: { 
   const onTo = d.version !== undefined && sameVersion(d.version, p.to);
   const noVersion = d.version === undefined ? "the daemon's version could not be read" : "";
   const jobSuffix = onTo && jobWhy !== "" ? ` (the daemon answering runs ${baseVersion(p.to)}, but ${jobWhy})` : jobWhy !== "" || noVersion !== "" ? ` (${[jobWhy, noVersion].filter(Boolean).join(" and ")})` : "";
-  return { kind: "busy", note: `waiting for the root step to ${p.to}${third}${jobSuffix}`, ...(failedNow ? { flag: `tailscale: the root step failed${r!.text ? `: ${oneNote(r!.text)}` : ""}` } : {}) };
+  // The job runs the copy and the daemon answers on the old version, with no FAILED result for this attempt: the one state in which the root step may be asked for.
+  // A RESTORED or UNDONE result of this attempt (this label, at or after the attempt began) says the root step was taken back on purpose: it stops the request like a FAILED one.
+  const takenBack = r && (r.outcome === "RESTORED" || r.outcome === "UNDONE") && r.label === mark.label && r.at >= Math.floor(Date.parse(mark.startedAt) / 1000) ? r.outcome : undefined;
+  const askable = d.runsProgram && d.version !== undefined && sameVersion(d.version, p.from) && !failedNow && takenBack === undefined;
+  return { kind: "busy", note: `waiting for the root step to ${p.to}${third}${jobSuffix}`, ...(failedNow ? { flag: `tailscale: the root step failed${r!.text ? `: ${oneNote(r!.text)}` : ""}` } : {}), ...(askable ? { askable: true as const } : {}), ...(takenBack ? { takenBack } : {}) };
+}
+
+// ---- Asking for the root step (apply.tailscaleRootCopy.request): once per attempt, never repeated, never decides the check. ----
+
+/** What the pending record keeps of the request: the time it was saved (BEFORE the command starts) and, once the command ended, how it ended. No `done` is a crash between the save and the end. */
+export interface RootRequestState {
+  at: string;
+  done?: { how: "exit" | "timeout" | "cannot-start"; rc?: number; line?: string };
+}
+/** The most a request may run. */
+export const REQUEST_TIMEOUT_MS = 120_000;
+const REQUEST_MAX_BYTES = 16 * 1024;
+const REQUEST_LINE_MAX = 200;
+
+/** The time a damaged request state is said to have: none is known. */
+const UNKNOWN_AT = "";
+/**
+ * The request state of a pending record, or undefined when it has none. A state that is there but damaged (no readable time, not an object) is a request that may have gone out: it comes back with
+ * no time and no end, so the wait says "may not have gone out" and it is never asked again.
+ */
+export const rootRequestOf = (p: { rootRequest?: unknown }): RootRequestState | undefined => {
+  if (p.rootRequest === undefined) return undefined;
+  const s = p.rootRequest as Partial<RootRequestState> | null;
+  if (!s || typeof s !== "object" || typeof s.at !== "string" || Number.isNaN(Date.parse(s.at))) return { at: UNKNOWN_AT };
+  const d = s.done as Partial<NonNullable<RootRequestState["done"]>> | undefined;
+  if (d === undefined) return { at: s.at };
+  if (!d || typeof d !== "object" || !["exit", "timeout", "cannot-start"].includes(d.how as string)) return { at: s.at };
+  // An exit with no number is a damaged end: the command is not known to have ended.
+  if (d.how === "exit" && typeof d.rc !== "number") return { at: s.at };
+  return { at: s.at, done: { how: d.how!, ...(typeof d.rc === "number" ? { rc: d.rc } : {}), ...(typeof d.line === "string" ? { line: d.line } : {}) } };
+};
+
+/** A time as the wait says it: UTC to the minute (no ";" or ", " in it, and no zone to guess). */
+const atText = (iso: string) => (iso === UNKNOWN_AT ? "an unknown time" : `${new Date(iso).toISOString().slice(0, 16)}Z`);
+
+/**
+ * The words of the wait for a request state, as one bracket (no ";" and no ", ": the digest splits a note there) and whether the run is flagged. Exit 0 is "asked"; any other end is "the request failed"
+ * with how and the last line; no end at all (a crash between the save and the end) is "may not have gone out". None of them repeats the command.
+ */
+export function requestWords(s: RootRequestState, to: string, advice: "by hand" | "log first" | "none", takenBack?: "RESTORED" | "UNDONE"): { text: string; failed: boolean } {
+  const v = baseVersion(to);
+  const d = s.done;
+  // The fact first, then (only when the reads still support the root step as the thing to do) the advice, then what the command said: the digest cuts a note at 200 characters, so the advice comes before the free text.
+  // "log first" is for the run that made the request: its reads are older than the command, and "still the old version" also holds after a root step that failed or rolled back or one that still runs, so it names no root action: the log and the daemon come first.
+  const taken = takenBack ? `: its ${takenBack} result for this attempt says it was taken back on purpose` : "";
+  const hand = taken + (advice === "by hand" ? ": run the root step by hand" : advice === "log first" ? ": read the root step's log and the daemon's version first" : "");
+  if (d === undefined) return { text: `the request for the root step to ${v} may not have gone out: started at ${atText(s.at)} with no end saved: it is not repeated${hand}`, failed: false };
+  if (d.how === "exit" && d.rc === 0) return { text: `asked for the root step to ${v} at ${atText(s.at)}${taken}`, failed: false };
+  const how = d.how === "timeout" ? `timed out after ${REQUEST_TIMEOUT_MS / 1000} s` : d.how === "cannot-start" ? `could not start${d.line ? ` and said ${d.line}` : ""}` : `exited ${d.rc}${d.line ? ` and said ${d.line}` : ""}`;
+  return { text: `the request for the root step to ${v} failed at ${atText(s.at)}: it is not repeated${hand}: it ${how}`, failed: true };
+}
+
+/** Text a command printed (or an error's words) as one piece of a note: terminal escapes and control characters dropped, a redrawn line cut to its last frame, secrets masked (failureTail), then oneNote and the cut. */
+const cleaned = (t: string): string => oneNote(failureTail(t).at(-1) ?? "").slice(0, REQUEST_LINE_MAX);
+/** The last line of what a command printed, cleaned. */
+const lastLine = (r: { out: string; err: string }) => cleaned(r.err.trim() || r.out.trim());
+
+export interface RequestEnv {
+  /** The command's argv without the version. */
+  argv: readonly string[];
+  /** The busy check's argv, when the config has one. */
+  busy?: readonly string[];
+  /** Runs the busy check: "" when the host is not busy, else why it counts as busy (tailscale-sweep.ts busyCheck). */
+  busyCheck(argv: readonly string[]): Promise<string>;
+  /** Runs the command (no shell): the exec of the run. */
+  run(argv: string[], opts: { timeoutMs: number; maxBytes: number; tail: true; soft: true }): Promise<{ rc: number; out: string; err: string; timedOut?: boolean; spawnFailed?: true }>;
+  now(): Date;
+  /** Writes the record. False (or a throw) when it could not be written. */
+  save(): Promise<boolean>;
+  /** The run is stopping: nothing is started. */
+  stopping(): boolean;
+  /** The release brew offers now (undefined when it could not be read): the request is made only when it is the version waited for. */
+  offer(): Promise<string | undefined>;
+}
+
+/** "run the root step by hand" is said for a kept request only while the reads support it and brew's offer is not known to be another release (an offer that was not read, or the release waited for, keeps it). */
+export const byHandAdvice = (ans: { askable?: true }, to: string, offered: string | undefined): "by hand" | "none" => (ans.askable === true && (offered === undefined || offered === to) ? "by hand" : "none");
+
+/**
+ * The one place the request command is started. `ans` is the answer of rootStepForNew (a wait), `p` the pending record (its `to`, and its `rootRequest` the request state). Decided here, in this order:
+ * a state already on the record is only SAID (never repeated, flagged when it failed); no `askable` read, or a run that is stopping, asks nothing; a busy host asks nothing and does not use up the one
+ * time (the next run asks again); the record is saved with the time BEFORE the command starts, and a save that fails starts nothing. The command's exit never decides the check: the daemon does.
+ */
+export async function rootRequestStep(env: RequestEnv, p: { to: string; rootRequest?: RootRequestState }, ans: RootStepAnswer): Promise<RootStepAnswer> {
+  if (ans.kind !== "busy") return ans;
+  // One flag: the root step's own failure (a FAILED result) comes first; the request's failure is in the wait's words either way.
+  const say = (text: string, flag?: string): RootStepAnswer => ({ ...ans, note: `${ans.note} (${text})`, ...(flag !== undefined && ans.flag === undefined ? { flag } : {}) });
+  const kept = rootRequestOf(p);
+  if (kept) {
+    // The fact is always said; "run the root step by hand" only while the reads support the root step as the thing to do (askable).
+    const w = requestWords(kept, p.to, ans.askable === true ? byHandAdvice(ans, p.to, await env.offer()) : "none", ans.takenBack);
+    return say(w.text, w.failed ? `tailscale: ${w.text}` : undefined);
+  }
+  if (ans.takenBack) return say(`not asked for the root step to ${baseVersion(p.to)}: its ${ans.takenBack} result for this attempt says it was taken back on purpose`);
+  if (!ans.askable || env.stopping()) return ans;
+  // Asked only for the release brew offers now: an offer that could not be read, or another one (the supersede did not end the wait, or was skipped), is not the root step's to fetch.
+  const offered = await env.offer();
+  if (offered === undefined) return say(`not asked for the root step to ${baseVersion(p.to)} in this run: the release brew offers could not be read: the next run tries again`);
+  if (offered !== p.to) return say(`not asked for the root step to ${baseVersion(p.to)}: brew now offers ${baseVersion(offered)}`);
+  if (env.busy) {
+    const busy = await env.busyCheck(env.busy);
+    if (busy) return say(`not asked for the root step to ${baseVersion(p.to)} yet: the host is busy: ${oneNote(busy)}: the next run asks again`);
+  }
+  // A stop that came during the offer read or the busy check: nothing is started and nothing is kept.
+  if (env.stopping()) return ans;
+  const state: RootRequestState = { at: env.now().toISOString() };
+  p.rootRequest = state;
+  let saved = false;
+  try {
+    saved = await env.save();
+  } catch {
+    saved = false;
+  }
+  if (!saved) {
+    delete p.rootRequest;
+    return say(`not asked for the root step to ${baseVersion(p.to)}: the record could not be saved first: the next run tries again`);
+  }
+  let r: Awaited<ReturnType<RequestEnv["run"]>> | undefined;
+  try {
+    r = await env.run([...env.argv, baseVersion(p.to)], { timeoutMs: REQUEST_TIMEOUT_MS, maxBytes: REQUEST_MAX_BYTES, tail: true, soft: true });
+  } catch (e) {
+    state.done = { how: "cannot-start", line: cleaned(e instanceof Error ? e.message : String(e)) };
+  }
+  // The exec refused to start it because the run is stopping (a stop between the check above and the start): not a request at all. The state comes off the record, and the one time is not used up.
+  if (r && r.rc === 143 && !r.timedOut && r.err === STOPPING_NOT_STARTED) {
+    delete p.rootRequest;
+    try {
+      await env.save();
+    } catch {
+      /* the next run reads "may not have gone out" at worst: never asked again, never asked twice */
+    }
+    return ans;
+  }
+  if (r) state.done = r.timedOut ? { how: "timeout" } : r.spawnFailed ? { how: "cannot-start", ...(lastLine(r) ? { line: lastLine(r) } : {}) } : { how: "exit", rc: r.rc, ...(r.rc !== 0 && lastLine(r) ? { line: lastLine(r) } : {}) };
+  // The end is saved too; when that save fails the next run reads "may not have gone out", and this run still says what happened.
+  try {
+    await env.save();
+  } catch {
+    /* said from the state in hand */
+  }
+  const w = requestWords(state, p.to, "log first");
+  return say(w.text, w.failed ? `tailscale: ${w.text}` : undefined);
 }
 
 /**

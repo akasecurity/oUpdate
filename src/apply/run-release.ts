@@ -8,8 +8,8 @@ import { helperOption, matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, s
 import { ownerPendingOf, rollback, adoptInstalled, asUser, brewView, installedAbove, kegDirFor, failOptLink, failUnauthorized, invalidateRecord, pendingText, resume, findCheck, holdFailed, loadPending, pendingPath, readHold, runHook, savePending, type PendingCheck } from "./release-checks.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { TAILSCALE_LABELS, plistTarget, tailscaleLabelsOr } from "./restart-gate.ts";
-import { baseVersion, recordPath, recordText, sameVersion } from "./tailscale-sweep.ts";
-import { waitingLine, leavesQueuedTailscaleAlone, openCheckText, queuedLeftAloneText, readDaemon, rootCopyMarkOf, rootStepForNew, rootStepForRestored, supersededNow, type RootCopyEnv } from "./tailscale-root-copy.ts";
+import { baseVersion, busyCheck, recordPath, recordText, sameVersion } from "./tailscale-sweep.ts";
+import { byHandAdvice, waitingLine, leavesQueuedTailscaleAlone, openCheckText, queuedLeftAloneText, readDaemon, requestWords, rootCopyMarkOf, rootRequestOf, rootRequestStep, rootStepForNew, rootStepForRestored, supersededNow, type RootCopyEnv } from "./tailscale-root-copy.ts";
 import { TAILSCALE } from "./tailscale-verify.ts";
 import { seedWithheld } from "./helper-seeds.ts";
 import { type RunCtx, last, helperStartTime, liveRestartPid, named, noteHelper, ownerArgvKey, ownerArgvs, waiterHolders } from "./run-ctx.ts";
@@ -55,6 +55,34 @@ export async function releaseChecksSection(rt: RunCtx) {
       if (rootCopyMarkOf(p)) {
         // The root-copy flow restarts nothing: a live run reads the daemon and the root step's result, and waits, supersedes or fails the check from them.
         log.push(`  dry-run: release check ${f} ${p.to ?? "?"} pending — would restart nothing: it reads the daemon and the root step's result, and waits for the root step, ends the check if the release is superseded, or rolls back if the root step did`);
+        // What a live run would do about asking for the root step (apply.tailscaleRootCopy.request): said from the same reads, never run (the request, and the busy check only when it would be asked next).
+        const asking = cfg.tailscaleRootCopy?.request;
+        const dm = rootCopyMarkOf(p);
+        if (asking && dm && p.from && p.to && !p.verdict && !p.ended && !p.ownerRestarted && !p.rolledBack && !p.unchanged) {
+          const dce: RootCopyEnv = { ask: (argv) => x(argv, { soft: true }), exists: fs.exists, readFile: fs.readFile, home: fs.home, uid: fs.uid, tailscale: TAILSCALE };
+          const kept = rootRequestOf(p);
+          let say: string;
+          // The offer is read once, only for a record that is not already superseding (a live run ends such a record before it can ask).
+          const offered = dm.superseding ? undefined : (await brewView(rcEnv.exec, cfg.brew, p.full, kegDirFor(rcEnv)))?.candidate;
+          // The live order: a superseding or superseded record ends first, then the mark must be the configured copy's, then a kept request is only said, then the rest.
+          if (dm.superseding || (await supersededNow(dce, dm, { from: p.from, to: p.to }, offered))) say = "would not ask: the release is superseded and the check would end";
+          else if (dm.label !== cfg.tailscaleRootCopy!.label || dm.program !== cfg.tailscaleRootCopy!.program) say = "would not ask: the record's mark is not the configured root copy";
+          else if (kept) {
+            const a = await rootStepForNew(dce, dm, { from: p.from, to: p.to });
+            say = `the request was already made, it is not repeated: ${requestWords(kept, p.to, a.kind === "busy" ? byHandAdvice(a, p.to, offered) : "none", a.kind === "busy" ? a.takenBack : undefined).text}`;
+          } else {
+            const ans = await rootStepForNew(dce, dm, { from: p.from, to: p.to });
+            if (ans.kind === "busy" && ans.takenBack) say = `would not ask: its ${ans.takenBack} result for this attempt says it was taken back on purpose`;
+            else if (ans.kind !== "busy" || !ans.askable) say = `would not ask: ${ans.kind === "busy" && ans.flag ? ans.flag.replace(/^tailscale: /, "") : ans.note}`;
+            else if (offered === undefined) say = "would not ask: the release brew offers could not be read, the next run tries again";
+            else if (offered !== p.to) say = `would not ask: brew now offers ${baseVersion(offered)}`;
+            else {
+              const busy = cfg.tailscaleBusyCheck ? await busyCheck(x, cfg.tailscaleBusyCheck) : "";
+              say = busy ? `would not ask yet: the host is busy (${busy}), the next run asks again` : `would ask once: ${[...asking, baseVersion(p.to)].join(" ")}`;
+            }
+          }
+          log.push(`  dry-run: release check ${f} ${p.to}: root step request: ${say}`);
+        }
         continue;
       }
       log.push(`  dry-run: release check ${f} ${p.to ?? "?"} pending — would restart its owner and run the check${rc?.after && afterOwed(p) ? `, then after [${asUser(rc, rc.after).join(" ")}]` : ""}`);
@@ -440,11 +468,16 @@ export async function releaseChecksSection(rt: RunCtx) {
         b.rcNotes.push(lostFlag);
         continue;
       }
+      // The release brew offers, read once for this record (the supersede check and the request share it).
+      let offerMemo: { v: string | undefined } | undefined;
       if (mark && p.from && p.to && !p.verdict && !p.ended && !p.ownerRestarted && !p.rolledBack && !p.unchanged) {
         // Superseded: still waiting, the daemon still on `from`, and brew now offers another release than the one waited for. The root step can fetch only the current release, so the wait would
         // never end. The keg goes back with the ordinary rollback (the step saved first: a crash resumes it), the record ends: no failure, no hold, no notice, and no sweep record of `to` stays.
         let offered: string | undefined;
-        if (!mark.superseding) offered = (await brewView(rcEnv.exec, cfg.brew, p.full, kegDirFor(rcEnv)))?.candidate;
+        if (!mark.superseding) {
+          offered = (await brewView(rcEnv.exec, cfg.brew, p.full, kegDirFor(rcEnv)))?.candidate;
+          offerMemo = { v: offered };
+        }
         if (mark.superseding || (await supersededNow(rce, mark, { from: p.from, to: p.to }, offered))) {
           if (!mark.superseding) {
             p.rootCopy = { ...mark, superseding: true };
@@ -496,7 +529,17 @@ export async function releaseChecksSection(rt: RunCtx) {
               b.flagged = true;
               b.rcNotes.push(lostFlag);
             }
-            const ans = phase === "new" ? await rootStepForNew(rce, mark, { from: p.from, to }) : await rootStepForRestored(rce, mark, { from: p.from });
+            let ans = phase === "new" ? await rootStepForNew(rce, mark, { from: p.from, to }) : await rootStepForRestored(rce, mark, { from: p.from });
+            // Asking for the root step (apply.tailscaleRootCopy.request): for a record whose mark is the configured copy's, from the one place that decides it (rootRequestStep: only the waiting phase's answer is askable). A record that
+            // already has a request state is only said. The command's exit never decides the check: the daemon does.
+            const request = cfg.tailscaleRootCopy?.request;
+            if (phase === "new" && request && mark.label === cfg.tailscaleRootCopy!.label && mark.program === cfg.tailscaleRootCopy!.program) {
+              ans = await rootRequestStep(
+                { argv: request, ...(cfg.tailscaleBusyCheck ? { busy: cfg.tailscaleBusyCheck } : {}), busyCheck: (argv) => busyCheck(x, argv), run: (argv, o) => x(argv, o), now: () => new Date(), save: async () => (await savePending(rcEnv, p), true), stopping: stoppingNow, offer: async () => (offerMemo ??= { v: (await brewView(rcEnv.exec, cfg.brew, p.full, kegDirFor(rcEnv)))?.candidate }).v },
+                p as PendingCheck & { to: string },
+                ans,
+              );
+            }
             if (ans.kind === "failed") log.push(`  release check ${f}: ${ans.note}`);
             return ans;
           }

@@ -15,6 +15,7 @@
 
 import { join } from "node:path";
 import type { Exec } from "./exec.ts";
+import { failureTail } from "./failure-tail.ts";
 
 export const DEFAULT_RISKY_KEEP_PREVIOUS = ["tailscale"];
 /** No built-in order: each host lists the order in its config (tailscaleCanaryOrder, canary first). With none set, every host is refused and Tailscale is never upgraded. */
@@ -125,11 +126,12 @@ export async function busyCheck(exec: Exec, argv: readonly string[]): Promise<st
     // tail: a verbose check is cut to its last bytes, never stopped, so its own exit status stands.
     r = await exec([...argv], { timeoutMs: BUSY_TIMEOUT_MS, maxBytes: BUSY_MAX_BYTES, tail: true, soft: true });
   } catch (e) {
-    return `the busy check could not run: ${e instanceof Error ? e.message : String(e)}`;
+    return `the busy check could not run: ${failureTail(e instanceof Error ? e.message : String(e)).join(" ")}`;
   }
   if (r.timedOut) return "the busy check timed out";
   if (r.rc === 0) return "";
-  const said = (r.out.trim() || r.err.trim()).split("\n")[0]!.slice(0, 200);
+  // The first line, cleaned: terminal escapes and control characters dropped, secrets masked (the reason reaches the log, the notes and the digest).
+  const said = failureTail((r.out.trim() || r.err.trim()).split("\n")[0]!).join(" ").slice(0, 200);
   return `the busy check exited ${r.rc}${said ? `: ${said}` : ""}`;
 }
 

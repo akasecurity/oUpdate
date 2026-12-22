@@ -410,7 +410,7 @@ describe("the verify and its record", () => {
 describe("the apply run holds tailscale until it is this host's turn", () => {
   /** A stopped job whose nested block (an endpoint) says "state = running" deeper in: the job's own line is the one tab in (OUP-668). */
   const NESTED_STOPPED = "system/sh.brew.tailscale = {\n\tactive count = 0\n\tpath = /Library/LaunchDaemons/sh.brew.tailscale.plist\n\tstate = not running\n\tendpoints = {\n\t\t\"sh.brew.tailscale\" = {\n\t\t\tstate = running\n\t\t}\n\t}\n}\n";
-  async function run(o: { order?: string[]; stopping?: boolean; reviewed?: string; host: string; read?: string[]; reader?: string; candidate?: string; candidates?: string[]; dry?: boolean; casks?: string; formulas?: string; lock?: boolean | "throws"; lockSeq?: boolean[]; stopAfterTake?: boolean; onTake?: (files: Map<string, string>) => void; onLine?: (line: string, files: Map<string, string>) => void; onRelease?: (files: Map<string, string>) => void; noCheck?: boolean; owners?: boolean; two?: boolean; ownersStray?: boolean; infoFails?: boolean; builtin?: boolean; files?: Record<string, string>; installedList?: string; installed?: string; moveAfterCellar?: string; upgradeRc?: number; risky?: string[]; deps?: Record<string, string>; daemon?: "none" | "stopped" | "old"; detached?: boolean; systemServices?: string; helperRc?: number; probeIdle?: boolean; busy?: number | "throw" | "timeout" | number[]; busyAfter?: string; startUpgraded?: boolean; waiter?: boolean; noOpt?: boolean; optAfter?: "gone" | "unread"; optAfterUpgrade?: boolean; unreadOpt?: boolean; linkedDir?: boolean; start?: string; startUninstalled?: boolean; rackList?: string[]; startLinkedBack?: boolean; extraKegs?: string[]; plistAfterUpgrade?: string; currentAfterCellar?: string; failRead?: string[]; failRemove?: string[]; stoppedLabel?: string; statusRc?: number; failWrite?: string[]; lsof?: string[]; ps?: Record<string, { comm?: string; command?: string; ppid?: string }>; daemonAfterPid?: string; daemonAfterDead?: boolean; staleMatch?: string; rootCopy?: { label: string; program: string; result?: string }; rootAnswer?: (line: string, argv: string[]) => { rc: number; out: string; err: string } | undefined; printNested?: boolean; deferred?: NonNullable<Parameters<typeof testConfig>[0]>["deferred"] }) {
+  async function run(o: { order?: string[]; stopping?: boolean; stopOn?: string; noOffer?: boolean; busyOut?: string; throwText?: string; reviewed?: string; host: string; read?: string[]; reader?: string; candidate?: string; candidates?: string[]; dry?: boolean; casks?: string; formulas?: string; lock?: boolean | "throws"; lockSeq?: boolean[]; stopAfterTake?: boolean; onTake?: (files: Map<string, string>) => void; onLine?: (line: string, files: Map<string, string>) => void; onRelease?: (files: Map<string, string>) => void; noCheck?: boolean; owners?: boolean; two?: boolean; ownersStray?: boolean; infoFails?: boolean; builtin?: boolean; files?: Record<string, string>; installedList?: string; installed?: string; moveAfterCellar?: string; upgradeRc?: number; risky?: string[]; deps?: Record<string, string>; daemon?: "none" | "stopped" | "old"; detached?: boolean; systemServices?: string; helperRc?: number; probeIdle?: boolean; busy?: number | "throw" | "timeout" | number[]; busyAfter?: string; request?: (n: number) => { rc: number; out?: string; err?: string; timedOut?: true; spawnFailed?: true } | "throw"; startUpgraded?: boolean; waiter?: boolean; noOpt?: boolean; optAfter?: "gone" | "unread"; optAfterUpgrade?: boolean; unreadOpt?: boolean; linkedDir?: boolean; start?: string; startUninstalled?: boolean; rackList?: string[]; startLinkedBack?: boolean; extraKegs?: string[]; plistAfterUpgrade?: string; currentAfterCellar?: string; failRead?: string[]; failRemove?: string[]; stoppedLabel?: string; statusRc?: number; failWrite?: string[]; lsof?: string[]; ps?: Record<string, { comm?: string; command?: string; ppid?: string }>; daemonAfterPid?: string; daemonAfterDead?: boolean; staleMatch?: string; rootCopy?: { label: string; program: string; result?: string }; rootAnswer?: (line: string, argv: string[]) => { rc: number; out: string; err: string } | undefined; printNested?: boolean; deferred?: NonNullable<Parameters<typeof testConfig>[0]>["deferred"] }) {
     const h = fakeHost({ formulas: o.formulas ?? "tailscale", verbose: `tailscale (${o.start ?? "1.78.0"}) < ${o.reviewed ?? "1.80.2"}\ngood-a (1.0) < 1.1`, formulaTaps: { tailscale: "homebrew/core", "good-a": "homebrew/core" }, dirs: ["/brew/Cellar", `/brew/Cellar/tailscale/${o.start ?? "1.78.0"}`, ...(o.extraKegs ?? []).map((k) => `/brew/Cellar/tailscale/${k}`), ...(o.linkedDir ? ["/brew/var/homebrew/linked"] : [])], ...(o.daemon === "none" ? { ...(o.files ? { files: o.files } : {}) } : { files: { "/Library/LaunchDaemons/sh.brew.tailscale.plist": "", ...o.files } }), ...(o.upgradeRc ? { upgradeRc: { tailscale: o.upgradeRc } } : {}), ...(o.lsof ? { lsof: o.lsof, ps: o.ps } : {}), ...(o.failWrite ? { failWrite: o.failWrite } : {}), ...(o.failRemove ? { failRemove: o.failRemove } : {}), ...(o.failRead ? { failRead: o.failRead } : {}), ...(o.deps ? { deps: o.deps } : {}), ...(o.installedList ? { answers: { "brew list --formula --full-name": { rc: 0, out: o.installedList } } } : {}), ...(o.casks ? { casks: o.casks, caskTaps: { [o.casks]: "homebrew/cask" } } : {}) });
     const listDir = h.fs.listDir;
     h.fs.listDir = async (d) => o.rackList && d === "/brew/Cellar/tailscale" ? o.rackList : (d.startsWith("/state.test/release-checks") || d === "/state.test/tailscale-sweep" || d.startsWith("/state.test/owner") ? [...h.files.keys()].filter((k) => k.startsWith(`${d}/`)).map((k) => k.slice(d.length + 1)) : listDir(d));
@@ -418,6 +418,7 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     const isDir = h.fs.isDir;
     h.fs.isDir = async (d) => (o.currentAfterCellar && d === `/brew/Cellar/tailscale/${o.currentAfterCellar}`) || (/^\/brew\/Cellar\/tailscale\/[^/]+$/.test(d) && d.endsWith(`/${uninstalled ? (o.start ?? "1.78.0") : o.startUpgraded || upgradedNow() ? (o.installed ?? "1.80.2") : (o.start ?? "1.78.0")}`)) || (await isDir(d));
     const calls: string[] = [];
+    const reqCalls: { argv: string[]; opts: unknown; pending: string | undefined }[] = [];
     const seen = [...(o.candidates ?? [])];
     const locks: string[] = [];
     const takeAt: number[] = [];
@@ -429,9 +430,12 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     let moved = false;
     let filesAtUpgrade: string[] = [];
     let contentsAtUpgrade = new Map<string, string>();
+    let stopSeen = false;
     const exec0: Exec = async (argv, opt) => {
       const line = argv.join(" ");
       o.onLine?.(line, h.files);
+      // stopOn: the run is stopping from the moment a command that starts with this has run (a stop that comes during it).
+      if (o.stopOn && line.startsWith(o.stopOn)) stopSeen = true;
       // The daemon of the host (real runs ask before anything is installed): running and on the version in use, unless a test says otherwise.
       if (!upgraded && /^launchctl print system\/(sh\.brew|homebrew\.mxcl|com\.tailscale)/.test(line) && o.daemon !== "none") return o.daemon === "stopped" || (o.stoppedLabel && line.endsWith(o.stoppedLabel)) ? { rc: 113, out: "", err: "not found" } : { rc: 0, out: o.printNested ? NESTED_STOPPED : "\tstate = running\n\tpid = 99\n", err: "" };
       if (upgraded && !o.daemonAfterPid && /^launchctl print system\/(sh\.brew|homebrew\.mxcl|com\.tailscale)/.test(line) && o.daemon !== "none") return o.daemon === "stopped" || (o.stoppedLabel && line.endsWith(o.stoppedLabel)) ? { rc: 113, out: "", err: "not found" } : { rc: 0, out: "\tstate = running\n\tpid = 99\n", err: "" };
@@ -451,7 +455,7 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       if (o.infoFails && line === "brew info --json=v2 tailscale") return { rc: 1, out: "", err: "boom" };
       if (line === "brew info --json=v2 tailscale") {
         const now = uninstalled ? (linkedBack ? (o.start ?? "1.78.0") : null) : upgraded ? (o.installed ?? "1.80.2") : (o.start ?? "1.78.0");
-        return { rc: 0, out: JSON.stringify({ formulae: [{ name: "tailscale", full_name: "tailscale", tap: "homebrew/core", linked_keg: moved && o.currentAfterCellar !== undefined ? o.currentAfterCellar || null : now, installed: uninstalled ? [{ version: o.start ?? "1.78.0" }] : upgraded ? [{ version: o.start ?? "1.78.0" }, { version: now }] : moved && o.currentAfterCellar !== undefined ? [{ version: "1.78.0" }, { version: "1.77.0" }] : [{ version: "1.78.0" }], versions: { stable: moved && o.moveAfterCellar ? o.moveAfterCellar : seen.length > 1 ? seen.shift() : (seen[0] ?? o.candidate ?? "1.80.2") } }] }), err: "" };
+        return { rc: 0, out: JSON.stringify({ formulae: [{ name: "tailscale", full_name: "tailscale", tap: "homebrew/core", linked_keg: moved && o.currentAfterCellar !== undefined ? o.currentAfterCellar || null : now, installed: uninstalled ? [{ version: o.start ?? "1.78.0" }] : upgraded ? [{ version: o.start ?? "1.78.0" }, { version: now }] : moved && o.currentAfterCellar !== undefined ? [{ version: "1.78.0" }, { version: "1.77.0" }] : [{ version: "1.78.0" }], versions: { stable: o.noOffer ? undefined : moved && o.moveAfterCellar ? o.moveAfterCellar : seen.length > 1 ? seen.shift() : (seen[0] ?? o.candidate ?? "1.80.2") } }] }), err: "" };
       }
       if (line === "brew uninstall tailscale") return (uninstalled = true), { rc: 0, out: "", err: "" };
       // The opt link: on the keg in use (the previous one until the upgrade), or what a test says it moved to ("" = the link is gone).
@@ -473,13 +477,20 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       if (o.systemServices && line === "launchctl print system") return { rc: 0, out: o.systemServices, err: "" };
       if (o.helperRc !== undefined && line === "sudo -n /x/helper tailscale") return { rc: o.helperRc, out: "", err: "" };
       if (o.probeIdle && argv[0] === "/opt/svc.test/idle") return { rc: 0, out: "", err: "" };
+      // The request command (apply.tailscaleRootCopy.request): every start is kept with its options, and what it answers is the test's.
+      if (argv[0] === "/x/request") {
+        reqCalls.push({ argv: [...argv], opts: { ...opt }, pending: h.files.get("/state.test/release-checks/pending/tailscale.json") as string | undefined });
+        const a = o.request?.(reqCalls.length) ?? { rc: 0 };
+        if (a === "throw") throw new Error(o.throwText ?? "spawn ENOENT");
+        return { rc: a.rc, out: a.out ?? "", err: a.err ?? "", ...(a.timedOut ? { timedOut: true } : {}), ...(a.spawnFailed ? { spawnFailed: true } : {}) };
+      }
       if (argv[0] === "/x/busy") {
         calls.push(line);
         if (o.busy === "throw") throw new Error("spawn ENOENT");
         if (o.busy === "timeout") return { rc: 1, out: "", err: "", timedOut: true };
         // busyAfter: busy once that call has been made (a job that starts while the run goes on); a list: one answer per call.
         const rc = o.busyAfter ? (h.calls.some((l) => l.startsWith(o.busyAfter!)) ? 1 : 0) : Array.isArray(o.busy) ? (o.busy.shift() ?? 0) : (o.busy ?? 0);
-        return { rc, out: rc ? "1 job running\n" : "", err: "" };
+        return { rc, out: rc ? (o.busyOut ?? "1 job running\n") : "", err: "" };
       }
       return h.exec(argv, opt);
     };
@@ -495,9 +506,9 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     }
     const res = await applyHost(
       testConfig({ host: o.host, logFile: "/log.test/h.log", riskyKeepPrevious: o.risky ?? ["tailscale"], ...(o.rootCopy ? { tailscaleRootCopy: o.rootCopy } : {}), ...(o.deferred ? { deferred: o.deferred } : {}), tailscaleCanaryOrder: o.order ?? ORDER, ...(o.read ? { tailscaleSweepRead: o.read } : {}), ...(o.detached ? { restartHelper: { path: "/x/helper", packages: [], detached: ["tailscale"], delaySec: 0 } } : o.helperRc !== undefined ? { restartHelper: { path: "/x/helper", packages: ["tailscale"] } } : {}), ...(o.busy !== undefined || o.busyAfter ? { tailscaleBusyCheck: ["/x/busy", "--local"] } : {}), ...(o.owners ? { staleOwners: [{ match: o.ownersStray ? "org.example.other" : "org.example.tailscale", probe: ["/opt/svc.test/idle"] }] } : o.staleMatch ? { staleOwners: [{ match: o.staleMatch }] } : {}), releaseChecks: o.risky?.length === 0 || o.noCheck ? [] : [{ formula: "tailscale", command: ["/opt/x/verify"], retries: 1, timeoutSec: 60, ...(o.builtin ?? true ? { builtin: true } : {}) }] }),
-      exec, h.fs, { dryRun: o.dry ?? true, ownerClock: (() => { let t = 0; return { now: () => t, sleep: async (ms: number) => void (t += ms), httpStatus: async () => 200 }; })(), ...(o.waiter ? { ownerWaiterArgv: ["/bin/waiter"] } : {}), ...(o.stopping ? { isStopping: () => true } : o.stopAfterTake ? { isStopping: () => locks.some((l) => l.startsWith("take ")) } : {}), ownerLock: { take: async (p) => { if (p.endsWith("brew-live.lock")) return true; locks.push(`take ${p}`); takeAt.push(h.calls.length); o.onTake?.(h.files); if (o.lock === "throws") throw new Error("EROFS: read-only file system"); return o.lockSeq ? (o.lockSeq.shift() ?? true) : (o.lock ?? true); }, release: async (p) => { if (p.endsWith("brew-live.lock")) return; o.onRelease?.(h.files); locks.push(`release ${p}`); } }, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB },
+      exec, h.fs, { dryRun: o.dry ?? true, ownerClock: (() => { let t = 0; return { now: () => t, sleep: async (ms: number) => void (t += ms), httpStatus: async () => 200 }; })(), ...(o.waiter ? { ownerWaiterArgv: ["/bin/waiter"] } : {}), ...(o.stopping ? { isStopping: () => true } : o.stopOn ? { isStopping: () => stopSeen } : o.stopAfterTake ? { isStopping: () => locks.some((l) => l.startsWith("take ")) } : {}), ownerLock: { take: async (p) => { if (p.endsWith("brew-live.lock")) return true; locks.push(`take ${p}`); takeAt.push(h.calls.length); o.onTake?.(h.files); if (o.lock === "throws") throw new Error("EROFS: read-only file system"); return o.lockSeq ? (o.lockSeq.shift() ?? true) : (o.lock ?? true); }, release: async (p) => { if (p.endsWith("brew-live.lock")) return; o.onRelease?.(h.files); locks.push(`release ${p}`); } }, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB },
     );
-    return { ...res, files: h.files, filesAtUpgrade: () => filesAtUpgrade, contentsAtUpgrade: () => contentsAtUpgrade, optsOf: (prefix: string) => h.callOpts.filter((c) => c.line.startsWith(prefix)).map((c) => c.opts), calls, locks, takeAt, spawned: h.spawned, envOf: (prefix: string) => h.callOpts.filter((c) => c.line.startsWith(prefix)).map((c) => c.opts?.env), text: [...res.log, ...res.summary].join("\n"), brew: h.calls };
+    return { ...res, reqCalls, files: h.files, filesAtUpgrade: () => filesAtUpgrade, contentsAtUpgrade: () => contentsAtUpgrade, optsOf: (prefix: string) => h.callOpts.filter((c) => c.line.startsWith(prefix)).map((c) => c.opts), calls, locks, takeAt, spawned: h.spawned, envOf: (prefix: string) => h.callOpts.filter((c) => c.line.startsWith(prefix)).map((c) => c.opts?.env), text: [...res.log, ...res.summary].join("\n"), brew: h.calls };
   }
   describe("a host whose daemon runs from a root-owned copy upgrades only the keg and waits for the root step (OUP-701)", () => {
     const LBL = "com.example.tailscaled";
@@ -731,6 +742,480 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         const waiting = renderDigest({ host: "studio", date: "2026-11-03", log: `=== studio summary ===\n${third.summary.filter((l) => !l.startsWith("===")).map((l) => `  ${l}`).join("\n")}\n` }).split("## Waiting on you")[1] ?? "";
         expect(waiting).toContain("tailscale: the keg is on 1.80.2, the root step has to run it (the daemon is on a third version, 1.79.0)");
         expect(waiting).not.toContain("unrecognized");
+      });
+    });
+    const waitingOfRun = (r: { summary: string[] }) => renderDigest({ host: "studio", date: "2026-11-03", log: `=== studio summary ===\n${r.summary.filter((l) => !l.startsWith("===")).map((l) => `  ${l}`).join("\n")}\n` }).split("## Waiting on you")[1] ?? "";
+    describe("asking for the root step: apply.tailscaleRootCopy.request (OUP-701)", () => {
+      const rq = { ...rc, request: ["/x/request", "--ask"] };
+      const ASKED = /asked for the root step to 1\.80\.2 at 20\d\d-\d\d-\d\dT\d\d:\d\dZ/;
+      const digestOf = (r: { summary: string[] }) => waitingOfRun(r);
+      const rec = (r: { files: Map<string, string | Uint8Array> }) => JSON.parse(r.files.get(PEND) as string);
+      const first = (o: Partial<Parameters<typeof run>[0]> = {}) => run({ host: "host-a", dry: false, daemon: "none", files, rootCopy: rq, rootAnswer: hostOf("1.78.0-tabc"), ...o });
+      // A later run: the record is on disk, the keg is already upgraded, the daemon answers as `answer` says.
+      const later = (r: { files: Map<string, string | Uint8Array> }, answer: (l: string) => { rc: number; out: string; err: string } | undefined = hostOf("1.78.0-tabc"), o: Partial<Parameters<typeof run>[0]> = {}) =>
+        run({ host: "host-a", dry: false, daemon: "none", startUpgraded: true, formulas: "", lsof: ["COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n"], files: asFiles(r.files), rootCopy: rq, rootAnswer: answer, ...o });
+      // The record of an upgrade that waits, made by a host with no `request` (so nothing was asked), for the cases that must not ask.
+      const waiting = () => first({ rootCopy: rc });
+      /** A job and a daemon as the table says: `job` is what launchctl print answers, `version` what the daemon says (undefined: unread). */
+      const reads = (job: "running" | "unread" | "not-running" | "other", version: string | undefined) => (l: string) =>
+        root(version ?? "x", (x) => {
+          if (x === `launchctl print system/${LBL}`) return job === "unread" ? { rc: 124, out: "", err: "" } : job === "not-running" ? { rc: 113, out: "", err: "Could not find service" } : job === "other" ? { rc: 0, out: "\tstate = running\n\tprogram = /usr/local/libexec/other\n", err: "" } : undefined;
+          if (x === "tailscale status --json" && version === undefined) return { rc: 1, out: "", err: "" };
+          return undefined;
+        })(l);
+      test("asked in the upgrade's own run: the keg is upgraded, the record is saved with the time BEFORE the command starts, the command gets the version as its one appended word and 120 s, and the wait says when", async () => {
+        // Fails on: the request not made after the keg upgrade (run-release.ts restartOwner), the save made after the command (a crash would lose that it started), another argv, another time limit.
+        const r = await first();
+        expect(r.reqCalls.length).toBe(1);
+        expect(r.reqCalls[0]!.argv).toEqual(["/x/request", "--ask", "1.80.2"]);
+        expect(r.reqCalls[0]!.opts).toMatchObject({ timeoutMs: 120_000, soft: true });
+        expect(Object.keys(r.reqCalls[0]!.opts as object)).not.toContain("env");
+        // The record the command found on disk when it started: the time, and no end yet.
+        const atStart = JSON.parse(r.reqCalls[0]!.pending!);
+        expect(typeof atStart.rootRequest.at).toBe("string");
+        expect(atStart.rootRequest.done).toBeUndefined();
+        expect(rec(r).rootRequest.done).toEqual({ how: "exit", rc: 0 });
+        expect(r.text).toMatch(new RegExp(`tailscale: waiting for the root step to 1\\.80\\.2 \\(${ASKED.source}\\)`));
+        expect(restarts(r)).toEqual([]);
+        // The digest: a line of its own under "Waiting on you", the time in it, nothing unrecognized.
+        const w = digestOf(r);
+        expect(w).toMatch(/the root step has to run it.*asked for the root step to 1\.80\.2 at 20\d\d-\d\d-\d\dT\d\d:\d\dZ, not asked again/);
+        expect(w).not.toContain("unrecognized");
+      });
+      test("at most once per attempt: the next two runs ask nothing and say the same time; the daemon decides when it moves", async () => {
+        // Fails on: the saved request state not read before asking (run-release.ts / rootRequestStep), or not kept on the record.
+        const r1 = await first();
+        const at = ASKED.exec(r1.text)![0]!;
+        const r2 = await later(r1);
+        const r3 = await later(r2);
+        expect(r2.reqCalls.length + r3.reqCalls.length).toBe(0);
+        expect(r2.text).toContain(at);
+        expect(r3.text).toContain(at);
+        // The command's exit never decides: the daemon on the new version passes the check, asked or not.
+        const done = await later(r3, hostOf("1.80.2-tabc"));
+        expect(done.reqCalls.length).toBe(0);
+        expect(done.text).toMatch(/release check tailscale 1\.80\.2: attempt 1\/\d PASS/);
+      });
+      test("each read that must not ask asks nothing and leaves no request on the record: an unread job, a job not running, another program, an unread version, a third version, a FAILED result for this attempt", async () => {
+        // Fails on: `askable` (tailscale-root-copy.ts rootStepForNew) true for any of these: the job must run the copy and the daemon's version be read and still the old one, with no FAILED result for this attempt.
+        const w = await waiting();
+        const cases: [string, (l: string) => { rc: number; out: string; err: string } | undefined][] = [
+          ["job unread", reads("unread", "1.78.0-tabc")],
+          ["job not running", reads("not-running", "1.78.0-tabc")],
+          ["job runs another program", reads("other", "1.78.0-tabc")],
+          ["version unread", reads("running", undefined)],
+          ["a third version", reads("running", "1.79.0-tabc")],
+          ["a FAILED result for this attempt", hostOf("1.78.0-tabc", { owner: "0" })],
+        ];
+        for (const [name, answer] of cases) {
+          const stamp = new Date(Date.parse(JSON.parse(w.files.get(PEND) as string).rootCopy.startedAt) + 60_000);
+          const at = stamp.toISOString().replace(/\.\d+Z$/, "+0000").replace(/Z$/, "+0000");
+          const failed: Record<string, string> = name.startsWith("a FAILED") ? { [RESULT]: line("FAILED", at, "1.80.2", "swap failed") } : {};
+          const r = await later(w, answer, { files: { ...asFiles(w.files), ...failed } });
+          expect([name, r.reqCalls.length]).toEqual([name, 0]);
+          expect([name, rec(r).rootRequest]).toEqual([name, undefined]);
+          expect(r.text).not.toContain("asked for the root step");
+        }
+      });
+      test("a record whose mark is not the configured copy's asks nothing", async () => {
+        // Fails on: the mark/config comparison in run-release.ts (label and program).
+        const w = await waiting();
+        const other = await later(w, hostOf("1.78.0-tabc"), { rootCopy: { ...rq, program: "/usr/local/libexec/other-main" } });
+        expect(other.reqCalls.length).toBe(0);
+        const label = await later(w, hostOf("1.78.0-tabc"), { rootCopy: { ...rq, label: "com.example.other" } });
+        expect(label.reqCalls.length).toBe(0);
+        // And, as the control, the same record with the right config asks.
+        expect((await later(w)).reqCalls.length).toBe(1);
+      });
+      test("a rolled-back or restored record asks nothing: the request is for the waiting phase", async () => {
+        // Fails on: `askable` set by rootStepForRestored, or the request asked after a verdict.
+        const w = await waiting();
+        const failing = hostOf("1.80.2-tabc", undefined, { failCheck: true });
+        const back = await later(w, failing);
+        expect(back.text).toContain("FAIL");
+        expect(back.text).toContain("uninstall tailscale");
+        expect(back.reqCalls.length).toBe(0);
+      });
+      test("a superseded release asks nothing; the next release is its own record and asks once", async () => {
+        // Fails on: the request made before the supersede is decided (run-release.ts), or the state carried to the next release.
+        const w = await waiting();
+        const sup = await later(w, hostOf("1.78.0-tabc"), { candidate: "1.80.3" });
+        expect(sup.text).toContain("tailscale: 1.80.2 superseded by 1.80.3 before the root step ran");
+        expect(sup.reqCalls.length).toBe(0);
+        expect(sup.files.has(PEND)).toBe(false);
+        const next = await run({ host: "host-a", dry: false, daemon: "none", files: asFiles(sup.files), reviewed: "1.80.3", candidate: "1.80.3", installed: "1.80.3", rootCopy: rq, rootAnswer: hostOf("1.78.0-tabc") });
+        expect(next.reqCalls.length).toBe(1);
+        expect(next.reqCalls[0]!.argv).toEqual(["/x/request", "--ask", "1.80.3"]);
+        expect(rec(next).rootRequest.done).toEqual({ how: "exit", rc: 0 });
+      });
+      test("a busy host is not asked for: the wait says so, nothing is used up, and the next run asks", async () => {
+        // Fails on: the busy check not asked right before the request, or the one time used up by a busy answer (rootRequestStep).
+        const r1 = await first({ busyAfter: "brew upgrade tailscale" });
+        expect(r1.reqCalls.length).toBe(0);
+        expect(rec(r1).rootRequest).toBeUndefined();
+        expect(r1.text).toMatch(/waiting for the root step to 1\.80\.2 \(not asked for the root step to 1\.80\.2 yet: the host is busy: the busy check exited 1: 1 job running: the next run asks again\)/);
+        expect(digestOf(r1)).toContain("the host is busy");
+        const r2 = await later(r1);
+        expect(r2.reqCalls.length).toBe(1);
+        expect(r2.text).toMatch(ASKED);
+      });
+      test("a save that fails starts nothing and leaves the record as it was; the next run asks", async () => {
+        // Fails on: the command started without the save having worked (rootRequestStep), or the half-set state kept.
+        const w = await waiting();
+        const bad = await later(w, hostOf("1.78.0-tabc"), { failWrite: [PEND] });
+        expect(bad.reqCalls.length).toBe(0);
+        expect(bad.text).toContain("not asked for the root step to 1.80.2: the record could not be saved first: the next run tries again");
+        expect(rec(bad).rootRequest).toBeUndefined();
+        expect((await later(bad)).reqCalls.length).toBe(1);
+      });
+      for (const [name, answer, said] of [
+        ["exit 1", { rc: 1, out: "", err: "no ticket\nboom: code 7\n" }, /it exited 1 and said boom: code 7/],
+        ["a timeout", { rc: 124, timedOut: true as const }, /it timed out after 120 s/],
+        ["a program that cannot start", { rc: 127, spawnFailed: true as const, err: "no such file" }, /it could not start and said no such file/],
+        ["a throw", "throw" as const, /it could not start and said spawn ENOENT/],
+      ] as const) {
+        test(`${name}: the run is flagged, the wait says the request failed with the exit and its last line, it is not repeated, and the daemon still decides`, async () => {
+          // Fails on: a failed request not saved with its end, not flagged, repeated, or letting its exit decide the check (rootRequestStep, run-release.ts).
+          const r1 = await first({ request: () => answer });
+          expect(r1.reqCalls.length).toBe(1);
+          expect(r1.text).toMatch(new RegExp(`the request for the root step to 1\\.80\\.2 failed at 20\\d\\d-\\d\\d-\\d\\dT\\d\\d:\\d\\dZ: it is not repeated: read the root step's log and the daemon's version first: ${said.source}`));
+          expect(r1.summary.join("\n")).toContain("tailscale: the request for the root step to 1.80.2 failed at");
+          expect(r1.files.has(PEND)).toBe(true);
+          expect(r1.text).not.toContain("uninstall tailscale");
+          expect(rec(r1).verdict).toBeUndefined();
+          const w = digestOf(r1);
+          // The digest cuts a note at 200 characters: the advice is inside it, the command's own words may not be.
+          expect(w).toContain("read the root step's log and the daemon's version first");
+          expect(w).not.toContain("unrecognized");
+          // The flag note repeats the wait's words: the digest says them once, on the wait line (digest.ts skips the flag note).
+          expect(w.split("the request for the root step to 1.80.2 failed at").length - 1).toBe(1);
+          const r2 = await later(r1, hostOf("1.78.0-tabc"), { request: () => ({ rc: 0 }) });
+          expect(r2.reqCalls.length).toBe(0);
+          expect(r2.text).toMatch(said);
+          expect(digestOf(r2)).toMatch(said);
+          // Later runs: the reads are newer than the command, so the plain advice.
+          expect(r2.text).toContain("it is not repeated: run the root step by hand: it ");
+          expect(r2.summary.join("\n")).toContain("tailscale: the request for the root step to 1.80.2 failed at");
+          const done = await later(r2, hostOf("1.80.2-tabc"));
+          expect(done.text).toMatch(/release check tailscale 1\.80\.2: attempt 1\/\d PASS/);
+        });
+      }
+      test("a crash between the save and the end: the wait says the request may not have gone out, flags nothing as failed, and does not repeat it", async () => {
+        // Fails on: a record with a time and no end asked again, or read as asked.
+        const w = await waiting();
+        const crashed = JSON.parse(w.files.get(PEND) as string);
+        crashed.rootRequest = { at: "2026-12-22T10:05:00.000Z" };
+        const r = await later(w, hostOf("1.78.0-tabc"), { files: { ...asFiles(w.files), [PEND]: JSON.stringify(crashed) } });
+        expect(r.reqCalls.length).toBe(0);
+        expect(r.text).toContain("the request for the root step to 1.80.2 may not have gone out: started at 2026-12-22T10:05Z with no end saved: it is not repeated: run the root step by hand");
+        expect(digestOf(r)).toContain("may not have gone out");
+      });
+      test("a dry run says what a live run would do and runs nothing: ask, already asked, not asked because of a read, busy", async () => {
+        // Fails on: the dry run branch of run-release.ts starting the request or changing a file, or saying nothing of it.
+        const w = await waiting();
+        const dry = (answer: (l: string) => { rc: number; out: string; err: string } | undefined, o: Partial<Parameters<typeof run>[0]> = {}) => later(w, answer, { dry: true, ...o });
+        const ask = await dry(hostOf("1.78.0-tabc"));
+        expect(ask.text).toContain("dry-run: release check tailscale 1.80.2: root step request: would ask once: /x/request --ask 1.80.2");
+        const unread = await dry(reads("unread", "1.78.0-tabc"));
+        expect(unread.text).toContain("root step request: would not ask: waiting for the root step to 1.80.2 (the root copy job could not be read)");
+        const busy = await dry(hostOf("1.78.0-tabc"), { busy: 1 });
+        expect(busy.text).toContain("root step request: would not ask yet: the host is busy (the busy check exited 1: 1 job running), the next run asks again");
+        // A record already marked superseding ends in a live run before it can ask: the dry run says the same, not "would ask once".
+        const sp = JSON.parse(w.files.get(PEND) as string);
+        sp.rootCopy.superseding = true;
+        const superseding = await later(w, hostOf("1.78.0-tabc"), { dry: true, files: { ...asFiles(w.files), [PEND]: JSON.stringify(sp) } });
+        expect(superseding.text).toContain("root step request: would not ask: the release is superseded and the check would end");
+        expect(superseding.text).not.toContain("would ask once");
+        // An offer that cannot be read: not asked in a live run, said so in the dry run.
+        const offerUnread = await dry(hostOf("1.78.0-tabc"), { noOffer: true });
+        expect(offerUnread.text).toContain("root step request: would not ask: the release brew offers could not be read, the next run tries again");
+        // The live order: a superseded or superseding record ends first, then the mark, then a kept request is said. A kept FAILED request must not make a dry run say "run the root step by hand" for any of these.
+        const failedReq = await first({ request: () => ({ rc: 1, err: "no ticket" }) });
+        const keptSuperseded = await later(failedReq, hostOf("1.78.0-tabc"), { dry: true, candidate: "1.80.3" });
+        expect(keptSuperseded.text).toContain("root step request: would not ask: the release is superseded and the check would end");
+        const sp2 = JSON.parse(failedReq.files.get(PEND) as string);
+        sp2.rootCopy.superseding = true;
+        const keptSuperseding = await later(failedReq, hostOf("1.78.0-tabc"), { dry: true, files: { ...asFiles(failedReq.files), [PEND]: JSON.stringify(sp2) } });
+        expect(keptSuperseding.text).toContain("root step request: would not ask: the release is superseded and the check would end");
+        const keptOtherMark = await later(failedReq, hostOf("1.78.0-tabc"), { dry: true, rootCopy: { ...rq, program: "/usr/local/libexec/other-main" } });
+        expect(keptOtherMark.text).toContain("root step request: would not ask: the record's mark is not the configured root copy");
+        for (const r of [keptSuperseded, keptSuperseding, keptOtherMark]) {
+          expect(r.text).not.toContain("run the root step by hand");
+          expect(r.reqCalls.length).toBe(0);
+        }
+        // An offer that is not the release waited for while the supersede's own daemon read failed (the status answers once with nothing, then as usual): not asked in a live run, said so.
+        let statusCalls = 0;
+        const flaky = (l: string) => (l === "tailscale status --json" && statusCalls++ === 0 ? { rc: 1, out: "", err: "" } : hostOf("1.78.0-tabc")(l));
+        const changed = await later(w, flaky, { dry: true, candidate: "1.80.3" });
+        expect(changed.text).toContain("root step request: would not ask: brew now offers 1.80.3");
+        expect(changed.reqCalls.length).toBe(0);
+        // After a FAILED result of the root step the dry run says why it would not ask.
+        const stampF = new Date(Date.parse(JSON.parse(w.files.get(PEND) as string).rootCopy.startedAt) + 60_000).toISOString().replace(/\.\d+Z$/, "+0000");
+        const failedStep = await dry(hostOf("1.78.0-tabc", { owner: "0" }), { files: { ...asFiles(w.files), [RESULT]: line("FAILED", stampF, "1.80.2", "swap failed") } });
+        expect(failedStep.text).toContain("root step request: would not ask: the root step failed: swap failed");
+        expect(failedStep.reqCalls.length).toBe(0);
+        const asked = await first();
+        const again = await later(asked, hostOf("1.78.0-tabc"), { dry: true });
+        expect(again.text).toMatch(/root step request: the request was already made, it is not repeated: asked for the root step to 1\.80\.2 at 20/);
+        for (const r of [ask, unread, busy, superseding, offerUnread, again, changed]) expect(r.reqCalls.length).toBe(0);
+        // Nothing a live run would change is written (the freshness record is the dry run's own, as at the base).
+        const unchanged = (r: { files: Map<string, string | Uint8Array> }) => Object.fromEntries(Object.entries(asFiles(r.files)).filter(([k]) => k !== "/state.test/freshness.json"));
+        expect(unchanged(ask)).toEqual(unchanged(w));
+        expect(restarts(ask)).toEqual([]);
+        // The upgrade's own dry run says it too.
+        const up = await run({ host: "host-a", dry: true, daemon: "none", files, rootCopy: rq, rootAnswer: hostOf("1.78.0-tabc") });
+        expect(up.text).toContain("and ask for it once with the version appended (apply.tailscaleRootCopy.request) when the daemon still runs the old version");
+        expect(up.reqCalls.length).toBe(0);
+      });
+      test("a stop that comes during the busy check starts nothing and keeps nothing; the next run asks", async () => {
+        // Fails on: the stopping() question after the busy check in rootRequestStep (a stop between the first question and the start was saved as a request that ran).
+        const w = await waiting();
+        const stop = await later(w, hostOf("1.78.0-tabc"), { busy: 0, stopOn: "/x/busy" });
+        expect(stop.reqCalls.length).toBe(0);
+        expect(rec(stop).rootRequest).toBeUndefined();
+        expect((await later(w, hostOf("1.78.0-tabc"), { busy: 0 })).reqCalls.length).toBe(1);
+      });
+      test("a command the exec refused because the run is stopping is not a request: the state comes off the record and the next run asks", async () => {
+        // Fails on: the STOPPING_NOT_STARTED answer (rc 143) saved as "exited 143" and the one time used up (rootRequestStep).
+        const refused = { rc: 143, out: "", err: "oupdate is stopping: not started" };
+        const r1 = await first({ request: () => refused });
+        expect(r1.reqCalls.length).toBe(1);
+        expect(rec(r1).rootRequest).toBeUndefined();
+        expect(r1.text).not.toContain("exited 143");
+        expect(r1.text).not.toContain("failed at");
+        const r2 = await later(r1);
+        expect(r2.reqCalls.length).toBe(1);
+        expect(r2.text).toMatch(ASKED);
+        // A command that itself ends with 143 (not the exec's refusal) is a failed request as any other exit.
+        const own = await first({ request: () => ({ rc: 143, err: "killed" }) });
+        expect(own.text).toContain("it exited 143 and said killed");
+      });
+      test("the word appended for a release with a Homebrew suffix is the bare version", async () => {
+        // Fails on: baseVersion missing on the appended word (rootRequestStep).
+        const r = await run({ host: "host-a", dry: false, daemon: "none", files, reviewed: "1.80.2_1", candidate: "1.80.2_1", installed: "1.80.2_1", rootCopy: rq, rootAnswer: hostOf("1.78.0-tabc") });
+        expect(r.reqCalls.length).toBe(1);
+        expect(r.reqCalls[0]!.argv).toEqual(["/x/request", "--ask", "1.80.2"]);
+      });
+      test("a kept failed request is not said in the restored phase: the release was rolled back and is held, so the root step is not the thing to do", async () => {
+        // Fails on: the phase "new" guard in run-release.ts restartOwner (the restored answer taking the request's words).
+        const r1 = await first({ request: () => ({ rc: 1, err: "no ticket" }) });
+        expect(r1.text).toContain("failed at");
+        // The check fails and the keg goes back; the restored answer is a wait too (the job is not running after the rollback), the case in which a kept state could be said.
+        const base = hostOf("1.80.2-tabc", undefined, { failCheck: true });
+        let relinked = false;
+        const downAfterRollback = (l: string) => {
+          if (l === "brew link tailscale") relinked = true;
+          return relinked && l === `launchctl print system/${LBL}` ? { rc: 113, out: "", err: "Could not find service" } : base(l);
+        };
+        const back = await later(r1, downAfterRollback, { request: () => ({ rc: 0 }) });
+        expect(back.text).toContain("FAIL");
+        expect(back.text).toContain("uninstall tailscale");
+        expect(back.text).toContain("the root copy job is not running");
+        expect(back.text).not.toContain("the request for the root step");
+        expect(back.text).not.toContain("run the root step by hand");
+        expect(back.reqCalls.length).toBe(0);
+      });
+      test("a kept request is said with 'run the root step by hand' only while the reads support the root step", async () => {
+        // Fails on: the byHand argument of requestWords (rootRequestStep: ans.askable).
+        const r1 = await first({ request: () => ({ rc: 1, err: "no ticket" }) });
+        const asked = await later(r1, hostOf("1.78.0-tabc"));
+        expect(asked.text).toContain("it is not repeated: run the root step by hand: it exited 1 and said no ticket");
+        // The run that made the request has older reads than the command: it says to check the daemon first.
+        expect(r1.text).toContain("it is not repeated: read the root step's log and the daemon's version first: it exited 1 and said no ticket");
+        for (const answer of [reads("not-running", "1.78.0-tabc"), reads("running", "1.79.0-tabc"), reads("running", undefined)]) {
+          const r = await later(r1, answer);
+          expect(r.text).toContain("the request for the root step to 1.80.2 failed at");
+          expect(r.text).toContain("it is not repeated: it exited 1 and said no ticket");
+          expect(r.text).not.toContain("run the root step by hand");
+        }
+      });
+      test("a kept request says 'by hand' unless brew's offer is known to be another release (live and dry run alike); an unread offer keeps it", async () => {
+        // Fails on: byHandAdvice ignoring the offer, or the offer not shared between the live and the dry decision.
+        const failedReq = await first({ request: () => ({ rc: 1, err: "no ticket" }) });
+        let n = 0;
+        const flaky = (l: string) => (l === "tailscale status --json" && n++ === 0 ? { rc: 1, out: "", err: "" } : hostOf("1.78.0-tabc")(l));
+        const live = await later(failedReq, flaky, { candidate: "1.80.3" });
+        expect(live.text).toContain("the request for the root step to 1.80.2 failed at");
+        expect(live.text).not.toContain("run the root step by hand");
+        n = 0;
+        const dry = await later(failedReq, flaky, { dry: true, candidate: "1.80.3" });
+        expect(dry.text).toContain("root step request: the request was already made, it is not repeated:");
+        expect(dry.text).not.toContain("run the root step by hand");
+        const unread = await later(failedReq, hostOf("1.78.0-tabc"), { noOffer: true });
+        expect(unread.text).toContain("it is not repeated: run the root step by hand: it exited 1");
+        const same = await later(failedReq, hostOf("1.78.0-tabc"));
+        expect(same.text).toContain("it is not repeated: run the root step by hand: it exited 1");
+      });
+      test("brew's offer is read once for a record: a kept request adds no second read", async () => {
+        // Fails on: the offer read again for the request's advice instead of shared (run-release.ts offerMemo).
+        const reads = async (r: { files: Map<string, string | Uint8Array> }, rootCopy: typeof rq | typeof rc) => {
+          let n = 0;
+          await later(r, hostOf("1.78.0-tabc"), { rootCopy, onLine: (l: string) => void (l === "brew info --json=v2 tailscale" && n++) });
+          return n;
+        };
+        const plain = await waiting();
+        const failedReq = await first({ request: () => ({ rc: 1, err: "no ticket" }) });
+        expect(await reads(failedReq, rq)).toBe(await reads(plain, rc));
+      });
+      test("the advice comes before what the command said, so a long last line never cuts it from the digest", async () => {
+        // Fails on: the order of the advice and the command's words in requestWords (the digest cuts a note at 200 characters).
+        const r = await first({ request: () => ({ rc: 1, err: "x".repeat(300) + "\n" }) });
+        const w = digestOf(r);
+        // The advice and the start of how it ended are inside the cut; the line's own words may be cut.
+        expect(w).toContain("read the root step's log and the daemon's version first");
+        expect(w).toContain("it is not repeated: read the root step's log and the daemon's version first: it exited 1");
+        expect(w).toContain("the root step has to run it");
+      });
+      test("what the command printed is cleaned before it reaches the log, the record and the digest: control characters, redrawn frames, secrets, ';' and ', '; a '$&' stays as written", async () => {
+        // Fails on: lastLine / cleaned (failureTail then oneNote), digest.ts replacing with a string ($& expanded) instead of a function.
+        const token = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9";
+        const err = `start\nstage one\r stage two ${token}; a, b\u2028c $& end\n`;
+        const r = await first({ request: () => ({ rc: 1, err }) });
+        const all = [r.text, ...r.summary, r.files.get(PEND) as string, digestOf(r)].join("\n");
+        expect(all).not.toContain(token);
+        expect(all).not.toContain("\r");
+        expect(all).not.toContain("\u2028");
+        expect(rec(r).rootRequest.done.line).toBe("stage two \u2026 / a / b c $& end");
+        const w = digestOf(r);
+        // The whole release-check part is still there, with the advice inside the digest's cut.
+        expect(w).toContain("the root step has to run it");
+        expect(w).toContain("read the root step's log and the daemon's version first");
+        expect(w).not.toContain("unrecognized");
+        // A later run's line is short enough to show the command's words: the dollar-ampersand is the command's, not the matched text.
+        const w2 = digestOf(await later(r, hostOf("1.78.0-tabc")));
+        expect(w2).toContain("it exited 1 and said stage two \u2026 / a / b c $& end");
+      });
+      test("a command that cannot start, and a busy check's reason, are cleaned the same way", async () => {
+        // Fails on: cleaned() missing on the cannot-start text (thrown or spawn failure) or on the busy reason (rootRequestStep).
+        const token = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9";
+        const dirty = `bad\u2028path; ${token}, x`;
+        const thrown = await first({ request: () => "throw", throwText: dirty });
+        const spawnFail = await first({ request: () => ({ rc: 127, spawnFailed: true as const, err: dirty }) });
+        for (const r of [thrown, spawnFail]) {
+          const all = [r.text, ...r.summary, r.files.get(PEND) as string, digestOf(r)].join("\n");
+          expect(all).not.toContain(token);
+          expect(all).not.toContain("\u2028");
+          expect(r.text).toContain("it could not start and said bad path / \u2026");
+        }
+        const busy = await first({ busyAfter: "brew upgrade tailscale", busyOut: dirty });
+        const all = [busy.text, ...busy.summary, digestOf(busy)].join("\n");
+        expect(all).not.toContain(token);
+        expect(all).not.toContain("\u2028");
+        expect(busy.text).toContain("the host is busy");
+        expect(digestOf(busy)).toContain("the host is busy");
+      });
+      test("a request state on the record that cannot be read counts as a request that may have gone out: never asked again", async () => {
+        // Fails on: rootRequestOf returning undefined for a damaged state (the command would run again).
+        const w = await waiting();
+        for (const bad of ["garbage", 7, null, { at: "not a time" }, { at: 5 }, []]) {
+          const damaged = JSON.parse(w.files.get(PEND) as string);
+          damaged.rootRequest = bad;
+          const r = await later(w, hostOf("1.78.0-tabc"), { files: { ...asFiles(w.files), [PEND]: JSON.stringify(damaged) } });
+          expect([JSON.stringify(bad), r.reqCalls.length]).toEqual([JSON.stringify(bad), 0]);
+          expect(r.text).toContain("the request for the root step to 1.80.2 may not have gone out: started at an unknown time with no end saved: it is not repeated: run the root step by hand");
+        }
+      });
+      for (const [name, outcome, version] of [["RESTORED", "RESTORED", "1.78.0"], ["UNDONE", "UNDONE", "-"]] as const) {
+        test(name + " result for this attempt: somebody took the root step back on purpose, so nothing is asked and the wait says so; one from before the attempt does not stop it", async () => {
+          // Fails on: takenBack in rootStepForNew (askable not stopped by it), its label or time conditions, or the wait's words (rootRequestStep).
+          const w = await waiting();
+          const started = Date.parse(JSON.parse(w.files.get(PEND) as string).rootCopy.startedAt);
+          const stamp = (ms: number) => new Date(started + ms).toISOString().replace(/\.\d+Z$/, "+0000");
+          const r = await later(w, hostOf("1.78.0-tabc", { owner: "0" }), { files: { ...asFiles(w.files), [RESULT]: line(outcome, stamp(60_000), version, "taken back") } });
+          expect(r.reqCalls.length).toBe(0);
+          expect(rec(r).rootRequest).toBeUndefined();
+          expect(r.text).toContain("not asked for the root step to 1.80.2: its " + outcome + " result for this attempt says it was taken back on purpose");
+          expect(digestOf(r)).toContain("taken back on purpose");
+          // The dry run says the same, not "would ask once".
+          const dry = await later(w, hostOf("1.78.0-tabc", { owner: "0" }), { dry: true, files: { ...asFiles(w.files), [RESULT]: line(outcome, stamp(60_000), version, "taken back") } });
+          expect(dry.reqCalls.length).toBe(0);
+          expect(dry.text).toContain("root step request: would not ask: its " + outcome + " result for this attempt says it was taken back on purpose");
+          // A request that was already made and failed is still said, but no longer with "run the root step by hand": the root step was taken back on purpose.
+          const failedFirst = await first({ request: () => ({ rc: 1, err: "no ticket" }) });
+          const startedAt = Date.parse(rec(failedFirst).rootCopy.startedAt);
+          const kept = await later(failedFirst, hostOf("1.78.0-tabc", { owner: "0" }), { files: { ...asFiles(failedFirst.files), [RESULT]: line(outcome, new Date(startedAt + 60_000).toISOString().replace(/\.\d+Z$/, "+0000"), version, "taken back") } });
+          expect(kept.text).toContain("the request for the root step to 1.80.2 failed at");
+          expect(kept.text).not.toContain("run the root step by hand");
+          // Before the attempt began: no news, so it asks.
+          const old = await later(w, hostOf("1.78.0-tabc", { owner: "0" }), { files: { ...asFiles(w.files), [RESULT]: line(outcome, stamp(-120_000), version, "taken back") } });
+          expect(old.reqCalls.length).toBe(1);
+          // Another label's line says nothing of this host.
+          const other = await later(w, hostOf("1.78.0-tabc", { owner: "0" }), { files: { ...asFiles(w.files), [RESULT]: line(outcome, stamp(60_000), version).replace("label=" + LBL, "label=com.example.other") } });
+          expect(other.reqCalls.length).toBe(1);
+        });
+      }
+      test("brew's offer is read before asking: an unread offer asks nothing in this run and says so, the next run asks", async () => {
+        // Fails on: env.offer() not asked, or an undefined answer taken for the release waited for (rootRequestStep).
+        const w = await waiting();
+        const r = await later(w, hostOf("1.78.0-tabc"), { noOffer: true });
+        expect(r.reqCalls.length).toBe(0);
+        expect(rec(r).rootRequest).toBeUndefined();
+                expect(r.text).toContain("not asked for the root step to 1.80.2 in this run: the release brew offers could not be read: the next run tries again");
+        expect((await later(w, hostOf("1.78.0-tabc"))).reqCalls.length).toBe(1);
+      });
+      test("a request that was made and then followed by a RESTORED or UNDONE result: the wait and the digest say it was taken back on purpose, not that the root step has to run", async () => {
+        // Fails on: takenBack not read in the kept branch (rootRequestStep, requestWords), or digest.ts keeping "the root step has to run it".
+        const stampOf = (r: { files: Map<string, string | Uint8Array> }, ms: number) => new Date(Date.parse(rec(r).rootCopy.startedAt) + ms).toISOString().replace(/\.\d+Z$/, "+0000");
+        const withResult = (r: { files: Map<string, string | Uint8Array> }, o: string, v: string) => ({ files: { ...asFiles(r.files), [RESULT]: line(o, stampOf(r, 60_000), v, "taken back") } });
+        const cases: [string, Awaited<ReturnType<typeof first>>, string, string][] = [
+          ["asked then RESTORED", await first(), "RESTORED", "1.78.0"],
+          ["failed then UNDONE", await first({ request: () => ({ rc: 1, err: "no ticket" }) }), "UNDONE", "-"],
+        ];
+        for (const [name, r1, outcome, version] of cases) {
+          const r = await later(r1, hostOf("1.78.0-tabc", { owner: "0" }), withResult(r1, outcome, version));
+          expect([name, r.reqCalls.length]).toEqual([name, 0]);
+          expect(r.text).toContain("its " + outcome + " result for this attempt says it was taken back on purpose");
+          expect(r.text).not.toContain("run the root step by hand");
+          const w = digestOf(r);
+          expect([name, w.includes("its root step was taken back on purpose: run it again only if you want this release, or give the upgrade up and pin tailscale, else the next run tries it again")]).toEqual([name, true]);
+          expect(w).not.toContain("the root step has to run it");
+          expect(w).not.toContain("unrecognized");
+          // The dry run of a kept request says the same.
+          const dry = await later(r1, hostOf("1.78.0-tabc", { owner: "0" }), { dry: true, ...withResult(r1, outcome, version) });
+          expect(dry.text).toContain("root step request: the request was already made, it is not repeated:");
+          expect(dry.text).toContain("its " + outcome + " result for this attempt says it was taken back on purpose");
+        }
+        // A request that may not have gone out (no end saved), then RESTORED: said through the digest too.
+        const crashedBase = await waiting();
+        const crashedRec = JSON.parse(crashedBase.files.get(PEND) as string);
+        crashedRec.rootRequest = { at: "2026-12-22T10:05:00.000Z" };
+        const crashed = await later(crashedBase, hostOf("1.78.0-tabc", { owner: "0" }), { files: { ...asFiles(crashedBase.files), [PEND]: JSON.stringify(crashedRec), [RESULT]: line("RESTORED", stampOf(crashedBase, 60_000), "1.78.0", "taken back") } });
+        expect(crashed.text).toContain("may not have gone out");
+        expect(crashed.text).toContain("its RESTORED result for this attempt says it was taken back on purpose");
+        expect(digestOf(crashed)).toContain("its root step was taken back on purpose");
+        expect(digestOf(crashed)).toContain("may not have gone out");
+        // Nothing asked at all (no request key when the record was made), then RESTORED, with the key set now.
+        const w0 = await waiting();
+        const none = await later(w0, hostOf("1.78.0-tabc", { owner: "0" }), withResult(w0, "RESTORED", "1.78.0"));
+        expect(none.reqCalls.length).toBe(0);
+        const wd = digestOf(none);
+        expect(wd).toContain("its root step was taken back on purpose: run it again only if you want this release, or give the upgrade up and pin tailscale, else the next run tries it again");
+        expect(wd).not.toContain("the root step has to run it");
+        // Without the request words the line stays as it is.
+        const plain = await later(w0, hostOf("1.78.0-tabc", { owner: "0" }), { rootCopy: rc, ...withResult(w0, "RESTORED", "1.78.0") });
+        expect(digestOf(plain)).toContain("the root step has to run it");
+      });
+      test("a request state whose end has no exit number is a damaged end: it may not have gone out, never 'exited undefined'", async () => {
+        // Fails on: the typeof rc check of rootRequestOf.
+        const w = await waiting();
+        const damaged = JSON.parse(w.files.get(PEND) as string);
+        damaged.rootRequest = { at: "2026-12-22T10:05:00.000Z", done: { how: "exit" } };
+        const r = await later(w, hostOf("1.78.0-tabc"), { files: { ...asFiles(w.files), [PEND]: JSON.stringify(damaged) } });
+        expect(r.reqCalls.length).toBe(0);
+        expect(r.text).toContain("may not have gone out");
+        expect(r.text).not.toContain("undefined");
+      });
+      test("no `request` set: every run and text as at the base, and nothing is asked", async () => {
+        // Fails on: any text or call of the request path without the key.
+        const r1 = await first({ rootCopy: rc });
+        const r2 = await later(r1, hostOf("1.78.0-tabc"), { rootCopy: rc });
+        const d = await later(r1, hostOf("1.78.0-tabc"), { rootCopy: rc, dry: true });
+        for (const r of [r1, r2, d]) {
+          expect(r.reqCalls.length).toBe(0);
+          expect(r.text).not.toMatch(/asked for the root step|request/);
+        }
+        expect(r2.text).toContain("tailscale: waiting for the root step to 1.80.2");
+        expect(rec(r2).rootRequest).toBeUndefined();
       });
     });
     describe("a release superseded while it waits", () => {
