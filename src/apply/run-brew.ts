@@ -117,6 +117,12 @@ function breakerOpen(rt: RunCtx): boolean {
   return true;
 }
 
+/** How many times, and how long apart, a live run retries a brew update that found Homebrew's update lock held. */
+export const UPDATE_LOCK_RETRIES = 4;
+export const UPDATE_LOCK_WAIT_MS = 30_000;
+/** What `brew update` prints when its lock is held: "Another `brew update` process is already running." (Homebrew Library/Homebrew/utils/lock.sh, lock(), called as `lock update` in cmd/update.sh). */
+const updateLockHeld = (text: string) => /Another `brew update` process is already running/.test(text);
+
 /** A running cask whose update goes through its restart rule: the rule's idle check decides in a live run, so a dry run says so. */
 const RULE_CONDITION = " (if its restart rule's idle check passes)";
 
@@ -207,11 +213,19 @@ export async function brewSection(rt: RunCtx) {
       b.dryUpdateFailed = u.timedOut ? "timeout" : String(u.rc);
       log.push(`  brew update ${u.timedOut ? "timed out" : `exited ${u.rc}`} — a tap fetch likely failed; this dry run goes on against the index as it is, so a release newer than it is not listed:`);
       log.push(...out.split("\n").filter((l) => /error|fatal|failed/i.test(l)).slice(-5).map((l) => `    ${l}`));
+      if (u.rc !== 0 && updateLockHeld(out)) log.push("  brew update: Homebrew's update lock is held by another brew update (a dry run or a live run); this dry run does not wait for it");
     } else log.push(...out.trimEnd().split("\n").slice(-3));
   } else {
     // Set before the call, so a timeout (which throws) leaves it set; cleared when the update succeeds.
     b.updateFailed = true;
-    const u = await x([cfg.brew, "update"], { ...LOG_ONLY });
+    let u = await x([cfg.brew, "update"], { ...LOG_ONLY });
+    // brew update takes a non-blocking lock, so one that starts beside another (a dry run's, say) exits non-zero at once with the lock message. That is waited out, a few
+    // times; any other failure, and a timeout (which throws above), is not retried.
+    for (let n = 1; u.rc !== 0 && updateLockHeld(`${u.out}\n${u.err}`) && n <= UPDATE_LOCK_RETRIES; n++) {
+      log.push(`  brew update: Homebrew's update lock is held by another brew update; retry ${n} of ${UPDATE_LOCK_RETRIES} in ${UPDATE_LOCK_WAIT_MS / 1000} s`);
+      await rt.clock.sleep(UPDATE_LOCK_WAIT_MS);
+      u = await x([cfg.brew, "update"], { ...LOG_ONLY });
+    }
     const out = `${u.out}\n${u.err}`;
     if (u.rc !== 0) {
       log.push(`  brew update exited ${u.rc} — a tap fetch likely failed; no formula or cask is upgraded against a stale tap:`);

@@ -37,11 +37,11 @@ const LSOF_NONE = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nlaunchd 1 roo
 const LSOF_HEADER = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n";
 
 type HostExec = ReturnType<typeof fakeHost>["exec"];
-async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string; health?: NonNullable<Reviewer["health"]>; binEnv?: BinEnv; wrapExec?: (e: HostExec) => HostExec; ownerLock?: { take(path: string): Promise<boolean>; release(path: string): Promise<void> } } = {}) {
+async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string; health?: NonNullable<Reviewer["health"]>; binEnv?: BinEnv; wrapExec?: (e: HostExec) => HostExec; sleeps?: number[]; ownerLock?: { take(path: string): Promise<boolean>; release(path: string): Promise<void> } } = {}) {
   const h = fakeHost(script);
   const tb = o.tb ?? fakeTypeB(0);
   const lines: string[] = [];
-  const res = await applyHost(testConfig(o.cfg), o.wrapExec ? o.wrapExec(h.exec) : h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, ...(o.binEnv ? { binEnv: o.binEnv } : {}), ownerLock: o.ownerLock ?? { take: async () => true, release: async () => {} }, reloadOsUpdate: async () => testConfig(o.cfg).osUpdate, localHost: "hosta", onLine: (l) => void lines.push(l), now: new Date(2026, 9, 22, 7, 0) });
+  const res = await applyHost(testConfig(o.cfg), o.wrapExec ? o.wrapExec(h.exec) : h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, ...(o.binEnv ? { binEnv: o.binEnv } : {}), ownerLock: o.ownerLock ?? { take: async () => true, release: async () => {} }, ...(o.sleeps ? { ownerClock: { now: () => Date.now(), sleep: async (ms: number) => void o.sleeps!.push(ms), httpStatus: async () => 200 } } : {}), reloadOsUpdate: async () => testConfig(o.cfg).osUpdate, localHost: "hosta", onLine: (l) => void lines.push(l), now: new Date(2026, 9, 22, 7, 0) });
   const text = [...res.log, ...res.summary].join("\n");
   return { ...res, ...h, tb, text, lines, brew: brewLine(res.summary), npm: npmLine(res.summary) };
 }
@@ -2271,6 +2271,76 @@ describe("brew update that fails", () => {
     const r = await run({ ...BREW, answers: { "brew update": { rc: 1, out } } });
     const shown = r.log.filter((l) => /^    error: tap \d fetch failed$/.test(l));
     expect(shown).toEqual([3, 4, 5, 6, 7].map((i) => `    error: tap ${i} fetch failed`));
+  });
+});
+
+describe("a live run survives Homebrew's update lock being held (OUP-698)", () => {
+  const LOCK_ERR = "Error: Another `brew update` process is already running.\nPlease wait for it to finish or terminate it to continue.\n";
+  const stale = { formulas: "git", formulaTaps: { git: "homebrew/core" }, verbose: "git (2.45.0) < 2.46.0" };
+  /** brew update answers the first `held` calls with the lock message (rc 1), the rest as the fixture does. */
+  const lockFor = (held: number, seen: { n: number }) => (e: HostExec): HostExec => async (argv, o) => {
+    if (argv.join(" ") === "brew update") {
+      seen.n++;
+      if (seen.n <= held) return { rc: 1, out: "", err: LOCK_ERR };
+    }
+    return e(argv, o);
+  };
+  test("the lock message, then success: it waits, retries, logs the retry, and the run upgrades as usual", async () => {
+    // Fails on: the live update step (run-brew.ts) ending the brew phase at the first non-zero brew update.
+    const seen = { n: 0 };
+    const sleeps: number[] = [];
+    const r = await run(stale, { wrapExec: lockFor(1, seen), sleeps });
+    expect(seen.n).toBe(2);
+    expect(sleeps).toEqual([30000]);
+    expect(r.log.some((l) => l.includes("brew update: Homebrew's update lock is held by another brew update; retry 1 of 4 in 30 s"))).toBe(true);
+    expect(r.calls).toContain("brew upgrade git");
+    expect(r.brew).toContain("upgraded");
+    expect(r.brew).not.toContain("FAILED");
+  });
+  test("the lock held on every try: bounded retries, then it fails exactly as before (brew phase ends, nothing upgraded)", async () => {
+    const seen = { n: 0 };
+    const sleeps: number[] = [];
+    const r = await run(stale, { wrapExec: lockFor(99, seen), sleeps });
+    expect(seen.n).toBe(5);
+    expect(sleeps).toEqual([30000, 30000, 30000, 30000]);
+    expect(r.log).toContain("  brew update exited 1 — a tap fetch likely failed; no formula or cask is upgraded against a stale tap:");
+    expect(r.calls.filter((c) => c.startsWith("brew upgrade"))).toEqual([]);
+    expect(r.brew).toContain("FAILED");
+    expect(r.rc).toBe(1);
+  });
+  test("any other failure is not retried and does not wait", async () => {
+    const seen = { n: 0 };
+    const sleeps: number[] = [];
+    const other = (e: HostExec): HostExec => async (argv, o) => (argv.join(" ") === "brew update" ? (seen.n++, { rc: 1, out: "", err: "Error: Failed to fetch https://example.invalid/tap\n" }) : e(argv, o));
+    const r = await run(stale, { wrapExec: other, sleeps });
+    expect(seen.n).toBe(1);
+    expect(sleeps).toEqual([]);
+    expect(r.brew).toContain("FAILED");
+  });
+  test("a message that only mentions another lock is not the update lock", async () => {
+    const seen = { n: 0 };
+    const sleeps: number[] = [];
+    const other = (e: HostExec): HostExec => async (argv, o) => (argv.join(" ") === "brew update" ? (seen.n++, { rc: 1, out: "", err: "Error: Another `brew upgrade` process is already running.\n" }) : e(argv, o));
+    await run(stale, { wrapExec: other, sleeps });
+    expect(seen.n).toBe(1);
+    expect(sleeps).toEqual([]);
+  });
+  test("a timeout is not retried: it throws as before", async () => {
+    const sleeps: number[] = [];
+    const r = await run({ ...stale, timeout: ["brew update"] }, { sleeps });
+    expect(sleeps).toEqual([]);
+    expect(r.brew).toContain("FAILED");
+  });
+  test("a dry run with the lock held goes on against the index as it is, never waits, and the log says the lock was held", async () => {
+    const seen = { n: 0 };
+    const sleeps: number[] = [];
+    const r = await run(stale, { wrapExec: lockFor(99, seen), sleeps, dryRun: true });
+    expect(seen.n).toBe(1);
+    expect(sleeps).toEqual([]);
+    expect(r.log.some((l) => l.includes("brew update: Homebrew's update lock is held by another brew update"))).toBe(true);
+    expect(r.log).toContain("dry-run: would upgrade git 2.45.0 -> 2.46.0");
+    expect(r.brew).toContain("brew update failed (rc 1)");
+    expect(r.rc).toBe(0);
   });
 });
 
