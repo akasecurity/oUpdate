@@ -52,11 +52,12 @@ describe("SIGHUP ignored at the start (OUP-724)", () => {
       const run = child2([process.execPath, CLI, "targets", "--apply", "--dry-run", "--config", join(dir, "none.json")], ignored, { ...process.env, PATH: `${dir}:${process.env.PATH}` });
       let exited: number | null = null;
       void run.exited.then((c) => (exited = c));
-      for (let i = 0; i < 100 && !existsSync(ready) && exited === null; i++) await Bun.sleep(50);
+      for (let i = 0; i < 400 && !existsSync(ready) && exited === null; i++) await Bun.sleep(50);
       expect(existsSync(ready)).toBe(true);
       process.kill(run.pid, "SIGHUP");
-      // A run that handles the hangup stops by itself (killLive, then exit 129); one that ignores it is still there after a short wait.
-      await Promise.race([run.exited, Bun.sleep(ignored ? 600 : 20_000)]);
+      // A run that handles the hangup stops within a second or two (killLive kills the stand-in git, and the run ends); one that ignores it is still there after a short wait. The wait for the default start is 8 s,
+      // under the 10 s limit oupdate puts on that git: a run that never reacts to the hangup would end by itself at about 10 s and must be found alive here, not accepted.
+      await Promise.race([run.exited, Bun.sleep(ignored ? 600 : 8_000)]);
       const aliveAfterHup = exited === null;
       if (aliveAfterHup) run.kill("SIGKILL");
       await run.exited;
@@ -73,14 +74,16 @@ describe("SIGHUP ignored at the start (OUP-724)", () => {
     // Fails on: src/cli.ts registering SIGHUP regardless (the run exits 129), or stopSignalsToHandle not applied there.
     const r = await wholeRun(true);
     expect(r.aliveAfterHup).toBe(true);
-  }, 30_000);
+  }, 60_000);
   test("whole run: a command started with the default SIGHUP still stops on it (as before)", async () => {
     // Fails on: SIGHUP no longer handled when it was not ignored (the run would die by the signal itself, or never stop).
     const r = await wholeRun(false);
     expect(r.aliveAfterHup).toBe(false);
+    // Not died by the signal itself (no handler: signal SIGHUP). The exit code is 129 or 2 and 129 cannot be asserted: killLive kills the stand-in git, the run's own flow then ends with exit 2 (the
+    // targets file is missing) a moment before killLive has finished waiting and the handler exits 129 (4 of 4 runs measured: 2). Both are a stop by the hangup; the 8 s wait above is what tells it from no reaction.
     expect(r.signal).toBeNull();
     expect(r.code === 129 || r.code === 2).toBe(true);
-  }, 30_000);
+  }, 60_000);
 
   // `oupdate host`'s default: a terminal on stdin AND SIGHUP not ignored. A real terminal for the child comes from script(1) (BSD and util-linux flags differ).
   const HOST_PROBE = `import { handlesHup } from ${JSON.stringify(join(import.meta.dir, "../src/host/cli.ts"))}; console.log("handles=" + handlesHup({}) + " tty=" + !!process.stdin.isTTY);`;

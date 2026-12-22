@@ -96,7 +96,7 @@ async function localReach(run: Run, peers: string[], version: string, log: (s: s
   // One peer answering is enough (a peer asleep or rebooting is not this host's failure); every peer failing while this host is online is a failed reach.
   for (const p of peers) {
     // --until-direct=false: the CLI exits 1 ("direct connection not established") when every pong came through a relay, though the peer answered. An answer through a relay is an answer; the three pings
-    // are always sent (3 x the CLI's 5 s wait for a pong is about 15 to 20 s, inside PING_TIMEOUT_MS); no answer at all is still rc 1.
+    // are always sent (3 x the CLI's 5 s wait for a pong is up to about 20 s, inside PING_TIMEOUT_MS); no answer at all is still rc 1.
     const r = await run([TAILSCALE, "ping", "--c", "3", "--until-direct=false", p]);
     if (r.rc === undefined) return 2;
     if (r.rc === 0 && !r.cut) return 0;
