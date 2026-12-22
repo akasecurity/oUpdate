@@ -23,6 +23,21 @@ function env(files: string[], rc: Record<string, number> = {}) {
   return { e, calls, spawned };
 }
 
+describe("restartUpgraded: a deferred entry's label (OUP-710)", () => {
+  test("a formula whose label the entry lists is deferred, never kickstarted, with a name that differs; the rollback calls this same function, so it is covered; another label is restarted", async () => {
+    // Fails on: restarts.ts matching the entry by name only: the labeled service's formula was kickstarted at once.
+    const entry = { ...SVC, name: "example", label: ["homebrew.mxcl.example-server"] };
+    const files = ["/Library/LaunchDaemons/homebrew.mxcl.example-server.plist", "/Library/LaunchDaemons/sh.brew.other.plist"];
+    const { e, calls } = env(files);
+    expect(await restartUpgraded(e, ["example-server", "other"], { deferred: [entry], detachedLog: "/log.test" })).toEqual(["example-server(deferred to idle waiter)", "other(sys)"]);
+    expect(calls).toEqual(["sudo -n launchctl kickstart -k system/sh.brew.other"]);
+    // The entry's hold file shows too.
+    const held = env([...files, SVC.holdFile]);
+    expect(await restartUpgraded(held.e, ["example-server"], { deferred: [{ ...entry, holdFile: SVC.holdFile }], detachedLog: "/log.test" })).toEqual(["example-server(on hold, not restarted)"]);
+    expect(held.calls).toEqual([]);
+  });
+});
+
 describe("restartUpgraded", () => {
   test("canonical label first, legacy label after; system via sudo -n, user agents via gui/<uid>", async () => {
     const { e, calls } = env(["/Library/LaunchDaemons/sh.brew.a.plist", "/Library/LaunchDaemons/homebrew.mxcl.b.plist", "/home.test/Library/LaunchAgents/homebrew.mxcl.c.plist"]);
@@ -437,13 +452,20 @@ describe("restartUpgraded", () => {
     }
   });
   test("a deferred restart records its target as deferred, a failed scheduling does not (OUP-702)", async () => {
-    // Fails on: the `deferredTargets?.add` after the spawn (restarts.ts): the stale-keg step could then record a restart of a service whose delayed restart is still to come.
+    // Fails on: the `deferredTargets?.add` removed (restarts.ts: the stale-keg step could then record a restart of a service whose delayed restart is still to come), or moved before the
+    // spawn (a scheduling that failed would then count as deferred).
     const ok = env(["/Library/LaunchDaemons/sh.brew.net.plist", HELPER]);
     const set = new Set<string>();
     const restarted = new Set<string>();
     await restartUpgraded(ok.e, ["net"], { deferred: [], helper: { path: HELPER, packages: ["net"], detached: ["net"], delaySec: 5 }, detachedLog: "/log.test", deferredTargets: set, restartedTargets: restarted });
     expect([...set]).toEqual(["system/sh.brew.net"]);
     expect(restarted.size).toBe(0);
+    // The scheduling itself fails (the spawn throws): nothing is deferred, so nothing is recorded as deferred. A missing plist is a refusal before the spawn: the same.
+    const spawnFails = env(["/Library/LaunchDaemons/sh.brew.net.plist", HELPER]);
+    spawnFails.e.spawnDetached = async () => Promise.reject(new Error("no such file"));
+    const failed = new Set<string>();
+    expect(await restartUpgraded(spawnFails.e, ["net"], { deferred: [], helper: { path: HELPER, packages: ["net"], detached: ["net"] }, detachedLog: "/log.test", deferredTargets: failed })).toEqual(["net(FAILED to restart)"]);
+    expect(failed.size).toBe(0);
     const none = env([HELPER]);
     const empty = new Set<string>();
     await restartUpgraded(none.e, ["net"], { deferred: [], helper: { path: HELPER, packages: ["net"], detached: ["net"] }, detachedLog: "/log.test", deferredTargets: empty });

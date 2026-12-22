@@ -5,6 +5,7 @@ import { killLive, LOG_ONLY, LSOF_STREAM_BYTES, realExec, resetStopping, type Ex
 import { trackStuck } from "../../src/apply/stuck.ts";
 import { caskRunning, kegHolders, linkageCheck, lsofMaps, relinkUpgraded, staleKegCheck, type KegEnv, type KegOptions } from "../../src/apply/kegs.ts";
 import type { QueuedOwner } from "../../src/apply/owner-waiter.ts";
+import { handoff as realHandoff, type DeferredService, type WaiterEnv } from "../../src/apply/waiter.ts";
 
 const CELLAR = "/brew/Cellar";
 // A status reader's trouble words: a note that must alarm has to contain one of them.
@@ -30,6 +31,8 @@ interface Fake {
   plistPid?: string | null;
   /** The answer of the all-process listing `ps -axww -o pid=,uid=,command=` (default: rc 1). */
   psAll?: string;
+  /** `readlink <prefix>/opt/<pkg>`: the version the opt link names. Default: the first keg of the package in dirs (the one in use); a package not in dirs: the link cannot be read. */
+  opt?: Record<string, string | null>;
 }
 
 function fakeEnv(f: Fake) {
@@ -66,6 +69,11 @@ function fakeEnv(f: Fake) {
     if (line === "brew --cellar") return { rc: 0, out: `${CELLAR}\n`, err: "" };
     if (line === "brew --prefix") return { rc: 0, out: "/brew\n", err: "" };
     if (f.timeout?.includes(line)) return { rc: 124, out: "", err: "", timedOut: true, ...(f.timeoutPid !== undefined ? { pid: f.timeoutPid } : {}) };
+    if (argv[0] === "/usr/bin/readlink" && argv[1]!.startsWith("/brew/opt/")) {
+      const pkg = argv[1]!.slice("/brew/opt/".length);
+      const v = f.opt && pkg in f.opt ? f.opt[pkg] : (f.dirs ?? []).find((d) => d.startsWith(`${CELLAR}/${pkg}/`))?.slice(`${CELLAR}/${pkg}/`.length);
+      return v ? { rc: 0, out: `../Cellar/${pkg}/${v}\n`, err: "" } : { rc: 1, out: "", err: "" };
+    }
     return { rc: f.rc?.[line] ?? 0, out: f.out?.[line] ?? runs.get(line) ?? "", err: "" };
   };
   const dirs = new Set([CELLAR, ...(f.dirs ?? [])]);
@@ -173,6 +181,16 @@ describe("staleKegCheck: detection", () => {
     const lsof = [lsofLine("5", "/usr/lib/libSystem.B.dylib")];
     expect((await staleKegCheck(fakeEnv({ lsof, dirs: [] }).env, opts().o)).blind).toBe(true);
     expect((await staleKegCheck(fakeEnv({ lsof, dirs: [], psAll: "" }).env, opts().o)).blind).toBeUndefined();
+  });
+  test("another user's old daemon of a package this host leaves alone (a root-copy host's tailscale) gets the unload advice, in the log and in the note (OUP-711)", async () => {
+    // Fails on: otherUsersStale / the note ignoring leftAlonePkgs (kegs.ts): the digest then told the operator to restart the old daemon, which brings it up beside the root copy.
+    const psAll = `  30   0 ${CELLAR}/tailscale/1.0_old/bin/tailscaled --state=/x`;
+    const { env, calls } = fakeEnv({ lsof: [lsofLine("5", "/usr/lib/libSystem.B.dylib")], dirs: [], psAll });
+    const v = await staleKegCheck(env, opts({ leftAlonePkgs: new Set(["tailscale"]) }).o);
+    expect(v.note).toBe("STALE KEG: tailscale(another user's pid 30, this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand) still running from a deleted keg");
+    expect(v.log.join("\n")).toContain("this host leaves tailscale alone (root copy): unload that old job by hand");
+    expect(v.log.join("\n")).not.toContain("restart it as that user");
+    expect(calls.some((c) => c.includes("kickstart"))).toBe(false);
   });
   test("another user's process on a deleted keg (lsof cannot list it) is named in the note, never restarted", async () => {
     // Fails on: staleKegCheck reading only lsof's maps, which list no process of another user: the note stayed empty.
@@ -707,6 +725,294 @@ describe("staleKegCheck: the label from launchd, by pid", () => {
     await staleKegCheck(env, { ...opts({ restartHelper: { path: "/usr/local/sbin/restart-helper", packages: [], detached: ["redis"] } }).o, restartedTargets: set });
     expect(calls).toContain("sudo -n launchctl kickstart -k system/sh.brew.redis");
     expect(set.size).toBe(0);
+  });
+  describe("a deferred service is decided per pid, before any row acts (OUP-710)", () => {
+    // Fails on each: deferredOf (kegs.ts) deciding by the row met first or by the process name alone, or not at all: the service is kickstarted, live requests and all.
+    const KICK = "sudo -n launchctl kickstart -k system/org.example.cache";
+    const kicks = (calls: string[]) => calls.filter((c) => c.includes("kickstart"));
+    /** pid 20 runs under launchd's job `label`, comm node; it maps these (keg, stale?) rows. */
+    const scene = (rows: [string, string][], label: string | null = "sh.brew.redis", extra: Partial<Fake> = {}): Fake => ({
+      lsof: [rows.map(([path, pid]) => lsofLine(pid, path)).join("\n"), lsofLine("99", `${CELLAR}/other/1.1/bin/other`)],
+      dirs: [`${CELLAR}/aaa-lib/1.1`, `${CELLAR}/redis/1.1`, `${CELLAR}/zzz-lib/1.1`, `${CELLAR}/aaa-svc/1.1`],
+      out: { [PRINT]: label === null ? print(["98", "org.example.y"]) : print(["20", label]) }, ps: { "20": { comm: "node", command: "node cache.js", ppid: "1" } }, ...extra,
+    });
+    const LIB = `${CELLAR}/aaa-lib/1.0_old/lib/liba.dylib`;
+    const SVC = `${CELLAR}/redis/1.0_old/bin/redis`;
+    const run = async (f: Fake, over: Partial<KegOptions> = {}) => {
+      const e = fakeEnv(f);
+      const { o, handoffs } = opts({ deferred: ["redis"], ...over });
+      const v = await staleKegCheck(e.env, o);
+      return { ...e, v, handoffs };
+    };
+    const CURRENT = `${CELLAR}/redis/1.1/bin/redis`;
+    test("only the library's keg is stale (the service's own is current): handed over, never kickstarted, under the service's brew label and with no label at all", async () => {
+      const byLabel = await run(scene([[LIB, "20"], [CURRENT, "20"]]));
+      expect(kicks(byLabel.calls)).toEqual([]);
+      expect(byLabel.handoffs).toEqual([`${CELLAR}/aaa-lib/1.0_old`]);
+      // No launchd label for the pid: a CURRENT keg of the package alone never makes it the service (OUP-710 rule: only an old keg, a label or the process name does), so it is not handed over.
+      const noLabel = await run(scene([[LIB, "20"], [CURRENT, "20"]], null));
+      expect(noLabel.handoffs).toEqual([]);
+    });
+    test("a different job that maps a CURRENT keg of the service's package and a stale library is restarted, never handed over (a daemon that links the service's library) (OUP-710)", async () => {
+      // Fails on: deferredOf taking any pid that maps any keg of the package: the batch job lost its restart and the live service was drained for it.
+      const r = await run(scene([[LIB, "30"], [CURRENT, "30"]], "org.example.batch", { out: { [PRINT]: print(["30", "org.example.batch"]) }, ps: { "30": { comm: "python", command: "python batch.py", ppid: "1" } } }));
+      expect(kicks(r.calls)).toEqual(["sudo -n launchctl kickstart -k system/org.example.batch"]);
+      expect(r.handoffs).toEqual([]);
+    });
+    test("an interactive client that maps the service's current keg and a stale library is left alone: no kickstart, no waiter (OUP-710)", async () => {
+      // Fails on: the package rule applied to a process whose parent is not launchd: an open client drained and restarted the database every run.
+      const f = scene([[LIB, "30"], [CURRENT, "30"]], null, { ps: { "30": { comm: "psql", command: "psql", ppid: "500" }, "500": { comm: "zsh", command: "-zsh", ppid: "1" } } });
+      const r = await run(f);
+      expect(kicks(r.calls)).toEqual([]);
+      expect(r.handoffs).toEqual([]);
+    });
+    test("a labeled service that maps another deferred package's keg goes to its OWN waiter, whatever the entries' order (OUP-710)", async () => {
+      // Fails on: the package and name rules tried over all entries before the listed label: the llama.cpp waiter ran and the example service stayed on the deleted keg.
+      const names: string[] = [];
+      const llama = `${CELLAR}/llama.cpp/1.0_old/lib/libllama.dylib`;
+      for (const deferred of [["llama.cpp", "example"], ["example", "llama.cpp"]]) {
+        names.length = 0;
+        const f = scene([[llama, "20"]], "com.vendor.example-server", { dirs: [`${CELLAR}/llama.cpp/1.1`] });
+        const r = await run(f, { deferred, deferredLabels: { example: ["com.vendor.example-server"] }, handoff: async (_keg, name) => (names.push(name), "handed") });
+        expect(names).toEqual(["example"]);
+        expect(kicks(r.calls)).toEqual([]);
+      }
+    });
+    test("the restart itself never kickstarts a deferred service's job, though the list that would have said so was unreadable: the plist-name route hands it over (OUP-710)", async () => {
+      // Fails on: the label check inside restart() (kegs.ts) removed: the labeled service was kickstarted by the plist-name route.
+      const names: string[] = [];
+      const f: Fake = {
+        lsof: [lsofLine("20", `${CELLAR}/example-server/1.0_old/bin/example-server`)], dirs: [`${CELLAR}/example-server/1.1`],
+        rc: { [PRINT]: 1, [GUI]: 1 }, plists: { "/Library/LaunchDaemons": ["homebrew.mxcl.example-server.plist"] }, ps: { "20": { comm: "python", command: "python server.py", ppid: "1" } },
+      };
+      const r = await run(f, { deferred: ["example"], deferredLabels: { example: ["homebrew.mxcl.example-server"] }, handoff: async (_keg, name) => (names.push(name), "handed") });
+      expect(kicks(r.calls)).toEqual([]);
+      expect(names).toEqual(["example"]);
+      expect(r.v.log.join("\n")).toContain("is the job of deferred service example");
+    });
+    test("the library's stale keg is met first: handed over once, never kickstarted", async () => {
+      const r = await run(scene([[LIB, "20"], [SVC, "20"]]));
+      expect(kicks(r.calls)).toEqual([]);
+      expect(r.handoffs.length).toBe(1);
+    });
+    test("the service's keg is met first (it sorts before the library): handed over once, the library's row does not kickstart it", async () => {
+      const r = await run(scene([[`${CELLAR}/aaa-svc/1.0_old/bin/svc`, "20"], [`${CELLAR}/zzz-lib/1.0_old/lib/z.dylib`, "20"]], "sh.brew.aaa-svc"), { deferred: ["aaa-svc"] });
+      expect(kicks(r.calls)).toEqual([]);
+      expect(r.handoffs.length).toBe(1);
+    });
+    test("the hold file and the quarantine file count as they do: no kickstart, no waiter, the real handoff says so", async () => {
+      const spawned: string[][] = [];
+      const svc: DeferredService = { name: "redis", waiter: "/opt/w.test/waiter", holdFile: "/opt/w.test/hold", quarantineFile: "/opt/w.test/quarantine", outcomeFile: "/opt/w.test/outcome", restartLog: "/opt/w.test/log" };
+      for (const present of ["/opt/w.test/hold", "/opt/w.test/quarantine"]) {
+        const wenv: WaiterEnv = { exists: async (p: string) => p === present || p === svc.waiter, exec: async () => ({ rc: 1, out: "", err: "" }), spawnDetached: async (a: string[]) => (spawned.push(a), 1) } as unknown as WaiterEnv;
+        const r = await run(scene([[LIB, "20"], [SVC, "20"]]), { handoff: async (keg) => realHandoff(wenv, svc, keg, false) });
+        expect(kicks(r.calls)).toEqual([]);
+        expect(spawned).toEqual([]);
+        expect(r.v.log.join("\n") + r.v.note).toMatch(/redis (on hold|quarantined) — not restarting/);
+      }
+    });
+    test("a pid of another job that maps the same stale library is still restarted; the deferred one is handed over once", async () => {
+      const f = scene([[LIB, "20"], [SVC, "20"], [LIB, "30"]], "org.example.cache", { ps: { "20": { comm: "node", command: "node cache.js", ppid: "1" }, "30": { comm: "python", command: "python job.py", ppid: "1" } } });
+      f.out = { [PRINT]: print(["20", "org.example.cache"], ["30", "org.example.batch"]) };
+      f.plistPid = null;
+      const r = await run(f);
+      expect(kicks(r.calls)).toEqual(["sudo -n launchctl kickstart -k system/org.example.batch"]);
+      expect(r.handoffs.length).toBe(1);
+    });
+    test("the link between label and service: the label is the name or ends in .<name>; any other label is not the service", async () => {
+      const bySuffix = await run(scene([[LIB, "20"]], "org.example.redis"));
+      expect(kicks(bySuffix.calls)).toEqual([]);
+      expect(bySuffix.handoffs.length).toBe(1);
+      const exact = await run(scene([[LIB, "20"]], "redis"));
+      expect(kicks(exact.calls)).toEqual([]);
+      expect(exact.handoffs.length).toBe(1);
+      const other = await run(scene([[LIB, "20"]], "org.example.redis-proxy"));
+      expect(kicks(other.calls)).toEqual(["sudo -n launchctl kickstart -k system/org.example.redis-proxy"]);
+      expect(other.handoffs).toEqual([]);
+    });
+    test("an explicit label (apply.deferred[].label): a pid under it is the service's whatever its name and keg; without it the same pid is restarted as today", async () => {
+      // Fails on: o.deferredLabels not read in deferredOf (kegs.ts): a python job under com.vendor.example-server, only the library's keg stale, was kickstarted.
+      const f = () => scene([[LIB, "20"]], "com.vendor.example-server", { ps: { "20": { comm: "python", command: "python server.py", ppid: "1" } } });
+      const withLabel = await run(f(), { deferred: ["example"], deferredLabels: { example: ["com.vendor.example-server"] } });
+      expect(kicks(withLabel.calls)).toEqual([]);
+      expect(withLabel.handoffs).toEqual([`${CELLAR}/aaa-lib/1.0_old`]);
+      const other = await run(f(), { deferred: ["example"], deferredLabels: { example: ["com.vendor.other"] } });
+      expect(kicks(other.calls)).toEqual(["sudo -n launchctl kickstart -k system/com.vendor.example-server"]);
+      expect(other.handoffs).toEqual([]);
+      const without = await run(f(), { deferred: ["example"] });
+      expect(kicks(without.calls)).toEqual(["sudo -n launchctl kickstart -k system/com.vendor.example-server"]);
+      expect(without.handoffs).toEqual([]);
+    });
+    test("a worker of the deferred job (its parent is the service's pid) is not handed over a second time and never kickstarted", async () => {
+      const f = scene([[SVC, "20"], [LIB, "21"]], "org.example.cache", { ps: { "20": { comm: "node", command: "node cache.js", ppid: "1" }, "21": { comm: "node", command: "node worker.js", ppid: "20" } } });
+      const r = await run(f);
+      expect(kicks(r.calls)).toEqual([]);
+      expect(r.handoffs.length).toBe(1);
+      expect(r.v.log.join("\n")).toContain("already handed to the waiter this run");
+      // The worker is not left "needing a look" (the old code's answer for a child of a job): it is handed over with its parent.
+      expect(r.v.log.join("\n")).not.toContain("needs a look");
+      expect(r.v.note).not.toContain("child of");
+    });
+
+    describe("the table: which pids are the service (OUP-710)", () => {
+      // One row per combination of: the pid's own keg of the deferred package, the label launchd gives it, whether its process name contains the service name, which of its rows is met first, and
+      // whether ANOTHER deferred entry has a label. The pid always maps a stale library (an executable of its own, so a plist-name route can prove it). Outcomes are written by hand:
+      //   W waiter (handed over, never kickstarted)   K kickstarted   U untouched (no waiter, no kickstart, nothing reported)   R reported (launchd unreadable, a labeled entry: never restarted)
+      // Impossible, left out: row order with no own keg (one library row only); a listed label with "another entry: no" differs from "yes" only by the other entry's presence, so both are run.
+      type Out = "W" | "K" | "U" | "R";
+      type Cell = Out | { labeledOther: Out; plainOther: Out };
+      const OWN = ["none", "current", "old kept", "old deleted", "retired by a release check", "old on disk, no rack knows it (a later run)"] as const;
+      const LABELS = ["listed", "suffix", "other", "none", "unreadable"] as const;
+      // [name matches, name does not match] per label, per own keg state.
+      const EXPECT: Record<(typeof OWN)[number], Record<(typeof LABELS)[number], [Cell, Cell]>> = {
+        none: { listed: ["W", "W"], suffix: ["W", "W"], other: ["W", "K"], none: ["W", "U"], unreadable: ["W", "K"] },
+        current: { listed: ["W", "W"], suffix: ["W", "W"], other: ["W", "K"], none: ["W", "U"], unreadable: ["W", { labeledOther: "R", plainOther: "K" }] },
+        "old kept": { listed: ["W", "W"], suffix: ["W", "W"], other: ["W", "W"], none: ["W", "W"], unreadable: ["W", "W"] },
+        "old deleted": { listed: ["W", "W"], suffix: ["W", "W"], other: ["W", "W"], none: ["W", "W"], unreadable: ["W", "W"] },
+        "retired by a release check": { listed: ["W", "W"], suffix: ["W", "W"], other: ["W", "W"], none: ["W", "W"], unreadable: ["W", "W"] },
+        "old on disk, no rack knows it (a later run)": { listed: ["W", "W"], suffix: ["W", "W"], other: ["W", "W"], none: ["W", "W"], unreadable: ["W", "W"] },
+      };
+      const rack = `${CELLAR}/redis`;
+      const rowsOf = (own: (typeof OWN)[number], ownFirst: boolean) => {
+        const lib = ownFirst ? "zzz-lib" : "aaa-lib";
+        const rows: [string, string][] = [[`${CELLAR}/${lib}/1.0_old/bin/batchd`, "20"]];
+        if (own === "current") rows.push([`${CELLAR}/redis/1.1/lib/libredis.dylib`, "20"]);
+        else if (own !== "none") rows.push([`${CELLAR}/redis/1.0_old/lib/libredis.dylib`, "20"]);
+        return { rows, lib };
+      };
+      for (const own of OWN) {
+        for (const label of LABELS) {
+          for (const [ni, nameMatches] of [true, false].entries()) {
+            for (const ownFirst of own === "none" ? [false] : [true, false]) {
+              for (const otherEntry of [true, false]) {
+                const title = `own keg: ${own} | label: ${label} | process name ${nameMatches ? "matches" : "does not match"} | ${own === "none" ? "one library row" : ownFirst ? "own row first" : "library row first"} | another entry with a label: ${otherEntry ? "yes" : "no"}`;
+                test(title, async () => {
+                  const { rows, lib } = rowsOf(own, ownFirst);
+                  const comm = nameMatches ? "redis-batchd" : "batchd";
+                  const ldLabel = { listed: "com.vendor.cache-x", suffix: "sh.brew.redis", other: "org.example.batch", none: "", unreadable: "" }[label];
+                  const dirs = [`${CELLAR}/${lib}/1.1`, `${CELLAR}/redis/1.1`, ...(own === "old kept" || own === "retired by a release check" || own.startsWith("old on disk") ? [`${CELLAR}/redis/1.0_old`] : [])];
+                  const f: Fake = {
+                    lsof: [`COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n${rows.map(([path, pid]) => lsofLine(pid, path)).join("\n")}\n${lsofLine("99", `${CELLAR}/other/1.1/bin/other`)}\n`], dirs,
+                    ps: { "20": { comm, command: `${comm} serve`, ppid: "1" } }, opt: { redis: "1.1" },
+                    out: { [PRINT]: ldLabel ? print(["20", ldLabel]) : print(["98", "org.example.y"]), [GUI]: svcRows("gui/501", ["97", "org.example.z"]) },
+                    ...(label === "unreadable" ? { rc: { [PRINT]: 1, [GUI]: 1 }, plists: { "/Library/LaunchDaemons": [`org.example.${comm}.plist`] } } : {}),
+                  };
+                  const deferred = otherEntry ? ["redis", "other-svc"] : ["redis"];
+                  const deferredLabels: Record<string, string[]> = { ...(label === "listed" ? { redis: ["com.vendor.cache-x"] } : {}), ...(otherEntry ? { "other-svc": ["com.vendor.other"] } : {}) };
+                  const racks = own === "old kept" ? { keptRacks: new Map([[rack, `${rack}/1.1`]]) } : own === "retired by a release check" ? { releaseRacks: new Map([[rack, `${rack}/1.1`]]) } : {};
+                  const r = await run(f, { deferred, deferredLabels, ...racks });
+                  const cell = EXPECT[own][label][ni]!;
+                  const want = typeof cell === "string" ? cell : otherEntry ? cell.labeledOther : cell.plainOther;
+                  const got: Out = r.handoffs.length > 0 ? "W" : kicks(r.calls).length > 0 ? "K" : (r.v.reported?.size ?? 0) > 0 ? "R" : "U";
+                  expect(got).toBe(want);
+                  if (want === "W") expect(kicks(r.calls)).toEqual([]);
+                  if (want === "W") expect(r.handoffs.length).toBe(1);
+                });
+              }
+            }
+          }
+        }
+      }
+    });
+
+    describe("the table, second part: a service that maps ANOTHER deferred package's old keg (OUP-710)", () => {
+      // The pid is a service by its label or process name and also maps an old keg of a second deferred package (and a stale library). What it says it is comes before what it maps:
+      // the answer is the service named by label or name, and only a pid that says nothing goes to the package whose old keg it maps. Hand-written: [name matches, name does not match] per label.
+      const SECOND: Record<"listed" | "suffix" | "other" | "none" | "unreadable", [string, string]> = {
+        listed: ["redis", "redis"], suffix: ["redis", "redis"], other: ["redis", "other-svc"], none: ["redis", "other-svc"], unreadable: ["redis", "other-svc"],
+      };
+      for (const label of ["listed", "suffix", "other", "none", "unreadable"] as const) {
+        for (const [ni, nameMatches] of [true, false].entries()) {
+          for (const entriesOrder of [["redis", "other-svc"], ["other-svc", "redis"]]) {
+            for (const lib of ["aaa-lib", "zzz-lib"]) {
+              test(`label: ${label} | process name ${nameMatches ? "matches" : "does not match"} | entries ${entriesOrder.join(", ")} | library ${lib === "aaa-lib" ? "before" : "after"} the other package's row`, async () => {
+                const comm = nameMatches ? "redis-batchd" : "batchd";
+                const ldLabel = { listed: "com.vendor.cache-x", suffix: "sh.brew.redis", other: "org.example.batch", none: "", unreadable: "" }[label];
+                const rows: [string, string][] = [[`${CELLAR}/${lib}/1.0_old/bin/batchd`, "20"], [`${CELLAR}/other-svc/1.0_old/lib/libo.dylib`, "20"]];
+                const f: Fake = {
+                  lsof: [`COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n${rows.map(([path, pid]) => lsofLine(pid, path)).join("\n")}\n${lsofLine("99", `${CELLAR}/other/1.1/bin/other`)}\n`],
+                  dirs: [`${CELLAR}/${lib}/1.1`, `${CELLAR}/redis/1.1`, `${CELLAR}/other-svc/1.1`], ps: { "20": { comm, command: `${comm} serve`, ppid: "1" } },
+                  out: { [PRINT]: ldLabel ? print(["20", ldLabel]) : print(["98", "org.example.y"]), [GUI]: svcRows("gui/501", ["97", "org.example.z"]) },
+                  ...(label === "unreadable" ? { rc: { [PRINT]: 1, [GUI]: 1 }, plists: { "/Library/LaunchDaemons": [`org.example.${comm}.plist`] } } : {}),
+                };
+                const names: string[] = [];
+                const r = await run(f, { deferred: entriesOrder, deferredLabels: label === "listed" ? { redis: ["com.vendor.cache-x"] } : {}, handoff: async (_keg, name) => (names.push(name), "handed") });
+                expect(names).toEqual([SECOND[label][ni]!]);
+                expect(kicks(r.calls)).toEqual([]);
+              });
+            }
+          }
+        }
+      }
+    });
+    describe("a list that cannot be read (OUP-710)", () => {
+      const gui = svcRows("gui/501", ["97", "org.example.z"]);
+      const mapsCurrent = (pid: string) => `COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n${lsofLine(pid, `${CELLAR}/aaa-lib/1.0_old/bin/batchd`)}\n${lsofLine(pid, CURRENT)}\n${lsofLine("99", `${CELLAR}/other/1.1/bin/other`)}\n`;
+      const dirs = [`${CELLAR}/aaa-lib/1.1`, `${CELLAR}/redis/1.1`];
+      test("one list unreadable and this pid's label read from the other: restarted as usual, never reported", async () => {
+        // Fails on: the report rule reading "a list failed" instead of "this pid's own label is unknown" (kegs.ts): a system job on a host with no login session was reported every run and never restarted.
+        const f: Fake = { lsof: [mapsCurrent("30")], dirs, rc: { [GUI]: 1 }, out: { [PRINT]: print(["30", "org.example.batch"]) }, ps: { "30": { comm: "python", command: "python batch.py", ppid: "1" } } };
+        const r = await run(f, { deferredLabels: { redis: ["com.vendor.cache-x"] } });
+        expect(kicks(r.calls)).toEqual(["sudo -n launchctl kickstart -k system/org.example.batch"]);
+        expect(r.v.reported?.size ?? 0).toBe(0);
+        expect(r.handoffs).toEqual([]);
+      });
+      test("one list unreadable and this pid's label unknown: a job launchd started is reported, never restarted; a client in a terminal is left alone and not reported", async () => {
+        // Fails on: the report rule missing the pid's own unknown label, or not leaving an interactive client alone (kegs.ts).
+        const f: Fake = { lsof: [mapsCurrent("30")], dirs, rc: { [GUI]: 1 }, out: { [PRINT]: print(["98", "org.example.y"]) }, ps: { "30": { comm: "batchd", command: "batchd", ppid: "1" } } };
+        const job = await run(f, { deferredLabels: { redis: ["com.vendor.cache-x"] } });
+        expect(kicks(job.calls)).toEqual([]);
+        expect(job.handoffs).toEqual([]);
+        expect(job.v.reported?.size ?? 0).toBeGreaterThan(0);
+        // The note says what to do (not "reported only, not on the restart list", which the digest would turn into "restart it").
+        expect(job.v.note).toContain("launchd's lists unreadable, may be deferred");
+        expect(job.v.note).not.toContain("reported only");
+        const client = await run({ ...f, ps: { "30": { comm: "psql", command: "psql", ppid: "500" }, "500": { comm: "zsh", command: "-zsh", ppid: "1" } } }, { deferredLabels: { redis: ["com.vendor.cache-x"] } });
+        expect(kicks(client.calls)).toEqual([]);
+        expect(client.handoffs).toEqual([]);
+        expect(client.v.reported?.size ?? 0).toBe(0);
+      });
+      test("the opt link's read times out or throws: that is an answer (every keg old), the pid is handed over and the step goes on", async () => {
+        // Fails on: the readlink going through the run's plain exec (kegs.ts inUse): a timeout stopped the whole stale-keg step.
+        const f: Fake = { lsof: [mapsCurrent("30")], dirs, out: { [PRINT]: print(["30", "org.example.batch"]), [GUI]: gui }, ps: { "30": { comm: "python", command: "python batch.py", ppid: "1" } }, timeout: ["/usr/bin/readlink /brew/opt/redis"] };
+        const timed = await run(f);
+        expect(timed.handoffs.length).toBe(1);
+        expect(kicks(timed.calls)).toEqual([]);
+        const e = fakeEnv({ ...f, timeout: [] });
+        const plain = e.env.exec;
+        e.env.exec = async (argv, eo) => (argv[0] === "/usr/bin/readlink" ? Promise.reject(new Error("phase timeout")) : plain(argv, eo));
+        const { o, handoffs } = opts({ deferred: ["redis"] });
+        const v = await staleKegCheck(e.env, o);
+        expect(handoffs.length).toBe(1);
+        expect(v.scanned).not.toBe(false);
+      });
+    });
+    test("an opt link that cannot be read: every keg of the package counts as old, so a pid on a keg that looks current is handed over (OUP-710)", async () => {
+      // Fails on: an unreadable link read as "this keg is the one in use" (kegs.ts inUse/oldKeg): the pid was kickstarted.
+      const f = scene([[LIB, "30"], [CURRENT, "30"]], "org.example.batch", { out: { [PRINT]: print(["30", "org.example.batch"]), [GUI]: svcRows("gui/501", ["97", "org.example.z"]) }, ps: { "30": { comm: "python", command: "python batch.py", ppid: "1" } }, opt: { redis: null } });
+      const r = await run(f);
+      expect(kicks(r.calls)).toEqual([]);
+      expect(r.handoffs.length).toBe(1);
+      // With the link readable the same pid is another job and is restarted.
+      const ok = await run({ ...f, opt: { redis: "1.1" } });
+      expect(kicks(ok.calls)).toEqual(["sudo -n launchctl kickstart -k system/org.example.batch"]);
+    });
+    test("a staleOwners entry that names the exact label wins over the name suffix: the job is not handed to the service's waiter (OUP-710)", async () => {
+      // Fails on: deferredByLabel taking ".<name>" before a staleOwners entry that names this label (kegs.ts): its probe and restart were bypassed by the waiter.
+      const f = scene([[LIB, "30"], [CURRENT, "30"]], "org.vendor.redis", { out: { [PRINT]: print(["30", "org.vendor.redis"]), [GUI]: svcRows("gui/501", ["97", "org.example.z"]) }, ps: { "30": { comm: "python", command: "python x.py", ppid: "1" } } });
+      const owner = { match: "org.vendor.redis", probe: ["/opt/probe.test/idle"], restart: ["/opt/restart.test/go"] };
+      const named = await run(f, { staleOwners: [owner as never] });
+      expect(named.handoffs).toEqual([]);
+      const plain = await run(f);
+      expect(plain.handoffs.length).toBe(1);
+    });
+    test("the dry run says what the live run does: handed over, no would-kickstart", async () => {
+      const live = await run(scene([[LIB, "20"], [SVC, "20"]]));
+      const dry = await run(scene([[LIB, "20"], [SVC, "20"]]), { dryRun: true });
+      expect(dry.handoffs.length).toBe(live.handoffs.length);
+      expect(dry.v.log.join("\n")).not.toContain("would kickstart");
+      expect(kicks(dry.calls)).toEqual([]);
+    });
   });
   test("a failed restart is never recorded, and neither is a dry run's would-restart (OUP-702)", async () => {
     const failed = fakeEnv(base({ out: { [PRINT]: print(["20", "org.example.agent-daemon"]) }, rc: { "sudo -n launchctl kickstart -k system/org.example.agent-daemon": 1 } }));

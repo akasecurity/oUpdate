@@ -1225,7 +1225,7 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
       holdOf(b, "formula", n, `tailscale sweep: ${notReady}`);
       // This host's turn is stuck and every host after it waits: flagged in the result, with the way out in docs/tailscale-upgrades.md ("A host that holds the sweep").
       b.flagged = true;
-      b.rcNotes.push(`tailscale held at this host's turn: ${notReady} (later hosts wait; docs/tailscale-upgrades.md)`);
+      b.rcNotes.push(`tailscale held at this host's turn: ${notReady} (later hosts wait, see docs/tailscale-upgrades.md)`);
       continue;
     }
     if (turn.go) {

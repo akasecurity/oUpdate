@@ -32,6 +32,7 @@ import { appRoot, parseLaunchdArgs, stableKegPath, type LaunchdArgs } from "./la
 import { HOST_OK, outcomeLines, type Read } from "./outcome.ts";
 import { readLockInventory, readRegularFile } from "./lock-inventory.ts";
 import { sweepReadLines } from "../apply/tailscale-sweep-read.ts";
+import { leavesQueuedTailscaleAlone, queuedLeftAloneText } from "../apply/tailscale-root-copy.ts";
 import { inventoryLines, pluginDrift, type InvFs } from "../apply/plugin-inventory.ts";
 import { skillsLines, type SkillsFs } from "../apply/skills-inventory.ts";
 import { DEFAULT_COMPAT } from "../targets/compat.ts";
@@ -451,7 +452,7 @@ export async function ownerWaiterMain(c: Extract<HostCommand, { mode: "owner-wai
       spawnDetached: realFs.spawnDetached,
       log: (l) => out(`${stamp()} owner waiter ${cfg.host}: ${l}`),
     },
-    { dir: ownerDir(cfg.stateDir), lsof: cfg.lsof, staleOwners: cfg.staleOwners ?? [], ...(cfg.restartHelper ? { restartHelper: helperOption(cfg.restartHelper), detachedLog: join(cfg.stateDir, "restart.log") } : {}), ...(cfg.tailscaleBusyCheck ? { busyGate: cfg.tailscaleBusyCheck } : {}) },
+    { dir: ownerDir(cfg.stateDir), lsof: cfg.lsof, staleOwners: cfg.staleOwners ?? [], ...(cfg.restartHelper ? { restartHelper: helperOption(cfg.restartHelper), detachedLog: join(cfg.stateDir, "restart.log") } : {}), ...(cfg.tailscaleBusyCheck ? { busyGate: cfg.tailscaleBusyCheck } : {}), ...(cfg.tailscaleRootCopy ? { leaveAlone: (q) => (leavesQueuedTailscaleAlone(cfg, q) ? queuedLeftAloneText(q.label) : undefined) } : {}) },
   );
 }
 

@@ -2,6 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { renderDigest } from "../src/host/digest.ts";
 import { summaryLines } from "../src/apply/run-steps.ts";
+import { staleItem, type Category } from "../src/apply/kegs.ts";
+
+const CHECK = "launchd's lists were unreadable, so one of its processes may be a deferred service: read the run log for each process before any restart by hand";
 import { parsePrevSummary, readRunBlock } from "../src/host/prev-log.ts";
 
 const QUIET = "=== studio summary ===\n  brew: nothing to update\n  npm:  nothing to update\n";
@@ -332,6 +335,77 @@ describe("renderDigest: summary parts", () => {
     expect(section(text, "Waiting on you")).toBe("- pg: still on a deleted keg for 4 runs since 2026-10-29; restart it by hand");
   });
 
+  test("a root-copy host's old daemon on a deleted keg waits with the advice to unload that job, never to restart it, in the first run and in the stuck tail (OUP-711)", () => {
+    // Fails on: digest.ts giving "restart it" for the note kegs.ts writes for a root-copy host (describeOutcome "rootcopy").
+    const note = "tailscale(this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand)";
+    const first = digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: ${note} still running from a deleted keg\n`);
+    expect(section(first, "Waiting on you")).toBe("- tailscale(this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand): still running from a deleted keg; on a root-copy host it is never restarted here, unload that job (see the run log)");
+    expect(first).not.toContain("restart it");
+    const stuck = digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: ${note} still running from a deleted keg [tailscale(4 runs, since 2026-10-29) ]\n`);
+    expect(section(stuck, "Waiting on you")).toContain("- tailscale: still on a deleted keg for 4 runs since 2026-10-29; unload that job by hand, it is never restarted here");
+    expect(stuck).not.toContain("restart it by hand");
+  });
+  test("the advice of a stale-keg item is the same in the note and in the stuck tail, for every mark and every place, one package or three (OUP-711)", () => {
+    // Fails on: the tail and the note reading a package's item two ways (digest.ts itemAdvice / staleAdviceOf): a nested bracket in an outcome hid the unread-lists wording from the tail, or an unread-lists item beside another outcome was told to be restarted by hand.
+    type Adv = "unload" | "check" | "restart";
+    // Every input is what kegs.ts prints for those outcomes (staleItem), never typed by hand.
+    const item = (pkg: string, cats: [Category, string[]][]) => staleItem(pkg, new Map(cats.map(([c, ids]) => [c, new Set(ids)])));
+    const rows: { mark: string; name: string; item: string; want: Adv }[] = [
+      { mark: "root", name: "tailscale", item: item("tailscale", [["rootcopy", ["77"]]]), want: "unload" },
+      { mark: "unread", name: "lib", item: item("lib", [["unreadlists", ["5"]]]), want: "check" },
+      { mark: "failed", name: "pg", item: item("pg", [["failed", ["x"]]]), want: "restart" },
+      { mark: "bare", name: "pg", item: item("pg", []), want: "restart" },
+      { mark: "jobs", name: "lib", item: item("lib", [["jobs", ["a (pid 5)"]]]), want: "restart" },
+      { mark: "nested + unread", name: "lib", item: item("lib", [["jobs", ["a (pid 5)"]], ["unreadlists", ["6"]]]), want: "check" },
+      { mark: "failed + unread", name: "lib", item: item("lib", [["failed", ["x"]], ["unreadlists", ["6"]]]), want: "check" },
+      { mark: "orphans + unread", name: "lib", item: item("lib", [["orphans", ["9"]], ["unreadlists", ["6"]]]), want: "check" },
+      { mark: "reported + unread", name: "lib", item: item("lib", [["reported", ["9"]], ["unreadlists", ["6"]]]), want: "check" },
+      { mark: "busy + unread", name: "lib", item: item("lib", [["busy", ["9"]], ["unreadlists", ["6"]]]), want: "check" },
+      { mark: "left + waiting + unread", name: "lib", item: item("lib", [["left", ["9"]], ["waiting", ["8"]], ["unreadlists", ["6"]]]), want: "check" },
+    ];
+    // Real outcome strings carry no ";" and balanced brackets (the summary parser splits on ";").
+    for (const r of rows) expect(r.item).not.toContain(";");
+    const NOTE: Record<Adv, string> = { unload: "on a root-copy host it is never restarted here", check: CHECK, restart: "; restart it (see the run log)" };
+    const TAIL: Record<Adv, string> = { unload: "unload that job by hand", check: CHECK, restart: "restart it by hand" };
+    const fillers = rows.filter((r) => r.mark === "root" || r.mark === "failed");
+    let n = 0;
+    for (const r of rows) {
+      for (const many of [false, true]) {
+        const list = many ? [r, ...fillers.filter((f) => f.name !== r.name)] : [r];
+        const note = list.map((x) => x.item).join(" ");
+        const stuck = list.map((x) => `${x.name}(4 runs, since 2026-10-29) `).join("");
+        for (const place of ["note", "tail own part", "tail after another part"]) {
+          const line = place === "note" ? `STALE KEG: ${note} still running from a deleted keg`
+            : place === "tail own part" ? `STALE KEG: ${note} still running from a deleted keg [${stuck}]`
+            : `STALE KEG: ${note} still running from a deleted keg; example stale — restart handed to waiter (pid 5) [${stuck}]`;
+          const lines = section(digest(`=== studio summary ===\n  brew: nothing to update; ${line}\n`), "Waiting on you").split("\n");
+          for (const x of list) {
+            const mine = lines.filter((l) => (place === "note" ? new RegExp(`(?:^- | )${x.name}(?:\\(|:| )`).test(l) : l.startsWith(`- ${x.name}: still on a deleted keg`)));
+            const phrases = place === "note" ? NOTE : TAIL;
+            for (const adv of ["unload", "check", "restart"] as Adv[]) {
+              const has = mine.some((l) => l.includes(phrases[adv]) && (place !== "note" || l.includes(x.item.slice(0, x.name.length + 1))));
+              expect(has, `${x.mark} (${r.mark}) ${many ? "three" : "one"} ${place} ${x.name} ${adv}`).toBe(x.want === adv);
+            }
+          }
+          n++;
+        }
+      }
+    }
+    expect(n).toBe(rows.length * 2 * 3);
+    // A package the tail names that has no item in any note (a deferred service already at its waiter) keeps "restart it by hand": unchanged from main, its own row (OUP-716).
+    const noItem = section(digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: ${rows[1]!.item} still running from a deleted keg [lib(4 runs, since 2026-10-29) redis(3 runs, since 2026-10-29) ]\n`), "Waiting on you");
+    expect(noItem).toContain("- redis: still on a deleted keg for 3 runs since 2026-10-29; restart it by hand");
+    expect(noItem).toContain(`- lib: still on a deleted keg for 4 runs since 2026-10-29; ${CHECK}`);
+  });
+  test("the unload advice is for the tailscale part of a stale-keg note only; another package in the line keeps its restart advice, and another user's old daemon gets the unload advice too (OUP-711)", () => {
+    // Fails on: digest.ts giving one advice for the whole STALE KEG line: postgresql was told to be unloaded, or tailscale to be restarted.
+    const ts = "tailscale(this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand)";
+    const both = digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: postgresql(FAILED 1) ${ts} still running from a deleted keg\n`);
+    expect(section(both, "Waiting on you")).toBe("- postgresql(FAILED 1): still running from a deleted keg; restart it (see the run log)\n- tailscale(this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand): still running from a deleted keg; on a root-copy host it is never restarted here, unload that job (see the run log)");
+    const other = digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: tailscale(another user's pid 77, this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand) still running from a deleted keg\n`);
+    expect(section(other, "Waiting on you")).toContain("unload that job");
+    expect(other).not.toContain("restart it (see the run log)");
+  });
   test("services on hold or deferred after an upgrade show as held, with the reason", () => {
     const text = digest("=== studio summary ===\n  brew: upgraded: redis svc other pg; restarted: redis(sys) svc(on hold, not restarted) other(deferred to idle waiter) pg(FAILED to restart)\n");
     expect(section(text, "Held")).toBe("- svc: on hold, not restarted\n- other: not restarted (deferred to idle waiter)");
@@ -798,6 +872,28 @@ describe("the root-copy tailscale daemon part (OUP-701)", () => {
     const text = "tailscale: a check of 1.80.2 from before the root copy is open: it is kept as it is, nothing is restarted, verified, uninstalled or recorded for it";
     expect(waits(`release check: ${text}`)).toBe("- tailscale: a check of 1.80.2 from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)");
     expect(digest(line(`release check: ${text}`))).not.toContain("unrecognized");
+  });
+  test("an open check with no version read is still a wait, not a note (OUP-711)", () => {
+    // Fails on: the open-check pattern of digest.ts matching one word (`\\S+`): "an unread version" was filed under Notes.
+    const text = "tailscale: a check of an unread version from before the root copy is open: it is kept as it is, nothing is restarted, verified, uninstalled or recorded for it";
+    expect(waits(`release check: ${text}`)).toBe("- tailscale: a check of an unread version from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)");
+  });
+  test("the hold note of this host's turn and an open check in one line: no fragment is unrecognized, the open check still waits with what to do (OUP-711)", () => {
+    // Fails on: run-brew.ts and tailscale-root-copy.ts writing "; " inside the hold note (the digest splits the line on it): the second half showed as "unrecognized: docs/...".
+    const hold = "tailscale held at this host's turn: the root copy is on 1.80.2, the same release as the keg 1.80.2_1, a revision of the keg is not shown in the daemon's version, so whether the root step is due is not known (later hosts wait, see docs/tailscale-upgrades.md)";
+    const open = "tailscale: a check of 1.80.2 from before the root copy is open: it is kept as it is, nothing is restarted, verified, uninstalled or recorded for it";
+    const text = digest(`=== studio summary ===\n  brew: release check: ${hold}, ${open}\n`);
+    expect(text).not.toContain("unrecognized");
+    expect(section(text, "Waiting on you")).toBe("- tailscale: held at this host's turn, every later host waits (the root copy is on 1.80.2, the same release as the keg 1.80.2_1, a revision of the keg is not shown in the daemon's version, so whether the root step is due is not known); the way out is in docs/tailscale-upgrades.md\n- tailscale: a check of 1.80.2 from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)");
+  });
+  test("a host WITHOUT the root-copy key whose turn is held waits on you, also when another package upgraded in the same run (OUP-711)", () => {
+    // Fails on: no digest pattern for the hold of this host's turn: the one-fragment note was filed under Notes, and every later host waited with nothing under "Waiting on you".
+    const hold = "tailscale held at this host's turn: system/sh.brew.tailscale is not running (later hosts wait, see docs/tailscale-upgrades.md)";
+    for (const core of ["upgraded: other", "nothing to update"]) {
+      const text = digest(`=== studio summary ===\n  brew: ${core}; release check: ${hold}\n`);
+      expect(section(text, "Waiting on you")).toBe("- tailscale: held at this host's turn, every later host waits (system/sh.brew.tailscale is not running); the way out is in docs/tailscale-upgrades.md");
+      expect(text).not.toContain("unrecognized");
+    }
   });
 });
 

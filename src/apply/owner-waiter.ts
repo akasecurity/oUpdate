@@ -145,6 +145,9 @@ export interface QueuedOwner {
 
 const globRe = (g: string) => new RegExp(`^${[...g].map((c) => (c === "*" ? ".*" : c === "?" ? "." : c.replace(/[\\^$.|+()[\]{}]/g, "\\$&"))).join("")}$`);
 
+/** Whether a launchd label is the job of a deferred service by name: equal to the name, or ending in ".<name>" (brew's labels end in the package). The stale-keg step and the config's root-copy refusal share this one test. */
+export const labelIsServiceName = (label: string, name: string) => name !== "" && (label === name || label.endsWith(`.${name}`));
+
 /** The first owner whose label glob matches the whole label. */
 export function matchOwner(owners: readonly StaleOwner[] | undefined, label: string): StaleOwner | undefined {
   return owners?.find((o) => o.match !== undefined && globRe(o.match).test(label));
@@ -368,6 +371,8 @@ export interface OwnerWaiterOptions {
    * kickstart), never from the queue file. Absent (tests): the queued restart.
    */
   staleOwners?: readonly StaleOwner[];
+  /** A queued entry the run leaves alone by rule (a root-copy host's tailscale, tailscale-root-copy.ts): dropped with an outcome line, never worked. */
+  leaveAlone?: (q: QueuedOwner) => string | undefined;
   /** A release check's inline restart: an owner no entry matches, not named, keeps the job as recorded (never dropped mid-check). */
   keepUnmatched?: boolean;
   /**
@@ -968,6 +973,13 @@ async function workQueue(env: OwnerWaiterEnv, o: OwnerWaiterOptions): Promise<nu
     // A queue entry never says it is a release check's (named, required): those are set only inline, from the config.
     delete q.named;
     delete q.required;
+    // A restart queued before the root-copy setting existed must not run after it: dropped here, right before anything acts on it.
+    const alone = o.leaveAlone?.(q);
+    if (alone !== undefined) {
+      await env.remove(file);
+      await outcome(`not tried: ${shown(alone)}`);
+      continue;
+    }
     // The job as the config names it now: what runs, and what a stopped waiter's record names, is that.
     const d = ops.derive(q);
     if (!d) {

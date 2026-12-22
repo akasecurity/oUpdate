@@ -210,6 +210,22 @@ describe("decide", () => {
       expect((await rollback(h.e, PR)).ok).toBe(true);
       expect(seen).toEqual(["gadget"]);
     });
+    test("the call is made BEFORE the uninstall, and an uninstall that fails half way still voids", async () => {
+      // Fails on: the call moved to after a successful uninstall: an uninstall that fails or stops half way (the keg may be gone) leaves the records trusted.
+      const ok = env();
+      ok.e.kegsChanged = () => void ok.calls.push("KEGS_CHANGED");
+      expect((await rollback(ok.e, PR)).ok).toBe(true);
+      expect(ok.calls.indexOf("KEGS_CHANGED")).toBeGreaterThan(-1);
+      expect(ok.calls.indexOf("KEGS_CHANGED")).toBeLessThan(ok.calls.indexOf("brew uninstall example/tap/gadget"));
+      const failing = env({ rc: { "brew uninstall example/tap/gadget": 1 } });
+      const seen: string[] = [];
+      failing.e.kegsChanged = (f) => void seen.push(f);
+      const r = await rollback(failing.e, PR);
+      expect(r.ok).toBe(false);
+      expect(failing.calls).toContain("brew uninstall example/tap/gadget");
+      expect(failing.calls).not.toContain("brew link example/tap/gadget");
+      expect(seen).toEqual(["gadget"]);
+    });
     test("the uninstall is done and the relink fails", async () => {
       const h = env({ rc: { "brew link example/tap/gadget": 1 } });
       const seen: string[] = [];

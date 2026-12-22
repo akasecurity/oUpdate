@@ -293,8 +293,8 @@ export interface ReleaseEnv {
   log: string[];
   stamp: string;
   /**
-   * Called when a rollback is about to change, or has changed, a keg of `formula` (before its uninstall, and for a rollback a stopped run began, at its start): every restart recorded
-   * earlier in the run is out of date then (a service that mapped the rejected keg is restarted again by the next check, not trusted).
+   * Called when a rollback is about to change a keg of `formula`: right before its uninstall, or, for a rollback a stopped run began (the new keg already gone), right before its link.
+   * Never called by a rollback refused before either. Every restart recorded earlier in the run is out of date then (a service that mapped the rejected keg is restarted again by the next check, not trusted).
    */
   kegsChanged?(formula: string): void;
 }

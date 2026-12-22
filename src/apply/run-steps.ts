@@ -86,6 +86,7 @@ export async function staleKegStep(rt: RunCtx): Promise<void> {
     scanOut,
     brew: cfg.brew, lsof: cfg.lsof, dryRun, host, logFile: cfg.logFile, notify,
     deferred: cfg.deferred.map((d) => d.name),
+    deferredLabels: Object.fromEntries(cfg.deferred.filter((d) => d.label?.length).map((d) => [d.name, d.label!])),
     // Handed to the service that matched, never to another one.
     // Recorded as made: kept if the re-scan after it stops the step.
     handoff: async (keg, name) => {

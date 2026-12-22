@@ -193,6 +193,16 @@ describe("parseApplyConfig", () => {
     expect(parseApplyConfig(cfg({ stateDir: "/state.test", inPlaceCasks: ["tool", "*"] }), "hosta").inPlaceCasks).toEqual(["tool", "*"]);
     expect(parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta").inPlaceCasks).toEqual([]);
   });
+  test("a deferred entry's label: a string or a list, de-duplicated, optional", () => {
+    const one = parseApplyConfig(cfg({ stateDir: "/s", deferred: [{ ...SVC, label: "com.vendor.example-server" }] }), "hosta");
+    expect(one.deferred[0]!.label).toEqual(["com.vendor.example-server"]);
+    const many = parseApplyConfig(cfg({ stateDir: "/s", deferred: [{ ...SVC, label: ["com.vendor.a", "com.vendor.b", "com.vendor.a"] }] }), "hosta");
+    expect(many.deferred[0]!.label).toEqual(["com.vendor.a", "com.vendor.b"]);
+    expect(parseApplyConfig(cfg({ stateDir: "/s", deferred: [SVC] }), "hosta").deferred[0]!.label).toBeUndefined();
+    // Brew's own labels carry "@" and "+" (OUP-710).
+    const brewy = parseApplyConfig(cfg({ stateDir: "/s", deferred: [{ ...SVC, label: ["homebrew.mxcl.postgresql@17", "homebrew.mxcl.gtk+3"] }] }), "hosta");
+    expect(brewy.deferred[0]!.label).toEqual(["homebrew.mxcl.postgresql@17", "homebrew.mxcl.gtk+3"]);
+  });
   test("everything host-specific is read from the file", () => {
     const c = parseApplyConfig(cfg({
       host: "hostn", stateDir: "/state.test", npm: null, typeBTaps: ["Example/Svc"], approvedTapsFile: "/conf.test/taps.tsv",
@@ -301,6 +311,10 @@ describe("parseApplyConfig", () => {
     ["a per-package upgrade limit past the timer range", cfg({ stateDir: "/s", upgradeTimeoutMs: 2147483648 }), /at most 2147483647/],
     ["a zero threshold", cfg({ stateDir: "/s", stuckAfter: 0 }), /positive integer/],
     ["an incomplete deferred service", cfg({ stateDir: "/s", deferred: [{ name: "svc" }] }), /deferred\[0\]\.waiter is required/],
+    ["a deferred label that is not a string or a list", cfg({ stateDir: "/s", deferred: [{ ...SVC, label: 5 }] }), /deferred\[0\]\.label must be a launchd label or a non-empty list of them/],
+    ["an empty deferred label list", cfg({ stateDir: "/s", deferred: [{ ...SVC, label: [] }] }), /deferred\[0\]\.label must be a launchd label or a non-empty list of them/],
+    ["an empty deferred label", cfg({ stateDir: "/s", deferred: [{ ...SVC, label: "" }] }), /deferred\[0\]\.label must be a launchd label/],
+    ["a deferred label with a slash in a list", cfg({ stateDir: "/s", deferred: [{ ...SVC, label: ["com.vendor.ok", "system/com.vendor.bad"] }] }), /deferred\[0\]\.label\[1\] must be a launchd label/],
     ["a bad reviewer", cfg({ stateDir: "/s", reviewer: { type: "x", name: "r" } }), /reviewer type/],
     ["a relative claudeCode", cfg({ stateDir: "/s", claudeCode: "bin/claude" }), /claudeCode must be an absolute path/],
     ["a postUpgradeCheck that is not an object", cfg({ stateDir: "/s", postUpgradeCheck: ["git"] }), /postUpgradeCheck must be an object/],

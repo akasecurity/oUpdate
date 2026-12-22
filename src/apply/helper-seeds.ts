@@ -76,6 +76,8 @@ export async function loadHelperSeeds(
   const seeds = parse(await fs.readFile(file));
   if (seeds === undefined) log?.push(`  WARNING: ${file} is not readable — no helper is seeded from it, and the next save replaces it`);
   for (const [key, s] of Object.entries(seeds ?? {})) {
+    // A helper a pending or set-aside record already seeded (the same pid) keeps the count the file saved for it: without it a count that no record carries restarts at 0 each run, and a hung helper holds the waiter for ever.
+    if (running.get(key) === s.pid && s.withheld) counts?.set(key, { pid: s.pid, n: s.withheld });
     if (running.has(key) || !groupAlive(s.pid)) continue;
     // A pid cannot be reused while its process group lives: an entry or a reading without a start time still holds.
     const now = s.startedUtc === undefined ? undefined : startOf(s.pid);

@@ -69,7 +69,8 @@ export async function restartUpgraded(
       out.push(`${pkg}(not restarted: oupdate is stopping)`);
       continue;
     }
-    const d = o.deferred.find((s) => s.name === pkg.split("/").at(-1));
+    // A deferred service by its name, or by a `label` it lists that is the label this restart would act on (sh.brew.<pkg> or homebrew.mxcl.<pkg>: a formula whose name differs from the entry's).
+    const d = o.deferred.find((s) => s.name === pkg.split("/").at(-1) || s.label?.some((l) => l === `sh.brew.${pkg}` || l === `homebrew.mxcl.${pkg}`));
     if (d) {
       out.push(`${pkg}(${(await env.exists(d.holdFile)) ? "on hold, not restarted" : "deferred to idle waiter"})`);
       continue;

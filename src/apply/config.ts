@@ -9,7 +9,7 @@ import type { DeferredService } from "./waiter.ts";
 import type { LabelRestart } from "./kegs.ts";
 import type { AppBundle } from "./appbundle.ts";
 import { DEFAULT_COOLDOWN_DAYS, DEFAULT_MAX_BYTES, type ReleaseBinary } from "./releasebin.ts";
-import { RESTART_ARGV_MAX, matchOwner, type StaleOwner } from "./owner-waiter.ts";
+import { RESTART_ARGV_MAX, labelIsServiceName, matchOwner, type StaleOwner } from "./owner-waiter.ts";
 import { TAILSCALE_LABELS } from "./restart-gate.ts";
 import { DEFAULT_CANARY_ORDER, DEFAULT_RISKY_KEEP_PREVIOUS, verifyPeers } from "./tailscale-sweep.ts";
 import { DEFAULT_STALE_IMAGE_DAYS, type ContainersConfig } from "./containers.ts";
@@ -296,7 +296,7 @@ const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "bun", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
   "caskExclude", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "runningApps", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "tailscaleRootCopy", "containers", "npmNewDependencyDays", "freshness", "claudePlugins", "models", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "osUpdate", "caps",
 ]);
-const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog"] as const;
+const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog", "label"] as const;
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -380,11 +380,18 @@ function service(v: unknown, i: number): DeferredService {
   for (const k of Object.keys(v)) if (!(SERVICE_KEYS as readonly string[]).includes(k)) throw new Error(`${where}: unknown key ${k}`);
   const name = str(v, "name", where);
   if (!name) throw new Error(`${where}.name is required`);
-  const out: Record<string, string> = { name };
-  for (const k of SERVICE_KEYS.slice(1)) {
+  const out: Record<string, string | string[]> = { name };
+  for (const k of SERVICE_KEYS.slice(1, -1)) {
     const p = path(v, k, where);
     if (!p) throw new Error(`${where}.${k} is required`);
     out[k] = p;
+  }
+  // Optional: the exact launchd label (a string) or labels (a non-empty list) of the service's job, for a job whose label does not end in the service name (kegs.ts deferredOf).
+  if (v.label !== undefined) {
+    const labels = typeof v.label === "string" ? [v.label] : v.label;
+    if (!Array.isArray(labels) || !labels.length) throw new Error(`${where}.label must be a launchd label or a non-empty list of them`);
+    for (const [i, l] of labels.entries()) if (typeof l !== "string" || !DEFERRED_LABEL.test(l)) throw new Error(`${where}.label${Array.isArray(v.label) ? `[${i}]` : ""} must be a launchd label of letters, digits and . _ @ + - (no spaces or slashes)`);
+    out.label = [...new Set(labels as string[])];
   }
   return out as unknown as DeferredService;
 }
@@ -481,6 +488,8 @@ export interface RunningApp {
 
 const RUNNING_APP_KEYS = ["cask", "policy", "probe", "stop", "start", "health", "timeoutSec"];
 const LAUNCHD_LABEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$/;
+/** A deferred entry's `label`: brew labels carry "@" (homebrew.mxcl.postgresql@17) and "+" (formulae such as gtk+3). */
+const DEFERRED_LABEL = /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,200}$/;
 const APP_NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,100}$/;
 const absArgvOf = (a: unknown): a is string[] => Array.isArray(a) && a.length > 0 && a.length <= RESTART_ARGV_MAX && a.every(argWord) && isAbsolute(a[0] as string);
 
@@ -681,10 +690,25 @@ const plainAbsolute = (p: string) => isAbsolute(p) && posix.normalize(p) === p &
  * a release check's named owner that matches the label, a staleOwners command that runs the program, a labelRestart entry for the label other than "skip", a deferred service that
  * matches the program or label, or a runningApps launchd stop or start of the label (each would restart the daemon outside the root step).
  */
+/** Every argv the config lets a run execute (an app's stop and start, a runtime restart and its guard, an app bundle's restart, a staleOwners restart, a labelRestart argv, a release check's command, before and after, a post-upgrade check), with where it is written (for the root-copy refusal). */
+function rootCopyArgvs(w: string, apps: RunningApp[], restart: RuntimeRestart | undefined, bundles: unknown, staleOwners: StaleOwner[] | undefined, labelRestart: LabelRestart | undefined, checks: ReleaseCheck[] | undefined, post: Record<string, string[]> | undefined): [string, string[]][] {
+  const out: [string, string[]][] = [];
+  const add = (where: string, argv: unknown) => void (Array.isArray(argv) && out.push([where, argv.filter((x): x is string => typeof x === "string")]));
+  for (const [i, r] of apps.entries()) for (const k of ["stop", "start"] as const) add(`${w}.runningApps[${i}].${k}`, r[k]);
+  for (const [i, s] of (restart?.services ?? []).entries()) add(`${w}.restart.services[${i}].command`, s.command);
+  add(`${w}.restart.guard`, restart?.guard);
+  if (Array.isArray(bundles)) for (const [i, b] of bundles.entries()) if (isObj(b)) add(`${w}.appBundles[${i}].restart`, b.restart);
+  for (const [i, o] of (staleOwners ?? []).entries()) for (const k of ["restart"] as const) add(`${w}.staleOwners[${i}].${k}`, o[k]);
+  for (const [l, v] of Object.entries(labelRestart ?? {})) add(`${w}.labelRestart[${JSON.stringify(l)}]`, v);
+  for (const [i, c] of (checks ?? []).entries()) for (const k of ["command", "before", "after"] as const) add(`${w}.releaseChecks[${i}].${k}`, c[k]);
+  for (const [k, v] of Object.entries(post ?? {})) add(`${w}.postUpgradeCheck[${JSON.stringify(k)}]`, v);
+  return out;
+}
+
 function tailscaleRootCopy(
   a: Obj,
   w: string,
-  c: { brew: string; risky: string[]; restartHelper: RestartHelper | undefined; staleOwners: StaleOwner[] | undefined; labelRestart: LabelRestart | undefined; deferred: DeferredService[]; apps: RunningApp[]; checks: ReleaseCheck[] | undefined },
+  c: { brew: string; risky: string[]; restartHelper: RestartHelper | undefined; staleOwners: StaleOwner[] | undefined; labelRestart: LabelRestart | undefined; deferred: DeferredService[]; apps: RunningApp[]; checks: ReleaseCheck[] | undefined; argvs: [string, string[]][] },
 ): { label: string; program: string; result?: string } | undefined {
   const v = a.tailscaleRootCopy;
   if (v === undefined) return undefined;
@@ -719,10 +743,19 @@ function tailscaleRootCopy(
   if (cmd >= 0) throw new Error(`${w}.staleOwners[${cmd}] has a command that runs ${program}, which would restart the daemon outside the root step that ${rw} replaces`);
   // "skip" is the safe value: the label is never restarted here.
   if (c.labelRestart && Object.hasOwn(c.labelRestart, label) && c.labelRestart[label] !== "skip") throw new Error(`${w}.labelRestart has an entry for ${label} other than "skip", which would restart the daemon outside the root step that ${rw} replaces`);
-  const svc = c.deferred.find((d) => d.name !== "" && (basename(program).includes(d.name) || label.includes(d.name)));
-  if (svc) throw new Error(`${w}.deferred service ${svc.name} would match the root copy (${basename(program)}, ${label}), which the deferred waiter would restart outside the root step that ${rw} replaces`);
-  const app = c.apps.findIndex((r) => [r.stop, r.start].some((h) => h !== undefined && !Array.isArray(h) && "launchd" in h && h.launchd.includes(label)));
+  // The deferred matchers compare a package name and the process name with the program's file name, and a launchd label with the service name (equal to it, or ending in ".<name>": the stale-keg step's own test, labelIsServiceName). A name merely CONTAINED in the label matches nothing and loads.
+  const svc = c.deferred.find((d) => d.name !== "" && basename(program).includes(d.name));
+  if (svc) throw new Error(`${w}.deferred service ${svc.name} would match the root copy (${basename(program)}), which the deferred waiter would restart outside the root step that ${rw} replaces`);
+  const byLabel = c.deferred.find((d) => labelIsServiceName(label, d.name));
+  if (byLabel) throw new Error(`${w}.deferred service ${byLabel.name} would match the root copy's label ${label} (it is the name, or ends in ".${byLabel.name}"), which the deferred waiter would restart outside the root step that ${rw} replaces`);
+  // A deferred entry's `label` marks a pid as the service's, which goes to its waiter: the root copy's job would be restarted outside the root step.
+  const lab = c.deferred.findIndex((d) => d.label?.includes(label));
+  if (lab >= 0) throw new Error(`${w}.deferred[${lab}].label names ${label}, which the deferred waiter would restart outside the root step that ${rw} replaces`);
+  const app = c.apps.findIndex((r) => [r.stop, r.start].some((h) => h !== undefined && !Array.isArray(h) && "launchd" in h && h.launchd === label));
   if (app >= 0) throw new Error(`${w}.runningApps[${app}] stops or starts ${label} through launchd, which would restart the daemon outside the root step that ${rw} replaces`);
+  // A command the operator wrote that names the job: a word equal to the label, or to system/<label> (launchctl kickstart, bootout, stop and the like). What cannot be recognized (a script that does it) is named in the README.
+  const act = c.argvs.find(([, argv]) => argv.some((x) => x === label || x === `system/${label}`));
+  if (act) throw new Error(`${act[0]} names ${label}, which would restart the daemon outside the root step that ${rw} replaces`);
   const named = c.checks?.find((q) => q.owners?.includes(label));
   if (named) throw new Error(`${w}.releaseChecks (${named.formula}).owners names ${label}, which would restart the daemon outside the root step that ${rw} replaces`);
   return { label, program, ...(result !== undefined ? { result } : {}) };
@@ -1018,10 +1051,15 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
   const staleOwners = a.staleOwners !== undefined ? (a.staleOwners as unknown[]).map(staleOwner) : undefined;
   const deferred = ((a.deferred as unknown[] | undefined) ?? []).map(service);
   const apps = runningApps(a, w, inPlaceCasks(a, w));
-  const rootCopy = tailscaleRootCopy(a, w, { brew: str(a, "brew", w) ?? DEFAULTS.brew, risky: sweep.risky, restartHelper, staleOwners, labelRestart, deferred, apps, checks: releaseChecks });
-  // A deferred service is handed to its own waiter, which the busy check never reaches: one that would match tailscaled (by name, or inside its process name) is refused.
-  const tsDeferred = sweep.busy ? deferred.find((d) => d.name !== "" && "tailscaled".includes(d.name)) : undefined;
-  if (tsDeferred) throw new Error(`${w}.deferred service ${tsDeferred.name} would match tailscaled, whose restarts tailscaleBusyCheck gates: the deferred waiter never asks it`);
+  const rootCopy = tailscaleRootCopy(a, w, { brew: str(a, "brew", w) ?? DEFAULTS.brew, risky: sweep.risky, restartHelper, staleOwners, labelRestart, deferred, apps, checks: releaseChecks, argvs: rootCopyArgvs(w, apps, restart, a.appBundles, staleOwners, labelRestart, releaseChecks, postUpgradeCheck) });
+  // A deferred service is handed to its own waiter, which neither the busy check nor the root copy's own flow reaches: one that would match tailscaled (by name, or inside its process name) is refused with either setting.
+  const guard = sweep.busy ? "tailscaleBusyCheck" : rootCopy ? "tailscaleRootCopy" : undefined;
+  const why = guard === "tailscaleBusyCheck" ? "whose restarts tailscaleBusyCheck gates: the deferred waiter never asks it" : "whose old daemon tailscaleRootCopy leaves alone: the deferred waiter would restart it outside the root step";
+  const tsDeferred = guard ? deferred.find((d) => d.name !== "" && "tailscaled".includes(d.name)) : undefined;
+  if (tsDeferred) throw new Error(`${w}.deferred service ${tsDeferred.name} would match tailscaled, ${why}`);
+  // The same through a listed `label`: a deferred entry whose label is a Tailscale daemon's goes to a waiter that neither gates.
+  const tsLabel = guard ? deferred.findIndex((d) => d.label?.some((l) => TAILSCALE_LABELS.includes(l))) : -1;
+  if (tsLabel >= 0) throw new Error(`${w}.deferred[${tsLabel}].label names a Tailscale daemon's label (${TAILSCALE_LABELS.join(", ")}), ${why}`);
   return {
     host,
     stateDir,

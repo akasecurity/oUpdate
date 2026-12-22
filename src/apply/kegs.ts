@@ -17,7 +17,7 @@
 import { basename, dirname } from "node:path";
 import { groupAlive, helperTimeoutLine, liveHelperFor, isStopping, LOG_ONLY, LSOF_STREAM_BYTES, stillRunningAfterTimeout, type Exec } from "./exec.ts";
 import { kegHolders, lsofIncomplete, type Holder } from "./holders.ts";
-import { matchCommand, matchOwner, parsePrint, parsePrintCommand, type QueuedOwner, type StaleOwner } from "./owner-waiter.ts";
+import { labelIsServiceName, matchCommand, matchOwner, parsePrint, parsePrintCommand, type QueuedOwner, type StaleOwner } from "./owner-waiter.ts";
 import { inTailscaleRack, restartGate } from "./restart-gate.ts";
 
 export { kegHolders, type Holder };
@@ -160,6 +160,8 @@ export interface KegOptions {
   notify: (text: string) => void | Promise<void>;
   /** Packages (or process names containing them) whose restart is handed off instead of kickstarted. */
   deferred: string[];
+  /** The exact launchd labels of a deferred service's job (apply.deferred[].label), by service name: a pid under one is that service's, whatever its name or kegs. */
+  deferredLabels?: Readonly<Record<string, readonly string[]>>;
   /** Hands a deferred service's stale keg over; returns the note for the summary, if any. Called in a dry run too: it must honour dryRun itself. */
   handoff: (keg: string, service: string) => Promise<string | undefined>;
   /** A narrow root helper that restarts a daemon by package name, for the packages it allows. */
@@ -233,8 +235,8 @@ export interface KegOptions {
  * How a package's stale holders were handled, in the order the STALE KEG note names them. Counted
  * per launchd target, or per pid for job runner jobs and orphans.
  */
-const CATEGORIES = ["restarted", "waiting", "busy", "failed", "jobs", "orphans", "left", "reported"] as const;
-type Category = (typeof CATEGORIES)[number];
+export const CATEGORIES = ["restarted", "waiting", "busy", "failed", "jobs", "orphans", "left", "reported", "rootcopy", "unreadlists"] as const;
+export type Category = (typeof CATEGORIES)[number];
 
 /** `--job <id>` of a `<runner> run` command line for one of `runners` ("?" without one), or undefined when it is not one. */
 export function runnerJob(command: string, runners: readonly string[]): string | undefined {
@@ -242,6 +244,12 @@ export function runnerJob(command: string, runners: readonly string[]): string |
   if (!named || !/\srun(\s|$)/.test(command)) return undefined;
   return command.match(/\s--job\s+(\S+)/)?.[1] ?? "?";
 }
+
+/** A root-copy host's old tailscale job on a gone keg: the way out is the job's, never a restart (the digest reads "unload the old job by hand", digest.ts). */
+const ROOT_COPY_ADVICE = "this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand";
+
+/** A pid that may be a deferred service, its label unknown because launchd's lists could not be read: neither restarted nor "to restart by hand" (the digest reads this wording and says to check it once the lists can be read). */
+const UNREAD_LISTS_ADVICE = "launchd's lists unreadable, may be deferred";
 
 /** One category of a package's outcomes, as the STALE KEG note names it. */
 function describeOutcome(c: Category, ids: string[]): string {
@@ -255,7 +263,17 @@ function describeOutcome(c: Category, ids: string[]): string {
     case "orphans": return `orphans ${n}: pid ${ids.join(" ")}, add a staleOwners command entry`;
     case "left": return `restart left to its owner${n > 1 ? ` ${n}` : ""}`;
     case "reported": return `reported only, not on the restart list${n > 1 ? ` ${n}` : ""}`;
+    // A root-copy host's old daemon on a gone keg: the way out is the job's, not a restart (the digest reads this wording, digest.ts).
+    case "rootcopy": return `${ROOT_COPY_ADVICE}${n > 1 ? ` ${n}` : ""}`;
+    // A pid that may be a deferred service whose label could not be asked: restarting it by hand would cut the service off. The digest reads this wording (digest.ts).
+    case "unreadlists": return `${UNREAD_LISTS_ADVICE}${n > 1 ? ` ${n}` : ""}`;
   }
+}
+
+/** One package's item of the STALE KEG note: its name, and its outcomes in brackets when it has any ("pkg(outcome, outcome)"). Exported so the digest's tests build their lines from the real writer. */
+export function staleItem(p: string, m: ReadonlyMap<Category, ReadonlySet<string>> | undefined): string {
+  const parts = m ? CATEGORIES.filter((c) => m.has(c)).map((c) => describeOutcome(c, [...m.get(c)!])) : [];
+  return parts.length ? `${p}(${parts.join(", ")})` : p;
 }
 
 const words = (s: string) => s.split(/\s+/).filter(Boolean);
@@ -295,7 +313,7 @@ export interface StaleKegResult {
  * child started in another login, say), so `ps` names them by the keg path in their command line. Read-only: they are
  * reported, never restarted. Run as root lsof already sees every process, so nothing is asked. A ps that fails is a log line.
  */
-async function otherUsersStale(env: KegEnv, cellar: string, log: string[], isKept: (keg: string) => boolean = () => false, keptPkgs: ReadonlySet<string> = new Set()): Promise<{ found: Map<string, string[]>; blind: boolean; optHolders: Set<string> }> {
+async function otherUsersStale(env: KegEnv, cellar: string, log: string[], isKept: (keg: string) => boolean = () => false, keptPkgs: ReadonlySet<string> = new Set(), leftAlone: ReadonlySet<string> = new Set()): Promise<{ found: Map<string, string[]>; blind: boolean; optHolders: Set<string> }> {
   const found = new Map<string, string[]>();
   const optHolders = new Set<string>();
   if (env.uid === 0) return { found, blind: false, optHolders };
@@ -324,7 +342,7 @@ async function otherUsersStale(env: KegEnv, cellar: string, log: string[], isKep
       const keg = `${prefix}${pkg}/${ver}`;
       const kept = isKept(keg);
       if (!kept && (await env.isDir(keg))) continue;
-      log.push(`  STALE KEG: ${pkg} — pid ${m[1]} (uid ${m[2]}) still running from ${ver}, ${kept ? "the old keg kept because its restart was not made cleanly" : "which no longer exists"}; another user's process: not restarted here, restart it as that user`);
+      log.push(`  STALE KEG: ${pkg} — pid ${m[1]} (uid ${m[2]}) still running from ${ver}, ${kept ? "the old keg kept because its restart was not made cleanly" : "which no longer exists"}; another user's process: not restarted here, ${leftAlone.has(pkg) ? "this host leaves tailscale alone (root copy): unload that old job by hand" : "restart it as that user"}`);
       found.set(pkg, [...(found.get(pkg) ?? []), m[1]!]);
       break;
     }
@@ -362,9 +380,9 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   }
   const held = kegHolders(maps, cellar);
   const keptPkgs = new Set([...(o.keptRacks?.keys() ?? [])].map((r) => basename(r)));
-  const { found: others, blind, optHolders } = await otherUsersStale(env, cellar, log, isKept, keptPkgs);
+  const { found: others, blind, optHolders } = await otherUsersStale(env, cellar, log, isKept, keptPkgs, o.leftAlonePkgs);
   for (const p of [...others.keys(), ...optHolders]) stalePkgs.add(p);
-  const othersNote = others.size ? `STALE KEG: ${[...others].map(([p, pids]) => `${p}(another user's pid ${pids.join(" ")})`).join(" ")} still running from a deleted keg` : "";
+  const othersNote = others.size ? `STALE KEG: ${[...others].map(([p, pids]) => `${p}(another user's pid ${pids.join(" ")}${o.leftAlonePkgs?.has(p) ? `, ${ROOT_COPY_ADVICE}` : ""})`).join(" ")} still running from a deleted keg` : "";
   /** Another user's stale process leads the note: the stuck tail (" [ ... ]") stays last. */
   const fin = (r: StaleKegResult): StaleKegResult => (othersNote ? { ...r, note: r.note ? `${othersNote}; ${r.note}` : othersNote } : r);
   // A row from an earlier run clears only when this run saw everything: lsof answered completely and every keg a process
@@ -453,7 +471,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
    * The pid's job: system services first, then the user's gui domain (a label found there is truly
    * in gui/<uid>). More than one label for the pid is "ambiguous": nothing further is tried.
    */
-  const launchdLabel = async (pid: string): Promise<{ label: string; system: boolean } | "ambiguous" | undefined> => {
+  const launchdLabelOf = async (pid: string): Promise<{ label: string; system: boolean } | "ambiguous" | undefined> => {
     for (const system of [true, false]) {
       const argv = ["launchctl", "print", system ? "system" : `gui/${env.uid}`];
       const out = await ask(argv);
@@ -466,6 +484,82 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
       }
     }
     return undefined;
+  };
+  // One answer per pid: the same pid is asked about by the deferred decision and by the restart, and an ambiguous one is logged once.
+  const labelMemo = new Map<string, Awaited<ReturnType<typeof launchdLabelOf>>>();
+  const launchdLabel = async (pid: string) => {
+    if (!labelMemo.has(pid)) labelMemo.set(pid, await launchdLabelOf(pid));
+    return labelMemo.get(pid);
+  };
+  /** The service whose entry LISTS this launchd label (`label`, exact), over all entries. */
+  const deferredByListedLabel = (label: string): string | undefined => o.deferred.filter((d) => d !== "").find((d) => o.deferredLabels?.[d]?.includes(label));
+  /**
+   * The deferred service a launchd label is the job of: a label an entry lists first, then (unless a staleOwners entry names this exact label: that entry restarts it) a label that is a service name or
+   * ends in ".<name>" (the config name is a package name and brew's labels end in it; a vendor label that ends the same way is taken for the service, which hands over instead of restarting: the safe side).
+   */
+  const deferredByLabel = (label: string): string | undefined => {
+    const listed = deferredByListedLabel(label);
+    if (listed !== undefined || o.staleOwners?.some((s) => s.match === label)) return listed;
+    return o.deferred.filter((d) => d !== "").find((d) => labelIsServiceName(label, d));
+  };
+  const labeled = Object.values(o.deferredLabels ?? {}).some((l) => l.length > 0);
+  /** The version `<prefix>/opt/<pkg>` points at now, read once per package; undefined when the link cannot be read (then every keg of the package counts as old: the safe side is the handoff). A read that times out or throws is such an answer, never a stop of the step. */
+  const optVersions = new Map<string, string | undefined>();
+  const inUse = async (pkg: string) => {
+    if (!optVersions.has(pkg)) {
+      let v: string | undefined;
+      try {
+        const r = await (env.query ?? env.exec)(["/usr/bin/readlink", `${dirname(cellar)}/opt/${pkg}`], { timeoutMs: 5000, soft: true });
+        v = r.rc === 0 && !r.timedOut && r.out.trim() !== "" ? basename(r.out.trim()) : undefined;
+      } catch {
+        v = undefined;
+      }
+      optVersions.set(pkg, v);
+    }
+    return optVersions.get(pkg);
+  };
+  /** An old keg of a package: any keg but the one its opt link names now: deleted, kept, a release check's retired keg, or the previous one on disk in a later run with nothing to upgrade. */
+  const oldKeg = async (keg: string, pkg: string) => isRetired(keg) || isKept(keg) || !(await env.isDir(keg)) || (await inUse(pkg)) !== basename(keg);
+  /**
+   * Which `deferred` service a pid belongs to, decided from everything known about the pid before any row acts (a service must never be kickstarted: its waiter restarts it at an idle
+   * moment). What the process says it is comes before what it maps, in this order and nothing else: (a) its launchd label is LISTED by an entry (`label`): that entry, over everything; (b) its
+   * label is a service name or ends in ".<name>" (not when a staleOwners entry names that exact label); (c) its process name contains a service name; (d) it maps an old keg of a deferred package
+   * (any keg but the one its opt link names; an unreadable link counts every keg as old): that service, whichever row is met first and whatever other label it has (an unlisted label can be the
+   * service itself); (e) its parent is one (a worker of the same job: no second handoff). A CURRENT keg alone never makes a pid the service.
+   */
+  const deferredMemo = new Map<string, string | undefined>();
+  const deferredOf = async (pid: string, comm: string, depth = 0): Promise<string | undefined> => {
+    if (deferredMemo.has(pid)) return deferredMemo.get(pid);
+    deferredMemo.set(pid, undefined);
+    const names = o.deferred.filter((d) => d !== "");
+    if (!names.length) return undefined;
+    let svc: string | undefined;
+    const readableLabel = async () => {
+      const ld = await launchdLabel(pid);
+      return ld !== undefined && ld !== "ambiguous" ? ld.label : undefined;
+    };
+    const byName = () => names.find((d) => comm !== "" && comm.includes(d));
+    const byOldKeg = async () => {
+      for (const d of names) for (const q of held) if (q.pid === pid && q.pkg === d && (await oldKeg(q.keg, d))) return d;
+      return undefined;
+    };
+    const byLabel = async () => {
+      const l = await readableLabel();
+      return l === undefined ? undefined : deferredByLabel(l);
+    };
+    if (labeled) {
+      const l = await readableLabel();
+      if (l !== undefined) svc = deferredByListedLabel(l);
+    }
+    // With ONE entry and no `label` the three ways name the same service, so their order cannot matter: the ones that need no launchctl query go first (a stale keg of the package is handed over before any query, as always).
+    if (names.length === 1 && !labeled) svc = svc ?? byName() ?? (await byOldKeg()) ?? (await byLabel());
+    else svc = svc ?? (await byLabel()) ?? byName() ?? (await byOldKeg());
+    if (svc === undefined && depth < 8) {
+      const parent = (await ps("ppid", pid)).trim();
+      if (isPid(parent) && parent !== "0" && parent !== "1" && held.some((q) => q.pid === parent)) svc = await deferredOf(parent, basename(await ps("comm", parent)), depth + 1);
+    }
+    deferredMemo.set(pid, svc);
+    return svc;
   };
   /** Whether a launchd services query (system or the user's gui domain) failed this check, or printed no services block. */
   const launchdUnread = async () => {
@@ -504,6 +598,19 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   };
   /** The restart of one label; the restart helper (it takes a package) only for a name-matched label. */
   const restart = async (pkg: string, label: string, system: boolean, helper: boolean, pid: string, keg: string) => {
+    // A deferred service's own job is never kickstarted, whatever route found it (the service list may have been unreadable when deferredOf asked): handed to its waiter.
+    const dsvc = deferredByLabel(label);
+    if (dsvc !== undefined) {
+      add(handed, pkg);
+      log.push(`    ${label} is the job of deferred service ${dsvc} — handed to its waiter, never restarted here`);
+      if (deferredHanded.has(dsvc)) log.push("    already handed to the waiter this run");
+      else {
+        const n = await o.handoff(keg, dsvc);
+        if (n) addNote(n);
+        deferredHanded.add(dsvc);
+      }
+      return;
+    }
     const target = system ? `system/${label}` : `gui/${env.uid}/${label}`;
     const done = restarted.get(target);
     if (done) {
@@ -831,7 +938,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     if (o.leftAlonePkgs?.has(h.pkg)) {
       log.push(staleLine, `    ${h.pkg}: this host runs its daemon from a root copy (apply.tailscaleRootCopy) — pid ${h.pid} is reported, never restarted or queued here`);
       add(stale, h.pkg);
-      mark(h.pkg, "reported", h.pid);
+      mark(h.pkg, "rootcopy", h.pid);
       reportedKegs.add(h.keg);
       return;
     }
@@ -848,10 +955,10 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
       leftAlone.add(pair(h.pid, h.pkg));
       return;
     }
-    // A deferred service goes to its handoff whichever stale keg pins it: its own, or a
-    // dependency keg it maps. The handoff is told which service matched. One handoff per service
-    // per run; another process on the same dependency keg is still handled below.
-    const svc = o.deferred.find((d) => d !== "" && (h.pkg === d || (comm !== "" && comm.includes(d))));
+    // A deferred service goes to its handoff whichever stale keg pins it: its own, or a dependency keg it maps, and whichever row of the pid is met first (deferredOf looks at the
+    // whole pid). The handoff is told which service matched. One handoff per service per run, its workers included; a process of another job on the same dependency keg is handled below.
+    // The order is deferredOf's: a listed label, an old keg of a deferred package, the label's name, the process name, the parent.
+    const svc = await deferredOf(h.pid, comm);
     if (svc !== undefined) {
       add(stale, h.pkg);
       add(handed, h.pkg);
@@ -862,6 +969,15 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
         if (n) addNote(n);
         deferredHanded.add(svc);
       }
+      return;
+    }
+    // Entries have labels but launchd's lists could not be read: a pid that maps any keg of a deferred package may be the service under a label no one could ask for, so it is reported, never restarted.
+    // Per pid: only a pid whose OWN label could not be found because a list could not be read, and that launchd started (a client in a terminal is left alone as before). A job whose label was read is restarted as usual.
+    if (labeled && held.some((q) => q.pid === h.pid && o.deferred.includes(q.pkg)) && (await launchdLabel(h.pid)) === undefined && (await ps("ppid", h.pid)).trim() === "1" && (await launchdUnread())) {
+      log.push(staleLine, `    launchd's services could not be read, so pid ${h.pid}'s label is unknown, and a deferred service has a label (apply.deferred[].label): pid ${h.pid} maps a keg of a deferred package, so it is reported, never restarted here`);
+      add(stale, h.pkg);
+      mark(h.pkg, "unreadlists", h.pid);
+      reportedKegs.add(h.keg);
       return;
     }
     const ppid = (await ps("ppid", h.pid)).trim();
@@ -1052,9 +1168,7 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   if (unhanded.length) {
     // Every outcome of the package, counted: none masks another. No ";" inside, the summary parser splits there.
     const named = unhanded.map((p) => {
-      const m = marks.get(p);
-      const parts = m ? CATEGORIES.filter((c) => m.has(c)).map((c) => describeOutcome(c, [...m.get(c)!])) : [];
-      return parts.length ? `${p}(${parts.join(", ")})` : p;
+      return staleItem(p, marks.get(p));
     });
     note = `STALE KEG: ${named.join(" ")} still running from a deleted keg`;
     await send(o, log, `⚠️ <b>${o.host} stale keg</b>\n${unhanded.join(" ")} is serving from a Cellar path brew deleted.\n${unresolved.length ? `Needs an operator: ${unresolved.join(" ")} ` : ""}`);

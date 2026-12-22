@@ -22,6 +22,11 @@ export interface DeferredService {
   quarantineFile: string;
   /** The waiter writes its last outcome here; the report shows and removes it. */
   outcomeFile: string;
+  /**
+   * Optional: the exact launchd labels of this service's job(s). A process under one of them is this service's whatever its name and whatever keg it maps (kegs.ts deferredOf): needed when the
+   * job's label does not end in the service name and its process is an interpreter. Without it the label is recognized only by the name or the suffix ".<name>".
+   */
+  label?: string[];
   /** The waiter's stderr is appended here. */
   restartLog: string;
 }
