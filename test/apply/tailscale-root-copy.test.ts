@@ -308,7 +308,8 @@ describe("what a wait names, by what was read of the job and the daemon", () => 
     tailscale: "tailscale",
   });
   /** What the digest line asks of the operator. */
-  const asks = (line: string) => (/restore only if/.test(line) ? "conditional" : /has to run it/.test(line) ? "run" : /has to restore the copy|root restore needed/.test(line) ? "restore" : "none");
+  type Asks = "ROOT STEP" | "RESTORE" | "CONDITIONAL" | "CHECK JOB" | "AGAIN" | "-";
+  const asks = (line: string): Asks => (/restore only if/.test(line) ? "CONDITIONAL" : /has to run it/.test(line) ? "ROOT STEP" : /has to restore the copy|root restore needed/.test(line) ? "RESTORE" : /check the job/.test(line) ? "CHECK JOB" : /again/.test(line) ? "AGAIN" : "-");
   const digestLine = (summaryLine: string) => {
     const w = renderDigest({ host: "studio", date: "2026-11-03", log: `=== studio summary ===\n  brew: nothing to update; release check: ${summaryLine}\n` }).split("## Waiting on you")[1] ?? "";
     expect(w).toContain("tailscale");
@@ -317,26 +318,33 @@ describe("what a wait names, by what was read of the job and the daemon", () => 
     expect(w).toMatch(/restarts nothing|asks again every run|the way out is in docs/);
     return w;
   };
-  type Cell = [job: keyof typeof jobAnswer, version: "to" | "from" | "third" | "unread", kind: "ok" | "busy" | "failed", asks: "run" | "restore" | "conditional" | "none" | "-"];
+  type Cell = [job: keyof typeof jobAnswer, version: "to" | "from" | "third" | "unread", kind: "ok" | "busy" | "failed", asks: Asks];
   const WAITING: Cell[] = [
-    ["running", "to", "ok", "-"], ["running", "from", "busy", "run"], ["running", "third", "busy", "run"], ["running", "unread", "busy", "none"],
-    ["unread", "to", "busy", "none"], ["unread", "from", "busy", "none"], ["unread", "third", "busy", "none"], ["unread", "unread", "busy", "none"],
-    ["not-running", "to", "busy", "none"], ["not-running", "from", "busy", "none"], ["not-running", "third", "busy", "none"], ["not-running", "unread", "busy", "none"],
-    ["other", "to", "busy", "none"], ["other", "from", "busy", "none"], ["other", "third", "busy", "none"], ["other", "unread", "busy", "none"],
+    ["running", "to", "ok", "-"], ["running", "from", "busy", "ROOT STEP"], ["running", "third", "busy", "ROOT STEP"], ["running", "unread", "busy", "AGAIN"],
+    ["unread", "to", "busy", "AGAIN"], ["unread", "from", "busy", "AGAIN"], ["unread", "third", "busy", "AGAIN"], ["unread", "unread", "busy", "AGAIN"],
+    ["not-running", "to", "busy", "CHECK JOB"], ["not-running", "from", "busy", "CHECK JOB"], ["not-running", "third", "busy", "CHECK JOB"], ["not-running", "unread", "busy", "CHECK JOB"],
+    ["other", "to", "busy", "CHECK JOB"], ["other", "from", "busy", "CHECK JOB"], ["other", "third", "busy", "CHECK JOB"], ["other", "unread", "busy", "CHECK JOB"],
   ];
   const RESTORED: Cell[] = [
-    ["running", "to", "failed", "restore"], ["running", "from", "ok", "-"], ["running", "third", "failed", "restore"], ["running", "unread", "busy", "none"],
-    ["unread", "to", "busy", "none"], ["unread", "from", "busy", "none"], ["unread", "third", "busy", "none"], ["unread", "unread", "busy", "none"],
-    ["not-running", "to", "busy", "conditional"], ["not-running", "from", "busy", "conditional"], ["not-running", "third", "busy", "conditional"], ["not-running", "unread", "busy", "conditional"],
-    ["other", "to", "failed", "restore"], ["other", "from", "failed", "none"], ["other", "third", "failed", "restore"], ["other", "unread", "failed", "restore"],
+    ["running", "to", "failed", "RESTORE"], ["running", "from", "ok", "-"], ["running", "third", "failed", "RESTORE"], ["running", "unread", "busy", "AGAIN"],
+    ["unread", "to", "busy", "AGAIN"], ["unread", "from", "busy", "AGAIN"], ["unread", "third", "busy", "AGAIN"], ["unread", "unread", "busy", "AGAIN"],
+    ["not-running", "to", "busy", "CONDITIONAL"], ["not-running", "from", "busy", "CONDITIONAL"], ["not-running", "third", "busy", "CONDITIONAL"], ["not-running", "unread", "busy", "CONDITIONAL"],
+    ["other", "to", "failed", "RESTORE"], ["other", "from", "failed", "CHECK JOB"], ["other", "third", "failed", "RESTORE"], ["other", "unread", "busy", "CHECK JOB"],
   ];
+  /** In every cell where a read failed, the line names that read: the job, the version, or both. */
+  const namesFailedReads = (w: string, job: string, version: string) => {
+    if (job === "unread") expect(w).toContain("job could not be read");
+    if (version === "unread") expect(w).toContain("version could not be read");
+  };
   test("the waiting phase: only a job running the copy with the daemon read on another version names the root step", async () => {
     // Fails on: any cell's answer or text (jobSuffix and noVersion in rootStepForNew, the wait pattern and its lines in digest.ts).
     for (const [job, version, kind, want] of WAITING) {
       const ans = await rootStepForNew(envOf(job, version), MARK, { from: V.from, to: V.to });
       expect([job, version, ans.kind]).toEqual([job, version, kind]);
       if (ans.kind === "ok") continue;
-      expect([job, version, asks(digestLine(waitingLine("tailscale", ans.note)))]).toEqual([job, version, want]);
+      const w = digestLine(waitingLine("tailscale", ans.note));
+      expect([job, version, asks(w)]).toEqual([job, version, want]);
+      namesFailedReads(w, job, version);
     }
   });
   test("a program path with a comma or a bracket is one piece of its note", async () => {
@@ -346,6 +354,8 @@ describe("what a wait names, by what was read of the job and the daemon", () => 
     expect(n.note).toContain("the root copy job runs /else / where/ts copy, not");
     const r = await rootStepForRestored(env, MARK, { from: V.from });
     expect(r.note).toContain("the root copy job runs /else / where/ts copy, not");
+    // The digest line keeps the path whole too: one line, the path in it.
+    expect(digestLine(waitingLine("tailscale", n.note))).toContain("the root copy job runs /else / where/ts copy, not");
   });
   test("the restored phase: only a daemon read on the wrong version, or another program, names the restore; a failed read names none; not running names it only as the conditional sentence", async () => {
     // Fails on: any cell's answer or text (rootStepForRestored, restoredLine, the unread and rest lines in digest.ts).
@@ -353,9 +363,12 @@ describe("what a wait names, by what was read of the job and the daemon", () => 
       const ans = await rootStepForRestored(envOf(job, version), MARK, { from: V.from });
       expect([job, version, ans.kind]).toEqual([job, version, kind]);
       // The flags the failure notice reads: an unread launchctl sends none, an unread version says to read it again.
-      expect([job, version, ans.jobUnread === true, ans.versionUnread === true]).toEqual([job, version, job === "unread", job === "running" && version === "unread"]);
+      expect([job, version, ans.jobUnread === true, ans.versionUnread === true, ans.otherJob === true]).toEqual([job, version, job === "unread", job === "running" && version === "unread", job === "other" && version === "unread"]);
       if (ans.kind === "ok") continue;
-      expect([job, version, asks(digestLine(restoredLine("tailscale", { to: V.to, from: V.from }, ans)))]).toEqual([job, version, want]);
+      const w = digestLine(restoredLine("tailscale", { to: V.to, from: V.from }, ans));
+      expect([job, version, asks(w)]).toEqual([job, version, want]);
+      // A failed read says which read failed (a restore needed for a version that WAS read needs no such line).
+      if (ans.kind === "busy") namesFailedReads(w, job, version);
     }
   });
 });

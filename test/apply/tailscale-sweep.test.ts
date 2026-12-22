@@ -889,13 +889,16 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         expect(r.text).toContain("the root copy job is not running (the daemon answering runs 1.80.2), waiting for it");
         expect(notices(r)).toBe(1);
         expect(waitingOf(r)).toContain("run the root step's restore only if the daemon is confirmed not on 1.78.0, or remove");
+        expect(waitingOf(r)).not.toContain("no daemon answers");
         // The job not running and no daemon answering at all: the restore is also right.
         const none = await later(await first(), afterRollback({ rc: 113, out: "", err: "Could not find service" }, undefined));
+        expect(waitingOf(none)).toContain("the root copy job is not running and the daemon's version could not be read");
         expect(waitingOf(none)).toContain("confirmed not on 1.78.0 or if no daemon answers at all, or remove");
       });
-      for (const [name, answer, why] of [
-        ["its version cannot be read", { afterLink: "" }, "the daemon's version could not be read"],
-        ["the job is not running", { afterLink: "1.78.0-tabc", jobDown: true }, "the root copy job is not running (the daemon answering runs 1.78.0)"],
+      for (const [name, answer, why, sends] of [
+        // A failed read alone (the version) sends no failure notice and sets no restoredNotice; the flag and the digest line come every run.
+        ["its version cannot be read", { afterLink: "" }, "the daemon's version could not be read", false],
+        ["the job is not running", { afterLink: "1.78.0-tabc", jobDown: true }, "the root copy job is not running (the daemon answering runs 1.78.0)", true],
       ] as const) {
         test(`after the rollback ${name}: the check waits but never quietly: the FAIL note and the flag every run, the failure notice once, a digest line, and a later run that reads it goes on`, async () => {
           // Fails on: release-checks.ts waiting without `failed` (quiet), without the saved notice (sent every run, or never), or the job-down case read as a version.
@@ -913,15 +916,15 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
           expect(r.text).toContain(`tailscale 1.80.2 FAIL, keg rolled back to 1.78.0 (held), ${why}, waiting for it`);
           expect(r.text).not.toContain("root restore needed");
           expect(r.summary.join("\n")).toContain("release-check:tailscale");
-          expect(notices(r)).toBe(1);
+          expect(notices(r)).toBe(sends ? 1 : 0);
           const saved = JSON.parse(r.files.get(PEND) as string);
           expect(saved.verdict).toBe("fail");
-          expect(saved.restoredNotice).toBe(true);
+          expect(saved.restoredNotice).toBe(sends ? true : undefined);
           expect(waitingOf(r)).toContain(`failed and its keg is back on 1.78.0, but ${why}`);
           expect(waitingOf(r)).toContain("remove the pending record");
           // The next run, the daemon still unread: said again, flagged again, no second notice.
           const again = await later(r, (l) => (l === `launchctl print system/${LBL}` && answer.jobDown ? { rc: 113, out: "", err: "" } : l === "tailscale status --json" ? { rc: 1, out: "", err: "" } : hostOf("1.78.0-tabc")(l)), { extra: { startUpgraded: false, startUninstalled: true, startLinkedBack: true } });
-          expect(again.text).toContain(`${answer.jobDown ? "the root copy job is not running" : why}, waiting for it`);
+          expect(again.text).toContain(`${answer.jobDown ? "the root copy job is not running and the daemon's version could not be read" : why}, waiting for it`);
           expect(again.summary.join("\n")).toContain("release-check:tailscale");
           expect(notices(again)).toBe(0);
           const next = await later(again, hostOf("1.78.0-tabc"), { extra: { startUpgraded: false, startUninstalled: true, startLinkedBack: true } });
@@ -1012,6 +1015,9 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         const rolled = await run({ host: "host-a", dry: true, daemon: "none", startUpgraded: true, formulas: "", lsof: lsofNone, files: { ...files, [PEND]: JSON.stringify({ ...record, rootCopy: mark, verdict: "fail", rolledBack: true }) }, rootAnswer: hostOf("1.78.0-tabc") });
         expect(rolled.text).toContain("would read the daemon and end the check, or wait if it cannot be read, and restart nothing: apply.tailscaleRootCopy is no longer set");
         expect(rolled.text).not.toContain("put the keg back");
+        // A saved PASS (not rolled back): the live run ends the check on it and reads no daemon.
+        const passed = await run({ host: "host-a", dry: true, daemon: "none", startUpgraded: true, formulas: "", lsof: lsofNone, files: { ...files, [PEND]: JSON.stringify({ ...record, rootCopy: mark, verdict: "pass" }) }, rootAnswer: hostOf("1.78.0-tabc") });
+        expect(passed.text).toContain("would end the check on its saved PASS, read no daemon, and restart nothing: apply.tailscaleRootCopy is no longer set");
         // A saved FAIL not rolled back yet: a live run puts the keg back first (restarting nothing), and the dry run says so.
         const failed = await run({ host: "host-a", dry: true, daemon: "none", startUpgraded: true, formulas: "", lsof: lsofNone, files: { ...files, [PEND]: JSON.stringify({ ...record, rootCopy: mark, verdict: "fail" }) }, rootAnswer: hostOf("1.78.0-tabc") });
         expect(failed.text).toContain("would put the keg back (the saved FAIL), then read the daemon and end the check, or wait if it cannot be read, and restart nothing: apply.tailscaleRootCopy is no longer set");
@@ -1153,6 +1159,10 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
           expect(r.text).toContain("tailscale 1.80.2 FAIL, keg rolled back to 1.78.0 (held), its root-copy mark cannot be read, waiting for it");
           expect(r.summary.join("\n")).toContain("release-check:tailscale");
           expect(waitingOf(r)).toContain("failed and its keg is back on 1.78.0, but its root-copy mark cannot be read");
+          // A damaged mark: fix it or remove the record, no restore words, in the digest and in the notice.
+          expect(waitingOf(r)).toContain("fix the record's root-copy mark or remove the pending record");
+          expect(waitingOf(r)).not.toContain("restore");
+
           expect(restarts(r)).toEqual([]);
           expect(r.files.has(PEND)).toBe(true);
           expect(digestOf(waiting)).not.toContain("unrecognized");

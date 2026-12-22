@@ -46,8 +46,10 @@ export async function releaseChecksSection(rt: RunCtx) {
     if (dryRun) {
       // (A damaged mark with the setting on is set aside at load as an old record, so only the gone setting reaches here.)
       if (p.rootCopy !== undefined && !cfg.tailscaleRootCopy) {
-        // A record with a verdict (a saved FAIL not rolled back yet, one rolled back, a PASS): a live run reads the daemon and ends the check, or waits if it cannot be read; a FAIL not rolled back yet puts the keg back first. Nothing is restarted.
-        log.push(`  dry-run: release check ${f} ${p.to ?? "?"} pending — would ${p.verdict !== undefined ? `${p.verdict === "fail" && !p.rolledBack ? "put the keg back (the saved FAIL), then " : ""}read the daemon and end the check, or wait if it cannot be read, and restart nothing` : "keep waiting and restart nothing"}: apply.tailscaleRootCopy is no longer set`);
+        // A saved PASS (not rolled back): a live run ends the check on it and reads no daemon. A saved FAIL: it puts the keg back first when it is not rolled back yet, then reads the daemon and ends the check, or
+        // waits if it cannot be read. Nothing is restarted.
+        const todo = p.verdict === undefined ? "keep waiting and restart nothing" : p.verdict === "pass" && !p.rolledBack ? "end the check on its saved PASS, read no daemon, and restart nothing" : `${p.verdict === "fail" && !p.rolledBack ? "put the keg back (the saved FAIL), then " : ""}read the daemon and end the check, or wait if it cannot be read, and restart nothing`;
+        log.push(`  dry-run: release check ${f} ${p.to ?? "?"} pending — would ${todo}: apply.tailscaleRootCopy is no longer set`);
         continue;
       }
       if (rootCopyMarkOf(p)) {

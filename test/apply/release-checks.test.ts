@@ -333,7 +333,7 @@ describe("a failed root-copy release whose restored copy cannot be read (OUP-701
     let stop = false;
     h.e.notify = async (t) => void (h.notices.push(t), (stop = true));
     const rec = { ...P, ownerRestarted: true, verdict: "fail" as const, after: "skip" as const, trusted: true, rolledBack: true, rootCopy: { label: "org.example.rootd", program: "/opt/x/ts", startedAt: "2026-10-26T04:00:00Z" } };
-    const busy = { save: async () => {}, restartOwner: async () => ({ kind: "busy" as const, note: "the root copy job is not running" }), scan: async () => [], stopping: () => stop };
+    const busy = { save: async () => {}, restartOwner: async () => ({ kind: "busy" as const, note: "the root copy job is not running and the daemon's version could not be read" }), scan: async () => [], stopping: () => stop };
     const d = await resume(h.e, CHECK, rec, busy);
     expect(d.stopped).toBe(true);
     expect(h.notices.length).toBe(1);
@@ -351,18 +351,26 @@ describe("a failed root-copy release whose restored copy cannot be read (OUP-701
 
 describe("the failure notice of a restored root copy that cannot be read says what to do only as far as the reads go (OUP-701)", () => {
   // Fails on: the versionUnread branch of the notice in release-checks.ts (a restore named for a version that was only not read) and the "no daemon answers" clause for any other wait.
-  const noticeFor = async (rs: { note: string; versionUnread?: true }) => {
+  const noticeFor = async (rs: { note: string; versionUnread?: true; jobUnread?: true; otherJob?: true}) => {
     const h = env({ check: { "1.2.0": [0] }, dirs: ["/brew/Cellar/gadget/1.2.0"], linked: "1.2.0", kegs: ["1.2.0"] });
     const rec = { ...P, ownerRestarted: true, verdict: "fail" as const, after: "skip" as const, trusted: true, rolledBack: true, rootCopy: { label: "org.example.rootd", program: "/opt/x/ts", startedAt: "2026-10-26T04:00:00Z" } };
     await resume(h.e, CHECK, rec, { save: async () => {}, restartOwner: async () => ({ kind: "busy" as const, ...rs }), scan: async () => [], stopping: () => false });
     return h.notices[0] ?? "";
   };
-  test("an unread version: read it again, no restore; a job not running: the restore only if the daemon is confirmed off the old version or does not answer", async () => {
-    const unread = await noticeFor({ note: "the daemon's version could not be read", versionUnread: true });
-    expect(unread).toContain("read the daemon's version again (tailscale status)");
-    expect(unread).not.toContain("restore");
-    const down = await noticeFor({ note: "the root copy job is not running" });
-    expect(down).toContain("restore only if the daemon is confirmed not on 1.2.0 or if no daemon answers at all");
+  test("failed reads alone send no notice; a job not running names the restore only as a conditional; another program and a damaged mark send one with their own advice", async () => {
+    expect(await noticeFor({ note: "the daemon's version could not be read", versionUnread: true })).toBe("");
+    expect(await noticeFor({ note: "the root copy job could not be read", jobUnread: true })).toBe("");
+    const down = await noticeFor({ note: "the root copy job is not running (the daemon answering runs 1.3.0)" });
+    expect(down).toContain("restore only if the daemon is confirmed not on 1.2.0, or remove");
+    expect(down).not.toContain("no daemon answers");
+    const none = await noticeFor({ note: "the root copy job is not running and the daemon's version could not be read" });
+    expect(none).toContain("restore only if the daemon is confirmed not on 1.2.0 or if no daemon answers at all");
+    const other = await noticeFor({ note: "the root copy job runs /a, not /b, and the daemon's version could not be read", otherJob: true });
+    expect(other).toContain("check the job (it runs another program)");
+    expect(other).not.toContain("restore");
+    const mark = await noticeFor({ note: "its root-copy mark cannot be read" });
+    expect(mark).toContain("fix the record's root-copy mark or remove the pending record");
+    expect(mark).not.toContain("restore");
   });
 });
 

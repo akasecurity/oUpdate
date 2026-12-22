@@ -310,7 +310,10 @@ const PARTS: Part[] = [
         const jobWhy = wait?.[4] ?? wait?.[5];
         // A read that failed says which read failed and that it is read again at the next run; it names no root action. Only a daemon read on another version, with the job running the copy, sends the operator to the root step.
         const third = wait?.[2] ? ` (the daemon is on a third version, ${wait[2]})` : "";
-        if (wait && jobWhy !== undefined && /could not be read/.test(jobWhy)) o.waiting.push(`tailscale: the keg is on ${wait[1]}${wait[3] ? ` and the daemon answering runs ${wait[3]}` : ""}, but ${one(jobWhy)}${third}; it is read again at the next run, and oUpdate restarts nothing and waits with no time limit (docs/tailscale-upgrades.md)`);
+        // Chosen by the job state first: a job that is not running or runs another program is "check the job" (and says too that the version could not be read); only an unread job, or a running job with the
+        // version unread, is "read again".
+        const checkJob = jobWhy !== undefined && /^the root copy job (?:is not running|runs )/.test(jobWhy);
+        if (wait && jobWhy !== undefined && !checkJob) o.waiting.push(`tailscale: the keg is on ${wait[1]}${wait[3] ? ` and the daemon answering runs ${wait[3]}` : ""}, but ${one(jobWhy)}${third}; it is read again at the next run, and oUpdate restarts nothing and waits with no time limit (docs/tailscale-upgrades.md)`);
         else if (wait && jobWhy !== undefined) o.waiting.push(`tailscale: the keg is on ${wait[1]}${wait[3] ? ` and the daemon answering runs ${wait[3]}` : ""}, but ${one(jobWhy)}${third}: check the job; oUpdate restarts nothing and waits with no time limit (docs/tailscale-upgrades.md)`);
         else if (wait) o.waiting.push(`tailscale: the keg is on ${wait[1]}, the root step has to run it${wait[2] ? ` (the daemon is on a third version, ${wait[2]})` : ""}; oUpdate restarts nothing and waits with no time limit (docs/tailscale-upgrades.md)`);
         else if (restOff) o.waiting.push(`tailscale: the keg is back on ${restOff[1]} and the daemon is on ${restOff[2]}, but not from the root copy (${one(restOff[3]!)}): check the job; the way out is in docs/tailscale-upgrades.md`);
@@ -318,7 +321,19 @@ const PARTS: Part[] = [
         else if (supStuck) o.waiting.push(`tailscale: ${supStuck[1]} was superseded but its keg could not be put back (${one(supStuck[2]!)}); the way out is in docs/tailscale-upgrades.md`);
         else if (rest) o.waiting.push(`tailscale: the keg is back on ${rest[1]} and the daemon is not (${one(rest[2]!)}): the root step has to restore the copy; the way out is in docs/tailscale-upgrades.md`);
         else if (rootFailed) o.waiting.push(`tailscale: the root step failed${rootFailed[1] ? ` (${one(rootFailed[1])})` : ""}; read the root step's log before anything else: the check keeps waiting and the daemon decides (docs/tailscale-upgrades.md)`);
-        else if (unread) o.waiting.push(`tailscale: ${unread[1]} failed and its keg is back on ${unread[2]}, but ${one(unread[3]!)}; the check waits with no limit and asks again every run: ${/^the root copy job could not be read/.test(unread[3]!) ? "read the job again (launchctl print) and the daemon, or remove the pending record" : /^the daemon's version could not be read/.test(unread[3]!) ? "read the daemon's version again (tailscale status), or remove the pending record" : `check the job and the daemon first, run the root step's restore only if the daemon is confirmed not on ${unread[2]}${/^the root copy job is not running$/.test(unread[3]!) ? " or if no daemon answers at all" : ""}, or remove the pending record`} (docs/tailscale-upgrades.md)`);
+        else if (unread) {
+          const why = unread[3]!;
+          const advice = /^its root-copy mark cannot be read/.test(why)
+            ? "fix the record's root-copy mark or remove the pending record"
+            : /^the root copy job could not be read/.test(why)
+              ? "read the job again (launchctl print) and the daemon, or remove the pending record"
+              : /^the daemon's version could not be read/.test(why)
+                ? "read the daemon's version again (tailscale status), or remove the pending record"
+                : /^the root copy job runs /.test(why)
+                  ? "check the job (it runs another program) and the daemon, or remove the pending record"
+                  : `check the job and the daemon first, run the root step's restore only if the daemon is confirmed not on ${unread[2]}${/^the root copy job is not running and the daemon's version could not be read/.test(why) ? " or if no daemon answers at all" : ""}, or remove the pending record`;
+          o.waiting.push(`tailscale: ${unread[1]} failed and its keg is back on ${unread[2]}, but ${one(why)}; the check waits with no limit and asks again every run: ${advice} (docs/tailscale-upgrades.md)`);
+        }
         else if (stuckGate) o.waiting.push(`tailscale: failed and rolled back to ${stuckGate[1]}, but its check waits for its owner (${one(stuckGate[2]!)}); no failure notice is sent for this wait, and it is asked again every run (docs/tailscale-upgrades.md)`);
         else if (daemonOff) o.waiting.push(`tailscale: the keg is back on ${daemonOff[2]} and the daemon runs ${daemonOff[1]}: the root step has to restore the copy; the way out is in docs/tailscale-upgrades.md`);
         else if (gone) o.waiting.push("tailscale: a root-copy check is open but apply.tailscaleRootCopy is no longer set or its mark cannot be read; set it again or finish by hand (docs/tailscale-upgrades.md)");

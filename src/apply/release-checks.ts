@@ -830,6 +830,8 @@ export type OwnerResult = {
   jobUnread?: true;
   /** The root-copy flow after a rollback: the daemon's version could not be read (the job runs the copy): the notice says to read it again and names no restore. */
   versionUnread?: true;
+  /** The root-copy flow after a rollback: the job runs another program and the version is unread (check the job, no restore). */
+  otherJob?: true;
 };
 
 /** The processes mapping a keg of the formula: by pid, with the keg directory each maps. */
@@ -1062,8 +1064,15 @@ export async function resume(
     if (rs.kind === "busy" && p.rootCopy) {
       // The release failed here and its keg is back, but the root copy cannot be read as restored: the wait has no limit, and it is never quiet: the FAIL note and the flag every run (failed),
       // the failure notice once (saved on the record).
-      if (!p.restoredNotice && !rs.jobUnread) {
-        await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, keg rolled back to ${p.from}, ${rs.note}</b>\n${p.to} held. ${p.from} is not checked until the root copy can be read: ${rs.note}. The check waits and asks again every run: ${rs.versionUnread ? "read the daemon's version again (tailscale status), or remove the pending record" : `check the job and the daemon first, run the root step's restore only if the daemon is confirmed not on ${p.from} or if no daemon answers at all, or remove the pending record`} (docs/tailscale-upgrades.md).\n${scores}\nLog: ${log}`);
+      // A failed read alone (launchctl, the version) sends no failure notice and sets no restoredNotice: the flag and the digest line come every run. A job that is not running, another program with the
+      // version unread, and a mark that cannot be read send it once, each with its own advice; only "not running" names the root step's restore, and only as a conditional.
+      if (!p.restoredNotice && !rs.jobUnread && !rs.versionUnread) {
+        const advice = /^its root-copy mark cannot be read/.test(rs.note)
+          ? "fix the record's root-copy mark or remove the pending record"
+          : rs.otherJob
+            ? "check the job (it runs another program) and the daemon, or remove the pending record"
+            : `check the job and the daemon first, run the root step's restore only if the daemon is confirmed not on ${p.from}${/version could not be read/.test(rs.note) ? " or if no daemon answers at all" : ""}, or remove the pending record`;
+        await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, keg rolled back to ${p.from}, ${rs.note}</b>\n${p.to} held. ${p.from} is not checked until the root copy can be read: ${rs.note}. The check waits and asks again every run: ${advice} (docs/tailscale-upgrades.md).\n${scores}\nLog: ${log}`);
         // A notice made while oupdate is stopping was never sent: not marked as sent.
         if (o.stopping()) return { stopped: true };
         p.restoredNotice = true;
