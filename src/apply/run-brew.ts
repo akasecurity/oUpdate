@@ -1229,6 +1229,16 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
       b.rcNotes.push(`tailscale held at this host's turn: ${notReady} (later hosts wait, see docs/tailscale-upgrades.md)`);
       continue;
     }
+    // A dry run asks the config's busy check too (it only reads) and says what a live run would do with the answer: busy, failed and timed out all hold it, as the live attempt does (below, where the install starts).
+    if (turn.go && rt.dryRun && cfg.tailscaleBusyCheck) {
+      const busy = await busyCheck(x, cfg.tailscaleBusyCheck);
+      if (busy) {
+        log.push(`  dry-run: a live run would hold ${last(n)} (tailscale sweep: ${cfg.host} busy (${busy}), held; retry next run)`);
+        holdOf(b, "formula", n, `tailscale sweep: ${cfg.host} busy (${busy})`);
+        continue;
+      }
+      log.push(`  dry-run: the busy check says ${cfg.host} is idle; a live run asks it again right before the install`);
+    }
     if (turn.go) {
       keep.push(n);
       sweepGated.set(last(n), version!);
