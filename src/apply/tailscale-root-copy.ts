@@ -261,10 +261,11 @@ export async function rootStepForNew(env: RootCopyEnv, mark: RootCopyMark, p: { 
 export async function rootStepForRestored(env: RootCopyEnv, mark: RootCopyMark, p: { from: string }): Promise<RootStepAnswer> {
   const d = await readDaemon(env, mark);
   if (d.runsProgram && d.version !== undefined && sameVersion(d.version, p.from)) return { kind: "ok", note: `the daemon runs ${baseVersion(p.from)} from the root copy` };
-  // A daemon that is still coming up after the root step's own rollback is not a failure: an unread version waits (the check is asked again next run).
-  if (d.version === undefined) return { kind: "busy", note: "the daemon's version could not be read, waiting for it" };
-  const why = !d.runsProgram ? `the root copy job is not running from ${mark.program}, its version ${baseVersion(d.version)}` : `daemon still on ${baseVersion(d.version)}`;
-  return { kind: "failed", note: `${why}: root restore needed`, rootRestore: true };
+  // A daemon that is still coming up after the root step's own rollback is not a failure: a job that is not running, or a version that cannot be read, waits (asked again next run). It does not
+  // wait quietly: the caller says so every run, sends the failure notice once and the digest files it under "Waiting on you" (release-checks.ts, digest.ts).
+  if (!d.runsProgram) return { kind: "busy", note: "the root copy job is not running" };
+  if (d.version === undefined) return { kind: "busy", note: "the daemon's version could not be read" };
+  return { kind: "failed", note: `daemon still on ${baseVersion(d.version)}: root restore needed`, rootRestore: true };
 }
 
 /**

@@ -300,6 +300,7 @@ const PARTS: Part[] = [
         const sup = /^tailscale: (\S+) superseded(?: by (\S+))? before the root step ran, keg back on (\S+)$/.exec(note);
         const supStuck = /^tailscale: (\S+) superseded, not ended: (.+)$/.exec(note);
         const rest = /^tailscale \S+ FAIL, keg rolled back to (\S+) \(held\), (.+): root restore needed$/.exec(note);
+        const unread = /^tailscale (\S+) FAIL, keg rolled back to (\S+) \(held\), (.+), waiting for it$/.exec(note);
         const gone = /^tailscale: (?:apply\.tailscaleRootCopy is gone|its root-copy mark cannot be read) while its root-copy check is open$/.test(note);
         const daemonOff = /^tailscale: the daemon runs (\S+), not (\S+): root restore needed$/.exec(note);
         const held = /^tailscale held at this host's turn: (.+?)(?: \(later hosts wait, see docs\/tailscale-upgrades\.md\))?$/.exec(note);
@@ -307,6 +308,7 @@ const PARTS: Part[] = [
         else if (sup) o.notes.push(`tailscale: ${sup[1]} was superseded${sup[2] ? ` by ${sup[2]}` : ""} before the root step ran; the keg is back on ${sup[3]} and the check ended`);
         else if (supStuck) o.waiting.push(`tailscale: ${supStuck[1]} was superseded but its keg could not be put back (${one(supStuck[2]!)}); the way out is in docs/tailscale-upgrades.md`);
         else if (rest) o.waiting.push(`tailscale: the keg is back on ${rest[1]} and the daemon is not (${one(rest[2]!)}): the root step has to restore the copy; the way out is in docs/tailscale-upgrades.md`);
+        else if (unread) o.waiting.push(`tailscale: ${unread[1]} failed and its keg is back on ${unread[2]}, but ${one(unread[3]!)}; the check waits with no limit: check the job, run the root step's restore, or remove the pending record (docs/tailscale-upgrades.md)`);
         else if (daemonOff) o.waiting.push(`tailscale: the keg is back on ${daemonOff[2]} and the daemon runs ${daemonOff[1]}: the root step has to restore the copy; the way out is in docs/tailscale-upgrades.md`);
         else if (gone) o.waiting.push("tailscale: a root-copy check is open but apply.tailscaleRootCopy is no longer set or its mark cannot be read; set it again or finish by hand (docs/tailscale-upgrades.md)");
         else if (held) o.waiting.push(`tailscale: held at this host's turn, every later host waits (${one(held[1]!)}); the way out is in docs/tailscale-upgrades.md`);

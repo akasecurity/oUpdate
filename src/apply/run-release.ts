@@ -44,6 +44,11 @@ export async function releaseChecksSection(rt: RunCtx) {
     try {
     const rc = findCheck(cfg.releaseChecks, f);
     if (dryRun) {
+      // (A damaged mark with the setting on is set aside at load as an old record, so only the gone setting reaches here.)
+      if (p.rootCopy !== undefined && !cfg.tailscaleRootCopy) {
+        log.push(`  dry-run: release check ${f} ${p.to ?? "?"} pending — would keep waiting and restart nothing: apply.tailscaleRootCopy is no longer set`);
+        continue;
+      }
       if (rootCopyMarkOf(p)) {
         // The root-copy flow restarts nothing: a live run reads the daemon and the root step's result, and waits, supersedes or fails the check from them.
         log.push(`  dry-run: release check ${f} ${p.to ?? "?"} pending — would restart nothing: it reads the daemon and the root step's result, and waits for the root step, ends the check if the release is superseded, or rolls back if the root step did`);
@@ -342,12 +347,14 @@ export async function releaseChecksSection(rt: RunCtx) {
        * limit an undecided check ends with no verdict (notified, the new version kept, after owed);
        * a decided one is never ended by it: it is notified and goes on waiting.
        */
+      /** A wait that already said itself with the FAIL note and the failed flag (a failed release whose restored copy cannot be read): its own line is not said twice. */
+      let saidAlready = false;
       const ownerWait = async (why: string, note: string, waitsFor: "owner" | "rollback" = "owner") => {
         if (p.rootCopy && waitsFor === "owner") {
           // The root-copy flow waits for the root step with no time limit and no count: it is a person's step, and each run reads the daemon again.
           keep = true;
           log.push(`  release check ${f}: ${note} — the check waits, no time limit (docs/tailscale-upgrades.md)`);
-          b.rcNotes.push(`${f}: ${note}`);
+          if (!saidAlready) b.rcNotes.push(`${f}: ${note}`);
           return;
         }
         p.unresolvedWaits = (p.unresolvedWaits ?? 0) + 1;
@@ -447,9 +454,10 @@ export async function releaseChecksSection(rt: RunCtx) {
             b.rcNotes.push(`${f}: ${p.to} superseded${offered ? ` by ${offered}` : ""} before the root step ran, keg back on ${p.from}`);
             // A relink that could not be confirmed, said (the rollback's own note): the record still ends, the run is flagged.
             if (rb.note) {
-              log.push(`  release check ${f}: ${rb.note}`);
+              const said = rb.note.split(";")[0]!;
+              log.push(`  release check ${f}: ${said}`);
               b.flagged = true;
-              b.rcNotes.push(`${f}: ${rb.note.replaceAll(";", ",")}`);
+              b.rcNotes.push(`${f}: ${said}`);
             }
             // A resumed supersede reads the daemon again: one that reached `to` meanwhile is not on the keg that went back.
             const d2 = await readDaemon(rce, mark);
@@ -479,7 +487,7 @@ export async function releaseChecksSection(rt: RunCtx) {
           if (p.rootCopy !== undefined) {
             // Nothing is restarted, by any path, on this record: the answer is read from the daemon and the root step's result file.
             // (A record whose setting is gone or whose mark cannot be read never gets to "new": it waits before resume. In "restored" the answer is read-only and still given.)
-            if (!mark) return { kind: "busy" as const, note: "its root-copy mark cannot be read, so nothing is restarted and the check keeps waiting" };
+            if (!mark) return { kind: "busy" as const, note: "its root-copy mark cannot be read" };
             if (phase === "new" && !cfg.tailscaleRootCopy) return { kind: "busy" as const, note: "apply.tailscaleRootCopy is no longer set, so nothing is restarted and the check keeps waiting" };
             if (phase === "restored" && !cfg.tailscaleRootCopy) {
               b.flagged = true;
@@ -545,7 +553,10 @@ export async function releaseChecksSection(rt: RunCtx) {
         b.flagged = true;
         b.rcNotes.push(d.flag);
       }
-      if (d.wait && d.failed && d.note) b.rcNotes.push(d.note);
+      if (d.wait && d.failed && d.note) {
+        b.rcNotes.push(d.note);
+        saidAlready = true;
+      }
       if (d.wait) await ownerWait(d.waitFor === "rollback" ? `its rollback could not be done yet (${d.waitWhy ?? "busy"})` : `its owner could not be ${d.failed ? "restarted" : "restarted yet"} (${d.waitWhy ?? "busy"})`, d.waitWhy ?? "busy", d.waitFor === "rollback" ? "rollback" : "owner");
       else if (d.note) b.rcNotes.push(d.note);
       if (d.failed) {

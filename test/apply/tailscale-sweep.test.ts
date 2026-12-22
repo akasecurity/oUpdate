@@ -717,7 +717,8 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         expect(r.text).toContain("tailscale: 1.80.2 superseded, not ended: brew link tailscale failed");
         expect(r.files.has("/state.test/release-checks/holds/tailscale.json")).toBe(false);
         expect(JSON.parse(r.files.get(PEND) as string).verdict).toBeUndefined();
-        const done = await later(r, "1.78.0-tabc", { extra: { candidate: "1.80.3" } });
+        // The state a stopped supersede really leaves: the new keg is gone and the link is missing (brew uninstall removed both).
+        const done = await later(r, "1.78.0-tabc", { extra: { candidate: "1.80.3", startUpgraded: false, startUninstalled: true } });
         expect(done.text).toContain("tailscale: 1.80.2 superseded before the root step ran, keg back on 1.78.0");
         expect(done.files.has(PEND)).toBe(false);
       });
@@ -749,18 +750,45 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         expect(r.text).not.toContain("root restore needed");
         expect(restarts(r)).toEqual([]);
       });
-      test("a daemon that cannot be read after the rollback waits: the record is kept, nothing ends flagged as a restore needed, and the next run that reads it goes on", async () => {
-        // Fails on: rootStepForRestored answering failed for an unread version (or release-checks.ts not waiting on it): the record ended with "root restore needed" for a daemon still coming up.
-        const r1 = await first();
-        const r = await later(r1, hostOf("1.80.2-tabc", undefined, { failCheck: true, afterLink: "" }));
-        expect(r.text).toContain("the daemon's version could not be read, waiting for it");
-        expect(r.text).not.toContain("root restore needed");
-        expect(JSON.parse(r.files.get(PEND) as string).verdict).toBe("fail");
-        const next = await later(r, hostOf("1.78.0-tabc"), { extra: { startUpgraded: false, startUninstalled: true, startLinkedBack: true } });
-        expect(next.text).toContain("release check tailscale 1.78.0: attempt 1/2 PASS");
-        expect(next.files.has(PEND)).toBe(false);
-        expect(restarts(next)).toEqual([]);
-      });
+      const waitingOf = (r: { summary: string[] }) => renderDigest({ host: "studio", date: "2026-11-03", log: `=== studio summary ===\n${r.summary.filter((l) => !l.startsWith("===")).map((l) => `  ${l}`).join("\n")}\n` }).split("## Waiting on you")[1] ?? "";
+      const notices = (r: { text: string }) => r.text.split("\n").filter((l) => l.startsWith("[notify] 🚨")).length;
+      for (const [name, answer, why] of [
+        ["its version cannot be read", { afterLink: "" }, "the daemon's version could not be read"],
+        ["the job is not running", { afterLink: "1.78.0-tabc", jobDown: true }, "the root copy job is not running"],
+      ] as const) {
+        test(`after the rollback ${name}: the check waits but never quietly: the FAIL note and the flag every run, the failure notice once, a digest line, and a later run that reads it goes on`, async () => {
+          // Fails on: release-checks.ts waiting without `failed` (quiet), without the saved notice (sent every run, or never), or the job-down case read as a version.
+          const base = hostOf("1.80.2-tabc", undefined, { failCheck: true, ...answer });
+          const down = (l: string) => (answer.jobDown && l === `launchctl print system/${LBL}` && relinkedSeen() ? { rc: 113, out: "", err: "not found" } : base(l));
+          let linked = false;
+          const relinkedSeen = () => linked;
+          const wrapped = (l: string) => {
+            const r = down(l);
+            if (l === "brew link tailscale") linked = true;
+            return r;
+          };
+          const r1 = await first();
+          const r = await later(r1, wrapped);
+          expect(r.text).toContain(`tailscale 1.80.2 FAIL, keg rolled back to 1.78.0 (held), ${why}, waiting for it`);
+          expect(r.text).not.toContain("root restore needed");
+          expect(r.summary.join("\n")).toContain("release-check:tailscale");
+          expect(notices(r)).toBe(1);
+          const saved = JSON.parse(r.files.get(PEND) as string);
+          expect(saved.verdict).toBe("fail");
+          expect(saved.restoredNotice).toBe(true);
+          expect(waitingOf(r)).toContain(`failed and its keg is back on 1.78.0, but ${why}`);
+          expect(waitingOf(r)).toContain("remove the pending record");
+          // The next run, the daemon still unread: said again, flagged again, no second notice.
+          const again = await later(r, (l) => (l === `launchctl print system/${LBL}` && answer.jobDown ? { rc: 113, out: "", err: "" } : l === "tailscale status --json" ? { rc: 1, out: "", err: "" } : hostOf("1.78.0-tabc")(l)), { extra: { startUpgraded: false, startUninstalled: true, startLinkedBack: true } });
+          expect(again.text).toContain(`${why}, waiting for it`);
+          expect(again.summary.join("\n")).toContain("release-check:tailscale");
+          expect(notices(again)).toBe(0);
+          const next = await later(again, hostOf("1.78.0-tabc"), { extra: { startUpgraded: false, startUninstalled: true, startLinkedBack: true } });
+          expect(next.text).toContain("release check tailscale 1.78.0: attempt 1/2 PASS");
+          expect(next.files.has(PEND)).toBe(false);
+          expect(restarts(next)).toEqual([]);
+        });
+      }
     });
     describe("a restored host, and a host whose setting was removed", () => {
       const restoredResult = (v: string) => `RESTORED 2026-12-20T04:33:13+0000 label=${LBL} version=${v} bottle=b sha256=abc restored by hand\n`;
@@ -833,6 +861,12 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         const kept = await run({ ...base, waiter: true, files: { ...files, [inprogress]: other }, rootAnswer: hostOf("1.78.0-tabc") });
         expect(kept.files.get(inprogress)).toBe(other);
       });
+      test("a dry run over a record whose setting is gone says it would keep waiting, not restart its owner (N6)", async () => {
+        // Fails on: the dry-run branch of run-release.ts for p.rootCopy with no setting: it said "would restart its owner and run the check".
+        const gone = await run({ host: "host-a", dry: true, daemon: "none", startUpgraded: true, formulas: "", lsof: lsofNone, files: { ...files, [PEND]: JSON.stringify({ ...record, rootCopy: mark }) }, rootAnswer: hostOf("1.78.0-tabc") });
+        expect(gone.text).toContain("pending — would keep waiting and restart nothing: apply.tailscaleRootCopy is no longer set");
+        expect(gone.text).not.toContain("would restart its owner");
+      });
       test("a dry run over a marked record says what a live run would do and changes nothing", async () => {
         const r = await run({ ...base, dry: true, files: { ...files, [PEND]: JSON.stringify({ ...record, rootCopy: mark }) }, rootAnswer: hostOf("1.78.0-tabc") });
         expect(r.text).toContain("dry-run: release check tailscale 1.80.2 pending — would restart nothing: it reads the daemon and the root step's result");
@@ -890,7 +924,7 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
           const rec = await superseding();
           const r = await run({ host: "host-a", dry: false, daemon: "none", startUninstalled: true, formulas: "", lsof: lsofNone, files: { ...files, [PEND]: rec }, rootCopy: rc, rootAnswer: (l) => (l === "/usr/bin/readlink /brew/opt/tailscale" ? { rc: 124, out: "", err: "" } : hostOf("1.78.0-tabc")(l)) });
           expect(r.text).toContain("the opt link could not be read after the relink");
-          expect(r.summary.join("\n")).toMatch(/tailscale: the opt link could not be read after the relink — 1\.78\.0 is not confirmed linked, its restart and check go on/);
+          expect(r.summary.join("\n")).toMatch(/tailscale: the opt link could not be read after the relink — 1\.78\.0 is not confirmed linked/);
           expect(digestOf(r)).not.toContain("unrecognized");
         });
         test("a daemon that reached the new version meanwhile is flagged: root restore needed", async () => {
@@ -967,7 +1001,9 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
           expect(waiting.files.has(PEND)).toBe(true);
           const rolled = { ...rec, rootCopy: { label: "" }, verdict: "fail", rolledBack: true, after: "skip", why: "x", tail: ["x"] };
           const r = await noSetting({ files: new Map([...r1.files, [PEND, JSON.stringify(rolled)]]) }, hostOf("1.78.0-tabc"), { startUpgraded: false, startUninstalled: true, startLinkedBack: true });
-          expect(r.text).toContain("its root-copy mark cannot be read, so nothing is restarted and the check keeps waiting");
+          expect(r.text).toContain("tailscale 1.80.2 FAIL, keg rolled back to 1.78.0 (held), its root-copy mark cannot be read, waiting for it");
+          expect(r.summary.join("\n")).toContain("release-check:tailscale");
+          expect(waitingOf(r)).toContain("failed and its keg is back on 1.78.0, but its root-copy mark cannot be read");
           expect(restarts(r)).toEqual([]);
           expect(r.files.has(PEND)).toBe(true);
           expect(digestOf(waiting)).not.toContain("unrecognized");
@@ -1004,7 +1040,7 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         const cmds = (r: { brew: string[] }) => r.brew.filter((c) => /kickstart|bootout|bootstrap|\/x\/helper|sudo/.test(c));
         const common = { host: "host-a", dry: false, daemon: "none" as const, startUpgraded: true, formulas: "", lsof: [lsof], ps, systemServices: services, staleMatch: "sh.brew.tailscale", waiter: true, rootCopy: rc };
         test("a marked record beside the known plist, a stale holder and a queued entry: the waiting run and the failed reach check restart nothing, queue or spawn nothing", async () => {
-          // Fails on: run-steps.ts leftAlonePkgs (the stale holder is kickstarted), the queue drop (run-release.ts), the marked branch of restartOwner (the restored phase restarts the plist's job), restarts.ts rootCopy wiring in run.ts.
+          // Fails on: the queue drop (run-release.ts) and the marked branch of restartOwner (the restored phase restarts the plist's job). The stale holder (leftAlonePkgs) is proven by the leaves-tailscale-alone tests below.
           const waiting = await run({ ...common, files: beside, rootAnswer: hostOf("1.78.0-tabc") });
           expect(cmds(waiting)).toEqual([]);
           expect(waiting.spawned.length).toBe(0);
