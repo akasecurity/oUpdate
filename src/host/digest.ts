@@ -291,7 +291,13 @@ const PARTS: Part[] = [
   {
     re: /^release check: (.*)$/,
     on: (m, o) => {
-      for (const note of rcNotes(m[1]!)) {
+      for (const note0 of rcNotes(m[1]!)) {
+        // The request for the root step (apply.tailscaleRootCopy.request) is the last bracket of a wait: taken off here, and said after the wait's own line (below).
+        const req = /^(.*) \((asked for the root step to [^()]+|the request for the root step to [^()]+|not asked for the root step to [^()]+)\)$/.exec(note0);
+        const note = req ? req[1]! : note0;
+        // The flag of a failed request repeats what the wait says: the wait line carries it.
+        if (/^tailscale: the request for the root step to /.test(note0)) continue;
+        const before = o.waiting.length;
         // A tailscale check left open when the root copy was set up waits on a person for ever (apply.tailscaleRootCopy): decide it or clear it by hand.
         const open = /^tailscale: a check of (.+?) from before the root copy is open/.exec(note);
         // This host's turn is stuck, so every later host waits: a person has to act, on a host with the root-copy key or without it (the note is one fragment, run-brew.ts).
@@ -315,7 +321,8 @@ const PARTS: Part[] = [
         const checkJob = jobWhy !== undefined && /^the root copy job (?:is not running|runs )/.test(jobWhy);
         if (wait && jobWhy !== undefined && !checkJob) o.waiting.push(`tailscale: the keg is on ${wait[1]}${wait[3] ? ` and the daemon answering runs ${wait[3]}` : ""}, but ${one(jobWhy)}${third}; it is read again at the next run, and oUpdate restarts nothing and waits with no time limit (docs/tailscale-upgrades.md)`);
         else if (wait && jobWhy !== undefined) o.waiting.push(`tailscale: the keg is on ${wait[1]}${wait[3] ? ` and the daemon answering runs ${wait[3]}` : ""}, but ${one(jobWhy)}${third}: check the job; oUpdate restarts nothing and waits with no time limit (docs/tailscale-upgrades.md)`);
-        else if (wait) o.waiting.push(`tailscale: the keg is on ${wait[1]}, the root step has to run it${wait[2] ? ` (the daemon is on a third version, ${wait[2]})` : ""}; oUpdate restarts nothing and waits with no time limit (docs/tailscale-upgrades.md)`);
+        // The request's own words say the root step was taken back on purpose (a RESTORED or UNDONE result for this attempt): it is not "due" then.
+        else if (wait) o.waiting.push(`tailscale: the keg is on ${wait[1]}, ${req && /taken back on purpose/.test(req[2]!) ? "its root step was taken back on purpose: run it again only if you want this release, or give the upgrade up and pin tailscale, else the next run tries it again" : "the root step has to run it"}${wait[2] ? ` (the daemon is on a third version, ${wait[2]})` : ""}; oUpdate restarts nothing and waits with no time limit (docs/tailscale-upgrades.md)`);
         else if (restOff) o.waiting.push(`tailscale: the keg is back on ${restOff[1]} and the daemon is on ${restOff[2]}, but not from the root copy (${one(restOff[3]!)}): check the job; the way out is in docs/tailscale-upgrades.md`);
         else if (sup) o.notes.push(`tailscale: ${sup[1]} was superseded${sup[2] ? ` by ${sup[2]}` : ""} before the root step ran; the keg is back on ${sup[3]} and the check ended`);
         else if (supStuck) o.waiting.push(`tailscale: ${supStuck[1]} was superseded but its keg could not be put back (${one(supStuck[2]!)}); the way out is in docs/tailscale-upgrades.md`);
@@ -342,6 +349,12 @@ const PARTS: Part[] = [
         else if (!RC_BAD.test(note)) o.notes.push(`release check: ${one(note)}`);
         // A FAILED part naming the check already waits on you for it.
         else if (!o.failed.has(`release-check:${note.match(/^[^\s:]+/)?.[0] ?? ""}`)) o.waiting.push(`release check: ${one(note)}; read the run log`);
+        // What was done about asking for the root step, in the wait's own line.
+        if (req && wait && o.waiting.length > before) {
+          const t = req[2]!;
+          const said = /^asked for the root step to /.test(t) ? `${one(t)}, not asked again` : one(t);
+          o.waiting[o.waiting.length - 1] = o.waiting[o.waiting.length - 1]!.replace(/ \(docs\/tailscale-upgrades\.md\)$/, () => `; ${said} (docs/tailscale-upgrades.md)`);
+        }
       }
     },
   },

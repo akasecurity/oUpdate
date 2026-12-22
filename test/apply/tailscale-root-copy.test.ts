@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { parseApplyConfig } from "../../src/apply/config.ts";
 import { pinnedDaemonNote } from "../../src/apply/pinned-daemon.ts";
-import { leavesQueuedTailscaleAlone, pathChain, restoredLine, rootCopyNotReady, rootStepForNew, rootStepForRestored, waitingLine, type RootCopyEnv } from "../../src/apply/tailscale-root-copy.ts";
+import { leavesQueuedTailscaleAlone, pathChain, restoredLine, rootCopyNotReady, rootRequestStep, rootStepForNew, rootStepForRestored, waitingLine, type RequestEnv, type RootCopyEnv, type RootStepAnswer } from "../../src/apply/tailscale-root-copy.ts";
 import { renderDigest } from "../../src/host/digest.ts";
 
 const LABEL = "com.example.tailscaled";
@@ -48,8 +48,21 @@ describe("config: tailscaleRootCopy", () => {
     expect(bad({ tailscaleRootCopy: { ...RC, program: "/usr/local/libexec/../bin/tailscaled" } })).toThrow("apply.tailscaleRootCopy.program must be a plain absolute path");
     expect(bad({ tailscaleRootCopy: { ...RC, result: "/var/log//x" } })).toThrow("apply.tailscaleRootCopy.result must be a plain absolute path");
   });
-  test("`request` is not a key yet", () => {
-    expect(bad({ tailscaleRootCopy: { ...RC, request: ["/opt/ask.test/request"] } })).toThrow("apply.tailscaleRootCopy: unknown key request");
+  test("`request` is an argv like the others: kept whole; a relative command, an empty or long list, a non-string word and an argv that names the label are refused, with the key named (OUP-701)", () => {
+    // Fails on: the `request` key missing from the allowed keys or from absArgv's rules (config.ts tailscaleRootCopy), or from the label refusal (`act`).
+    const request = ["/opt/ask.test/request", "--for", "tailscale"];
+    expect(parse({ tailscaleRootCopy: { ...RC, request } }).tailscaleRootCopy).toEqual({ ...RC, request });
+    expect(parse({ tailscaleRootCopy: RC }).tailscaleRootCopy).toEqual(RC);
+    expect(bad({ tailscaleRootCopy: { ...RC, request: ["ask"] } })).toThrow("apply.tailscaleRootCopy.request must be an argv of at most 64 non-empty strings whose first entry is an absolute path");
+    expect(bad({ tailscaleRootCopy: { ...RC, request: [] } })).toThrow("apply.tailscaleRootCopy.request must be an argv");
+    expect(bad({ tailscaleRootCopy: { ...RC, request: ["/opt/ask.test/request", ...Array.from({ length: 64 }, () => "x")] } })).toThrow("apply.tailscaleRootCopy.request must be an argv");
+    expect(parse({ tailscaleRootCopy: { ...RC, request: ["/opt/ask.test/request", ...Array.from({ length: 63 }, () => "x")] } }).tailscaleRootCopy?.request?.length).toBe(64);
+    expect(bad({ tailscaleRootCopy: { ...RC, request: ["/opt/ask.test/request", ""] } })).toThrow("apply.tailscaleRootCopy.request must be an argv");
+    expect(bad({ tailscaleRootCopy: { ...RC, request: ["/opt/ask.test/request", 7] } })).toThrow("apply.tailscaleRootCopy.request must be an argv");
+    // An argv naming the job (the way a restart would) is refused as the other argv keys are; a read of it is not.
+    expect(bad({ tailscaleRootCopy: { ...RC, request: ["/bin/launchctl", "kickstart", "-k", `system/${LABEL}`] } })).toThrow(`apply.tailscaleRootCopy.request names ${LABEL}`);
+    expect(bad({ tailscaleRootCopy: { ...RC, request: ["/opt/ask.test/request", LABEL] } })).toThrow(`apply.tailscaleRootCopy.request names ${LABEL}`);
+    expect(parse({ tailscaleRootCopy: { ...RC, request: ["/bin/launchctl", "print", `system/${LABEL}`] } }).tailscaleRootCopy?.request).toBeDefined();
   });
   test("a program inside the Homebrew prefix is refused (the default prefix, and the one two folders above an absolute brew)", () => {
     expect(bad({ tailscaleRootCopy: { ...RC, program: "/opt/homebrew/bin/tailscaled" } })).toThrow("apply.tailscaleRootCopy.program /opt/homebrew/bin/tailscaled is inside the Homebrew prefix /opt/homebrew");
@@ -318,9 +331,9 @@ describe("what a wait names, by what was read of the job and the daemon", () => 
     expect(w).toMatch(/restarts nothing|asks again every run|the way out is in docs/);
     return w;
   };
-  type Cell = [job: keyof typeof jobAnswer, version: "to" | "from" | "third" | "unread", kind: "ok" | "busy" | "failed", asks: Asks];
+  type Cell = [job: keyof typeof jobAnswer, version: "to" | "from" | "third" | "unread", kind: "ok" | "busy" | "failed", asks: Asks, request?: true];
   const WAITING: Cell[] = [
-    ["running", "to", "ok", "-"], ["running", "from", "busy", "ROOT STEP"], ["running", "third", "busy", "ROOT STEP"], ["running", "unread", "busy", "AGAIN"],
+    ["running", "to", "ok", "-"], ["running", "from", "busy", "ROOT STEP", true], ["running", "third", "busy", "ROOT STEP"], ["running", "unread", "busy", "AGAIN"],
     ["unread", "to", "busy", "AGAIN"], ["unread", "from", "busy", "AGAIN"], ["unread", "third", "busy", "AGAIN"], ["unread", "unread", "busy", "AGAIN"],
     ["not-running", "to", "busy", "CHECK JOB"], ["not-running", "from", "busy", "CHECK JOB"], ["not-running", "third", "busy", "CHECK JOB"], ["not-running", "unread", "busy", "CHECK JOB"],
     ["other", "to", "busy", "CHECK JOB"], ["other", "from", "busy", "CHECK JOB"], ["other", "third", "busy", "CHECK JOB"], ["other", "unread", "busy", "CHECK JOB"],
@@ -338,14 +351,96 @@ describe("what a wait names, by what was read of the job and the daemon", () => 
   };
   test("the waiting phase: only a job running the copy with the daemon read on another version names the root step", async () => {
     // Fails on: any cell's answer or text (jobSuffix and noVersion in rootStepForNew, the wait pattern and its lines in digest.ts).
-    for (const [job, version, kind, want] of WAITING) {
+    for (const [job, version, kind, want, request] of WAITING) {
       const ans = await rootStepForNew(envOf(job, version), MARK, { from: V.from, to: V.to });
       expect([job, version, ans.kind]).toEqual([job, version, kind]);
+      // The request column: the command that asks for the root step starts in exactly one cell: the job runs the copy and the daemon was read on the old version.
+      expect([job, version, ans.askable === true]).toEqual([job, version, request === true]);
       if (ans.kind === "ok") continue;
       const w = digestLine(waitingLine("tailscale", ans.note));
       expect([job, version, asks(w, "waiting")]).toEqual([job, version, want]);
       namesFailedReads(w, job, version);
     }
+  });
+  /** A request env that starts nothing unless a test lets it: `started` counts the starts, `reads` the offer and busy reads. */
+  const requestEnv = (o: { offer?: string | undefined; busy?: string; stopping?: () => boolean } = {}) => {
+    const seen = { started: 0, offered: 0, busied: 0, saves: 0 };
+    const env: RequestEnv = {
+      argv: ["/x/request"],
+      busy: ["/x/busy"],
+      busyCheck: async () => (seen.busied++, o.busy ?? ""),
+      run: async () => (seen.started++, { rc: 0, out: "", err: "" }),
+      now: () => new Date("2026-12-22T10:05:00Z"),
+      save: async () => (seen.saves++, true),
+      stopping: o.stopping ?? (() => false),
+      offer: async () => (seen.offered++, "offer" in o ? o.offer : V.to),
+    };
+    return { env, seen };
+  };
+  test("a kept request says 'run the root step by hand' in exactly the cells where the root step is the thing to do", async () => {
+    // Fails on: the advice added for every wait (rootRequestStep: ans.askable), or left out of the askable one.
+    for (const [job, version, kind, , request] of WAITING) {
+      const ans = await rootStepForNew(envOf(job, version), MARK, { from: V.from, to: V.to });
+      if (ans.kind !== "busy") continue;
+      for (const kept of [{ at: "2026-12-22T10:05:00.000Z", done: { how: "exit" as const, rc: 1, line: "no ticket" } }, { at: "2026-12-22T10:05:00.000Z" }]) {
+        const { env, seen } = requestEnv();
+        const out = await rootRequestStep(env, { to: V.to, rootRequest: kept }, ans);
+        expect([job, version, kept.done !== undefined, out.note.includes("run the root step by hand")]).toEqual([job, version, kept.done !== undefined, request === true]);
+        // The fact is always said.
+        expect(out.note).toMatch(kept.done ? /the request for the root step to 1\.80\.2 failed at 2026-12-22T10:05Z/ : /the request for the root step to 1\.80\.2 may not have gone out/);
+        expect(seen.started).toBe(0);
+      }
+    }
+  });
+  describe("rootRequestStep decides in one place", () => {
+    const askable: RootStepAnswer = { kind: "busy", note: "waiting for the root step to 1.80.2", askable: true };
+    const p = () => ({ to: V.to } as { to: string; rootRequest?: { at: string; done?: unknown } });
+    test("an offer that cannot be read, or another release, asks nothing; the one waited for asks once", async () => {
+      // Fails on: the offer not read, an undefined offer taken for the release waited for, or a different one asked for.
+      const unread = requestEnv({ offer: undefined });
+      const a = await rootRequestStep(unread.env, p() as never, askable);
+      expect(unread.seen.started).toBe(0);
+      expect(a.note).toContain("not asked for the root step to 1.80.2 in this run: the release brew offers could not be read: the next run tries again");
+      const other = requestEnv({ offer: "1.80.3" });
+      const q = p();
+      const b = await rootRequestStep(other.env, q as never, askable);
+      expect([other.seen.started, q.rootRequest]).toEqual([0, undefined]);
+      expect(b.note).toContain("not asked for the root step to 1.80.2: brew now offers 1.80.3");
+      const ok = requestEnv();
+      await rootRequestStep(ok.env, p() as never, askable);
+      expect(ok.seen.started).toBe(1);
+    });
+    test("a save that fails or throws starts nothing and leaves no half-set state on the record", async () => {
+      // Fails on: the command started after a failed save, or the state kept on the record (rootRequestStep).
+      for (const save of [async () => false, async () => { throw new Error("disk full"); }]) {
+        const { env, seen } = requestEnv();
+        const q = p();
+        const out = await rootRequestStep({ ...env, save }, q as never, askable);
+        expect([seen.started, q.rootRequest]).toEqual([0, undefined]);
+        expect(out.note).toContain("the record could not be saved first: the next run tries again");
+      }
+    });
+    test("a stop asks nothing: before anything is read, and also when it comes during the offer or busy read", async () => {
+      // Fails on: the first stopping() question (nothing is read for a stopping run), or the second, after the busy check (a stop between them started the command).
+      const early = requestEnv({ stopping: () => true });
+      await rootRequestStep(early.env, p() as never, askable);
+      expect([early.seen.started, early.seen.offered, early.seen.busied, early.seen.saves]).toEqual([0, 0, 0, 0]);
+      let n = 0;
+      const late = requestEnv({ stopping: () => ++n > 1 });
+      const q = p();
+      const out = await rootRequestStep(late.env, q as never, askable);
+      expect([late.seen.started, late.seen.saves, q.rootRequest]).toEqual([0, 0, undefined]);
+      expect(out.note).toBe(askable.note);
+    });
+    test("a RESTORED or UNDONE result for this attempt says the root step was taken back and asks nothing", async () => {
+      // Fails on: takenBack not read (rootRequestStep), or its words.
+      for (const outcome of ["RESTORED", "UNDONE"] as const) {
+        const { env, seen } = requestEnv();
+        const out = await rootRequestStep(env, p() as never, { kind: "busy", note: askable.note, takenBack: outcome });
+        expect(seen.started).toBe(0);
+        expect(out.note).toContain(`not asked for the root step to 1.80.2: its ${outcome} result for this attempt says it was taken back on purpose`);
+      }
+    });
   });
   test("a program path with a comma or a bracket is one piece of its note", async () => {
     // Fails on: oneNote on the program paths (the digest splits a note at ", " and an unclosed bracket joins the next note to it).
@@ -363,6 +458,8 @@ describe("what a wait names, by what was read of the job and the daemon", () => 
     for (const [job, version, kind, want] of RESTORED) {
       const ans = await rootStepForRestored(envOf(job, version), MARK, { from: V.from });
       expect([job, version, ans.kind]).toEqual([job, version, kind]);
+      // The request is for the waiting phase: no restored answer is askable.
+      expect([job, version, ans.askable]).toEqual([job, version, undefined]);
       // The flags the failure notice reads: an unread launchctl sends none, and so does an unread version.
       expect([job, version, ans.jobUnread === true, ans.versionUnread === true, ans.otherJob === true]).toEqual([job, version, job === "unread", job === "running" && version === "unread", job === "other" && version === "unread"]);
       if (ans.kind === "ok") continue;

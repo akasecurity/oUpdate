@@ -251,7 +251,7 @@ export interface ApplyConfig {
    * The Tailscale daemon runs from a root-owned copy under its own launchd label (not from the Homebrew folder, which the agent user can write). `label` is that job, `program` the copy
    * it runs, `result` the root step's public result file. A host with it upgrades only the keg and waits for the root step; oUpdate restarts nothing there (tailscale-root-copy.ts).
    */
-  tailscaleRootCopy?: { label: string; program: string; result?: string };
+  tailscaleRootCopy?: { label: string; program: string; result?: string; request?: string[] };
   /** Per command; a command past it is killed and its phase marked failed. */
   timeoutMs: number;
   /**
@@ -709,18 +709,20 @@ function tailscaleRootCopy(
   a: Obj,
   w: string,
   c: { brew: string; risky: string[]; restartHelper: RestartHelper | undefined; staleOwners: StaleOwner[] | undefined; labelRestart: LabelRestart | undefined; deferred: DeferredService[]; apps: RunningApp[]; checks: ReleaseCheck[] | undefined; argvs: [string, string[]][] },
-): { label: string; program: string; result?: string } | undefined {
+): { label: string; program: string; result?: string; request?: string[] } | undefined {
   const v = a.tailscaleRootCopy;
   if (v === undefined) return undefined;
   const rw = `${w}.tailscaleRootCopy`;
   if (!isObj(v)) throw new Error(`${rw} must be an object`);
-  for (const k of Object.keys(v)) if (!["label", "program", "result"].includes(k)) throw new Error(`${rw}: unknown key ${k}`);
+  for (const k of Object.keys(v)) if (!["label", "program", "result", "request"].includes(k)) throw new Error(`${rw}: unknown key ${k}`);
   const label = str(v, "label", rw);
   if (label === undefined) throw new Error(`${rw}.label is required`);
   if (!ROOT_COPY_LABEL.test(label)) throw new Error(`${rw}.label must be a launchd label of letters, digits and . _ + - (no spaces or slashes)`);
   const program = str(v, "program", rw);
   if (program === undefined) throw new Error(`${rw}.program is required`);
   const result = str(v, "result", rw);
+  // The command that asks for the root step: an argv like every other (an absolute command first, at most RESTART_ARGV_MAX words). It gets the version waited for as its one appended word.
+  const request = absArgv(v, "request", rw);
   for (const [k, p] of [["program", program], ["result", result]] as const) {
     if (p === undefined) continue;
     if (!isAbsolute(p)) throw new Error(`${rw}.${k} must be an absolute path`);
@@ -762,11 +764,11 @@ function tailscaleRootCopy(
     const named = argv.flatMap((x, i) => (x === label || x === `system/${label}` ? [i] : []));
     return calls.length > 0 && calls.every((i) => verbs.includes(argv[i + 1] ?? "")) && named.every((j) => verbs.includes(argv[j - 1] ?? "") && basename(argv[j - 2] ?? "") === "launchctl");
   };
-  const act = c.argvs.find(([, argv]) => argv.some((x) => x === label || x === `system/${label}`) && !reads(argv));
+  const act = [...c.argvs, ...(request ? ([[`${rw}.request`, request]] as [string, string[]][]) : [])].find(([, argv]) => argv.some((x) => x === label || x === `system/${label}`) && !reads(argv));
   if (act) throw new Error(`${act[0]} names ${label}, which would restart the daemon outside the root step that ${rw} replaces`);
   const named = c.checks?.find((q) => q.owners?.includes(label));
   if (named) throw new Error(`${w}.releaseChecks (${named.formula}).owners names ${label}, which would restart the daemon outside the root step that ${rw} replaces`);
-  return { label, program, ...(result !== undefined ? { result } : {}) };
+  return { label, program, ...(result !== undefined ? { result } : {}), ...(request ? { request } : {}) };
 }
 
 /**
