@@ -139,6 +139,14 @@ describe("model notices", () => {
     expect(rows).toContain("model org-y/solo: on disk unknown (source recorded by hand), hub 2222222");
     expect(rows.some((r) => r.includes("source unknown"))).toBe(false);
   });
+  test("a whole-path key written with a trailing slash names the same folder, and so does a models-folder-relative one", async () => {
+    // Fails on: the lookup of cfg.sources by the exact key (model-notices.ts): "<path>/" never matched the folder's path without the slash.
+    const f = fakeFs({ ...FILES, [`${M}/hand/copy/config.json`]: "{}", [`${M}/solo/config.json`]: "{}" });
+    const hub = fakeHub({ repos: { "org-x/copy": { sha: C3 }, "org-y/solo": { sha: C2 }, "org-a/alpha": { sha: C1 }, "org-b/beta": { sha: C2 } } });
+    const rows = await modelNotices({ dirs: [M], sources: { "hand/copy/": "org-x/copy", [`${M}/solo/`]: "org-y/solo" } }, { fs: f.fs, hubGet: hub.hubGet });
+    expect(rows).toContain("model org-x/copy: on disk unknown (source recorded by hand), hub 3333333");
+    expect(rows).toContain("model org-y/solo: on disk unknown (source recorded by hand), hub 2222222");
+  });
 
   test("a GGUF file in a downloaded folder: the record of that file names the commit; a loose GGUF with no record is source unknown", async () => {
     const f = fakeFs({ [`${M}/org-g/quant/q4.gguf`]: "x", [`${M}/org-g/quant/${REC("q4.gguf")}`]: rec(C1), [`${M}/loose.gguf`]: "x" });
@@ -257,7 +265,8 @@ describe("records and folders are read without following links, and never block 
     expect(f.reads.some((r) => r.startsWith("/outside"))).toBe(false);
   });
 
-  test("on real files: a FIFO and a symlink among the records do not hang the call (run in a child with a time limit)", () => {
+  // Skipped visibly (the runner lists it as skipped) where mkfifo is not installed; it does not pass without having run.
+  test.skipIf(!Bun.which("mkfifo"))("on real files: a FIFO and a symlink among the records do not hang the call (run in a child with a time limit)", () => {
     // Fails on: any whole-file read of a record: the child blocks on the FIFO and is killed at its limit.
     const dir = mkdtempSync(join(tmpdir(), "oupdate-models-"));
     created.push(dir);
@@ -266,7 +275,7 @@ describe("records and folders are read without following links, and never block 
     writeFileSync(join(dir, "org-a", "alpha", "config.json"), "{}");
     writeFileSync(join(rd, "config.json.metadata"), rec(C1));
     const fifo = Bun.spawnSync(["mkfifo", join(rd, "pipe.bin.metadata")]);
-    if (fifo.exitCode !== 0) return;
+    expect(fifo.exitCode).toBe(0);
     symlinkSync("/etc/hosts", join(rd, "link.bin.metadata"));
     const script = `import { realFs } from ${JSON.stringify(new URL("../../src/apply/fs.ts", import.meta.url).pathname)};
 import { modelNotices } from ${JSON.stringify(new URL("../../src/apply/model-notices.ts", import.meta.url).pathname)};
@@ -430,6 +439,9 @@ describe("the real hub reader (OUP-691)", () => {
       const r = await realFs.hubGet!(`http://127.0.0.1:${server.port}/big`, {});
       expect(r.status).toBe(200);
       expect(r.body.length).toBeLessThanOrEqual(HUB_BODY_MAX);
+      // The reader stopped at the cap and cancelled the rest of the stream, not left it running.
+      for (let i = 0; i < 50 && !cancelled; i++) await Bun.sleep(10);
+      expect(cancelled).toBe(true);
       await expect(realFs.hubGet!(`http://127.0.0.1:${server.port}/redirect`, {})).rejects.toThrow();
     } finally {
       server.stop(true);
