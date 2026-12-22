@@ -412,6 +412,12 @@ export function parsePrint(out: string): { pid?: string; state?: string; path?: 
   return r;
 }
 
+/**
+ * Whether `launchctl print` says the job itself is running: its own "state = running" line, one tab in. A test of the whole output would take a nested block's state line (a coalition,
+ * an endpoint, a spawned process) for the job's, and read a stopped job as running. Every reader of a print's state uses this or parsePrint.
+ */
+export const printedRunning = (out: string): boolean => parsePrint(out).state === "running";
+
 /** The program and the arguments `launchctl print` shows for a job (what launchd runs, not a guess from the label). */
 export function parsePrintCommand(out: string): string[] {
   const r: string[] = [];

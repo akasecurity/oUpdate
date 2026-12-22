@@ -3,7 +3,7 @@
 // own exec and file system, so a test needs no root: an owner, mode or ACL that cannot be read is a hold, never a pass.
 
 import { basename, dirname } from "node:path";
-import { parsePrintCommand } from "./owner-waiter.ts";
+import { parsePrintCommand, printedRunning } from "./owner-waiter.ts";
 import { TAILSCALE_LABELS, plistTarget } from "./restart-gate.ts";
 import { baseVersion, sameVersion } from "./tailscale-sweep.ts";
 import { versionBehind } from "./pinned-daemon.ts";
@@ -96,7 +96,7 @@ export async function rootCopyNotReady(env: RootCopyEnv, rc: RootCopyConfig, cur
   }
   const target = `system/${rc.label}`;
   const printed = await env.ask(["launchctl", "print", target]);
-  if (printed.rc !== 0 || !/state = running/.test(printed.out)) return `${target} is not running`;
+  if (printed.rc !== 0 || !printedRunning(printed.out)) return `${target} is not running`;
   const runs = parsePrintCommand(printed.out)[0];
   if (runs !== rc.program) return `${target} runs ${runs === undefined ? "a program that could not be read" : runs}, not the root copy ${rc.program}`;
   const known: string[] = [];

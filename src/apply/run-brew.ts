@@ -27,6 +27,7 @@ import { loadApprovedTaps, outdatedVersions, tapIn } from "./taps.ts";
 import { reviewedVersion, typeAReview, versionMismatch } from "./typea.ts";
 import type { TypeBRun } from "./typeb.ts";
 import { handoff } from "./waiter.ts";
+import { parsePrint, printedRunning } from "./owner-waiter.ts";
 import { describeOwnerRestarts, formulaPids, ownersNotRunning } from "./run-release.ts";
 import { planKey, type BrewState, type GkOps, type RunCtx, words, uniq, last, named, holdRunningBun, PKG_NAME, DECLARED_DEPS } from "./run-ctx.ts";
 
@@ -1253,7 +1254,7 @@ async function daemonNotReady(rt: RunCtx, current: string | undefined): Promise<
   if (!targets.length) return `no tailscale daemon plist found (${labels.join(", ")})`;
   for (const target of targets) {
     const printed = await x(["launchctl", "print", target], { soft: true });
-    if (printed.rc !== 0 || !/state = running/.test(printed.out)) return `${target} is not running`;
+    if (printed.rc !== 0 || !printedRunning(printed.out)) return `${target} is not running`;
   }
   const st = await x([TAILSCALE, "status", "--json"], { soft: true });
   if (st.rc !== 0) return `tailscale status exited ${st.rc}, the daemon's version could not be read`;
@@ -1483,7 +1484,7 @@ export async function casksSection(rt: RunCtx) {
           else {
             // Loaded is not running: an on-demand job that is idle has nothing to quit, and a bootout and bootstrap would start it. print names the state.
             // The job's own line, one tab in: a nested block (a coalition, an endpoint) has its own "state =" lines, deeper.
-            const state = pr.out.match(/^\tstate = (.+?)\s*$/m)?.[1];
+            const state = parsePrint(pr.out).state;
             if (state === undefined) unreadWhy = `whether the launchd job ${stopHow.launchd} runs could not be read (launchctl print named no state)`;
             else if (state !== "running") notApp = `the launchd job ${stopHow.launchd} is loaded and ${state}`;
           }

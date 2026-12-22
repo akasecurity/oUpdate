@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { killLive, realExec, resetStopping, type Exec } from "../../src/apply/exec.ts";
 import { staleKegCheck, type KegEnv } from "../../src/apply/kegs.ts";
 import { STATUS_TIMEOUT_MS } from "../../src/apply/tailscale-verify.ts";
-import { matchOwner, parsePrintCommand, ownerOps, ownerWaiterReport, queueOwners, makeFlockLock, realFlock, EWOULDBLOCK, psStartTime, realTakeLock, runOwnerWaiter, TAILSCALE_MAPS_TIMEOUT_MS, type OwnerWaiterEnv, type QueuedOwner } from "../../src/apply/owner-waiter.ts";
+import { matchOwner, parsePrintCommand, printedRunning, ownerOps, ownerWaiterReport, queueOwners, makeFlockLock, realFlock, EWOULDBLOCK, psStartTime, realTakeLock, runOwnerWaiter, TAILSCALE_MAPS_TIMEOUT_MS, type OwnerWaiterEnv, type QueuedOwner } from "../../src/apply/owner-waiter.ts";
 import { handoff, mtimeDayOf, realSpawnDetached, waiterReport, type DeferredService, type WaiterEnv } from "../../src/apply/waiter.ts";
 import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
 
@@ -1839,6 +1839,20 @@ describe("owner waiter", () => {
     expect(await runOwnerWaiter(c.env, opts)).toBe(0);
     expect(c.outcome()).toEqual(["held: org.example.svc not running"]);
     expect(c.calls.some((x) => x.includes("kickstart"))).toBe(false);
+  });
+});
+
+describe("printedRunning (OUP-668)", () => {
+  const nested = "\tendpoints = {\n\t\t\"x\" = {\n\t\t\tstate = running\n\t\t}\n\t}\n";
+  test("the job's own state line only: system and gui shapes run; a nested block's state never counts", () => {
+    // Fails on: printedRunning testing the whole output: a stopped job whose nested block says running read as running.
+    for (const t of ["system/org.example.d", "gui/501/org.example.a"]) {
+      expect(printedRunning(`${t} = {\n\tactive count = 1\n\tstate = running\n\tpid = 20\n}\n`)).toBe(true);
+      expect(printedRunning(`${t} = {\n\tstate = not running\n${nested}}\n`)).toBe(false);
+      expect(printedRunning(`${t} = {\n\tstate = waiting\n${nested}}\n`)).toBe(false);
+      expect(printedRunning(`${t} = {\n${nested}\tstate = running\n}\n`)).toBe(true);
+    }
+    expect(printedRunning("")).toBe(false);
   });
 });
 
