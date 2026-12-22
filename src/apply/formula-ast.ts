@@ -133,7 +133,8 @@ shell_read = lambda { |v| shell_drop.(v.gsub(/\\(\r?\n|[\s\S])/) { $1.end_with?(
 late_esc = lambda do |t|
   t.gsub(/\\\r?\n/, "").gsub(/\\x(\h{1,2})/) { $1.hex.chr(Encoding::UTF_8) }.gsub(/\\u\{(\h+)\}|\\u(\h{4})/) { ($1 || $2).hex.chr(Encoding::UTF_8) }.gsub(/\\([0-7]{1,3})/) { $1.oct.chr(Encoding::UTF_8) }
 end
-shell_ruby = lambda { |t| RUBYWORD.match?(shell_read.(rb_esc.(t))) || RUBYWORD.match?((shell_drop.(late_esc.(t)) rescue "")) }
+# A decode that raises (a code point past the last one) is a hold: the reading is read unrescued, as it was before this one.
+shell_ruby = lambda { |t| RUBYWORD.match?(shell_read.(rb_esc.(t))) || (RUBYWORD.match?(shell_drop.(late_esc.(t))) rescue true) }
 repo_text = lambda do |t|
   t = t.gsub(/\\x(\h{1,2})/) { $1.hex.chr }.gsub(/\\u\{(\h+)\}|\\u(\h{4})/) { ($1 || $2).hex.chr(Encoding::UTF_8) }.gsub(/\\([0-7]{1,3})/) { $1.oct.chr }
   t = t.delete("\"'\\\\\x60").gsub("$()", "").gsub(/\s+/, " ")

@@ -300,6 +300,16 @@ const late: { rule: string; code: string }[] = [
   String.raw`system "sh", "-c", "printf 'u\\x0aruby x.rb' | sh"`,
   String.raw`system "bash", "-c", "printf 'a\\u000aruby x.rb' | bash"`,
 ].map((code) => ({ rule: "shell-quote", code }));
+// A string whose late reading raises (a code point past the last one, after a line continuation the reading strips) is held, as the same reading held it unrescued before: the printf word
+// before it, then a tail with \\ud800 or \\u{110000} split by a backslash and a real newline.
+for (const [head, tail] of [
+  ['system "sh", "-c", "printf \'r\\\\x75by x.rb\' | sh; : ', '"'],
+  ["`printf 'r\\\\x75by x.rb' | sh; : ", "`"],
+  ["%x(printf 'r\\\\x75by x.rb' | sh; : ", ")"],
+  ['system "sh", "-c", "printf \'u\\\\012ruby x.rb\' | sh; : ', '"'],
+] as const) {
+  for (const cut of ["\\\\ud8\\\n00", "\\\\u{1100\\\n00}"]) late.push({ rule: "shell-quote", code: head + cut + tail });
+}
 // A word the formula builds after an escape that the shell reads as a quote (the held row hides in a $'...' that only some shells read, so no oracle row).
 late.push({ rule: "xstring-word", code: String.raw`g = "ru" + "by"; ${BT}true\x20$'\\''\x0a#{g} x.rb${BT}` });
 // Prefix commands that run their argument, and an interpolation after one plain word and an escape-built space or tab: base held them, and no reason is strong enough to release them.
@@ -313,8 +323,9 @@ const benignRows: { rule: null; code: string }[] = [
 // Each change to the Ruby program below turns a row red: the pins, the unrun rows, the late rows or a benign row. The text must occur once in the program.
 const MUTANTS: { name: string; target: string; from: string; to: string }[] = [
   { name: "no Ruby-escape reading of a shell string", target: "shell-quote", from: "RUBYWORD.match?(shell_read.(rb_esc.(t))) ||", to: "" },
-  { name: "no late reading of a shell string", target: "shell-quote", from: `|| RUBYWORD.match?((shell_drop.(late_esc.(t)) rescue ""))`, to: "" },
-  { name: "the late reading joins a line continuation after the read", target: "shell-quote", from: `RUBYWORD.match?((shell_drop.(late_esc.(t)) rescue ""))`, to: `RUBYWORD.match?((shell_read.(late_esc.(t)) rescue ""))` },
+  { name: "no late reading of a shell string", target: "shell-quote", from: "|| (RUBYWORD.match?(shell_drop.(late_esc.(t))) rescue true)", to: "" },
+  { name: "a late reading that raises is no hold", target: "shell-quote", from: "rescue true)", to: "rescue false)" },
+  { name: "the late reading joins a line continuation after the read", target: "shell-quote", from: "RUBYWORD.match?(shell_drop.(late_esc.(t)))", to: "RUBYWORD.match?(shell_read.(late_esc.(t)))" },
   { name: "no inner escape after \\c, \\C- or \\M-", target: "shell-quote", from: String.raw`x\h{1,2}|u\h{4}|u\{[\h ]*\}|[0-7]{1,3}|[\s\S])|[\s\S])'`, to: String.raw`[\s\S])|[\s\S])'` },
   { name: "an interpolation after escape-built white space is an argument", target: "xstring-word", from: '(hold.("xstring-word", 0); break) unless keg', to: "break unless keg" },
   { name: "an escaped space ends the first word", target: "xstring-word", from: String.raw`break if s.match?(/(?<!\\)\s/)`, to: String.raw`break if s.match?(/\s/)` },
