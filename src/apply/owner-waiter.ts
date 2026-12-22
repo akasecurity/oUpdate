@@ -426,6 +426,10 @@ export function parsePrintCommand(out: string): string[] {
 
 /** A label as an outcome line shows it: control characters (newline, ESC) JSON-escaped, a ";" too (the summary parser splits there). */
 const shown = (label: string) => escapeRaw(JSON.stringify(String(label)).slice(1, -1)).replace(/;/g, "\\u003b");
+/** An argv as a log line shows it: a JSON array (its parts can be told apart), control characters escaped, a ";" too. */
+export const shownArgv = (argv: readonly string[]) => escapeRaw(JSON.stringify(argv)).replace(/;/g, "\\u003b");
+/** A label or target as a log line shows it (shown, exported). */
+export const shownLabel = shown;
 /** The label a shown one was made from (the report compares raw labels); text that is not a shown label is kept as it is. */
 const unshown = (text: string): string => {
   try {
@@ -492,6 +496,19 @@ export interface OwnerJobResult {
   running?: number;
   /** With running: the argv of the restart process (the staleOwners entry's), for the run's hold on every check it covers. */
   argv?: string[];
+}
+
+/** How an owner restart is made (ownerOps' restartPlan): the rule that chose it, the argv arrays it runs in order, and whether the helper is started detached. */
+export interface RestartPlan {
+  how: "helper" | "helper-missing" | "entry" | "bootstrap" | "kickstart" | "none";
+  steps: string[][];
+  detached: boolean;
+  /** helper-missing: the helper file that is not there. */
+  helper?: string;
+  /** detached: where the helper's output goes. */
+  log?: string;
+  /** none: why no restart can run. */
+  why?: string;
 }
 
 /**
@@ -631,43 +648,56 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
       await env.sleep(sampleMs);
     }
   };
-  /** The restart itself, argv arrays only (sudo -n in the system domain). Returns the reason when it failed. */
-  const restartJob = async (q: QueuedOwner): Promise<string | undefined> => {
+  /**
+   * How the job is restarted, decided and nothing run: restartJob runs exactly this, and a dry run names it (OUP-695), so there is one copy of the rule. `steps` are the argv arrays
+   * in order (a bootout then a bootstrap are two); `how` says which rule chose them; `detached` is whether the helper is started in the background; `none` has `why`.
+   */
+  const restartPlan = async (q: QueuedOwner): Promise<RestartPlan> => {
     // A command job has no launchd job to kickstart: only its argv restarts it.
-    if (q.command !== undefined && !Array.isArray(q.restart)) return "no restart argv";
+    if (q.command !== undefined && !Array.isArray(q.restart)) return { how: "none", steps: [], detached: false, why: "no restart argv" };
     // An argv restart runs as given (its own sudo, if any), in place of launchctl.
     // The helper's argv (derive) runs only when the helper file is there, else the kickstart stays the fallback (OUP-685); detached for a package listed so.
     const h = o.restartHelper;
     const argv = Array.isArray(q.restart) ? q.restart : undefined;
     const viaHelper = h !== undefined && argv !== undefined && q.command === undefined && argv.length === 4 && argv[0] === "/usr/bin/sudo" && argv[1] === "-n" && argv[2] === h.path && h.packages.includes(argv[3]!);
-    if (viaHelper && env.exists && !(await env.exists(h.path))) {
-      const kick = await env.exec(["sudo", "-n", "launchctl", "kickstart", "-k", q.target]);
+    if (viaHelper && env.exists && !(await env.exists(h.path))) return { how: "helper-missing", steps: [["sudo", "-n", "launchctl", "kickstart", "-k", q.target]], detached: false, helper: h.path };
+    if (viaHelper && argv && h.detached?.includes(argv[3]!) && env.spawnDetached && o.detachedLog) return { how: "helper", steps: [argv], detached: true, ...(o.detachedLog ? { log: o.detachedLog } : {}) };
+    if (Array.isArray(q.restart)) return { how: viaHelper ? "helper" : "entry", steps: [q.restart], detached: false };
+    const sudo = q.target.startsWith("system/") ? ["sudo", "-n"] : [];
+    if (typeof q.restart === "object") return { how: "bootstrap", steps: [[...sudo, "launchctl", "bootout", q.target], [...sudo, "launchctl", "bootstrap", domainOf(q), q.restart.bootstrap]], detached: false };
+    return { how: "kickstart", steps: [[...sudo, "launchctl", "kickstart", "-k", q.target]], detached: false };
+  };
+  /** The restart itself, argv arrays only (sudo -n in the system domain). Returns the reason when it failed. */
+  const restartJob = async (q: QueuedOwner): Promise<string | undefined> => {
+    const plan = await restartPlan(q);
+    if (plan.how === "none") return plan.why;
+    if (plan.how === "helper-missing") {
+      const kick = await env.exec(plan.steps[0]!);
       return kick.rc !== 0 ? `kickstart rc ${kick.rc}` : undefined;
     }
-    if (viaHelper && argv && h.detached?.includes(argv[3]!) && env.spawnDetached && o.detachedLog) {
+    if (plan.detached) {
       try {
-        await env.spawnDetached(argv, o.detachedLog);
+        await env.spawnDetached!(plan.steps[0]!, o.detachedLog!);
         return undefined;
       } catch {
         return "restart could not be started";
       }
     }
-    if (Array.isArray(q.restart)) {
-      const r = await env.exec(q.restart, { timeoutMs: q.restartTimeoutSec !== undefined ? q.restartTimeoutSec * 1000 : (o.restartTimeoutMs ?? 120_000), ...LOG_ONLY });
+    if (plan.how === "helper" || plan.how === "entry") {
+      const r = await env.exec(plan.steps[0]!, { timeoutMs: q.restartTimeoutSec !== undefined ? q.restartTimeoutSec * 1000 : (o.restartTimeoutMs ?? 120_000), ...LOG_ONLY });
       if (r.timedOut || r.truncated) {
         const alive = await stillRunningAfterTimeout(r, env.sleep);
         return alive !== undefined ? `${RUNNING}${alive}` : "restart timed out";
       }
       return r.rc !== 0 ? `restart rc ${r.rc}` : undefined;
     }
-    const sudo = q.target.startsWith("system/") ? ["sudo", "-n"] : [];
-    if (typeof q.restart === "object") {
-      const out = await env.exec([...sudo, "launchctl", "bootout", q.target]);
+    if (plan.how === "bootstrap") {
+      const out = await env.exec(plan.steps[0]!);
       if (out.rc !== 0) return `bootout rc ${out.rc}`;
-      const boot = await env.exec([...sudo, "launchctl", "bootstrap", domainOf(q), q.restart.bootstrap]);
+      const boot = await env.exec(plan.steps[1]!);
       return boot.rc !== 0 ? `bootstrap rc ${boot.rc}` : undefined;
     }
-    const kick = await env.exec([...sudo, "launchctl", "kickstart", "-k", q.target]);
+    const kick = await env.exec(plan.steps[0]!);
     return kick.rc !== 0 ? `kickstart rc ${kick.rc}` : undefined;
   };
   /**
@@ -850,7 +880,7 @@ export function ownerOps(env: OwnerWaiterEnv, o: OwnerWaiterOptions) {
     const r = await finish(q, await health(q, q.pid), (await print(q.target))?.path);
     return r.kind === "restarted" ? { ...r, line: `${shown(q.label)} restarted this run after the upgrade, healthy — not restarted again` } : r;
   };
-  return { job, markFailed, derive, restarted };
+  return { job, markFailed, derive, restarted, restartPlan };
 }
 
 async function workQueue(env: OwnerWaiterEnv, o: OwnerWaiterOptions): Promise<number> {

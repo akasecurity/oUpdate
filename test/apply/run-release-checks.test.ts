@@ -3276,3 +3276,101 @@ describe("a tailscale-shaped check that cannot decide, or has no sweep lock", ()
     expect(r.notices().some((n) => n.includes("(brew info failed)"))).toBe(true);
   });
 });
+
+describe("a dry run names the owner restart a live run would make (OUP-695)", () => {
+  const LABEL = "sh.brew.gadget";
+  const PLIST = `/Library/LaunchDaemons/${LABEL}.plist`;
+  const HELPER = "/usr/local/sbin/helper.test";
+  const OWNED = { releaseChecks: [{ ...CHECK, owners: [LABEL] }] };
+  const HEADER = "  dry-run: release check gadget: owner restart: as known before the upgrade, the release check would restart the owners below, each only if it has to; a live run may find more with its stale-keg scan, and its other steps may restart services too, one of these included";
+  const NONE = "  dry-run: release check gadget: owner restart: none known before the upgrade; a live run may find some with its stale-keg scan, and its other steps may restart services too";
+  const json = (a: string[]) => JSON.stringify(a);
+  /** The named owner is running (so the check is not held) and its plist exists; `files` says which other files exist. */
+  const dry = async (o: { cfg?: Parameters<typeof testConfig>[0]; files?: Record<string, string>; plist?: boolean; owned?: boolean; answer?: Rc["answer"]; script?: HostScript } = {}) => {
+    const r = await rcRun({
+      dryRun: true,
+      cfg: { ...(o.owned === false ? { releaseChecks: [CHECK] } : OWNED), ...o.cfg },
+      files: { ...(o.plist === false ? {} : { [PLIST]: "" }), ...o.files },
+      ...(o.script ? { script: o.script } : {}),
+      answer: (line, argv, opt) => {
+        const own = o.answer?.(line, argv, opt);
+        if (own) return own;
+        if (line === `launchctl print system/${LABEL}`) return { rc: 0, out: `\tstate = running\n\tpid = 77\n\tpath = ${PLIST}\n`, err: "" };
+        if (argv[0]!.endsWith("lsof") && argv.includes("-p")) return { rc: 0, out: `${LSOF_HEAD}gadget 77 u txt REG 1,4 1 2 /brew/Cellar/gadget/1.2.0/bin/gadget\n`, err: "" };
+        return undefined;
+      },
+    });
+    return { ...r, owner: r.res.log.filter((l) => l.startsWith("  dry-run: release check gadget: owner restart")) };
+  };
+  const nothingRun = (r: Awaited<ReturnType<typeof dry>>) => {
+    // A dry run only reads: no restart, no sudo, no launchctl call that changes anything, nothing started.
+    expect(r.flow).toEqual([]);
+    expect(r.calls.filter((c) => /^sudo\b|launchctl (kickstart|bootout|bootstrap)|helper\.test/.test(c))).toEqual([]);
+  };
+  test("a restartHelper that covers the package: the owner, its target, the helper's argv, and not detached", async () => {
+    // Fails on: the dry-run line (run-brew.ts) saying only "the owner restart".
+    const r = await dry({ cfg: { restartHelper: { path: HELPER, packages: ["gadget"] } }, files: { [HELPER]: "" } });
+    expect(r.owner).toEqual([HEADER, `  dry-run: release check gadget: owner restart ${LABEL} (system/${LABEL}): via the restart helper: ${json(["/usr/bin/sudo", "-n", HELPER, "gadget"])}; not detached`]);
+    nothingRun(r);
+  });
+  test("a helper listed as detached for the package says so", async () => {
+    const r = await dry({ cfg: { restartHelper: { path: HELPER, packages: ["gadget"], detached: ["gadget"] } }, files: { [HELPER]: "" } });
+    expect(r.owner).toEqual([HEADER, `  dry-run: release check gadget: owner restart ${LABEL} (system/${LABEL}): via the restart helper: ${json(["/usr/bin/sudo", "-n", HELPER, "gadget"])}; detached (started in the background, its output in /state.test/restart.log)`]);
+    nothingRun(r);
+  });
+  test("a restart helper whose file is missing: the line says the kickstart fallback runs, with its argv", async () => {
+    const r = await dry({ cfg: { restartHelper: { path: HELPER, packages: ["gadget"] } } });
+    expect(r.owner).toEqual([HEADER, `  dry-run: release check gadget: owner restart ${LABEL} (system/${LABEL}): the restart helper ${HELPER} is not there, so the fallback runs: ${json(["sudo", "-n", "launchctl", "kickstart", "-k", `system/${LABEL}`])}; not detached`]);
+    nothingRun(r);
+  });
+  test("an entry with its own restart: that argv, whatever the helper covers; its parts can be told apart and control characters are escaped", async () => {
+    const r = await dry({ cfg: { staleOwners: [{ match: LABEL, restart: ["/opt/svc.test/restart", "a b", "x\u001by", "c\u009bd", "e;f"] }], restartHelper: { path: HELPER, packages: ["gadget"] } }, files: { [HELPER]: "" } });
+    expect(r.owner).toEqual([HEADER, `  dry-run: release check gadget: owner restart ${LABEL} (system/${LABEL}): its staleOwners entry's own restart: ["/opt/svc.test/restart","a b","x\\u001by","c\\u009bd","e\\u003bf"]; not detached`]);
+    nothingRun(r);
+  });
+  test("no helper and no entry: the plain kickstart, as the live run's default", async () => {
+    const r = await dry();
+    expect(r.owner).toEqual([HEADER, `  dry-run: release check gadget: owner restart ${LABEL} (system/${LABEL}): ${json(["sudo", "-n", "launchctl", "kickstart", "-k", `system/${LABEL}`])}; not detached`]);
+    nothingRun(r);
+  });
+  test("a LaunchAgent owner: the user domain, no sudo", async () => {
+    const AGENT = "/home.test/Library/LaunchAgents/sh.brew.gadget.plist";
+    const r = await dry({ plist: false, files: { [AGENT]: "" }, answer: (line) => (line === `launchctl print gui/501/${LABEL}` ? { rc: 0, out: `\tstate = running\n\tpid = 77\n\tpath = ${AGENT}\n`, err: "" } : undefined) });
+    expect(r.owner).toEqual([HEADER, `  dry-run: release check gadget: owner restart ${LABEL} (gui/501/${LABEL}): ${json(["launchctl", "kickstart", "-k", `gui/501/${LABEL}`])}; not detached`]);
+    nothingRun(r);
+  });
+  test("no owner of the check and none matched, with or without the formula's own service plist: only 'none known', and nothing about the restart step", async () => {
+    // Fails on: describeOwnerRestarts retelling the restart step's rules, or claiming the check restarts no owner (a live run's stale-keg scan can add one).
+    const withPlist = await dry({ owned: false });
+    const without = await dry({ owned: false, plist: false });
+    const detachedMissing = await dry({ owned: false, cfg: { restartHelper: { path: HELPER, packages: ["gadget"], detached: ["gadget"] } } });
+    const command = await dry({ owned: false, cfg: { labelRestart: { [LABEL]: ["/opt/handoff.test/restart"] } } });
+    const agent = await dry({ owned: false, plist: false, files: { "/home.test/Library/LaunchAgents/sh.brew.gadget.plist": "" } });
+    for (const r of [withPlist, without, detachedMissing, command, agent]) {
+      expect(r.owner).toEqual([NONE]);
+      nothingRun(r);
+    }
+  });
+  test("an own service matched by a staleOwners entry is listed like any known owner, with no condition text", async () => {
+    const matched = await dry({ owned: false, cfg: { staleOwners: [{ match: LABEL, probe: ["/opt/svc.test/idle"] }] } });
+    expect(matched.owner).toEqual([HEADER, `  dry-run: release check gadget: owner restart ${LABEL} (system/${LABEL}): ${json(["sudo", "-n", "launchctl", "kickstart", "-k", `system/${LABEL}`])}; not detached`]);
+  });
+  test("a brew --cellar that times out is a 'not named' line, never an error: the formulas after it are still named and the run is ok", async () => {
+    // Fails on: the cellar read (run-brew.ts) going through the throwing x(): a timeout ended the brew section before any later formula was named.
+    const r = await dry({
+      script: { formulas: "gadget good-a", verbose: "example/tap/gadget (1.2.0) < 1.3.0\ngood-a (1.0) < 1.1", formulaTaps: { gadget: "example/tap", "good-a": "homebrew/core" } },
+      answer: (line) => (line === "brew --cellar gadget" ? Promise.resolve({ rc: 143, out: "", err: "", timedOut: true }) : undefined),
+    });
+    expect(r.owner).toEqual(["  dry-run: release check gadget: owner restart: not named (the cellar or the version in use could not be read)"]);
+    expect(r.res.log).toContain("dry-run: would upgrade good-a 1.0 -> 1.1");
+    expect(r.res.rc).toBe(0);
+    nothingRun(r);
+  });
+  test("the line the readers saw before is unchanged", async () => {
+    const r = await dry();
+    expect(r.res.log.some((l) => l.startsWith("  dry-run: release check gadget: would run ") && l.includes("the owner restart, the check [/opt/gate.test/check]"))).toBe(true);
+  });
+  // Not reachable from a dry run, so not tested here: describeOwnerRestarts' "not tried: no staleOwners entry matches it" (releaseOwnerOps uses keepUnmatched, and every job a dry run
+  // lists is a named or own-service owner, which derive keeps) and "cannot run: no restart argv" (only a command job, which the stale-keg scan makes after the upgrade). Both
+  // come from ownerOps' restartPlan and derive, which waiter.test.ts covers directly.
+});

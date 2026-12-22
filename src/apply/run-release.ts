@@ -4,7 +4,7 @@
 import { type Exec } from "./exec.ts";
 import { basename, dirname, join } from "node:path";
 import { kegHolders, lsofMaps, type Holder, type KegEnv } from "./kegs.ts";
-import { helperOption, matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, writeQueue, type OwnerWaiterEnv, type QueuedOwner } from "./owner-waiter.ts";
+import { helperOption, matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, shownArgv, shownLabel, writeQueue, type OwnerWaiterEnv, type QueuedOwner } from "./owner-waiter.ts";
 import { ownerPendingOf, adoptInstalled, asUser, brewView, installedAbove, kegDirFor, failOptLink, failUnauthorized, invalidateRecord, pendingText, resume, findCheck, holdFailed, loadPending, pendingPath, readHold, runHook, savePending, type PendingCheck } from "./release-checks.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { recordPath, recordText } from "./tailscale-sweep.ts";
@@ -613,16 +613,22 @@ export function ownerGate(cfg: { tailscaleBusyCheck?: string[] }, phase: "new" |
   return phase === "new" && cfg.tailscaleBusyCheck ? { busyGate: cfg.tailscaleBusyCheck } : {};
 }
 
-async function ownerJobs(rt: RunCtx, jobs: QueuedOwner[], phase: "new" | "restored", restartedNow: QueuedOwner[] = []): Promise<{ kind: "ok" | "busy" | "failed"; note: string; running?: number; argv?: string[] }> {
-  const { now, r, log, clock, waiterEnv, cfg, fs, exec } = rt;
-  if (!jobs.length && !restartedNow.length) return { kind: "ok", note: "" };
+/** The owner operations a release check's inline restarts use (the live restart and the dry run's description of it are built from the same one). */
+function releaseOwnerOps(rt: RunCtx, phase: "new" | "restored") {
+  const { clock, waiterEnv, cfg, fs, log } = rt;
   const env: OwnerWaiterEnv = {
     exec: waiterEnv.exec, readFile: fs.readFile, writeFile: fs.writeFile, remove: fs.remove, listDir: fs.listDir, isDir: fs.isDir,
     ...(fs.appendFile ? { appendFile: fs.appendFile } : {}),
     now: clock.now, sleep: clock.sleep, httpStatus: clock.httpStatus, takeLock: async () => true, releaseLock: async () => {}, exists: fs.exists, spawnDetached: fs.spawnDetached,
     log: (l) => log.push(`    owner: ${l}`),
   };
-  const ops = ownerOps(env, { dir: ownerDir(cfg.stateDir), lsof: cfg.lsof, staleOwners: cfg.staleOwners ?? [], keepUnmatched: true, ...(cfg.restartHelper ? { restartHelper: helperOption(cfg.restartHelper), detachedLog: join(cfg.stateDir, "restart.log") } : {}), ...ownerGate(cfg, phase) });
+  return ownerOps(env, { dir: ownerDir(cfg.stateDir), lsof: cfg.lsof, staleOwners: cfg.staleOwners ?? [], keepUnmatched: true, ...(cfg.restartHelper ? { restartHelper: helperOption(cfg.restartHelper), detachedLog: join(cfg.stateDir, "restart.log") } : {}), ...ownerGate(cfg, phase) });
+}
+
+async function ownerJobs(rt: RunCtx, jobs: QueuedOwner[], phase: "new" | "restored", restartedNow: QueuedOwner[] = []): Promise<{ kind: "ok" | "busy" | "failed"; note: string; running?: number; argv?: string[] }> {
+  const { now, r, log, cfg, fs, exec } = rt;
+  if (!jobs.length && !restartedNow.length) return { kind: "ok", note: "" };
+  const ops = releaseOwnerOps(rt, phase);
   let kind: "ok" | "busy" | "failed" = "ok";
   let running: number | undefined;
   let runningArgv: string[] | undefined;
@@ -830,6 +836,42 @@ async function kegPids(rt: RunCtx, rack: string, expect: string): Promise<Holder
   const { now, log, x, cfg, exec } = rt;
   const maps = await lsofMaps({ exec: x } as KegEnv, cfg.lsof, log, true);
   return maps === undefined ? undefined : kegHolders(maps, dirname(rack)).filter((h) => dirname(h.keg) === rack && h.keg !== expect);
+}
+
+/**
+ * What a dry run says of the owner restart a live run would make for `f` off `keg` (the version in use), read only. Only the owners known before the upgrade are named (requiredJobs: the
+ * formula's own service when a staleOwners entry matches it, and the check's named owners; the stale-keg scan runs after the upgrade, so its owners cannot be named here), each with the
+ * argv ownerOps' restartPlan gives, the same code restartJob runs. Tailscale's daemon, named by its service plist, is one of the owners listed. The header and the "none known" line are
+ * conditional on purpose: a live run may find more owners with its stale-keg scan, each owner is restarted only if the check has to, and the run's other steps may restart services too. Nothing is said of
+ * the run's own restart step (restartUpgraded): a second copy of its rules drifted. Nothing is run, no file is written.
+ * Not reachable from a dry run: "not tried" (releaseOwnerOps keeps unmatched owners, and every job listed here is named or the formula's own) and "cannot run" (only a command job,
+ * which the stale-keg scan makes after the upgrade); they stay for the day requiredJobs lists more.
+ */
+export async function describeOwnerRestarts(rt: RunCtx, f: string, keg: string): Promise<string[]> {
+  const jobs = await requiredJobs(rt, f, keg);
+  const pre = `  dry-run: release check ${f}: owner restart`;
+  if (!jobs.length) return [`${pre}: none known before the upgrade; a live run may find some with its stale-keg scan, and its other steps may restart services too`];
+  const ops = releaseOwnerOps(rt, "new");
+  const out: string[] = [`${pre}: as known before the upgrade, the release check would restart the owners below, each only if it has to; a live run may find more with its stale-keg scan, and its other steps may restart services too, one of these included`];
+  for (const q of jobs) {
+    const d = ops.derive(q);
+    const who = `${pre} ${shownLabel(q.label)} (${shownLabel(q.target)}):`;
+    if (!d) {
+      out.push(`${who} not tried: no staleOwners entry matches it`);
+      continue;
+    }
+    const p = await ops.restartPlan(d);
+    const argv = (i: number) => shownArgv(p.steps[i]!);
+    const how =
+      p.how === "none" ? `cannot run: ${p.why}`
+      : p.how === "helper" ? `via the restart helper: ${argv(0)}`
+      : p.how === "helper-missing" ? `the restart helper ${shownLabel(p.helper!)} is not there, so the fallback runs: ${argv(0)}`
+      : p.how === "entry" ? `its staleOwners entry's own restart: ${argv(0)}`
+      : p.how === "bootstrap" ? `${argv(0)}, then ${argv(1)}`
+      : argv(0);
+    out.push(`${who} ${how}${p.how === "none" ? "" : p.detached ? `; detached (started in the background, its output in ${shownLabel(p.log ?? "")})` : "; not detached"}`);
+  }
+  return out;
 }
 
 /**

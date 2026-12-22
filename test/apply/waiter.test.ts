@@ -865,6 +865,35 @@ describe("owner waiter", () => {
       expect(third.stdout.toString().trim()).toBe("took");
     }, 30_000); // three bun starts
   });
+  describe("restartPlan: how an owner is restarted, decided and nothing run (OUP-695)", () => {
+    const sys = () => item({ label: "sh.brew.svc", target: "system/sh.brew.svc" });
+    const plan = (q: QueuedOwner, extra: Record<string, unknown> = {}, exists?: (p: string) => Promise<boolean>) => {
+      const w = owEnv({});
+      const env = exists ? { ...w.env, exists, spawnDetached: async () => 1 } : w.env;
+      return ownerOps(env, { ...opts, ...extra } as never).restartPlan(q);
+    };
+    test("a user-domain job is a plain kickstart; a system one goes through sudo -n", async () => {
+      expect(await plan(item())).toEqual({ how: "kickstart", steps: [["launchctl", "kickstart", "-k", "gui/501/org.example.svc"]], detached: false });
+      expect((await plan(sys())).steps).toEqual([["sudo", "-n", "launchctl", "kickstart", "-k", "system/sh.brew.svc"]]);
+    });
+    test("the recorded bootstrap form is a bootout then a bootstrap, in order", async () => {
+      const p = await plan({ ...sys(), restart: { bootstrap: "/Library/LaunchDaemons/sh.brew.svc.plist" } });
+      expect(p.how).toBe("bootstrap");
+      expect(p.steps).toEqual([["sudo", "-n", "launchctl", "bootout", "system/sh.brew.svc"], ["sudo", "-n", "launchctl", "bootstrap", "system", "/Library/LaunchDaemons/sh.brew.svc.plist"]]);
+    });
+    test("an argv restart is the entry's; a command job without one cannot run", async () => {
+      expect(await plan({ ...sys(), restart: ["/opt/x/restart", "svc"] })).toEqual({ how: "entry", steps: [["/opt/x/restart", "svc"]], detached: false });
+      expect(await plan({ ...item(), command: "svc*" })).toMatchObject({ how: "none", steps: [], why: "no restart argv" });
+    });
+    test("the helper's argv is the helper's, detached when listed so; its file missing is the kickstart fallback", async () => {
+      const argv = ["/usr/bin/sudo", "-n", "/opt/h/helper", "svc"];
+      const h = { restartHelper: { path: "/opt/h/helper", packages: ["svc"], detached: ["svc"] }, detachedLog: "/state.test/restart.log" };
+      const present = await plan({ ...sys(), restart: argv }, h, async () => true);
+      expect(present).toEqual({ how: "helper", steps: [argv], detached: true, log: "/state.test/restart.log" });
+      const missing = await plan({ ...sys(), restart: argv }, h, async () => false);
+      expect(missing).toMatchObject({ how: "helper-missing", helper: "/opt/h/helper", detached: false, steps: [["sudo", "-n", "launchctl", "kickstart", "-k", "system/sh.brew.svc"]] });
+    });
+  });
   test("review 1: launchd replaced the process during the idle wait: the new pid is checked again before the kickstart", async () => {
     const t = "gui/501/org.example.svc";
     // Still on the deleted keg: idle is waited for again, on the new pid.

@@ -25,7 +25,7 @@ import { loadApprovedTaps, outdatedVersions, tapIn } from "./taps.ts";
 import { reviewedVersion, typeAReview, versionMismatch } from "./typea.ts";
 import type { TypeBRun } from "./typeb.ts";
 import { handoff } from "./waiter.ts";
-import { formulaPids, ownersNotRunning } from "./run-release.ts";
+import { describeOwnerRestarts, formulaPids, ownersNotRunning } from "./run-release.ts";
 import { planKey, type BrewState, type GkOps, type RunCtx, words, uniq, last, named, holdRunningBun, PKG_NAME, DECLARED_DEPS } from "./run-ctx.ts";
 
 /** A command the exec refused because oupdate is already stopping (143, not started): it never ran, so it answered nothing. */
@@ -453,6 +453,16 @@ export async function brewSection(rt: RunCtx) {
       if (dryRun) {
         const to = view?.candidate ?? "?";
         log.push(`  dry-run: release check ${f}: would run ${rc.before ? `before [${asUser(rc, rc.before).join(" ")}], ` : ""}the upgrade to ${to} keeping the previous keg ${view?.current ?? "?"}, the owner restart, the check [${asUser(rc, rc.command).join(" ")}] with GATE_VERSION=${to}${rc.after ? `, then after [${asUser(rc, rc.after).join(" ")}]` : ""}`);
+        // The owner restart named: each owner and the argv a live run would use (read only; run-release.ts).
+        // Soft: a read that times out is "not named", never a throw that would end the brew section before the later formulas and casks are named. (The other reads on this path,
+        // brewView above and requiredJobs' file checks, already do not throw or never run a command.)
+        // A built-in check whose opt link is not "ok" is held by a live run (upgradeFormula: "the version in use could not be read"): no restart is named for an upgrade that does not run.
+        const optHeld = rc.builtin && view?.optState !== "ok";
+        const cel = optHeld ? undefined : await x([cfg.brew, "--cellar", f], { soft: true });
+        const rackDir = cel && cel.rc === 0 && !cel.timedOut ? cel.out.trim() : "";
+        if (optHeld) log.push(`  dry-run: release check ${f}: owner restart: not named (the opt link does not give a version in use, so a live run holds this upgrade)`);
+        else if (view?.current && rackDir.startsWith("/")) log.push(...(await describeOwnerRestarts(rt, f, join(rackDir, view.current))));
+        else log.push(`  dry-run: release check ${f}: owner restart: not named (the cellar or the version in use could not be read)`);
       }
     }
     formulas = keep;

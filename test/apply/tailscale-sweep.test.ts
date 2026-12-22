@@ -487,6 +487,20 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     expect(r.text).not.toContain("tailscale sweep:");
     expect(r.text).toContain("dry-run: release check tailscale: would run");
   });
+  test("the dry run names the daemon a tailscale release check restarts (the vendor's daemon by its plist), and nothing runs", async () => {
+    // Fails on: the dry-run line saying only "the owner restart" for tailscale.
+    const r = await run({ host: "host-a", daemon: "none", files: { "/Library/LaunchDaemons/com.tailscale.tailscaled.plist": "" } });
+    const line = r.log.find((l) => l.startsWith("  dry-run: release check tailscale: owner restart com.tailscale"));
+    expect(line).toBe(`  dry-run: release check tailscale: owner restart com.tailscale.tailscaled (system/com.tailscale.tailscaled): ${JSON.stringify(["sudo", "-n", "launchctl", "kickstart", "-k", "system/com.tailscale.tailscaled"])}; not detached`);
+    expect(r.log).toContain("  dry-run: release check tailscale: owner restart: as known before the upgrade, the release check would restart the owners below, each only if it has to; a live run may find more with its stale-keg scan, and its other steps may restart services too, one of these included");
+    expect(r.calls).toEqual([]);
+  });
+  test("a built-in check whose opt link cannot be read names no restart: a live run holds the upgrade", async () => {
+    // Fails on: the dry-run line naming a restart for an upgrade a live run does not make (upgradeFormula holds it when the built-in check's opt link is not ok).
+    const r = await run({ host: "host-a", unreadOpt: true, daemon: "none", files: { "/Library/LaunchDaemons/com.tailscale.tailscaled.plist": "" } });
+    expect(r.log).toContain("  dry-run: release check tailscale: owner restart: not named (the opt link does not give a version in use, so a live run holds this upgrade)");
+    expect(r.log.some((l) => l.startsWith("  dry-run: release check tailscale: owner restart com.tailscale"))).toBe(false);
+  });
   test("a stale line (another version) does not authorize this host, and a failed line for another version does not stop it", async () => {
     const stale = await run({ host: "host-b", read: ["/x/read"], reader: "host-a 1.78.0\n" });
     expect(stale.text).toContain("holding tailscale (tailscale sweep: waiting for host-a)");
