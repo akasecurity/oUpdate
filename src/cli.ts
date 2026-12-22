@@ -24,6 +24,7 @@ import type { LockedFile } from "./lockfile/types.ts";
 import { parseHostCommand, hostMain, applyMain, ownerWaiterMain, readinessMain, sweepReadMain, pluginInventoryMain, skillsInventoryMain, cruftMain, outcomeMain, firewallGrantMain, osUpdateGrantMain } from "./host/cli.ts";
 import { launchdPlist } from "./host/launchd.ts";
 import { killLive, realExec } from "./apply/exec.ts";
+import { SIGHUP_IGNORED_AT_START, stopSignalsToHandle } from "./sighup.ts";
 import { realFs } from "./apply/fs.ts";
 import { spawnRunner } from "./host/probe.ts";
 import { checkClientKeys, readKeyFiles, renderKeys, failing } from "./clientkeys.ts";
@@ -581,7 +582,8 @@ const SIGNAL_RC = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 } as const;
 async function targetsCli(argv: string[]): Promise<number> {
   if (argv[0] === "parity") return parityMain(parseParityCommand(argv.slice(1)), { fs: realTargetFs, out: (l) => console.log(l) });
   const c = parseTargetsCommand(argv);
-  for (const [sig, code] of Object.entries(SIGNAL_RC)) process.on(sig, () => void killLive().finally(() => process.exit(code)));
+  // A SIGHUP that was ignored at the start (nohup) stays ignored: handling it would turn the ignore into a stop.
+  for (const sig of stopSignalsToHandle(Object.keys(SIGNAL_RC) as (keyof typeof SIGNAL_RC)[], SIGHUP_IGNORED_AT_START)) process.on(sig, () => void killLive().finally(() => process.exit(SIGNAL_RC[sig])));
   return targetsMain(c, {
     exec: realExec,
     fs: realTargetFs,
