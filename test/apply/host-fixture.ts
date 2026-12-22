@@ -72,7 +72,7 @@ export interface HostScript {
   /** Paths whose read throws (a directory where the file should be, no access). */
   failRead?: string[];
   /** The whole answer for a command line (exact): its rc and what it prints. */
-  answers?: Record<string, { rc: number; out: string; err?: string; truncated?: true }>;
+  answers?: Record<string, { rc: number; out: string; err?: string; truncated?: true; timedOut?: true }>;
   /** Successive lsof answers: stdout, or stdout with something on stderr (exit 0 either way). */
   lsof?: (string | { out: string; err: string })[];
   npmOutdated?: string;

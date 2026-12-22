@@ -7,6 +7,7 @@ import { join } from "node:path";
 import type { RuntimeRestart } from "./config.ts";
 import { LOG_ONLY, type Exec } from "./exec.ts";
 import type { ApplyFs } from "./fs.ts";
+import { saidLines, saidNote } from "./failure-tail.ts";
 
 export const pendingRestartDir = (stateDir: string) => join(stateDir, "pending-restarts");
 const recordPath = (stateDir: string, formula: string) => join(pendingRestartDir(stateDir), `${encodeURIComponent(formula)}.json`);
@@ -20,10 +21,10 @@ export interface RestartEnv {
 
 export type RestartOutcome =
   | { state: "done" }
-  /** The guard exited non-zero (or could not run): nothing was restarted. */
-  | { state: "busy" }
-  /** A restart exited non-zero or timed out: the services after it did not run. */
-  | { state: "failed"; service: string };
+  /** The guard exited non-zero (or could not run): nothing was restarted. `said` is the last line it printed (cleaned, cut), when it printed any: it decides nothing. */
+  | { state: "busy"; said?: string }
+  /** A restart exited non-zero or timed out: the services after it did not run. `said` as for busy. */
+  | { state: "failed"; service: string; said?: string };
 /** `runs` is the pending run count the record now holds (after a busy or failed outcome). */
 export type RestartResult = RestartOutcome & { runs?: number };
 
@@ -99,16 +100,22 @@ export async function runRestarts(env: RestartEnv, restart: RuntimeRestart, form
     const g = await exec(restart.guard, { timeoutMs: DEFAULT_TIMEOUT_SEC * 1000, soft: true, ...LOG_ONLY });
     if (g.rc !== 0 || g.timedOut) {
       log.push(`  ${formula}: restart guard says busy (${g.timedOut ? "timed out" : `exit ${g.rc}`}) — restarts pending`);
+      // What the guard printed is the host's own word on why (also a start error, or "oupdate is stopping: not started" when the run is stopping): the last lines under the line above, and the last one in the outcome (a note and a notice carry it).
+      log.push(...saidLines(g).map((l) => `    guard said: ${l}`));
+      const said = saidNote(g);
       await pend("guard busy");
-      return { state: "busy", runs };
+      return { state: "busy", ...(said ? { said } : {}), runs };
     }
   }
   for (const s of [...restart.services].sort((a, b) => a.order - b.order)) {
     const r = await exec(s.command, { timeoutMs: (s.timeoutSec ?? DEFAULT_TIMEOUT_SEC) * 1000, soft: true, ...LOG_ONLY });
     if (r.rc !== 0 || r.timedOut) {
       log.push(`  FAILED: restart of ${s.name} for ${formula} ${r.timedOut ? "timed out" : `exited ${r.rc}`} — restarts pending, old keg kept`);
+      log.push(...saidLines(r).map((l) => `    ${s.name} said: ${l}`));
+      // Likewise a service's: its output, or the start error / "oupdate is stopping: not started" in `said`.
+      const said = saidNote(r);
       await pend(`restart failed: ${s.name}`);
-      return { state: "failed", service: s.name, runs };
+      return { state: "failed", service: s.name, ...(said ? { said } : {}), runs };
     }
     log.push(`  restarted ${s.name} (order ${s.order})`);
   }

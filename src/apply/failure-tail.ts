@@ -57,3 +57,21 @@ export function failureTail(text: string): string[] {
     .filter(Boolean)
     .slice(-TAIL_LINES);
 }
+
+/** Free text of a command as one piece of a note: the digest splits a note at ", " and "; ", and an unclosed bracket would join the next note to it. */
+export const oneNote = (t: string) => t.split(/\s*[;,]\s*/).map((x) => x.replace(/[()]/g, "").trim()).filter(Boolean).join(" / ");
+
+/** The most characters of what a step said that a note carries. */
+export const SAID_MAX = 160;
+
+/** What a command printed, for a log: its last lines through failureTail (stderr when it has words left after cleaning, else stdout). */
+export const saidLines = (r: { out: string; err: string }): string[] => {
+  const e = failureTail(r.err);
+  return e.length ? e : failureTail(r.out);
+};
+
+/** What a command said as one piece of a note: the last line of saidLines that still has text after oneNote, cut by code point. "" when it printed nothing. */
+export const saidNote = (r: { out: string; err: string }): string => {
+  const t = saidLines(r).map(oneNote).filter(Boolean).at(-1) ?? "";
+  return [...t].slice(0, SAID_MAX).join("");
+};

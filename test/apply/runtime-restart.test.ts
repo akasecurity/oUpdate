@@ -5,6 +5,7 @@ import type { Exec } from "../../src/apply/exec.ts";
 import { pendingRestartDir, pendingRestarts, runRestarts } from "../../src/apply/runtime-restart.ts";
 import { applyHost, fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
+import { renderDigest } from "../../src/host/digest.ts";
 
 const BIN = "/brew/Cellar/bun/1.2.0/bin/bun";
 const RESTART = "/usr/local/bin/example-restart";
@@ -231,5 +232,151 @@ describe("runRestarts", () => {
     expect(o).toEqual({ state: "failed", service: "example-service", runs: 1 });
     expect(await pendingRestarts({ fs: t.fs, stateDir: "/s.test" })).toEqual(["bun"]);
     expect(pendingRestartDir("/s.test")).toBe("/s.test/pending-restarts");
+  });
+});
+
+// OUP-719: what a restart step prints reaches the log, the run note, the digest and the notices; it decides nothing.
+describe("what a restart step says", () => {
+  const SERVICE = `${RESTART} example-service`;
+  const rec = (runs: number) => JSON.stringify({ formula: "bun", reason: "guard busy", runs });
+  const NOTICE = "send-notice";
+  const digestOf = (r: { summary: string[] }) => renderDigest({ host: "studio", date: "2026-11-03", log: `=== studio summary ===\n${r.summary.filter((l) => !l.startsWith("===")).join("\n")}\n` });
+  const waiting = (r: { summary: string[] }) => digestOf(r).split("## Waiting on you")[1] ?? "";
+  const notices = (r: { calls: string[] }) => r.calls.filter((c) => c.startsWith(NOTICE));
+  const WORDS = "the host may be out of routing: run the network repair by hand";
+
+  // Fails on: saidLines/saidNote in runRestarts (the failed branch), settleRestart's note words, brewFailed's second argument, b.failed keeping the bare name.
+  test("a failed service with words on stderr: the log, the note, the digest and the notice say them; b.failed and the record are as before", async () => {
+    const r = await run({ restart: R, notify: [NOTICE], script: { answers: { [SERVICE]: { rc: 3, out: "stdout noise", err: `warn one\n${WORDS}\n` } } } });
+    expect(r.text).toContain("  FAILED: restart of example-service for bun exited 3 — restarts pending, old keg kept");
+    expect(r.text).toContain(`    example-service said: warn one`);
+    expect(r.text).toContain(`    example-service said: ${WORDS}`);
+    expect(r.text).not.toContain("stdout noise");
+    expect(r.brew).toContain(`RESTART PENDING: bun (restart of example-service failed: ${WORDS})`);
+    // The failed name is the bare one, in the summary and in the log line; the words are only in the notice.
+    expect(r.brew).toMatch(/FAILED: restart:example-service(;| |$)/);
+    expect(r.brew).not.toContain("FAILED: restart:example-service:");
+    expect(r.text).toContain("  restart:example-service: FAILED — continuing");
+    expect(notices(r).find((c) => c.includes("restart:example-service"))).toContain(`brew FAILED: restart:example-service: ${WORDS}; log: /log.test/h.log`);
+    // The words decide nothing: the record is what it was.
+    expect(JSON.parse(r.files.get(RECORD)!)).toEqual({ formula: "bun", reason: "restart failed: example-service", runs: 1 });
+    expect(waiting(r)).toContain(`bun: upgraded, restart pending (restart of example-service failed: ${WORDS}); retried at the start of the next run`);
+  });
+
+  // Fails on: the stderr-else-stdout choice of saidLines.
+  test("words on stdout only are used when stderr has none", async () => {
+    const r = await run({ restart: R, script: { answers: { [SERVICE]: { rc: 1, out: `starting\n${WORDS}\n`, err: "  \n" } } } });
+    expect(r.text).toContain(`    example-service said: ${WORDS}`);
+    expect(r.brew).toContain(`(restart of example-service failed: ${WORDS})`);
+  });
+
+  // Fails on: the timedOut branch not reading the partial output of the step.
+  test("a timeout with partial output says the last line it got", async () => {
+    const r = await run({ restart: R, script: { answers: { [SERVICE]: { rc: 143, out: "stopping the daemon\nwaiting for the socket to close", err: "", timedOut: true } } } });
+    expect(r.text).toContain("restart of example-service for bun timed out");
+    expect(r.text).toContain("    example-service said: waiting for the socket to close");
+    expect(r.brew).toContain("(restart of example-service failed: waiting for the socket to close)");
+  });
+
+  // Fails on: the busy branch of runRestarts (log lines and `said`), settleRestart's busy words.
+  test("a busy guard with words: the log lines, the note and the digest say them; no notice, no failure", async () => {
+    const r = await run({ restart: R, notify: [NOTICE], script: { answers: { [GUARD]: { rc: 1, out: "", err: "a job is running: wait for the nightly sync\n" } } } });
+    expect(r.text).toContain("restart guard says busy (exit 1) — restarts pending");
+    expect(r.text).toContain("    guard said: a job is running: wait for the nightly sync");
+    expect(r.brew).toContain("RESTART PENDING: bun (guard says busy: a job is running: wait for the nightly sync)");
+    expect(r.brew).not.toContain("FAILED");
+    expect(notices(r).some((c) => c.includes("FAILED"))).toBe(false);
+    expect(waiting(r)).toContain("bun: upgraded, restart pending (guard says busy: a job is running: wait for the nightly sync); retried");
+    expect(JSON.parse(r.files.get(RECORD)!)).toEqual({ formula: "bun", reason: "guard busy", runs: 1 });
+  });
+
+  // Fails on: a said line added when a step prints nothing (every text must stay as it was).
+  test("a step that prints nothing adds nothing", async () => {
+    const busy = await run({ restart: R, notify: [NOTICE], script: { rc: { [GUARD]: 1 } } });
+    expect(busy.text).not.toContain(" said:");
+    expect(busy.brew).toContain("RESTART PENDING: bun (guard says busy)");
+    expect(busy.brew).not.toContain("guard says busy:");
+    const failed = await run({ restart: R, notify: [NOTICE], script: { rc: { [SERVICE]: 3 } } });
+    expect(failed.text).not.toContain(" said:");
+    expect(failed.brew).toContain("RESTART PENDING: bun (restart of example-service failed)");
+    expect(notices(failed).find((c) => c.includes("restart:example-service"))).toContain("brew FAILED: restart:example-service; log: /log.test/h.log");
+  });
+
+  // Fails on: oneNote/failureTail on the said line (a token, a carriage-return frame, U+2028, "; ", ", " or a bracket reached a note and broke the digest), and the 160 cut.
+  test("a dirty line is cleaned once: no token, no control character, no ';' or ', ' in the note, brackets balanced, cut to 160", async () => {
+    const token = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9";
+    const err = `start\nframe one\r frame two ${token}; a, b (c [d]\u2028x end\n`;
+    const r = await run({ restart: R, notify: [NOTICE], script: { answers: { [SERVICE]: { rc: 3, out: "", err } } } });
+    const everything = [r.text, ...r.summary, ...r.calls, ...[...r.files.values()].map(String), digestOf(r)].join("\n");
+    expect(everything).not.toContain(token);
+    expect(everything).not.toContain("\r");
+    expect(everything).not.toContain("\u2028");
+    const said = "frame two … / a / b c [d] x end";
+    expect(r.brew).toContain(`(restart of example-service failed: ${said})`);
+    expect(notices(r).find((c) => c.includes("restart:example-service"))).toContain(`brew FAILED: restart:example-service: ${said}; log:`);
+    expect(waiting(r)).toContain(`restart pending (restart of example-service failed: ${said})`);
+    expect(waiting(r)).not.toContain("unrecognized");
+    const long = await run({ restart: R, script: { answers: { [SERVICE]: { rc: 3, out: "", err: `${"y".repeat(400)}\n` } } } });
+    expect(long.brew).toContain(`failed: ${"y".repeat(160)})`);
+  });
+
+  // Fails on: cutting by UTF-16 unit in saidNote (an emoji at the cut is halved to a lone surrogate).
+  test("the 160 cut is by character: an emoji at the cut is whole or gone, never half", async () => {
+    const err = `${"a".repeat(159)}\u{1F600}\u{1F600}\n`;
+    const r = await run({ restart: R, script: { answers: { [SERVICE]: { rc: 3, out: "", err } } } });
+    const note = r.brew.split("(restart of example-service failed: ")[1]!.split(")")[0]!;
+    expect(note).toBe(`${"a".repeat(159)}\u{1F600}`);
+    expect(note.isWellFormed()).toBe(true);
+  });
+
+  // Fails on: saidLines choosing stderr by trim() alone (stderr of only control or escape characters hides stdout).
+  test("stderr that cleans to nothing falls back to stdout", async () => {
+    const r = await run({ restart: R, script: { answers: { [SERVICE]: { rc: 3, out: `${WORDS}\n`, err: "\u001b[2K\u0007\n" } } } });
+    expect(r.text).toContain(`    example-service said: ${WORDS}`);
+    expect(r.brew).toContain(`(restart of example-service failed: ${WORDS})`);
+  });
+
+  // Fails on: saidNote taking the last line as it is (a last line of ")" or ";" is empty after oneNote and loses the words).
+  test("a last line that is only punctuation does not hide the line before it", async () => {
+    const r = await run({ restart: R, script: { answers: { [GUARD]: { rc: 1, out: "", err: `${WORDS}\n)\n;\n` } } } });
+    expect(r.brew).toContain(`(guard says busy: ${WORDS})`);
+  });
+
+  // Fails on: a guard's timeout with partial output not saying the last line it got.
+  test("a guard that times out with partial output says the last line it got", async () => {
+    const r = await run({ restart: R, script: { answers: { [GUARD]: { rc: 143, out: "checking jobs\nwaiting for the sync", err: "", timedOut: true } } } });
+    expect(r.text).toContain("restart guard says busy (timed out)");
+    expect(r.text).toContain("    guard said: waiting for the sync");
+    expect(r.brew).toContain("(guard says busy: waiting for the sync)");
+  });
+
+  // Fails on: a start error of a command (it prints nothing itself) not reaching the note.
+  test("a command that cannot start: its start error is the words", async () => {
+    const err = "ENOENT: no such file or directory, posix_spawn '/usr/local/bin/example-restart'";
+    const r = await run({ restart: R, script: { answers: { [SERVICE]: { rc: 127, out: "", err } } } });
+    expect(r.text).toContain(`    example-service said: ${err}`);
+    expect(r.brew).toContain("(restart of example-service failed: ENOENT: no such file or directory / posix_spawn '/usr/local/bin/example-restart')");
+  });
+
+  // Fails on: the digest or the summary join dropping a note when two carry words.
+  test("two notes in one summary both keep their words", async () => {
+    const r = await run({ restart: R, outdated: true, script: { files: { [RECORD]: '{"formula":"bun"}' }, answers: { [GUARD]: { rc: 1, out: "", err: "a, b; c (d)\n" } } } });
+    expect(r.brew.split("RESTART PENDING: ")[1]).toContain("bun (guard says busy: a / b / c d), bun (guard says busy: a / b / c d)");
+    const w = waiting(r);
+    expect(w.split("guard says busy: a / b / c d").length - 1).toBe(2);
+    expect(w).not.toContain("unrecognized");
+  });
+
+  // Fails on: restart-stuck's notice not carrying the words (a guard that is never idle shows nothing else).
+  test("the third busy run in a row: the stuck notice says why; the second run has no failure", async () => {
+    const answers = { [GUARD]: { rc: 1, out: "", err: "the nightly sync is still running\n" } };
+    const third = await run({ restart: R, outdated: false, notify: [NOTICE], script: { files: { [RECORD]: rec(2) }, answers } });
+    expect(notices(third).find((c) => c.includes("restart-stuck:bun"))).toContain("brew FAILED: restart-stuck:bun: the nightly sync is still running; log: /log.test/h.log");
+    expect(third.brew).toContain("FAILED: restart-stuck:bun");
+    expect(third.brew).not.toContain("FAILED: restart-stuck:bun:");
+    expect(JSON.parse(third.files.get(RECORD)!).runs).toBe(3);
+    const second = await run({ restart: R, outdated: false, notify: [NOTICE], script: { files: { [RECORD]: rec(1) }, answers } });
+    expect(second.brew).not.toContain("FAILED");
+    expect(second.brew).toContain("RESTART PENDING: bun (guard says busy: the nightly sync is still running)");
   });
 });
