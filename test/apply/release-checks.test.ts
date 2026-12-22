@@ -349,6 +349,23 @@ describe("a failed root-copy release whose restored copy cannot be read (OUP-701
   });
 });
 
+describe("the failure notice of a restored root copy that cannot be read says what to do only as far as the reads go (OUP-701)", () => {
+  // Fails on: the versionUnread branch of the notice in release-checks.ts (a restore named for a version that was only not read) and the "no daemon answers" clause for any other wait.
+  const noticeFor = async (rs: { note: string; versionUnread?: true }) => {
+    const h = env({ check: { "1.2.0": [0] }, dirs: ["/brew/Cellar/gadget/1.2.0"], linked: "1.2.0", kegs: ["1.2.0"] });
+    const rec = { ...P, ownerRestarted: true, verdict: "fail" as const, after: "skip" as const, trusted: true, rolledBack: true, rootCopy: { label: "org.example.rootd", program: "/opt/x/ts", startedAt: "2026-10-26T04:00:00Z" } };
+    await resume(h.e, CHECK, rec, { save: async () => {}, restartOwner: async () => ({ kind: "busy" as const, ...rs }), scan: async () => [], stopping: () => false });
+    return h.notices[0] ?? "";
+  };
+  test("an unread version: read it again, no restore; a job not running: the restore only if the daemon is confirmed off the old version or does not answer", async () => {
+    const unread = await noticeFor({ note: "the daemon's version could not be read", versionUnread: true });
+    expect(unread).toContain("read the daemon's version again (tailscale status)");
+    expect(unread).not.toContain("restore");
+    const down = await noticeFor({ note: "the root copy job is not running" });
+    expect(down).toContain("restore only if the daemon is confirmed not on 1.2.0 or if no daemon answers at all");
+  });
+});
+
 describe("the restored check waits for its owner (OUP-701)", () => {
   // Fails on: the `failed` term of the restored-phase wait for a record with rootCopy (the failed release waited quietly: no flag).
   const gateBusy = async (rootCopy: boolean) => {

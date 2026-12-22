@@ -871,7 +871,7 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
           expect(notices(r)).toBe(0);
         }
       });
-      test("a job that runs another program names it and ends as root restore needed, with the version that was read", async () => {
+      test("a job that runs another program is named: with the daemon on the old version it says check the job, on another version it ends as root restore needed", async () => {
         // Fails on: the "other" branch of rootStepForRestored (waiting instead of failing, or not naming the program).
         const r = await later(await first(), afterRollback({ rc: 0, out: "\tstate = running\n\tprogram = /elsewhere/ts-copy\n" }, "1.78.0-tabc"));
         // The daemon is on the old version but not from the root copy: said so (not "the daemon is not on 1.78.0"), the job named.
@@ -1008,6 +1008,10 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         expect(gone.text).toContain("pending — would keep waiting and restart nothing: apply.tailscaleRootCopy is no longer set");
         expect(gone.text).not.toContain("would restart its owner");
         expect(gone.text).not.toContain("put the keg back");
+        // A record with a verdict that is already rolled back (or a PASS): the daemon is read and the check ends, or waits if it cannot be read; the keg is not put back again.
+        const rolled = await run({ host: "host-a", dry: true, daemon: "none", startUpgraded: true, formulas: "", lsof: lsofNone, files: { ...files, [PEND]: JSON.stringify({ ...record, rootCopy: mark, verdict: "fail", rolledBack: true }) }, rootAnswer: hostOf("1.78.0-tabc") });
+        expect(rolled.text).toContain("would read the daemon and end the check, or wait if it cannot be read, and restart nothing: apply.tailscaleRootCopy is no longer set");
+        expect(rolled.text).not.toContain("put the keg back");
         // A saved FAIL not rolled back yet: a live run puts the keg back first (restarting nothing), and the dry run says so.
         const failed = await run({ host: "host-a", dry: true, daemon: "none", startUpgraded: true, formulas: "", lsof: lsofNone, files: { ...files, [PEND]: JSON.stringify({ ...record, rootCopy: mark, verdict: "fail" }) }, rootAnswer: hostOf("1.78.0-tabc") });
         expect(failed.text).toContain("would put the keg back (the saved FAIL), then read the daemon and end the check, or wait if it cannot be read, and restart nothing: apply.tailscaleRootCopy is no longer set");

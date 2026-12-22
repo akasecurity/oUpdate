@@ -39,6 +39,7 @@ import { join, resolve } from "node:path";
 import type { ReleaseCheck } from "./config.ts";
 import { LOG_ONLY, type Exec } from "./exec.ts";
 import type { QueuedOwner } from "./owner-waiter.ts";
+import { restoredLine } from "./tailscale-root-copy.ts";
 import { recordDir, recordPath, recordText, type SweepRecord } from "./tailscale-sweep.ts";
 
 export interface PendingCheck {
@@ -827,6 +828,8 @@ export type OwnerResult = {
   rootRestore?: true;
   /** The root-copy flow after a rollback: launchctl could not be read (a wait; no failure notice for that alone). */
   jobUnread?: true;
+  /** The root-copy flow after a rollback: the daemon's version could not be read (the job runs the copy): the notice says to read it again and names no restore. */
+  versionUnread?: true;
 };
 
 /** The processes mapping a keg of the formula: by pid, with the keg directory each maps. */
@@ -1045,7 +1048,7 @@ export async function resume(
     if (rs.rootRestore) {
       // A root-copy host: the keg is back on `from`, the daemon is not. Never a PASS for the restored version; the copy is the root step's to restore.
       await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, keg rolled back to ${p.from}, ${rs.note}</b>\n${p.to} held. ${p.from} not checked, after not run.\n${scores}\nLog: ${log}`);
-      return end({ note: `${f} ${p.to} FAIL, keg rolled back to ${p.from} (held), ${rs.note}`, failed });
+      return end({ note: restoredLine(f, p, rs), failed });
     }
     await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, rolled back to ${p.from}, owner restart failed</b>\n${rs.note}\n${p.to} held. ${p.from} not checked, after not run.\n${scores}\nLog: ${log}`);
     return end({ note: `${f} ${p.to} FAIL, rolled back to ${p.from} (held), owner restart failed: ${rs.note}`, failed });
@@ -1060,13 +1063,13 @@ export async function resume(
       // The release failed here and its keg is back, but the root copy cannot be read as restored: the wait has no limit, and it is never quiet: the FAIL note and the flag every run (failed),
       // the failure notice once (saved on the record).
       if (!p.restoredNotice && !rs.jobUnread) {
-        await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, keg rolled back to ${p.from}, ${rs.note}</b>\n${p.to} held. ${p.from} is not checked until the root copy can be read: ${rs.note}. The check waits and asks again every run: check the job and the daemon first, run the root step's restore only if the daemon is confirmed not on ${p.from} or if no daemon answers at all, or remove the pending record (docs/tailscale-upgrades.md).\n${scores}\nLog: ${log}`);
+        await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, keg rolled back to ${p.from}, ${rs.note}</b>\n${p.to} held. ${p.from} is not checked until the root copy can be read: ${rs.note}. The check waits and asks again every run: ${rs.versionUnread ? "read the daemon's version again (tailscale status), or remove the pending record" : `check the job and the daemon first, run the root step's restore only if the daemon is confirmed not on ${p.from} or if no daemon answers at all, or remove the pending record`} (docs/tailscale-upgrades.md).\n${scores}\nLog: ${log}`);
         // A notice made while oupdate is stopping was never sent: not marked as sent.
         if (o.stopping()) return { stopped: true };
         p.restoredNotice = true;
         await o.save();
       }
-      return { wait: true, failed, waitWhy: rs.note, note: `${f} ${p.to} FAIL, keg rolled back to ${p.from} (held), ${rs.note}, waiting for it` };
+      return { wait: true, failed, waitWhy: rs.note, note: restoredLine(f, p, rs) };
     }
     if (rs.kind !== "ok") return restoredFailed(rs);
     restartedRestored = true;

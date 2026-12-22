@@ -9,7 +9,7 @@ import { ownerPendingOf, rollback, adoptInstalled, asUser, brewView, installedAb
 import { restartUpgraded } from "./restarts.ts";
 import { TAILSCALE_LABELS, plistTarget, tailscaleLabelsOr } from "./restart-gate.ts";
 import { baseVersion, recordPath, recordText, sameVersion } from "./tailscale-sweep.ts";
-import { leavesQueuedTailscaleAlone, openCheckText, queuedLeftAloneText, readDaemon, rootCopyMarkOf, rootStepForNew, rootStepForRestored, supersededNow, type RootCopyEnv } from "./tailscale-root-copy.ts";
+import { waitingLine, leavesQueuedTailscaleAlone, openCheckText, queuedLeftAloneText, readDaemon, rootCopyMarkOf, rootStepForNew, rootStepForRestored, supersededNow, type RootCopyEnv } from "./tailscale-root-copy.ts";
 import { TAILSCALE } from "./tailscale-verify.ts";
 import { seedWithheld } from "./helper-seeds.ts";
 import { type RunCtx, last, helperStartTime, liveRestartPid, named, noteHelper, ownerArgvKey, ownerArgvs, waiterHolders } from "./run-ctx.ts";
@@ -46,8 +46,8 @@ export async function releaseChecksSection(rt: RunCtx) {
     if (dryRun) {
       // (A damaged mark with the setting on is set aside at load as an old record, so only the gone setting reaches here.)
       if (p.rootCopy !== undefined && !cfg.tailscaleRootCopy) {
-        // A record with a saved FAIL that is not rolled back yet: a live run puts the keg back first (restarting nothing), then waits.
-        log.push(`  dry-run: release check ${f} ${p.to ?? "?"} pending — would ${p.verdict === "fail" && !p.rolledBack ? "put the keg back (the saved FAIL), then read the daemon and end the check, or wait if it cannot be read, and restart nothing" : "keep waiting and restart nothing"}: apply.tailscaleRootCopy is no longer set`);
+        // A record with a verdict (a saved FAIL not rolled back yet, one rolled back, a PASS): a live run reads the daemon and ends the check, or waits if it cannot be read; a FAIL not rolled back yet puts the keg back first. Nothing is restarted.
+        log.push(`  dry-run: release check ${f} ${p.to ?? "?"} pending — would ${p.verdict !== undefined ? `${p.verdict === "fail" && !p.rolledBack ? "put the keg back (the saved FAIL), then " : ""}read the daemon and end the check, or wait if it cannot be read, and restart nothing` : "keep waiting and restart nothing"}: apply.tailscaleRootCopy is no longer set`);
         continue;
       }
       if (rootCopyMarkOf(p)) {
@@ -355,7 +355,7 @@ export async function releaseChecksSection(rt: RunCtx) {
           // The root-copy flow waits for the root step with no time limit and no count: it is a person's step, and each run reads the daemon again.
           keep = true;
           log.push(`  release check ${f}: ${note} — the check waits, no time limit (docs/tailscale-upgrades.md)`);
-          if (!saidAlready) b.rcNotes.push(`${f}: ${note}`);
+          if (!saidAlready) b.rcNotes.push(waitingLine(f, note));
           return;
         }
         p.unresolvedWaits = (p.unresolvedWaits ?? 0) + 1;
