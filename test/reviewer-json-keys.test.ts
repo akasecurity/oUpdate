@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { hasDuplicateKey } from "../src/adapters/reviewer/json-keys.ts";
+import { lapTimer } from "./machine-speed.ts";
 
 describe("hasDuplicateKey", () => {
   test("a key twice in one object, at any depth, decoded", () => {
@@ -12,9 +13,9 @@ describe("hasDuplicateKey", () => {
   });
   test("linear on a large answer", () => {
     const big = JSON.stringify({ choices: [{ message: { content: "x".repeat(2_000_000) } }], keys: Object.fromEntries(Array.from({ length: 100_000 }, (_, i) => [`k${i}`, i])) });
-    const t0 = performance.now();
+    const lap = lapTimer();
     expect(hasDuplicateKey(big)).toBe(false);
-    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(lap()).toBeLessThan(1000);
   });
   // A scan that went quadratic (a rescan per key or per level) would take about 64x the time on 8x the input. The best of
   // three runs, after a warm-up, keeps timer noise out; 40x leaves room for a slow host.
@@ -23,9 +24,9 @@ describe("hasDuplicateKey", () => {
       hasDuplicateKey(t);
       let m = Infinity;
       for (let r = 0; r < 3; r++) {
-        const t0 = performance.now();
+        const lap = lapTimer();
         expect(hasDuplicateKey(t)).toBe(false);
-        m = Math.min(m, performance.now() - t0);
+        m = Math.min(m, lap());
       }
       return Math.max(m, 0.5);
     };

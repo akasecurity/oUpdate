@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { reviewUpdate, chunkDiff } from "../src/review.ts";
 import type { FileMap } from "../src/prepass.ts";
+import { lapTimer } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -150,9 +151,9 @@ describe("everything else is shown in full", () => {
   test("round-3: a 200 KB hostile quoted line finishes in well under a second", () => {
     const line = "// '" + "\\'".repeat(100_000);
     expect(line.length).toBeGreaterThanOrEqual(200_000);
-    const t0 = performance.now();
+    const lap = lapTimer();
     const text = full(files({ "package.json": pj({}) }), files({ "package.json": pj({}), "hostile.js": line, "a.js.map": mapOf("AAAA", { names: ["marker_name"] }) }));
-    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(lap()).toBeLessThan(1000);
     expect(text).not.toContain("marker_name");
   });
 

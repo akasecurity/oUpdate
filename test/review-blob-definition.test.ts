@@ -5,7 +5,7 @@ import { LayerStore, LIMITS } from "../src/oci-fs.ts";
 import type { FileMap } from "../src/prepass.ts";
 import type { ImageEvidence } from "../src/targets/broker/answer.ts";
 import { specLayers, withTmp } from "./oci-helpers.ts";
-import { ROW_TIMEOUT_MS, lapTimer } from "./machine-speed.ts";
+import { HANG_GUARD_MS, ROW_TIMEOUT_MS, lapTimer } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const map = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -339,7 +339,7 @@ describe("selection by a shell variable, no lexer left, no hang", () => {
     expect(ratio(run("a".repeat(MB)), run(shortTokens))).toBeLessThan(10); // one long identifier
     expect(ratio(run(Array.from({ length: 400_000 }, (_, i) => `v${i}`).join("+")), run(shortTokens))).toBeLessThan(10); // many distinct names
     expect(ratio(run("D;".repeat(100_000)), run("x;".repeat(100_000)))).toBeLessThan(10); // one selected name, many times
-  }, SLOW);
+  }, HANG_GUARD_MS);
 });
 
 describe("a changed sourcesContent entry of a padded map", () => {

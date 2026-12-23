@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { corpusPair } from "../acceptance/synthetic/corpus.ts";
 import { dependencySignals, isNpmManifest, lookalikeOf, oneEditApart, stripHashComments } from "../src/dependency-signals.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { lapTimer } from "./machine-speed.ts";
 
 const enc = new TextEncoder();
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc.encode(v)]));
@@ -264,10 +265,10 @@ describe("a new npm dependency with a lower bound of major 90 to 999 raises one 
     expect(s[0]!.detail).toContain("4995 more");
   });
   test("a version string of 1 MB of spaces is cut and read in linear time", () => {
-    const t = performance.now();
+    const lap = lapTimer();
     expect(hit("1" + " ".repeat(1_000_000) + "2")).toBe(false);
     expect(hit("^99.0.0" + " ".repeat(1_000_000))).toBe(true);
-    expect(performance.now() - t).toBeLessThan(500);
+    expect(lap()).toBeLessThan(500);
   });
   test("PyPI is not read (guard: passes on main too)", () => {
     const f = (t: string) => new Map([["requirements.txt", new TextEncoder().encode(t)]]);

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { renderDigest } from "../src/host/digest.ts";
+import { lapTimer } from "./machine-speed.ts";
 import { summaryLines } from "../src/apply/run-steps.ts";
 import { staleItem, type Category } from "../src/apply/kegs.ts";
 import { HELD_STATE_WORDS, type HeldState } from "../src/apply/stuck.ts";
@@ -137,15 +138,15 @@ describe("renderDigest", () => {
   test("a slash-heavy body line does not make the reason lookup slow", () => {
     const flags = ["fancy", "other", "third"].map((n) => `[notify] ⚠️ studio Type B FLAG — ${n}`).join("\n");
     const evil = `  ${"a/".repeat(40)}x\n`.repeat(200);
-    const t0 = performance.now();
+    const lap = lapTimer();
     digest(`${flags}\n${evil}${QUIET}`);
-    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(lap()).toBeLessThan(1000);
   });
 
   test("a PINNED part of many unclosed parentheses stays fast", () => {
-    const t0 = performance.now();
+    const lap = lapTimer();
     digest(`=== studio summary ===\n  brew: PINNED: ${"a(".repeat(2000)}\n`);
-    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(lap()).toBeLessThan(1000);
   });
 });
 
@@ -884,9 +885,9 @@ describe("renderDigest: summary parts", () => {
 
   // Linear takes milliseconds here; the old quadratic pattern took several seconds.
   test("a STUCK part of many unclosed entries stays fast", () => {
-    const t0 = performance.now();
+    const lap = lapTimer();
     digest(`=== studio summary ===\n  brew: STUCK: ${"a=1(1 runs, since x".repeat(20000)}\n`);
-    expect(performance.now() - t0).toBeLessThan(2500);
+    expect(lap()).toBeLessThan(2500);
   }, 30_000);
 
   test("an unrecognized part waits on you, cleaned, one line and capped", () => {

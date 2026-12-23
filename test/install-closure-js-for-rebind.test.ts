@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyJs } from "../src/install-closure.ts";
-import { scaled } from "./machine-speed.ts";
+import { lapTimer, scaled } from "./machine-speed.ts";
 
 const L = `"EVIL.JS".toLowerCase()`;
 
@@ -38,8 +38,8 @@ for (const [name, make] of [
   ["an export that is an 80 kB identifier followed by a colon", () => "module.exports = " + "a".repeat(80_000) + ": 1;\n"],
 ] as const) {
   test(`${name} is scanned in under half a second`, () => {
-    const t0 = performance.now();
+    const lap = lapTimer();
     classifyJs("scripts/x.js", make());
-    expect(performance.now() - t0).toBeLessThan(scaled(500));
+    expect(lap()).toBeLessThan(scaled(500));
   }, 60_000);
 }

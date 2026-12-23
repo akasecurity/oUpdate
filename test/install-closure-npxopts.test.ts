@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { installView } from "../src/install-closure.ts";
 import { prepass } from "../src/prepass.ts";
-import { ROW_TIMEOUT_MS, scaled } from "./machine-speed.ts";
+import { lapTimer, ROW_TIMEOUT_MS, scaled } from "./machine-speed.ts";
 import { settle } from "./settle.ts";
 
 const enc = new TextEncoder();
@@ -121,9 +121,9 @@ describe("runner options main already widens or moves on", () => {
     for (const hook of ["npx --cache npx ".repeat(10000) + "x", "npx --cache npx npx ".repeat(7000) + "x", "npx --shell sh ".repeat(10000) + "-c x"]) {
       // Red only when every one of up to three runs misses the bound (settle): a stalled runner stretches one run, a quadratic read every run.
       const read = () => {
-        const t0 = performance.now();
+        const lap = lapTimer();
         reaches(hook);
-        return performance.now() - t0;
+        return lap();
       };
       expect(settle(read, (ms) => ms < scaled(1000)).last).toBeLessThan(scaled(1000));
     }

@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { reviewUpdate, parseVerdict, chunkDiff, classifyOutcome, rankPriorityPaths, lastResolveCalls, entryPaths, type LayerName } from "../src/review.ts";
 import { STAR_KEY_MAX, STAR_PATTERN_MAX } from "../src/prepass.ts";
+import { lapTimer } from "./machine-speed.ts";
 import type { Registry } from "../src/adapters/ecosystem/types.ts";
 import type { AdvisoryFeed, Advisory } from "../src/adapters/advisory/osv.ts";
 import { markLink, markLabeled, type FileMap } from "../src/prepass.ts";
@@ -2370,9 +2371,9 @@ describe("newly reached files", () => {
       ["lib/nested/x.js", enc("ok\n")],
     ]);
     for (let i = 0; i < 40; i++) map.set(`${"a".repeat(16 + i)}b`, enc("x\n"));
-    const t = performance.now();
+    const lap = lapTimer();
     const entries = entryPaths(map);
-    expect(performance.now() - t).toBeLessThan(100);
+    expect(lap()).toBeLessThan(100);
     expect(entries.has("lib/x.js")).toBe(true);
     expect(entries.has("lib/nested/x.js")).toBe(true);
     expect([...entries].some((p) => p.endsWith("b") && !p.includes("."))).toBe(false);
@@ -2394,9 +2395,9 @@ describe("newly reached files", () => {
     const map: FileMap = new Map([["package.json", enc(JSON.stringify({ name: "lib", exports: { "./*": "./*" } }))]]);
     for (let i = 0; i < STAR_KEY_MAX; i++) map.set(`k${i}.js`, enc("a\n"));
     map.set("past.js", enc("b\n"));
-    const t = performance.now();
+    const lap = lapTimer();
     const entries = entryPaths(map);
-    expect(performance.now() - t).toBeLessThan(1000);
+    expect(lap()).toBeLessThan(1000);
     expect(entries.has("k0.js")).toBe(true);
     expect(entries.has("past.js")).toBe(false);
   });

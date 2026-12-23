@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { chunkDiff } from "../src/review.ts";
 import { renderLineDiff } from "../src/linediff.ts";
 import type { FileMap } from "../src/prepass.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const map = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -65,9 +66,9 @@ describe("a context shift keeps the unchanged-line treatment", () => {
 describe("the lexer is bounded", () => {
   test("8,000 lines that each open a template hole stay fast", () => {
     const body = "`${\n".repeat(8000);
-    const t0 = performance.now();
+    const lap = lapTimer();
     const out = view("index.js", body + "a();\n", body + "b();\n");
-    expect(performance.now() - t0).toBeLessThan(1500);
+    expect(lap()).toBeLessThan(1500);
     expect(out).toContain("+b();");
   });
 });
@@ -141,11 +142,11 @@ describe("main's output is the floor", () => {
   test("a million lines at depth 31 stay bounded", () => {
     const pre = "`${".repeat(31) + "\n";
     const body = "\n".repeat(1_000_000);
-    const t0 = performance.now();
+    const lap = lapTimer();
     const out = view("index.js", pre + body + "a();\n", pre + body + "b();\n");
-    expect(performance.now() - t0).toBeLessThan(5000);
+    expect(lap()).toBeLessThan(5000);
     expect(out).toContain("+b();");
-  });
+  }, ROW_TIMEOUT_MS);
   test("a generated differential: main's lines are always a prefix of the output", () => {
     let seed = 12345;
     const rnd = (n: number) => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff), seed % n);
@@ -230,11 +231,11 @@ describe("the last lexer round", () => {
   });
   test("one 1 MB line of nested template holes stays fast", () => {
     const line = "`${".repeat(333_333);
-    const t0 = performance.now();
+    const lap = lapTimer();
     const out = view("index.js", `${line}\nx();\n`, `${line}\ny();\n`);
-    expect(performance.now() - t0).toBeLessThan(5000);
+    expect(lap()).toBeLessThan(5000);
     expect(out).toContain("+y();");
-  });
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("the final lexer round", () => {

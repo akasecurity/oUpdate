@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyJs } from "../src/install-closure.ts";
-import { scaled } from "./machine-speed.ts";
+import { lapTimer, scaled } from "./machine-speed.ts";
 import { SETTLE_ATTEMPTS, settle } from "./settle.ts";
 
 // A file that hands a child_process run function to its importers (`export { execSync as run } from "node:child_process"`, `export *`,
@@ -98,9 +98,9 @@ for (const unit of ["module.exports=", "export default ", "exports["]) {
   test(`a 1 MB file of ${JSON.stringify(unit)} is scanned in under a second`, () => {
     const src = unit.repeat(Math.floor(1_000_000 / unit.length));
     const read = () => {
-      const t0 = performance.now();
+      const lap = lapTimer();
       classifyJs("scripts/h.js", src);
-      return performance.now() - t0;
+      return lap();
     };
     // Red only when every one of up to three runs misses the bound (settle): a stalled runner stretches one run, a quadratic scan every run.
     expect(settle(read, (ms) => ms < scaled(1000)).last).toBeLessThan(scaled(1000));
@@ -109,7 +109,7 @@ for (const unit of ["module.exports=", "export default ", "exports["]) {
 
 test("a 300 kB run of blank lines before a continued export is scanned in under a second", () => {
   const src = "module.exports = a" + "\n".repeat(300_000) + "+ 1;";
-  const t0 = performance.now();
+  const lap = lapTimer();
   classifyJs("scripts/h.js", src);
-  expect(performance.now() - t0).toBeLessThan(scaled(1000));
+  expect(lap()).toBeLessThan(scaled(1000));
 }, 60_000);

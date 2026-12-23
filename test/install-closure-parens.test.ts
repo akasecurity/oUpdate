@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyJs, processHazard, provablyStatic } from "../src/install-closure.ts";
-import { scaled } from "./machine-speed.ts";
+import { lapTimer, scaled } from "./machine-speed.ts";
 import { SETTLE_ATTEMPTS, settle } from "./settle.ts";
 
 // The kind of a { after a ) depends on the ( that closes it. That ( is found once per file, not by a walk back from every
@@ -78,9 +78,9 @@ const SHAPES: [string, (n: number) => string][] = [
   ["a call chain", (n) => "f" + "(a)".repeat(n / 3) + "\n{}"],
 ];
 const time = (src: string, run: (s: string) => unknown): number => {
-  const t0 = performance.now();
+  const lap = lapTimer();
   run(src);
-  return performance.now() - t0;
+  return lap();
 };
 // The faster of two runs: a pause in one (a collection, a loaded runner) does not decide the row. The full quadratic (a walk back at every bracket) is
 // hours at 8 MB and is caught at 128 KiB by the 1 s row below, which runs classifyJs only: a full quadratic in a step only provablyStatic takes is

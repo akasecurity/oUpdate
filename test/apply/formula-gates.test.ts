@@ -2,6 +2,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { artifactKind, formulaDeps, formulaUrls, linkTarget, loadsOtherFiles, namedTapFiles, namesFile, otherTapFiles, dynamicPath, portableRuby, rubyCode, supportFilesChanged, urlOrigin } from "../../src/apply/formula-gates.ts";
 import { cleanupFixtures, realRuby } from "./tap-fixture.ts";
+import { lapTimer } from "../machine-speed.ts";
 
 afterAll(cleanupFixtures);
 const codeOf = async (text: string) => {
@@ -292,9 +293,9 @@ describe("loadsOtherFiles", () => {
   test("a send, then many spaces and a colon, is read in linear time", async () => {
     // Fails on: the send readers' `\\s*\\(?\\s*` pair, which split the spaces n ways: 4.8 s at 64K spaces, minutes at a megabyte.
     const text = `class Tool < Formula\n  send${" ".repeat(65536)}:\nend`;
-    const t0 = performance.now();
+    const lap = lapTimer();
     loadsOtherFiles(text);
-    expect(performance.now() - t0).toBeLessThan(500);
+    expect(lap()).toBeLessThan(500);
   });
   test("an ordinary formula does not", async () => {
     expect(await reads(`class Tool < Formula\n  url "${PREBUILT}"\n  def install\n    bin.install "tool"\n  end\n  def post_install\n    (var/"tool").mkpath\n  end\nend`)).toBe(false);
@@ -506,9 +507,9 @@ describe("loadsOtherFiles: computed names the first reading let through", () => 
     // Fails on: the to_proc reader's `\\s*\\]?\\s*`, which split the spaces two ways: 3.8 s at 64K spaces, a minute at 256K.
     for (const text of [`class Tool < Formula\n  x = "load"${" ".repeat(65536)}\n  y = 1\nend`, `class Tool < Formula\n  # load${" ".repeat(65536)}x\nend`]) {
       const code = await codeOf(text);
-      const t0 = performance.now();
+      const lap = lapTimer();
       loadsOtherFiles(text, code);
-      expect(performance.now() - t0).toBeLessThan(500);
+      expect(lap()).toBeLessThan(500);
     }
   });
 });
