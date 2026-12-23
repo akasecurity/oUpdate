@@ -102,7 +102,7 @@ describe("blobBytes", () => {
   test("the object is named after `--`, so a rev that starts with a dash is never an option", async () => {
     const out = join(tmp(), "argv.txt");
     await blobBytes("/x", "-evil", "a.png", { git: fakeGit(`echo "$@" > ${out}; printf 'x'`) });
-    expect((await Bun.file(out).text()).trim()).toBe("-C /x cat-file blob -- -evil:a.png");
+    expect((await Bun.file(out).text()).trim()).toBe("-C /x -c core.precomposeunicode=false cat-file blob -- -evil:a.png");
   });
   test("the default deadline is 30 s", () => {
     expect(BLOB_READ_MS).toBe(30_000);

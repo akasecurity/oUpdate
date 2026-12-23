@@ -6,9 +6,21 @@
 
 import { benignBinary } from "../benign-binary.ts";
 import type { Exec } from "./exec.ts";
+import { logText } from "./log-text.ts";
 
 export type GitResult = { rc: number; out: string; truncated?: true };
 export type Git = (dir: string, args: string[]) => Promise<GitResult>;
+
+/** git's empty tree: no attribute of the release is read when it is the attribute source. */
+export const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+/** Global git options so a path is taken as it is given (git on macOS composes the paths it is given, and would read another file). */
+export const PATHS_AS_GIVEN = ["-c", "core.precomposeunicode=false"];
+/** Global git options of a read of the release's diff: the paths as given, and no attribute of the release (--attr-source needs git 2.41). */
+export const DIFF_GLOBAL = [`--attr-source=${EMPTY_TREE}`, ...PATHS_AS_GIVEN];
+/** Options of the diff command itself: no external diff, no text conversion, no color, whatever the user's config says. */
+export const DIFF_OPTS = ["--no-ext-diff", "--no-textconv", "--no-color"];
+/** What an exit 129 (an option git does not know) of a diff read means. */
+export const gitTooOld = (rc: number) => (rc === 129 ? " (git 2.41 or newer is needed)" : "");
 
 /** A git read that did not give its whole answer: it failed, or it was stopped over the output bound (rc 125, truncated). */
 export const gitFailed = (r: GitResult) => r.rc !== 0 || r.truncated === true;
@@ -45,11 +57,26 @@ const DEP_SOURCE: [RegExp, string][] = [
 ];
 const isManifest = (p: string) => /(^|\/)(requirements[^/]*\.txt|pyproject\.toml|setup\.(py|cfg)|package\.json|Cargo\.toml|Pipfile|Gemfile|go\.mod|Package\.swift)$/.test(p);
 
-/** One finding per file: the first suspicious thing added to it, with the path it stands in. Removed lines never count. */
+/**
+ * git's text of one file without its headers: a line that begins with "diff --git " starts a header and the next line that begins with "@@" ends it; everything else is
+ * content (a content line begins with "+", "-", " " or "\\", so it cannot start a header). Lines are split at \n only, never at U+2028, U+2029 or CR.
+ */
+export function withoutHeaders(text: string): string {
+  const out: string[] = [];
+  let header = false;
+  for (const l of text.split("\n")) {
+    if (!header && l.startsWith("diff --git ")) header = true;
+    else if (header && l.startsWith("@@")) header = false;
+    if (!header) out.push(l);
+  }
+  return out.join("\n");
+}
+
+/** One finding per file: the first added line that matches a rule, with the path it stands in. Removed lines never count. The text is scanned whole: a caller whose text has headers cuts them first (withoutHeaders). */
 export function scanSurfaceFound(files: { path: string; diff: string }[]): { path: string; text: string; why: string }[] {
   const out: { path: string; text: string; why: string }[] = [];
   for (const f of files) {
-    const added = f.diff.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++"));
+    const added = f.diff.split("\n").filter((l) => l.startsWith("+"));
     const rules = [...FETCH_EXEC, ...(f.path.startsWith(".github/") ? [] : NET_FETCH), ...(isManifest(f.path) ? DEP_SOURCE : [])];
     for (const [re, why] of rules) {
       const hit = added.find((l) => re.test(l));
@@ -126,7 +153,7 @@ async function stopGit(p: GitProc, killer?: Kill): Promise<boolean> {
 
 const spawnBlob = (dir: string, rev: string, path: string, git?: string): GitProc | undefined => {
   try {
-    return Bun.spawn([git ?? "git", "-C", dir, "cat-file", "blob", "--", `${rev}:${path}`], {
+    return Bun.spawn([git ?? "git", "-C", dir, ...PATHS_AS_GIVEN, "cat-file", "blob", "--", `${rev}:${path}`], {
       stdin: "ignore", stdout: "pipe", stderr: "ignore", detached: true, env: { ...process.env },
     } as never) as unknown as GitProc;
   } catch {
@@ -219,23 +246,48 @@ export async function blobBytes(dir: string, rev: string, path: string, o: { git
   return out;
 }
 
+/**
+ * The two listings of a release diff, read with -z so every file name is taken as it is (git quotes no name then, and a name holds any character but NUL).
+ * Returns undefined when either one cannot be read whole: a record of another shape, an odd number of fields, an empty name, a name that is not UTF-8 or is listed twice.
+ */
+export function parseListings(rawOut: string, numOut: string): { modes: Map<string, { from: string; to: string; status: string }>; binary: Set<string> } | undefined {
+  const fields = (s: string) => {
+    if (s === "") return [];
+    if (!s.endsWith("\0")) return undefined;
+    return s.slice(0, -1).split("\0");
+  };
+  const rf = fields(rawOut);
+  const nf = fields(numOut);
+  if (!rf || !nf || rf.length % 2 !== 0) return undefined;
+  const modes = new Map<string, { from: string; to: string; status: string }>();
+  for (let i = 0; i < rf.length; i += 2) {
+    const m = rf[i]!.match(/^:(\d+) (\d+) \S+ \S+ (\S+)$/);
+    const path = rf[i + 1]!;
+    // A name that is not UTF-8 was decoded to U+FFFD (it cannot be named again), and a name listed twice is two files read as one.
+    if (!m || path === "" || path.includes("\ufffd") || modes.has(path)) return undefined;
+    modes.set(path, { from: m[1]!, to: m[2]!, status: m[3]! });
+  }
+  const binary = new Set<string>();
+  for (const f of nf) {
+    const m = f.match(/^(\d+|-)\t(\d+|-)\t([\s\S]+)$/);
+    if (!m || (m[1] === "-") !== (m[2] === "-")) return undefined;
+    if (m[1] === "-") binary.add(m[3]!);
+  }
+  return { modes, binary };
+}
+
 /** The surface of the diff oldRev..head in the tap checkout. */
 export async function gatherSurface(git: Git, dir: string, oldRev: string, head: string): Promise<SurfaceResult> {
   const range = `${oldRev}..${head}`;
-  const base = ["-c", "core.quotepath=false", "diff", "--no-renames"];
-  const raw = await git(dir, [...base, "--raw", range]);
-  const num = await git(dir, [...base, "--numstat", range]);
-  if (gitFailed(raw) || gitFailed(num)) return { ok: false, why: "git could not list the release diff" };
-  const modes = new Map<string, { from: string; to: string; status: string }>();
-  for (const l of raw.out.split("\n")) {
-    const m = l.match(/^:(\d+) (\d+) \S+ \S+ (\S+)\t(.+)$/);
-    if (m) modes.set(m[4]!, { from: m[1]!, to: m[2]!, status: m[3]! });
-  }
-  const binary = new Set<string>();
-  for (const l of num.out.split("\n")) {
-    const m = l.match(/^-\t-\t(.+)$/);
-    if (m) binary.add(m[1]!);
-  }
+  // --literal-pathspecs: the per-file diff below names a path that may hold glob characters or start with a pathspec magic.
+  // The shared options take a path as it is listed and let no attribute of the release, no external diff and no color decide what is text.
+  const base = ["--literal-pathspecs", ...DIFF_GLOBAL, "-c", "core.quotepath=false", "diff", "--no-renames", "--ignore-submodules=none", ...DIFF_OPTS];
+  const raw = await git(dir, [...base, "--raw", "-z", range]);
+  const num = await git(dir, [...base, "--numstat", "-z", range]);
+  if (gitFailed(raw) || gitFailed(num)) return { ok: false, why: `git could not list the release diff${gitTooOld(raw.rc === 129 ? raw.rc : num.rc)}` };
+  const lists = parseListings(raw.out, num.out);
+  if (!lists) return { ok: false, why: "git's listing of the release diff could not be read whole" };
+  const { modes, binary } = lists;
   const found: { path: string; rev: string; text: string; why: string }[] = [];
   const read: string[] = [];
   let otherCount = 0;
@@ -244,18 +296,24 @@ export async function gatherSurface(git: Git, dir: string, oldRev: string, head:
     const link = m.to === "120000" && m.from !== "120000";
     if (binary.has(path)) {
       const rev = m.status.startsWith("D") ? oldRev : head;
-      if (!benignBinary(path, await blobBytes(dir, rev, path))) found.push({ path, rev, text: `${path}: binary file added or changed`, why: "binary file added or changed" });
+      if (!benignBinary(path, await blobBytes(dir, rev, path))) found.push({ path, rev, text: logText(`${path}: binary file added or changed`), why: "binary file added or changed" });
     }
     if (isSurfaceFile(path) || execNew || link) read.push(path);
     else otherCount++;
   }
   const files: { path: string; diff: string }[] = [];
+  const scanned: { path: string; diff: string }[] = [];
   for (const path of read.sort()) {
     const d = await git(dir, [...base, "-U0", range, "--", path]);
-    if (gitFailed(d)) return { ok: false, why: `git could not read the diff of ${path}` };
-    const body = d.out.slice(d.out.search(/^@@|^Binary files|^new file|^deleted file/m) >= 0 ? d.out.search(/^@@|^Binary files|^new file|^deleted file/m) : 0);
-    files.push({ path, diff: body });
+    if (gitFailed(d)) return { ok: false, why: `git could not read the diff of ${logText(path)}${gitTooOld(d.rc)}` };
+    // A listed file always has a diff: an empty one was not read.
+    if (d.out === "") return { ok: false, why: `git printed no diff for ${logText(path)}` };
+    // The reviewers get the text from its first hunk, mode line or binary note on; the scan gets it without any header.
+    const lines = d.out.split("\n");
+    const at = lines.findIndex((l) => /^(@@|Binary files|new file|deleted file)/.test(l));
+    files.push({ path, diff: at > 0 ? lines.slice(at).join("\n") : d.out });
+    scanned.push({ path, diff: withoutHeaders(d.out) });
   }
-  found.push(...scanSurfaceFound(files).map((x) => ({ ...x, rev: head })));
+  found.push(...scanSurfaceFound(scanned).map((x) => ({ ...x, text: logText(x.text), rev: head })));
   return { ok: true, surface: { files, findings: found.map((x) => x.text), found, otherCount } };
 }

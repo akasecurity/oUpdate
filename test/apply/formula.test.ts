@@ -69,6 +69,13 @@ describe("formulaReview", () => {
     expect(v).toMatchObject({ rc: 1, calls: 0 });
     expect(v.reason).toStartWith("artifact kind changed unknown→prebuilt — manual review (installed formula had ");
   });
+  test("a hold's reason is one clean line: control characters of an installed url become spaces", async () => {
+    // Fails on: logText in gate (formula.ts).
+    const v = await review({ oldUrl: UNKNOWN("1.0") + "#a\u2028b" });
+    expect(v).toMatchObject({ rc: 1, calls: 0 });
+    expect(v.reason).toContain("a b");
+    expect(v.reason).not.toMatch(/[\u0000-\u001f\u2028\u2029]/);
+  });
   test("C1 a new artifact of unknown kind over an installed source formula: the hold says source→unknown (OUP-631)", async () => {
     // Fails on: the hold text naming the new kind as prebuilt (formula.ts).
     const v = await review({ oldUrl: SOURCE("1.0"), newUrl: UNKNOWN("1.1"), artifact: "unknown" });
@@ -389,6 +396,53 @@ describe("formulaReview", () => {
     mkdirSync(join(t, "Formula/t"), { recursive: true });
     renameSync(join(t, "Formula/tool.rb"), join(t, "Formula/t/tool.rb"));
   };
+  test("a formula path with a tab is one clean line in the prompt", async () => {
+    // Fails on: logText on rbPath in the prompt headers.
+    const odd = "Formula/to\tol.rb";
+    const v = await review({ before: (t) => writeFileSync(join(t, odd), rb(PREBUILT("1.0"), "1.0")), after: (t) => writeFileSync(join(t, odd), rb(PREBUILT("1.1"), "1.1")), rbPath: odd });
+    expect(v.rc).toBe(0);
+    expect(v.prompts[0] ?? "").toContain("=== Formula/to ol.rb (status:");
+    expect(v.prompts[0] ?? "").toContain("Formula: Formula/to ol.rb — below");
+    expect(v.prompts[0] ?? "").not.toContain("to\tol.rb");
+    expect(v.log.filter((l) => l.startsWith("formula: whole Formula/to ol.rb + diff "))).toHaveLength(1);
+  });
+  test("a formula path with a tab is one clean line in the log lines of a formula that has no installed revision, and of one that is not found", async () => {
+    // Fails on: logText on rbPath in the log lines.
+    const odd = "Formula/to\tol.rb";
+    const whole = await review({ receipt: "none", artifact: "source", oldUrl: SOURCE("1.0"), newUrl: SOURCE("1.1"), after: (t) => writeFileSync(join(t, odd), rb(PREBUILT("1.1"), "1.1")), rbPath: odd });
+    expect(whole.log.filter((l) => l.startsWith("formula: whole file Formula/to ol.rb ("))).toHaveLength(1);
+    const missing = await review({ rbPath: "Formula/missing\tx.rb" });
+    expect(missing.log.filter((l) => l.includes("path 'Formula/missing x.rb')"))).toHaveLength(1);
+  });
+  test("a '*.rb -diff' attribute in the checkout does not hide the diff of the formula", async () => {
+    // Fails on: --attr-source in the formula diff read.
+    const v = await review({ before: (t) => writeFileSync(join(t, ".gitattributes"), "*.rb -diff\n") });
+    expect(v.rc).toBe(0);
+    expect(v.prompts[0]).toContain('-  version "1.0"');
+  });
+  test("the reads of a path (show, cat-file blob) and the formula diff are given the shared options", async () => {
+    // Fails on: PATHS_AS_GIVEN at the show of the formula path, the show of the file found, the read of a symlink; DIFF_GLOBAL and DIFF_OPTS at the formula diff.
+    const fx = fixture({ after: (t) => { moved(t); mkdirSync(join(t, "scripts")); writeFileSync(join(t, "scripts/x.sh"), "true\n"); mkdirSync(join(t, "cmd")); symlinkSync("../scripts/x.sh", join(t, "cmd/brew-x")); }, rbPath: "Formula/t/tool.rb" });
+    const { r } = scripted([], APPROVE);
+    const calls: string[][] = [];
+    const env: FormulaEnv = { ...fx.env, git: async (d, args) => (calls.push(args), fx.env.git(d, args)) };
+    await formulaReview(env, r, { pkg: "tool", tap: TAP, oldVer: "1.0", newVer: "1.1", artifact: "prebuilt", tapDir: fx.tap, head: fx.head, newUrl: PREBUILT("1.1"), officialTaps: OFFICIAL, host: "fixture", notify: () => {} });
+    const has = (a: string[], ...w: string[]) => w.every((x) => a.includes(x));
+    const shows = calls.filter((a) => a.includes("show"));
+    const blobs = calls.filter((a) => has(a, "cat-file", "blob"));
+    const diffs = calls.filter((a) => has(a, "diff", "--") && a.includes("Formula/t/tool.rb"));
+    expect([shows.length, blobs.length, diffs.length]).toEqual([2, 1, 1]);
+    for (const a of [...shows, ...blobs]) expect(has(a, "-c", "core.precomposeunicode=false")).toBe(true);
+    expect(diffs[0]!.filter((x) => x.startsWith("--attr-source=") || x.startsWith("--no-"))).toEqual([`--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904`, "--no-ext-diff", "--no-textconv", "--no-color"]);
+  });
+  test("the formula diff that exits 129 says which git is needed", async () => {
+    // Fails on: gitTooOld in the reason of the formula diff.
+    const fx = fixture();
+    const { r } = scripted([], APPROVE);
+    const env: FormulaEnv = { ...fx.env, git: async (d, args) => (args.includes("diff") && args.includes("--") && args.includes("Formula/tool.rb") ? { rc: 129, out: "" } : fx.env.git(d, args)) };
+    const v = await formulaReview(env, r, { pkg: "tool", tap: TAP, oldVer: "1.0", newVer: "1.1", artifact: "prebuilt", tapDir: fx.tap, head: fx.head, newUrl: PREBUILT("1.1"), officialTaps: OFFICIAL, host: "fixture", notify: () => {} });
+    expect(v.reason).toBe("git could not read the formula diff (rc 129 (git 2.41 or newer is needed)) — manual review");
+  });
   test("Me a formula file the tap moved to a subdirectory: the installed text is read from its old path, so the source repo is still checked", async () => {
     const v = await review({ oldUrl: SOURCE("1.0"), newUrl: "https://evil.example.com/tool/1.1/tool-1.1.tar.gz", artifact: "source", after: moved, rbPath: "Formula/t/tool.rb" });
     expect(v).toMatchObject({ rc: 1, calls: 0 });
@@ -431,7 +485,7 @@ describe("formulaReview", () => {
   test("Me git show of the file found fails: held, with its own reason", async () => {
     const fx = fixture({ after: moved, rbPath: "Formula/t/tool.rb" });
     const { r } = scripted([], APPROVE);
-    const env: FormulaEnv = { ...fx.env, git: async (d, args) => (args[0] === "show" && args[1] === `${fx.oldRev}:Formula/tool.rb` ? { rc: 128, out: "" } : fx.env.git(d, args)) };
+    const env: FormulaEnv = { ...fx.env, git: async (d, args) => (args.includes("show") && args.includes(`${fx.oldRev}:Formula/tool.rb`) ? { rc: 128, out: "" } : fx.env.git(d, args)) };
     const v = await formulaReview(env, r, { pkg: "tool", tap: TAP, oldVer: "1.0", newVer: "1.1", artifact: "prebuilt", tapDir: fx.tap, head: fx.head, newUrl: PREBUILT("1.1"), officialTaps: OFFICIAL, host: "fixture", notify: () => {} });
     expect(v).toMatchObject({ rc: 1, calls: 0 });
     expect(v.reason).toBe(`cannot read the installed formula at its tap revision ${fx.oldRev.slice(0, 12)} (git show of Formula/tool.rb failed) — manual review`);
@@ -488,7 +542,7 @@ describe("formulaReview", () => {
     expect(v.reason).toMatch(/^cannot list the tap at revision [0-9a-f]{12} — manual review$/);
   });
   test.each([
-    ["the formula diff", (args: string[]) => args[0] === "diff" && args.includes("--"), /^git could not read the formula diff \(rc 128\) — manual review$/],
+    ["the formula diff", (args: string[]) => args.includes("diff") && args.includes("--"), /^git could not read the formula diff \(rc 128\) — manual review$/],
     ["the changed-files list", (args: string[]) => args[0] === "diff" && args.includes("--name-only"), /^git could not list the changed tap files \(rc 128\) — manual review$/],
   ] as const)("Me git cannot read %s (an answer cut at its bound has rc 125 or another failure): FLAG, never an empty list", async (_what, fails, why) => {
     const fx = fixture({ after: moved, rbPath: "Formula/t/tool.rb" });
@@ -499,7 +553,7 @@ describe("formulaReview", () => {
     expect(v.reason).toMatch(why);
   });
   test.each([
-    ["the formula diff", (args: string[]) => args[0] === "diff" && args.includes("--"), /^git could not read the formula diff/],
+    ["the formula diff", (args: string[]) => args.includes("diff") && args.includes("--"), /^git could not read the formula diff/],
     ["the changed-files list", (args: string[]) => args[0] === "diff" && args.includes("--name-only"), /^git could not list the changed tap files/],
   ] as const)("Me a git read of %s that comes back cut (truncated, even with rc 0): FLAG, never a partial list", async (_what, cut, why) => {
     const fx = fixture({ after: moved, rbPath: "Formula/t/tool.rb" });
@@ -510,9 +564,9 @@ describe("formulaReview", () => {
     expect(v.reason).toMatch(why);
   });
   test.each([
-    ["the first git show", (args: string[], oldRev: string) => args[0] === "show" && args[1] === `${oldRev}:Formula/t/tool.rb`, /^cannot list the tap at revision [0-9a-f]{12} — manual review$/, true],
+    ["the first git show", (args: string[], oldRev: string) => args.includes("show") && args.includes(`${oldRev}:Formula/t/tool.rb`), /^cannot list the tap at revision [0-9a-f]{12} — manual review$/, true],
     ["the ls-tree listing", (args: string[]) => args.includes("ls-tree"), /^cannot list the tap at revision [0-9a-f]{12} — manual review$/, false],
-    ["the git show of the file found", (args: string[], oldRev: string) => args[0] === "show" && args[1] === `${oldRev}:Formula/tool.rb`, /\(git show of Formula\/tool\.rb failed\) — manual review$/, false],
+    ["the git show of the file found", (args: string[], oldRev: string) => args.includes("show") && args.includes(`${oldRev}:Formula/tool.rb`), /\(git show of Formula\/tool\.rb failed\) — manual review$/, false],
   ] as const)("Me %s comes back cut (truncated, rc 0): FLAG, never read as the installed text", async (_what, cut, why, listFails) => {
     const fx = fixture({ after: moved, rbPath: "Formula/t/tool.rb" });
     const { r } = scripted([], APPROVE);
