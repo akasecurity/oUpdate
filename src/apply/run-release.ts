@@ -5,7 +5,7 @@ import { type Exec } from "./exec.ts";
 import { basename, dirname, join } from "node:path";
 import { kegHolders, lsofMaps, type Holder, type KegEnv } from "./kegs.ts";
 import { helperOption, matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, shownArgv, shownLabel, writeQueue, type OwnerWaiterEnv, type QueuedOwner } from "./owner-waiter.ts";
-import { ownerPendingOf, rollback, adoptInstalled, asUser, brewView, installedAbove, kegDirFor, failOptLink, failUnauthorized, invalidateRecord, pendingText, resume, findCheck, holdFailed, loadPending, pendingPath, readHold, runHook, savePending, type PendingCheck } from "./release-checks.ts";
+import { ownerPendingOf, rollback, adoptInstalled, asUser, HOOK_VARS, brewView, installedAbove, kegDirFor, failOptLink, failUnauthorized, invalidateRecord, pendingText, resume, findCheck, holdFailed, loadPending, pendingPath, readHold, runHook, savePending, type PendingCheck } from "./release-checks.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { TAILSCALE_LABELS, plistTarget, tailscaleLabelsOr } from "./restart-gate.ts";
 import { baseVersion, busyCheck, recordPath, recordText, sameVersion } from "./tailscale-sweep.ts";
@@ -85,7 +85,7 @@ export async function releaseChecksSection(rt: RunCtx) {
         }
         continue;
       }
-      log.push(`  dry-run: release check ${f} ${p.to ?? "?"} pending — would restart its owner and run the check${rc?.after && afterOwed(p) ? `, then after [${asUser(rc, rc.after).join(" ")}]` : ""}`);
+      log.push(`  dry-run: release check ${f} ${p.to ?? "?"} pending — would restart its owner and run the check${rc?.after && afterOwed(p) ? `, then after [${asUser(rc, rc.after, HOOK_VARS).join(" ")}]` : ""}`);
       continue;
     }
     if (!rc) {
@@ -651,7 +651,7 @@ export async function releaseChecksSection(rt: RunCtx) {
         if (owed) {
           let ran = false;
           try {
-            ran = await runHook(rcEnv, rc, "after");
+            ran = await runHook(rcEnv, rc, "after", p);
           } catch (e) {
             log.push(`  release check ${f}: after FAILED (${errText(e)})`);
           }

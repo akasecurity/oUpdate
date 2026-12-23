@@ -77,8 +77,13 @@ export interface ReleaseCheck {
   before?: string[];
   /** Run once the check passed, could not run, or the restored version passed; also when the run stops before any verdict. */
   after?: string[];
-  /** before, command and after run as this user: sudo -n -u <user> -H --preserve-env=GATE_VERSION -- <argv>. */
+  /** before, command and after run as this user: sudo -n -u <user> -H --preserve-env=<the GATE_ names the command or hook gets> -- <argv>. */
   runAs?: string;
+  /**
+   * What a check that could not run (an exit other than 0 and 1, a timeout, a start that failed, a killed child) is: "keep" (default, absent here) keeps the new version and owes after;
+   * "fail" counts it as a confirmed fail (rollback and hold), not retried. Not for tailscale.
+   */
+  couldNotRun?: "fail";
   /**
    * launchd labels (matched literally) whose restart the check always needs, found by the stale-keg
    * scan or not: system/<label> when /Library/LaunchDaemons/<label>.plist exists, else gui/<uid>/<label>
@@ -685,7 +690,7 @@ function staleOwner(v: unknown, i: number): StaleOwner {
   };
 }
 
-const CHECK_KEYS = ["formula", "command", "retries", "timeoutSec", "before", "after", "runAs", "owners", "ownerUnloaded"];
+const CHECK_KEYS = ["formula", "command", "retries", "timeoutSec", "before", "after", "runAs", "owners", "ownerUnloaded", "couldNotRun"];
 
 function releaseCheck(v: unknown, i: number, seen: Set<string>): ReleaseCheck {
   const where = `apply.releaseChecks[${i}]`;
@@ -711,8 +716,10 @@ function releaseCheck(v: unknown, i: number, seen: Set<string>): ReleaseCheck {
   if (runAs !== undefined && !/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(runAs)) throw new Error(`${where}.runAs must be a user name`);
   if (v.ownerUnloaded !== undefined && v.ownerUnloaded !== "hold" && v.ownerUnloaded !== "upgrade") throw new Error(`${where}.ownerUnloaded must be "hold" or "upgrade"`);
   if (v.ownerUnloaded !== undefined && !owners) throw new Error(`${where}.ownerUnloaded needs owners`);
+  if (v.couldNotRun !== undefined && v.couldNotRun !== "keep" && v.couldNotRun !== "fail") throw new Error(`${where}.couldNotRun must be "keep" or "fail"`);
+  if (v.couldNotRun === "fail" && short === "tailscale") throw new Error(`${where}.couldNotRun is not for tailscale (its check decides by its own verdict)`);
   return { formula, command: [...command], retries, timeoutSec, ...(before ? { before: [...before] } : {}), ...(after ? { after: [...after] } : {}), ...(runAs ? { runAs } : {}), ...(owners ? { owners: [...owners] } : {}),
-    ...(v.ownerUnloaded === "upgrade" ? { ownerUnloaded: "upgrade" as const } : {}) };
+    ...(v.ownerUnloaded === "upgrade" ? { ownerUnloaded: "upgrade" as const } : {}), ...(v.couldNotRun === "fail" ? { couldNotRun: "fail" as const } : {}) };
 }
 
 /** An absolute-path argv of the tailscale keys: non-empty, at most RESTART_ARGV_MAX entries, each a plain argument. */

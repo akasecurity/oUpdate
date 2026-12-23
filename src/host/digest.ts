@@ -352,7 +352,8 @@ const PARTS: Part[] = [
         else if (gone) o.waiting.push("tailscale: a root-copy check is open but apply.tailscaleRootCopy is no longer set or its mark cannot be read; set it again or finish by hand (docs/tailscale-upgrades.md)");
         else if (held) o.waiting.push(`tailscale: held at this host's turn, every later host waits (${one(held[1]!)}); the way out is in docs/tailscale-upgrades.md`);
         else if (open) o.waiting.push(`tailscale: a check of ${open[1]} from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)`);
-        else if (!RC_BAD.test(note)) o.notes.push(`release check: ${one(note)}`);
+        // A not-now note carries the operator's own text, which may say "failed": it is a note, never a wait on you.
+        else if (RC_NOT_NOW.test(note) || !RC_BAD.test(note)) o.notes.push(`release check: ${one(note)}`);
         // A FAILED part naming the check already waits on you for it.
         else if (!o.failed.has(`release-check:${note.match(/^[^\s:]+/)?.[0] ?? ""}`)) o.waiting.push(`release check: ${one(note)}; read the run log`);
         // What was done about asking for the root step, in the wait's own line.
@@ -452,6 +453,7 @@ const PARTS: Part[] = [
 // itself: a piece starts a new note only when it reads as one and does not follow a "(held)".
 const RC_START = /^\S+(?::| \S+ (?:PASS|FAIL|check |not checked)| (?:upgrade changed|not checked|not upgraded|upgraded unchecked|waits for|release check error))/;
 const HOLD_END = "(later hosts wait, see docs/tailscale-upgrades.md)";
+const RC_NOT_NOW = /^\S+ waits: before says not now/;
 const RC_BAD = /\bFAIL|failed|could not run|unreadable|\berror\b/;
 function rcNotes(text: string): string[] {
   const pieces: string[] = [];
@@ -471,7 +473,7 @@ function rcNotes(text: string): string[] {
   for (const p of pieces) {
     const prev = notes.at(-1);
     // The hold of this host's turn ends at its own closing words: what follows is a note of its own (run-brew.ts), however it begins.
-    if (prev !== undefined && (prev.endsWith("(held)") || (!RC_START.test(p) && !prev.endsWith(HOLD_END)))) notes[notes.length - 1] = `${prev}, ${p}`;
+    if (prev !== undefined && !RC_NOT_NOW.test(p) && !RC_NOT_NOW.test(prev) && (prev.endsWith("(held)") || (!RC_START.test(p) && !prev.endsWith(HOLD_END)))) notes[notes.length - 1] = `${prev}, ${p}`;
     else notes.push(p);
   }
   return notes;

@@ -60,6 +60,14 @@ interface Rc {
   typeBRc?: 0 | 1;
 }
 
+/** The environment a hook of the run was started with (by its logged line). */
+const hookEnv = (r: Awaited<ReturnType<typeof rcRun>>, line: string) => r.envs.find((e) => e.line === line)?.env;
+/** An after that follows the README: it refuses (exit 1) on result none with a version in use other than the one before, or none read, and exits 0 on pass, fail and kept. */
+const readmeAfter = (line: string, _argv: string[], opt: Parameters<Exec>[1]) => {
+  if (line !== "svcctl on") return undefined;
+  const e = opt?.env ?? {};
+  return { rc: e.GATE_RESULT === "none" && (e.GATE_CURRENT === "" || e.GATE_CURRENT !== e.GATE_FROM) ? 1 : 0, out: "", err: "" };
+};
 async function rcRun(o: Rc = {}) {
   let clockT = 0;
   const candidate = o.candidate ?? "1.3.0";
@@ -317,10 +325,13 @@ describe("release checks in the run", () => {
   test("runAs: before, the check and after run through sudo -n -u <user> -H", async () => {
     const SUDO = "/usr/bin/sudo -n -u gate -H --preserve-env=GATE_VERSION --";
     const r = await rcRun({ cfg: { releaseChecks: [{ ...CHECK, command: ["/opt/gate.test/run"], runAs: "gate" }] } });
-    expect(r.calls).toContain(`${SUDO} svcctl off --now`);
     expect(r.calls).toContain(`${SUDO} /opt/gate.test/run`);
-    expect(r.calls).toContain(`${SUDO} svcctl on`);
     expect(r.envs.find((e) => e.line === `${SUDO} /opt/gate.test/run`)?.env).toEqual({ GATE_VERSION: "1.3.0" });
+    // The hooks name the variables they get (before, after), the check keeps its one.
+    const HOOK = "/usr/bin/sudo -n -u gate -H --preserve-env=GATE_FORMULA,GATE_FROM,GATE_VERSION,GATE_RESULT,GATE_CURRENT --";
+    expect(r.calls).toContain(`${HOOK} svcctl off --now`);
+    expect(r.calls).toContain(`${HOOK} svcctl on`);
+    expect(r.envs.find((e) => e.line === `${HOOK} svcctl on`)?.env).toEqual({ GATE_FORMULA: "gadget", GATE_FROM: "1.2.0", GATE_VERSION: "1.3.0", GATE_RESULT: "pass", GATE_CURRENT: "1.3.0" });
   });
   test("next run: the held version is not upgraded to (logged HELD by release check), neither before nor after runs", async () => {
     const r = await rcRun({ files: { [HOLD]: JSON.stringify({ formula: "gadget", version: "1.3.0", from: "1.2.0", at: "2026-10-25 04:00" }) } });
@@ -967,6 +978,25 @@ describe("release checks: review round 2 (b8c02f7)", () => {
     expect(r.flow).toEqual(["svcctl off --now", "brew upgrade example/tap/gadget", "svcctl on"]);
     expect(r.brew).toContain("gadget 1.3.0 check waits for its owner (the owner restart waiter holds its lock)");
     expect(r.files.has(PENDING)).toBe(true);
+  });
+  test("a check given up after the owner waits: after (README's test) is refused in the runs that wait and passes with kept in the run that gives up", async () => {
+    // Fails on: p.ended in the kept test of hookEnv (every waiting run was called kept, and after exited 0 at once).
+    const o = owner();
+    let files: Record<string, string> | undefined;
+    const seen: (string | undefined)[] = [];
+    const runs = [];
+    for (let i = 0; i < 3; i++) {
+      const r = await rcRun({ ...o, cfg: SVC, script: o.script, lock: Array(1000).fill(false), files, answer: readmeAfter, ...(i > 0 ? { startLinked: "1.3.0" } : {}) });
+      seen.push(hookEnv(r, "svcctl on")?.GATE_RESULT);
+      runs.push(r);
+      files = Object.fromEntries(r.files);
+    }
+    expect(seen).toEqual(["none", "none", "kept"]);
+    expect(runs.map((r) => r.files.has(PENDING))).toEqual([true, true, false]);
+    // A newer release is upgraded to in the next run (an open record would hold the formula).
+    const next = await rcRun({ startLinked: "1.3.0", candidate: "1.4.0", files });
+    expect(next.res.log.join("\n")).not.toContain("is not finished");
+    expect(next.flow).toContain("brew upgrade example/tap/gadget");
   });
   test("5: with a release check pending, other owners' waiter starts only after the release checks", async () => {
     const o = owner();
@@ -3589,4 +3619,267 @@ describe("a dry run names the owner restart a live run would make (OUP-695)", ()
   // Not reachable from a dry run, so not tested here: describeOwnerRestarts' "not tried: no staleOwners entry matches it" (releaseOwnerOps uses keepUnmatched, and every job a dry run
   // lists is a named or own-service owner, which derive keeps) and "cannot run: no restart argv" (only a command job, which the stale-keg scan makes after the upgrade). Both
   // come from ownerOps' restartPlan and derive, which waiter.test.ts covers directly.
+});
+
+describe("before says not now (exit 75), couldNotRun, and the hooks' environment (OUP-747)", () => {
+  test("75 from before: nothing changed, no brew upgrade, no after, no record, no notice, no stop task; one log line and one note; the next run upgrades", async () => {
+    // Fails on: the NOT_NOW_RC branch of runHookEnd / the `typeof hook === "object"` branch in upgradeFormula (75 was a failure: after ran, FAILED, a notice).
+    const r = await rcRun({ answer: (l) => (l === "svcctl off --now" ? { rc: 75, out: "", err: "" } : undefined) });
+    expect(r.flow).toEqual(["svcctl off --now"]);
+    expect(r.files.has(PENDING)).toBe(false);
+    // No notice of its own (the run's closing summary is not one).
+    expect(r.notices().filter((n) => /FAILED|release check|before/.test(n.replace(/^send-notice .*\n?brew:.*$/m, "")) && n.includes("⚠️"))).toEqual([]);
+    expect(r.res.log.filter((l) => l.includes("— not now"))).toEqual(["  release check gadget: before svcctl off --now — not now (rc 75): nothing changed; gadget is not upgraded this run, the next run asks again"]);
+    expect(r.brew).toContain("gadget waits: before says not now");
+    expect(r.brew).not.toContain("FAILED");
+    expect(r.res.rc).toBe(0);
+    const lines: string[] = [];
+    await runStopTasks((l) => lines.push(l));
+    expect(r.calls.filter((c) => c.startsWith("svcctl"))).toEqual(["svcctl off --now"]);
+    expect(lines).toEqual([]);
+    resetStopping();
+    const next = await rcRun();
+    expect(next.flow).toEqual(["svcctl off --now", "brew upgrade example/tap/gadget", "/opt/gate.test/check GATE_VERSION=1.3.0", "svcctl on"]);
+  });
+  test("75 with a line printed: the log line and the note end with its last non-empty line; stdout wins over stderr, control characters and \"; \" are cleaned, no other exit code gets one", async () => {
+    // Fails on: saidNote(r) in runHookEnd and the note's `hook.notNow` in upgradeFormula (the reason was not said).
+    const said = async (out: string, err = "") => rcRun({ answer: (l) => (l === "svcctl off --now" ? { rc: 75, out, err } : undefined) });
+    const one = await said("checking\n\nanother host has the turn\n\n");
+    expect(one.brew).toContain("gadget waits: before says not now: another host has the turn");
+    expect(one.res.log.filter((l) => l.includes("— not now"))).toHaveLength(1);
+    expect(one.res.log.find((l) => l.includes("— not now"))!.endsWith("the next run asks again: another host has the turn")).toBe(true);
+    const err = await said("stdout line\n", "1.9.2 failed on another host\n");
+    expect(err.brew).toContain("before says not now: stdout line");
+    const dirty = await said("a\u001b[31m red\u0007; b (c)\n");
+    const note = dirty.brew.match(/gadget waits: before says not now: ([^,]*)/)?.[1] ?? "";
+    expect(note).not.toMatch(/[\u0000-\u001f;()]/);
+    expect(note).toContain("red");
+    expect(dirty.res.log.find((l) => l.includes("— not now"))).not.toMatch(/[\u0000-\u001f]/);
+  });
+  test("75 with nothing printed: the text as without a reason", async () => {
+    const r = await rcRun({ answer: (l) => (l === "svcctl off --now" ? { rc: 75, out: "\n  \n", err: "" } : undefined) });
+    expect(r.brew).toContain("gadget waits: before says not now");
+    expect(r.brew).not.toContain("before says not now:");
+    expect(r.res.log.find((l) => l.includes("— not now"))!.endsWith("the next run asks again")).toBe(true);
+  });
+  test("75 on the first of two formulas: the second goes on", async () => {
+    // Fails on: a return code other than "held" for not now (counted the formula failed, so rc 1). The ungated formula is upgraded in its own earlier step: only a second gated formula would follow the first in order, and the rig has one.
+    const r = await rcRun({
+      script: { formulas: "gadget zeta-b", verbose: "example/tap/gadget (1.2.0) < 1.3.0\nzeta-b (1.0) < 1.1", formulaTaps: { gadget: "example/tap", "zeta-b": "homebrew/core" } },
+      answer: (l) => (l === "svcctl off --now" ? { rc: 75, out: "", err: "" } : undefined),
+    });
+    expect(r.calls).not.toContain("brew upgrade example/tap/gadget");
+    expect(r.calls).toContain("brew upgrade zeta-b");
+    expect(r.calls).toContain("svcctl off --now");
+    expect(r.res.rc).toBe(0);
+    expect(r.brew).toContain("gadget waits: before says not now");
+  });
+  test.each([74, 76, 1, 124])("exit %i of before is a failure as today: not upgraded, after owed and run, FAILED, notified", async (rc) => {
+    // Fails on: a not-now test that matches more than 75 (the equality in runHookEnd).
+    const r = await rcRun({ answer: (l) => (l === "svcctl off --now" ? { rc, out: "", err: "" } : undefined) });
+    expect(r.flow).toEqual(["svcctl off --now", "svcctl on"]);
+    expect(r.brew).toContain("FAILED: gadget");
+    expect(r.notices().some((n) => n.includes(`before FAILED (rc ${rc})`))).toBe(true);
+  });
+  test("a before that times out is a failure, not a not now", async () => {
+    const r = await rcRun({ answer: (l) => (l === "svcctl off --now" ? { rc: 75, out: "", err: "", timedOut: true } : undefined) });
+    expect(r.flow).toEqual(["svcctl off --now", "svcctl on"]);
+    expect(r.notices().some((n) => n.includes("before FAILED (timeout)"))).toBe(true);
+  });
+  test("exit 75 of the check or of after has no new meaning", async () => {
+    // Fails on: the `which === "before"` term of the not-now test (after 75 was read as not now, hiding a failed after).
+    const a = await rcRun({ answer: (l) => (l === "svcctl on" ? { rc: 75, out: "", err: "" } : undefined) });
+    expect(a.brew).toContain("FAILED: release-check-after:gadget");
+    expect(a.res.log.some((l) => l.includes("— not now"))).toBe(false);
+    const c = await rcRun({ check: { "1.3.0": [75] } });
+    expect(c.brew).toContain("gadget 1.3.0 check could not run (rc 75), kept");
+  });
+  test("a signal during before: the record and the stop task stay, after is owed and runs from the stop path", async () => {
+    // Fails on: removing the record or the stop task for a before that was killed (only an exit of 75 does that).
+    const r = await rcRun({ stopAt: "svcctl off --now" });
+    expect(r.calls).not.toContain("brew upgrade example/tap/gadget");
+    expect(r.files.has(PENDING)).toBe(true);
+    await runStopTasks(() => {});
+    expect(r.calls.filter((c) => c.startsWith("svcctl"))).toEqual(["svcctl off --now", "svcctl on"]);
+    resetStopping();
+  });
+
+  const FAIL = { ...CHECK, couldNotRun: "fail" as const };
+  const FAILED_FLOW = ["svcctl off --now", "brew upgrade example/tap/gadget", "/opt/gate.test/check GATE_VERSION=1.3.0", "brew uninstall example/tap/gadget", "brew link example/tap/gadget", "/opt/gate.test/check GATE_VERSION=1.2.0", "svcctl on"];
+  test("couldNotRun fail, exit 2: one attempt (no retry), rollback, hold, the restored version passes, after runs with result fail; the log and the notice say what happened", async () => {
+    // Fails on: the asFail branch of runCheck (a kept version, no rollback).
+    const r = await rcRun({ cfg: { releaseChecks: [FAIL] }, check: { "1.3.0": [2] } });
+    expect(r.flow).toEqual(FAILED_FLOW);
+    expect(r.res.log).toContain("  release check gadget 1.3.0: attempt 1/2 could not run (rc 2), counted as a fail");
+    expect(JSON.parse(r.files.get(HOLD)!)).toMatchObject({ version: "1.3.0", from: "1.2.0" });
+    expect(r.brew).toContain("FAILED: release-check:gadget");
+    expect(r.notices().some((n) => n.includes("release check FAILED: gadget 1.3.0") && n.includes("could not run (rc 2), counted as a fail"))).toBe(true);
+    expect(hookEnv(r, "svcctl on")).toMatchObject({ GATE_RESULT: "fail", GATE_CURRENT: "1.2.0", GATE_VERSION: "1.3.0" });
+  });
+  test("couldNotRun fail, a timeout and a killed child (rc 137) are confirmed fails too", async () => {
+    // Fails on: the `r.timedOut ||` term (a timeout stayed a kept version) and the `rc !== 0 && rc !== 1` term.
+    const timeout = await rcRun({ cfg: { releaseChecks: [FAIL] }, answer: (l, _a, o) => (l === "/opt/gate.test/check" && o?.env?.GATE_VERSION === "1.3.0" ? { rc: 0, out: "", err: "", timedOut: true } : undefined) });
+    expect(timeout.flow.includes("brew uninstall example/tap/gadget")).toBe(true);
+    expect(timeout.res.log).toContain("  release check gadget 1.3.0: attempt 1/2 timeout after 900 s, counted as a fail");
+    expect(timeout.notices().some((n) => n.includes("could not run (timeout), counted as a fail"))).toBe(true);
+    expect(hookEnv(timeout, "svcctl on")?.GATE_RESULT).toBe("fail");
+    const killed = await rcRun({ cfg: { releaseChecks: [FAIL] }, check: { "1.3.0": [137] } });
+    expect(killed.flow).toEqual(FAILED_FLOW);
+    expect(killed.files.has(HOLD)).toBe(true);
+  });
+  test("couldNotRun fail: exit 1 is still retried; a could-not-run after a FAIL ends it as a fail", async () => {
+    const r = await rcRun({ cfg: { releaseChecks: [FAIL] }, check: { "1.3.0": [1, 0] } });
+    expect(r.brew).toContain("release check: gadget 1.3.0 PASS");
+    const s = await rcRun({ cfg: { releaseChecks: [{ ...FAIL, retries: 3 }] }, check: { "1.3.0": [1, 2] } });
+    expect(s.flow.filter((c) => c === "/opt/gate.test/check GATE_VERSION=1.3.0")).toHaveLength(2);
+    expect(s.files.has(HOLD)).toBe(true);
+  });
+  test("couldNotRun fail on the restored version: not a pass, after is not run, the loud notice says it", async () => {
+    // Fails on: the same asFail branch for phase "restored" (a could-not-run restored version let after run).
+    const r = await rcRun({ cfg: { releaseChecks: [FAIL] }, check: { "1.3.0": [1, 1], "1.2.0": [2] } });
+    expect(r.flow.includes("svcctl on")).toBe(false);
+    expect(r.res.log).toContain("  release check gadget: after not run — the host stays as before left it");
+    expect(r.notices().some((n) => n.includes("🚨") && n.includes("FAILED too") && n.includes("could not run (rc 2), counted as a fail"))).toBe(true);
+  });
+  test("the default (and an explicit keep) with exit 2: kept, as today", async () => {
+    for (const rc of [CHECK, { ...CHECK, couldNotRun: undefined }]) {
+      const r = await rcRun({ cfg: { releaseChecks: [rc] }, check: { "1.3.0": [2] } });
+      expect(r.flow).toEqual(["svcctl off --now", "brew upgrade example/tap/gadget", "/opt/gate.test/check GATE_VERSION=1.3.0", "svcctl on"]);
+      expect(r.res.log).toContain("  release check gadget 1.3.0: attempt 1/2 could not run (rc 2)");
+      expect(hookEnv(r, "svcctl on")).toMatchObject({ GATE_RESULT: "kept", GATE_CURRENT: "1.3.0" });
+    }
+  });
+  test("exit 2 with the default and a script that applies the documented test: after gets kept and exits 0, the record goes, and the next run does not hold the formula", async () => {
+    // Fails on: the kept value of hookEnv (after was called with none and the new version: the script refused in every run and the formula was held for good).
+    const r = await rcRun({ check: { "1.3.0": [2] }, answer: readmeAfter });
+    const e = hookEnv(r, "svcctl on")!;
+    expect(e).toEqual({ GATE_FORMULA: "gadget", GATE_FROM: "1.2.0", GATE_VERSION: "1.3.0", GATE_RESULT: "kept", GATE_CURRENT: "1.3.0" });
+    expect(!(e.GATE_RESULT === "none" && (e.GATE_CURRENT === "" || e.GATE_CURRENT !== e.GATE_FROM))).toBe(true); // the documented test lets it through
+    expect(r.files.has(PENDING)).toBe(false);
+    // A newer release is upgraded to in the next run (an open record would hold the formula).
+    const next = await rcRun({ startLinked: "1.3.0", candidate: "1.4.0", files: Object.fromEntries(r.files) });
+    expect(next.res.log.join("\n")).not.toContain("is not finished");
+    expect(next.flow).toContain("brew upgrade example/tap/gadget");
+  });
+  test("kept needs a version other than the one before: a record ended with the version unchanged gives none", async () => {
+    // Fails on: the `cur !== p.from` guard of kept in hookEnv (a version that did not change was called kept).
+    const rec = { formula: "gadget", full: "example/tap/gadget", rack: "/brew/Cellar/gadget", from: "1.2.0", to: "1.3.0", beforeRan: true, upgraded: true, ownerRestarted: true, after: "run", ended: true, at: "2026-10-26 03:00" };
+    const r = await rcRun({ startLinked: "1.2.0", candidate: "1.2.0", script: { formulas: "", verbose: "" }, files: { [PENDING]: `${JSON.stringify(rec)}\n` } });
+    expect(hookEnv(r, "svcctl on")).toMatchObject({ GATE_RESULT: "none", GATE_CURRENT: "1.2.0" });
+  });
+  test("couldNotRun fail with oupdate stopping during the check: no verdict, nothing rolled back, the record stays", async () => {
+    // Fails on: a verdict taken from a check killed by the stop (resume reads o.stopping() before any verdict).
+    const r = await rcRun({ cfg: { releaseChecks: [FAIL] }, stopAtCheck: "1.3.0" });
+    expect(r.calls.some((c) => c.startsWith("brew uninstall"))).toBe(false);
+    expect(r.files.has(HOLD)).toBe(false);
+    expect(JSON.parse(r.files.get(PENDING)!).verdict).toBeUndefined();
+    resetStopping();
+  });
+
+  test("the environment of before: formula, the version in use and the candidate; no result", async () => {
+    const r = await rcRun();
+    expect(hookEnv(r, "svcctl off --now")).toEqual({ GATE_FORMULA: "gadget", GATE_FROM: "1.2.0", GATE_VERSION: "1.3.0" });
+  });
+  test("the environment of after: PASS gives result pass; the version in use is read fresh", async () => {
+    const r = await rcRun();
+    expect(hookEnv(r, "svcctl on")).toEqual({ GATE_FORMULA: "gadget", GATE_FROM: "1.2.0", GATE_VERSION: "1.3.0", GATE_RESULT: "pass", GATE_CURRENT: "1.3.0" });
+  });
+  test("the environment of after: no verdict (the installed version cannot be read) gives result none and an empty GATE_CURRENT", async () => {
+    // Fails on: the `?? ""` of hookEnv (an unread version was passed as "undefined").
+    const { before: _, ...afterOnly } = CHECK;
+    const r = await rcRun({ optUnreadable: true, cfg: { releaseChecks: [afterOnly] } });
+    expect(hookEnv(r, "svcctl on")).toEqual({ GATE_FORMULA: "gadget", GATE_FROM: "1.2.0", GATE_RESULT: "none", GATE_CURRENT: "" });
+  });
+  test("after on the stop path before the check runs with result none and the new version; its refusal keeps it owed, and the next run finishes the check and calls it with pass", async () => {
+    // Fails on: GATE_RESULT / GATE_CURRENT missing on the stop path, or an after that is not kept owed when it exits non-zero.
+    let upgraded = false;
+    let fired = false;
+    let afterRc = 1;
+    const answer = (l: string) => {
+      if (l === "svcctl on") return { rc: afterRc, out: "", err: "" };
+      if (l === "brew upgrade example/tap/gadget") upgraded = true;
+      else if (upgraded && !fired && l.includes("lsof")) {
+        fired = true;
+        return killLive(0).then(() => undefined);
+      }
+      return undefined;
+    };
+    const first = await rcRun({ answer });
+    expect(first.calls.some((c) => c.startsWith("/opt/gate.test/check"))).toBe(false);
+    await runStopTasks(() => {});
+    resetStopping();
+    const stopEnv = first.envs.filter((e) => e.line === "svcctl on").at(-1)?.env;
+    expect(stopEnv).toEqual({ GATE_FORMULA: "gadget", GATE_FROM: "1.2.0", GATE_VERSION: "1.3.0", GATE_RESULT: "none", GATE_CURRENT: "1.3.0" });
+    expect(JSON.parse(first.files.get(PENDING)!).afterRan).toBeUndefined();
+    afterRc = 0;
+    const next = await rcRun({ startLinked: "1.3.0", script: { formulas: "", verbose: "" }, files: { [PENDING]: first.files.get(PENDING)! } });
+    expect(next.flow).toEqual(["/opt/gate.test/check GATE_VERSION=1.3.0", "svcctl on"]);
+    expect(hookEnv(next, "svcctl on")).toMatchObject({ GATE_RESULT: "pass", GATE_VERSION: "1.3.0", GATE_CURRENT: "1.3.0" });
+    expect(next.files.has(PENDING)).toBe(false);
+  });
+  test("a stop inside the brew upgrade (the new keg linked): after is called with GATE_VERSION the new version, as GATE_CURRENT is", async () => {
+    // Fails on: the GATE_VERSION fill from GATE_CURRENT in hookEnv (a script comparing the two put the host back unproven).
+    const r = await rcRun({ answer: (l) => (l === "brew upgrade example/tap/gadget" ? killLive(0).then(() => undefined) : l === "svcctl on" ? { rc: 1, out: "", err: "" } : undefined) });
+    await runStopTasks(() => {});
+    resetStopping();
+    expect(JSON.parse(r.files.get(PENDING)!).to).toBeUndefined();
+    expect(r.envs.filter((e) => e.line === "svcctl on").at(-1)?.env).toEqual({ GATE_FORMULA: "gadget", GATE_FROM: "1.2.0", GATE_VERSION: "1.3.0", GATE_RESULT: "none", GATE_CURRENT: "1.3.0" });
+  });
+  test("a stop in the read after the upgrade: the same", async () => {
+    let upgraded = false;
+    let fired = false;
+    const r = await rcRun({
+      answer: (l) => {
+        if (l === "svcctl on") return { rc: 1, out: "", err: "" };
+        if (l === "brew upgrade example/tap/gadget") upgraded = true;
+        else if (upgraded && !fired && l.startsWith("brew info --json=v2")) {
+          fired = true;
+          return killLive(0).then(() => ({ rc: 143, out: "", err: "" }));
+        }
+        return undefined;
+      },
+    });
+    await runStopTasks(() => {});
+    resetStopping();
+    expect(JSON.parse(r.files.get(PENDING)!).to).toBeUndefined();
+    expect(r.envs.filter((e) => e.line === "svcctl on").at(-1)?.env).toMatchObject({ GATE_VERSION: "1.3.0", GATE_CURRENT: "1.3.0", GATE_RESULT: "none" });
+  });
+  test("GATE_VERSION is not made up when the version in use is still the one before", async () => {
+    const { before: _, ...afterOnly } = CHECK;
+    const r = await rcRun({ optUnreadable: false, cfg: { releaseChecks: [afterOnly] }, answer: (l) => (l === "brew upgrade example/tap/gadget" ? { rc: 1, out: "", err: "" } : undefined) });
+    const e = r.envs.find((x) => x.line === "svcctl on")?.env;
+    expect(e?.GATE_CURRENT).toBe("1.2.0");
+    expect(e && "GATE_VERSION" in e).toBe(false);
+  });
+  test("not now waits like a busy host: never stuck, over three runs in a row, with a neutral line", async () => {
+    // Fails on: `b.notNowHeld.push` in the not-now branch of upgradeFormula (the formula counted as stuck from the first run).
+    let files: Record<string, string> | undefined;
+    for (let i = 0; i < 3; i++) {
+      const r = await rcRun({ files, answer: (l) => (l === "svcctl off --now" ? { rc: 75, out: "", err: "" } : undefined) });
+      expect(r.brew).not.toContain("STUCK");
+      expect(r.res.log.some((l) => l.startsWith("  waiting, not stuck (its before said not now): gadget="))).toBe(true);
+      expect(r.res.log.some((l) => l.includes("this host is busy"))).toBe(false);
+      files = Object.fromEntries(r.files);
+    }
+  });
+  test("the reason is the last non-empty line of stdout; stderr only when stdout has none", async () => {
+    // Fails on: the order of the two saidNote calls in runHookEnd (a client's warning on stderr hid the reason).
+    const said = (out: string, err: string) => rcRun({ answer: (l) => (l === "svcctl off --now" ? { rc: 75, out, err } : undefined) });
+    expect((await said("another host has the turn\n", "warning: slow\n")).brew).toContain("before says not now: another host has the turn");
+    expect((await said("\n", "warning: slow\n")).brew).toContain("before says not now: warning: slow");
+  });
+  test("a dry run with a pending record and runAs names the same variables for its after", async () => {
+    // Fails on: HOOK_VARS in the dry-run line of a pending record (run-release.ts).
+    const rec = { formula: "gadget", full: "example/tap/gadget", rack: "/brew/Cellar/gadget", from: "1.2.0", to: "1.3.0", beforeRan: true, upgraded: true, after: "run", at: "2026-10-26 03:00" };
+    const r = await rcRun({ dryRun: true, startLinked: "1.3.0", script: { formulas: "", verbose: "" }, cfg: { releaseChecks: [{ ...CHECK, runAs: "gate" }] }, files: { [PENDING]: `${JSON.stringify(rec)}\n` } });
+    const HOOK = "/usr/bin/sudo -n -u gate -H --preserve-env=GATE_FORMULA,GATE_FROM,GATE_VERSION,GATE_RESULT,GATE_CURRENT --";
+    expect(r.res.log.some((l) => l.includes("1.3.0 pending — would restart its owner") && l.includes(`then after [${HOOK} svcctl on]`))).toBe(true);
+  });
+  test("the dry-run lines name the same variables as the live hooks", async () => {
+    // Fails on: HOOK_VARS in the dry-run asUser calls (the line named --preserve-env=GATE_VERSION only).
+    const r = await rcRun({ dryRun: true, cfg: { releaseChecks: [{ ...CHECK, runAs: "gate" }] } });
+    const HOOK = "/usr/bin/sudo -n -u gate -H --preserve-env=GATE_FORMULA,GATE_FROM,GATE_VERSION,GATE_RESULT,GATE_CURRENT --";
+    expect(r.res.log.some((l) => l.includes(`before [${HOOK} svcctl off --now]`) && l.includes(`then after [${HOOK} svcctl on]`))).toBe(true);
+  });
+
 });

@@ -121,6 +121,29 @@ describe("runHook with a hook that prints past the output bound", () => {
   });
 });
 
+describe("the reads of GATE_CURRENT", () => {
+  test("a brew that does not answer holds after up for the bound only: GATE_CURRENT is empty and the hook still runs", async () => {
+    // Fails on: the race with the bound in hookEnv (release-checks.ts): after waited for a brew read that never came back.
+    const seen: { line: string; env?: Record<string, string>; timeoutMs?: number }[] = [];
+    const e = {
+      exec: async (argv: string[], o?: { env?: Record<string, string>; timeoutMs?: number }) => {
+        seen.push({ line: argv.join(" "), env: o?.env, timeoutMs: o?.timeoutMs });
+        if (argv[0] === "brew") await new Promise((r) => setTimeout(r, 3000));
+        return { rc: 0, out: "", err: "" };
+      },
+      brew: "brew", log: [] as string[], notify: async () => {}, host: "h", currentMs: 50, isDir: async () => true,
+    } as unknown as ReleaseEnv;
+    const p = { formula: "gadget", full: "gadget", rack: "/r", from: "1.2.0", to: "1.3.0", beforeRan: true } as PendingCheck;
+    const t0 = Date.now();
+    expect(await runHook(e, { ...CHECK, after: ["svcctl", "on"] }, "after", p)).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(2500);
+    const brewReads = seen.filter((s) => s.line.startsWith("brew "));
+    expect(brewReads.length).toBeGreaterThan(0);
+    for (const s of brewReads) expect(s.timeoutMs).toBeLessThanOrEqual(50);
+    expect(seen.find((s) => s.line === "svcctl on")?.env).toEqual({ GATE_FORMULA: "gadget", GATE_FROM: "1.2.0", GATE_VERSION: "1.3.0", GATE_RESULT: "none", GATE_CURRENT: "" });
+  });
+});
+
 describe("runCheck", () => {
   test("PASS at exit 0, with GATE_VERSION set to the version checked", async () => {
     const h = env();

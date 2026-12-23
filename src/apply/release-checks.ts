@@ -3,7 +3,7 @@
 // skips it), then after the upgrade and its owner's restart the check command runs with
 // GATE_VERSION=<the installed version>. Exit 0 is PASS, exit 1 FAIL (rerun up to `retries` more
 // times; FAIL every time is a confirmed fail), anything else or a timeout is "could not run": no
-// verdict, the new version stays.
+// verdict, the new version stays (with couldNotRun "fail" it is a confirmed fail instead, not retried).
 //
 // Every attempt of every check (on the new version, and on the restored one after a rollback; a
 // retry as much as the first) runs only through the pre-check gate (preCheckGate), which runCheck
@@ -39,6 +39,7 @@ import { join, resolve } from "node:path";
 import type { ReleaseCheck } from "./config.ts";
 import { LOG_ONLY, type Exec } from "./exec.ts";
 import type { QueuedOwner } from "./owner-waiter.ts";
+import { saidNote } from "./failure-tail.ts";
 import { restoredLine } from "./tailscale-root-copy.ts";
 import { recordDir, recordPath, recordText, type SweepRecord } from "./tailscale-sweep.ts";
 
@@ -88,7 +89,7 @@ export interface PendingCheck {
   ownerRestarted?: boolean;
   /** The check's verdict on `to`, and its output tail. */
   verdict?: Verdict["kind"];
-  /** For a could-not-run verdict: rc N or timeout. */
+  /** For a could-not-run verdict (kept, or counted as a fail with couldNotRun "fail"): rc N or timeout. */
   why?: string;
   tail?: string[];
   /**
@@ -149,9 +150,15 @@ export function findCheck(checks: readonly ReleaseCheck[] | undefined, name: str
 }
 
 /** The argv as run: through `sudo -n -u <user> -H` when the check names a user (oupdate runs as root). */
-export function asUser(rc: ReleaseCheck, argv: string[]): string[] {
-  return rc.runAs ? ["/usr/bin/sudo", "-n", "-u", rc.runAs, "-H", "--preserve-env=GATE_VERSION", "--", ...argv] : argv;
+export function asUser(rc: ReleaseCheck, argv: string[], names: readonly string[] = ["GATE_VERSION"]): string[] {
+  return rc.runAs ? ["/usr/bin/sudo", "-n", "-u", rc.runAs, "-H", `--preserve-env=${names.join(",")}`, "--", ...argv] : argv;
 }
+
+/** The variables before and after get (each also named in sudo's --preserve-env with runAs). */
+export const HOOK_VARS = ["GATE_FORMULA", "GATE_FROM", "GATE_VERSION", "GATE_RESULT", "GATE_CURRENT"] as const;
+
+/** What the check said, as after reads it: pass, fail (the new version failed and the restored one passed) or none (no verdict yet: a stop; kept is made in hookEnv). */
+export const gateResult = (p: Pick<PendingCheck, "verdict" | "restoredVerdict">): "pass" | "fail" | "none" => (p.restoredVerdict === "pass" ? "fail" : p.verdict === "pass" ? "pass" : "none");
 
 export interface BrewView {
   full: string;
@@ -280,6 +287,8 @@ export async function brewView(exec: Exec, brew: string, name: string, keg?: Keg
 export interface ReleaseEnv {
   /** Never throws on a timeout: it is returned (timedOut). */
   exec: Exec;
+  /** The most the reads of GATE_CURRENT take in all (default 15 s); a test shortens it. */
+  currentMs?: number;
   brew: string;
   stateDir: string;
   host: string;
@@ -412,22 +421,73 @@ export async function loadPending(env: Pick<ReleaseEnv, "readFile" | "listDir" |
 
 const tailOf = (out: string, n = 15) => out.split("\n").map((l) => l.trimEnd()).filter(Boolean).slice(-n);
 
+/** Exit 75 of before: this host is not up this time; nothing was changed by it. */
+export const NOT_NOW_RC = 75;
+
+/** The environment of a hook: the formula, the version before and the new one when known; after also the result and the version in use right now (read fresh; empty when it cannot be read). */
+async function hookEnv(env: ReleaseEnv, rc: ReleaseCheck, which: "before" | "after", p: PendingCheck, candidate: string | undefined): Promise<Record<string, string>> {
+  const out: Record<string, string> = { GATE_FORMULA: shortName(rc.formula), GATE_FROM: p.from };
+  const to = p.to ?? candidate;
+  if (to) out.GATE_VERSION = to;
+  if (which === "after") {
+    // The reads take at most CURRENT_READ_MS in all (the stop path must not be held up by a brew that does not answer); past that the version is empty.
+    const total = env.currentMs ?? CURRENT_READ_MS;
+    const until = Date.now() + total;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<undefined>((res) => {
+      timer = setTimeout(() => res(undefined), total);
+    });
+    const bounded: Exec = (argv, o = {}) => env.exec(argv, { ...o, timeoutMs: Math.max(1, Math.min(o.timeoutMs ?? total, until - Date.now())) });
+    let cur = "";
+    try {
+      const v = await Promise.race([brewView(bounded, env.brew, p.full, kegDirFor(env)), late]);
+      cur = (rc.builtin ? (v?.optState === "ok" ? v.opt : undefined) : v?.current) ?? "";
+    } catch {
+      cur = "";
+    } finally {
+      clearTimeout(timer);
+    }
+    out.GATE_CURRENT = cur;
+    // kept: the record is over with no pass and no restored pass (a check that could not run and was kept, or given up after the owner waits) and a version other than the one before is in use: no later run checks it again, so the script decides.
+    const result = gateResult(p);
+    out.GATE_RESULT = result === "none" && p.ended && cur !== "" && cur !== p.from ? "kept" : result;
+    // A stop inside the upgrade leaves the record without its new version while the new keg may already be in use: that version is then the new one.
+    if (!p.to && !out.GATE_VERSION && cur && cur !== p.from) out.GATE_VERSION = cur;
+  }
+  return out;
+}
+
+/** The most the reads of GATE_CURRENT take in all. */
+const CURRENT_READ_MS = 15_000;
+
 /** before or after; true when it exited 0. A failure is logged and notified. */
-export async function runHook(env: ReleaseEnv, rc: ReleaseCheck, which: "before" | "after"): Promise<boolean> {
-  const argv = asUser(rc, rc[which]!);
+export async function runHook(env: ReleaseEnv, rc: ReleaseCheck, which: "before" | "after", p?: PendingCheck, candidate?: string): Promise<boolean> {
+  return (await runHookEnd(env, rc, which, p, candidate)) === "ok";
+}
+
+/** As runHook, and `{ notNow }` when before exited 75 (one log line, no notice, nothing failed; `notNow` is the last non-empty line of its stdout, or of its stderr when stdout has none, cleaned and cut as a note, or ""). Exit 75 of after has no such meaning. */
+export async function runHookEnd(env: ReleaseEnv, rc: ReleaseCheck, which: "before" | "after", p?: PendingCheck, candidate?: string): Promise<"ok" | "failed" | { notNow: string }> {
+  const argv = asUser(rc, rc[which]!, p ? HOOK_VARS : undefined);
   const f = shortName(rc.formula);
+  const vars = p ? await hookEnv(env, rc, which, p, candidate) : undefined;
   // Log-only: the output feeds tailOf and nothing else, so a hook that prints past the bound and exits 0 still passes.
-  const r = await env.exec(argv, { timeoutMs: rc.timeoutSec * 1000, ...LOG_ONLY });
+  const r = await env.exec(argv, { ...(vars ? { env: vars } : {}), timeoutMs: rc.timeoutSec * 1000, ...LOG_ONLY });
+  if (which === "before" && r.rc === NOT_NOW_RC && !r.timedOut) {
+    // The last non-empty line of stdout; stderr only when stdout has none (a client's progress and warnings go to stderr).
+    const notNow = saidNote({ out: r.out, err: "" }) || saidNote({ out: "", err: r.err });
+    env.log.push(`  release check ${f}: before ${argv.join(" ")} — not now (rc ${NOT_NOW_RC}): nothing changed; ${f} is not upgraded this run, the next run asks again${notNow ? `: ${notNow}` : ""}`);
+    return { notNow };
+  }
   const ok = r.rc === 0 && !r.timedOut;
   const why = r.timedOut ? "timeout" : `rc ${r.rc}`;
   env.log.push(`  release check ${f}: ${which} ${argv.join(" ")} — ${ok ? "ok" : `FAILED (${why})`}`);
   if (!ok) await env.notify(`⚠️ <b>${env.host} release check ${f}: ${which} FAILED (${why})</b>\n${argv.join(" ")}\n${tailOf(`${r.out}${r.err}`, 5).join("\n")}\nLog: ${env.logFile ?? "-"}`);
-  return ok;
+  return ok ? "ok" : "failed";
 }
 
 export interface Verdict {
   kind: "pass" | "fail" | "error";
-  /** For error: rc N or timeout. */
+  /** For error, and for a fail that was a could-not-run counted as one: rc N or timeout. */
   why: string;
   attempts: number;
   tail: string[];
@@ -446,7 +506,7 @@ export type AttemptGate = () => Promise<OwnerResult>;
 
 /**
  * The check on one version: PASS at the first exit 0, FAIL when every attempt exits 1, error at the
- * first other exit or timeout. Every attempt, a retry as much as the first, runs only after `gate`
+ * first other exit or timeout (a FAIL at once, not retried, with couldNotRun "fail"). Every attempt, a retry as much as the first, runs only after `gate`
  * said ok right before it (the owner may respawn on another keg between attempts): a gate that says
  * anything else ends the check blocked, and the FAILs of the attempts before it are no verdict (the
  * record waits as for a gate that blocked the first attempt).
@@ -465,8 +525,14 @@ export async function runCheck(env: ReleaseEnv, rc: ReleaseCheck, version: strin
     // Log-only: the output feeds tailOf and nothing else, so a check that prints past the bound keeps its real exit code (a FAIL still rolls back), never rc 125 ("could not run").
     const r = await env.exec(argv, { env: { GATE_VERSION: version, ...(phase === "restored" ? { GATE_PHASE: "restored" } : {}) }, timeoutMs: rc.timeoutSec * 1000, ...LOG_ONLY });
     tail = tailOf(`${r.out}${r.err}`);
-    const said = r.timedOut ? `timeout after ${rc.timeoutSec} s` : r.rc === 0 ? "PASS" : r.rc === 1 ? "FAIL" : `could not run (rc ${r.rc})`;
+    // couldNotRun "fail": an attempt that could not run (an exit other than 0 and 1, a timeout, a start that failed, a killed child) is a confirmed fail, not retried. Not for the built-in check.
+    const asFail = rc.couldNotRun === "fail" && !rc.builtin && (r.timedOut || (r.rc !== 0 && r.rc !== 1));
+    const said = (r.timedOut ? `timeout after ${rc.timeoutSec} s` : r.rc === 0 ? "PASS" : r.rc === 1 ? "FAIL" : `could not run (rc ${r.rc})`) + (asFail ? ", counted as a fail" : "");
     env.log.push(`  release check ${f} ${version}: attempt ${n}/${total} ${said}`);
+    if (asFail) {
+      const why = r.timedOut ? "timeout" : `rc ${r.rc}`;
+      return { kind: "fail", why, attempts: n, tail: [`could not run (${why}), counted as a fail`, ...tail] };
+    }
     if (r.timedOut) return { kind: "error", why: "timeout", attempts: n, tail };
     if (r.rc === 0) return { kind: "pass", why: "", attempts: n, tail };
     if (r.rc !== 1) return { kind: "error", why: `rc ${r.rc}`, attempts: n, tail };

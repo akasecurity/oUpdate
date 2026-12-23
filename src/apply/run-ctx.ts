@@ -332,6 +332,8 @@ export function newBrewState(dryRun: boolean) {
     sweepNotes: [] as string[],
     /** Formulae held because the host is busy (both the name as listed and its last segment): waiting, never counted as stuck. */
     busyHeld: [] as string[],
+    /** Formulae whose before said not now (both names): waiting on the host, never counted as stuck, with a line of their own. */
+    notNowHeld: [] as string[],
     rcHeld: [] as string[],
     rcHeldNames: [] as string[],
     /** Formulae named bun held because this process is that Homebrew binary. */

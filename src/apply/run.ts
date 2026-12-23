@@ -456,7 +456,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
         return;
       }
       const lines: string[] = [];
-      const ok = await runHook({ ...rcEnv, exec: (a, o = {}) => rcEnv.exec(a, { ...o, force: true }), log: lines, notify: async () => {} }, rc, "after");
+      const ok = await runHook({ ...rcEnv, exec: (a, o = {}) => rcEnv.exec(a, { ...o, force: true }), log: lines, notify: async () => {} }, rc, "after", p);
       for (const l of lines) lg(l);
       lg(`  release check ${p.formula}: stopped — after ${ok ? "ran" : "FAILED, owed by the next run"}`);
       if (ok) {
@@ -723,7 +723,11 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     const busyHeld = (item: string) => b.busyHeld.includes(nameOf(item));
     const busyWaiting = formulae.filter((i) => !byDesign(i) && !waitingFormula(i) && busyHeld(i));
     if (busyWaiting.length) log.push(`  waiting, not stuck (this host is busy): ${busyWaiting.join(" ")}`);
-    const s = track("brew", [...formulae.filter((i) => !byDesign(i) && !waitingFormula(i) && !busyHeld(i)), ...casks.filter((i) => !byDesign(i) && !waitingCask(i))]);
+    // Held because its before said not now (release check): waiting on the host too, with a line of its own.
+    const notNowHeld = (item: string) => b.notNowHeld.includes(nameOf(item));
+    const notNowWaiting = formulae.filter((i) => !byDesign(i) && !waitingFormula(i) && notNowHeld(i));
+    if (notNowWaiting.length) log.push(`  waiting, not stuck (its before said not now): ${notNowWaiting.join(" ")}`);
+    const s = track("brew", [...formulae.filter((i) => !byDesign(i) && !waitingFormula(i) && !busyHeld(i) && !notNowHeld(i)), ...casks.filter((i) => !byDesign(i) && !waitingCask(i))]);
     if (s !== undefined) b.stuck = s;
   });
 
