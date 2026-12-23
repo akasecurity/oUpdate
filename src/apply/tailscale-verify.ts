@@ -3,12 +3,14 @@
 // Exit 0: reach verified (the host's record says verified); 1: reach failed (the record says failed, the release check rolls back); 2: could not run (no
 // record, an older record for this version is removed, the new version stays and the sweep waits at this host). Without `-- argv` the verify is local:
 // `tailscale status --json` must exit 0 and say BackendState Running, Self.Online and a daemon Version equal to GATE_VERSION (the daemon serving the CLI is
-// the new one, not a system daemon left on the old keg), then `tailscale ping --c 3 --until-direct=false <peer>` must answer from at least one peer (all peers failing is a failed reach; none to ping is exit 2). A tailscale command that hangs past its limit or exits nonzero is a failed reach (exit 1); exit 2 is only for a tailscale that cannot be started.
+// the new one, not a system daemon left on the old keg), then `tailscale ping --c 3 --until-direct=false <peer>` must answer from at least one peer (all peers failing is a failed reach).
+// With no --peers (a host alone in tailscaleCanaryOrder, or one that is not in the list at all) and no custom command the peers are read from the Peer map of that same status (pickPeers, at most PEER_PICK); no such peer means the status alone decides (exit 0). A tailscale command that hangs past its limit or exits nonzero is a failed reach (exit 1); exit 2 is only for a tailscale that cannot be started.
 // The whole check is tried up to ATTEMPTS times before a failure is the verdict, so the record is written once, from the final verdict (the release check
 // runs it with no retry of its own). With `-- argv` that command decides (exit 0 pass, 1 fail, anything else could not run), e.g. one that runs the ping
 // from a peer.
 
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { isIP } from "node:net";
 import { constants as osConstants } from "node:os";
 import { randomBytes } from "node:crypto";
 import { baseVersion, recordDir, recordPath, recordText, sameVersion, type SweepRecord } from "./tailscale-sweep.ts";
@@ -16,6 +18,8 @@ import { baseVersion, recordDir, recordPath, recordText, sameVersion, type Sweep
 /** `cut`: the command printed more than the verify keeps, so what it said is incomplete (never a pass). */
 export type Run = (argv: string[]) => Promise<{ rc: number | undefined; out: string; cut?: boolean }>;
 
+/** The most peers a host alone pings (from its own status): the bound maxVerifyMs(3) is below the release check's 600 s. */
+export const PEER_PICK = 3;
 /** How many times the local reach check runs before a failure stands. */
 export const ATTEMPTS = 3;
 /** The longest one `tailscale status` and one `tailscale ping --c 3` may take; past it the command is stopped (SIGTERM, then SIGKILL) and counts as hung: a failed reach (exit 1), not "could not run". */
@@ -24,7 +28,7 @@ export const PING_TIMEOUT_MS = 30_000;
 /** Waited once before the first status (a daemon just restarted needs a moment) and between attempts. */
 export const SETTLE_MS = 10_000;
 export const RETRY_WAIT_MS = 15_000;
-/** The most a local verify can take with `peers` peers: the settle wait, then every attempt runs status and every ping to its limit plus the kill grace and the last second of the runner, with the wait between attempts (307 s for 2 peers). It stays below the release check's own timeout (600 s), so the check never ends on that outer timeout (which would be no verdict). */
+/** The most a local verify can take with `peers` peers: the settle wait, then every attempt runs status and every ping to its limit plus the kill grace and the last second of the runner, with the wait between attempts (307 s for 2 peers, 406 s for 3). It stays below the release check's own timeout (600 s), so the check never ends on that outer timeout (which would be no verdict). */
 export const maxVerifyMs = (peers: number) => SETTLE_MS + ATTEMPTS * (STATUS_TIMEOUT_MS + peers * PING_TIMEOUT_MS + (1 + peers) * (KILL_GRACE_MS + 1_000)) + (ATTEMPTS - 1) * RETRY_WAIT_MS;
 /** Test overrides (milliseconds): the settle and retry waits and the per-command limit. Read only when TAILSCALE_VERIFY_TEST=1 is set too, so a stray variable in a service's environment cannot shorten the production waits. */
 const fromEnv = (name: string, dflt: number) => {
@@ -58,12 +62,31 @@ export const TAILSCALE = (process.env.TAILSCALE_BIN ?? "").startsWith("/") ? pro
 
 export { baseVersion, sameVersion };
 
-/** Local reach: status ok, running, self online, the new daemon, and every peer pings (at least one peer). */
-async function localReach(run: Run, peers: string[], version: string, log: (s: string) => void): Promise<0 | 1 | 2> {
-  if (!peers.length) {
-    log("no peer to ping: the verify cannot pass (this host is alone in tailscaleCanaryOrder)");
-    return 2;
+const MOBILE_OS = new Set(["ios", "ipados", "android", "tvos"]);
+/** True for a Mullvad exit node: it carries a Location, a mullvad tag or a name under a `mullvad.` label, and answers a ping whatever this host's own state. */
+const isMullvad = (p: Record<string, unknown>) =>
+  (typeof p.Location === "object" && p.Location !== null) || (Array.isArray(p.Tags) && p.Tags.some((x) => typeof x === "string" && /mullvad/i.test(x))) || (typeof p.DNSName === "string" && /(^|\.)mullvad\.[a-z.]+$/i.test(p.DNSName));
+/**
+ * The addresses a host alone pings, from the Peer map of its status: at most PEER_PICK entries that are Online (true), have an address (the first IPv4 one, else the first of any kind, written
+ * as an address so it can never be read as an option), run an OS that is not a phone, tablet or tv (they look online while asleep) and are not a Mullvad exit node. A malformed entry is skipped. The pick
+ * is the first PEER_PICK in a fixed order by address (IPv4 numerically, otherwise as text; the sort is not numeric for IPv6), whatever order the map lists them in, so a rerun asks the same peers.
+ */
+export function pickPeers(map: unknown): string[] {
+  if (typeof map !== "object" || map === null || Array.isArray(map)) return [];
+  const found: string[] = [];
+  for (const p of Object.values(map as Record<string, unknown>)) {
+    if (typeof p !== "object" || p === null || Array.isArray(p)) continue;
+    const e = p as Record<string, unknown>;
+    if (e.Online !== true || typeof e.OS !== "string" || MOBILE_OS.has(e.OS.toLowerCase()) || isMullvad(e) || !Array.isArray(e.TailscaleIPs)) continue;
+    const ips = e.TailscaleIPs.filter((a): a is string => typeof a === "string" && isIP(a) !== 0);
+    const ip = ips.find((a) => !a.includes(":")) ?? ips[0];
+    if (ip) found.push(ip);
   }
+  return [...new Set(found)].sort((a, b) => a.localeCompare(b, "en", { numeric: true })).slice(0, PEER_PICK);
+}
+
+/** Local reach: status ok, running, self online, the new daemon, and one peer pings: the named ones, or (none named) up to PEER_PICK of the status's own Peer map; none such is a pass on the status alone. */
+async function localReach(run: Run, named: readonly string[], version: string, log: (s: string) => void): Promise<0 | 1 | 2> {
   const st = await run([TAILSCALE, "status", "--json"]);
   // Only a tailscale that cannot be started at all is "could not run"; one that hangs or exits nonzero did not reach, which is the failure the rollback exists for.
   if (st.rc === undefined) return 2;
@@ -75,7 +98,7 @@ async function localReach(run: Run, peers: string[], version: string, log: (s: s
     log("tailscale status --json: the output is longer than the verify reads — not a status");
     return 1;
   }
-  let j: { BackendState?: unknown; Version?: unknown; Self?: { Online?: unknown } };
+  let j: { BackendState?: unknown; Version?: unknown; Self?: { Online?: unknown }; Peer?: unknown };
   try {
     const parsed: unknown = JSON.parse(st.out);
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("not an object");
@@ -92,6 +115,14 @@ async function localReach(run: Run, peers: string[], version: string, log: (s: s
   if (typeof j.Version !== "string" || !sameVersion(j.Version, version)) {
     log(`tailscale status: the daemon runs ${String(j.Version)}, not ${version}`);
     return 1;
+  }
+  let peers = named;
+  if (!peers.length) {
+    peers = pickPeers(j.Peer);
+    if (!peers.length) {
+      log("no peer was asked: none is named and none online in the status (not a phone, tablet or Mullvad exit node), so the status alone decides");
+      return 0;
+    }
   }
   // One peer answering is enough (a peer asleep or rebooting is not this host's failure); every peer failing while this host is online is a failed reach.
   for (const p of peers) {

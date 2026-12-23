@@ -6,7 +6,7 @@ import { realFs } from "../../src/apply/fs.ts";
 import { psStartTime } from "../../src/apply/owner-waiter.ts";
 import { baseVersion, sameVersion } from "../../src/apply/tailscale-verify.ts";
 import { busyCheck, DEFAULT_CANARY_ORDER, recordDir, isTailscaleCask, parseSweepList, readSweep, recordName, recordPath, sweepTurn, turnFor, verifyPeers } from "../../src/apply/tailscale-sweep.ts";
-import { ATTEMPTS, KILL_GRACE_MS, maxVerifyMs, parseArgs, PING_TIMEOUT_MS, RETRY_WAIT_MS, runCommand, SETTLE_MS, STATUS_TIMEOUT_MS, verify, type Run } from "../../src/apply/tailscale-verify.ts";
+import { ATTEMPTS, KILL_GRACE_MS, maxVerifyMs, parseArgs, PEER_PICK, PING_TIMEOUT_MS, RETRY_WAIT_MS, runCommand, SETTLE_MS, STATUS_TIMEOUT_MS, verify, type Run } from "../../src/apply/tailscale-verify.ts";
 import { execFile } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
@@ -325,12 +325,12 @@ describe("the verify and its record", () => {
     }
     expect(await verify(args, harness({ "status --json": { rc: 0, out: STATUS({ Version: "1.80.2" }) }, "ping --c 3 --until-direct=false host-c": { rc: 0 }, "ping --c 3 --until-direct=false host-d": { rc: 0 } }).deps)).toBe(0);
   });
-  test("a host with no peer cannot pass or fail: exit 2, no record, an older record of the version removed", async () => {
+  test("a host with no peer named and none in its status passes on the status alone (OUP-725: it was exit 2, could not run); the status is still read first", async () => {
     const h = harness({ "status --json": { rc: 0, out: STATUS({}) } });
-    expect(await verify({ ...args, peers: [] }, h.deps)).toBe(2);
-    expect(h.ran).toEqual([]);
-    expect(h.writes).toEqual([]);
-    expect(h.removed).toEqual([recordPath("/state.test", "1.80.2")]);
+    expect(await verify({ ...args, peers: [] }, h.deps)).toBe(0);
+    expect(h.ran).toEqual([expect.stringContaining("status --json")]);
+    expect(JSON.parse(h.writes[0]![1]).status).toBe("verified");
+    expect(h.removed).toEqual([]);
   });
   test("could not run removes the version's record, so a stale one does not stand", async () => {
     const h = harness({ "status --json": { rc: undefined } });
@@ -3797,5 +3797,147 @@ describe("the Tailscale daemon labels are spelled in one place (OUP-701)", () =>
     expect(files).toContain(own);
     const offenders = files.filter((f) => f !== own && TAILSCALE_LABELS.some((l) => readFileSync(f, "utf8").includes(l)));
     expect(offenders).toEqual([]);
+  });
+});
+
+// One Mac alone (OUP-725): with no peer named (a one-host tailscaleCanaryOrder) and no custom command, the verify reads its peers from the Peer map of its own `tailscale status --json`.
+// The status shape below: Peer, HostName, DNSName, OS, Online, TailscaleIPs, Tags and ExitNodeOption were read from a real `tailscale status --json`; Location and the Mullvad tag and name are NOT in any status read so far and come from the documented form. Names and addresses are made up (documentation ranges).
+describe("the verify of a host alone: peers from the status", () => {
+  type P = Record<string, unknown>;
+  const peer = (name: string, o: P = {}): P => ({ HostName: name, DNSName: `${name}.example.test.`, OS: "linux", Online: true, TailscaleIPs: [addr(name), `2001:db8::${addr(name).split(".").at(-1)}`], Tags: ["tag:server"], ExitNodeOption: false, ...o });
+  // 192.0.2.<n>: n from the name's last character code, so every test peer has its own address.
+  const addr = (name: string) => `192.0.2.${name.charCodeAt(name.length - 1) - 90}`;
+  const status = (peers: unknown, o: P = {}) => JSON.stringify({ BackendState: "Running", Version: "1.80.2-t1a2b3c", Self: { Online: true }, Peer: peers, ...o });
+  const mapOf = (list: [string, unknown][]) => Object.fromEntries(list.map(([k, v]) => [`nodekey:${k.padEnd(8, "0")}`, v]));
+  const alone = { host: "host-a", state: "/state.test", peers: [] as string[] };
+  const harness = (statusOut: string, pings: Record<string, number> = {}) => {
+    const ran: string[] = [];
+    const logs: string[] = [];
+    const writes: [string, string][] = [];
+    const removed: string[] = [];
+    const run: Run = async (argv) => {
+      ran.push(argv.slice(1).join(" "));
+      if (argv[1] === "status") return { rc: 0, out: statusOut };
+      return { rc: pings[argv.at(-1)!] ?? 1, out: "" };
+    };
+    return { ran, logs, writes, removed, deps: { run, version: "1.80.2", now: () => new Date("2026-11-27T12:00:00Z"), write: async (_d: string, p: string, t: string) => void writes.push([p, t]), remove: async (p: string) => void removed.push(p), sleep: async () => {}, log: (s: string) => void logs.push(s) } };
+  };
+  const ping = (a: string) => `ping --c 3 --until-direct=false ${a}`;
+  test("an online peer answers: exit 0 and a verified record, the ping going to its Tailscale address", async () => {
+    // Fails on: tailscale-verify.ts localReach returning 2 for an empty peer list before the status is read (the old "no peer to ping").
+    const h = harness(status(mapOf([["k1", peer("host-x")]])), { [addr("host-x")]: 0 });
+    expect(await verify(alone, h.deps)).toBe(0);
+    expect(h.ran).toEqual(["status --json", ping(addr("host-x"))]);
+    expect(JSON.parse(h.writes[0]![1]).status).toBe("verified");
+    expect(h.removed).toEqual([]);
+  });
+  test("peers that do not answer fail the reach (exit 1, a failed record) after the usual attempts, and at most three are asked each time", async () => {
+    // Fails on: the cap of 3 in the pick (PEER_PICK in tailscale-verify.ts), and on a missing `return 1` after the last silent peer.
+    const peers = ["host-p", "host-q", "host-r", "host-s", "host-t"].map((n, i) => [`k${i}`, peer(n)] as [string, unknown]);
+    const h = harness(status(mapOf(peers)));
+    expect(await verify(alone, h.deps)).toBe(1);
+    expect(h.ran.filter((c) => c.startsWith("ping")).length).toBe(3 * ATTEMPTS);
+    expect(h.ran.filter((c) => c === "status --json").length).toBe(ATTEMPTS);
+    expect(JSON.parse(h.writes[0]![1]).status).toBe("failed");
+  });
+  test("the pick is fixed: the same three peers in the same order whatever order the Peer map lists them in", async () => {
+    // Fails on: the sort in the pick (peers ordered by address, not by the map's key order).
+    const list = ["host-p", "host-q", "host-r", "host-s", "host-t"].map((n, i) => [`k${i}`, peer(n)] as [string, unknown]);
+    const a = harness(status(mapOf(list)));
+    const b = harness(status(mapOf([...list].reverse())));
+    await verify(alone, a.deps);
+    await verify(alone, b.deps);
+    const asked = (h: { ran: string[] }) => h.ran.filter((c) => c.startsWith("ping")).slice(0, 3);
+    expect(asked(a)).toEqual(asked(b));
+    expect(asked(a)).toEqual(["host-p", "host-q", "host-r"].map((n) => ping(addr(n))));
+  });
+  test("addresses sort as numbers: 192.0.2.9 is taken before 192.0.2.10", async () => {
+    // Fails on: `numeric: true` in the sort of pickPeers (as text, "192.0.2.10" sorts before "192.0.2.9" and the third pick would be .9, not .11).
+    const ips = ["192.0.2.12", "192.0.2.10", "192.0.2.9", "192.0.2.11"];
+    const h = harness(status(mapOf(ips.map((ip, i) => [`k${i}`, peer("host-x", { TailscaleIPs: [ip] })] as [string, unknown]))));
+    await verify(alone, h.deps);
+    expect(h.ran.filter((c) => c.startsWith("ping")).slice(0, 3)).toEqual(["192.0.2.9", "192.0.2.10", "192.0.2.11"].map(ping));
+  });
+  test("a peer whose only address is not an address (letters that are hex digits, a short dotted number, a lone colon) is skipped: the status alone decides", async () => {
+    // Fails on: the address test of pickPeers (isIP): a character pattern lets "beef", "1.2" and ":" through, they are pinged, silent, and the host rolls back.
+    for (const bad of ["beef", "1.2", ":", "1.2.3", "192.0.2.256", "::::"]) {
+      const h = harness(status(mapOf([["k1", peer("host-x", { TailscaleIPs: [bad] })]])));
+      expect(await verify(alone, h.deps), bad).toBe(0);
+      expect(h.ran, bad).toEqual(["status --json"]);
+      expect(h.logs.join("\n"), bad).toContain("no peer was asked");
+    }
+  });
+  test("only phones, tablets and a tv online: no peer is asked, the status alone decides (exit 0) and the log says so", async () => {
+    // Fails on: the OS filter of the pick (a sleeping phone looks online): with it gone a phone is pinged and, silent, the host rolls back.
+    const phones = [["k1", peer("host-p", { OS: "iOS" })], ["k2", peer("host-q", { OS: "android" })], ["k3", peer("host-r", { OS: "tvOS" })], ["k4", peer("host-s", { OS: "iPadOS" })], ["k5", peer("host-t", { OS: "ANDROID" })]] as [string, unknown][];
+    const h = harness(status(mapOf(phones)));
+    expect(await verify(alone, h.deps)).toBe(0);
+    expect(h.ran).toEqual(["status --json"]);
+    expect(h.logs.join("\n")).toContain("no peer was asked");
+    expect(JSON.parse(h.writes[0]![1]).status).toBe("verified");
+  });
+  test("no peer online, or no Peer map at all: exit 0 on the status alone with the log line", async () => {
+    // Fails on: the "no peer" branch of localReach returning anything but 0 (it was 2 before).
+    for (const out of [status(mapOf([["k1", peer("host-x", { Online: false })]])), status({}), status(undefined), status(null), status(["not", "a", "map"])]) {
+      const h = harness(out);
+      expect(await verify(alone, h.deps)).toBe(0);
+      expect(h.ran).toEqual(["status --json"]);
+      expect(h.logs.join("\n")).toContain("no peer was asked");
+    }
+  });
+  test("a malformed Peer entry is skipped, never a crash: the good peer is still asked", async () => {
+    // Fails on: the entry checks of the pick (a null entry, a non-array address list, a non-string address, an address that is an option such as "-x").
+    const bad: [string, unknown][] = [["k0", null], ["k1", "host-z"], ["k2", 7], ["k3", []], ["k4", { OS: "linux", Online: true }], ["k5", peer("host-y", { TailscaleIPs: "192.0.2.1" })], ["k6", peer("host-y", { TailscaleIPs: [] })], ["k7", peer("host-y", { TailscaleIPs: [null, 5, ""] })], ["k8", peer("host-y", { TailscaleIPs: ["-x"] })], ["k9", peer("host-y", { Online: "true" })], ["ka", peer("host-y", { OS: 5 })]];
+    const h = harness(status(mapOf([...bad, ["kz", peer("host-x")]])), { [addr("host-x")]: 0 });
+    expect(await verify(alone, h.deps)).toBe(0);
+    expect(h.ran).toEqual(["status --json", ping(addr("host-x"))]);
+  });
+  test("a Mullvad exit node is never a peer (it answers pings for anyone): by its location, its tag or its name", async () => {
+    // Fails on: the Mullvad test of the pick (three spellings of it).
+    const mv = [["k1", peer("host-p", { Location: { Country: "Example" } })], ["k2", peer("host-q", { Tags: ["tag:mullvad-exit-node"] })], ["k3", peer("host-r", { DNSName: "se-sto-wg-001.mullvad.example.test." })]] as [string, unknown][];
+    const h = harness(status(mapOf([...mv, ["kz", peer("host-x")]])), { [addr("host-x")]: 0 });
+    expect(await verify(alone, h.deps)).toBe(0);
+    expect(h.ran).toEqual(["status --json", ping(addr("host-x"))]);
+    const only = harness(status(mapOf(mv)));
+    expect(await verify(alone, only.deps)).toBe(0);
+    expect(only.ran).toEqual(["status --json"]);
+  });
+  test("the status checks come first and still fail a host alone: stopped backend, offline self, another daemon version, not JSON", async () => {
+    // Fails on: the status checks of localReach running after the pick (an alone host with a stopped daemon passed on "no peer").
+    for (const out of [status({}, { BackendState: "Stopped" }), status({}, { Self: { Online: false } }), status({}, { Version: "1.78.0" }), "not json"]) {
+      const h = harness(out);
+      expect(await verify(alone, h.deps)).toBe(1);
+      expect(h.ran.every((c) => c === "status --json")).toBe(true);
+      expect(JSON.parse(h.writes[0]![1]).status).toBe("failed");
+    }
+  });
+  test("named peers are unchanged: the Peer map is not read, only the named hosts are pinged", async () => {
+    // Fails on: the pick running when peers were given (the extra peer in the map would be pinged, or would answer for a silent named one).
+    const h = harness(status(mapOf([["k1", peer("host-x")]])), { [addr("host-x")]: 0 });
+    expect(await verify({ ...alone, peers: ["host-c"] }, h.deps)).toBe(1);
+    expect(h.ran.filter((c) => c.startsWith("ping")).every((c) => c === ping("host-c"))).toBe(true);
+    expect(h.ran.some((c) => c.includes(addr("host-x")))).toBe(false);
+  });
+  test("a custom command decides alone: no status, no Peer map", async () => {
+    // Fails on: the pick running before the custom command (a custom verify of a host alone must not read the status).
+    const h = harness(status({}));
+    const deps = { ...h.deps, run: (async (argv: string[]) => (h.ran.push(argv.join(" ")), { rc: 0, out: "" })) as Run };
+    expect(await verify({ ...alone, custom: ["/x/own-verify"] }, deps)).toBe(0);
+    expect(h.ran).toEqual(["/x/own-verify"]);
+  });
+  test("the longest run with three peers stays below the release check's 600 s", () => {
+    // Fails on: maxVerifyMs, or PEER_PICK above 3 (the pick's cap, which this bound is computed for).
+    expect(PEER_PICK).toBe(3);
+    expect(maxVerifyMs(PEER_PICK)).toBe(SETTLE_MS + ATTEMPTS * (STATUS_TIMEOUT_MS + 3 * PING_TIMEOUT_MS + 4 * (KILL_GRACE_MS + 1_000)) + (ATTEMPTS - 1) * RETRY_WAIT_MS);
+    expect(maxVerifyMs(PEER_PICK)).toBe(406_000);
+    expect(maxVerifyMs(PEER_PICK)).toBeLessThan(600_000);
+    const c = parseApplyConfig(cfg({ stateDir: "/state.test", host: "host-a", tailscaleCanaryOrder: ["host-a"] }), "host-a");
+    expect(c.releaseChecks!.find((r) => r.formula === "tailscale")!.timeoutSec).toBe(600);
+  });
+  test("a list of one host is valid: its built-in check is given no peer, and parses to none", () => {
+    const c = parseApplyConfig(cfg({ stateDir: "/state.test", host: "host-a", tailscaleCanaryOrder: ["host-a"] }), "host-a");
+    const check = c.releaseChecks!.find((r) => r.formula === "tailscale")!;
+    expect(check.command.slice(2)).toEqual(["--host", "host-a", "--state", "/state.test", "--peers", ""]);
+    expect(parseArgs(check.command.slice(2))).toEqual({ host: "host-a", state: "/state.test", peers: [] });
   });
 });

@@ -773,7 +773,7 @@ function tailscaleRootCopy(
 
 /**
  * The keys of the Tailscale sweep, and the release checks of the risky packages: each package of riskyKeepPrevious has a releaseChecks entry (tailscale gets the
- * built-in one: tailscale-verify.ts, run with the host, the state dir and the next two hosts of the order). Any other risky package must bring its own.
+ * built-in one: tailscale-verify.ts, run with the host, the state dir and the next two hosts of the order; none for a list of one host or a host that is not in the list, whose verify then takes its peers from its own status). Any other risky package must bring its own.
  */
 function tailscaleKeys(a: Obj, w: string, host: string, stateDir: string, checks: ReleaseCheck[] | undefined) {
   const risky = list(a, "riskyKeepPrevious", w) ?? [...DEFAULT_RISKY_KEEP_PREVIOUS];
