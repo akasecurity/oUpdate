@@ -80,6 +80,18 @@ export function caskRunning(lsofOut: string, caskroom: string, cask: string, app
   return [...pids].sort((a, b) => Number(a) - Number(b));
 }
 
+/** The pids with a mapped file (program or library, what the scan lists) under one of `apps` (a helper, a server in Contents/Resources, a login item), distinct, in numeric order. */
+export function caskAppAnyRunning(lsofOut: string, apps: string[]): string[] {
+  const roots = apps.map((a) => `${a.replace(/\/$/, "")}/`);
+  const pids = new Set<string>();
+  for (const line of lsofOut.split("\n")) {
+    const f = line.trim().split(/\s+/);
+    const name = line.match(/^\s*(?:\S+\s+){8}(.*)$/)?.[1]?.trimEnd() ?? f.at(-1) ?? "";
+    if (f[1] && roots.some((r) => name.startsWith(r))) pids.add(f[1]);
+  }
+  return [...pids].sort((a, b) => Number(a) - Number(b));
+}
+
 /**
  * The pids running from an app bundle's own executable directory (`<bundle>/Contents/MacOS/`) for one of `apps`: the app itself, not a helper app nested
  * elsewhere in the bundle (Contents/Library, Contents/Frameworks) and not a command-line binary from the caskroom. The NAME field is read as in caskRunning.

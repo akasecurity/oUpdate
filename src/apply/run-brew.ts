@@ -17,8 +17,8 @@ import { nodeModeFs, openedNote, upgradeAndOpen } from "./keg-modes.ts";
 import { STUCK_AFTER_RUNS, clearPendingRestart, pendingRestarts, recordPendingRestart, runRestarts, type RestartResult } from "./runtime-restart.ts";
 import type { ApplyConfig, ReleaseCheck } from "./config.ts";
 import { isStopping, LOG_ONLY, STOPPING_NOT_STARTED, onStop, type Exec } from "./exec.ts";
-import { gkCheck, gkRelease, gkSnapshot, realGates, type GkEnv, type GkOptions } from "./gatekeeper.ts";
-import { caskAppRunning, caskRunning, lsofMaps, type KegEnv } from "./kegs.ts";
+import { APP_STEP_MS, appEnv, appNotChecked, appReleaseOf, appWaitingOf, appSnapshotOf, gkCheck, gkRelease, gkSnapshot, realGates, type AppPrior, type AppRelease, type GkEnv, type GkOptions } from "./gatekeeper.ts";
+import { caskAppAnyRunning, caskAppRunning, caskRunning, lsofMaps, type KegEnv } from "./kegs.ts";
 import { appPolicy, appsNamed, caskAppPaths, howArgv } from "./running-app.ts";
 import { adoptInstalled, candidateRecordHold, staleSweepRecords, asUser, brewView, kegDirFor, failUnauthorized, findCheck, holdPath, holdState, pendingPath, runHook, savePending, trustState, type PendingCheck } from "./release-checks.ts";
 import { pinFilter } from "./pins.ts";
@@ -44,7 +44,7 @@ export async function gkEnv(cfg: ApplyConfig, exec: Exec): Promise<GkEnv | undef
   const caskroom = await q("--caskroom");
   const prefix = await q("--prefix");
   if (!caskroom.startsWith("/") || !prefix.startsWith("/")) return undefined;
-  return { exec, caskroom, prefix, stateDir: cfg.stateDir, ...realGates(exec) };
+  return { exec, caskroom, prefix, stateDir: cfg.stateDir, brew: cfg.brew, ...realGates(exec) };
 }
 
 /** Gatekeeper steps that say they could not run: the cask still upgrades, its note says unchecked. */
@@ -52,6 +52,8 @@ export const gkUnchecked: GkOps = {
   snapshot: async () => ({ prior: "unknown", team: "" }),
   release: async (cask) => [`  ${cask}: Gatekeeper not checked — brew --caskroom / --prefix unreadable; quarantine kept`],
   check: async (cask) => ({ note: `${cask}: not checked`, log: [] }),
+  appSnapshot: async () => [],
+  appRelease: async (cask, _prior, upgraded) => appNotChecked(cask, "brew --caskroom / --prefix unreadable", upgraded),
 };
 
 /** Two upgrades in a row hit the per-package time box: the rest of the run's brew upgrades wait for the next run. */
@@ -113,6 +115,7 @@ export function assembleBrew(rt: RunCtx): string {
   if (b.breakerSkipped.length) parts.push(`upgrades stopped by the time box, waiting for the next run: ${uniq(b.breakerSkipped).join(" ")}`);
   if (b.unreadable.length) parts.push(`held, reviewer cannot read the formula: ${uniq(b.unreadable).join(" ")}`);
   if (b.gkNotes.length) parts.push(`GATEKEEPER pending: ${b.gkNotes.join("; ")}`);
+  if (b.appReleased.length) parts.push(`app bundles released: ${b.appReleased.join(", ")}`);
   if (parts.length) core = core ? `${core}; ${parts.join("; ")}` : parts.join("; ");
   const failed = uniq(b.failed);
   // The check's note, plus any handoff it does not already carry (a stop or a failed re-scan).
@@ -723,6 +726,8 @@ export async function brewSection(rt: RunCtx) {
         if (!b.plan.holds.has(planKey("cask", k))) b.plan.holds.set(planKey("cask", k), why.short === "check timed out" ? "not known whether a live run would upgrade it: check timed out" : `a live run would hold it: ${why.short}`);
         log.push(`dry-run: would hold ${row(k, "!=")}: ${why.log}`);
       }
+      // A listed cask's app bundle: the new bundle is not there yet, so its gates cannot be checked now (a live run checks them after brew returns).
+      for (const k of goCasks) if (named(cfg.releaseAppQuarantine, k)) log.push(`dry-run: ${k}: its app bundle's quarantine would be released after the upgrade if the gates hold (the new bundle is not there yet, so they cannot be checked now)`);
       for (const k of goCasks) {
         const p = b.prefixed.get(k);
         if (p) log.push(`dry-run: would reinstall ${k} (bundle ${p.bundle} behind the cask's ${p.version}; brew upgrade will not take it)`);
@@ -1415,16 +1420,51 @@ async function readCask(rt: RunCtx, cask: string, soft = false) {
   return { infoWhy, needsSudo, apps, room, maps, unread, listed, rule, prefixed, pids, inPlace, timedOut };
 }
 
+/**
+ * A cask named in apply.releaseAppQuarantine that brew does not list as installed (a misspelled name, or one removed): one line and a pending part, so the reader does not believe it is covered.
+ * Only with the setting (the one extra `brew list --cask`); a list that cannot be read is one line and no claim. Never throws.
+ */
+export async function appListCheck(rt: RunCtx) {
+  const { cfg, x, log, b } = rt;
+  if (!cfg.releaseAppQuarantine.length || b.noBrew) return;
+  try {
+    const r = await x([cfg.brew, "list", "--cask"], { soft: true, timeoutMs: 60_000 });
+    if (r.rc !== 0 || r.timedOut) {
+      log.push("  releaseAppQuarantine: brew list --cask could not be read, so the listed casks were not checked for being installed");
+      return;
+    }
+    const have = new Set(words(r.out).map(last));
+    for (const k of cfg.releaseAppQuarantine) {
+      if (have.has(last(k))) continue;
+      log.push(`  ${k}: listed in releaseAppQuarantine but not an installed cask; no app bundle to release (check the name)`);
+      b.gkNotes.push(`${last(k)}: app bundle not checked (not an installed cask)`);
+    }
+  } catch {
+    log.push("  releaseAppQuarantine: the installed casks could not be listed");
+  }
+}
+
 export async function casksSection(rt: RunCtx) {
   const { opts, dryRun, host, log, b, x, notify, brewFailed, installEnv, cfg, exec } = rt;
   if (!b.deferredCasks.length) return;
   log.push("", "--- deferred Type A casks ---");
-  const gk = opts.gk ?? (await (async (): Promise<GkOps> => {
+  const gk0 = opts.gk ?? (await (async (): Promise<GkOps> => {
     const env = await gkEnv(cfg, x);
     if (!env) return gkUnchecked;
     const o: GkOptions = { dryRun, host, logFile: cfg.logFile, notify };
-    return { snapshot: (k) => gkSnapshot(env, k), release: (k, p) => gkRelease(env, k, o, { prior: p }), check: (k) => gkCheck(env, k, o) };
+    const aenv = appEnv(env);
+    return {
+      snapshot: (k) => gkSnapshot(env, k),
+      release: (k, p) => gkRelease(env, k, o, { prior: p }),
+      check: (k) => gkCheck(env, k, o),
+      // Every command of the app-bundle steps is soft and bounded (appEnv): a timeout is a failed gate, never an abort of the cask phase.
+      // An app list that could not be read gives no snapshot, so the release keeps the flag and says why.
+      appSnapshot: (k) => appSnapshotOf(aenv, k),
+      appRelease: (k, prior, upgraded) => appReleaseOf(aenv, o, k, prior, upgraded),
+    };
   })());
+  // The flag read right before a start needs no brew: only xattr and find, forced (also made while oupdate is stopping) and bounded. Both forms have it; a test seam (opts.gk) brings its own or none.
+  const gk: GkOps = opts.gk ? gk0 : { ...gk0, appWaiting: (apps) => appWaitingOf(appEnv({ exec: x, caskroom: "", prefix: "", stateDir: cfg.stateDir, brew: cfg.brew, ...realGates(x) }, APP_STEP_MS, true), apps) };
   /** Casks not upgraded because their running processes could not be read, with the reason: one notice for them all. */
   const unreadCasks: string[] = [];
   try {
@@ -1562,12 +1602,55 @@ export async function casksSection(rt: RunCtx) {
       let skipped: string | undefined;
       // A signal that stops oupdate between the stop and the start still starts the app: the same pattern as the OS-update undrain, a stop task that runs the
       // start (forced), once. It is removed when the cask is done.
-      const offStop = restarting
-        ? onStop(async (lg) => {
-            const back = await bring();
-            lg(`  ${cask}: oupdate was stopped after the quit was issued; start ${back === undefined ? "issued" : `failed (${back})`}`);
-          })
-        : () => {};
+      // The one exception to "always started": a listed cask (apply.releaseAppQuarantine) whose bundle the app ran from is read, at the moment of the start, as waiting for approval (the first
+      // start of such a bundle opens a dialog nobody answers, and macOS then holds every later start). Only a flag read as pending holds the start; no flag, approved, no bundle or a flag that
+      // cannot be read starts as before (while oupdate is stopping: see UNDECIDED). The read is forced and bounded, so it also answers while oupdate is stopping. Every start path asks startNow:
+      // the finally, the stop task and the stop-failed path.
+      const ranApps = restarting && named(cfg.releaseAppQuarantine, cask) && gk.appWaiting !== undefined
+        ? rule!.stop && !Array.isArray(rule!.stop) && "app" in rule!.stop
+          ? // the {"app"} stop acts only on the bundle's own executable, so that is what "ran" means for it
+            appsNamed(apps, rule!.stop.app).filter((a) => caskAppRunning(maps ?? "", [a]).length > 0)
+          : // a launchd or argv stop acts on any process from the cask: any process under the bundle counts
+            apps.filter((a) => caskAppAnyRunning(maps ?? "", [a]).length > 0)
+        : [];
+      const HELD = Symbol("held");
+      // A flag that cannot be read while oupdate is stopping decides nothing (a signal may have killed the read itself): the caller then starts nothing and the stop task, which runs after the
+      // kill pass, reads again; `final` is that read, where a flag still unreadable starts as before. The undecided answer is not kept; a held answer is.
+      const UNDECIDED = Symbol("undecided");
+      let heldAnswer = false;
+      const startNow = async (final: boolean): Promise<string | undefined | typeof HELD | typeof UNDECIDED> => {
+        if (heldAnswer) return HELD;
+        if (startOnce === undefined && ranApps.length) {
+          let w: boolean | undefined;
+          try {
+            w = await gk.appWaiting!(ranApps);
+          } catch {
+            w = undefined; // a read that throws is not a hold
+          }
+          if (w === true) {
+            heldAnswer = true;
+            return HELD;
+          }
+          if (w === undefined && isStopping() && !final) return UNDECIDED;
+        }
+        return bring();
+      };
+      const heldLine = `  ${cask}: not started — its app bundle is waiting for approval (the first start would wait for a click nobody answers); approve it with --gatekeeper-approve ${cask}, or open it once at the screen, then start it`;
+      // Set once the stop task has said the held line, so that the finally does not say it a second time.
+      let told = false;
+      let offStop = () => {};
+      if (restarting) {
+        offStop = onStop(async (lg) => {
+          const back = await startNow(true);
+          if (back === UNDECIDED) return; // not reachable: the final read always decides
+          if (back === HELD) {
+            told = true;
+            lg(heldLine.replace("not started", "oupdate was stopped; not started"));
+            return;
+          }
+          lg(`  ${cask}: oupdate was stopped after the quit was issued; start ${back === undefined ? "issued" : `failed (${back})`}`);
+        });
+      }
       // Set once a path has answered for the start itself (the stop-failed paths): the finally below then does not report it a second time.
       let started = !restarting;
       try {
@@ -1607,14 +1690,18 @@ export async function casksSection(rt: RunCtx) {
                 if (pr.rc !== 0 || pr.timedOut || Date.now() >= until || isStopping()) break;
               }
             }
-            const back = await bring();
+            // The same decision as every start: a bundle read as waiting for approval is not started (the finally says it, once), and one that could not be read while oupdate is stopping is left to the stop task.
+            const dec = await startNow(false);
+            const notNow = dec === HELD || dec === UNDECIDED;
+            if (notNow) started = false;
+            const back = typeof dec === "string" ? dec : undefined;
             // The health check runs here too: after a failed stop it is how an app that did not come back shows.
             let healthWhy = "";
-            if (back === undefined && rule.health) {
+            if (!notNow && back === undefined && rule.health) {
               const h = await x(rule.health, { soft: true, force: true, timeoutMs: bound, ...LOG_ONLY });
               if (h.rc !== 0 || h.timedOut) healthWhy = h.timedOut ? `timed out after ${secs} s` : `exited ${h.rc}`;
             }
-            log.push(`  ${cask}: stop failed (${stopWhy}); not updated, ${back === undefined ? `restarted${healthWhy ? `, health check failed (${healthWhy})` : ""}` : `start failed (${back})`}`);
+            log.push(`  ${cask}: stop failed (${stopWhy}); not updated, ${notNow ? "not started (said below)" : back === undefined ? `restarted${healthWhy ? `, health check failed (${healthWhy})` : ""}` : `start failed (${back})`}`);
             b.failed.push(`cask-stop:${cask}`);
             if (back !== undefined) b.failed.push(`cask-start:${cask}`);
             if (healthWhy) b.failed.push(`cask-health:${cask}`);
@@ -1625,6 +1712,16 @@ export async function casksSection(rt: RunCtx) {
         log.push(`  ${prefixed ? "reinstalling" : "upgrading"} ${cask}...`);
         // The snapshot is taken before the upgrade replaces what it reads.
         const prior = await gk.snapshot(cask);
+        // The installed app bundles, too, for a cask the config lists (apply.releaseAppQuarantine): their state before brew replaces them.
+        const releaseApps = named(cfg.releaseAppQuarantine, cask) && gk.appSnapshot !== undefined && gk.appRelease !== undefined;
+        let appPrior: AppPrior[] | undefined = [];
+        if (releaseApps) {
+          try {
+            appPrior = await gk.appSnapshot!(cask);
+          } catch {
+            appPrior = undefined; // the release then keeps the flag and says the installed bundles are unknown
+          }
+        }
         // The app may have been relaunched since the gone-wait (a login item, a KeepAlive job): one more read, right before the update.
         if (restarting) {
           const scan: { clean?: boolean } = {};
@@ -1642,6 +1739,21 @@ export async function casksSection(rt: RunCtx) {
         // brew upgrade refuses a prefixed cask ("no newer app version was detected"); a reinstall installs the cask's version.
         const argv = prefixed ? [cfg.brew, "reinstall", "--cask", cask] : [cfg.brew, "upgrade", "--cask", "--greedy", cask];
         const up = await x(argv, { env: installEnv, timeoutMs: cfg.upgradeTimeoutMs, soft: true, ...LOG_ONLY });
+        // Right after brew returns, before anything else of the run (no restart, no check, no other cask): the new app must not be started while it is quarantined, or the first start's
+        // dialog, never answered on a Mac nobody sits at, holds every later start of that path.
+        if (releaseApps) {
+          let ar: AppRelease;
+          try {
+            ar = await gk.appRelease!(cask, appPrior, up.rc === 0);
+          } catch (e) {
+            // Never an abort: the upgrade is recorded below either way, and the bundle stays quarantined.
+            ar = appNotChecked(cask, `its steps failed: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`, up.rc === 0);
+          }
+          log.push(...ar.log);
+          if (ar.notice) await notify(`⚠️ <b>${host} ${cask}: app bundle not checked</b>\n${ar.notice}\nLog: ${cfg.logFile ?? "-"}`);
+          if (ar.released) b.appReleased.push(cask);
+          b.gkNotes.push(...ar.kept);
+        }
         if (up.rc === 0) {
           let got: unknown;
           let bundle: unknown;
@@ -1680,12 +1792,25 @@ export async function casksSection(rt: RunCtx) {
           if (prefixed) await checkRemovedAfterReinstall(rt, cask);
         }
       } finally {
-        offStop();
+        // While oupdate is stopping, a held start leaves the stop task registered, so that its own forced logger says the line (this run's lines are dropped then).
+        let leaveTask = false;
+        // No bundle to read (an unlisted cask included): the task goes first, as on the base.
+        if (!ranApps.length) offStop();
         if (!started) {
-          // Always started again, whether the update worked, failed or threw: an app that was running is running again. A failure of the start itself
-          // must not hide the error that is on its way out.
+          // Always started again, whether the update worked, failed or threw: an app that was running is running again (except a bundle read as waiting for approval).
+          // A failure of the start itself must not hide the error that is on its way out.
           try {
-            const back = await bring();
+            const back = await startNow(false);
+            if (back === UNDECIDED) {
+              // Stopping, and the flag could not be read: nothing is started and nothing said; the stop task decides after the kill pass.
+              leaveTask = true;
+            } else if (back === HELD) {
+              leaveTask = isStopping() && !told;
+              // An app that ran is now down, so it is a failure (cask-start), said once.
+              if (!told && !leaveTask) log.push(heldLine);
+              b.failed.push(`cask-start:${cask}`);
+              b.flagged = true;
+            } else {
             let healthWhy = "";
             if (back === undefined && rule!.health) {
               const h = await x(rule!.health, { soft: true, force: true, timeoutMs: bound, ...LOG_ONLY });
@@ -1696,12 +1821,14 @@ export async function casksSection(rt: RunCtx) {
             if (back !== undefined || healthWhy) b.flagged = true;
             const said = back === undefined ? "restarted" : `start failed (${back})`;
             log.push(`  ${cask}: ${updated ? (back === undefined ? `updated and restarted${healthWhy ? `, health check failed (${healthWhy})` : ""}` : `updated, ${said}`) : skipped ? `not updated, ${said}` : `update failed, ${said}`}`);
+            }
           } catch (e) {
             log.push(`  ${cask}: start failed (${e instanceof Error ? e.message : String(e)})`);
             b.failed.push(`cask-start:${cask}`);
             b.flagged = true;
           }
         }
+        if (!leaveTask) offStop();
       }
     }
   } finally {

@@ -45,7 +45,7 @@ import { gitVia } from "./surface.ts";
 import type { BrewFormulaInfo } from "./formula.ts";
 import type { ApplyFs } from "./fs.ts";
 import { portableRuby } from "./formula-gates.ts";
-import { gkCheck, gkRelease, gkRevert, realGates, type GkOptions } from "./gatekeeper.ts";
+import { appEnv, caskApps, gkAppRelease, gkCheck, gkRelease, gkRevert, realGates, verDir, type GkOptions } from "./gatekeeper.ts";
 import { linkageCheck, relinkUpgraded, type KegEnv } from "./kegs.ts";
 import { linkageRepair } from "./reinstall.ts";
 import { type NpmRun } from "./npm.ts";
@@ -64,7 +64,7 @@ import { osUpdateStep, shown } from "./osupdate.ts";
 import { pendingFromOutdated, trackStuck } from "./stuck.ts";
 import { awaitingTapApproval, typeBUpgrades, type TypeBEnv, type TypeBOptions } from "./typeb.ts";
 import { handoff, waiterArmed, waiterReport, type DeferredService, type WaiterEnv } from "./waiter.ts";
-import { brewSection, casksSection, appBundlesSection, releaseBinariesSection, cleanup, gkEnv, runtimeRestartStep } from "./run-brew.ts";
+import { appListCheck, brewSection, casksSection, appBundlesSection, releaseBinariesSection, cleanup, gkEnv, runtimeRestartStep } from "./run-brew.ts";
 import { releaseChecksSection } from "./run-release.ts";
 import { sweepLockPath } from "./tailscale-sweep.ts";
 import { installersStep } from "./installers.ts";
@@ -128,10 +128,19 @@ export async function gatekeeperAction(cfg: ApplyConfig, exec: Exec, action: "ap
   const o: GkOptions = { dryRun: false, host: cfg.host, logFile: cfg.logFile, notify: makeNotify(cfg, exec, false, lines) };
   const released = await gkRelease(env, cask, o, "approve");
   lines.push(...released);
-  if (!released.length) lines.push(`  ${cask}: nothing quarantined to approve`);
+  // The cask's app bundles, under the same gates but for the one about the earlier version being approved (there is no earlier version to compare with here).
+  const aenv = appEnv(env);
+  const apps = await caskApps(aenv, cask);
+  if (apps === undefined) lines.push(`  ${cask}: app bundle: brew info could not be read; the app bundle was not looked at`);
+  // A cask brew has not installed has no version folder: a bundle of that name is not brew's, and approve leaves it alone.
+  const installed = verDir(env, cask) !== undefined;
+  if (apps?.length && !installed) lines.push(`  ${cask}: not installed by brew (no version folder); its app bundle ${apps.length === 1 ? "is" : "are"} left alone`);
+  const bundles = apps?.length && installed ? await gkAppRelease(aenv, cask, apps, o, "approve") : undefined;
+  if (bundles) lines.push(...bundles.log);
+  if (!released.length && !bundles?.log.length && !(apps?.length && !installed) && apps !== undefined) lines.push(`  ${cask}: nothing quarantined to approve`);
   const c = await gkCheck(env, cask, o);
   lines.push(...c.log);
-  return { lines, rc: count(released, /Gatekeeper — released (\d+) file/) > 0 ? 0 : 1 };
+  return { lines, rc: count(released, /Gatekeeper — released (\d+) file/) > 0 || (bundles?.released ?? 0) > 0 ? 0 : 1 };
 }
 
 /**
@@ -642,7 +651,10 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   await step("brew", "cleanup", async () => {
     if (!dryRun && b.started && !b.noBrew) await cleanup(rt);
   });
-  await step("brew", "deferred casks", () => casksSection(rt));
+  await step("brew", "deferred casks", async () => {
+    await appListCheck(rt);
+    await casksSection(rt);
+  });
   await step("brew", "app bundles", () => appBundlesSection(rt));
   await step("brew", "release binaries", () => releaseBinariesSection(rt));
   await step("brew", "stale-keg check", () => staleKegStep(rt));
