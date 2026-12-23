@@ -121,7 +121,7 @@ export interface ReadinessResult {
   rc: 0 | 1;
 }
 
-export async function readiness(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, o: { now?: Date; /** A test seam: the app-bundle network (never reached, app bundles are left out). */ appNet?: AppNet; /** A test seam: the owner lock the dry run probes for a live apply's brew marker (default: the real flock). */ ownerLock?: ApplyOptions["ownerLock"] }): Promise<ReadinessResult> {
+export async function readiness(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, o: { now?: Date; /** A test seam: the network of the GitHub reads (app bundles are left out of this dry run; a pkgInstallers entry is read as in any dry run, report only). */ appNet?: AppNet; /** A test seam: the owner lock the dry run probes for a live apply's brew marker (default: the real flock). */ ownerLock?: ApplyOptions["ownerLock"] }): Promise<ReadinessResult> {
   let trouble = false;
   const note = (s: string) => {
     trouble = true;

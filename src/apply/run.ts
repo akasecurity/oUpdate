@@ -67,6 +67,7 @@ import { handoff, waiterArmed, waiterReport, type DeferredService, type WaiterEn
 import { brewSection, casksSection, appBundlesSection, releaseBinariesSection, cleanup, gkEnv, runtimeRestartStep } from "./run-brew.ts";
 import { releaseChecksSection } from "./run-release.ts";
 import { sweepLockPath } from "./tailscale-sweep.ts";
+import { installersStep } from "./installers.ts";
 import { bunStep, claudeCodeStep, finishRun, npmStep, piPackagesStep, modelsStep, pluginsStep, postUpgradeChecks, staleKegStep } from "./run-steps.ts";
 import { isOwnerArgvKey, loadHelperSeeds, saveHelperSeeds, type SeedWithheld } from "./helper-seeds.ts";
 import { PhaseTimeout, last, liveRestartPid, makeNotify, ownerArgvs, newBrewState, brewMarkerPath, BREW_MARKER_TRIES, BREW_MARKER_WAIT_MS, PKG_NAME, helperStartTime, seedHelpers, type ApplyOptions, type ApplyResult, type RunCtx, type RunState } from "./run-ctx.ts";
@@ -723,6 +724,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const ccPart = await claudeCodeStep(rt);
   const plugins = await pluginsStep(rt);
   const pi = await piPackagesStep(rt);
+  const installers = await installersStep(rt);
   const models = await modelsStep(rt);
   await postUpgradeChecks(rt, npmRun);
 
@@ -738,5 +740,5 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
 
   await keepHelpers();
   seedStopOff?.();
-  return finishRun(rt, { npmRun, npmStatus, ccPart, prevName, plugins, pi, models, bun: { run: bunRun, status: bunStatus } });
+  return finishRun(rt, { npmRun, npmStatus, ccPart, prevName, plugins, pi, models, installers, bun: { run: bunRun, status: bunStatus } });
 }

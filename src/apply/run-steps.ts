@@ -478,7 +478,7 @@ export async function postUpgradeChecks(rt: RunCtx, npmRun: NpmRun): Promise<voi
  * The summary block's lines. A status can carry free text (a reviewer's reason) with line breaks;
  * each lane stays one line, so a reader never meets a continuation line of its own.
  */
-export function summaryLines(host: string, dryRun: boolean, brewStatus: string, npmLine: string, mas: string, containers?: string, reviewer?: string, freshness?: { behind: string[]; loud: string[] }, plugins?: string[], bun?: string, pi?: string[], models?: string[]): string[] {
+export function summaryLines(host: string, dryRun: boolean, brewStatus: string, npmLine: string, mas: string, containers?: string, reviewer?: string, freshness?: { behind: string[]; loud: string[] }, plugins?: string[], bun?: string, pi?: string[], models?: string[], installers?: string[]): string[] {
   const flat = (t: string) => t.replace(/\s*[\r\n\u2028\u2029]+\s*/g, " ");
   return [
     "",
@@ -490,6 +490,7 @@ export function summaryLines(host: string, dryRun: boolean, brewStatus: string, 
     ...(plugins ?? []).map((t) => `  plugins: ${flat(t)}`),
     ...(pi ?? []).map((t) => `  pi-packages: ${flat(t)}`),
     ...(models ?? []).map((t) => `  models: ${flat(t)}`),
+    ...(installers ?? []).map((t) => `  installers: ${flat(t)}`),
     ...(bun === undefined ? [] : [`  bun:  ${flat(bun)}`]),
     ...(reviewer === undefined ? [] : [`  reviewer: ${flat(reviewer)}`]),
     ...(freshness?.loud ?? []).map((t) => `  ${flat(t)}`),
@@ -517,9 +518,9 @@ async function freshnessOf(rt: RunCtx, today: string, upgraded: { kind: FreshKin
 }
 
 /** The summary block, the done notice and the result. */
-export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: string; ccPart: string | undefined; prevName: string; plugins?: PluginLaneResult; pi?: PluginLaneResult; models?: string[]; bun?: { run: NpmRun; status: string | undefined } }): Promise<ApplyResult> {
+export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: string; ccPart: string | undefined; prevName: string; plugins?: PluginLaneResult; pi?: PluginLaneResult; models?: string[]; installers?: string[]; bun?: { run: NpmRun; status: string | undefined } }): Promise<ApplyResult> {
   const { opts, dryRun, host, log, b, notify, npmFailed, cfg, now } = rt;
-  const { npmRun, npmStatus, ccPart, prevName, plugins, pi, models } = a;
+  const { npmRun, npmStatus, ccPart, prevName, plugins, pi, models, installers } = a;
   const bunRun = a.bun?.run;
   const bunStatus = a.bun?.status;
   const sink = opts.onLine;
@@ -577,7 +578,7 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   // The freshness record (freshness.ts): read-only evidence, never a change of rc; a stop leaves it out.
   const today = dayOf(now);
   const fresh = opts.isStopping?.() ? undefined : await freshnessOf(rt, today, [...b.upgraded.map((n) => ({ kind: "formula" as const, name: last(n) })), ...b.casksUp.map((n) => ({ kind: "cask" as const, name: last(n) })), ...npmRun.upgraded.map((n) => ({ kind: "npm" as const, name: n })), ...(bunRun?.upgraded ?? []).map((n) => ({ kind: "bun" as const, name: n })), ...(plugins?.updated ?? []).map((u) => ({ kind: "plugin" as const, name: u.name })), ...(pi?.updated ?? []).map((u) => ({ kind: "pi-package" as const, name: u.name }))], rc !== 0);
-  const summary = summaryLines(host, dryRun, brewStatus, npmLine, mas, containers, rt.reviewerLine, fresh && freshnessRows(fresh.behind, fresh.sinceRun, cfg.freshness ?? DEFAULT_FRESHNESS), plugins?.rows, bunStatus, pi?.rows, models);
+  const summary = summaryLines(host, dryRun, brewStatus, npmLine, mas, containers, rt.reviewerLine, fresh && freshnessRows(fresh.behind, fresh.sinceRun, cfg.freshness ?? DEFAULT_FRESHNESS), plugins?.rows, bunStatus, pi?.rows, models, installers);
   for (const l of summary) sink?.(l);
   // A run being stopped by a signal sends no done notice: its ABORTED line is the last word.
   // A notice that cannot be sent never ends the run: a warning, and the result file is still written.

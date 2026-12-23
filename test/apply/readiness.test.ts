@@ -53,6 +53,15 @@ describe("host --readiness", () => {
     expect(t).toContain("=== hosta dry-run summary (nothing applied) ===");
   });
 
+  test("a pkgInstallers entry is read like in any dry run: its line is in the dry run part, and the freshness record is still the only write", async () => {
+    // Fails on: installersStep behind a dry-run or readiness guard (the lane read nothing here) or writing outside the freshness record.
+    const h = fakeHost({ ...base, answers: { ...base.answers, "/usr/sbin/pkgutil --pkg-info com.example.tool": { rc: 0, out: "package-id: com.example.tool\nversion: 1.2.3\nvolume: /\nlocation: \ninstall-time: 1700000000\n" } } });
+    const appNet = { releases: async () => [{ tag_name: "v1.3.0", prerelease: false, draft: false, assets: [] }], download: async () => {}, sha256: async () => "", exists: async () => false, mkdir: async () => {}, remove: async () => {} };
+    const r = await readiness(testConfig({ pinRoots: ["/r"], pkgInstallers: [{ name: "Example Tool", receipt: "com.example.tool", repo: "owner/tool" }] }), h.exec, h.fs, { appNet });
+    expect(r.lines.join("\n")).toContain("Example Tool: installed 1.2.3, newer release 1.3.0 on GitHub (owner/tool); a person installs it, oUpdate does not");
+    expect(h.writes).toEqual(["/state.test/freshness.json"]);
+  });
+
   test("changes nothing but the freshness record: no other write, no spawn, and no upgrade, install, pin or cleanup command (its dry run's brew update refreshes tap metadata only, OUP-694)", async () => {
     const h = fakeHost(base);
     await readiness(testConfig({ pinRoots: ["/r"] }), h.exec, h.fs, {});

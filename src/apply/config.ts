@@ -8,6 +8,7 @@ import type { Caps } from "./chunked.ts";
 import type { DeferredService } from "./waiter.ts";
 import type { LabelRestart } from "./kegs.ts";
 import type { AppBundle } from "./appbundle.ts";
+import type { PkgInstaller } from "./installers.ts";
 import { DEFAULT_COOLDOWN_DAYS, DEFAULT_MAX_BYTES, type ReleaseBinary } from "./releasebin.ts";
 import { RESTART_ARGV_MAX, labelIsServiceName, matchOwner, type StaleOwner } from "./owner-waiter.ts";
 import { TAILSCALE_LABELS } from "./restart-gate.ts";
@@ -219,6 +220,8 @@ export interface ApplyConfig {
    * release (see appbundle.ts). Each one is reviewed and upgraded in place; the old bundle is kept.
    */
   appBundles: AppBundle[];
+  /** Tools installed from a vendor's .pkg, which no package manager sees (see installers.ts): the installed version from the receipt against the newest stable GitHub release; report only. */
+  pkgInstallers: PkgInstaller[];
   /** Standalone vendor binaries installed outside brew (see releasebin.ts): the newest stable release, held unless the vendor's sha256 matches. */
   releaseBinaries: ReleaseBinary[];
   /** A notify command: the notice text is passed as its last argument. [] is log-only by choice; absent is "not configured". */
@@ -299,7 +302,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "bun", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "runningApps", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "tailscaleRootCopy", "containers", "npmNewDependencyDays", "freshness", "newVersionsCommand", "claudePlugins", "models", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "osUpdate", "caps",
+  "caskExclude", "pkgInstallers", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "runningApps", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "tailscaleRootCopy", "containers", "npmNewDependencyDays", "freshness", "newVersionsCommand", "claudePlugins", "models", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "osUpdate", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog", "label"] as const;
 
@@ -422,6 +425,22 @@ function appBundle(v: unknown, i: number): AppBundle {
   const restart = list(v, "restart", where, true);
   if (restart && !isAbsolute(restart[0]!)) throw new Error(`${where}.restart[0] must be an absolute path`);
   return { name, app, repo, asset, ...(restart ? { restart } : {}) };
+}
+
+const PKG_KEYS = ["name", "receipt", "repo"];
+
+function pkgInstaller(v: unknown, i: number): PkgInstaller {
+  const where = `apply.pkgInstallers[${i}]`;
+  if (!isObj(v)) throw new Error(`${where} must be an object`);
+  for (const k of Object.keys(v)) if (!PKG_KEYS.includes(k)) throw new Error(`${where}: unknown key ${k}`);
+  const name = str(v, "name", where);
+  const receipt = str(v, "receipt", where);
+  const repo = str(v, "repo", where);
+  if (!name || !receipt || !repo) throw new Error(`${where}: name, receipt and repo are required`);
+  if (!/^[A-Za-z0-9][A-Za-z0-9 ._+-]{0,59}$/.test(name) || name !== name.trim()) throw new Error(`${where}.name must be letters, digits, spaces, ".", "_", "+" and "-" (at most 60)`);
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(receipt)) throw new Error(`${where}.receipt must be a package receipt id (letters, digits, ".", "_" and "-")`);
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw new Error(`${where}.repo must be owner/name`);
+  return { name, receipt, repo };
 }
 
 const RB_KEYS = ["name", "source", "install", "sha256", "cooldownDays", "maxBytes"];
@@ -1047,6 +1066,10 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
   const jobRunners = list(a, "jobRunners", w);
   if (jobRunners?.some((r) => !/^[A-Za-z0-9._-]+$/.test(r))) throw new Error(`${w}.jobRunners must be command names (letters, digits, ".", "_" and "-")`);
   if (a.appBundles !== undefined && !Array.isArray(a.appBundles)) throw new Error(`${w}.appBundles must be an array`);
+  if (a.pkgInstallers !== undefined && !Array.isArray(a.pkgInstallers)) throw new Error(`${w}.pkgInstallers must be an array`);
+  const pkgInstallers = ((a.pkgInstallers as unknown[] | undefined) ?? []).map(pkgInstaller);
+  for (const [i, p] of pkgInstallers.entries()) if (pkgInstallers.findIndex((o) => o.name.toLowerCase() === p.name.toLowerCase()) !== i) throw new Error(`${w}.pkgInstallers[${i}]: duplicate name ${p.name}`);
+  for (const [i, p] of pkgInstallers.entries()) if (pkgInstallers.findIndex((o) => o.receipt === p.receipt) !== i) throw new Error(`${w}.pkgInstallers[${i}]: duplicate receipt ${p.receipt}`);
   if (a.releaseBinaries !== undefined && !Array.isArray(a.releaseBinaries)) throw new Error(`${w}.releaseBinaries must be an array`);
   const releaseBinaries = ((a.releaseBinaries as unknown[] | undefined) ?? []).map(releaseBinary);
   for (const [i, rb] of releaseBinaries.entries()) if (releaseBinaries.findIndex((o) => o.name === rb.name) !== i) throw new Error(`${w}.releaseBinaries[${i}]: duplicate name ${rb.name}`);
@@ -1119,6 +1142,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     ...(staleOwners ? { staleOwners } : {}),
     ...(rootCopy ? { tailscaleRootCopy: rootCopy } : {}),
     appBundles: ((a.appBundles as unknown[] | undefined) ?? []).map(appBundle),
+    pkgInstallers,
     releaseBinaries,
     notify: list(a, "notify", w),
     ...(newVersionsCommand ? { newVersionsCommand } : {}),

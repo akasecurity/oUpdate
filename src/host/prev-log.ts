@@ -79,6 +79,8 @@ export interface RunBlock {
   pi: string[];
   /** The text of each models row of the summary block (apply/model-notices.ts), in order. */
   models: string[];
+  /** The text of each installers row of the summary block (apply/installers.ts): an entry that could not be checked, in order. */
+  installers: string[];
   /** The text of each reviewer line of the summary block (reviewer-health.ts), in order. */
   reviewer: string[];
   /** The text of each `behind:` row and each FRESHNESS line of the summary block (freshness.ts), in order. */
@@ -121,7 +123,7 @@ const runOwnLine = (l: string, prev: string | undefined) =>
  * then read as this run's. Pass a log that holds only this run (or give `dated`) to bound it.
  */
 export function readRunBlock(lines: string[], at: number, o: { host: string; dated?: RegExp; end: (l: string) => boolean }): RunBlock {
-  const r: RunBlock = { typeB: [], excluded: [], lanes: [], containers: [], plugins: [], pi: [], models: [], reviewer: [], behind: [], freshness: [], backups: [], newVersions: [], other: [], aborted: false };
+  const r: RunBlock = { typeB: [], excluded: [], lanes: [], containers: [], plugins: [], pi: [], models: [], installers: [], reviewer: [], behind: [], freshness: [], backups: [], newVersions: [], other: [], aborted: false };
   for (let i = at - 1; i >= 0; i--) {
     const l = lines[i]!;
     const h = o.dated && l.match(o.dated);
@@ -149,6 +151,7 @@ export function readRunBlock(lines: string[], at: number, o: { host: string; dat
     const pl = l.match(/^\s+plugins:\s+(.*)$/);
     const pk = l.match(/^\s+pi-packages:\s+(.*)$/);
     const mo = l.match(/^\s+models:\s+(.*)$/);
+    const ins = l.match(/^\s+installers:\s+(.*)$/);
     const rv = l.match(/^\s+reviewer:\s+(.*)$/);
     const bh = l.match(/^\s+behind:\s+(.*)$/);
     const fr = l.match(/^\s+(FRESHNESS: .*)$/);
@@ -159,6 +162,7 @@ export function readRunBlock(lines: string[], at: number, o: { host: string; dat
     else if (pl) r.plugins.push(pl[1]!);
     else if (pk) r.pi.push(pk[1]!);
     else if (mo) r.models.push(mo[1]!);
+    else if (ins) r.installers.push(ins[1]!);
     else if (rv) r.reviewer.push(rv[1]!);
     else if (bh) r.behind.push(bh[1]!);
     else if (fr) r.freshness.push(fr[1]!);

@@ -649,6 +649,8 @@ export function renderDigest(a: DigestInput): string {
       // No commit on disk to compare, so it can never read as current: the summary keeps the row, the digest does not repeat it every day. Only a hub answer that is a commit is dropped here: an unknown repo (a typo in the source) or an unchecked hub falls to the Note below.
     } else if (!/^\S.*: \d+ models?$/.test(t)) o.notes.push(`models: ${one(t)}`);
   }
+  // An installer entry that could not be checked (apply/installers.ts): a note, so that an entry never checked is not invisible.
+  for (const t of run.installers) o.notes.push(`installers: ${one(t)}`);
   // The reviewer health line (reviewer-health.ts): the reviewer cannot answer, so every review holds; only the reader can fix its config.
   for (const t of run.reviewer) o.waiting.push(`reviewer: ${one(t)}`);
   // oUpdate's own config backup cleanup (backups.ts): a note; a delete that failed waits on the reader.
