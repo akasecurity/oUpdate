@@ -424,7 +424,7 @@ function service(v: unknown, i: number): DeferredService {
   return out as unknown as DeferredService;
 }
 
-const APP_KEYS = ["name", "app", "repo", "asset", "restart"];
+const APP_KEYS = ["name", "app", "repo", "asset", "restart", "stageOnly"];
 
 function appBundle(v: unknown, i: number): AppBundle {
   const where = `apply.appBundles[${i}]`;
@@ -444,7 +444,10 @@ function appBundle(v: unknown, i: number): AppBundle {
   }
   const restart = list(v, "restart", where, true);
   if (restart && !isAbsolute(restart[0]!)) throw new Error(`${where}.restart[0] must be an absolute path`);
-  return { name, app, repo, asset, ...(restart ? { restart } : {}) };
+  if (v.stageOnly !== undefined && typeof v.stageOnly !== "boolean") throw new Error(`${where}.stageOnly must be true or false`);
+  // Nothing is swapped, so there is nothing to restart: the two together are a mistake, not a quiet no-op.
+  if (v.stageOnly === true && restart) throw new Error(`${where}: stageOnly and restart cannot be set together (nothing is swapped, so nothing restarts)`);
+  return { name, app, repo, asset, ...(restart ? { restart } : {}), ...(v.stageOnly === true ? { stageOnly: true } : {}) };
 }
 
 const PKG_KEYS = ["name", "receipt", "repo"];

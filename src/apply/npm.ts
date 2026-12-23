@@ -46,7 +46,7 @@ export interface NpmOptions {
   registry: string;
   dryRun: boolean;
   logFile?: string;
-  notify: (text: string) => void | Promise<void>;
+  notify: (text: string) => void | boolean | Promise<void | boolean>;
   /** The config's reviewBudgetMs: the review call's time (chunked.ts budgetMs). */
   reviewBudgetMs?: number;
   /** Counts what is still outdated after the run (npm lane); returns the stuck entries, or undefined when the state is unusable. */

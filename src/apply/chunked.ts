@@ -149,7 +149,7 @@ export interface ChunkedReviewInput {
   budgetMs?: number;
   host: string;
   logFile?: string;
-  notify: (text: string) => void | Promise<void>;
+  notify: (text: string) => void | boolean | Promise<void | boolean>;
 }
 
 export interface ChunkedReviewResult {

@@ -60,7 +60,7 @@ export interface FormulaReviewArgs {
   officialTaps: string[];
   host: string;
   logFile?: string;
-  notify: (text: string) => void | Promise<void>;
+  notify: (text: string) => void | boolean | Promise<void | boolean>;
   caps?: Caps;
   reviewBudgetMs?: number;
   /** The tap is the upstream source repo: review the release diff's supply-chain surface, not every changed file. */

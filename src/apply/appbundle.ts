@@ -14,13 +14,17 @@
 // Then the old bundle is renamed `<app>.bak-oupdate-<oldver>` (kept for revert) and the new one
 // takes its place. The restart is handed detached to the configured waiter, with the backup path
 // last: the running server still maps the renamed bundle, which is what the waiter watches for.
+//
+// With `stageOnly` nothing is swapped: after "verified" the copy is kept beside the app as `<app>.staged-oupdate-<version>` (copied to the temp name, verified there, renamed last),
+// the live app is never touched, and a person swaps it by hand. The next runs read the staged copy again (no download, no review, no second notice), and once the installed
+// version is the staged one or newer, a copy of this lane that is left is removed. Only a real directory whose name is exactly that pattern is ever removed.
 
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, mkdirSync, rmSync } from "node:fs";
+import { createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Reviewer } from "../review.ts";
 import { chunkedReview, type Caps } from "./chunked.ts";
-import type { Exec } from "./exec.ts";
+import { STOPPING_NOT_STARTED, type Exec } from "./exec.ts";
 import { realGates } from "./gatekeeper.ts";
 import { VERDICT_CONTRACT } from "./formula.ts";
 import { gatherSurface, gitFailed, type Git, type GitResult } from "./surface.ts";
@@ -35,6 +39,8 @@ export interface AppBundle {
   asset: string;
   /** Run detached with the backup path appended after an upgrade (argv[0] absolute); absent: no restart is started. */
   restart?: string[];
+  /** true: verify the new bundle and keep it beside the app as <app>.staged-oupdate-<version>; the live app is not touched (a person swaps it). Not together with `restart`. */
+  stageOnly?: boolean;
 }
 
 export interface GhAsset {
@@ -66,6 +72,13 @@ export interface AppEnv {
   mkdir(path: string): Promise<void>;
   /** Removes a path this run created. */
   remove(path: string): Promise<void>;
+  /** What a path is, without following a link. */
+  lstat(path: string): Promise<"dir" | "link" | "file" | "none">;
+  /** The path with every link resolved, or undefined. */
+  realpath(path: string): Promise<string | undefined>;
+  /** A small text file of this lane's state folder, or undefined. */
+  read(path: string): Promise<string | undefined>;
+  write(path: string, text: string): Promise<void>;
   spawnDetached(argv: string[], stderrFile: string): Promise<number>;
 }
 
@@ -74,7 +87,10 @@ export interface AppOptions {
   host: string;
   logFile?: string;
   stateDir: string;
-  notify: (text: string) => void | Promise<void>;
+  /** false: the notice was not sent (the notify command failed). Anything else counts as sent, and no notify command configured counts as sent. */
+  notify: (text: string) => void | boolean | Promise<void | boolean>;
+  /** True while oupdate is stopping: a check that ends then was not made. */
+  isStopping?: () => boolean;
   caps?: Caps;
   reviewBudgetMs?: number;
   /** The detached restart's stderr file. */
@@ -82,8 +98,8 @@ export interface AppOptions {
 }
 
 export interface AppResult {
-  /** current: nothing newer; dry-run: would upgrade; upgraded; held: a gate said no (FLAG); failed: it broke. */
-  status: "current" | "dry-run" | "upgraded" | "held" | "failed";
+  /** current: nothing newer; dry-run: would upgrade; upgraded; staged: verified and kept beside the app for a person to swap (stageOnly; never counted as upgraded); unchecked: a check was not made (stopping, killed, not started), nothing was changed; held: a gate said no (FLAG); failed: it broke. */
+  status: "current" | "dry-run" | "upgraded" | "staged" | "unchecked" | "held" | "failed";
   note: string;
   log: string[];
 }
@@ -148,25 +164,61 @@ async function teamOf(env: AppEnv, app: string): Promise<string> {
   return (await realGates(env.exec).team(app)) || "";
 }
 
+const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const escGlob = (s: string) => s.replace(/[\\*?[]/g, "\\$&");
+/** A copy of this lane beside the app: `staged` (verified, ready for a person) or `failed` (its check said no; do not swap it in). */
+interface Copy {
+  path: string;
+  ver: string;
+  kind: "staged" | "failed";
+}
+
+/**
+ * The copies beside `app` that this lane made: real directories (`find -type d` never lists a link) whose names are exactly `<app>.staged-oupdate-<x.y.z>` or
+ * `<app>.failed-oupdate-<x.y.z>`. The operand ends in "/" so a parent folder that is a link is read too; names come NUL-separated and are never trimmed, so a name
+ * with a line break or a trailing space is not ours. undefined: the listing was not made (killed, timed out, cut), and nothing is removed on its account.
+ */
+async function copiesBeside(env: AppEnv, app: string): Promise<Copy[] | undefined> {
+  const dir = dirname(app);
+  const base = basename(app);
+  const re = new RegExp(`^${escRe(base)}\\.(staged|failed)-oupdate-(\\d+\\.\\d+\\.\\d+)$`);
+  const g = escGlob(base);
+  const r = await env.exec(["/usr/bin/find", `${dir}/`, "-maxdepth", "1", "-type", "d", "(", "-name", `${g}.staged-oupdate-*`, "-o", "-name", `${g}.failed-oupdate-*`, ")", "-print0"], { soft: true });
+  if (r.rc !== 0 || r.truncated || r.timedOut) return undefined;
+  const out: Copy[] = [];
+  for (const p of r.out.split("\0")) {
+    // find prints each name under the operand it was given, so the folder part is the operand's and the name is what follows the last "/" (a name never holds one).
+    const name = p.slice(p.lastIndexOf("/") + 1);
+    const m = re.exec(name);
+    if (m) out.push({ path: join(dir, name), ver: m[2]!, kind: m[1] as "staged" | "failed" });
+  }
+  return out;
+}
+
 export async function appBundleUpgrade(env: AppEnv, r: Reviewer, b: AppBundle, o: AppOptions): Promise<AppResult> {
   const log: string[] = [];
   const say = (s: string) => void log.push(`  ${b.name}: ${s}`);
-  const tell = async (text: string) => {
+  /** true: the notice was sent (no notify command counts as sent). */
+  const tell = async (text: string): Promise<boolean> => {
     try {
-      await o.notify(text);
+      return (await o.notify(text)) !== false;
     } catch {
       say("the notice could not be sent");
+      return false;
     }
   };
+  /** What the summary must say about copies beside the app (stageOnly), by path: a withdrawn release, a failed copy. Empty without stageOnly. Every result carries them. */
+  const notes = new Map<string, string>();
+  const fin = (res: AppResult): AppResult => (notes.size ? { ...res, note: [res.note, ...notes.values()].filter(Boolean).join("; ") } : res);
   const held = async (why: string): Promise<AppResult> => {
     say(`${why} — FLAG, not upgrading`);
     await tell(`⚠️ <b>${o.host} app bundle FLAG — ${b.name}</b>\n${why}\nLog: ${o.logFile ?? "-"}`);
-    return { status: "held", note: `${b.name} held: ${why}`, log };
+    return fin({ status: "held", note: `${b.name} held: ${why}`, log });
   };
   const failed = async (why: string): Promise<AppResult> => {
     say(`FAILED: ${why}`);
     await tell(`${o.host} app bundle FAILED: ${b.name}; ${why}; log: ${o.logFile ?? "-"}`);
-    return { status: "failed", note: `${b.name} FAILED: ${why}`, log };
+    return fin({ status: "failed", note: `${b.name} FAILED: ${why}`, log });
   };
 
   if (!SLUG.test(b.repo)) return failed(`bad repo ${JSON.stringify(b.repo)}`);
@@ -190,11 +242,215 @@ export async function appBundleUpgrade(env: AppEnv, r: Reviewer, b: AppBundle, o
   const rel = latestStable(rels);
   if (!rel) return failed("no stable release found");
   const newVer = rel.tag_name.replace(/^v/, "");
+
+  // A check gives one of three answers: it passes, it says no, or it was not made (killed, timed out, not started, not spawned, over its output bound, or
+  // oupdate is stopping). Only "says no" ever touches a staged copy. Without stageOnly nothing of this applies: the checks read as they always did.
+  type Check = { kind: "ok" } | { kind: "bad"; why: string } | { kind: "unchecked"; why: string };
+  const detect = !!b.stageOnly;
+  const check = async (path: string): Promise<Check> => {
+    let unmade: string | undefined;
+    const ex: Exec = async (argv, opts) => {
+      const r = await env.exec(argv, detect ? { ...opts, soft: true } : opts);
+      if (detect && (r.rc >= 125 || r.timedOut || r.err.includes(STOPPING_NOT_STARTED))) unmade ??= `${basename(argv[0] ?? "")} ${r.timedOut ? "timed out" : `ended ${r.rc}`}`;
+      return r;
+    };
+    const e2: AppEnv = { ...env, exec: ex };
+    const notMade = (): Check | undefined => (detect && (unmade || o.isStopping?.()) ? { kind: "unchecked", why: `the check was not made (${unmade ?? "oupdate is stopping"})` } : undefined);
+    const newId = await plistValue(e2, path, "CFBundleIdentifier");
+    const newVerPlist = await plistValue(e2, path, "CFBundleShortVersionString");
+    const newTeam = await teamOf(e2, path);
+    let c = notMade();
+    if (c) return c;
+    if (newId !== bundleId) return { kind: "bad", why: `bundle id changed ${bundleId} → ${newId}` };
+    if (newTeam !== team) return { kind: "bad", why: `signer Team ID changed ${team} → ${newTeam || "unsigned"}` };
+    if (newVerPlist !== newVer) return { kind: "bad", why: `bundle says version ${newVerPlist}, the release is ${newVer}` };
+    const cs = await ex(["/usr/bin/codesign", "--verify", "--deep", "--strict", path]);
+    c = notMade();
+    if (c) return c;
+    if (cs.rc !== 0) return { kind: "bad", why: "codesign --verify --deep --strict fails on the new bundle" };
+    const ok = await realGates(ex).notarized(path, team);
+    c = notMade();
+    if (c) return c;
+    if (!ok) return { kind: "bad", why: `Gatekeeper does not accept the new bundle as notarized Developer ID code of ${team}` };
+    return { kind: "ok" };
+  };
+
+  // Names beside the app are built once, from the folder and the file name (so a configured "/Applications//X.app" gives the same path the listing does).
+  const pathOf = (suffix: string) => join(dirname(b.app), `${basename(b.app)}${suffix}`);
+  const stagePath = pathOf(`.staged-oupdate-${newVer}`);
+  const tmpGone = pathOf(".removing-oupdate");
+  const noticePath = join(o.stateDir, "appbundle", b.name, "noticed");
+  const keep = (why: string): false => {
+    say(why);
+    return false;
+  };
+  /** A temp name of this lane that an earlier run left: one line, then gone. */
+  const clearTemp = async (p: string) => {
+    if ((await env.lstat(p)) === "none") return;
+    say(`clearing ${p}, left by an earlier run`);
+    await env.remove(p);
+  };
+  /** Whether a copy may be touched: a real directory right now, and not the folder the live app resolves into (or the live app cannot be resolved right now). */
+  const touchable = async (path: string): Promise<string | undefined> => {
+    const kind = await env.lstat(path);
+    if (kind !== "dir") return `it is ${kind === "none" ? "gone" : "not a real directory"}`;
+    const live = await env.realpath(b.app);
+    if (!live) return `the live app ${b.app} cannot be resolved right now`;
+    const real = (await env.realpath(path)) ?? path;
+    if (live === real || live.startsWith(`${real}/`)) return `the live app ${b.app} resolves into it`;
+    return undefined;
+  };
+  // Every removal of a copy goes through here: touchable, renamed to this lane's own temp name first (one atomic step, so a cut-off removal leaves no half bundle
+  // under a copy name and a person's mv wins whole or finds nothing), then deleted. Once the rename worked the copy is removed; a delete that then throws is one
+  // line that says where the rest lies. A step that fails is a log line and the copy stays.
+  const removeCopy = async (path: string, why: string): Promise<boolean> => {
+    try {
+      const no = await touchable(path);
+      if (no) return keep(`kept ${path}: ${no}`);
+      await clearTemp(tmpGone);
+      const mv = await env.exec(["/bin/mv", path, tmpGone]);
+      if (mv.rc !== 0) return keep(`kept ${path}: moving it aside ended ${mv.rc}`);
+      notes.delete(path);
+      try {
+        await env.remove(tmpGone);
+        say(`removed ${path} (${why})`);
+      } catch (e) {
+        say(`moved ${path} aside (${why}) but could not delete it (${e instanceof Error ? e.message : "error"}); the rest lies at ${tmpGone}`);
+      }
+      return true;
+    } catch (e) {
+      say(`could not remove ${path} (${e instanceof Error ? e.message : "error"}); it stays`);
+      return false;
+    }
+  };
+  /** A staged copy whose check said no loses the ready name at once: renamed to <app>.failed-oupdate-<version>, said in the summary and in one notice. false: it could not be moved and is still at the ready name. */
+  const failCopy = async (c: Copy, why: string): Promise<boolean> => {
+    const to = pathOf(`.failed-oupdate-${c.ver}`);
+    let moved = false;
+    try {
+      if (!(await touchable(c.path))) {
+        if ((await env.lstat(to)) !== "none") await removeCopy(to, "an earlier failed copy of the same version");
+        if ((await env.lstat(to)) === "none") moved = (await env.exec(["/bin/mv", c.path, to])).rc === 0;
+      }
+    } catch {
+      moved = false;
+    }
+    await env.remove(noticePath).catch(() => {});
+    const text = moved
+      ? `the staged copy ${c.ver} no longer passes (${why}), it is now at ${to}, do not swap it in`
+      : `the staged copy ${c.ver} no longer passes (${why}), it could not be moved aside and is still at ${c.path}, do not swap it in`;
+    if (moved) failedCopies.push({ path: to, ver: c.ver, kind: "failed" });
+    notes.set(moved ? to : c.path, `${b.name} staged: ${text}`);
+    say(text);
+    await tell(`⚠️ <b>${o.host} app bundle staged copy failed — ${b.name}</b>\n${text}.\nLog: ${o.logFile ?? "-"}`);
+    return moved;
+  };
+
+  // stageOnly: the copies beside the app. A copy whose version is the installed one or older (a person swapped it in) goes, and nothing else does.
+  let copies: Copy[] = [];
+  let failedCopies: Copy[] = [];
+  let listed: Copy[] | undefined;
+  if (b.stageOnly) {
+    if (!o.dryRun) {
+      try {
+        await clearTemp(pathOf(".new-oupdate"));
+        await clearTemp(tmpGone);
+      } catch {
+        say("could not clear this lane's temp names beside the app");
+      }
+    }
+    // The notice record names a version; once that version is the installed one or older, the record is spent (a later staging of it is told again).
+    try {
+      const rec = (await env.read(noticePath))?.trim();
+      if (rec && !newer(rec, oldVer) && !o.dryRun) await env.remove(noticePath);
+    } catch {
+      say("the notice record could not be read");
+    }
+    listed = await copiesBeside(env, b.app);
+    if (listed === undefined) say("the copies beside the app could not be listed (not made); none is removed this run");
+    for (const c of listed ?? []) {
+      if (!newer(c.ver, oldVer)) {
+        if (o.dryRun) say(`dry-run: would remove ${c.path} (the installed version ${oldVer} is that version or newer)`);
+        else await removeCopy(c.path, `the installed version ${oldVer} is that version or newer`);
+      } else if (c.kind === "failed") {
+        failedCopies.push(c);
+        notes.set(c.path, `${b.name} staged: the copy ${c.ver} failed its check and lies at ${c.path}, do not swap it in`);
+      } else {
+        copies.push(c);
+        if (newer(c.ver, newVer)) {
+          say(`the staged copy ${c.path} is no longer the project's newest stable release (${newVer}); do not swap it in. It is kept.`);
+          notes.set(c.path, `${b.name} staged: ${c.ver} is no longer the newest stable release (${newVer}), do not swap it in`);
+        }
+      }
+    }
+  }
+  /** After the new copy is in place: failed copies go, the notice goes out (once per version, recorded only when it was sent), and only after it was told the older staged copies go. */
+  const afterReady = async (path: string) => {
+    for (const c of failedCopies) {
+      if (newer(c.ver, newVer)) continue;
+      if (o.dryRun) say(`dry-run: would remove ${c.path} (replaced by a verified copy)`);
+      else await removeCopy(c.path, "replaced by a fresh verified copy");
+    }
+    let told = true;
+    if (!o.dryRun && (await env.read(noticePath).catch(() => undefined))?.trim() !== newVer) {
+      told = await tell(`ℹ️ <b>${o.host} app bundle staged — ${b.name}</b>\n${newVer} is verified and ready at ${path}. The live app is not touched; a person swaps it: move ${b.app} aside as ${b.app}.bak-${oldVer}, move the staged copy in as ${b.app}, restart.\nLog: ${o.logFile ?? "-"}`);
+      if (!told) say("the staged notice was not sent; the next run sends it");
+      else {
+        try {
+          await env.mkdir(dirname(noticePath));
+          await env.write(noticePath, `${newVer}\n`);
+        } catch {
+          say("the staged notice was sent but could not be recorded; the next run sends it again");
+        }
+      }
+    }
+    for (const c of copies) {
+      if (!newer(newVer, c.ver)) continue;
+      if (!told) say(`kept ${c.path}: the notice of ${newVer} was not sent`);
+      else if (o.dryRun) say(`dry-run: would remove ${c.path} (older than the staged ${newVer})`);
+      else await removeCopy(c.path, `older than the staged ${newVer}`);
+    }
+  };
+  const stagedResult = (path: string): AppResult => {
+    const how = "a person swaps it (move the old app aside, move this one in, restart)";
+    say(`${newVer} is staged at ${path}; ${how}`);
+    return fin({ status: "staged", note: `${b.name} staged: ${newVer} is ready at ${path}, ${how}`, log });
+  };
+  const unchecked = (): AppResult => fin({ status: "unchecked", note: "", log });
+
   if (!newer(rel.tag_name, oldVer)) {
     say(`current (${oldVer}; latest stable ${newVer})`);
-    return { status: "current", note: "", log };
+    return fin({ status: "current", note: "", log });
   }
   say(`${oldVer} → ${newVer}`);
+
+  // Something at the staged path that this lane cannot read as its own copy is no place to stage: one line before any review or download (a hold; with the listing
+  // not made and a directory there it is "not checked", nothing touched).
+  if (b.stageOnly) {
+    const there = await env.lstat(stagePath);
+    const ours = copies.find((c) => c.path === stagePath);
+    if (there !== "none" && !ours) {
+      if (listed === undefined && there === "dir") {
+        say(`${stagePath} is a directory and the listing was not made, so it was not checked; nothing is touched`);
+        return unchecked();
+      }
+      return await held(`${stagePath} is there and is not a staged copy of this lane that could be read (${there}); not touching it`);
+    }
+    // A staged copy of the newest version that still passes is the answer: no download, no review, no second notice.
+    if (ours) {
+      const c = await check(ours.path);
+      if (c.kind === "ok") {
+        await afterReady(ours.path);
+        return stagedResult(ours.path);
+      }
+      if (c.kind === "unchecked") {
+        say(`the staged copy ${ours.path} was not checked: ${c.why}; it stays, no staged row this run`);
+        return unchecked();
+      }
+      if (o.dryRun) say(`dry-run: the staged copy ${ours.path} no longer passes (${c.why}); would move it aside as .failed-oupdate-${ours.ver} and stage again`);
+      else if (!(await failCopy(ours, c.why))) return unchecked();
+    }
+  }
 
   const hits = rel.assets.filter((a) => assetRe.test(a.name));
   if (hits.length !== 1) return held(`${hits.length} release assets match ${b.asset} (need exactly 1)`);
@@ -238,18 +494,18 @@ Artifact: the project's own signed, notarized app bundle from its GitHub release
     budgetMs: o.reviewBudgetMs,
     host: o.host,
     logFile: o.logFile,
-    notify: o.notify,
+    notify: async (text) => void (await o.notify(text)),
   });
   log.push(...res.log.map((l) => `  ${l}`));
   if (!res.approved) {
     say(`review FLAG: ${res.reason ?? "no verdict"}`);
-    return { status: "held", note: `${b.name} held: review FLAG`, log };
+    return fin({ status: "held", note: `${b.name} held: review FLAG`, log });
   }
   say(`release surface APPROVEd (${g.surface.files.length} surface files)`);
 
   if (o.dryRun) {
-    say(`dry-run: would install ${asset.name}`);
-    return { status: "dry-run", note: "", log };
+    say(b.stageOnly ? `dry-run: would stage ${asset.name} as ${stagePath} (the live app is not touched)` : `dry-run: would install ${asset.name}`);
+    return fin({ status: "dry-run", note: "", log });
   }
 
   // ── download, verify, stage ──
@@ -264,9 +520,26 @@ Artifact: the project's own signed, notarized app bundle from its GitHub release
     await env.remove(rdir);
     await env.remove(staged);
   };
+  // stageOnly: a cleanup that throws (a volume that did not detach) is a line, never the result: the copy may already be staged and told.
+  const softCleanup = async () => {
+    if (!b.stageOnly) return cleanup();
+    try {
+      await cleanup();
+    } catch (e) {
+      say(`cleanup of the working files failed (${e instanceof Error ? e.message : "error"}); the next run repairs it`);
+    }
+  };
+  const rm = async (p: string) => {
+    if (!b.stageOnly) return env.remove(p);
+    try {
+      await env.remove(p);
+    } catch (e) {
+      say(`could not clear ${p} (${e instanceof Error ? e.message : "error"})`);
+    }
+  };
   try {
-    await env.remove(rdir);
-    await env.remove(staged);
+    await rm(rdir);
+    await rm(staged);
     await env.mkdir(mnt);
     try {
       await env.download(asset.browser_download_url, dmg);
@@ -285,16 +558,22 @@ Artifact: the project's own signed, notarized app bundle from its GitHub release
     await env.exec(["/usr/bin/hdiutil", "detach", "-force", mnt]);
     attached = false;
 
-    const newId = await plistValue(env, staged, "CFBundleIdentifier");
-    const newVerPlist = await plistValue(env, staged, "CFBundleShortVersionString");
-    const newTeam = await teamOf(env, staged);
-    if (newId !== bundleId) return await held(`bundle id changed ${bundleId} → ${newId}`);
-    if (newTeam !== team) return await held(`signer Team ID changed ${team} → ${newTeam || "unsigned"}`);
-    if (newVerPlist !== newVer) return await held(`bundle says version ${newVerPlist}, the release is ${newVer}`);
-    const cs = await env.exec(["/usr/bin/codesign", "--verify", "--deep", "--strict", staged]);
-    if (cs.rc !== 0) return await held("codesign --verify --deep --strict fails on the new bundle");
-    if (!(await realGates(env.exec).notarized(staged, team))) return await held(`Gatekeeper does not accept the new bundle as notarized Developer ID code of ${team}`);
+    const checked = await check(staged);
+    if (checked.kind === "unchecked") {
+      say(`${checked.why}; nothing was staged`);
+      return unchecked();
+    }
+    if (checked.kind !== "ok") return await held(checked.why);
     say(`verified: sha256, bundle id, Team ID ${team}, version, codesign, notarization`);
+
+    // ── stageOnly: keep the verified copy beside the app, rename last; the live app is not touched ──
+    if (b.stageOnly) {
+      // mv onto an existing directory would move the copy INTO it: a path that is there is never a target.
+      if ((await env.lstat(stagePath)) !== "none") return await failed(`${stagePath} already exists — not overwriting it`);
+      if ((await env.exec(["/bin/mv", staged, stagePath])).rc !== 0) return await failed(`cannot move the verified copy to ${stagePath}`);
+      await afterReady(stagePath);
+      return stagedResult(stagePath);
+    }
 
     // ── swap ──
     const backup = `${b.app}.bak-oupdate-${oldVer}`;
@@ -317,12 +596,12 @@ Artifact: the project's own signed, notarized app bundle from its GitHub release
     say(restart);
     return { status: "upgraded", note: `${b.name} ${oldVer} → ${newVer} (${restart})`, log };
   } finally {
-    await cleanup();
+    await softCleanup();
   }
 }
 
 /** The network and file operations of the real run; the rest of AppEnv comes from the run's exec, git and spawn. */
-export type AppNet = Pick<AppEnv, "releases" | "download" | "sha256" | "exists" | "mkdir" | "remove">;
+export type AppNet = Pick<AppEnv, "releases" | "download" | "sha256" | "exists" | "mkdir" | "remove"> & Partial<Pick<AppEnv, "lstat" | "realpath" | "read" | "write">>;
 
 const GH_TIMEOUT_MS = 60_000;
 const DL_TIMEOUT_MS = 30 * 60_000;
@@ -393,6 +672,29 @@ export const realAppNet: AppNet = {
       createReadStream(file).on("data", (c) => h.update(c)).on("error", reject).on("end", () => resolve(h.digest("hex")));
     }),
   exists: async (p) => existsSync(p),
+  lstat: async (p) => {
+    try {
+      const s = lstatSync(p);
+      return s.isSymbolicLink() ? "link" : s.isDirectory() ? "dir" : "file";
+    } catch {
+      return "none";
+    }
+  },
+  realpath: async (p) => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return undefined;
+    }
+  },
+  read: async (p) => {
+    try {
+      return readFileSync(p, "utf8");
+    } catch {
+      return undefined;
+    }
+  },
+  write: async (p, text) => void writeFileSync(p, text),
   mkdir: async (p) => void mkdirSync(p, { recursive: true }),
   remove: async (p) => void rmSync(p, { recursive: true, force: true }),
 };

@@ -299,7 +299,7 @@ export interface ReleaseEnv {
   riskyKeep?: readonly string[];
   /** A state directory: [] only when it is missing; a listing that fails otherwise throws. */
   listDir(path: string): Promise<string[]>;
-  notify(text: string): Promise<void>;
+  notify(text: string): Promise<void | boolean>;
   log: string[];
   stamp: string;
   /**
