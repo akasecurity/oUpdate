@@ -3,7 +3,7 @@
 // own exec and file system, so a test needs no root: an owner, mode or ACL that cannot be read is a hold, never a pass.
 
 import { basename, dirname } from "node:path";
-import { parsePrint, parsePrintCommand, printedRunning } from "./owner-waiter.ts";
+import { readPrintedJob } from "./owner-waiter.ts";
 import { TAILSCALE_LABELS, plistTarget } from "./restart-gate.ts";
 import { baseVersion, sameVersion } from "./tailscale-sweep.ts";
 import { versionBehind } from "./pinned-daemon.ts";
@@ -123,7 +123,7 @@ async function pathProblem(env: RootCopyEnv, path: string, isProgram: boolean): 
  * three known Tailscale labels has a plist (both daemons would load at boot); `program` and every folder above it are root's, no links, no group or other write, no ACL; the
  * daemon's version is read, and is the keg's. A daemon older than the keg says the root step is due (never a stale copy).
  */
-export async function rootCopyNotReady(env: RootCopyEnv, rc: RootCopyConfig, current: string | undefined, candidate?: string): Promise<string> {
+export async function rootCopyNotReady(env: RootCopyEnv, rc: RootCopyConfig, current: string | undefined, candidate?: string, held?: string): Promise<string> {
   const plist = `/Library/LaunchDaemons/${rc.label}.plist`;
   if (!(await env.exists(plist))) {
     return (await env.exists(`${env.home}/Library/LaunchAgents/${rc.label}.plist`))
@@ -132,9 +132,11 @@ export async function rootCopyNotReady(env: RootCopyEnv, rc: RootCopyConfig, cur
   }
   const target = `system/${rc.label}`;
   const printed = await env.ask(["launchctl", "print", target]);
-  if (printed.rc !== 0 || !printedRunning(printed.out)) return `${target} is not running`;
-  const runs = parsePrintCommand(printed.out)[0];
-  if (runs !== rc.program) return `${target} runs ${runs === undefined ? "a program that could not be read" : runs}, not the root copy ${rc.program}`;
+  // The same reader as the waits: a print that could not be read, or a running job whose program could not be read, holds the upgrade as "could not be read" (never "not running", never a pass).
+  const job = readPrintedJob(printed, rc.program);
+  if (job.job === "unread") return `${target} could not be read (launchctl print failed, timed out or showed no state or program)`;
+  if (job.job === "not-running") return `${target} is not running`;
+  if (job.job === "other") return `${target} runs ${job.program}, not the root copy ${rc.program}`;
   const known: string[] = [];
   for (const label of TAILSCALE_LABELS) if (await plistTarget(env, label)) known.push(label);
   if (known.length) return `a plist of a known Tailscale label exists beside the root copy (${known.join(", ")}): both daemons would load at boot`;
@@ -158,7 +160,14 @@ export async function rootCopyNotReady(env: RootCopyEnv, rc: RootCopyConfig, cur
     if (restored) return `root copy was restored to ${restored} and runs it on purpose, the keg is on ${baseVersion(current)}`;
     return `root copy is on ${baseVersion(daemon)}, the keg is on ${baseVersion(current)}: the root step is due`;
   }
-  if (!sameVersion(daemon, current)) return `the root copy runs ${baseVersion(daemon)}, not the ${baseVersion(current)} in use`;
+  if (!sameVersion(daemon, current)) {
+    // A copy already on the release Homebrew offers (the root step ran by hand before the keg was upgraded) is not held: the run upgrades the keg, finds the daemon on that release and the usual check
+    // runs. Only when the offer has no revision (_N): the daemon cannot show a revision, so a copy on that release could be on an older bottle of it, and no root step would run for the new one. Every
+    // other daemon that is newer than the keg stays held, and so does an offer that is the held version of a failed release (`held`, compared exactly as the release-check hold is: after a failed check the
+    // keg is back and the copy is still on that release, which a restore of the copy has to undo first). (This is reached only on this host's turn: the sweep turn is decided before it.)
+    if (versionBehind(current, daemon) && candidate !== undefined && candidate !== held && !/_\d+$/.test(candidate.trim()) && sameVersion(candidate, daemon)) return "";
+    return `the root copy runs ${baseVersion(daemon)}, not the ${baseVersion(current)} in use`;
+  }
   // An upgrade that changes only the revision (_N) of the release in use is held: the running daemon cannot show a revision, so a root step for it could not be told from none. A keg that already
   // carries a revision is ready when the daemon runs its release (the root step cannot do more for it); the next release goes on.
   if (candidate !== undefined && candidate.trim() !== current.trim() && sameVersion(candidate, current)) return `${current.trim()} to ${candidate.trim()} differs only by a revision (_N) of the same release, which the running daemon cannot show, so the root step could not be read: held until the next release`;
@@ -228,15 +237,7 @@ export interface DaemonRead {
 }
 export async function readDaemon(env: RootCopyEnv, mark: { label: string; program: string }): Promise<DaemonRead> {
   const printed = await env.ask(["launchctl", "print", `system/${mark.label}`]);
-  let job: DaemonRead["job"];
-  let program: string | undefined;
-  // A print that timed out answers rc 124 (never 0 or 113), so it lands in the unread branch with every other failure.
-  if (printed.rc === 0) {
-    // A print with no state line is unread, not "not running". The program is the job's own `program =` line, never the first word of the arguments block (that is the program's argv, not the job's).
-    const state = parsePrint(printed.out).state;
-    program = /^\tprogram = (.+)$/m.exec(printed.out)?.[1]?.trim();
-    job = state === undefined ? "unread" : state !== "running" ? "not-running" : program === undefined || program === "" ? "unread" : program === mark.program ? "running" : "other";
-  } else job = printed.rc === 113 || /Could not find service/.test(`${printed.out}\n${printed.err ?? ""}`) ? "not-running" : "unread";
+  const { job, program } = readPrintedJob(printed, mark.program);
   const runsProgram = job === "running";
   const st = await env.ask([env.tailscale, "status", "--json"]);
   let version: string | undefined;
@@ -351,7 +352,7 @@ export function requestWords(s: RootRequestState, to: string, advice: "by hand" 
   // "log first" is for the run that made the request: its reads are older than the command, and "still the old version" also holds after a root step that failed or rolled back or one that still runs, so it names no root action: the log and the daemon come first.
   const taken = takenBack ? `: its ${takenBack} result for this attempt says it was taken back on purpose` : "";
   const hand = taken + (advice === "by hand" ? ": run the root step by hand" : advice === "log first" ? ": read the root step's log and the daemon's version first" : "");
-  if (d === undefined) return { text: `the request for the root step to ${v} may not have gone out: started at ${atText(s.at)} with no end saved: it is not repeated${hand}`, failed: false };
+  if (d === undefined) return { text: `the request for the root step to ${v} may not have gone out: started at ${atText(s.at)} with no end: it is not repeated${hand}`, failed: false };
   if (d.how === "exit" && d.rc === 0) return { text: `asked for the root step to ${v} at ${atText(s.at)}${taken}`, failed: false };
   const how = d.how === "timeout" ? `timed out after ${REQUEST_TIMEOUT_MS / 1000} s` : d.how === "cannot-start" ? `could not start${d.line ? ` and said ${d.line}` : ""}` : `exited ${d.rc}${d.line ? ` and said ${d.line}` : ""}`;
   return { text: `the request for the root step to ${v} failed at ${atText(s.at)}: it is not repeated${hand}: it ${how}`, failed: true };
@@ -455,7 +456,11 @@ export async function rootRequestStep(env: RequestEnv, p: { to: string; rootRequ
  * oUpdate cannot restore the copy, and the restored version is never passed. A job that is not running, a launchctl or a version that could not be read, or another program with the version unread, is a wait that says which, flagged every run.
  */
 export async function rootStepForRestored(env: RootCopyEnv, mark: RootCopyMark, p: { from: string }): Promise<RootStepAnswer> {
-  const d = await readDaemon(env, mark);
+  return restoredAnswer(await readDaemon(env, mark), mark, p);
+}
+
+/** The answer of rootStepForRestored for a daemon read already in hand (the end of a supersede asks the same question of its own read). */
+export function restoredAnswer(d: DaemonRead, mark: RootCopyMark, p: { from: string }): RootStepAnswer {
   if (d.runsProgram && d.version !== undefined && sameVersion(d.version, p.from)) return { kind: "ok", note: `the daemon runs ${baseVersion(p.from)} from the root copy` };
   // Five answers, never one: a job that is not running, a job running another program (with the daemon's version read), a job running another program with the version unread, a job launchctl could not be read for, and a job running the copy whose version is unread. A version that was read
   // is always said. A wait is never quiet: the caller says so every run and the digest files it under "Waiting on you"; the failure notice is sent once for a job not running, another program or a damaged mark, and not for a failed read alone (launchctl, the version).

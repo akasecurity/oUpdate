@@ -312,6 +312,7 @@ const PARTS: Part[] = [
         const rootFailed = /^tailscale: the root step failed(?:: (.+))?$/.exec(note);
         const gone = /^tailscale: (?:apply\.tailscaleRootCopy is gone|its root-copy mark cannot be read) while its root-copy check is open$/.test(note);
         const daemonOff = /^tailscale: the daemon runs (\S+), not (\S+): root restore needed$/.exec(note);
+        const backRead = /^tailscale: the keg is back on (\S+)(, but | and )(.+)$/.exec(note);
         const held = /^tailscale held at this host's turn: (.+?)(?: \(later hosts wait, see docs\/tailscale-upgrades\.md\))?$/.exec(note);
         const jobWhy = wait?.[4] ?? wait?.[5];
         // A read that failed says which read failed and that it is read again at the next run; it names no root action. Only a daemon read on another version, with the job running the copy, sends the operator to the root step.
@@ -341,8 +342,9 @@ const PARTS: Part[] = [
                   : `check the job and the daemon first, run the root step's restore only if the daemon is confirmed not on ${unread[2]}${/^the root copy job is not running and the daemon's version could not be read/.test(why) ? " or if no daemon answers at all" : ""}, or remove the pending record`;
           o.waiting.push(`tailscale: ${unread[1]} failed and its keg is back on ${unread[2]}, but ${one(why)}; the check waits with no limit and asks again every run: ${advice} (docs/tailscale-upgrades.md)`);
         }
-        else if (stuckGate) o.waiting.push(`tailscale: failed and rolled back to ${stuckGate[1]}, but its check waits for its owner (${one(stuckGate[2]!)}); no failure notice is sent for this wait, and it is asked again every run (docs/tailscale-upgrades.md)`);
+        else if (stuckGate) o.waiting.push(`tailscale: failed and rolled back to ${stuckGate[1]}, but its check waits for its owner (${one(stuckGate[2]!)})${/the root copy job (?:is not running|runs )/.test(stuckGate[2]!) ? ": check the job" : ""}; no failure notice is sent for this wait, and it is asked again every run (docs/tailscale-upgrades.md)`);
         else if (daemonOff) o.waiting.push(`tailscale: the keg is back on ${daemonOff[2]} and the daemon runs ${daemonOff[1]}: the root step has to restore the copy; the way out is in docs/tailscale-upgrades.md`);
+        else if (backRead) o.waiting.push(`tailscale: the keg is back on ${backRead[1]}${backRead[2]}${one(backRead[3]!)}${/root restore needed$/.test(backRead[3]!) ? "; the root step has to restore the copy" : /check the job$/.test(backRead[3]!) ? "" : "; check the job and the daemon"}; the way out is in docs/tailscale-upgrades.md`);
         else if (gone) o.waiting.push("tailscale: a root-copy check is open but apply.tailscaleRootCopy is no longer set or its mark cannot be read; set it again or finish by hand (docs/tailscale-upgrades.md)");
         else if (held) o.waiting.push(`tailscale: held at this host's turn, every later host waits (${one(held[1]!)}); the way out is in docs/tailscale-upgrades.md`);
         else if (open) o.waiting.push(`tailscale: a check of ${open[1]} from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)`);
@@ -380,6 +382,7 @@ const PARTS: Part[] = [
   },
   { re: /^root copy (\d+(?:\.\d+)+) \(intended\), restored to (\d+(?:\.\d+)+), the keg is (\d+(?:\.\d+)+)$/, on: (m, o) => void o.notes.push(`tailscale: the daemon runs from the root copy restored to ${m[2]} (version ${m[1]}); the keg is ${m[3]}`) },
   { re: /^root copy job (\S+) is not running from (\S+)$/, on: (m, o) => void o.waiting.push(`tailscale: the root copy's job ${m[1]} is not running from ${m[2]}; check it`) },
+  { re: /^root copy job (\S+) could not be read$/, on: (m, o) => void o.waiting.push(`tailscale: the root copy's job ${m[1]} could not be read (launchctl print failed, timed out or showed no state or program); check it`) },
   { re: /^root copy \(version not read\), not compared with the keg$/, on: (_m, o) => void o.waiting.push("tailscale: the root copy's version was not read, so it was not compared with the keg; check it") },
   { re: /^root copy (\d+(?:\.\d+)+), keg version not read, not compared$/, on: (m, o) => void o.waiting.push(`tailscale: the root copy runs ${m[1]}; the keg's version was not read, so they were not compared`) },
   { re: /^root copy (\d+(?:\.\d+)+), NEWER than the keg (\d+(?:\.\d+)+)$/, on: (m, o) => void o.waiting.push(`tailscale: the root copy runs ${m[1]}, newer than the keg ${m[2]} in use (after a keg rollback?); check it`) },
