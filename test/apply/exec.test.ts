@@ -288,17 +288,24 @@ describe("fifo: a command's stdout is a real FIFO (OUP-648)", () => {
     // Fails on: the order of FIFO_SCRIPT (exec.ts): mktemp before the traps left the directory on an early SIGTERM, and a foreground command held a
     // later SIGTERM until it ended (a child forked after the group signal never got it, so the group lived until the SIGKILL and the directory stayed).
     const at = (x: string) => FIFO_SCRIPT.indexOf(x);
-    expect(FIFO_SCRIPT.startsWith("oup_d=; oup_t=; oup_c=; oup_p=;")).toBe(true);
+    expect(FIFO_SCRIPT.startsWith("oup_d=; oup_t=; oup_c=; oup_p=; oup_k=;")).toBe(true);
     expect(at("EXIT")).toBeGreaterThan(-1);
     expect(at("EXIT")).toBeLessThan(at("mktemp"));
-    expect(at("trap 'oup_t=1' TERM INT")).toBeGreaterThan(-1);
-    expect(at("trap 'oup_t=1' TERM INT")).toBeLessThan(at("mktemp"));
+    // The one trap: set before the cleanup's, before mktemp, and it only records until oup_k says both children exist (OUP-721).
+    const trap = at("trap 'oup_t=1; [ -z \"$oup_k\" ] || oup_stop' TERM INT");
+    expect(trap).toBeGreaterThan(-1);
+    expect(trap).toBeLessThan(at("mktemp"));
+    expect(trap).toBeGreaterThan(at("oup_stop()"));
     expect(FIFO_SCRIPT).toContain("$(trap '' TERM INT; exec /usr/bin/mktemp");
     expect(FIFO_SCRIPT).toContain('"$@" >"$oup_d/o" <&3 3<&- & oup_p=$!');
-    const stop = at(`trap '/bin/kill -TERM "$oup_p" "$oup_c" 2>/dev/null; exit 143' TERM INT`);
-    expect(stop).toBeGreaterThan(at("oup_p=$!"));
-    expect(at('[ -z "$oup_t" ] || {')).toBeGreaterThan(stop);
-    expect(at('wait "$oup_p"')).toBeGreaterThan(at('[ -z "$oup_t" ] || {'));
+    // Both children exist, then the flag, then the check of a signal recorded before it, then the wait.
+    const flag = at("; oup_k=1; ");
+    expect(flag).toBeGreaterThan(at("oup_p=$!"));
+    expect(at('[ -z "$oup_t" ] || oup_stop')).toBeGreaterThan(flag);
+    // Fails on: no loop before wait (OUP-721): a TERM just before a bare wait is recorded and never acted on under bash 3.2.
+    expect(at("/bin/sleep 0.01")).toBeGreaterThan(flag);
+    expect(at("/bin/sleep 0.01")).toBeLessThan(at('wait "$oup_p"'));
+    expect(at('wait "$oup_p"')).toBeGreaterThan(at('[ -z "$oup_t" ] || oup_stop'));
   });
   test("the command's stdin reaches it under every shell, dash included", async () => {
     // Fails on: the command's stdin in FIFO_SCRIPT (exec.ts): `<&0` on a background command is read after dash's /dev/null redirection, so the command read nothing under dash.
@@ -369,6 +376,42 @@ describe("fifo: a command's stdout is a real FIFO (OUP-648)", () => {
       }
       await Bun.sleep(50);
       expect(hung, shell).toBe(0);
+      expect(readdirSync(own), shell).toEqual([]);
+    }
+  }, ROW_TIMEOUT_MS);
+  // Fails on: a second `trap ... TERM INT` in FIFO_SCRIPT (exec.ts; the first, before the cleanup, is the one trap). Under bash 3.2 (macOS /bin/sh) every trap builtin ignores the signal for a moment (set_signal: SIG_IGN, change_signal, trap_handler), so a TERM
+  // landing in the replacement was lost: the wrapper never saw it and waited for a command that had missed the group's TERM (OUP-721: 1 of 150 with the wrapper as it was, 9 of 150 with the replacement repeated).
+  test("the wrapper sets its TERM trap once and never replaces it", () => {
+    // (the mktemp subshell's `trap '' TERM INT` is an ignore in a subshell, not a trap of the wrapper)
+    expect(FIFO_SCRIPT.match(/trap '[^']+' TERM INT/g)?.length).toBe(1);
+  });
+  // Fails on: oup_stop in FIFO_SCRIPT (exec.ts) sending a command that has exec'd a second TERM: a command with a TERM handler of its own may be in its cleanup (a tool that raises again inside it), so the wrapper sends it one TERM and no
+  // later one (this test signals the wrapper alone; a caller that signals the group adds its own). (A version with a second TERM after 50 ms failed this test: the handler ran twice.)
+  test("a command with a TERM handler of its own gets exactly one TERM from the wrapper, and the wrapper ends 143 with no temp directory", async () => {
+    const d = tmp();
+    const log = join(d, "terms");
+    const up = join(d, "up");
+    const s = join(d, "handler.sh"); // the handler stays in its cleanup (0.4 s) and the command keeps running: a second TERM would run it again
+    writeFileSync(s, `#!/bin/sh\ntrap 'echo t >> ${log}; /bin/sleep 0.4' TERM\n: > ${up}\nwhile :; do /bin/sleep 0.01; done\n`);
+    chmodSync(s, 0o755);
+    const own = join(d, "tmpdir");
+    mkdirSync(own);
+    for (const shell of ["/bin/sh", ...(existsSync("/bin/dash") ? ["/bin/dash"] : [])]) {
+      rmSync(log, { force: true });
+      rmSync(up, { force: true });
+      const argv = fifoArgv([s]);
+      argv[0] = shell;
+      const p = Bun.spawn(argv, { env: { ...process.env, TMPDIR: own }, stdout: "pipe", stderr: "pipe", detached: true } as never);
+      for (let w = 0; w < 1000 && !existsSync(up); w++) await Bun.sleep(5);
+      process.kill(p.pid, "SIGTERM"); // the wrapper alone: the wrapper sends the command its TERM
+      expect(await Promise.race([p.exited, Bun.sleep(5000).then(() => "hung" as const)]), shell).toBe(143);
+      await Bun.sleep(700);
+      try {
+        process.kill(-p.pid, "SIGKILL");
+      } catch {
+        // already gone
+      }
+      expect(readFileSync(log, "utf8"), shell).toBe("t\n");
       expect(readdirSync(own), shell).toEqual([]);
     }
   }, ROW_TIMEOUT_MS);
