@@ -887,6 +887,49 @@ describe("the run: fixes", () => {
         expect(starts(r.calls)).toHaveLength(1);
         expect(r.stopLines).toEqual([]);
       });
+      test("the usual order, the signal ends the start command itself: the stop task is left and says start failed, once, with no second start", async () => {
+        // Fails on: `if (back !== undefined && ranApps.length && isStopping()) leaveTask = true` in the finally of casksSection (the task was removed after the failed start: the app was down with no line after ABORTED).
+        const stopLines: string[] = [];
+        const wrap = (e: Exec): Exec => async (argv, o) => {
+          const line = argv.join(" ");
+          if (isStopping() && !o?.force) return { rc: 143, out: "", err: STOPPING_NOT_STARTED };
+          if (line === UPCMD) await killLive(0);
+          // The kill pass ends the start command that is running: it answers as a killed command does.
+          const res = await e(argv, o);
+          return line === "/opt/x/start" ? { rc: 137, out: "", err: "" } : res;
+        };
+        try {
+          const r = await go(one, cfgOn, { waiting: false, wrap });
+          expect(starts(r.calls)).toHaveLength(1);
+          await runStopTasks((l) => stopLines.push(l));
+          expect(starts(r.calls)).toHaveLength(1);
+          expect(stopLines.filter((l) => l.includes("oupdate was stopped after the quit was issued; start failed (exited 137)"))).toHaveLength(1);
+          expect(brewLine(r.summary)).toContain("cask-start:app");
+        } finally {
+          resetStopping();
+        }
+      });
+      test("the stop failed because the signal cut the wait for the app to go, and the start is ended by the kill pass: the stop task is left and says start failed, once, with no second start", async () => {
+        // Fails on: `if (back !== undefined && ranApps.length && isStopping()) leaveTask = true` in the stop-failed path of casksSection (the task was removed in the finally: the app was down with no line).
+        const stopLines: string[] = [];
+        const wrap = (e: Exec): Exec => async (argv, o) => {
+          const line = argv.join(" ");
+          if (isStopping() && !o?.force) return { rc: 143, out: "", err: STOPPING_NOT_STARTED };
+          const res = await e(argv, o);
+          // The quit exits 0; the signal comes in the wait for the app to go (every read after it is refused), so the app counts as still running.
+          if (line === "/opt/x/quit") await killLive(0);
+          return line === "/opt/x/start" ? { rc: 137, out: "", err: "" } : res;
+        };
+        try {
+          const r = await go({ ...one, lsof: [RUN, RUN, RUN, RUN, RUN] }, cfgOn, { waiting: false, wrap });
+          expect(starts(r.calls)).toHaveLength(1);
+          await runStopTasks((l) => stopLines.push(l));
+          expect(starts(r.calls)).toHaveLength(1);
+          expect(stopLines.filter((l) => l.includes("oupdate was stopped after the quit was issued; start failed (exited 137)"))).toHaveLength(1);
+        } finally {
+          resetStopping();
+        }
+      });
       test("an unlisted cask, a signal during the health check: the stop task is already gone, as on the base", async () => {
         // Fails on: `if (!ranApps.length) offStop()` at the top of the finally (the stop task said a second, late start line).
         const stopLines: string[] = [];
