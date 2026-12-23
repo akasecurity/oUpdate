@@ -43,20 +43,31 @@ export const FIFO_SCRIPT = [
   // wait is cut by a trapped signal and a foreground command is not; the trap then stops both children by pid (one forked after the group signal never
   // got it) and leaves. The shell's stdin is kept on fd 3 and given to the command with `<&3` (a background command's stdin is /dev/null, and under dash even an explicit `<&0` is read after that
   // redirection, so it stays /dev/null).
+  // The TERM and INT trap is set ONCE, first, and never replaced (OUP-721): under bash 3.2 (macOS /bin/sh) every `trap` builtin sets the signal to ignore for a moment (set_signal: SIG_IGN, change_signal,
+  // trap_handler), so a TERM that landed in a replacement was lost. What changes once both children exist is a plain variable (oup_k), which the one trap reads. A TERM in the very instant of the FIRST `trap` is still
+  // lost, and nothing in this script can prevent that: such a stop ends at the caller's 2 s SIGKILL.
   "oup_d=",
   "oup_t=",
   "oup_c=",
   "oup_p=",
+  "oup_k=",
+  // Stops both children by pid, one TERM each from the wrapper (a command with a TERM handler of its own may be in its cleanup, so the wrapper sends no second one; a caller that signals the whole group adds its own), and leaves.
+  'oup_stop() { /bin/kill -TERM "$oup_p" "$oup_c" 2>/dev/null; exit 143; }',
+  `trap 'oup_t=1; [ -z "$oup_k" ] || oup_stop' TERM INT`,
   "exec 3<&0",
   `trap '[ -z "$oup_d" ] || /bin/rm -rf "$oup_d"' EXIT`,
-  "trap 'oup_t=1' TERM INT",
   `oup_d=$(trap '' TERM INT; exec /usr/bin/mktemp -d "\${OUP_FIFO_TMP:-\${TMPDIR:-/tmp}}/oup-fifo.XXXXXX") || exit 127`,
   "unset OUP_FIFO_TMP",
   '/usr/bin/mkfifo "$oup_d/o" || exit 127',
   '/bin/cat "$oup_d/o" 3<&- & oup_c=$!',
   '"$@" >"$oup_d/o" <&3 3<&- & oup_p=$!',
-  `trap '/bin/kill -TERM "$oup_p" "$oup_c" 2>/dev/null; exit 143' TERM INT`,
-  '[ -z "$oup_t" ] || { /bin/kill -TERM "$oup_p" "$oup_c" 2>/dev/null; exit 143; }',
+  "oup_k=1",
+  '[ -z "$oup_t" ] || oup_stop',
+  // bash 3.2 can block in wait for good when a TERM lands just before it (the handler recorded the signal, but no EINTR comes: the saved sample is the wrapper in wait4 and the command in open on a fifo
+  // with no reader, OUP-721; forced, 19 and 7 of 1500 starts hung, 0 of 3000 with this loop), so for the first half second the wait is a loop of 10 ms sleeps that looks at the recorded signal; after that a TERM lands in a
+  // wait that is already blocked (it interrupts it). A stop in the instant just before that final wait still ends at the 2 s SIGKILL.
+  'oup_n=0; while [ "$oup_n" -lt 50 ] && [ -z "$oup_t" ] && /bin/kill -0 "$oup_p" 2>/dev/null; do /bin/sleep 0.01; oup_n=$((oup_n+1)); done',
+  '[ -z "$oup_t" ] || oup_stop',
   'wait "$oup_p"; oup_r=$?',
   'wait "$oup_c" || exit 125',
   'exit "$oup_r"',
