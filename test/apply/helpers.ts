@@ -23,3 +23,12 @@ export function genFile(name: string, total: number): string {
   for (let i = 1; i < total; i++) out.push(`+line ${i} of ${name}`);
   return out.join("\n");
 }
+
+/** SIGKILL a pid a test recorded. A process that ended between the test's alive() read and the kill is what the kill is for: ESRCH counts as done, every other error is let through. */
+export const killDone = (pid: number, kill: (pid: number, sig: string) => unknown = process.kill) => {
+  try {
+    kill(pid, "SIGKILL");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e;
+  }
+};

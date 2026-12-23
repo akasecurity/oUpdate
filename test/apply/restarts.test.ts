@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { killLive, LOG_ONLY, resetStopping, type Exec } from "../../src/apply/exec.ts";
 import { restartUpgraded, type RestartEnv } from "../../src/apply/restarts.ts";
 import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
+import { killDone } from "./helpers.ts";
 
 const SVC = { name: "svc", waiter: "/w.test", holdFile: "/hold.test", quarantineFile: "/q.test", outcomeFile: "/o.test", restartLog: "/r.test" };
 const HELPER = "/usr/local/sbin/helper.test";
@@ -208,6 +209,21 @@ describe("restartUpgraded", () => {
       return false;
     }
   };
+  test("killDone: a pid that is already gone does not fail the row, any other error still does", async () => {
+    // Fails on: killDone's code check (taking ESRCH as done): without it a process that ended between alive() and the kill failed the row (seen 1 in 20); a catch that swallows every error fails the EPERM line.
+    const gone = Bun.spawn(["/bin/sh", "-c", "exit 0"]);
+    await gone.exited;
+    expect(() => killDone(gone.pid)).not.toThrow(); // ended and reaped: the kill finds no such process
+    const eperm = Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    expect(() => killDone(4242, () => { throw eperm; })).toThrow("kill EPERM");
+    const live = Bun.spawn(["/bin/sleep", "30"]);
+    try {
+      killDone(live.pid);
+      expect(await live.exited).not.toBe(0); // a live pid is killed
+    } finally {
+      live.kill("SIGKILL");
+    }
+  });
   /** The gated script under `shell`, its check past a 1 s bound: the check records its pid and process group, and starts a child that outlives it unless stopped. */
   const pastBound = async (shell: string) => {
     const g = await gateDir();
@@ -224,7 +240,7 @@ describe("restartUpgraded", () => {
       for (let i = 0; i < 10 && (alive(self!) || (self === pgid && alive(child))); i++) await Bun.sleep(100);
       return { ran: r.ran, ms: r.ms, timedOut: r.timedOut, ownGroup: self === pgid, selfAlive: alive(self!), childAlive: alive(child) };
     } finally {
-      for (const pid of pids) if (pid > 1 && alive(pid)) process.kill(pid, "SIGKILL");
+      for (const pid of pids) if (pid > 1 && alive(pid)) killDone(pid);
       rmSync(g.dir, { recursive: true, force: true });
     }
   };
