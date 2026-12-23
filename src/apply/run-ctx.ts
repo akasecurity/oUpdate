@@ -242,7 +242,8 @@ export const named = (entries: Iterable<string>, name: string) => {
 
 /** Logs a notice's first line and sends it through the config's notify command; a dry run only logs. */
 export function makeNotify(cfg: ApplyConfig, exec: Exec, dryRun: boolean, log: string[]) {
-  return async (text: string) => {
+  /** Resolves false when the notify command failed (a caller that must know whether the notice went out reads it); anything else is "sent", and no notify command counts as sent. */
+  return async (text: string): Promise<boolean | void> => {
     const plain = text.replace(/<\/?b>/g, "");
     const first = plain.split("\n")[0]!;
     if (dryRun) {
@@ -252,7 +253,10 @@ export function makeNotify(cfg: ApplyConfig, exec: Exec, dryRun: boolean, log: s
     log.push(`[notify] ${first}`);
     if (!cfg.notify?.length) return;
     const r = await exec([...cfg.notify, plain], { timeoutMs: 60_000 });
-    if (r.rc !== 0) log.push("  the notice could not be sent");
+    if (r.rc !== 0) {
+      log.push("  the notice could not be sent");
+      return false;
+    }
   };
 }
 
@@ -408,7 +412,7 @@ export interface RunCtx {
   /** The per-run from-version record (run-record.ts); a dry run writes nothing. */
   record: RunRecord;
   x: Exec;
-  notify: (text: string) => Promise<void>;
+  notify: (text: string) => Promise<void | boolean>;
   step: (name: "brew" | "npm", label: string, f: () => Promise<void>) => Promise<void>;
   tbEnv: TypeBEnv;
   tbOpts: TypeBOptions;

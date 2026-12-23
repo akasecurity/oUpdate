@@ -427,6 +427,8 @@ const PARTS: Part[] = [
   // Its reason can carry "; " between release surface findings, each "<path>: <why>".
   { re: /^(\S+) held: (.*)$/, open: /^[^\s:;]+: /, on: (m, o) => void (o.apps.has(m[1]!) || o.held.push(`${one(m[1]!)}: ${one(m[2]!)}`)) },
   { re: /^(\S+) FAILED: (.*)$/, on: (m, o) => void o.waiting.push(`${one(m[1]!)}: ${one(m[2]!)}; read the run log`) },
+  // An app bundle with stageOnly: verified and kept beside the app, never installed by oUpdate: it waits for a person (never an update, never a failure).
+  { re: /^(\S+) staged: (.*)$/, on: (m, o) => void o.waiting.push(`${one(m[1]!)}: ${one(m[2]!)}`) },
   { re: /^(\S+) \S+ → (\S+) \(.*\)$/, lane: "brew", on: (m, o) => void o.updated.push(`${one(m[1]!)} ${one(m[2]!)}`) },
   {
     // Installed, then found off the reviewed version: the install already happened.

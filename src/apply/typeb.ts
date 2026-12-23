@@ -28,7 +28,7 @@ export interface TypeBOptions {
   host: string;
   logFile?: string;
   /** In a dry run the caller passes a notify that only logs: the bash sent no notices then. */
-  notify: (text: string) => void | Promise<void>;
+  notify: (text: string) => void | boolean | Promise<void | boolean>;
   caps?: Caps;
   /** The config's reviewBudgetMs: one update's whole review time (chunked.ts budgetMs). */
   reviewBudgetMs?: number;

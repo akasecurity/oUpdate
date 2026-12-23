@@ -171,7 +171,7 @@ export interface KegOptions {
   dryRun: boolean;
   host: string;
   logFile?: string;
-  notify: (text: string) => void | Promise<void>;
+  notify: (text: string) => void | boolean | Promise<void | boolean>;
   /** Packages (or process names containing them) whose restart is handed off instead of kickstarted. */
   deferred: string[];
   /** The exact launchd labels of a deferred service's job (apply.deferred[].label), by service name: a pid under one is that service's, whatever its name or kegs. */

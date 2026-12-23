@@ -7,7 +7,7 @@ import { describe, expect, test } from "bun:test";
 import type { AppNet } from "../../src/apply/appbundle.ts";
 import type { ApplyConfig } from "../../src/apply/config.ts";
 import { KILL_GRACE_MS, STOPPING_NOT_STARTED, isStopping, killLive, realExec, resetStopping, runStopTasks, type Exec } from "../../src/apply/exec.ts";
-import { type GkOps } from "../../src/apply/run.ts";
+import { makeNotify, type GkOps } from "../../src/apply/run.ts";
 import { helperStartTime, newBrewState } from "../../src/apply/run-ctx.ts";
 import { assembleBrew } from "../../src/apply/run-brew.ts";
 import { pendingPath } from "../../src/apply/release-checks.ts";
@@ -2039,6 +2039,31 @@ describe("app bundles", () => {
     expect(r.brew).toContain("app:exampletwo");
     expect(r.text).toContain("exampleapp: failed: EACCES: plist");
     expect(r.rc).toBe(1);
+  });
+});
+
+describe("app bundles: a staged copy", () => {
+  test("makeNotify tells a caller whether the notice went out: false only when the notify command failed", async () => {
+    // Fails on: the `return false` after a failed notify command in makeNotify (run-ctx.ts): the staged notice was recorded as told when it was not.
+    const sent: string[][] = [];
+    const exec = (rc: number): Exec => async (argv) => (sent.push(argv), { rc, out: "", err: "" });
+    const log: string[] = [];
+    expect(await makeNotify(testConfig({ notify: ["/bin/notify"] }), exec(1), false, log)("hello")).toBe(false);
+    expect(await makeNotify(testConfig({ notify: ["/bin/notify"] }), exec(0), false, log)("hello")).toBeUndefined();
+    expect(sent).toEqual([["/bin/notify", "hello"], ["/bin/notify", "hello"]]);
+    expect(await makeNotify(testConfig({ notify: [] }), exec(1), false, log)("hello")).toBeUndefined();
+    expect(log).toContain("  the notice could not be sent");
+  });
+  test("its note rides the brew line beside a nothing-to-update core: no FAILED, no upgraded, no STUCK", () => {
+    // Fails on: appNotes in assembleBrew (run-brew.ts): the staged note was dropped from the summary row the digest reads.
+    const note = "exampleapp staged: 0.7.1 is ready at /Applications/Example.app.staged-oupdate-0.7.1, a person swaps it (move the old app aside, move this one in, restart)";
+    const b = newBrewState(true);
+    b.nothing = true;
+    b.appNotes.push(note);
+    const rt = { dryRun: false, b, notify: async () => {}, step: async () => {}, quarantined: undefined, cfg: { notify: [] } } as never;
+    expect(assembleBrew(rt)).toBe(`nothing to update; ${note}`);
+    expect(b.appUpgraded).toEqual([]);
+    expect(b.failed).toEqual([]);
   });
 });
 

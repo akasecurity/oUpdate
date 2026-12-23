@@ -29,7 +29,7 @@ export interface BunGlobalOptions {
   readText: (path: string) => Promise<string | undefined>;
   /** The registry's latest version of a package; undefined when it cannot be read. */
   latest: (name: string) => Promise<string | undefined>;
-  notify: (text: string) => void | Promise<void>;
+  notify: (text: string) => void | boolean | Promise<void | boolean>;
   trackStuck: (pending: string[]) => string[] | undefined;
   record?: (entries: { manager: "npm" | "bun"; name: string; from: string; to: string }[]) => Promise<void>;
   logFile?: string;

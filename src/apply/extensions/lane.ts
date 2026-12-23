@@ -33,7 +33,7 @@ export interface LaneEnv {
   realpath: (path: string) => Promise<string | undefined>;
   /** One chunked review of an item's file diff; approved only on APPROVE of every chunk. */
   review: (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => Promise<{ approved: boolean; reason?: string }>;
-  notify: (text: string) => Promise<void>;
+  notify: (text: string) => Promise<void | boolean>;
   host: string;
   log: string[];
   /** A strict read: undefined only for a file that does not exist; any other failure throws (readText cannot tell the two apart). Required: a lane without it checks nothing (its verdict store and the files it keeps could be read as missing and written over). */

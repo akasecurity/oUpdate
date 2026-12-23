@@ -1294,11 +1294,12 @@ export async function appBundlesSection(rt: RunCtx) {
   if (!cfg.appBundles.length) return;
   log.push("", "--- app bundles ---");
   const net = opts.appNet ?? realAppNet;
-  const env = { ...net, exec: x, git: tbEnv.git, spawnDetached: fs.spawnDetached };
+  // The stage-only reads (lstat, realpath, the notice record) come from the real ones unless a test's net names its own.
+  const env = { lstat: realAppNet.lstat!, realpath: realAppNet.realpath!, read: realAppNet.read!, write: realAppNet.write!, ...net, exec: x, git: tbEnv.git, spawnDetached: fs.spawnDetached };
   for (const app of cfg.appBundles) {
     // One entry's unexpected throw is its failure; the entries after it still run.
     const res: AppResult = await appBundleUpgrade(env, r, app, {
-      dryRun, host, logFile: cfg.logFile, stateDir: cfg.stateDir, notify, caps: cfg.caps, reviewBudgetMs: cfg.reviewBudgetMs, detachedLog: join(cfg.stateDir, "restart.log"),
+      dryRun, host, logFile: cfg.logFile, stateDir: cfg.stateDir, notify, isStopping: () => !!opts.isStopping?.() || isStopping(), caps: cfg.caps, reviewBudgetMs: cfg.reviewBudgetMs, detachedLog: join(cfg.stateDir, "restart.log"),
     }).catch((e) => thrownEntry(app.name, e));
     log.push(...res.log);
     if (res.status === "upgraded") b.appUpgraded.push(app.name);

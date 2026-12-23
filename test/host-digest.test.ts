@@ -13,6 +13,17 @@ const digest = (log: string) => renderDigest({ host: "studio", date: "2026-11-03
 const section = (text: string, title: string) => text.split(`## ${title}\n`)[1]?.split("\n\n")[0]?.trimEnd() ?? "";
 const fixture = (n: string) => readFileSync(new URL(`./fixtures/digest/${n}`, import.meta.url), "utf8");
 
+describe("renderDigest: a staged app bundle", () => {
+  test("stands under Waiting on you, never under updated or failed", () => {
+    // Fails on: the `staged:` part in digest.ts PARTS (the note fell out of the digest or was read as an update).
+    const note = "exampleapp staged: 0.7.1 is ready at /Applications/Example.app.staged-oupdate-0.7.1, a person swaps it (move the old app aside, move this one in, restart)";
+    const text = digest(`=== studio summary ===\n  brew: nothing approved for upgrade; ${note}\n  npm:  nothing to update\n`);
+    expect(section(text, "Waiting on you")).toContain("- exampleapp: 0.7.1 is ready at /Applications/Example.app.staged-oupdate-0.7.1, a person swaps it");
+    expect(section(text, "Updated")).not.toContain("exampleapp");
+    expect(text).not.toContain("FAILED");
+  });
+});
+
 describe("renderDigest", () => {
   test("golden: an update, a hold and a waiting item", () => {
     const text = renderDigest({ host: "studio", date: "2026-11-03", log: fixture("apply.log") });
