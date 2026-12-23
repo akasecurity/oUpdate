@@ -970,6 +970,13 @@ describe("the root-copy tailscale daemon part (OUP-701)", () => {
     const jobGate = (why: string) => `tailscale 1.80.2 FAIL, rolled back to 1.78.0 (held), its check waits for its owner (${why})`;
     expect(waits(`release check: ${jobGate("the root copy job is not running (the daemon answering runs 1.78.0)")}`)).toBe("- tailscale: failed and rolled back to 1.78.0, but its check waits for its owner (the root copy job is not running (the daemon answering runs 1.78.0)): check the job; no failure notice is sent for this wait, and it is asked again every run (docs/tailscale-upgrades.md)");
     expect(waits(`release check: ${jobGate("the root copy job runs /a, not /b and the daemon's version could not be read")}`)).toContain("not /b and the daemon's version could not be read): check the job; no failure notice");
+    // Two long program paths must not cut the only advice (one() cuts a note at 200 characters). Fails on: the note going through one() whole.
+    const longA = `/opt/example/${"a".repeat(120)}/tailscaled`, longB = `/opt/example/${"b".repeat(120)}/tailscaled`;
+    const longJob = waits(`release check: tailscale: the keg is back on 1.78.0 and the daemon is on 1.78.0 but not from the root copy (the job runs ${longA}, not ${longB}): check the job`);
+    expect(longJob).toContain("…: check the job; the way out is in docs/tailscale-upgrades.md");
+    expect(longJob).not.toContain("check the job and the daemon");
+    // Ordinary paths: the text is as before.
+    expect(waits("release check: tailscale: the keg is back on 1.78.0 and the daemon is on 1.78.0 but not from the root copy (the job runs /a, not /b): check the job")).toBe("- tailscale: the keg is back on 1.78.0 and the daemon is on 1.78.0 but not from the root copy (the job runs /a, not /b): check the job; the way out is in docs/tailscale-upgrades.md");
     // The superseded release's keg is back and what was read of the copy is not "the old version from the copy" (OUP-727).
     expect(waits("release check: tailscale: the keg is back on 1.78.0, but the daemon's version could not be read")).toBe("- tailscale: the keg is back on 1.78.0, but the daemon's version could not be read; check the job and the daemon; the way out is in docs/tailscale-upgrades.md");
     expect(waits("release check: tailscale: the keg is back on 1.78.0, but the root copy job runs /a, not /b, its version 1.80.2: root restore needed")).toContain("the root step has to restore the copy");

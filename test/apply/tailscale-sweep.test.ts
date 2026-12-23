@@ -1828,6 +1828,10 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         expect(r.text).toContain("holding tailscale (tailscale sweep: the root copy runs 1.80.2, not the 1.78.0 in use; nothing is installed)");
         expect(r.text).not.toContain("a newer release is tried");
         expect(r.summary.join("\n")).toContain("tailscale held at this host's turn: the root copy runs 1.80.2, not the 1.78.0 in use");
+        // Flagged: the brew line of the summary says so when something else is left to upgrade (a dry run with another formula; with nothing else left it says "nothing to update" and the flag is not shown).
+        // Fails on: b.flagged = true removed from the turn hold (run-brew.ts).
+        const dryHeld = await go("1.80.2-tabc", { dry: true, formulas: "tailscale\ngood-a", files: { ...files, [HOLD]: hold } });
+        expect(dryHeld.summary.join("\n")).toContain("brew: FLAGGED (see notifications); would upgrade: good-a");
         // A hold of another version does not stop an offer that is not it (the allowance compares the version exactly).
         const other = JSON.stringify({ formula: "tailscale", version: "1.79.0", from: "1.78.0", at: "2026-11-01T00:00:00Z" });
         expect(upgrades(await go("1.80.2-tabc", { files: { ...files, [HOLD]: other } }))).toEqual(["brew upgrade tailscale"]);
