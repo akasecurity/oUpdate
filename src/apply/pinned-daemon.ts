@@ -2,7 +2,7 @@
 // moved and the daemon did not. This reads it and says so, and says when the pin is behind the keg. It only reads (`launchctl print`, `<program> --version`);
 // the pinned daemon is never touched.
 
-import { parsePrintCommand, printedRunning } from "./owner-waiter.ts";
+import { parsePrintCommand, readPrintedJob } from "./owner-waiter.ts";
 import { TAILSCALE_LABELS, inTailscaleRack, plistTarget } from "./restart-gate.ts";
 import { baseVersion } from "./tailscale-sweep.ts";
 import { readRootResult } from "./tailscale-root-copy.ts";
@@ -45,7 +45,10 @@ export async function pinnedDaemonNote(env: PinnedDaemonEnv, o: { brew: string; 
   if (o.rootCopy) {
     const target = `system/${o.rootCopy.label}`;
     const printed = await env.ask(["launchctl", "print", target]);
-    if (printed.rc !== 0 || !printedRunning(printed.out) || parsePrintCommand(printed.out)[0] !== o.rootCopy.program) return `root copy job ${target} is not running from ${o.rootCopy.program}`;
+    const job = readPrintedJob(printed, o.rootCopy.program);
+    // A print that could not be read (it failed, timed out, or showed no state or no program) is said so; only a job the print shows stopped, or on another program, is "not running from".
+    if (job.job === "unread") return `root copy job ${target} could not be read`;
+    if (job.job !== "running") return `root copy job ${target} is not running from ${o.rootCopy.program}`;
     const st = env.tailscale ? await env.ask([env.tailscale, "status", "--json"]) : undefined;
     let ver: string | undefined;
     try {

@@ -418,6 +418,24 @@ export function parsePrint(out: string): { pid?: string; state?: string; path?: 
  */
 export const printedRunning = (out: string): boolean => parsePrint(out).state === "running";
 
+/** The job's own `program =` line of a `launchctl print` (one tab in), or undefined when it has none or it is empty: never the first word of the arguments block (that is the program's argv, not the job's). */
+export const printedProgram = (out: string): string | undefined => /^\tprogram = (.+)$/m.exec(out)?.[1]?.trim() || undefined;
+
+/**
+ * What `launchctl print` says of a job that should run `program`, four separate answers: running it; not running (the print answered: state not running, or no such service); running another program
+ * (`program`); unread (the print timed out or failed some other way, or had no state line, or a running job had no program line). A timeout answers rc 124, so it lands in unread. The one reader of
+ * the job for the pre-check, the waits and the digest notes: a program that cannot be read is never taken for the right one, and a print that could not be read is never "not running".
+ */
+export function readPrintedJob(printed: { rc: number; out: string; err?: string }, program: string): { job: "running" | "not-running" | "other" | "unread"; program?: string } {
+  if (printed.rc !== 0) return { job: printed.rc === 113 || /Could not find service/.test(`${printed.out}\n${printed.err ?? ""}`) ? "not-running" : "unread" };
+  const state = parsePrint(printed.out).state;
+  const prog = printedProgram(printed.out);
+  if (state === undefined) return { job: "unread" };
+  if (state !== "running") return { job: "not-running" };
+  if (prog === undefined) return { job: "unread" };
+  return prog === program ? { job: "running" } : { job: "other", program: prog };
+}
+
 /** The program and the arguments `launchctl print` shows for a job (what launchd runs, not a guess from the label). */
 export function parsePrintCommand(out: string): string[] {
   const r: string[] = [];

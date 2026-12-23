@@ -907,7 +907,7 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         crashed.rootRequest = { at: "2026-12-22T10:05:00.000Z" };
         const r = await later(w, hostOf("1.78.0-tabc"), { files: { ...asFiles(w.files), [PEND]: JSON.stringify(crashed) } });
         expect(r.reqCalls.length).toBe(0);
-        expect(r.text).toContain("the request for the root step to 1.80.2 may not have gone out: started at 2026-12-22T10:05Z with no end saved: it is not repeated: run the root step by hand");
+        expect(r.text).toContain("the request for the root step to 1.80.2 may not have gone out: started at 2026-12-22T10:05Z with no end: it is not repeated: run the root step by hand");
         expect(digestOf(r)).toContain("may not have gone out");
       });
       test("a dry run says what a live run would do and runs nothing: ask, already asked, not asked because of a read, busy", async () => {
@@ -1112,7 +1112,7 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
           damaged.rootRequest = bad;
           const r = await later(w, hostOf("1.78.0-tabc"), { files: { ...asFiles(w.files), [PEND]: JSON.stringify(damaged) } });
           expect([JSON.stringify(bad), r.reqCalls.length]).toEqual([JSON.stringify(bad), 0]);
-          expect(r.text).toContain("the request for the root step to 1.80.2 may not have gone out: started at an unknown time with no end saved: it is not repeated: run the root step by hand");
+          expect(r.text).toContain("the request for the root step to 1.80.2 may not have gone out: started at an unknown time with no end: it is not repeated: run the root step by hand");
         }
       });
       for (const [name, outcome, version] of [["RESTORED", "RESTORED", "1.78.0"], ["UNDONE", "UNDONE", "-"]] as const) {
@@ -1576,6 +1576,53 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         });
       });
 
+      describe("the end of a supersede says what it read of the daemon (OUP-727)", () => {
+        const resumeWith = async (over: (l: string) => { rc: number; out: string; err: string } | undefined, hostVersion = "1.78.0-tabc") => {
+          const r1 = await first();
+          const rec = JSON.parse(r1.files.get(PEND) as string);
+          const sup = JSON.stringify({ ...rec, rootCopy: { ...rec.rootCopy, superseding: true }, invalidate: ["1.80.2"] });
+          return run({ host: "host-a", dry: false, daemon: "none", startUninstalled: true, formulas: "", lsof: lsofNone, files: { ...files, [PEND]: sup }, rootCopy: rc, rootAnswer: (l) => over(l) ?? hostOf(hostVersion)(l), candidate: "1.80.3" });
+        };
+        const print = `launchctl print system/${LBL}`;
+        // Fails on: run-release.ts ignoring a failed version read at the end of a supersede (nothing said, no flag).
+        test("the daemon's version could not be read: said, flagged, not 'root restore needed'", async () => {
+          const r = await resumeWith((l) => (l === "tailscale status --json" ? { rc: 1, out: "", err: "" } : undefined));
+          expect(r.text).toContain("tailscale: 1.80.2 superseded before the root step ran, keg back on 1.78.0");
+          expect(r.text).toContain("release check tailscale: the keg is back on 1.78.0, but the daemon's version could not be read");
+          expect(r.text).not.toContain("root restore needed");
+          expect(waitingOf(r)).toContain("the keg is back on 1.78.0, but the daemon's version could not be read; check the job and the daemon");
+          expect(waitingOf(r)).not.toContain("unrecognized");
+        });
+        // Fails on: "root restore needed" said for a job that is not running, runs another program or could not be read, without the job's state.
+        test("a job that is not running, runs another program, or could not be read says so, with the version it read", async () => {
+          const down = await resumeWith((l) => (l === print ? { rc: 0, out: "\tstate = not running\n\tprogram = " + PROG + "\n", err: "" } : undefined), "1.80.2-tabc");
+          expect(down.text).toContain("the keg is back on 1.78.0, but the root copy job is not running (the daemon answering runs 1.80.2)");
+          expect(down.text).not.toContain("root restore needed");
+          const other = await resumeWith((l) => (l === print ? { rc: 0, out: "\tstate = running\n\tprogram = /elsewhere/ts-copy\n", err: "" } : undefined), "1.80.2-tabc");
+          expect(other.text).toContain(`the keg is back on 1.78.0, but the root copy job runs /elsewhere/ts-copy, not ${PROG}, its version 1.80.2: root restore needed`);
+          const unread = await resumeWith((l) => (l === print ? { rc: 124, out: "", err: "" } : undefined), "1.80.2-tabc");
+          expect(unread.text).toContain("the keg is back on 1.78.0, but the root copy job could not be read (the daemon answering runs 1.80.2)");
+          expect(waitingOf(unread)).toContain("the keg is back on 1.78.0, but the root copy job could not be read (the daemon answering runs 1.80.2); check the job and the daemon");
+          expect(waitingOf(other)).toContain("the root step has to restore the copy");
+          for (const x of [down, other, unread]) expect(x.files.has(PEND)).toBe(false);
+        });
+        // Fails on: the note joining two equal versions with "but" ("the keg is back on 1.78.0, but the daemon is on 1.78.0 but not from the root copy"), and the digest adding its own advice after "check the job".
+        test("another program runs the job and the daemon is on the old version: one 'check the job', no 'but' between equal versions", async () => {
+          const r = await resumeWith((l) => (l === print ? { rc: 0, out: "\tstate = running\n\tprogram = /elsewhere/ts-copy\n", err: "" } : undefined), "1.78.0-tabc");
+          expect(r.text).toContain(`the keg is back on 1.78.0 and the daemon is on 1.78.0 but not from the root copy (the job runs /elsewhere/ts-copy, not ${PROG}): check the job`);
+          expect(r.text).not.toContain("1.78.0, but the daemon is on");
+          const w = waitingOf(r);
+          expect(w).toContain(`the keg is back on 1.78.0 and the daemon is on 1.78.0 but not from the root copy (the job runs /elsewhere/ts-copy, not ${PROG}): check the job; the way out is in docs/tailscale-upgrades.md`);
+          expect(w).not.toContain("check the job; check the job");
+          expect(w).not.toContain("check the job and the daemon");
+        });
+        test("a daemon on the old version from the copy says nothing", async () => {
+          const r = await resumeWith(() => undefined);
+          expect(r.text).not.toContain("the keg is back on 1.78.0, but");
+          expect(r.text).not.toContain("root restore needed");
+        });
+      });
+
       describe("a revision of the same release (M2)", () => {
         test("an upgrade that changes only the revision is held, with the reason", async () => {
           // Fails on: rootCopyNotReady not comparing the candidate with the keg in use.
@@ -1728,6 +1775,102 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     test("a daemon older than the keg: the hold says the root step is due", async () => {
       const r = await run({ host: "host-a", dry: false, daemon: "none", files, rootCopy: { label: LBL, program: PROG }, rootAnswer: (l) => root("1.70.0-tabc")(l) });
       expect(r.text).toContain("holding tailscale (tailscale sweep: root copy is on 1.70.0, the keg is on 1.78.0: the root step is due; nothing is installed)");
+    });
+    describe("a job print with no program line (OUP-727)", () => {
+      const print = `launchctl print system/${LBL}`;
+      const noProgram = (l: string) => (l === print ? { rc: 0, out: `\tstate = running\n\targuments = {\n\t\t${PROG}\n\t}\n\tpid = 90\n`, err: "" } : undefined);
+      const lsofOk = ["COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n"];
+      // Fails on: rootCopyNotReady taking the first word of the arguments block as the program (the check before the upgrade passed, and the check after it waited for ever).
+      test("before the upgrade it holds as 'could not be read'; after it, the wait says the same", async () => {
+        const held = await run({ host: "host-a", dry: false, daemon: "none", files, rootCopy: rc, rootAnswer: (l) => noProgram(l) ?? hostOf("1.78.0-tabc")(l) });
+        expect(held.brew.filter((c) => c.startsWith("brew upgrade"))).toEqual([]);
+        expect(held.text).toContain(`holding tailscale (tailscale sweep: system/${LBL} could not be read (launchctl print failed, timed out or showed no state or program); nothing is installed)`);
+        const r1 = await run({ host: "host-a", dry: false, daemon: "none", files, rootCopy: rc, rootAnswer: (l) => hostOf("1.78.0-tabc")(l) });
+        const after = await run({ host: "host-a", dry: false, daemon: "none", startUpgraded: true, formulas: "", lsof: lsofOk, files: asFiles(r1.files), rootCopy: rc, rootAnswer: (l) => noProgram(l) ?? hostOf("1.80.2-tabc")(l) });
+        expect(after.text).toContain("tailscale: waiting for the root step to 1.80.2 (the daemon answering runs 1.80.2, but the root copy job could not be read)");
+        expect(after.text).not.toContain("PASS");
+      });
+    });
+    describe("a copy newer than the keg (OUP-727)", () => {
+      const upgrades = (r: { brew: string[] }) => r.brew.filter((c) => c.startsWith("brew upgrade"));
+      const HOLD = "/state.test/release-checks/holds/tailscale.json";
+      const go = (version: string, o: Partial<Parameters<typeof run>[0]> = {}, hostOpts: { failCheck?: true } = {}) =>
+        run({ host: "host-a", dry: false, daemon: "none", lsof: ["COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n"], files, rootCopy: rc, rootAnswer: (l) => hostOf(version, undefined, hostOpts)(l), ...o });
+      // Fails on: rootCopyNotReady holding every daemon that is newer than the keg (the copy already on the offered release was held for a hand upgrade).
+      test("a copy already on the release Homebrew offers: the keg is upgraded, the daemon is found on it, the usual check runs, nothing is restarted", async () => {
+        const r = await go("1.80.2-tabc");
+        expect(upgrades(r)).toEqual(["brew upgrade tailscale"]);
+        expect(r.text).not.toContain("holding tailscale");
+        expect(r.text).toContain("release check tailscale 1.80.2: attempt 1/2 PASS");
+        expect(r.text).not.toContain("waiting for the root step");
+        expect(restarts(r)).toEqual([]);
+      });
+      // Fails on: the allowance covering a candidate with a revision (a copy on 1.80.2 may be on an older bottle of it, and no root step would run for the new one).
+      test("an offer with a revision is not covered: the copy on its release is held as before", async () => {
+        const r = await go("1.80.2-tabc", { candidate: "1.80.2_1" });
+        expect(upgrades(r)).toEqual([]);
+        expect(r.text).toContain("holding tailscale (tailscale sweep: the root copy runs 1.80.2, not the 1.78.0 in use; nothing is installed)");
+      });
+      // Fails on: the allowance comparing the offer with anything but the daemon's release (a copy newer than the offer, or an offer newer than the copy, stays held).
+      test("a copy newer than the offer, and a copy that is not on the offer, stay held", async () => {
+        const ahead = await go("1.81.0-tabc");
+        expect(upgrades(ahead)).toEqual([]);
+        expect(ahead.text).toContain("holding tailscale (tailscale sweep: the root copy runs 1.81.0, not the 1.78.0 in use; nothing is installed)");
+        const between = await go("1.79.0-tabc");
+        expect(upgrades(between)).toEqual([]);
+        expect(between.text).toContain("the root copy runs 1.79.0, not the 1.78.0 in use");
+      });
+      // Fails on: the allowance never looking at the hold of a failed release (held, not passed to rootCopyNotReady): the turn hold and its flag vanish and the later gate says "a newer release is tried", which is false.
+      test("a held release stays held at this host's turn when the copy runs it: the turn hold, flagged, no upgrade", async () => {
+        const hold = JSON.stringify({ formula: "tailscale", version: "1.80.2", from: "1.78.0", at: "2026-11-01T00:00:00Z" });
+        const r = await go("1.80.2-tabc", { files: { ...files, [HOLD]: hold } });
+        expect(upgrades(r)).toEqual([]);
+        expect(r.text).toContain("holding tailscale (tailscale sweep: the root copy runs 1.80.2, not the 1.78.0 in use; nothing is installed)");
+        expect(r.text).not.toContain("a newer release is tried");
+        expect(r.summary.join("\n")).toContain("tailscale held at this host's turn: the root copy runs 1.80.2, not the 1.78.0 in use");
+        // A hold of another version does not stop an offer that is not it (the allowance compares the version exactly).
+        const other = JSON.stringify({ formula: "tailscale", version: "1.79.0", from: "1.78.0", at: "2026-11-01T00:00:00Z" });
+        expect(upgrades(await go("1.80.2-tabc", { files: { ...files, [HOLD]: other } }))).toEqual(["brew upgrade tailscale"]);
+        // An unreadable hold is left to the later gate, which says it.
+        const bad = await go("1.80.2-tabc", { files: { ...files, [HOLD]: "not json" } });
+        expect(upgrades(bad)).toEqual([]);
+        expect(bad.text).toContain("its release check hold");
+        expect(bad.text).toContain("is unreadable");
+      });
+      // Fails on: a failed check after the allowed upgrade not ending as any failed release (keg back, hold written), or the next run taking the allowance again.
+      test("the check after the upgrade fails: the keg goes back, the hold is written, and the next run does not take the allowance again", async () => {
+        const r = await go("1.80.2-tabc", {}, { failCheck: true });
+        expect(upgrades(r)).toEqual(["brew upgrade tailscale"]);
+        expect(r.files.has(HOLD)).toBe(true);
+        expect(JSON.parse(r.files.get("/state.test/tailscale-sweep/1.80.2.json") as string).status).toBe("failed");
+        expect(restarts(r)).toEqual([]);
+        const next = await go("1.80.2-tabc", { files: asFiles(r.files) });
+        expect(upgrades(next)).toEqual([]);
+        expect(next.text).toContain("holding tailscale (tailscale sweep: the root copy runs 1.80.2, not the 1.78.0 in use; nothing is installed)");
+        expect(next.text).not.toContain("a newer release is tried");
+        expect(next.summary.join("\n")).toContain("tailscale held at this host's turn");
+      });
+      // The dry run reads the same and installs nothing.
+      test("a dry run says it would upgrade, and installs nothing; its wait line is true for a copy already on the offer", async () => {
+        const r = await go("1.80.2-tabc", { dry: true });
+        expect(upgrades(r)).toEqual([]);
+        expect(r.text).toContain("dry-run: would upgrade tailscale 1.78.0 -> 1.80.2");
+        // Fails on: the dry-run line saying only "then wait for the root step" (a copy already on the offer is checked at once).
+        expect(r.text).toContain("restart nothing, then wait for the root step (or check at once when the daemon already runs 1.80.2)");
+      });
+      // Fails on: the allowance deciding the turn: a host whose turn it is not, a busy host and an offer that changed before the install each upgrade nothing, whatever the copy runs.
+      test("not this host's turn, a busy host, and an offer that changes right before the install: no upgrade", async () => {
+        const notTurn = await go("1.80.2-tabc", { host: "host-b", read: ["/x/read"], reader: "" });
+        expect(upgrades(notTurn)).toEqual([]);
+        expect(notTurn.text).toContain("holding tailscale (tailscale sweep:");
+        expect(notTurn.text).not.toContain("the root copy runs 1.80.2");
+        const busy = await go("1.80.2-tabc", { busy: 1 });
+        expect(upgrades(busy)).toEqual([]);
+        expect(busy.text).toContain("host-a busy");
+        const moved = await go("1.80.2-tabc", { candidates: ["1.80.2", "1.81.0"] });
+        expect(upgrades(moved)).toEqual([]);
+        expect(moved.text).toContain("brew now offers 1.81.0, the tailscale sweep decided on 1.80.2");
+      });
     });
     test("a known label's plist beside it holds with that reason, and the three-label check is not the one asked", async () => {
       const r = await run({ host: "host-a", dry: false, daemon: "none", files: { ...files, "/Library/LaunchDaemons/sh.brew.tailscale.plist": "" }, rootCopy: { label: LBL, program: PROG }, rootAnswer: (l) => root()(l) });

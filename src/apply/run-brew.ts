@@ -400,7 +400,7 @@ export async function brewSection(rt: RunCtx) {
       keep.push(n);
       if (dryRun && rc.builtin && cfg.tailscaleRootCopy) {
         // A root-copy host: the keg only, nothing is restarted, then the wait for the root step (a live run reads the daemon and the root step's result each run).
-        log.push(`  dry-run: release check ${f}: would upgrade the keg only to ${view?.candidate ?? "?"} keeping the previous keg ${view?.current ?? "?"}, restart nothing, then wait for the root step${cfg.tailscaleRootCopy.request ? ", and ask for it once with the version appended (apply.tailscaleRootCopy.request) when the daemon still runs the old version" : ""}`);
+        log.push(`  dry-run: release check ${f}: would upgrade the keg only to ${view?.candidate ?? "?"} keeping the previous keg ${view?.current ?? "?"}, restart nothing, then wait for the root step (or check at once when the daemon already runs ${view?.candidate ?? "?"})${cfg.tailscaleRootCopy.request ? ", and ask for it once with the version appended (apply.tailscaleRootCopy.request) when the daemon still runs the old version" : ""}`);
       } else if (dryRun) {
         const to = view?.candidate ?? "?";
         log.push(`  dry-run: release check ${f}: would run ${rc.before ? `before [${asUser(rc, rc.before).join(" ")}], ` : ""}the upgrade to ${to} keeping the previous keg ${view?.current ?? "?"}, the owner restart, the check [${asUser(rc, rc.command).join(" ")}] with GATE_VERSION=${to}${rc.after ? `, then after [${asUser(rc, rc.after).join(" ")}]` : ""}`);
@@ -1187,10 +1187,12 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
     // (A dry run reports the turn only, except on a root-copy host, and for the busy check, which a dry run asks after the release-check holds:)
     // A host whose daemon runs from a root-owned copy has its own pre-check, run in a dry run too (it only reads), and holds the upgrade with the reason when it is not ready; when it is, the keg alone is upgraded and the check waits for the root step (tailscale-root-copy.ts).
     const rootCopy = cfg.tailscaleRootCopy;
+    // The release-check hold of a failed release is read here too, only for the root-copy allowance (a copy already on the offer): an unreadable hold is left to the later gate, which says it.
+    const heldVersion = rootCopy && turn.go ? (await holdState(rcEnv, last(n))).hold?.version : undefined;
     const notReady = !turn.go
       ? ""
       : rootCopy
-        ? await rootCopyNotReady({ ask: (argv) => x(argv, { soft: true }), exists: rt.fs.exists, readFile: rt.fs.readFile, home: rt.fs.home, uid: rt.fs.uid, tailscale: TAILSCALE }, rootCopy, view?.current, version)
+        ? await rootCopyNotReady({ ask: (argv) => x(argv, { soft: true }), exists: rt.fs.exists, readFile: rt.fs.readFile, home: rt.fs.home, uid: rt.fs.uid, tailscale: TAILSCALE }, rootCopy, view?.current, version, heldVersion)
         : !rt.dryRun
           ? await daemonNotReady(rt, view?.current)
           : "";

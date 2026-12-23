@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { parseApplyConfig } from "../../src/apply/config.ts";
 import { pinnedDaemonNote } from "../../src/apply/pinned-daemon.ts";
-import { leavesQueuedTailscaleAlone, pathChain, restoredLine, rootCopyNotReady, rootRequestStep, rootStepForNew, rootStepForRestored, waitingLine, type RequestEnv, type RootCopyEnv, type RootStepAnswer } from "../../src/apply/tailscale-root-copy.ts";
+import { leavesQueuedTailscaleAlone, pathChain, restoredLine, requestWords, rootCopyNotReady, rootRequestStep, rootStepForNew, rootStepForRestored, waitingLine, type RequestEnv, type RootCopyEnv, type RootStepAnswer } from "../../src/apply/tailscale-root-copy.ts";
 import { renderDigest } from "../../src/host/digest.ts";
 
 const LABEL = "com.example.tailscaled";
@@ -161,7 +161,7 @@ describe("config: tailscaleRootCopy", () => {
 
 /** A host as the checks see it: the files that exist, what stat and ls say of each path, the launchd job, the daemon's version. */
 interface Meta { uid?: number; gid?: number; mode?: string; kind?: string; acl?: boolean; unreadable?: boolean; noAcl?: boolean; lsOut?: string }
-function host(o: { plists?: string[]; agentPlists?: string[]; job?: { rc?: number; running?: boolean; program?: string; nested?: boolean }; meta?: Record<string, Meta>; version?: string | null; statusRc?: number } = {}) {
+function host(o: { plists?: string[]; agentPlists?: string[]; job?: { rc?: number; running?: boolean; program?: string; nested?: boolean; raw?: string }; meta?: Record<string, Meta>; version?: string | null; statusRc?: number } = {}) {
   const asked: string[] = [];
   const plists = new Set([...(o.plists ?? [`/Library/LaunchDaemons/${LABEL}.plist`]), ...(o.agentPlists ?? []).map((l) => `/home.test/Library/LaunchAgents/${l}.plist`)]);
   const env: RootCopyEnv = {
@@ -174,6 +174,7 @@ function host(o: { plists?: string[]; agentPlists?: string[]; job?: { rc?: numbe
       asked.push(line);
       if (line === `launchctl print system/${LABEL}`) {
         const j = o.job ?? {};
+        if (j.raw !== undefined) return { rc: j.rc ?? 0, out: j.raw };
         if (j.nested) return { rc: 0, out: `system/${LABEL} = {\n\tstate = not running\n\tprogram = ${j.program ?? PROGRAM}\n\tendpoints = {\n\t\t"x" = {\n\t\t\tstate = running\n\t\t}\n\t}\n}\n` };
         return j.rc ? { rc: j.rc, out: "" } : { rc: 0, out: `\t${j.running === false ? "state = not running" : "state = running"}\n\tprogram = ${j.program ?? PROGRAM}\n\tpid = 90\n` };
       }
@@ -215,7 +216,32 @@ describe("the pre-check of a root-copy host", () => {
   test("the job must run, and from `program`", async () => {
     expect(await notReady({ job: { running: false } })).toBe(`system/${LABEL} is not running`);
     expect(await notReady({ job: { rc: 113 } })).toBe(`system/${LABEL} is not running`);
+    expect(await notReady({ job: { rc: 1, raw: "Could not find service \"x\" in domain for system\n" } })).toBe(`system/${LABEL} is not running`);
     expect(await notReady({ job: { program: "/opt/homebrew/opt/tailscale/bin/tailscaled" } })).toBe(`system/${LABEL} runs /opt/homebrew/opt/tailscale/bin/tailscaled, not the root copy ${PROGRAM}`);
+  });
+  // Fails on: rootCopyNotReady taking the first word of the arguments block as the program, or calling a print that could not be read "not running" (OUP-727).
+  test("a print that could not be read, or a running job with no program line, holds as 'could not be read', never as 'not running' or a pass", async () => {
+    const why = `system/${LABEL} could not be read (launchctl print failed, timed out or showed no state or program)`;
+    // A print that timed out (rc 124) or failed some other way.
+    expect(await notReady({ job: { rc: 124, raw: "" } })).toBe(why);
+    expect(await notReady({ job: { rc: 1, raw: "" } })).toBe(why);
+    // A print with no state line.
+    expect(await notReady({ job: { raw: `\tprogram = ${PROGRAM}\n\tpid = 90\n` } })).toBe(why);
+    // A running job with no program line: its arguments block starts with the right program, which is the program's argv, not the job's.
+    expect(await notReady({ job: { raw: `\tstate = running\n\targuments = {\n\t\t${PROGRAM}\n\t\t--state=x\n\t}\n\tpid = 90\n` } })).toBe(why);
+    expect(await notReady({ job: { raw: `\tstate = running\n\tprogram = \n\tpid = 90\n` } })).toBe(why);
+  });
+  // Fails on: the allowance without versionBehind(current, daemon) (a keg version that cannot be ordered against the daemon's was taken for older), and without the held-version test.
+  test("a copy newer than the keg: only when the keg's version can be ordered, the offer has no revision, equals the copy's release and is not the held one", async () => {
+    const at = (current: string | undefined, candidate: string | undefined, held?: string, version = "1.80.2-tabc") => host({ version }).env && rootCopyNotReady(host({ version }).env, RC, current, candidate, held);
+    expect(await at("1.78.0", "1.80.2")).toBe("");
+    expect(await at("1.78.0", "1.80.2", "1.80.2")).toBe(`the root copy runs 1.80.2, not the 1.78.0 in use`);
+    expect(await at("1.78.0", "1.80.2", "1.79.0")).toBe("");
+    expect(await at("1.78.0", "1.80.2_1")).toBe(`the root copy runs 1.80.2, not the 1.78.0 in use`);
+    expect(await at("1.78.0", undefined)).toBe(`the root copy runs 1.80.2, not the 1.78.0 in use`);
+    expect(await at("1.78.0", "1.81.0")).toBe(`the root copy runs 1.80.2, not the 1.78.0 in use`);
+    // A keg version that cannot be ordered against the copy's is not "older".
+    expect(await at("1.x.0", "1.80.2")).toBe(`the root copy runs 1.80.2, not the 1.x.0 in use`);
   });
   test("a plist of any known label beside it holds, naming every one found (both daemons would load at boot)", async () => {
     expect(await notReady({ plists: [`/Library/LaunchDaemons/${LABEL}.plist`, "/Library/LaunchDaemons/com.tailscale.tailscaled.plist"], agentPlists: ["sh.brew.tailscale"] })).toBe(
@@ -292,7 +318,14 @@ describe("the report: a root copy is intended, never a stale pin", () => {
     // Fails on: falling back to the pinned reading ("keg moved, daemon on pinned copy") or saying "(intended)" for any of these.
     const down = (extra: string) => pinnedDaemonNote({ ask: async (a: string[]) => (a.join(" ") === `launchctl print system/${LABEL}` ? { rc: 0, out: extra } : { rc: 1, out: "" }), exists: async () => false, home: "/home.test", uid: 501, tailscale: "tailscale" }, { brew: "brew", keg: "1.80.2", rootCopy: RC });
     expect(await note("1.80.2", "1.80.2", "/somewhere/else/tailscaled")).toBe(`root copy job system/${LABEL} is not running from ${PROGRAM}`);
-    expect(await down("")).toBe(`root copy job system/${LABEL} is not running from ${PROGRAM}`);
+    // A print that showed nothing, failed or timed out is "could not be read", not "not running" (OUP-727). Fails on: pinned-daemon.ts keeping one text for every print that is not a running job.
+    expect(await down("")).toBe(`root copy job system/${LABEL} could not be read`);
+    expect(await down(`\tpid = 90\n`)).toBe(`root copy job system/${LABEL} could not be read`);
+    const failed = (rc: number) => pinnedDaemonNote({ ask: async (a: string[]) => (a.join(" ") === `launchctl print system/${LABEL}` ? { rc, out: "" } : { rc: 1, out: "" }), exists: async () => false, home: "/home.test", uid: 501, tailscale: "tailscale" }, { brew: "brew", keg: "1.80.2", rootCopy: RC });
+    expect(await failed(124)).toBe(`root copy job system/${LABEL} could not be read`);
+    expect(await failed(1)).toBe(`root copy job system/${LABEL} could not be read`);
+    expect(await failed(113)).toBe(`root copy job system/${LABEL} is not running from ${PROGRAM}`);
+    expect(await down(`\tstate = running\n\targuments = {\n\t\t${PROGRAM}\n\t}\n`)).toBe(`root copy job system/${LABEL} could not be read`);
     expect(await down(`\tstate = not running\n\tprogram = ${PROGRAM}\n`)).toBe(`root copy job system/${LABEL} is not running from ${PROGRAM}`);
     expect(await note(null, "1.80.2")).toBe("root copy (version not read), not compared with the keg");
     expect(await note("1.80.2", undefined)).toBe("root copy 1.80.2, keg version not read, not compared");
@@ -469,6 +502,18 @@ describe("what a wait names, by what was read of the job and the daemon", () => 
       expect([job, version, asks(w, "restored")]).toEqual([job, version, want]);
       // A failed read says which read failed (a restore needed for a version that WAS read needs no such line).
       if (ans.kind === "busy") namesFailedReads(w, job, version);
+    }
+  });
+});
+
+describe("the request words fit the digest's cut (OUP-727)", () => {
+  // Fails on: "with no end saved" (the wait of a request with no end that was taken back on purpose was 201 characters, one over the digest's cut of 200, which lost its last word).
+  test("a request with no end, taken back on purpose, is at most 200 characters", () => {
+    for (const taken of ["RESTORED", "UNDONE"] as const) {
+      const w = requestWords({ at: "2026-12-22T22:50:00.000Z" }, "1.80.2", "none", taken);
+      expect(w.text).toContain("may not have gone out: started at");
+      expect(w.text).toContain("with no end: it is not repeated: its");
+      expect(w.text.length).toBeLessThanOrEqual(200);
     }
   });
 });

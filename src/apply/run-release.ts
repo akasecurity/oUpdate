@@ -9,7 +9,7 @@ import { ownerPendingOf, rollback, adoptInstalled, asUser, brewView, installedAb
 import { restartUpgraded } from "./restarts.ts";
 import { TAILSCALE_LABELS, plistTarget, tailscaleLabelsOr } from "./restart-gate.ts";
 import { baseVersion, busyCheck, recordPath, recordText, sameVersion } from "./tailscale-sweep.ts";
-import { byHandAdvice, waitingLine, leavesQueuedTailscaleAlone, openCheckText, queuedLeftAloneText, readDaemon, requestWords, rootCopyMarkOf, rootRequestOf, rootRequestStep, rootStepForNew, rootStepForRestored, supersededNow, type RootCopyEnv } from "./tailscale-root-copy.ts";
+import { byHandAdvice, waitingLine, leavesQueuedTailscaleAlone, openCheckText, queuedLeftAloneText, readDaemon, requestWords, restoredAnswer, rootCopyMarkOf, rootRequestOf, rootRequestStep, rootStepForNew, rootStepForRestored, supersededNow, type RootCopyEnv } from "./tailscale-root-copy.ts";
 import { TAILSCALE } from "./tailscale-verify.ts";
 import { seedWithheld } from "./helper-seeds.ts";
 import { type RunCtx, last, helperStartTime, liveRestartPid, named, noteHelper, ownerArgvKey, ownerArgvs, waiterHolders } from "./run-ctx.ts";
@@ -496,11 +496,15 @@ export async function releaseChecksSection(rt: RunCtx) {
               b.rcNotes.push(`${f}: ${said}`);
             }
             // A resumed supersede reads the daemon again: one that reached `to` meanwhile is not on the keg that went back.
+            // What was read is said, by the rule the waits follow (restoredAnswer): the job running the copy with the daemon on another version keeps its short text; every other read that is not "the daemon
+            // runs the old version from the copy" (a version or a job that could not be read, a job not running or on another program) names what was read, never a bare "root restore needed".
             const d2 = await readDaemon(rce, mark);
-            if (d2.version !== undefined && !sameVersion(d2.version, p.from)) {
-              log.push(`  release check ${f}: the daemon runs ${baseVersion(d2.version)}, not ${p.from}: root restore needed`);
+            const back = restoredAnswer(d2, mark, { from: p.from });
+            if (back.kind !== "ok") {
+              const said = d2.job === "running" && d2.version !== undefined ? `the daemon runs ${baseVersion(d2.version)}, not ${p.from}: root restore needed` : `the keg is back on ${p.from}${/^the daemon is on /.test(back.note) ? " and " : ", but "}${back.note}`;
+              log.push(`  release check ${f}: ${said}`);
               b.flagged = true;
-              b.rcNotes.push(`${f}: the daemon runs ${baseVersion(d2.version)}, not ${p.from}: root restore needed`);
+              b.rcNotes.push(`${f}: ${said}`);
             }
             // Ended with no after owed: the end of this record's turn removes the file (and nothing else is written).
             p.ended = true;
