@@ -1654,6 +1654,8 @@ export async function casksSection(rt: RunCtx) {
       }
       // Set once a path has answered for the start itself (the stop-failed paths): the finally below then does not report it a second time.
       let started = !restarting;
+      // While oupdate is stopping, a start that is held or has failed leaves the stop task registered, so that its own forced logger says the line (this run's lines are dropped then).
+      let leaveTask = false;
       try {
         if (restarting) {
           const sr = await x(howArgv(rule.stop!, "stop", uid), { soft: true, timeoutMs: bound, ...LOG_ONLY });
@@ -1696,6 +1698,8 @@ export async function casksSection(rt: RunCtx) {
             const notNow = dec === HELD || dec === UNDECIDED;
             if (notNow) started = false;
             const back = typeof dec === "string" ? dec : undefined;
+            // Stopping and the start failed (the kill pass ended the start command): the line below is dropped, so the stop task stays and says it.
+            if (back !== undefined && ranApps.length && isStopping()) leaveTask = true;
             // The health check runs here too: after a failed stop it is how an app that did not come back shows.
             let healthWhy = "";
             if (!notNow && back === undefined && rule.health) {
@@ -1793,8 +1797,6 @@ export async function casksSection(rt: RunCtx) {
           if (prefixed) await checkRemovedAfterReinstall(rt, cask);
         }
       } finally {
-        // While oupdate is stopping, a held start leaves the stop task registered, so that its own forced logger says the line (this run's lines are dropped then).
-        let leaveTask = false;
         // No bundle to read (an unlisted cask included): the task goes first, as on the base.
         if (!ranApps.length) offStop();
         if (!started) {
@@ -1821,6 +1823,8 @@ export async function casksSection(rt: RunCtx) {
             if (healthWhy) b.failed.push(`cask-health:${cask}`);
             if (back !== undefined || healthWhy) b.flagged = true;
             const said = back === undefined ? "restarted" : `start failed (${back})`;
+            // Stopping and the start failed (the kill pass can end the start command itself): this run's lines are dropped, so the stop task stays registered and says it.
+            if (back !== undefined && ranApps.length && isStopping()) leaveTask = true;
             log.push(`  ${cask}: ${updated ? (back === undefined ? `updated and restarted${healthWhy ? `, health check failed (${healthWhy})` : ""}` : `updated, ${said}`) : skipped ? `not updated, ${said}` : `update failed, ${said}`}`);
             }
           } catch (e) {
