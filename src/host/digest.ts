@@ -88,6 +88,8 @@ const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)
  */
 /** A part the compose step (compose-local.ts) wrote into the containers lane; the rest is the age lane (containers.ts). */
 const COMPOSE_PART = /^(FAILED: service |flag: (PINNED |HELD )?service |flag: compose services |updated service |dry run: would pull service |service \S+ up to date$)/;
+/** A note whose last advice is ": check the job": the advice is kept outside the cut of one() (two long program paths would otherwise cut it), as the restOff line keeps it. */
+const oneKeepingCheckJob = (s: string) => (s.endsWith(": check the job") ? `${one(s.slice(0, -": check the job".length))}: check the job` : one(s));
 const one = (s: string) => {
   const t = stripTerminal(s.replace(ANSI, "").replace(/\s+/g, " ")).replace(/`/g, "'").trim();
   const cps = [...t];
@@ -344,7 +346,7 @@ const PARTS: Part[] = [
         }
         else if (stuckGate) o.waiting.push(`tailscale: failed and rolled back to ${stuckGate[1]}, but its check waits for its owner (${one(stuckGate[2]!)})${/the root copy job (?:is not running|runs )/.test(stuckGate[2]!) ? ": check the job" : ""}; no failure notice is sent for this wait, and it is asked again every run (docs/tailscale-upgrades.md)`);
         else if (daemonOff) o.waiting.push(`tailscale: the keg is back on ${daemonOff[2]} and the daemon runs ${daemonOff[1]}: the root step has to restore the copy; the way out is in docs/tailscale-upgrades.md`);
-        else if (backRead) o.waiting.push(`tailscale: the keg is back on ${backRead[1]}${backRead[2]}${one(backRead[3]!)}${/root restore needed$/.test(backRead[3]!) ? "; the root step has to restore the copy" : /check the job$/.test(backRead[3]!) ? "" : "; check the job and the daemon"}; the way out is in docs/tailscale-upgrades.md`);
+        else if (backRead) o.waiting.push(`tailscale: the keg is back on ${backRead[1]}${backRead[2]}${oneKeepingCheckJob(backRead[3]!)}${/root restore needed$/.test(backRead[3]!) ? "; the root step has to restore the copy" : /check the job$/.test(backRead[3]!) ? "" : "; check the job and the daemon"}; the way out is in docs/tailscale-upgrades.md`);
         else if (gone) o.waiting.push("tailscale: a root-copy check is open but apply.tailscaleRootCopy is no longer set or its mark cannot be read; set it again or finish by hand (docs/tailscale-upgrades.md)");
         else if (held) o.waiting.push(`tailscale: held at this host's turn, every later host waits (${one(held[1]!)}); the way out is in docs/tailscale-upgrades.md`);
         else if (open) o.waiting.push(`tailscale: a check of ${open[1]} from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)`);
