@@ -7,7 +7,8 @@
 //   2. one asset matches the configured pattern, with a sha256 digest and a download url on the
 //      project's own GitHub release path;
 //   3. the release's supply-chain surface (git diff of the project's tags, the same reading as an
-//      upstream tap) has no deterministic finding and the reviewer APPROVEs it;
+//      upstream tap) has no deterministic finding, or each file with one is accepted by a person
+//      (a waiver by the sha256 of its bytes), and the reviewer APPROVEs it;
 //   4. the downloaded image has the published sha256, and the new bundle has the installed
 //      bundle's id and Team ID, is accepted by Gatekeeper as notarized Developer ID code of that
 //      team, passes a strict codesign check and carries the release's version.
@@ -22,12 +23,14 @@
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import type { Reviewer } from "../review.ts";
+import { untrusted, type Reviewer } from "../review.ts";
 import { chunkedReview, type Caps } from "./chunked.ts";
 import { STOPPING_NOT_STARTED, type Exec } from "./exec.ts";
 import { realGates } from "./gatekeeper.ts";
 import { VERDICT_CONTRACT } from "./formula.ts";
-import { gatherSurface, gitFailed, type Git, type GitResult } from "./surface.ts";
+import { blobSha256, gatherSurface, gitFailed, type Git, type GitResult } from "./surface.ts";
+import { logText, partText } from "./extensions/lane.ts";
+import { findWaiver, parseWaiverList, type Waiver } from "../waiver.ts";
 
 export interface AppBundle {
   name: string;
@@ -80,6 +83,10 @@ export interface AppEnv {
   read(path: string): Promise<string | undefined>;
   write(path: string, text: string): Promise<void>;
   spawnDetached(argv: string[], stderrFile: string): Promise<number>;
+  /** The sha256 of a whole file of the project's source at a revision (a waiver names a file by it), or undefined when it could not be read whole. Absent: blobSha256. */
+  blobHash?(gitDir: string, rev: string, path: string): Promise<string | undefined>;
+  /** The waivers file's text, undefined when there is none; any other failure throws (the store then waives nothing). */
+  readStore?(path: string): Promise<string | undefined>;
 }
 
 export interface AppOptions {
@@ -93,9 +100,28 @@ export interface AppOptions {
   isStopping?: () => boolean;
   caps?: Caps;
   reviewBudgetMs?: number;
+  /** The recorded waivers, read once per run (loadAppWaivers). A file of the release surface a person has read is passed by the sha256 of its bytes (eco app-bundle). */
+  waivers?: Waiver[];
   /** The detached restart's stderr file. */
   detachedLog: string;
 }
+
+/** The waivers of a state folder, read once per run: [] and no warning when there is no file; a file that cannot be read or parsed waives nothing, with the warning line the run logs. */
+export async function loadAppWaivers(read: (path: string) => Promise<string | undefined>, stateDir: string): Promise<{ list: Waiver[]; warning?: string }> {
+  const p = join(stateDir, "waivers.json");
+  try {
+    const t = await read(p);
+    return { list: t === undefined ? [] : parseWaiverList(t, p) };
+  } catch (e) {
+    return { list: [], warning: `WARNING: could not read the waivers (${partText(e instanceof Error ? e.message : String(e))}); none applied` };
+  }
+}
+
+/** A word of a command line the person pastes: as it is when it holds only plain characters, else in single quotes; undefined when it holds a control character (it cannot sit on one line). */
+const shellWord = (s: string): string | undefined => {
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(s)) return undefined;
+  return /^[A-Za-z0-9@+._\/:=,-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`;
+};
 
 export interface AppResult {
   /** current: nothing newer; dry-run: would upgrade; upgraded; staged: verified and kept beside the app for a person to swap (stageOnly; never counted as upgraded); unchecked: a check was not made (stopping, killed, not started), nothing was changed; held: a gate said no (FLAG); failed: it broke. */
@@ -474,10 +500,57 @@ export async function appBundleUpgrade(env: AppEnv, r: Reviewer, b: AppBundle, o
   }
   const g = await gatherSurface(env.git, gitDir, `refs/tags/${oldTag}`, `refs/tags/${rel.tag_name}`);
   if (!g.ok) return held(`the release diff cannot be established (${g.why})`);
-  if (g.surface.findings.length) return held(`release surface — manual review: ${g.surface.findings.join("; ")}`);
+  // A file with a finding is passed by the sha256 of its whole bytes when a person has recorded that (oupdate waive add --eco app-bundle): one rule for a binary and for a line finding.
+  // Only the files still open hold the release, and each names its sha256 (never the command: that goes to the log). A waiver passes the finding, never the review or any other check.
+  const accepted: { path: string; sha: string; w: Waiver; whys: string[] }[] = [];
+  if (g.surface.found.length) {
+    const byPath = new Map<string, { rev: string; texts: string[]; whys: string[] }>();
+    for (const f of g.surface.found) {
+      const e = byPath.get(f.path) ?? { rev: f.rev, texts: [], whys: [] };
+      e.texts.push(f.text);
+      e.whys.push(f.why);
+      byPath.set(f.path, e);
+    }
+    const open: string[] = [];
+    const commands: string[] = [];
+    for (const [path, e] of byPath) {
+      let sha: string | undefined;
+      try {
+        sha = await (env.blobHash ?? blobSha256)(gitDir, e.rev, path);
+      } catch {
+        sha = undefined;
+      }
+      const w = sha ? findWaiver(o.waivers, { eco: "app-bundle", name: b.name, version: newVer, sha256: sha }) : undefined;
+      if (sha && w) {
+        accepted.push({ path, sha, w, whys: e.whys });
+        say(`${logText(path)}: sha256 ${sha} accepted by ${partText(w.who)} (${partText(w.reason)}); the review still runs`);
+        continue;
+      }
+      open.push(...e.texts.map((t) => logText(sha ? `${t} [sha256 ${sha}]` : `${t} [sha256 not read]`)));
+      if (!sha) {
+        commands.push(`${logText(path)}: its sha256 could not be read whole (a failed, cut or too large read); nothing to waive`);
+        continue;
+      }
+      const words = [o.stateDir, b.name, newVer].map(shellWord);
+      commands.push(
+        words.every((x) => x !== undefined)
+          ? `${logText(path)}: to take it: oupdate waive add --state-dir ${words[0]} --eco app-bundle --name ${words[1]} --version ${words[2]} --sha256 ${sha} --reason <why> --who <you>`
+          : `${logText(path)}: sha256 ${sha}; no command: the state folder, the name or the version has a character that cannot be quoted`,
+      );
+    }
+    if (open.length) {
+      for (const c of commands) say(c);
+      return held(`release surface — manual review: ${open.join("; ")}`);
+    }
+  }
   let body = "";
   for (const f of g.surface.files) body += `${body ? "\n" : ""}=== ${f.path} (status: release diff ${oldTag}..${rel.tag_name}) ===\n${f.diff}`;
   body += `\n=== release surface summary (status: note) ===\n${g.surface.files.length} surface files shown above; ${g.surface.otherCount} other changed files (source code) not shown.`;
+  // Said in every chunk (it is in the head): the scan stops at the first hit of a file, so a second bad line in an accepted file is seen only by the model.
+  // The path is the release author's: it stands inside the untrusted block, with the sha256 and the fixed rule name; the quoted line of a finding never does.
+  const acceptedNote = accepted.length
+    ? `\n\nA person accepted the files listed below for the finding named beside each path (a waiver for this version, by the sha256 of the file's bytes), so the deterministic check no longer holds them. This does not replace your review: review those shown below too, and FLAG anything in them beyond that finding; a binary is not shown, a person has read it.\n${untrusted("accepted files", accepted.map((a) => `${logText(a.path)} (sha256 ${a.sha}; ${a.whys.join(" / ")})`).join("\n"))}`
+    : "";
   const res = await chunkedReview(r, {
     title: "App bundle release review",
     label: `${b.name} (app bundle)`,
@@ -486,7 +559,7 @@ export async function appBundleUpgrade(env: AppEnv, r: Reviewer, b: AppBundle, o
 
 Package: ${b.name} (${b.repo})
 Upgrade: ${oldVer} → ${newVer}
-Artifact: the project's own signed, notarized app bundle from its GitHub release (${asset.name}). Its sha256 against the published digest, signer Team ID against the installed bundle, and Gatekeeper notarization are checked separately, deterministically. Below is the supply-chain surface of the release's source diff (build and install scripts, manifests, lockfiles, CI/release workflows, packaging, new executables); other source files are not shown on purpose.`,
+Artifact: the project's own signed, notarized app bundle from its GitHub release (${asset.name}). Its sha256 against the published digest, signer Team ID against the installed bundle, and Gatekeeper notarization are checked separately, deterministically. Below is the supply-chain surface of the release's source diff (build and install scripts, manifests, lockfiles, CI/release workflows, packaging, new executables); other source files are not shown on purpose.${acceptedNote}`,
     tail: TAIL,
     diff: body,
     diffLabel: "Release supply-chain surface:",
@@ -601,7 +674,7 @@ Artifact: the project's own signed, notarized app bundle from its GitHub release
 }
 
 /** The network and file operations of the real run; the rest of AppEnv comes from the run's exec, git and spawn. */
-export type AppNet = Pick<AppEnv, "releases" | "download" | "sha256" | "exists" | "mkdir" | "remove"> & Partial<Pick<AppEnv, "lstat" | "realpath" | "read" | "write">>;
+export type AppNet = Pick<AppEnv, "releases" | "download" | "sha256" | "exists" | "mkdir" | "remove"> & Partial<Pick<AppEnv, "lstat" | "realpath" | "read" | "write" | "blobHash" | "readStore">>;
 
 const GH_TIMEOUT_MS = 60_000;
 const DL_TIMEOUT_MS = 30 * 60_000;
@@ -695,6 +768,14 @@ export const realAppNet: AppNet = {
     }
   },
   write: async (p, text) => void writeFileSync(p, text),
+  readStore: async (p) => {
+    try {
+      return readFileSync(p, "utf8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw e;
+    }
+  },
   mkdir: async (p) => void mkdirSync(p, { recursive: true }),
   remove: async (p) => void rmSync(p, { recursive: true, force: true }),
 };

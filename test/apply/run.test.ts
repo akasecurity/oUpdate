@@ -2042,6 +2042,30 @@ describe("app bundles", () => {
   });
 });
 
+describe("app bundles: waivers", () => {
+  const APP = { name: "exampleapp", app: "/Applications/Example.app", repo: "owner/exampleapp", asset: "x" };
+  test("the waivers are read once per run, and a damaged store is one warning line, not one per entry", async () => {
+    // Fails on: the read inside appBundleUpgrade instead of appBundlesSection (run-brew.ts): once per entry, and a warning per entry.
+    const reads: string[] = [];
+    const second = { ...APP, name: "exampletwo", app: "/Applications/Two.app" };
+    const net: AppNet = {
+      releases: async () => { throw new Error("offline"); }, download: async () => {}, sha256: async () => "", exists: async () => false, mkdir: async () => {}, remove: async () => {},
+      readStore: async (p) => (reads.push(p), "{not json"),
+    };
+    const r = await run(BREW, { cfg: { appBundles: [APP, second] }, appNet: net });
+    expect(reads).toHaveLength(1);
+    expect(reads[0]).toMatch(/waivers\.json$/);
+    expect(r.text.match(/WARNING: could not read the waivers/g)).toHaveLength(1);
+    expect(r.text).toContain("none applied");
+  });
+  test("no warning when the store is simply not there", async () => {
+    // Fails on: a missing file counted as damaged.
+    const net: AppNet = { releases: async () => { throw new Error("offline"); }, download: async () => {}, sha256: async () => "", exists: async () => false, mkdir: async () => {}, remove: async () => {}, readStore: async () => undefined };
+    const r = await run(BREW, { cfg: { appBundles: [APP] }, appNet: net });
+    expect(r.text).not.toContain("could not read the waivers");
+  });
+});
+
 describe("app bundles: a staged copy", () => {
   test("makeNotify tells a caller whether the notice went out: false only when the notify command failed", async () => {
     // Fails on: the `return false` after a failed notify command in makeNotify (run-ctx.ts): the staged notice was recorded as told when it was not.

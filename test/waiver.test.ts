@@ -123,7 +123,7 @@ describe("oupdate waive", () => {
     const out: string[] = [];
     expect(waiveMain(parseWaiveArgs(["add", "--state-dir", dir, "--eco", "claude-plugin", "--name", "tool@example-mkt", "--version", "1.1.0", "--sha256", h, "--reason", "read the diff", "--who", "someone"]), { out: (l) => out.push(l), now: new Date("2026-12-09T00:00:00Z") })).toBe(0);
     expect(listWaivers(dir)).toMatchObject([{ eco: "claude-plugin", name: "tool@example-mkt", version: "1.1.0", sha256: h }]);
-    expect(() => parseWaiveArgs(["add", "--state-dir", dir, "--eco", "cargo", "--name", "p", "--version", "1", "--sha256", h, "--reason", "r", "--who", "w"])).toThrow("--eco must be npm, pypi or claude-plugin");
+    expect(() => parseWaiveArgs(["add", "--state-dir", dir, "--eco", "cargo", "--name", "p", "--version", "1", "--sha256", h, "--reason", "r", "--who", "w"])).toThrow("--eco must be npm, pypi, claude-plugin, pi-package or app-bundle");
   });
 
   test("a usage error throws", () => {
