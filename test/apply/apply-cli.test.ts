@@ -9,6 +9,7 @@ import { realReleaseLock, realTakeLock } from "../../src/apply/owner-waiter.ts";
 import { applyMain, logPath, ownerWaiterArgv, ownerWaiterMain, parseHostCommand } from "../../src/host/cli.ts";
 import { parsePrevSummary } from "../../src/host/prev-log.ts";
 import { fakeHost } from "./host-fixture.ts";
+import { killDone } from "./helpers.ts";
 
 const root = mkdtempSync(join(tmpdir(), "oupdate-apply-cli-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -996,7 +997,7 @@ await realExec(["/bin/sh", "-c", '(trap "" TERM; exec sleep 30) & echo $! > ${pi
       pid = Number(readFileSync(pidFile, "utf8").trim());
       expect(await until(() => !alive(pid), 1500)).toBe(true);
     } finally {
-      if (pid > 1 && alive(pid)) process.kill(pid, "SIGKILL");
+      if (pid > 1 && alive(pid)) killDone(pid);
       rmSync(dir, { recursive: true, force: true });
     }
   }, 15_000);

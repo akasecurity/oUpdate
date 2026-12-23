@@ -200,8 +200,9 @@ const shapes: [string, (n: number) => string][] = [
   ["many selfNames-like binds with long tails", (n) => `${"const s = module.exports.a.b.c;\n".repeat(n / 31)}`],
 ];
 // The same shape at 1 MB, 2 MB and 4 MB (times under 5 ms count as 5; a shape that reads faster than that at 1 MB starts from a larger size): the least-squares slope of log time against log size over the three points is about 1 for a linear read and
-// about 2 for a quadratic one. Observed slopes on these shapes run from 0.6 to 1.3; the bound leaves room for noise and is far below 2. Each size's time is the
-// fastest of interleaved rounds (fastest above), and there is no retry: one pass decides.
+// about 2 for a quadratic one. Measured slopes on these shapes: 0.95 to 1.22 over 51 readings (17 shapes, 3 passes, a lightly loaded build host); earlier runs gave 0.6 to 1.3,
+// and main's CI measured 1.4057 once (a loaded runner); an earlier CI failure (PR 624) is only known to have been above 1.4. The bound is 1.6: 0.2 above the highest reading seen anywhere, and 0.4 below the 2 of a quadratic read (a mixed read, a linear one with a quadratic part, passes while that part is under about 0.76 of the linear part at the smallest size, and 0.33 with the old 1.4; a throwaway mutant
+// that scanned from every 128th byte to the end of the text, a partly quadratic read, measured 1.72 on a loaded host and failed it; a fully quadratic one is nearer 2). Each size's time is the fastest of interleaved rounds (fastest above), and there is no retry: one pass decides.
 const slopeOf = (sizes: number[], times: number[]): number => {
   const xs = sizes.map((n) => Math.log(n));
   const ys = times.map((t) => Math.log(Math.max(t, 5)));
@@ -222,7 +223,7 @@ for (const [name, make] of shapes) {
     let base = 1 << 20;
     while (base < 1 << 23 && fastest(make, [base])[0]! < 5) base <<= 1;
     const sizes = [base, base * 2, base * 4];
-    expect(slopeOf(sizes, fastest(make, sizes))).toBeLessThan(1.4);
+    expect(slopeOf(sizes, fastest(make, sizes))).toBeLessThan(1.6);
   }, 60000);
 }
 
