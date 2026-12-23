@@ -18,6 +18,7 @@ import { staleKegCheck } from "./kegs.ts";
 import { MAS_NOT_CHECKED } from "./summary-text.ts";
 import { DEFAULT_FRESHNESS, behindList, daysBetween, freshnessRows, isDay, recordFreshness, type Behind, type FreshKind } from "./freshness.ts";
 import { isoZone, lastOkOf, lastRunPath, writeLastRun } from "./last-run.ts";
+import { reportNewVersions } from "./new-versions.ts";
 import { npmSection, type NpmRun } from "./npm.ts";
 import { readNewDependency } from "./npm-newdep.ts";
 import { bunGlobalSection } from "./bun-global.ts";
@@ -276,6 +277,7 @@ export async function claudeCodeStep(rt: RunCtx): Promise<string | undefined> {
               if (!(e instanceof PhaseTimeout)) throw e;
             }
           }
+          if (rc === 0 && ver !== "unknown") rt.claudeVersion = ver;
           ccPart = rc === 0 ? `claude-code: ${ver}` : `claude-code: FAILED (${rc === "timeout" ? "timeout" : `rc=${rc}`}, on ${ver})`;
         });
       }
@@ -606,5 +608,9 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
       ...(fresh ? { freshness: { behind: fresh.behind.map((x) => ({ name: x.name, days: x.days, ...(x.unchecked ? { unchecked: true as const } : {}), ...(x.unread ? { unread: true as const } : {}) })), daysSinceRun: fresh.sinceRun ?? null } } : {}),
     },
   });
+  // The new-versions command: after the run's records are written (so it sees a finished run), before the optional OS update. A dry run and a run being stopped make no call; a failure is one log line (new-versions.ts).
+  if (cfg.newVersionsCommand && !dryRun && !opts.isStopping?.()) {
+    await reportNewVersions({ fs: rt.fs, stateDir: cfg.stateDir, exec: rt.exec, argv: cfg.newVersionsCommand, seen: rt.fresh.seen, claudeVersion: rt.claudeVersion, log });
+  }
   return { log, summary, rc, plan: { holds: Object.fromEntries(rt.b.plan.holds), typeAHeld: [...rt.b.plan.typeAHeld], typeAUp: [...rt.b.plan.typeAUp], typeAIf: Object.fromEntries(rt.b.plan.typeAIf) }, ...(rt.b.dryUpdateFailed ? { dryUpdateFailed: rt.b.dryUpdateFailed } : {}), ...(rt.b.dryUpdateSkipped ? { dryUpdateSkipped: true } : {}) };
 }

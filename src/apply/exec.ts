@@ -27,9 +27,10 @@ export const OVER_BOUND_RC = 125;
  * stderr (default MAX_STREAM_BYTES; anything but a number of 1 or more is the default, a fraction is rounded down). A
  * command that prints more is stopped and fails (truncated, rc OVER_BOUND_RC, nothing of its output returned): no gate reads a
  * partial answer. tail: a command whose output is only logged keeps the last maxBytes instead (a notice line says how many
- * earlier bytes went), and is never stopped for it.
+ * earlier bytes went), and is never stopped for it. noOutput: the output is discarded (nothing reads it) and only the command's own exit ends the wait,
+ * so a background child it leaves holding the pipes does not hold the call, and one left running after an exit in time is not killed; a timeout ends the group as usual.
  */
-export type Exec = (argv: string[], opts?: { env?: Record<string, string>; timeoutMs?: number; cwd?: string; stdin?: string; force?: boolean; soft?: boolean; maxBytes?: number; tail?: boolean; fifo?: boolean }) => Promise<ExecResult>;
+export type Exec = (argv: string[], opts?: { env?: Record<string, string>; timeoutMs?: number; cwd?: string; stdin?: string; force?: boolean; soft?: boolean; maxBytes?: number; tail?: boolean; fifo?: boolean; noOutput?: boolean }) => Promise<ExecResult>;
 
 /**
  * fifo: the command's stdout is a real FIFO, not the unix socket Bun.spawn gives a "pipe" on macOS (a client such as vaultrelease --stdout refuses a socket and
@@ -385,8 +386,9 @@ export const realExec: Exec = async (argv, opts = {}) => {
   try {
     p = Bun.spawn(opts.fifo ? fifoArgv(argv) : argv, {
       stdin: opts.stdin === undefined ? "ignore" : new TextEncoder().encode(opts.stdin),
-      stdout: "pipe",
-      stderr: "pipe",
+      // noOutput: nothing reads the output, so it goes nowhere, and only the command's own exit ends the wait (a child it left running, still holding the pipes, would otherwise hold the call to its timeout).
+      stdout: opts.noOutput ? "ignore" : "pipe",
+      stderr: opts.noOutput ? "ignore" : "pipe",
       env: opts.fifo ? withoutBashFunctions({ ...process.env, ...opts.env, ...(fifoBase !== undefined ? { OUP_FIFO_TMP: fifoBase } : {}) }) : { ...process.env, ...opts.env },
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
       detached: true,
@@ -404,9 +406,9 @@ export const realExec: Exec = async (argv, opts = {}) => {
   const overflow = new Promise<"over">((res) => {
     overRes = () => res("over");
   });
-  const outR = p.stdout.getReader();
-  const errR = p.stderr.getReader();
-  const finished = Promise.all([p.exited, drain(outR, out, overRes), drain(errR, err, overRes)]).then(() => "done" as const);
+  const outR = opts.noOutput ? undefined : p.stdout.getReader();
+  const errR = opts.noOutput ? undefined : p.stderr.getReader();
+  const finished = (outR && errR ? Promise.all([p.exited, drain(outR, out, overRes), drain(errR, err, overRes)]) : p.exited).then(() => "done" as const);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<"timeout">((res) => {
     if (opts.timeoutMs !== undefined) timer = setTimeout(() => res("timeout"), opts.timeoutMs);
@@ -428,8 +430,8 @@ export const realExec: Exec = async (argv, opts = {}) => {
         removeFifoBase();
       }, KILL_GRACE_MS);
     }
-    void outR.cancel().catch(() => {});
-    void errR.cancel().catch(() => {});
+    void outR?.cancel().catch(() => {});
+    void errR?.cancel().catch(() => {});
     if (opts.soft || why === "over") {
       // The caller goes on to start another command (an over-bound read fails and the run continues, unlike a hard timeout, which
       // aborts the phase): wait for the kill to finish first, so a killed brew no longer holds its lock and a reviewer's

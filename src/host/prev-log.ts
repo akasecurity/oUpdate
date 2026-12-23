@@ -86,6 +86,8 @@ export interface RunBlock {
   freshness: string[];
   /** The config backup cleanup lines written after the summary (src/host/backups.ts, cli.ts): a note each, a failed delete starts "WARNING: ". */
   backups: string[];
+  /** The new-versions report's failure lines written after the summary (apply/new-versions.ts: command failed, could not read, could not write), trimmed: a note each. */
+  newVersions: string[];
   /** Lines of the summary block that are no lane line (brew, npm or mas) and not blank, such as a lane text that broke across lines. */
   other: string[];
   /** An "=== ABORTED" line in the run, before or after its summary: the run did not complete. */
@@ -99,6 +101,8 @@ export interface RunBlock {
 // directly after a "[notify] " line, its send-failure note. A continuation that matches one of these
 // exactly is skipped too; the summary writer puts each lane on one line, so a new log has none.
 const MAS_TEXT = new RegExp(`^\\s+mas:\\s+${MAS_NOT_CHECKED.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
+// The exact lines new-versions.ts writes; anything else starting "new versions:" stays a stray.
+const NEW_VERSIONS = /^\s+new versions: (?:the command failed \([^\n]+\); \d+ (?:entry|entries) will be sent again next run|could not read \/\S.* \([^\n]*\); starting afresh|could not write \/\S.* \([^\n]*\))$/;
 // The exact lines backups.ts and cli.ts write; anything else starting "config backup:" stays a stray.
 const CONFIG_BACKUP = /^(?:config backup: (?:(?:deleted|would delete) \/\S.*|cleanup skipped — .+)|WARNING: config backup: could not delete \/\S.*)$/;
 const NOTICE = /^\[(?:notify|dry-run — not notified)\] /;
@@ -117,7 +121,7 @@ const runOwnLine = (l: string, prev: string | undefined) =>
  * then read as this run's. Pass a log that holds only this run (or give `dated`) to bound it.
  */
 export function readRunBlock(lines: string[], at: number, o: { host: string; dated?: RegExp; end: (l: string) => boolean }): RunBlock {
-  const r: RunBlock = { typeB: [], excluded: [], lanes: [], containers: [], plugins: [], pi: [], models: [], reviewer: [], behind: [], freshness: [], backups: [], other: [], aborted: false };
+  const r: RunBlock = { typeB: [], excluded: [], lanes: [], containers: [], plugins: [], pi: [], models: [], reviewer: [], behind: [], freshness: [], backups: [], newVersions: [], other: [], aborted: false };
   for (let i = at - 1; i >= 0; i--) {
     const l = lines[i]!;
     const h = o.dated && l.match(o.dated);
@@ -149,6 +153,7 @@ export function readRunBlock(lines: string[], at: number, o: { host: string; dat
     const bh = l.match(/^\s+behind:\s+(.*)$/);
     const fr = l.match(/^\s+(FRESHNESS: .*)$/);
     const bk = CONFIG_BACKUP.test(l);
+    const nv = NEW_VERSIONS.test(l);
     if (m) r.lanes.push({ lane: m[1] as "brew" | "npm" | "bun", text: m[2]! });
     else if (c) r.containers.push(c[1]!);
     else if (pl) r.plugins.push(pl[1]!);
@@ -158,6 +163,7 @@ export function readRunBlock(lines: string[], at: number, o: { host: string; dat
     else if (bh) r.behind.push(bh[1]!);
     else if (fr) r.freshness.push(fr[1]!);
     else if (bk) r.backups.push(l);
+    else if (nv) r.newVersions.push(l.trim());
     else if (l.trim() && !runOwnLine(l, lines[i - 1])) r.other.push(l);
   }
   return r;
