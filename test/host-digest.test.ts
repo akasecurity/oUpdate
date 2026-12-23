@@ -550,6 +550,21 @@ describe("renderDigest: summary parts", () => {
     expect(section(text, "Notes")).toBe("- release check: bar 1.1 PASS\n- release check: qux waits for foo");
   });
 
+  test("a not-now note is a note whatever its reason says, alone, twice in a row, and after a held failure", () => {
+    // Fails on: RC_NOT_NOW in the digest's note sorting (the operator's word "failed" sent the line to Waiting on you) and in the glue rule (a note after a (held) one was joined to it).
+    const one = digest("=== studio summary ===\n  brew: nothing to update; release check: gadget waits: before says not now: 1.9.2 failed on another host\n");
+    expect(section(one, "Waiting on you")).not.toContain("gadget");
+    expect(section(one, "Notes")).toBe("- release check: gadget waits: before says not now: 1.9.2 failed on another host");
+    const two = digest("=== studio summary ===\n  brew: nothing to update; release check: gadget waits: before says not now: another host has the turn, widget waits: before says not now: error on another host\n");
+    expect(section(two, "Notes")).toBe("- release check: gadget waits: before says not now: another host has the turn\n- release check: widget waits: before says not now: error on another host");
+    const behind = digest("=== studio summary ===\n  brew: nothing to update; release check: gadget waits: before says not now: x, widget 1.3 pending record not removed (a helper still runs)\n");
+    expect(section(behind, "Notes")).toContain("- release check: gadget waits: before says not now: x\n");
+    expect(section(behind, "Notes")).not.toContain("x, widget");
+    const after = digest("=== studio summary ===\n  brew: nothing to update; release check: foo 2.0 FAIL, rolled back to 1.9 (held), gadget waits: before says not now: unreadable state\n");
+    expect(section(after, "Waiting on you")).toBe("- release check: foo 2.0 FAIL, rolled back to 1.9 (held); read the run log");
+    expect(section(after, "Notes")).toBe("- release check: gadget waits: before says not now: unreadable state");
+  });
+
   test("an unchecked upgrade is its own note, after a waiting one and beside another", () => {
     const text = digest("=== studio summary ===\n  brew: upgraded: gadget widget; release check: baz not upgraded, candidate unreadable, gadget upgraded unchecked, owner not loaded, widget upgraded unchecked, owner not loaded\n");
     expect(section(text, "Waiting on you")).toBe("- release check: baz not upgraded, candidate unreadable; read the run log");

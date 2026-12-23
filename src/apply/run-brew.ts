@@ -20,7 +20,7 @@ import { isStopping, LOG_ONLY, STOPPING_NOT_STARTED, onStop, type Exec } from ".
 import { APP_STEP_MS, appEnv, appNotChecked, appReleaseOf, appWaitingOf, appSnapshotOf, gkCheck, gkRelease, gkSnapshot, realGates, type AppPrior, type AppRelease, type GkEnv, type GkOptions } from "./gatekeeper.ts";
 import { caskAppAnyRunning, caskAppRunning, caskRunning, lsofMaps, type KegEnv } from "./kegs.ts";
 import { appPolicy, appsNamed, caskAppPaths, howArgv } from "./running-app.ts";
-import { adoptInstalled, candidateRecordHold, staleSweepRecords, asUser, brewView, kegDirFor, failUnauthorized, findCheck, holdPath, holdState, pendingPath, runHook, savePending, trustState, type PendingCheck } from "./release-checks.ts";
+import { adoptInstalled, candidateRecordHold, staleSweepRecords, asUser, HOOK_VARS, brewView, kegDirFor, failUnauthorized, findCheck, holdPath, holdState, pendingPath, runHook, runHookEnd, savePending, trustState, type PendingCheck } from "./release-checks.ts";
 import { pinFilter } from "./pins.ts";
 import { loadApprovedTaps, outdatedVersions, tapIn } from "./taps.ts";
 import { reviewedVersion, typeAReview, versionMismatch } from "./typea.ts";
@@ -408,7 +408,7 @@ export async function brewSection(rt: RunCtx) {
         log.push(`  dry-run: release check ${f}: would upgrade the keg only to ${view?.candidate ?? "?"} keeping the previous keg ${view?.current ?? "?"}, restart nothing, then wait for the root step (or check at once when the daemon already runs ${view?.candidate ?? "?"})${cfg.tailscaleRootCopy.request ? ", and ask for it once with the version appended (apply.tailscaleRootCopy.request) when the daemon still runs the old version" : ""}`);
       } else if (dryRun) {
         const to = view?.candidate ?? "?";
-        log.push(`  dry-run: release check ${f}: would run ${rc.before ? `before [${asUser(rc, rc.before).join(" ")}], ` : ""}the upgrade to ${to} keeping the previous keg ${view?.current ?? "?"}, the owner restart, the check [${asUser(rc, rc.command).join(" ")}] with GATE_VERSION=${to}${rc.after ? `, then after [${asUser(rc, rc.after).join(" ")}]` : ""}`);
+        log.push(`  dry-run: release check ${f}: would run ${rc.before ? `before [${asUser(rc, rc.before, HOOK_VARS).join(" ")}], ` : ""}the upgrade to ${to} keeping the previous keg ${view?.current ?? "?"}, the owner restart, the check [${asUser(rc, rc.command).join(" ")}] with GATE_VERSION=${to}${rc.after ? `, then after [${asUser(rc, rc.after, HOOK_VARS).join(" ")}]` : ""}`);
         // The owner restart named: each owner and the argv a live run would use (read only; run-release.ts).
         // Soft: a read that times out is "not named", never a throw that would end the brew section before the later formulas and casks are named. (The other reads on this path,
         // brewView above and requiredJobs' file checks, already do not throw or never run a command.)
@@ -1136,7 +1136,20 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
   if (rc.before) {
     p.beforeRan = true;
     await savePending(rcEnv, p);
-    if (!(await runHook(rcEnv, rc, "before"))) {
+    const hook = await runHookEnd(rcEnv, rc, "before", p, authorized ?? view.candidate);
+    if (typeof hook === "object") {
+      // Exit 75: this host is not up this time and before changed nothing. The record and the stop task go (nothing is owed: after is not called), the formula waits, the next run asks again.
+      rcPending.delete(f);
+      rcThisRun.delete(f);
+      rt.rcStopOff.get(f)?.();
+      rt.rcStopOff.delete(f);
+      await rt.fs.remove(pendingPath(cfg.stateDir, f));
+      b.rcNotes.push(`${f} waits: before says not now${hook.notNow ? `: ${hook.notNow}` : ""}`);
+      // Waiting on the host, not stuck.
+      b.notNowHeld.push(full, f);
+      return "held";
+    }
+    if (hook === "failed") {
       log.push(`  ${f}: not upgraded — its release check's before failed`);
       return 1;
     }

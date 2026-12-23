@@ -154,6 +154,13 @@ describe("parseApplyConfig", () => {
     expect(parseApplyConfig(cfg({ stateDir: "/state.test" }), "hosta").postUpgradeCheck).toBeUndefined();
     expect(parseApplyConfig(cfg({ stateDir: "/state.test", postUpgradeCheck: { git: ["git", "--version"] } }), "hosta").postUpgradeCheck).toEqual({ git: ["git", "--version"] });
   });
+  test("releaseChecks couldNotRun: fail is kept on the parsed entry; keep and no key parse alike", () => {
+    // Fails on: the couldNotRun spread of releaseCheck (config.ts): the key was dropped, or "keep" was kept as a value.
+    const parse = (extra: object) => parseApplyConfig(cfg({ stateDir: "/state.test", riskyKeepPrevious: [], releaseChecks: [{ formula: "gadget", command: ["/c"], ...extra }] }), "hosta").releaseChecks![0]!;
+    expect(parse({ couldNotRun: "fail" }).couldNotRun).toBe("fail");
+    expect(parse({ couldNotRun: "keep" })).toEqual(parse({}));
+    expect("couldNotRun" in parse({ couldNotRun: "keep" })).toBe(false);
+  });
   test("releaseChecks: off by default; formula + command, retries 1 and timeoutSec 900 by default, optional before/after/runAs", () => {
     expect(parseApplyConfig(cfg({ stateDir: "/state.test", riskyKeepPrevious: [] }), "hosta").releaseChecks).toBeUndefined();
     const c = parseApplyConfig(cfg({ stateDir: "/state.test", riskyKeepPrevious: [], releaseChecks: [
@@ -360,6 +367,8 @@ describe("parseApplyConfig", () => {
     ["a releaseChecks runAs that is not a user name", cfg({ stateDir: "/s", releaseChecks: [{ formula: "gadget", command: ["/c"], runAs: "-u root" }] }), /apply\.releaseChecks\[0\]\.runAs must be a user name/],
     ["a releaseChecks owners that is empty", cfg({ stateDir: "/s", releaseChecks: [{ formula: "gadget", command: ["/c"], owners: [] }] }), /apply\.releaseChecks\[0\]\.owners must be a non-empty array/],
     ["a releaseChecks ownerUnloaded that is not hold or upgrade", cfg({ stateDir: "/s", releaseChecks: [{ formula: "gadget", command: ["/c"], owners: ["org.x"], ownerUnloaded: "skip" }] }), /apply\.releaseChecks\[0\]\.ownerUnloaded must be "hold" or "upgrade"/],
+    ["a releaseChecks couldNotRun that is not keep or fail", cfg({ stateDir: "/s", releaseChecks: [{ formula: "gadget", command: ["/c"], couldNotRun: "ignore" }] }), /apply\.releaseChecks\[0\]\.couldNotRun must be "keep" or "fail"/],
+    ["a releaseChecks couldNotRun fail for tailscale", cfg({ stateDir: "/s", releaseChecks: [{ formula: "example/tap/tailscale", command: ["/c"], couldNotRun: "fail" }] }), /apply\.releaseChecks\[0\]\.couldNotRun is not for tailscale/],
     ["a releaseChecks ownerUnloaded with no owners", cfg({ stateDir: "/s", releaseChecks: [{ formula: "gadget", command: ["/c"], ownerUnloaded: "upgrade" }] }), /apply\.releaseChecks\[0\]\.ownerUnloaded needs owners/],
     ["a releaseChecks owners entry that is not a string", cfg({ stateDir: "/s", releaseChecks: [{ formula: "gadget", command: ["/c"], owners: [1] }] }), /apply\.releaseChecks\[0\]\.owners must be a non-empty array/],
     ["a releaseChecks formula listed twice", cfg({ stateDir: "/s", releaseChecks: [{ formula: "gadget", command: ["/c"] }, { formula: "example/tap/gadget", command: ["/d"] }] }), /apply\.releaseChecks\[1\]\.formula gadget is listed twice/],
