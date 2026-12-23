@@ -33,6 +33,19 @@ describe("renderDigest", () => {
     expect(alone).toContain("- example/tap/head-tool: held, the reviewer cannot read the formula");
   });
 
+  test("the keg-modes note, with and without its failure count, is a note: not unrecognized, nothing waiting", () => {
+    // Fails on: the keg-modes part of PARTS in digest.ts: both texts fell through to `unrecognized` under Waiting on you.
+    for (const note of ["opened modes of 67 entries in 2 new kegs", "opened modes of 1 entry in 1 new keg", "opened modes of 9 entries in 1 new keg, 3 could not be changed"]) {
+      const text = digest(`=== studio summary ===\n  brew: upgraded: good-a; ${note}\n  npm:  nothing to update\n`);
+      expect(text).not.toContain("unrecognized");
+      expect(section(text, "Waiting on you")).toBe("Nothing waits on you.");
+      expect(section(text, "Notes")).toContain(`brew: ${note}`);
+      expect(text).toContain("good-a");
+    }
+    // Anchored at both ends: a different tail is still unrecognized.
+    expect(digest("=== studio summary ===\n  brew: upgraded: good-a; opened modes of 3 entries in 1 new keg and more\n  npm:  nothing to update\n")).toContain("unrecognized");
+  });
+
   test("the bun lane's flag part is a known fragment that waits on the reader, never `unrecognized`", () => {
     // Fails on: the `flag: ` part of PARTS in digest.ts: the part fell through to `unrecognized`.
     const text = digest("=== studio summary ===\n  brew: nothing to update\n  npm:  nothing to update\n  bun:  nothing to update; flag: bun.lock could not be read, integrity of current packages not checked\n");

@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { appBundleUpgrade, realAppNet, type AppResult } from "./appbundle.ts";
 import { realBinEnv, releaseBinaryUpgrade, type ReleaseResult } from "./releasebin.ts";
 import { upgradeUnits } from "./dependents.ts";
+import { nodeModeFs, openedNote, upgradeAndOpen } from "./keg-modes.ts";
 import { STUCK_AFTER_RUNS, clearPendingRestart, pendingRestarts, recordPendingRestart, runRestarts, type RestartResult } from "./runtime-restart.ts";
 import type { ApplyConfig, ReleaseCheck } from "./config.ts";
 import { isStopping, LOG_ONLY, STOPPING_NOT_STARTED, onStop, type Exec } from "./exec.ts";
@@ -129,6 +130,7 @@ export function assembleBrew(rt: RunCtx): string {
     b.runtimeNotes.length ? `RESTART PENDING: ${b.runtimeNotes.join(", ")}` : "",
     b.rcHeld.length ? `HELD by release check: ${b.rcHeld.join(" ")}` : "",
     b.rcNotes.length ? `release check: ${b.rcNotes.join(", ")}` : "",
+    openedNote(b.modeKegs),
     ...b.sweepNotes,
     b.pinnedDaemonNote,
     b.pinWarn, stale, b.linkageNote, b.waiterNote, notifyNote,
@@ -733,6 +735,7 @@ export async function brewSection(rt: RunCtx) {
         b.deferredCasks = keptCasks;
         log.push(`Type A casks deferred until end of run: ${keptCasks.join(" ")}`);
       }
+      await readCellar(rt);
       const units = await upgradeUnits(rt, typeA, outdatedAll);
       for (const [i, unit] of units.entries()) {
         if (breakerOpen(rt)) {
@@ -744,7 +747,7 @@ export async function brewSection(rt: RunCtx) {
         else {
           // Formulae that use each other, in one upgrade, bounded as one package is.
           log.push(`  upgrading as one unit: ${unit.join(" ")}`);
-          code = (await x([cfg.brew, "upgrade", ...unit], { env: rt.installEnv, timeoutMs: cfg.upgradeTimeoutMs, soft: true, ...LOG_ONLY })).rc;
+          code = await brewUpgrade(rt, unit);
         }
         if (code === "held") continue;
         const reached: string[] = [];
@@ -773,6 +776,7 @@ export async function brewSection(rt: RunCtx) {
     typeBPairs.splice(0, typeBPairs.length, ...typeBPairs.filter((p) => go.has(`${p.tap}/${p.pkg}`)));
   }
   if (typeBPairs.length) {
+    await readCellar(rt);
     const into: TypeBRun = { upgraded: b.upgraded, upgradedFull: [], failed: b.failed, flagged: false, log, unreadable: b.unreadable };
     try {
       await tb.upgrades(tbEnv, r, typeBPairs, {
@@ -989,6 +993,36 @@ async function ownerHold(rt: RunCtx, n: string, f: string, why: string): Promise
   b.rcHeldNames.push(n);
 }
 
+/**
+ * The Cellar's path, asked once per run and BEFORE the first upgrade call (the release checks' owner probes must be the last calls before `brew upgrade`, so this read is not made between them). "" when
+ * unreadable (the keg-modes step is then skipped). A dry run never asks.
+ */
+async function readCellar(rt: RunCtx): Promise<string> {
+  if (rt.dryRun) return "";
+  rt.cellarRead ??= (async () => {
+    const c = await rt.x([rt.cfg.brew, "--cellar"], { soft: true }).catch(() => undefined);
+    return c && c.rc === 0 ? c.out.trim() : "";
+  })();
+  return rt.cellarRead;
+}
+
+/**
+ * Every `brew upgrade` of formulae goes through here (a single name, a unit of names, a release-checked or unchecked one, a Type B one): the new kegs get their modes opened right after brew
+ * returns, before the caller restarts or checks anything (keg-modes.ts, OUP-682).
+ */
+async function brewUpgrade(rt: RunCtx, names: string[]): Promise<number> {
+  const { cfg, x, log, b } = rt;
+  const cellar = await readCellar(rt);
+  return upgradeAndOpen({
+    dry: rt.dryRun,
+    run: () => x([cfg.brew, "upgrade", ...names], { env: rt.installEnv, timeoutMs: cfg.upgradeTimeoutMs, soft: true, ...LOG_ONLY }),
+    cellar: async () => cellar,
+    fs: nodeModeFs,
+    log: (s) => void log.push(s),
+    record: (d) => void b.modeKegs.push(...d),
+  });
+}
+
 /** A formula upgrade; one with a release check records its previous keg first and runs its before. "held": not upgraded on purpose (said). */
 async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"> {
   const { now, log, stamp, b, x, installEnv, rcEnv, rcPending, rcThisRun, oweAfter, cfg } = rt;
@@ -1001,7 +1035,7 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
       await ownerHold(rt, unchecked.name, last(full), why ?? `its owner ${unchecked.owners.join(" ")} runs now, though it was not loaded when this run planned`);
       return "held";
     }
-    const code = (await x([cfg.brew, "upgrade", full], { env: installEnv, timeoutMs: cfg.upgradeTimeoutMs, soft: true, ...LOG_ONLY })).rc;
+    const code = await brewUpgrade(rt, [full]);
     // The summary note is the restart step's, once the upgrade is counted (a Type A version mismatch is not); the
     // stale-keg step leaves it alone once brew ran it, whatever comes after.
     if (code === 0) unchecked.ran = true;
@@ -1009,7 +1043,7 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
     return code;
   }
   const rc = findCheck(cfg.releaseChecks, full);
-  if (!rc) return (await x([cfg.brew, "upgrade", full], { env: installEnv, timeoutMs: cfg.upgradeTimeoutMs, soft: true, ...LOG_ONLY })).rc;
+  if (!rc) return brewUpgrade(rt, [full]);
   const f = last(full);
   const view = await brewView(rcEnv.exec, cfg.brew, full, kegDirFor(rcEnv));
   const cel = await x([cfg.brew, "--cellar", f]);
@@ -1125,7 +1159,7 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
   // Owed only once written: a write that fails stops the upgrade, and a run that upgraded nothing owes none.
   await savePending(rcEnv, { ...p, upgradeStarted: true });
   p.upgradeStarted = true;
-  const code = (await x([cfg.brew, "upgrade", full], { env: installEnv, timeoutMs: cfg.upgradeTimeoutMs, soft: true, ...LOG_ONLY })).rc;
+  const code = await brewUpgrade(rt, [full]);
   if (code === 0) {
     const now = await brewView(rcEnv.exec, cfg.brew, full, kegDirFor(rcEnv));
     // The tailscale check reads the version from the opt link alone (see adoptInstalled): a version only linked_keg names is never taken for the one in use.
