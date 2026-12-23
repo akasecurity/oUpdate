@@ -10,7 +10,7 @@ import { checkRecordedRemoved, checkRemovedAfterReinstall } from "./removed-cask
 import { busyCheck, isTailscaleCask, recordPath, sameVersion, sweepTurn, type Turn } from "./tailscale-sweep.ts";
 import { TAILSCALE } from "./tailscale-verify.ts";
 import { join } from "node:path";
-import { appBundleUpgrade, realAppNet, type AppResult } from "./appbundle.ts";
+import { appBundleUpgrade, loadAppWaivers, realAppNet, type AppResult } from "./appbundle.ts";
 import { realBinEnv, releaseBinaryUpgrade, type ReleaseResult } from "./releasebin.ts";
 import { upgradeUnits } from "./dependents.ts";
 import { nodeModeFs, openedNote, upgradeAndOpen } from "./keg-modes.ts";
@@ -1295,11 +1295,14 @@ export async function appBundlesSection(rt: RunCtx) {
   log.push("", "--- app bundles ---");
   const net = opts.appNet ?? realAppNet;
   // The stage-only reads (lstat, realpath, the notice record) come from the real ones unless a test's net names its own.
-  const env = { lstat: realAppNet.lstat!, realpath: realAppNet.realpath!, read: realAppNet.read!, write: realAppNet.write!, ...net, exec: x, git: tbEnv.git, spawnDetached: fs.spawnDetached };
+  const env = { lstat: realAppNet.lstat!, realpath: realAppNet.realpath!, read: realAppNet.read!, write: realAppNet.write!, readStore: realAppNet.readStore!, ...net, exec: x, git: tbEnv.git, spawnDetached: fs.spawnDetached };
+  // The waivers of the state folder, once per run (a dry run and stageOnly read them the same way); a damaged store waives nothing.
+  const store = await loadAppWaivers(env.readStore, cfg.stateDir);
+  if (store.warning) log.push(`  ${store.warning}`);
   for (const app of cfg.appBundles) {
     // One entry's unexpected throw is its failure; the entries after it still run.
     const res: AppResult = await appBundleUpgrade(env, r, app, {
-      dryRun, host, logFile: cfg.logFile, stateDir: cfg.stateDir, notify, isStopping: () => !!opts.isStopping?.() || isStopping(), caps: cfg.caps, reviewBudgetMs: cfg.reviewBudgetMs, detachedLog: join(cfg.stateDir, "restart.log"),
+      dryRun, host, logFile: cfg.logFile, stateDir: cfg.stateDir, waivers: store.list, notify, isStopping: () => !!opts.isStopping?.() || isStopping(), caps: cfg.caps, reviewBudgetMs: cfg.reviewBudgetMs, detachedLog: join(cfg.stateDir, "restart.log"),
     }).catch((e) => thrownEntry(app.name, e));
     log.push(...res.log);
     if (res.status === "upgraded") b.appUpgraded.push(app.name);

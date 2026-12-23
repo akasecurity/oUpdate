@@ -45,16 +45,16 @@ const DEP_SOURCE: [RegExp, string][] = [
 ];
 const isManifest = (p: string) => /(^|\/)(requirements[^/]*\.txt|pyproject\.toml|setup\.(py|cfg)|package\.json|Cargo\.toml|Pipfile|Gemfile|go\.mod|Package\.swift)$/.test(p);
 
-/** One finding per file: the first suspicious thing added to it. Removed lines never count. */
-export function scanSurface(files: { path: string; diff: string }[]): string[] {
-  const out: string[] = [];
+/** One finding per file: the first suspicious thing added to it, with the path it stands in. Removed lines never count. */
+export function scanSurfaceFound(files: { path: string; diff: string }[]): { path: string; text: string; why: string }[] {
+  const out: { path: string; text: string; why: string }[] = [];
   for (const f of files) {
     const added = f.diff.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++"));
     const rules = [...FETCH_EXEC, ...(f.path.startsWith(".github/") ? [] : NET_FETCH), ...(isManifest(f.path) ? DEP_SOURCE : [])];
     for (const [re, why] of rules) {
       const hit = added.find((l) => re.test(l));
       if (hit) {
-        out.push(`${f.path}: ${why} (${hit.slice(0, 120).trim()})`);
+        out.push({ path: f.path, text: `${f.path}: ${why} (${hit.slice(0, 120).trim()})`, why });
         break;
       }
     }
@@ -62,10 +62,15 @@ export function scanSurface(files: { path: string; diff: string }[]): string[] {
   return out;
 }
 
+/** One finding per file: the first suspicious thing added to it. Removed lines never count. */
+export const scanSurface = (files: { path: string; diff: string }[]): string[] => scanSurfaceFound(files).map((x) => x.text);
+
 export interface Surface {
   files: { path: string; diff: string }[];
   /** Deterministic findings: each one FLAGs. */
   findings: string[];
+  /** The same findings, in the same order, each with the fixed name of its rule (`why`: never the quoted line), the path of the file it stands in and the revision to read that file at (the new one; the old one for a deleted file). */
+  found: { path: string; rev: string; text: string; why: string }[];
   /** Changed files outside the surface, counted and not read. */
   otherCount: number;
 }
@@ -82,15 +87,100 @@ export type SurfaceResult = { ok: true; surface: Surface } | { ok: false; why: s
 const BLOB_HEAD_BYTES = 64;
 export const BLOB_READ_MS = 30_000;
 type Kill = (pid: number, sig: NodeJS.Signals) => void;
-export async function blobBytes(dir: string, rev: string, path: string, o: { git?: string; ms?: number; kill?: Kill } = {}): Promise<Uint8Array | undefined> {
-  let p: Bun.Subprocess<"ignore", "pipe", "ignore">;
+type GitProc = Bun.Subprocess<"ignore", "pipe", "ignore">;
+
+/**
+ * However a blob read ends (enough bytes, a deadline, an error): stop git and anything it started, even after git itself exited (a lazy
+ * fetch child outlives it). The group is git's own (detached), so this reaches nothing else. Only ESRCH (or EPERM once git has exited (waited for 250 ms)) means the group is gone; any other
+ * error leaves a child we could not stop: git itself is killed by pid and false is returned (the read is then flagged).
+ */
+async function stopGit(p: GitProc, killer?: Kill): Promise<boolean> {
+  const kill = killer ?? ((pid: number, sig: NodeJS.Signals) => void process.kill(pid, sig));
   try {
-    p = Bun.spawn([o.git ?? "git", "-C", dir, "cat-file", "blob", "--", `${rev}:${path}`], {
+    kill(-p.pid, "SIGKILL");
+    return true;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    // macOS answers EPERM, not ESRCH, for a group that is only zombies (git exited, not yet reaped by us): that is gone too, once git has exited (waited for 250 ms).
+    let gone = code === "ESRCH";
+    if (code === "EPERM") {
+      let t2: ReturnType<typeof setTimeout> | undefined;
+      gone = await Promise.race([p.exited.then(() => true), new Promise<boolean>((res) => (t2 = setTimeout(() => res(false), 250)))]);
+      clearTimeout(t2);
+    }
+    if (!gone) {
+      try {
+        kill(p.pid, "SIGKILL");
+      } catch {
+        // the pid is gone too, or not ours to stop
+      }
+      try {
+        p.kill("SIGKILL");
+      } catch {
+        // already gone
+      }
+    }
+    return gone;
+  }
+}
+
+const spawnBlob = (dir: string, rev: string, path: string, git?: string): GitProc | undefined => {
+  try {
+    return Bun.spawn([git ?? "git", "-C", dir, "cat-file", "blob", "--", `${rev}:${path}`], {
       stdin: "ignore", stdout: "pipe", stderr: "ignore", detached: true, env: { ...process.env },
-    } as never) as unknown as Bun.Subprocess<"ignore", "pipe", "ignore">;
+    } as never) as unknown as GitProc;
   } catch {
     return undefined;
   }
+};
+
+/** The most a whole-file hash reads: a file of a release's source that is larger is not hashed (and so cannot be waived). */
+export const BLOB_HASH_MAX_BYTES = 64 * 1024 * 1024;
+
+/**
+ * The sha256 of a whole blob, streamed (never held in memory), or undefined when the read failed, was cut by the deadline, ended in a
+ * non-zero git exit, or went past maxBytes. The same process group and the same deadline as blobBytes: whatever the end, git and its
+ * children are stopped.
+ */
+export async function blobSha256(dir: string, rev: string, path: string, o: { git?: string; ms?: number; kill?: Kill; maxBytes?: number } = {}): Promise<string | undefined> {
+  const p = spawnBlob(dir, rev, path, o.git);
+  if (!p) return undefined;
+  const max = o.maxBytes ?? BLOB_HASH_MAX_BYTES;
+  const h = new Bun.CryptoHasher("sha256");
+  let total = 0;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let out: string | undefined;
+  try {
+    reader = p.stdout.getReader();
+    const late = new Promise<"late">((res) => {
+      timer = setTimeout(() => res("late"), o.ms ?? BLOB_READ_MS);
+    });
+    out = await (async () => {
+      for (;;) {
+        const r = await Promise.race([reader!.read(), late]);
+        if (r === "late") return undefined;
+        if (r.done) break;
+        total += r.value.length;
+        if (total > max) return undefined;
+        h.update(r.value);
+      }
+      // The whole blob came: only a clean exit counts.
+      const code = await Promise.race([p.exited, late]);
+      return code === 0 ? h.digest("hex") : undefined;
+    })();
+  } catch {
+    out = undefined;
+  } finally {
+    clearTimeout(timer);
+    if (!(await stopGit(p, o.kill))) out = undefined;
+    void reader?.cancel().catch(() => {});
+  }
+  return out;
+}
+export async function blobBytes(dir: string, rev: string, path: string, o: { git?: string; ms?: number; kill?: Kill } = {}): Promise<Uint8Array | undefined> {
+  const p = spawnBlob(dir, rev, path, o.git);
+  if (!p) return undefined;
   const head = new Uint8Array(BLOB_HEAD_BYTES);
   let got = 0;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -123,35 +213,7 @@ export async function blobBytes(dir: string, rev: string, path: string, o: { git
     out = undefined;
   } finally {
     clearTimeout(timer);
-    // However this ends (enough bytes, a deadline, an error): stop git and anything it started, even after git itself exited (a lazy
-    // fetch child outlives it). The group is git's own (detached), so this reaches nothing else. Only ESRCH (or EPERM once git has exited (waited for 250 ms)) means the group is gone; any other
-    // error leaves a child we could not stop: git itself is killed by pid, and the read is flagged (undefined).
-    const kill = o.kill ?? ((pid: number, sig: NodeJS.Signals) => void process.kill(pid, sig));
-    try {
-      kill(-p.pid, "SIGKILL");
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException)?.code;
-      // macOS answers EPERM, not ESRCH, for a group that is only zombies (git exited, not yet reaped by us): that is gone too, once git has exited (waited for 250 ms).
-      let gone = code === "ESRCH";
-      if (code === "EPERM") {
-        let t2: ReturnType<typeof setTimeout> | undefined;
-        gone = await Promise.race([p.exited.then(() => true), new Promise<boolean>((res) => (t2 = setTimeout(() => res(false), 250)))]);
-        clearTimeout(t2);
-      }
-      if (!gone) {
-        out = undefined;
-        try {
-          kill(p.pid, "SIGKILL");
-        } catch {
-          // the pid is gone too, or not ours to stop
-        }
-        try {
-          p.kill("SIGKILL");
-        } catch {
-          // already gone
-        }
-      }
-    }
+    if (!(await stopGit(p, o.kill))) out = undefined;
     void reader?.cancel().catch(() => {});
   }
   return out;
@@ -174,7 +236,7 @@ export async function gatherSurface(git: Git, dir: string, oldRev: string, head:
     const m = l.match(/^-\t-\t(.+)$/);
     if (m) binary.add(m[1]!);
   }
-  const findings: string[] = [];
+  const found: { path: string; rev: string; text: string; why: string }[] = [];
   const read: string[] = [];
   let otherCount = 0;
   for (const [path, m] of modes) {
@@ -182,7 +244,7 @@ export async function gatherSurface(git: Git, dir: string, oldRev: string, head:
     const link = m.to === "120000" && m.from !== "120000";
     if (binary.has(path)) {
       const rev = m.status.startsWith("D") ? oldRev : head;
-      if (!benignBinary(path, await blobBytes(dir, rev, path))) findings.push(`${path}: binary file added or changed`);
+      if (!benignBinary(path, await blobBytes(dir, rev, path))) found.push({ path, rev, text: `${path}: binary file added or changed`, why: "binary file added or changed" });
     }
     if (isSurfaceFile(path) || execNew || link) read.push(path);
     else otherCount++;
@@ -194,6 +256,6 @@ export async function gatherSurface(git: Git, dir: string, oldRev: string, head:
     const body = d.out.slice(d.out.search(/^@@|^Binary files|^new file|^deleted file/m) >= 0 ? d.out.search(/^@@|^Binary files|^new file|^deleted file/m) : 0);
     files.push({ path, diff: body });
   }
-  findings.push(...scanSurface(files));
-  return { ok: true, surface: { files, findings, otherCount } };
+  found.push(...scanSurfaceFound(files).map((x) => ({ ...x, rev: head })));
+  return { ok: true, surface: { files, findings: found.map((x) => x.text), found, otherCount } };
 }

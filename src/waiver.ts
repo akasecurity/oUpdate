@@ -1,14 +1,14 @@
 // A waiver is a person's recorded acceptance of one binary in one release: the review holds a release for a shipped binary
 // it cannot read, and a waiver names that binary by its hash. It covers exactly the package, version and bytes recorded here;
-// a new version or any change to the bytes is not covered. The store is one JSON file in the state directory that `oupdate review` and `oupdate gate` read with --state-dir; the host and targets paths do not read it.
+// a new version or any change to the bytes is not covered. The store is one JSON file in the state directory that `oupdate review` and `oupdate gate` read with --state-dir; `oupdate host --apply` reads it from its state dir for the ecos claude-plugin, pi-package and app-bundle; the targets paths do not read it.
 
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export interface Waiver {
-  /** claude-plugin: a held Claude Code plugin update (host apply), named name@marketplace, its sha256 the candidate's tree hash. */
-  eco: "npm" | "pypi" | "claude-plugin" | "pi-package";
+  /** claude-plugin: a held Claude Code plugin update (host apply), named name@marketplace, its sha256 the candidate's tree hash. app-bundle: a file of an app release's source that the release surface holds (a binary, a line finding), named by the entry's name, the version the release without its "v", its sha256 the whole file's bytes at the new tag (at the old tag for a deleted file). */
+  eco: "npm" | "pypi" | "claude-plugin" | "pi-package" | "app-bundle";
   name: string;
   version: string;
   /** Lowercase hex sha256 of the binary file's bytes (the hash the review prints for it). */
@@ -49,7 +49,7 @@ export function waiverFingerprint(list: Waiver[]): string {
 function check(w: unknown, where: string): Waiver {
   const o = (w ?? {}) as Record<string, unknown>;
   const s = (k: string) => (typeof o[k] === "string" ? (o[k] as string) : "");
-  if (o.eco !== "npm" && o.eco !== "pypi" && o.eco !== "claude-plugin" && o.eco !== "pi-package") throw new Error(`${where}: eco must be npm, pypi or claude-plugin (or pi-package)`);
+  if (o.eco !== "npm" && o.eco !== "pypi" && o.eco !== "claude-plugin" && o.eco !== "pi-package" && o.eco !== "app-bundle") throw new Error(`${where}: eco must be npm, pypi, claude-plugin, pi-package or app-bundle`);
   if (!/^[0-9a-f]{64}$/.test(s("sha256"))) throw new Error(`${where}: sha256 must be 64 lowercase hex digits`);
   for (const k of ["name", "version", "reason", "who", "at"]) if (!s(k).trim()) throw new Error(`${where}: ${k} is required`);
   return { eco: o.eco, name: s("name").trim(), version: s("version").trim(), sha256: s("sha256"), reason: s("reason").trim(), who: s("who").trim(), at: s("at") };
