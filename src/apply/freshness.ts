@@ -108,6 +108,9 @@ export function freshnessRows(behind: Behind[], sinceRun: number | undefined, cf
 }
 
 const KINDS: readonly string[] = ["formula", "cask", "npm", "bun", "plugin", "pi-package"];
+export const FRESH_KINDS = KINDS as readonly FreshKind[];
+/** A text safe for the record and the logs as it stands (the check readEntry makes on a stored field). */
+export const isSafeText = (v: unknown): v is string => typeof v === "string" && SAFE.test(v);
 /** Most entries read from or written to the record; more are cut (the merge compares each seen package with each entry). */
 export const MAX_ENTRIES = 2000;
 /** An entry of a kind not checked for more than this many days is pruned (a host that dropped a manager for good). */
@@ -120,7 +123,7 @@ const SAFE = /^[^\u0000-\u001f\u007f\u2028\u2029]{1,200}$/;
 // Whole terminal escape sequences (CSI "ESC [ ... letter", OSC "ESC ] ... BEL|ST", a link included), dropped before the other controls.
 const ESCAPES = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?)/g;
 /** A text made safe for the record and the logs: control characters become a space, cut at 200. */
-const clean = (v: string) => v.replace(ESCAPES, "").replace(CTRL, " ").trim().slice(0, 200);
+export const clean = (v: string) => v.replace(ESCAPES, "").replace(CTRL, " ").trim().slice(0, 200);
 /** An error's text on one line: it can carry the stored file's own text (a JSON parse error does), and a newline there would forge a log line. */
 export const oneLine = (e: unknown) => clean(e instanceof Error ? e.message : String(e));
 const STRICT_DAY = /^(\d{4})-(\d\d)-(\d\d)$/;

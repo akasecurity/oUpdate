@@ -653,6 +653,8 @@ export function renderDigest(a: DigestInput): string {
   for (const t of run.reviewer) o.waiting.push(`reviewer: ${one(t)}`);
   // oUpdate's own config backup cleanup (backups.ts): a note; a delete that failed waits on the reader.
   for (const b of run.backups) (b.startsWith("WARNING: ") ? o.waiting : o.notes).push(one(b.replace(/^WARNING: /, "")));
+  // The new-versions command's own failure lines (apply/new-versions.ts): the run is unharmed and the entries come again, so a note.
+  for (const t of run.newVersions) o.notes.push(one(t));
   // A line of the block that is no lane line (a hold text that broke across lines): shown, never dropped.
   for (const l of run.other) o.waiting.push(`unrecognized: ${one(l)}`);
 

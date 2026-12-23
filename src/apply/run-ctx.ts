@@ -389,6 +389,8 @@ export interface RunCtx {
   cellarRead?: Promise<string>;
   /** What the package queries found outdated this run, for the freshness record (freshness.ts). */
   fresh: FreshCollector;
+  /** The native Claude Code version after a successful update this run (claudeCodeStep); unset when it was not run, failed, or could not be read. */
+  claudeVersion?: string;
   tb: NonNullable<ApplyOptions["typeB"]>;
   log: string[];
   stamp: string;

@@ -223,6 +223,11 @@ export interface ApplyConfig {
   releaseBinaries: ReleaseBinary[];
   /** A notify command: the notice text is passed as its last argument. [] is log-only by choice; absent is "not configured". */
   notify?: string[];
+  /**
+   * A command the real run calls once, after the run's records are written and before the optional OS update, with the versions it saw and has not reported before (new-versions.ts): a JSON list on stdin, nothing on its
+   * command line or in its environment. argv[0] absolute. Absent (the default): nothing changes at all.
+   */
+  newVersionsCommand?: string[];
   reviewer?: ReviewerSpec;
   /** Every configured reviewer in order: `reviewers`, or the single `reviewer` as a list of one; absent when none. The first one that passes the health check is used. `reviewer` above is the first of them. */
   reviewers?: ReviewerSpec[];
@@ -294,7 +299,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "bun", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "runningApps", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "tailscaleRootCopy", "containers", "npmNewDependencyDays", "freshness", "claudePlugins", "models", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "osUpdate", "caps",
+  "caskExclude", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "runningApps", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "tailscaleRootCopy", "containers", "npmNewDependencyDays", "freshness", "newVersionsCommand", "claudePlugins", "models", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "osUpdate", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog", "label"] as const;
 
@@ -1056,6 +1061,8 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     caps = { lines: posInt(a.caps, "lines", `${w}.caps`), maxChunks: posInt(a.caps, "maxChunks", `${w}.caps`), bytes: posInt(a.caps, "bytes", `${w}.caps`) };
   }
   const host = str(a, "host", w) ?? fallbackHost;
+  const newVersionsCommand = list(a, "newVersionsCommand", w, true);
+  if (newVersionsCommand && !isAbsolute(newVersionsCommand[0]!)) throw new Error(`${w}.newVersionsCommand[0] must be an absolute path`);
   const releaseChecks = a.releaseChecks !== undefined ? (a.releaseChecks as unknown[]).map((v, i) => releaseCheck(v, i, seenChecks)) : undefined;
   const sweep = tailscaleKeys(a, w, host, stateDir, releaseChecks);
   const staleOwners = a.staleOwners !== undefined ? (a.staleOwners as unknown[]).map(staleOwner) : undefined;
@@ -1114,6 +1121,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     appBundles: ((a.appBundles as unknown[] | undefined) ?? []).map(appBundle),
     releaseBinaries,
     notify: list(a, "notify", w),
+    ...(newVersionsCommand ? { newVersionsCommand } : {}),
     postUpgradeCheck,
     ...(sweep.releaseChecks ? { releaseChecks: sweep.releaseChecks } : {}),
     riskyKeepPrevious: sweep.risky,
