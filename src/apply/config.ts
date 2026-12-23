@@ -147,6 +147,12 @@ export interface ApplyConfig {
    */
   inPlaceCasks: string[];
   /**
+   * Casks whose app bundle oUpdate may take the quarantine off after an upgrade it made itself (gatekeeper.ts, gkAppRelease), under the same kind of gates as the files. Empty (the default):
+   * nothing changes. The reason for a list: on a Mac with a person at it, the first-start question of a new app is theirs to answer; on one nobody sits at it is never answered, and macOS then
+   * holds every later start of that path.
+   */
+  releaseAppQuarantine: string[];
+  /**
    * What happens to a cask whose app has a process running from it, per cask (empty by default: every cask waits, as before). "wait" is
    * today's hold; "in-place" is what inPlaceCasks does; "restart" quits the app, updates it and starts it again (running-app.ts). A cask in
    * inPlaceCasks is "in-place" unless an entry here says otherwise; a cask in both with another policy is refused at load.
@@ -302,7 +308,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "bun", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "pkgInstallers", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "runningApps", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "tailscaleRootCopy", "containers", "npmNewDependencyDays", "freshness", "newVersionsCommand", "claudePlugins", "models", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "osUpdate", "caps",
+  "caskExclude", "pkgInstallers", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "releaseAppQuarantine", "runningApps", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "tailscaleRootCopy", "containers", "npmNewDependencyDays", "freshness", "newVersionsCommand", "claudePlugins", "models", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "osUpdate", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog", "label"] as const;
 
@@ -354,6 +360,20 @@ function list(o: Obj, k: string, where: string, nonEmpty = false): string[] | un
   if (v === undefined) return undefined;
   if (!Array.isArray(v) || !v.every((x) => typeof x === "string" && x !== "") || (nonEmpty && !v.length)) throw new Error(`${where}.${k} must be a${nonEmpty ? " non-empty" : "n"} array of non-empty strings`);
   return v as string[];
+}
+
+/** apply.releaseAppQuarantine: cask names (a tap-qualified name is matched on its last segment), each once; no wildcard: every cask is named on purpose. */
+const CASK_TOKEN = /^[a-z0-9][a-z0-9@._+-]*(?:\/[a-z0-9][a-z0-9@._+-]*){0,2}$/;
+function releaseAppQuarantine(o: Obj, where: string): string[] {
+  const l = list(o, "releaseAppQuarantine", where) ?? [];
+  for (const e of l) if (!CASK_TOKEN.test(e)) throw new Error(`${where}.releaseAppQuarantine entry ${JSON.stringify(e)} is not a cask name (no wildcard: name each cask)`);
+  const seen = new Set<string>();
+  for (const e of l) {
+    const k = e.slice(e.lastIndexOf("/") + 1);
+    if (seen.has(k)) throw new Error(`${where}.releaseAppQuarantine names "${k}" twice`);
+    seen.add(k);
+  }
+  return l;
 }
 
 /** apply.inPlaceCasks: cask names, or "*" as a whole entry (alone or beside names) for every cask; no other wildcard, and "*" at most once. */
@@ -1123,6 +1143,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     }),
     caskExclude: list(a, "caskExclude", w) ?? [],
     inPlaceCasks: inPlaceCasks(a, w),
+    releaseAppQuarantine: releaseAppQuarantine(a, w),
     runningApps: apps,
     heldByDesign: list(a, "heldByDesign", w) ?? [],
     stuckAfter: posInt(a, "stuckAfter", w) ?? DEFAULTS.stuckAfter,

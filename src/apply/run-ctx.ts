@@ -14,7 +14,7 @@ import { groupAlive, liveHelperFor, type Exec } from "./exec.ts";
 import { OWNER_ARGV_PREFIX, seedWithheld, type SeedWithheld } from "./helper-seeds.ts";
 import type { ApplyFs } from "./fs.ts";
 import type { KegEnv } from "./kegs.ts";
-import type { GkPrior } from "./gatekeeper.ts";
+import type { AppPrior, AppRelease, GkPrior } from "./gatekeeper.ts";
 import { matchOwner, psStartTimeUtc, type OwnerReport, type QueuedOwner, type StaleOwner } from "./owner-waiter.ts";
 import type { PendingCheck, ReleaseEnv } from "./release-checks.ts";
 import { restartUpgraded } from "./restarts.ts";
@@ -27,6 +27,11 @@ export interface GkOps {
   snapshot(cask: string): Promise<GkPrior>;
   release(cask: string, prior: GkPrior): Promise<string[]>;
   check(cask: string): Promise<{ note: string; log: string[] }>;
+  /** The app bundles (apply.releaseAppQuarantine): the installed bundles' state before the upgrade, and the release after it. Absent: not available (a test seam that does not fake them). */
+  appSnapshot?(cask: string): Promise<AppPrior[] | undefined>;
+  appRelease?(cask: string, prior: AppPrior[] | undefined, upgraded: boolean): Promise<AppRelease>;
+  /** Right before a restart rule starts an app: is one of the bundles it ran from waiting for approval (read now, forced)? true: yes. false: no. undefined: a flag could not be read. Absent: start as before. */
+  appWaiting?(apps: string[]): Promise<boolean | undefined>;
 }
 
 export interface ApplyOptions {
@@ -296,6 +301,8 @@ export function newBrewState(dryRun: boolean) {
     /** Type B formulas held because the review cannot read the installed formula. */
     unreadable: [] as string[],
     gkNotes: [] as string[],
+    /** Casks whose app bundle's quarantine this run released (apply.releaseAppQuarantine), for the summary part. */
+    appReleased: [] as string[],
     /** `brew outdated --verbose`, as reviewed: the versions Type A approved. */
     verbose: "",
     restarted: [] as string[],
