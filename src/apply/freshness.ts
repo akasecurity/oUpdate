@@ -10,7 +10,7 @@
 
 import type { ApplyFs } from "./fs.ts";
 
-export type FreshKind = "formula" | "cask" | "npm" | "bun" | "plugin" | "pi-package";
+export type FreshKind = "formula" | "cask" | "npm" | "bun" | "plugin" | "pi-package" | "installer";
 
 export interface FreshSeen {
   kind: FreshKind;
@@ -90,7 +90,7 @@ export function behindList(entries: FreshEntry[], today: string, queried: Readon
     .sort((a, b) => b.days - a.days || a.name.localeCompare(b.name) || a.kind.localeCompare(b.kind));
 }
 
-export const behindText = (b: Behind) => `${b.name}: ${b.from} -> ${b.to}, ${b.days} ${b.days === 1 ? "day" : "days"} behind${b.unchecked ? ", not checked this run" : b.unread ? `, not checked this run (the read that finds it failed), counted past ${UNCHECKED_DAYS} days` : ""}`;
+export const behindText = (b: Behind) => `${b.name}: ${b.from} -> ${b.to}, ${b.days} ${b.days === 1 ? "day" : "days"} behind${b.kind === "installer" ? ", a person installs it (oUpdate does not)" : ""}${b.unchecked ? ", not checked this run" : b.unread ? `, not checked this run (the read that finds it failed), counted past ${UNCHECKED_DAYS} days` : ""}`;
 
 /** The names for the loud line: at most 10, then a count of the rest. A formula and a cask of one name are one name. */
 const namesText = (names: string[]) => names.slice(0, 10).join(", ") + (names.length > 10 ? ` +${names.length - 10} more` : "");
@@ -107,7 +107,7 @@ export function freshnessRows(behind: Behind[], sinceRun: number | undefined, cf
   return { behind: behind.map(behindText), loud };
 }
 
-const KINDS: readonly string[] = ["formula", "cask", "npm", "bun", "plugin", "pi-package"];
+const KINDS: readonly string[] = ["formula", "cask", "npm", "bun", "plugin", "pi-package", "installer"];
 export const FRESH_KINDS = KINDS as readonly FreshKind[];
 /** A text safe for the record and the logs as it stands (the check readEntry makes on a stored field). */
 export const isSafeText = (v: unknown): v is string => typeof v === "string" && SAFE.test(v);
@@ -170,9 +170,9 @@ export async function recordFreshness(o: { fs: ApplyFs; stateDir: string; c: Pic
     o.log.push(`  WARNING: could not read the freshness record ${path} (${oneLine(e)}); not updated this run`);
     return undefined;
   }
-  // A plugin or bun day is kept only on a host that has checked that lane (apply.claudePlugins; bun globals, apply.bun): a host
+  // A plugin, bun, pi-package or installer (apply.pkgInstallers) day is kept only on a host that has checked that lane (apply.claudePlugins; bun globals, apply.bun): a host
   // without the lane writes none.
-  for (const k of KINDS as FreshKind[]) if (o.c.queried.has(k) || (!checked[k] && k !== "plugin" && k !== "bun" && k !== "pi-package")) checked[k] = o.today;
+  for (const k of KINDS as FreshKind[]) if (o.c.queried.has(k) || (!checked[k] && k !== "plugin" && k !== "bun" && k !== "pi-package" && k !== "installer")) checked[k] = o.today;
   const stale = (k: FreshKind) => !o.c.queried.has(k) && checked[k] !== undefined && daysBetween(checked[k]!, o.today) > UNCHECKED_DAYS;
   const merged = mergeFreshness(prev, o.c, o.today);
   const pruned = merged.filter((e) => stale(e.kind));
