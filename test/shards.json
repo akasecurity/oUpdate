@@ -127,6 +127,7 @@
   "test/apply/exec.test.ts",
   "test/apply/fs-write.test.ts",
   "test/apply/gatekeeper.test.ts",
+  "test/apply/keg-modes.test.ts",
   "test/apply/kegs.test.ts",
   "test/apply/live-restart.test.ts",
   "test/apply/npm-newdep.test.ts",

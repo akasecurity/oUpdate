@@ -3,6 +3,7 @@
 
 import type { RunRecord } from "./run-record.ts";
 import type { FreshCollector } from "./freshness.ts";
+import type { KegOpened } from "./keg-modes.ts";
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { AppNet } from "./appbundle.ts";
@@ -314,6 +315,8 @@ export function newBrewState(dryRun: boolean) {
     appNotes: [] as string[],
     /** Release checks: one note per formula decided, and the held releases ("<formula> <version>") with their names as listed. */
     rcNotes: [] as string[],
+    /** Every keg the keg-modes step opened this run, over all brew upgrade calls (keg-modes.ts): the one summary note is made from them at the end. */
+    modeKegs: [] as KegOpened[],
     /** Tailscale sweep holds that are not faults (a busy host), one summary line each. */
     sweepNotes: [] as string[],
     /** Formulae held because the host is busy (both the name as listed and its last segment): waiting, never counted as stuck. */
@@ -382,6 +385,8 @@ export interface RunCtx {
   r: Reviewer;
   /** The reviewer health check's loud text (reviewer-health.ts), set at the start of the run; undefined when it answered. */
   reviewerLine?: string;
+  /** The Cellar path read once before the first brew upgrade of the run (keg-modes.ts); the promise, "" when unreadable. */
+  cellarRead?: Promise<string>;
   /** What the package queries found outdated this run, for the freshness record (freshness.ts). */
   fresh: FreshCollector;
   tb: NonNullable<ApplyOptions["typeB"]>;

@@ -157,6 +157,8 @@ const PARTS: Part[] = [
   { re: /^claude-code: FAILED \((.*)\)$/, on: (m, o) => void o.waiting.push(`claude-code: its update failed (${one(m[1]!)}); read the run log`) },
   { re: /^claude-code: (?:not configured|dry-run)$/, on: () => {} },
   { re: /^claude-code: (not completed|not run .*)$/, on: (m, o) => void o.notes.push(`claude-code: ${one(m[1]!)}`) },
+  // The keg-modes step's one note (keg-modes.ts openedNote): for information, with or without a failure count, never waiting.
+  { re: /^opened modes of \d+ entr(?:y|ies) in \d+ new kegs?(?:, \d+ could not be changed)?$/, lane: "brew", on: (m, o) => void o.notes.push(`brew: ${one(m[0])}`) },
   // The run records only the version after "claude update", never the one before: checked, not "updated".
   { re: /^claude-code: unknown$/, on: (_m, o) => void o.notes.push("claude-code: checked; its version could not be read") },
   { re: /^claude-code: (\S+)$/, on: (m, o) => void o.notes.push(`claude-code: ${one(m[1]!)} (checked)`) },
