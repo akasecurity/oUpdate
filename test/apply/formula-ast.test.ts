@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { MAX_FORMULA_BYTES, RUBY_AST_HOLD, astHolds, readDecision } from "../../src/apply/formula-ast.ts";
 import { loadsOtherFiles, rubyCode } from "../../src/apply/formula-gates.ts";
 import { cleanupFixtures, portableRubyPath, realRuby } from "./tap-fixture.ts";
+import { lapTimer } from "../machine-speed.ts";
 
 afterAll(cleanupFixtures);
 const dir = mkdtempSync(join(tmpdir(), "oupdate-ast-"));
@@ -533,9 +534,9 @@ describe("bounds", () => {
   test("the regression row: instance_variable_get and 64K spaces is linear in the regex reader and the AST", async () => {
     const text = `class Tool < Formula\n  instance_variable_get${" ".repeat(65536)}:\nend`;
     // The regex reader's half of this row (instance_variable_get\\s*\\(?\\s*, 3792 ms before OUP-502 slice 1) and the AST's half.
-    const r0 = performance.now();
+    const lap = lapTimer();
     loadsOtherFiles(text, text);
-    expect(performance.now() - r0).toBeLessThan(500);
+    expect(lap()).toBeLessThan(500);
     const t0 = performance.now();
     // The text is not Ruby (a lone colon before end): a parse error, so the formula holds, and fast.
     expect(await astHolds(text, realRuby)).toEqual({ why: "Ruby exit 2: Ripper cannot parse the formula" });

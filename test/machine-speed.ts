@@ -44,6 +44,15 @@ export const lapTimer = (): (() => number) => {
 export const ROW_TIMEOUT_MS = 60_000;
 
 /**
+ * The row timeout of a row that reads a megabytes-long text and takes 5 to 18 s on an idle host (the "linear in its size" rows). It is a guard against a hang
+ * and nothing else: the row's own bound (a slope or a ratio on lapTimer) is what catches a slow scan. On a busy host these
+ * rows took 11 to 15 times their idle time, so 60 s ended passing rows on bun's wall clock; 300 s is 17 times the slowest idle row and still ends a real hang.
+ * A slope or a ratio catches growth, not a constant factor: a scan that got slower by the same factor on one loaders shape keeps its slope, and only this guard
+ * (at 37 times the idle time of an 8 s row, 17 times that of an 18 s row) would end it. Not for a row with its own larger timeout, and not a way to raise a bound.
+ */
+export const HANG_GUARD_MS = 300_000;
+
+/**
  * How many times longer a read of the large input takes than a read of the small one, with no retry. The small and the large run in turns (`rounds` of
  * each), each timed with lapTimer, and the fastest of each size is kept: load from another job only adds time to a run, and a load that lasts hits both
  * sizes, since they take turns. floorMs keeps a small time near the clock's resolution from inflating the ratio. A linear read gives about large/small,

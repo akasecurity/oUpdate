@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { classifyJs, provablyStatic, scannerFaultCount, setJsScanSteps } from "../src/install-closure.ts";
 import { allowFaults } from "./fault-guard.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { lapTimer } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -290,10 +291,10 @@ test("a 4 MB text with Object.prototype members and a length key reads under a t
 test("a 60,000-link member chain after a computed member reads under the step budget without a fault", () => {
   const src = "const x = [{}];\nconst a = [() => 1].slice();\na[a.length - 1]();\nconst y = x[0]" + ".a[0]".repeat(60_000) + ";\n";
   const before = scannerFaultCount();
-  const t = performance.now();
+  const lap = lapTimer();
   expect(provablyStatic(src)).toBe(true);
   expect(scannerFaultCount() - before).toBe(0);
-  expect(performance.now() - t).toBeLessThan(2_000); // the old pattern took about 4.6 s here and was uncharged: only this bound sees it
+  expect(lap()).toBeLessThan(2_000); // the old pattern took about 4.6 s here and was uncharged: only this bound sees it
 });
 
 // A scan leaves no cache for the next one: the same text read twice answers the same at every step limit, so a rescan that is cheaper

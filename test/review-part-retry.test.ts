@@ -10,6 +10,7 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FileMap } from "../src/prepass.ts";
+import { lapTimer } from "./machine-speed.ts";
 
 // A router stub: each call is one part. `fail` maps a call number (1-based) to how that call fails.
 type Fail = "502" | "truncated" | "truncated-flag" | "empty" | "drop" | "400" | "429" | "slow502" | "slow" | "not-json" | "no-choices" | "null-json" | "number-content" | "truncated-null" | "parts-content" | "refusal" | "two-choices" | "content-filter" | "tool-calls" | "tool-calls-stop" | "function-call" | "unknown-finish" | "empty-refusal" | "stop" | "cut-body" | "object-refusal" | "odd-finish" | "slow-body" | "empty-function-call" | "empty-tool-calls" | "slow-flag-body" | "dup-choices" | "dup-content" | "escaped-dup" | "top-error" | "null-error" | "user-role" | "assistant-role" | "audio";
@@ -710,9 +711,9 @@ describe("config-derived text that leaves the reviewer is scrubbed, entry by ent
   });
   test("scrub is linear: 1 MB of letters, and of scheme fragments", () => {
     for (const t of ["a".repeat(1_000_000), "a://".repeat(250_000), "a:///".repeat(200_000), "a://@".repeat(200_000), "a://b?".repeat(170_000)]) {
-      const t0 = performance.now();
+      const lap = lapTimer();
       scrub(t);
-      expect(performance.now() - t0).toBeLessThan(500);
+      expect(lap()).toBeLessThan(500);
     }
   });
 });

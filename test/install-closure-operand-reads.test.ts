@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyJs, operandReadCount, type JsTier } from "../src/install-closure.ts";
+import { lapTimer } from "./machine-speed.ts";
 
 // A slash after a bracket may divide or start a regular expression; the scan reads the span to the next slash both ways, and the division reading
 // asks whether the span ends in a name or a number. That question is read from the end of the span once: a pattern that tries every start inside
@@ -38,9 +39,9 @@ for (const [name, source, tier] of shapes) {
 // above 200); the bound is 3 s, so a slow machine does not flake it and a return of the quadratic read fails it.
 test("a span of 100,000 name characters then a plus is read in seconds, not tens of seconds", () => {
   const source = `x = (1) /${"a".repeat(100_000)}+/;\n`;
-  const t = performance.now();
+  const lap = lapTimer();
   const got = classifyJs("lib/x.js", source);
-  const ms = performance.now() - t;
+  const ms = lap();
   expect(got).toEqual(CLOSED);
   expect(ms).toBeLessThan(3000);
 }, 120_000);

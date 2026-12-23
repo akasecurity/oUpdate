@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { installView, setJsScanSteps } from "../src/install-closure.ts";
 import { allowFaults } from "./fault-guard.ts";
+import { lapTimer } from "./machine-speed.ts";
 
 const enc = new TextEncoder();
 const view = (files: Record<string, string>) => installView(new Map(Object.entries(files).map(([k, v]) => [k, enc.encode(v)])));
@@ -206,10 +207,10 @@ describe("node in a shell string: further shapes", () => {
   test("a glob with many stars is matched in linear time and the result is right", () => {
     const long = "a".repeat(200);
     const stars = "a*".repeat(14);
-    const t0 = performance.now();
+    const lap = lapTimer();
     const miss = view(fx(execOf(`node --test '${stars}b.js'`), `${long}.js`)).files;
     const hit = view(fx(execOf(`node --test '${stars}.js'`), `${long}.js`)).files;
-    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(lap()).toBeLessThan(1000);
     expect(miss).not.toContain(`${long}.js`);
     expect(hit).toContain(`${long}.js`);
   });

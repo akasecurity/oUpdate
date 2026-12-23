@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { classifyJs, provablyStatic } from "../src/install-closure.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
-import { lapTimer } from "./machine-speed.ts";
+import { HANG_GUARD_MS, lapTimer } from "./machine-speed.ts";
 
 // A hook that starts an import declaration is an ES module: its package says so, and it has no require.
 const isEsm = (src: string) => /(?:^|[;\n])\s*import\s+[\w{*"']/.test(src);
@@ -224,7 +224,7 @@ for (const [name, make] of shapes) {
     while (base < 1 << 23 && fastest(make, [base])[0]! < 5) base <<= 1;
     const sizes = [base, base * 2, base * 4];
     expect(slopeOf(sizes, fastest(make, sizes))).toBeLessThan(1.6);
-  }, 60000);
+  }, HANG_GUARD_MS);
 }
 
 // The loader or the settings object handed to a call, with a literal extension-less path: Reflect and Object read the member by a string or take the
@@ -626,9 +626,9 @@ test("a plain TS entry with no other file changed is not held", () => {
 test("a long TS entry is read in linear time, backtick-regex input included", () => {
   const time = (make: (n: number) => string, n: number) => {
     const src = make(n);
-    const t0 = performance.now();
+    const lap = lapTimer();
     tsHeld(src);
-    return performance.now() - t0;
+    return lap();
   };
   const shapes: ((n: number) => string)[] = [
     (n) => `const a: number = 1;\n${'const b: Array<string> = ["x"]; // note\n'.repeat(n)}`,

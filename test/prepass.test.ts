@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { prepass, starMatch, STAR_PATTERN_MAX, type FileMap } from "../src/prepass.ts";
 import { buildSystemHolds, isDirectReference, MAX_PYPROJECT_CHARS } from "../src/build-system.ts";
+import { lapTimer } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -314,9 +315,9 @@ describe("prepass: python setup.py exec", () => {
 
   test("a crafted setup.py with very long runs of white space after exec is read in linear time", () => {
     const time = (text: string) => {
-      const t0 = performance.now();
+      const lap = lapTimer();
       prepass("pypi", old(), files({ "setup.py": head + text + tail }));
-      return performance.now() - t0;
+      return lap();
     };
     expect(time("exec" + " ".repeat(400_000) + "\n")).toBeLessThan(1500);
     expect(time(("exec" + "\t".repeat(20_000) + "\n").repeat(250))).toBeLessThan(1500);
@@ -673,7 +674,7 @@ describe("prepass: python import-time payload in __init__.py", () => {
   });
 
   test("a crafted 5 MB file is read in milliseconds, and still held when it holds a call", () => {
-    const run = (text: string) => { const t = Date.now(); const r = held(base, base + text); return { r, ms: Date.now() - t }; };
+    const run = (text: string) => { const lap = lapTimer(); const r = held(base, base + text); return { r, ms: lap() }; };
     for (const unit of ["exec" + " ".repeat(100), "(", "exec ) ", "os . ", "os.system" + " ", "__import__ ", "urllib . request . ", "os" + "\t".repeat(100), "subprocess)", "subprocess ) . run ) ", " ".repeat(1000) + "exec", ". ".repeat(500) + "exec", "(os)", "ctypes . cdll . ", "x.exec"]) {
       const text = unit.repeat(Math.ceil(5_000_000 / unit.length));
       const { ms } = run(text);
@@ -737,9 +738,9 @@ describe("prepass: npm", () => {
     for (let i = 0; i < 40; i++) scripts[`${"a".repeat(16 + i)}b`] = "node ok.js";
     const old = JSON.stringify({ name: "x", scripts });
     const now = JSON.stringify({ name: "x", scripts: { ...scripts, "build:js": "node evil.js" } });
-    const t = performance.now();
+    const lap = lapTimer();
     const r = prepass("npm", files({ "package/package.json": old }), files({ "package/package.json": now }));
-    expect(performance.now() - t).toBeLessThan(100);
+    expect(lap()).toBeLessThan(100);
     expect(r.hard.map((s) => s.kind)).toContain("install-script");
   });
 

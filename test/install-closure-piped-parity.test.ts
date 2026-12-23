@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { sudoOpt, sudoLookupDir, wrapperValueOpt, wrapStepCount } from "../src/install-closure.ts";
 import { wrapStep } from "../src/wrap-step.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 // A line with a pipe after it holds what the same line without the pipe holds: a wrapper around `node -e "$x"` and an expansion in a script word's arguments
 // were read by the unpiped reader only. The controls are piped lines that release, as the unpiped form does: they stay released.
@@ -1008,18 +1009,18 @@ describe("OUP-602: a launcher keeps the hold the parent gave its operands", () =
     ["wrappers behind one launcher", "flock f " + "timeout 5 ".repeat(25000) + 'cat "$x" | cat'],
     ["closing parentheses over open braces", "{ ".repeat(125000) + ") ".repeat(125000) + 'cat "$x" | cat'],
   ])("a long hook of %s is read in bounded time", (_name, line) => {
-    const t = performance.now();
+    const lap = lapTimer();
     heldReadme(line);
-    expect(performance.now() - t).toBeLessThan(3000);
-  });
+    expect(lap()).toBeLessThan(3000);
+  }, ROW_TIMEOUT_MS);
   test("a hook of twelve thousand launchers is read in bounded time and holds", () => {
     const line = chain("flock f timeout 5 ", 12000, 'foo "$x" | cat');
-    const t = performance.now();
+    const lap = lapTimer();
     const n = heldReadme(line);
-    const ms = performance.now() - t;
+    const ms = lap();
     expect(n).toBeGreaterThan(0);
     expect(ms).toBeLessThan(3000);
-  });
+  }, ROW_TIMEOUT_MS);
   // The command's own release for a plain operand is kept.
   test.each(['env-cmd cat README.md | cat', 'flock f cat "$x" | cat'])("control: %s stays released", (line) => {
     expect(held(line)).toEqual([]);

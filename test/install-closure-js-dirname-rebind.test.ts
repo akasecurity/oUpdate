@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyJs } from "../src/install-closure.ts";
-import { scaled } from "./machine-speed.ts";
+import { lapTimer, scaled } from "./machine-speed.ts";
 
 const F = `["evil","js"].join(".")`;
 const L = `"EVIL.JS".toLowerCase()`;
@@ -67,9 +67,9 @@ for (const [name, src] of quiet) {
 for (const unit of ["function "]) {
   test(`a 1 MB file of ${JSON.stringify(unit)} is scanned in under a second`, () => {
     const src = unit.repeat(Math.floor(1_000_000 / unit.length));
-    const t = performance.now();
+    const lap = lapTimer();
     classifyJs("scripts/x.js", src);
-    expect(performance.now() - t).toBeLessThan(scaled(1000));
+    expect(lap()).toBeLessThan(scaled(1000));
   }, 60_000);
 }
 
@@ -78,7 +78,7 @@ for (const unit of ["function "]) {
 test("a 1 MB file of import URL before a new URL rebuild is scanned in under a second", () => {
   const tail = '\nconst __dirname = new URL(".", import.meta.url).pathname;\nrequire(__dirname + "/lib/a.js");\n';
   const src = "import URL ".repeat(Math.floor(1_000_000 / 11)) + tail;
-  const t0 = performance.now();
+  const lap = lapTimer();
   classifyJs("scripts/x.js", src);
-  expect(performance.now() - t0).toBeLessThan(scaled(1000));
+  expect(lap()).toBeLessThan(scaled(1000));
 }, 60_000);

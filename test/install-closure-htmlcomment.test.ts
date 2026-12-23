@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyJs, hasUnbounded, processHazard, provablyStatic } from "../src/install-closure.ts";
+import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 // A CommonJS file is a sloppy script: node reads `<!--` as a comment to the end of the line anywhere, and `-->` as one at the start of a
 // line (after only whitespace or comments). An ES module reads both as operators. The scanner cannot tell the two apart from the text,
@@ -188,8 +189,8 @@ test("big files that stop the scan, or hold nothing but whitespace, are classifi
     ["html comment openers", "<!--".repeat(n / 4)],
   ];
   for (const [name, src] of shapes) {
-    const t0 = performance.now();
+    const lap = lapTimer();
     classifyJs("pkg/lib/x.js", src);
-    expect([name, performance.now() - t0 < 2000]).toEqual([name, true]);
+    expect([name, lap() < 2000]).toEqual([name, true]);
   }
-});
+}, ROW_TIMEOUT_MS);
