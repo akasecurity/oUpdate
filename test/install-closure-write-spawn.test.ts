@@ -278,6 +278,7 @@ describe("the module receiver and the inline fs load read the file once", () => 
   test("55,000 bindings of the module builtin keep main's glob detail", () => {
     const big = Array.from({ length: 55000 }, (_, i) => `const m${i}=require("module");`).join("\n");
     const rel = (v: string) => files({ "package.json": JSON.stringify({ name: "p", version: "1." + v, scripts: { postinstall: "node big.js && node a?b" } }), "big.js": big, "README.md": "r" + v });
-    expect(details(rel("0"), rel("1"))).toEqual(["glob"]);
+    // big.js is over the length limit: that reason stands beside the glob detail, not in its place
+    expect(details(rel("0"), rel("1"))).toEqual(["glob", `scanner fault: big.js is ${big.length} characters, over the 250000 that can be judged`]);
   }, 30_000);
 });
