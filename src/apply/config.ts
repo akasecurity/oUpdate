@@ -21,6 +21,7 @@ import { DEFAULT_PI_ROOTS, type PiPackagesConfig } from "./extensions/pi.ts";
 import type { PiPinConfig } from "./extensions/pin.ts";
 import { TREE_CEILING_BYTES, TREE_CEILING_FILES } from "./tree.ts";
 import { parseFirewallAllow, type FirewallAllow } from "./firewall.ts";
+import { parseSchedule, type ScheduleSetting } from "./schedule-setting.ts";
 import { LABEL_OK, OS_UPDATE_DEFAULTS, SERVICE_OK, USER_NAME, type GoAhead, type OsUpdateConfig } from "./osupdate.ts";
 import type { KeyConfig } from "../adapters/reviewer/key.ts";
 import { REPO_ID } from "./model-notices.ts";
@@ -290,6 +291,8 @@ export interface ApplyConfig {
   npmNewDependencyDaysNote?: string;
   /** macOS only: apps kept allowed through the application firewall after each upgrade (firewall.ts). [] (the default) is off. */
   firewallAllow: FirewallAllow[];
+  /** The daily time of oUpdate's own LaunchDaemon (`oupdate host --schedule` makes the host match it). Absent: oUpdate schedules nothing; the apply run itself never reads it. */
+  schedule?: ScheduleSetting;
   /** The OS-update step (osupdate.ts); off by default. */
   osUpdate: OsUpdateConfig;
   caps?: Caps;
@@ -313,7 +316,7 @@ export const DEFAULTS = {
 
 const KEYS = new Set([
   "host", "stateDir", "logFile", "brew", "npm", "bun", "claudeCode", "lsof", "officialTaps", "typeBTaps", "upstreamTaps", "allowPrerelease", "approvedTapsFile", "policyFile", "adoptedScriptsDir", "hostPrefixes", "pinRoots",
-  "caskExclude", "pkgInstallers", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "releaseAppQuarantine", "runningApps", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "tailscaleRootCopy", "containers", "npmNewDependencyDays", "freshness", "newVersionsCommand", "claudePlugins", "models", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "osUpdate", "caps",
+  "caskExclude", "pkgInstallers", "releaseBinaries", "cruftBackupPrefixes", "inPlaceCasks", "releaseAppQuarantine", "runningApps", "heldByDesign", "stuckAfter", "sensitive", "deferred", "restartHelper", "restart", "labelRestart", "staleKegUnlisted", "tailscaleRootCopy", "containers", "npmNewDependencyDays", "freshness", "newVersionsCommand", "claudePlugins", "models", "extensions", "jobRunners", "staleOwners", "appBundles", "notify", "reviewer", "reviewers", "postUpgradeCheck", "releaseChecks", "riskyKeepPrevious", "tailscaleCanaryOrder", "tailscaleSweepRead", "tailscaleVerify", "tailscaleBusyCheck", "timeoutMs", "upgradeTimeoutMs", "reviewBudgetMs", "npmRegistry", "firewallAllow", "schedule", "osUpdate", "caps",
 ]);
 const SERVICE_KEYS = ["name", "waiter", "holdFile", "quarantineFile", "outcomeFile", "restartLog", "label"] as const;
 
@@ -1191,6 +1194,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     npmRegistry: str(a, "npmRegistry", w) ?? DEFAULTS.npmRegistry,
     ...newDepDays(a, w),
     firewallAllow: parseFirewallAllow(a.firewallAllow, `${w}.firewallAllow`),
+    ...(a.schedule !== undefined ? { schedule: parseSchedule(a.schedule, `${w}.schedule`)! } : {}),
     osUpdate: parseOsUpdate(a.osUpdate, `${w}.osUpdate`),
     caps,
   };

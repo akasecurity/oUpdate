@@ -634,6 +634,10 @@ if (import.meta.main) {
         process.stdout.write(launchdPlist(hc.args));
         process.exit(0);
       }
+      if (hc.mode === "schedule") {
+        const { scheduleMain } = await import("./host/schedule.ts");
+        process.exit(await scheduleMain(hc.args, { exec: realExec }));
+      }
       if (hc.mode === "owner-waiter") process.exit(await ownerWaiterMain(hc, { exec: realExec }));
       if (hc.mode === "outcome") process.exit(await outcomeMain(hc, { fs: realFs, exec: realExec }));
       if (hc.mode === "cruft") process.exit(await cruftMain(hc, { fs: realFs }));

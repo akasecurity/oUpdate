@@ -30,6 +30,7 @@ import { osGrantFiles } from "../apply/osupdate-grant.ts";
 import { helperOption, ownerDir, realHttpStatus, realReleaseLock, realTakeLock, runOwnerWaiter } from "../apply/owner-waiter.ts";
 import { realFs } from "../apply/fs.ts";
 import { appRoot, parseLaunchdArgs, stableKegPath, type LaunchdArgs } from "./launchd.ts";
+import { parseScheduleArgs, type ScheduleArgs } from "./schedule.ts";
 import { HOST_OK, outcomeLines, type Read } from "./outcome.ts";
 import { readLockInventory, readRegularFile } from "./lock-inventory.ts";
 import { sweepReadLines } from "../apply/tailscale-sweep-read.ts";
@@ -125,7 +126,8 @@ export type HostCommand =
   | { mode: "skills-inventory"; dirs: string[]; host?: string; compare: string[] }
   | { mode: "plugin-inventory"; claude: string[]; codex: string[]; ownOwners: string[]; host?: string; compare: string[] }
   | { mode: "outcome"; config: string; host?: string; previous?: string }
-  | { mode: "launchd"; args: LaunchdArgs };
+  | { mode: "launchd"; args: LaunchdArgs }
+  | { mode: "schedule"; args: ScheduleArgs };
 
 export const defaultConfigPath = () => join(homedir(), ".config", "oupdate", "config.json");
 
@@ -135,9 +137,10 @@ export const defaultConfigPath = () => join(homedir(), ".config", "oupdate", "co
  */
 export function parseHostCommand(argv: string[]): HostCommand {
   const has = (f: string) => argv.includes(f);
-  const modes = ["--report-only", "--apply", "--gatekeeper-approve", "--gatekeeper-revert", "--launchd-plist", "--stale-owners-waiter", "--readiness", "--cruft-count", "--outcome-count", "--sweep-read", "--plugin-inventory", "--skills-inventory"].filter(has);
+  const modes = ["--report-only", "--apply", "--gatekeeper-approve", "--gatekeeper-revert", "--launchd-plist", "--schedule", "--stale-owners-waiter", "--readiness", "--cruft-count", "--outcome-count", "--sweep-read", "--plugin-inventory", "--skills-inventory"].filter(has);
   if (modes.length > 1) throw new Error(`host takes one of ${modes.join(", ")}`);
   if (modes[0] === "--launchd-plist") return { mode: "launchd", args: parseLaunchdArgs(argv) };
+  if (modes[0] === "--schedule") return { mode: "schedule", args: parseScheduleArgs(argv, defaultConfigPath()) };
   if (!modes.length || modes[0] === "--report-only") {
     if (has("--dry-run")) throw new Error("--dry-run goes with --apply");
     return { mode: "report", args: parseHostArgs(argv) };

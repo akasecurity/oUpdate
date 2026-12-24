@@ -34,6 +34,8 @@ export interface LaunchdDeps {
   dir?: string;
   /** Whether a path is a regular file (default: statSync, following symlinks). */
   isFile?: (path: string) => boolean;
+  /** The text of the config file (default: readFileSync); a test seam, and how `--schedule` hands over the config it has already read. */
+  readFile?: (path: string) => string;
 }
 
 const realExecutable = (p: string) => {
@@ -75,12 +77,12 @@ const VALUE_FLAGS = new Set(["--label", "--user", "--at", "--config", "--bun", "
 const USAGE = "usage: oupdate host --launchd-plist --label LABEL --user USER --at HH:MM [--config FILE] [--bun PATH] [--app DIR] [--home DIR] [--stdout FILE] [--path DIR]...";
 
 /** What the plist takes from the config: the stdout default beside its logFile, and the dirs of its absolute brew and npm. */
-function fromConfig(config: string): { stdout?: string; dirs: string[] } {
+function fromConfig(config: string, read: (path: string) => string): { stdout?: string; dirs: string[] } {
   // Read even with --stdout given: the job's PATH needs the brew and npm dirs.
   const why = "--launchd-plist reads it for the brew and npm dirs on the job's PATH and the --stdout default; to skip it, leave out --config and give those dirs with --path DIR (the job then reads the default config)";
   let text: string;
   try {
-    text = readFileSync(config, "utf8");
+    text = read(config);
   } catch {
     throw new Error(`cannot read config ${config}: ${why}`);
   }
@@ -184,7 +186,7 @@ export function parseLaunchdArgs(argv: string[], deps: LaunchdDeps = {}): Launch
     home = me.homedir;
   }
   abs("--home", home);
-  const fromCfg = config ? fromConfig(config) : { dirs: [] };
+  const fromCfg = config ? fromConfig(config, deps.readFile ?? ((p) => readFileSync(p, "utf8"))) : { dirs: [] };
   for (const d of extra) {
     abs("--path", d);
     if (d.includes(":")) throw new Error(`--path ${d}: a dir with ":" cannot go on PATH`);
@@ -200,12 +202,14 @@ export function parseLaunchdArgs(argv: string[], deps: LaunchdDeps = {}): Launch
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
 const str = (s: string) => `<string>${esc(s)}</string>`;
 
-/** The LaunchDaemon plist. No KeepAlive and no AbandonProcessGroup: the idle waiter detaches itself. */
-export function launchdPlist(a: LaunchdArgs): string {
+/** The LaunchDaemon plist (with a marker comment after the XML declaration when o.marker is given). No KeepAlive and no AbandonProcessGroup: the idle waiter detaches itself. */
+export function launchdPlist(a: LaunchdArgs, o: { marker?: string } = {}): string {
   const argv = [a.bun, join(a.app, "src", "cli.ts"), "host", "--apply", ...(a.config ? ["--config", a.config] : [])];
   const path = [...new Set([dirname(a.bun), ...a.path, ...SYSTEM_PATH])].join(":");
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
+    // A comment cannot stand before the XML declaration, so the marker of `--schedule` sits right after it.
+    ...(o.marker ? [`<!-- ${o.marker.replace(/--/g, "- -")} -->`] : []),
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
     '<plist version="1.0">',
     "<dict>",
