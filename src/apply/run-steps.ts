@@ -26,9 +26,10 @@ import { npmRegistry } from "../adapters/ecosystem/npm.ts";
 import { ownerDir, queueOwners } from "./owner-waiter.ts";
 import { findCheck, loadPending, ownerPendingOf, pendingText, savePending } from "./release-checks.ts";
 import { handoffResult } from "./waiter.ts";
-import { assembleBrew } from "./run-brew.ts";
+import { assembleBrew, gkEnv } from "./run-brew.ts";
 import { PhaseTimeout, last, uniq, type ApplyResult, type RunCtx } from "./run-ctx.ts";
 import { leavesTailscaleAlone } from "./tailscale-root-copy.ts";
+import { gkPending, gkState } from "./gatekeeper.ts";
 
 /** The failed token of a compose failed-check state that could not be read or written; a service token is compose:<name>. */
 const STATE_TOKEN = "compose-state";
@@ -257,6 +258,17 @@ export async function claudeCodeStep(rt: RunCtx): Promise<string | undefined> {
         ccPart = "claude-code: not run (oupdate is stopping)";
       } else {
         await step("npm", "claude code", async () => {
+          const version = async () => {
+            try {
+              const v = await x([ccBin, "--version"]);
+              // A failed --version is "unknown" even when it printed something (the bash took its first field).
+              if (v.rc === 0) return v.out.trim().split(/\s+/)[0] || "unknown";
+            } catch (e) {
+              if (!(e instanceof PhaseTimeout)) throw e;
+            }
+            return "unknown";
+          };
+          const before = cfg.postUpgradeCheck?.["claude-code"] ? await version() : undefined;
           let rc: number | "timeout";
           try {
             const u = await x([ccBin, "update"], { ...LOG_ONLY });
@@ -269,13 +281,8 @@ export async function claudeCodeStep(rt: RunCtx): Promise<string | undefined> {
           // Read after the attempt: on success what now runs, on failure what it is stuck on.
           let ver = "unknown";
           if (!stopping()) {
-            try {
-              const v = await x([ccBin, "--version"]);
-              // A failed --version is "unknown" even when it printed something (the bash took its first field).
-              if (v.rc === 0) ver = v.out.trim().split(/\s+/)[0] || "unknown";
-            } catch (e) {
-              if (!(e instanceof PhaseTimeout)) throw e;
-            }
+            ver = await version();
+            rt.claudeChanged = before !== undefined && ver !== before;
           }
           if (rc === 0 && ver !== "unknown") rt.claudeVersion = ver;
           ccPart = rc === 0 ? `claude-code: ${ver}` : `claude-code: FAILED (${rc === "timeout" ? "timeout" : `rc=${rc}`}, on ${ver})`;
@@ -436,6 +443,21 @@ async function piPinStep(rt: RunCtx): Promise<PluginLaneResult | undefined> {
   return out ?? { ...empty, rows: ["not completed"] };
 }
 
+/** A post-upgrade check only asks whether the program answers, so it gets a short limit of its own, not the run's. */
+const POST_CHECK_MS = 60_000;
+
+/**
+ * Why an upgraded cask's check must not start, or undefined. The program named may be a wrapper script that starts the marked binary, so the whole cask folder is looked at.
+ */
+async function caskHeld(rt: RunCtx, name: string): Promise<string | undefined> {
+  const cask = rt.b.casksUp.find((u) => u === name || u.split("/").at(-1) === name)?.split("/").at(-1);
+  if (!cask) return undefined;
+  const env = await gkEnv(rt.cfg, rt.x);
+  const pending = env && (await gkPending(env, `${env.caskroom}/${cask}`));
+  if (!pending) return `the first-start marks of cask ${cask} could not be read`;
+  return pending.length ? `${pending[0]} still carries the first-start mark` : undefined;
+}
+
 /**
  * Each package upgraded this run that has a configured argv is run once; a failure is logged,
  * notified and counted (check:<name> in the brew line's FAILED list, so rc 1), never an abort.
@@ -444,7 +466,7 @@ export async function postUpgradeChecks(rt: RunCtx, npmRun: NpmRun): Promise<voi
   const { opts, dryRun, host, log, b, x, notify, step, cfg } = rt;
   if (cfg.postUpgradeCheck && !dryRun) {
     const checks = Object.entries(cfg.postUpgradeCheck);
-    const ups = [...b.upgraded, ...npmRun.upgraded];
+    const ups = [...b.upgraded, ...b.casksUp, ...npmRun.upgraded, ...(rt.claudeChanged ? ["claude-code"] : [])];
     const todo = checks.filter(([name]) => ups.some((u) => u === name || u.split("/").at(-1) === name));
     if (todo.length) {
       log.push("", "--- post-upgrade checks ---");
@@ -456,8 +478,15 @@ export async function postUpgradeChecks(rt: RunCtx, npmRun: NpmRun): Promise<voi
           }
           let why = "";
           try {
-            const c = await x(argv, { ...LOG_ONLY });
-            if (c.rc !== 0) why = `rc=${c.rc}`;
+            // Starting a program that still carries the first-start mark leaves macOS holding its path on a question nobody answers.
+            const program = argv[0]!;
+            const marked = program.startsWith("/") && (await gkState({ exec: x }, program)) === "pending";
+            const held = marked ? `${program} still carries the first-start mark` : await caskHeld(rt, name);
+            if (held) why = `not started: ${held}`;
+            else {
+              const c = await x(argv, { ...LOG_ONLY, timeoutMs: POST_CHECK_MS });
+              if (c.rc !== 0) why = `rc=${c.rc}`;
+            }
           } catch (e) {
             if (!(e instanceof PhaseTimeout)) throw e;
             why = "timeout";
