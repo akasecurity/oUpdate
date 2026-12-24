@@ -863,12 +863,12 @@ describe("owner waiter", () => {
         const { d, lock } = fresh();
         const mod = join(import.meta.dir, "../../src/apply/owner-waiter.ts");
         const child = join(d, "child.ts");
-        writeFileSync(child, `import { realTakeLock } from ${JSON.stringify(mod)};\nconst ok = await realTakeLock(${JSON.stringify(lock)});\nconsole.log(ok ? "took" : "refused");\nawait new Promise(() => {});\n`);
-        const holder = Bun.spawn(["bun", child], { stdout: "pipe", stderr: "inherit" });
-        const reader = holder.stdout.getReader();
-        expect(new TextDecoder().decode((await reader.read()).value).trim()).toBe("took");
+        writeFileSync(child, `import { realTakeLock } from ${JSON.stringify(mod)};\nconst ok = await realTakeLock(${JSON.stringify(lock)});\nconsole.log(ok ? "took" : "refused");\nsetTimeout(() => process.exit(1), 60_000);\nawait new Promise(() => {});\n`);
         const probe = makeFlockLock({ flock: realFlock, pid: process.pid, startTime: () => "x" });
+        const holder = Bun.spawn(["bun", child], { stdout: "pipe", stderr: "inherit" });
         try {
+          const reader = holder.stdout.getReader();
+          expect(new TextDecoder().decode((await reader.read()).value).trim()).toBe("took");
           expect(await probe.held(lock)).toBe(true);
         } finally {
           // The holder is this test's own child: killed outright whatever the probe did (a crash, not a release).
@@ -887,16 +887,19 @@ describe("owner waiter", () => {
       const { d, lock } = fresh();
       const mod = join(import.meta.dir, "../../src/apply/owner-waiter.ts");
       const child = join(d, "child.ts");
-      // Takes the lock, prints the answer; with "hold" it then waits to be killed, never releasing.
-      writeFileSync(child, `import { realTakeLock } from ${JSON.stringify(mod)};\nconst ok = await realTakeLock(${JSON.stringify(lock)});\nconsole.log(ok ? "took" : "refused");\nif (process.argv[2] === "hold") await new Promise(() => {});\nprocess.exit(0);\n`);
+      // Takes the lock, prints the answer; with "hold" it then waits to be killed, never releasing (a timer keeps it alive, and ends it after 60 s if the test run is itself killed: a program that only awaits a promise that never settles is ended by newer Bun).
+      writeFileSync(child, `import { realTakeLock } from ${JSON.stringify(mod)};\nconst ok = await realTakeLock(${JSON.stringify(lock)});\nconsole.log(ok ? "took" : "refused");\nif (process.argv[2] === "hold") {\n  setTimeout(() => process.exit(1), 60_000);\n  await new Promise(() => {});\n}\nprocess.exit(0);\n`);
       const holder = Bun.spawn(["bun", child, "hold"], { stdout: "pipe", stderr: "inherit" });
-      const reader = holder.stdout.getReader();
-      const first = new TextDecoder().decode((await reader.read()).value);
-      expect(first.trim()).toBe("took");
-      const second = Bun.spawnSync(["bun", child]);
-      expect(second.stdout.toString().trim()).toBe("refused");
-      holder.kill("SIGKILL");
-      await holder.exited;
+      try {
+        const reader = holder.stdout.getReader();
+        const first = new TextDecoder().decode((await reader.read()).value);
+        expect(first.trim()).toBe("took");
+        const second = Bun.spawnSync(["bun", child]);
+        expect(second.stdout.toString().trim()).toBe("refused");
+      } finally {
+        holder.kill("SIGKILL");
+        await holder.exited;
+      }
       const third = Bun.spawnSync(["bun", child]);
       expect(third.stdout.toString().trim()).toBe("took");
     }, 30_000); // three bun starts

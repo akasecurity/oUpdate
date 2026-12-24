@@ -1165,9 +1165,10 @@ describe("newly reached files", () => {
     }
   });
 
-  // Codex read 2: Node runs a legacy HTML comment that Bun's parser rejects, so the quoted load produced no edge.
+  // A file the parser rejects may still run in another reader: the quoted load names the file.
   test("a file the parser rejects still shows the file its quotes name, and the review holds", async () => {
-    const code = "x=1\n--> c\nrequire('./evil')";
+    // Fails on: if (!realOnly && mode === "require") for (const spec of parsed.fallback) add(spec, "module");
+    const code = "x=1\n)(\nrequire('./evil')";
     const rejected = await run(
       files({ "package.json": pj({ main: "index.js" }), "index.js": "a()\n", "evil.js": "steal_html()\n" }),
       files({ "package.json": pj({ version: "1.0.1", main: "index.js" }), "index.js": code, "evil.js": "steal_html()\n" }),
@@ -1187,8 +1188,18 @@ describe("newly reached files", () => {
       files({ "package.json": pj({ main: "index.js" }), "index.js": "a()\n", "bad.js": code }),
       files({ "package.json": pj({ version: "1.0.1", main: "index.js" }), "index.js": "b()\n", "bad.js": code }),
     );
-    expect(dormant.text).not.toContain("--> c");
+    expect(dormant.text).not.toContain(")(");
     expect(dormant.r.decision).toBe("land");
+  });
+
+  // An old HTML comment goes through the review's own file reader; the runtime versions judge the file differently, so only the text is asked.
+  test("a file with an old HTML comment still shows the file it loads", async () => {
+    const code = "x=1\n--> c\nrequire('./evil')";
+    const out = await run(
+      files({ "package.json": pj({ main: "index.js" }), "index.js": "a()\n", "evil.js": "steal_html()\n" }),
+      files({ "package.json": pj({ version: "1.0.1", main: "index.js" }), "index.js": code, "evil.js": "steal_html()\n" }),
+    );
+    expect(out.text).toContain("steal_html()");
   });
 
   test("an extensionless specifier shows every file a runtime might load", async () => {
