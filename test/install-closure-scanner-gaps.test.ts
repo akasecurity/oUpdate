@@ -506,8 +506,8 @@ for (const [name] of SHAPES) {
     test(`${name} at 524,288 takes at most ${RATIO_BOUND} times 262,144`, () => {
       // Up to SETTLE_ATTEMPTS fresh probes: red only when every one misses a bound (see settle in the probe); the row that is red reports the last run.
       const within = (r: Record<string, Pair>, what: "key" | "stat") => r.large![what] <= Math.max(RATIO_BOUND * r.small![what], 60) && r.large![what] < CEILING;
-      // 5 MB (one run) takes at most 14 times 524,288 (linear is about 10), under its own ceiling
-      const mb5Within = (r: Record<string, Pair>, what: "key" | "stat") => !r.mb5 || (r.mb5[what] <= 14 * r.large![what] && r.mb5[what] < MB5_CEILING);
+      // 5 MB (one run) takes at most 20 times 524,288 (linear is about 10, a search that gives up about 90, square growth 100), under its own ceiling
+      const mb5Within = (r: Record<string, Pair>, what: "key" | "stat") => !r.mb5 || (r.mb5[what] <= 20 * r.large![what] && r.mb5[what] < MB5_CEILING);
       const { last } = settle(() => probe(name), (r) => (["key", "stat"] as const).every((w) => within(r, w) && mb5Within(r, w)));
       const { large, mb5 } = last;
       for (const what of ["key", "stat"] as const) {
