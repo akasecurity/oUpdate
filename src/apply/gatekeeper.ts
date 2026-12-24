@@ -109,7 +109,7 @@ export function verDir(env: GkEnv, cask: string): string | undefined {
 }
 
 /** approved | none | pending, for one file's quarantine flags (0x40 is the user-approved bit); unreadable when xattr failed for any reason but the flag being absent. */
-export async function gkState(env: GkEnv, file: string): Promise<"approved" | "none" | "pending" | "unreadable"> {
+export async function gkState(env: Pick<GkEnv, "exec">, file: string): Promise<"approved" | "none" | "pending" | "unreadable"> {
   const r = await env.exec(["xattr", "-p", Q, file]);
   if (r.rc !== 0) return r.rc === 1 && /No such xattr/.test(r.err) ? "none" : "unreadable";
   const flags = r.out.trim().split(";")[0] ?? "";
@@ -170,7 +170,7 @@ export function gkLinked(env: GkEnv, ver: string): string[] {
 }
 
 /** Quarantined, unapproved Mach-O files in the version dir, outside any .app bundle; undefined when the listing or a file's flags could not be read (never an empty list). */
-export async function gkPending(env: GkEnv, ver: string): Promise<string[] | undefined> {
+export async function gkPending(env: Pick<GkEnv, "exec">, ver: string): Promise<string[] | undefined> {
   const f = await env.exec(["find", ver, "-name", "*.app", "-prune", "-o", "-type", "f", "-xattrname", Q, "-print0"]);
   // BSD find exits 1 when a subdirectory is unreadable, though it printed the other matches: a tree not fully read is not verified, so any non-zero exit is unreadable.
   if (f.rc !== 0) return undefined;

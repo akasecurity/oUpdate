@@ -404,6 +404,8 @@ export interface RunCtx {
   fresh: FreshCollector;
   /** The native Claude Code version after a successful update this run (claudeCodeStep); unset when it was not run, failed, or could not be read. */
   claudeVersion?: string;
+  /** The native update changed what `claude --version` says, a version that stopped answering included; read only when a "claude-code" post-upgrade check is configured. */
+  claudeChanged?: boolean;
   tb: NonNullable<ApplyOptions["typeB"]>;
   log: string[];
   stamp: string;

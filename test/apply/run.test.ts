@@ -88,6 +88,74 @@ describe("post-upgrade check (issue 2)", () => {
     const r = await run({ npmOutdated: JSON.stringify({ pkgx: { current: "1.0.0", wanted: "1.1.0", latest: "1.1.0" } }) }, { cfg: { postUpgradeCheck: { pkgx: ["pkgx", "--version"] } } });
     expect(r.calls).toContain("pkgx --version");
   });
+  /** The scan of the upgraded cask's folder for files still carrying the mark; empty: none. */
+  const SCAN = "find /brew/Caskroom/tfapp -name *.app -prune -o -type f -xattrname com.apple.quarantine -print0";
+  const CASK: HostScript = { ...BREW, caskTaps: { tfapp: "homebrew/cask" }, lsof: [LSOF_NONE], answers: { [SCAN]: { rc: 0, out: "" } } };
+  const TFAPP = { tfapp: ["/opt/x/bin/tfapp", "--version"] };
+  const MARK = "xattr -p com.apple.quarantine /opt/x/bin/tfapp";
+  /** As macOS answers for a file without the mark. */
+  const NO_MARK = { rc: 1, out: "", err: "xattr: No such xattr: com.apple.quarantine" };
+  test("an upgraded cask is checked too", async () => {
+    const r = await run({ ...CASK, answers: { ...CASK.answers, [MARK]: NO_MARK } }, { cfg: { postUpgradeCheck: TFAPP } });
+    expect(r.calls).toContain("/opt/x/bin/tfapp --version");
+    expect(r.log).toContain("post-upgrade check: tfapp ok");
+  });
+  test("a check has its own limit of 60 s, not the run's", async () => {
+    const r = await run(BREW, { cfg: { postUpgradeCheck: CHECK } });
+    expect(r.callOpts.find((c) => c.line === "good-a --version")?.opts).toMatchObject({ timeoutMs: 60_000 });
+  });
+  test("a program still carrying the first-start mark is not started, and counts as failed", async () => {
+    const r = await run({ ...CASK, answers: { ...CASK.answers, [MARK]: { rc: 0, out: "0181;6b2d4a11;Homebrew Cask;X\n" } } }, { cfg: { postUpgradeCheck: TFAPP } });
+    expect(r.calls).not.toContain("/opt/x/bin/tfapp --version");
+    expect(r.log).toContain("post-upgrade check: tfapp FAILED (not started: /opt/x/bin/tfapp still carries the first-start mark): /opt/x/bin/tfapp --version");
+    expect(r.brew).toContain("check:tfapp");
+    expect(r.rc).toBe(1);
+  });
+  test("an approved mark does not stop the check", async () => {
+    const r = await run({ ...CASK, answers: { ...CASK.answers, [MARK]: { rc: 0, out: "01c1;6b2d4a11;Homebrew Cask;X\n" } } }, { cfg: { postUpgradeCheck: TFAPP } });
+    expect(r.calls).toContain("/opt/x/bin/tfapp --version");
+  });
+  const BIN = "/brew/Caskroom/tfapp/1.6/tfapp-bin";
+  test("a wrapper's marked binary stops the check although the wrapper itself has no mark", async () => {
+    const r = await run({ ...CASK, answers: { [MARK]: NO_MARK, [SCAN]: { rc: 0, out: `${BIN}\0` }, [`xattr -p com.apple.quarantine ${BIN}`]: { rc: 0, out: "0181;6b2d4a11;Homebrew Cask;X\n" }, [`file -b ${BIN}`]: { rc: 0, out: "Mach-O 64-bit executable arm64\n" } } }, { cfg: { postUpgradeCheck: TFAPP } });
+    expect(r.calls).not.toContain("/opt/x/bin/tfapp --version");
+    expect(r.log).toContain(`post-upgrade check: tfapp FAILED (not started: ${BIN} still carries the first-start mark): /opt/x/bin/tfapp --version`);
+  });
+  test("a cask whose folder cannot be scanned is not started", async () => {
+    const r = await run({ ...CASK, answers: { [MARK]: NO_MARK, [SCAN]: { rc: 1, out: "" } } }, { cfg: { postUpgradeCheck: TFAPP } });
+    expect(r.calls).not.toContain("/opt/x/bin/tfapp --version");
+    expect(r.log).toContain("post-upgrade check: tfapp FAILED (not started: the first-start marks of cask tfapp could not be read): /opt/x/bin/tfapp --version");
+  });
+  const CC = "/opt/x/bin/claude";
+  const CC_CHECK = [CC, "doctor"];
+  /** `claude --version` answers `before` until `claude update` has run, then `after` (null: it no longer answers). */
+  const native = (before: string, after: string | null) => {
+    let updated = false;
+    return run({ executables: [CC], answers: { [`xattr -p com.apple.quarantine ${CC}`]: NO_MARK, [CC_CHECK.join(" ")]: { rc: 0, out: "" } } }, {
+      cfg: { claudeCode: CC, postUpgradeCheck: { "claude-code": CC_CHECK } },
+      wrapExec: (inner) => async (argv, opts) => {
+        const res = await inner(argv, opts);
+        const line = argv.join(" ");
+        if (line === `${CC} update`) updated = true;
+        if (line !== `${CC} --version`) return res;
+        const v = updated ? after : before;
+        return v === null ? { ...res, rc: 1, out: "" } : { ...res, rc: 0, out: `${v} (Claude Code)\n` };
+      },
+    });
+  };
+  test("a native Claude Code update that changed the version is checked", async () => {
+    const r = await native("2.1.0", "2.2.0");
+    expect(r.calls).toContain(`${CC} doctor`);
+    expect(r.log).toContain("post-upgrade check: claude-code ok");
+  });
+  test("a native update that left the version as it was is not checked", async () => {
+    const r = await native("2.1.0", "2.1.0");
+    expect(r.calls).not.toContain(`${CC} doctor`);
+  });
+  test("a native Claude Code that stops answering after the update is checked", async () => {
+    const r = await native("2.1.0", null);
+    expect(r.calls).toContain(`${CC} doctor`);
+  });
 });
 
 describe("tap approval in the brew phase (port 03)", () => {
