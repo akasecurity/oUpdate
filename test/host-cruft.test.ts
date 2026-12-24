@@ -197,6 +197,14 @@ describe("cruft count", () => {
     expect(await wrappersOf(plist("/usr/bin/python3", "/h/scripts/own.py"), files)).toEqual([`${A}/t.plist runs /h/scripts/own.py`]); // no owner line
     expect(await wrappersOf(plist("/opt/bin.bin", "--x"), files)).toEqual([]);
   });
+  test("the update job's own form (/bin/sh handing over to bun by exec) is counted whether its bun and app are there or gone", async () => {
+    // Fails on: launchScript's `abs(argv[1])` for an interpreter (cruft.ts): "-c" is no script path, so the shell form is complex and still counted; a form read as shape (b) with a script named by $0 would skip a job whose bun or app is gone.
+    // The short plist stands for the argv of the job alone. The job's real plist carries UserName (it is a system daemon), which the cruft reader counts as a "complex plist" before it reads the argv; this row is about the argv form, as a plist without that key carries it.
+    const own = plist("/bin/sh", "-c", 'exec "$0" "$@"', "/opt/homebrew/bin/bun", "/srv/app/src/cli.ts", "host", "--apply");
+    const want = [`${A}/t.plist complex argv: /bin/sh -c exec "$0" "$@" /opt/homebrew/bin/bun`];
+    expect(await wrappersOf(own)).toEqual(want);
+    expect(await wrappersOf(own, { "/opt/homebrew/bin/bun": "#!/bin/sh\n", "/srv/app/src/cli.ts": "x\n" })).toEqual(want);
+  });
   test("an interpreter or env outside the standard directories, or with a malformed version, is complex", async () => {
     const files = { "/h/scripts/own.sh": owned };
     for (const argv of [["/tmp/bash", "/h/scripts/own.sh"], ["/opt/x/bash", "/h/scripts/own.sh"], ["/tmp/env", "bash", "/h/scripts/own.sh"], ["/usr/local/bin/env", "/bin/bash", "/h/scripts/own.sh"]]) {

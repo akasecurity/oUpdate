@@ -353,6 +353,53 @@ describe("scheduleMain: other jobs in the folder", () => {
     q.jobs.set("org.example.oupdate", { path: TARGET });
     expect(await run(q, { remove: true })).toBe(1);
   });
+  test("a plist of the job's older form (bun started directly) differs: said with its diff, the new one is printed and not 'already in place'", async () => {
+    // Fails on: the note for an installed plist that this command wrote and that differs (schedule.ts): the old form was taken for the current one or went unsaid.
+    const first = rig();
+    await run(first);
+    const wanted = first.files.get(`${scheduleDir}/schedule.plist`)!;
+    const old = wanted.replace(/    <string>\/bin\/sh<\/string>\n    <string>-c<\/string>\n    <string>[^\n]*<\/string>\n/, "");
+    expect(old).not.toBe(wanted);
+    const r = rig();
+    r.files.set(TARGET, old);
+    r.jobs.set("org.example.oupdate", { path: TARGET });
+    expect(await run(r)).toBe(0);
+    const text = r.out.join("\n");
+    expect(text).toContain("differs from the plist this config describes");
+    expect(text).toContain("+     <string>/bin/sh</string>");
+    expect(text).not.toContain("already in place");
+    expect(r.files.get(`${scheduleDir}/schedule.plist`)).toBe(wanted);
+  });
+  test("a plist that differs only in its time (05:10 installed, 10:05 wanted) names both times and never prints an empty diff", async () => {
+    // Fails on: the `timeDiffers` part of the note and the `diff.length` guard (schedule.ts): lineDiff compares lines as a set, so the swapped hour and minute give no line, and the note said nothing about what differs.
+    const other = rig({ schedule: { at: "05:10", label: "org.example.oupdate" } });
+    await run(other);
+    const installed = other.files.get(`${scheduleDir}/schedule.plist`)!;
+    const r = rig({ schedule: { at: "10:05", label: "org.example.oupdate" } });
+    r.files.set(TARGET, installed);
+    r.jobs.set("org.example.oupdate", { path: TARGET });
+    expect(await run(r)).toBe(0);
+    expect(lineDiff(installed, r.files.get(`${scheduleDir}/schedule.plist`)!), "the premise: the two plists differ and the line diff is empty").toEqual([]);
+    const note = r.out.find((l) => l.includes("differs from the plist this config describes"))!;
+    expect(note).toContain("it runs at 05:10, the config says 10:05");
+    expect(note).not.toContain("diff (");
+    expect(note).not.toContain("script below");
+  });
+  test("a refused run says only that the plist differs, and does not promise a script", async () => {
+    // Fails on: the words "the script below installs the new one" in the note (schedule.ts): the same run is refused and prints no script.
+    const first = rig();
+    await run(first);
+    const wanted = first.files.get(`${scheduleDir}/schedule.plist`)!;
+    const old = wanted.replace(/    <string>\/bin\/sh<\/string>\n    <string>-c<\/string>\n    <string>[^\n]*<\/string>\n/, "");
+    const r = rig({ at: [3, 28] });
+    r.files.set(TARGET, old);
+    r.jobs.set("org.example.oupdate", { path: TARGET });
+    expect(await run(r)).toBe(1);
+    const text = r.out.join("\n");
+    expect(text).toContain("differs from the plist this config describes");
+    expect(text).toContain("diff (- installed, + new):");
+    expect(text).not.toContain("script below");
+  });
   test("a time that cannot be read from the installed plist is a note", async () => {
     // Fails on: the note.
     const r = rig();

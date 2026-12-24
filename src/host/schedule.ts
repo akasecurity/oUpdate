@@ -477,6 +477,16 @@ export async function scheduleMain(a: ScheduleArgs, deps: ScheduleDeps): Promise
       if (a.force) notes.push(`${msg}: --force replaces it (the old one is kept in ${root}/original/, and --remove puts it back); diff:\n${lineDiff(installed, plist).join("\n")}`);
       else refusals.push(`${msg}; diff (- installed, + new):\n${lineDiff(installed, plist).join("\n")}\n(--force replaces it)`);
     }
+    // A plist this command wrote that differs from the one the config describes (an older form of the job, another time): said, with what differs.
+    if (installed !== undefined && installed !== plist && installed.includes(SCHEDULE_MARKER)) {
+      const hhmm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+      // The diff compares lines as a set, so a time with its hour and minute swapped can leave it empty: the two times are named when they differ, and no empty diff is printed.
+      const timeDiffers = installedTimes.length !== 1 || installedTimes[0] !== newMin;
+      const diff = lineDiff(installed, plist);
+      notes.push(
+        `the installed ${target} differs from the plist this config describes${timeDiffers && installedTimes.length ? `: it runs at ${installedTimes.map(hhmm).join(", ")}, the config says ${hhmm(newMin)}` : ""}${diff.length ? `; diff (- installed, + new):\n${diff.join("\n")}` : ""}`,
+      );
+    }
     same = installed === plist && mine.kind === "loaded";
     if (same) {
       const d = await disabledLabels();

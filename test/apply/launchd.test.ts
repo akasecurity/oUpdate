@@ -167,7 +167,7 @@ describe("launchdPlist", () => {
     expect(p).toContain("<key>RunAtLoad</key>\n  <false/>");
     expect(p).toContain("<key>StartCalendarInterval</key>\n  <dict>\n    <key>Hour</key>\n    <integer>3</integer>\n    <key>Minute</key>\n    <integer>30</integer>\n  </dict>");
     expect(p).toContain(
-      "<key>ProgramArguments</key>\n  <array>\n    <string>/opt/bun/bin/bun</string>\n    <string>/srv/oupdate/src/cli.ts</string>\n    <string>host</string>\n    <string>--apply</string>\n  </array>",
+      "<key>ProgramArguments</key>\n  <array>\n    <string>/bin/sh</string>\n    <string>-c</string>\n    <string>exec &quot;$0&quot; &quot;$@&quot;</string>\n    <string>/opt/bun/bin/bun</string>\n    <string>/srv/oupdate/src/cli.ts</string>\n    <string>host</string>\n    <string>--apply</string>\n  </array>",
     );
     expect(p).toContain("<key>HOME</key>\n    <string>/var/svc</string>");
     expect(p).toContain("<key>PATH</key>\n    <string>/opt/bun/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>");
@@ -214,7 +214,7 @@ describe.if(process.platform === "darwin")("plutil", () => {
       GroupName: "staff",
       RunAtLoad: false,
       StartCalendarInterval: { Hour: 3, Minute: 30 },
-      ProgramArguments: ["/opt/bun/bin/bun", "/srv/oupdate/src/cli.ts", "host", "--apply", "--config", "/etc/oupdate/config.json"],
+      ProgramArguments: ["/bin/sh", "-c", 'exec "$0" "$@"', "/opt/bun/bin/bun", "/srv/oupdate/src/cli.ts", "host", "--apply", "--config", "/etc/oupdate/config.json"],
       EnvironmentVariables: { HOME: "/var/svc", PATH: "/opt/bun/bin:/usr/bin:/bin:/usr/sbin:/sbin" },
       StandardOutPath: "/var/log/oupdate/launchd-oupdate.log",
       StandardErrorPath: "/var/log/oupdate/launchd-oupdate.log",
@@ -224,7 +224,59 @@ describe.if(process.platform === "darwin")("plutil", () => {
     const r = lint(launchdPlist({ ...args, user: `a&b<c>"d'e`, app: "/srv/a&b" }));
     expect(r.rc).toBe(0);
     expect(r.json.UserName).toBe(`a&b<c>"d'e`);
-    expect(r.json.ProgramArguments[1]).toBe("/srv/a&b/src/cli.ts");
+    expect(r.json.ProgramArguments[4]).toBe("/srv/a&b/src/cli.ts");
+  });
+});
+
+/** The ProgramArguments of a plist, read back from its text (XML entities undone). */
+const argvOf = (plist: string): string[] => {
+  const block = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(plist)![1]!;
+  const un = (s: string) => s.replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  return [...block.matchAll(/<string>([\s\S]*?)<\/string>/g)].map((m) => un(m[1]!));
+};
+
+describe("the job starts /bin/sh, which hands over to bun by exec", () => {
+  test("the exact argv, with and without --config", () => {
+    // Fails on: const argv = [SH, "-c", EXEC_SH, a.bun, ...] in launchdPlist (launchd.ts): the job started bun itself, and launchd refused it once after a bun upgrade.
+    expect(argvOf(launchdPlist(args))).toEqual(["/bin/sh", "-c", 'exec "$0" "$@"', "/opt/bun/bin/bun", "/srv/oupdate/src/cli.ts", "host", "--apply"]);
+    expect(argvOf(launchdPlist({ ...args, config: "/etc/oupdate/config.json" }))).toEqual(["/bin/sh", "-c", 'exec "$0" "$@"', "/opt/bun/bin/bun", "/srv/oupdate/src/cli.ts", "host", "--apply", "--config", "/etc/oupdate/config.json"]);
+  });
+  const fake = join(root, "fakebun");
+  writeFileSync(fake, '#!/bin/sh\ni=0; for a in "$@"; do printf "arg%s=<%s>\\n" "$i" "$a"; i=$((i+1)); done\nprintf "pid=%s\\n" "$$"\n');
+  chmodSync(fake, 0o755);
+  const weird = `${root}/a b$HOME"q'\`id\`;x`;
+  test("values with a space, a dollar sign, a quote and a backtick reach the program unchanged, in their own arguments", async () => {
+    const [prog, ...rest] = argvOf(launchdPlist({ ...args, bun: fake, app: weird, config: `${root}/c d$x.json` }));
+    const p = Bun.spawn([prog!, ...rest], { stdout: "pipe" });
+    const out = await new Response(p.stdout).text();
+    // Fails on: the shell text EXEC_SH (launchd.ts): an unquoted $0 or $@ splits at the space and expands the dollar sign.
+    expect(out.split("\n").filter((l) => l.startsWith("arg"))).toEqual([
+      `arg0=<${weird}/src/cli.ts>`,
+      "arg1=<host>",
+      "arg2=<--apply>",
+      "arg3=<--config>",
+      `arg4=<${root}/c d$x.json>`,
+    ]);
+    // Fails on: the shell text EXEC_SH ending in '"$0" "$@"; exit $?' in place of the exec (launchd.ts): the shell stays the parent and bun runs under another pid. (A bare '"$0" "$@"' as the last command is handed over by sh itself on macOS, so taking out the word exec alone does not turn this red.)
+    expect(out).toContain(`pid=${p.pid}\n`);
+  });
+  test("SIGTERM reaches the program", async () => {
+    writeFileSync(fake, '#!/bin/sh\ntrap \'exit 7\' TERM\necho ready\nwhile :; do sleep 0.1; done\n');
+    const [prog, ...rest] = argvOf(launchdPlist({ ...args, bun: fake }));
+    const p = Bun.spawn([prog!, ...rest], { stdout: "pipe" });
+    const reader = p.stdout.getReader();
+    let seen = "";
+    // A program that never starts ends the stream: the loop stops on done and the test fails on the missing line, it does not wait for ever.
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      seen += new TextDecoder().decode(value);
+      if (seen.includes("ready")) break;
+    }
+    expect(seen).toContain("ready");
+    p.kill("SIGTERM");
+    // Fails on: the shell text EXEC_SH ending in '"$0" "$@"; exit $?' in place of the exec (launchd.ts): the shell stays the parent, takes the signal, and the program's exit 7 is not the process's own.
+    expect(await p.exited).toBe(7);
   });
 });
 

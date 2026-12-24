@@ -105,7 +105,7 @@ function fromConfig(config: string, read: (path: string) => string): { stdout?: 
 
 /**
  * Refuses a bun inside a Homebrew Cellar keg: the first run that upgrades bun ends with brew
- * cleanup, which deletes that keg, and launchd then cannot exec the job.
+ * cleanup, which deletes that keg, and the shell the job starts then does not find bun (exit 127, the text in the job's log file).
  */
 function stableBun(bun: string, given: boolean): string {
   const i = bun.indexOf("/Cellar/");
@@ -202,9 +202,15 @@ export function parseLaunchdArgs(argv: string[], deps: LaunchdDeps = {}): Launch
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
 const str = (s: string) => `<string>${esc(s)}</string>`;
 
+/** The program the job starts and the shell text it runs: "$0" is bun, "$@" the rest. */
+export const SH = "/bin/sh";
+export const EXEC_SH = 'exec "$0" "$@"';
+
 /** The LaunchDaemon plist (with a marker comment after the XML declaration when o.marker is given). No KeepAlive and no AbandonProcessGroup: the idle waiter detaches itself. */
 export function launchdPlist(a: LaunchdArgs, o: { marker?: string } = {}): string {
-  const argv = [a.bun, join(a.app, "src", "cli.ts"), "host", "--apply", ...(a.config ? ["--config", a.config] : [])];
+  // launchd ties a job to the program it starts and refuses the next start once after that program changes (a bun upgrade). The job starts /bin/sh, which hands over to bun at once
+  // by exec (same pid, signals reach bun), so the program launchd remembers is one an upgrade does not change. Every path is its own argument: none is put into the shell text.
+  const argv = [SH, "-c", EXEC_SH, a.bun, join(a.app, "src", "cli.ts"), "host", "--apply", ...(a.config ? ["--config", a.config] : [])];
   const path = [...new Set([dirname(a.bun), ...a.path, ...SYSTEM_PATH])].join(":");
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
