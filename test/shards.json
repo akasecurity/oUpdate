@@ -266,6 +266,7 @@
   "test/host-cli.test.ts",
   "test/host-lock-inventory.test.ts",
   "test/host-cruft.test.ts",
+  "test/host-schedule.test.ts",
   "test/host.test.ts",
   "test/http-idle.test.ts",
   "test/image-layers.test.ts",
