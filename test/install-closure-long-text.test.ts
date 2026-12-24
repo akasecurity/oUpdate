@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { LONG_TEXT_MAX } from "../src/install-closure.ts";
+import { LONG_TEXT_MAX, installView } from "../src/install-closure.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
 
 // An install text over the limit holds; a file no install runs does not.
@@ -26,6 +26,13 @@ describe("an install text over the limit holds, unchanged between the releases",
   ])("%s", (_n, hook, path, text) => {
     expect(npm(hook, text, path)).toContain(reason(path));
     expect(npm(hook, text.replace("x", ""), path)).toEqual([]);
+  });
+  // two commands of shapes on which a search can give up
+  test.each([
+    ["first", `echo x | doas -${"A".repeat(LONG_TEXT_MAX)}u root sh`],
+    ["second", `echo "$x" | ${"../".repeat(LONG_TEXT_MAX / 3 + 1)}bin/sh`],
+  ])("the %s long command", (_n, hook) => {
+    expect(npm(hook, "1;\n")).toContain(reason("an install command", hook.length));
   });
   test("an install command itself", () => {
     const hook = `echo ${"x".repeat(LONG_TEXT_MAX)}`;
@@ -120,6 +127,20 @@ test("a long declaration file run after a cd is judged", () => {
 
 test("a long text with a program header that a shell is given is judged", () => {
   expect(npm("sh bin/tool", long("\x7fELF\x02\x01\x01", "\n"), "bin/tool")).toContain(reason("an install command"));
+});
+
+// A view that threw part way leaves nothing behind for the next one.
+test("a declaration file is judged in the review after one that threw", () => {
+  const release = (v: string, types: string) => files({ "package.json": JSON.stringify({ name: "p", version: v, scripts: { postinstall: "node types/index.d.ts && node boom.js" } }), "types/index.d.ts": types, "boom.js": "1;\n" });
+  const broken = release("1.0.0", long());
+  const get = broken.get.bind(broken);
+  broken.get = (k) => {
+    if (k === "boom.js") throw new Error("unreadable");
+    return get(k);
+  };
+  expect(() => installView(broken)).toThrow("unreadable");
+  const holds = prepass("npm", release("1.0.0", long()), release("1.0.1", "1;\n")).hard.map((s) => s.detail);
+  expect(holds.filter((d) => d === reason("types/index.d.ts"))).toHaveLength(1);
 });
 
 describe("a new python line over the limit holds", () => {

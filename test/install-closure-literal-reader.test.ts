@@ -68,3 +68,13 @@ test.each([
   const holds = prepass("npm", release("1.0.0", "module.exports = 1;\n"), release("1.0.1", "module.exports = 2;\n")).hard.map((s) => s.detail);
   expect(holds).toContain("file " + changed);
 });
+
+// The whole review, on a script far over the limit that its search gives up on: it is held when another file changes.
+test("a release with a very long install script is held when another of its files changes", () => {
+  const enc = (s: string) => new TextEncoder().encode(s);
+  const hook = `var y={[${T}con${'${""}'.repeat(960_000)}structor${T}]:1};\n`;
+  const release = (version: string, extra: string): FileMap =>
+    new Map(Object.entries({ "package.json": JSON.stringify({ name: "p", version, scripts: { postinstall: "node setup.js" } }), "setup.js": hook, "extra.js": extra }).map(([k, v]) => [k, enc(v)]));
+  const holds = prepass("npm", release("1.0.0", "module.exports = 1;\n"), release("1.0.1", "module.exports = 2;\n")).hard.filter((s) => s.kind === "install-script");
+  expect(holds.map((s) => s.detail)).toContain("file extra.js");
+});
