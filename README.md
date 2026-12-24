@@ -469,7 +469,7 @@ Gatekeeper one-offs, with no review and no upgrade:
 - `oupdate host --gatekeeper-approve CASK` releases a cask nobody ever approved, and its app bundle under the same gates but the one about an earlier version having been approved (it may also take Finder information off the bundle, as for a listed cask; there is no dry run for it). The same three gates apply: one Team ID, the pinned team, and notarization. A cask whose `bin` link is a brew command wrapper (`<version dir>/.homebrew-command-wrappers/x`) counts the signed binary the wrapper execs, taken only when the wrapper is the shebang (the first line, no blank or comment before it) plus one `[AGY_CLI_DISABLE_AUTO_UPDATE="true"] exec "<path in the version dir>" "$@"` line and the path is a regular file in the version dir; any other wrapper counts as unsigned, so the release stays refused.
 - `oupdate host --gatekeeper-revert CASK` puts back every quarantine value a release removed (for an app bundle, the one value of its last row, on the whole bundle).
 
-A HEAD install and a source-built Type B package (except for an `upstreamTaps` tap, which gets the surface review above) are held or reported, never skipped.
+A HEAD install and a source-built Type B package (except for an `upstreamTaps` tap, which gets the surface review above) are held or reported, never skipped. The diffs of a formula review, of an `upstreamTaps` surface review and of an app bundle are read with git 2.41 or newer (`--attr-source`); an older git holds the release and says so.
 
 The Gatekeeper one-offs exit 1 when nothing was released or restored. They log to `gatekeeper-<log file name>`, never the dated log.
 

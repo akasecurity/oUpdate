@@ -160,8 +160,8 @@ export interface ExtensionAdapter<I extends ExtItem, C = undefined> {
   reviewText(id: string, label: string, upgrade: string): { head: string; tail: string };
 }
 
-/** Tool or file text for a log line: one line (a C0 or C1 control, or a line or paragraph separator, is a space), not cut. */
-export const logText = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ");
+export { logText } from "../log-text.ts";
+import { logText } from "../log-text.ts";
 /** Free text for a summary part: one line, no "; " (the part separator), no parenthesis (the digest reads a FAILED (...) part by them; each is a bracket), at most 160 characters. */
 export const partText = (s: string) => logText(s).replace(/;/g, ",").replace(/\(/g, "[").replace(/\)/g, "]").replace(/\s+/g, " ").trim().slice(0, 160).replace(/[\ud800-\udbff]$/, "").trimEnd();
 /** A path or key from the config in a part: encoded as partText is, but never cut, so a step that names it ("move <path> away") stays whole. */

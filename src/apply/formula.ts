@@ -11,7 +11,8 @@ import type { Reviewer } from "../review.ts";
 import { chunkedReview, type Caps } from "./chunked.ts";
 import { astHolds, readDecision } from "./formula-ast.ts";
 import { artifactKind, brewLoads, formulaDeps, formulaUrls, isFormulaFile, linkTarget, loadsOtherFiles, namedTapFiles, otherTapFiles, rubyCode, supportFilesChanged, underRoot, urlOrigin, type RubyRun } from "./formula-gates.ts";
-import { gatherSurface, gitFailed, type Git, type Surface } from "./surface.ts";
+import { logText } from "./log-text.ts";
+import { DIFF_GLOBAL, DIFF_OPTS, gatherSurface, gitFailed, gitTooOld, PATHS_AS_GIVEN, type Git, type Surface } from "./surface.ts";
 import { tapIn } from "./taps.ts";
 
 /** The parts of `brew info --json=v2` (formulae[0]) the review reads. */
@@ -137,7 +138,8 @@ export async function formulaReview(env: FormulaEnv, r: Reviewer, a: FormulaRevi
       log.push(`${a.pkg}: the notice could not be sent`);
     }
   };
-  const gate = async (reason: string, unreadable = false): Promise<FormulaReviewResult> => {
+  const gate = async (said: string, unreadable = false): Promise<FormulaReviewResult> => {
+    const reason = logText(said);
     log.push(`${a.pkg}: ${reason} — FLAG`);
     await send(`⚠️ <b>${a.host} Type B FLAG — ${a.pkg} (formula)</b>\n${reason}\nUpgrade: ${upgrade}\nLog: ${a.logFile ?? "-"}`);
     return { rc: 1, calls: 0, log, reason, ...(unreadable ? { unreadable: true as const } : {}) };
@@ -145,9 +147,10 @@ export async function formulaReview(env: FormulaEnv, r: Reviewer, a: FormulaRevi
 
   const info = await env.brewInfo(`${a.tap}/${a.pkg}`);
   const rbPath = info?.ruby_source_path ?? "";
+  const rbShown = logText(rbPath);
   const ftext = a.tapDir && a.head && rbPath ? await env.readFile(`${a.tapDir}/${rbPath}`) : undefined;
   if (ftext === undefined) {
-    log.push(`${a.pkg}: cannot locate the tap's formula file in a git checkout (tap dir '${a.tapDir}', path '${rbPath}') — FLAG`);
+    log.push(`${a.pkg}: cannot locate the tap's formula file in a git checkout (tap dir '${a.tapDir}', path '${rbShown}') — FLAG`);
     await send(`⚠️ <b>${a.host} Type B FAIL — ${a.pkg} (formula)</b>\nCould not locate the tap's formula file for review. Manual review required.\nLog: ${a.logFile ?? "-"}`);
     return { rc: 2, calls: 0, log };
   }
@@ -179,15 +182,22 @@ export async function formulaReview(env: FormulaEnv, r: Reviewer, a: FormulaRevi
   } else if (gitFailed(await env.git(a.tapDir, ["cat-file", "-e", `${oldRev}^{commit}`]))) {
     wholeNote = `the receipt's tap revision ${oldRev.slice(0, 12)} is not in the local tap clone`;
   } else {
-    const fd = await env.git(a.tapDir, ["diff", `${oldRev}..${a.head}`, "--", rbPath]);
-    if (gitFailed(fd)) return gate(`git could not read the formula diff (rc ${fd.rc}) — manual review`);
+    // The path as the tree of the new revision spells it: the disk may spell it composed or decomposed, and git reads the bytes it is given.
+    let rbGit = rbPath;
+    if (gitFailed(await env.git(a.tapDir, [...PATHS_AS_GIVEN, "cat-file", "-e", `${a.head}:${rbPath}`]))) {
+      const ht = await env.git(a.tapDir, ["ls-tree", "-r", "-z", "--name-only", a.head]);
+      const same = gitFailed(ht) ? [] : ht.out.split("\0").filter((f) => f !== "" && f.normalize("NFC") === rbPath.normalize("NFC"));
+      if (same.length === 1) rbGit = same[0]!;
+    }
+    const fd = await env.git(a.tapDir, [...DIFF_GLOBAL, "diff", ...DIFF_OPTS, `${oldRev}..${a.head}`, "--", rbGit]);
+    if (gitFailed(fd)) return gate(`git could not read the formula diff (rc ${fd.rc}${gitTooOld(fd.rc)}) — manual review`);
     fdiff = fd.out;
     // The installed text at its revision. A file the tap moved since is read from where it was: the one file of the
     // same name where brew loaded formulas at that revision: Formula/ (any depth) if it existed, else
     // HomebrewFormula/ (any depth), else the tap root. A file anywhere else was never what brew read.
-    let shown = await env.git(a.tapDir, ["show", `${oldRev}:${rbPath}`]);
+    let shown = await env.git(a.tapDir, [...PATHS_AS_GIVEN, "show", `${oldRev}:${rbGit}`]);
     if (gitFailed(shown)) {
-      const base = rbPath.split("/").at(-1)!;
+      const base = rbGit.split("/").at(-1)!;
       const rev = oldRev.slice(0, 12);
       // NUL-separated (-z lists every path as it is, never quoted), so a path with non-ASCII characters is never dropped.
       const tree = await env.git(a.tapDir, ["ls-tree", "-r", "-z", "--name-only", oldRev]);
@@ -196,16 +206,18 @@ export async function formulaReview(env: FormulaEnv, r: Reviewer, a: FormulaRevi
       if (gitFailed(tree)) return gate(`cannot list the tap at revision ${rev} — manual review`);
       const files = tree.out.split("\0").filter(Boolean);
       const dir = ["Formula/", "HomebrewFormula/"].find((d) => files.some((f) => f.startsWith(d)));
-      const was = files.filter((f) => (dir ? f.startsWith(dir) && f.endsWith(`/${base}`) : f === base));
+      // A path from the disk may be spelled composed or decomposed: the names of the tree are compared normalized, and read as the tree has them.
+      const nfc = base.normalize("NFC");
+      const was = files.filter((f) => (dir ? f.startsWith(dir) && f.normalize("NFC").endsWith(`/${nfc}`) : f.normalize("NFC") === nfc));
       if (was.length !== 1) return gate(`cannot read the installed formula at its tap revision ${rev} (no single ${base} there) — manual review`);
-      shown = await env.git(a.tapDir, ["show", `${oldRev}:${was[0]}`]);
+      shown = await env.git(a.tapDir, [...PATHS_AS_GIVEN, "show", `${oldRev}:${was[0]}`]);
       if (gitFailed(shown)) return gate(`cannot read the installed formula at its tap revision ${rev} (git show of ${was[0]} failed) — manual review`);
     }
     oldText = shown.out;
     if (!fdiff) wholeNote = `the formula file shows no change between ${oldRev.slice(0, 12)} and the current tap checkout`;
     // Every path, a rename's source too (not left to rename detection or the user's diff.renames).
     // NUL-separated (-z), as the ls-tree above: git never C-quotes a path then, so a non-ASCII cmd/ name is still matched.
-    const names = await env.git(a.tapDir, ["diff", "--no-renames", "--name-only", "-z", `${oldRev}..${a.head}`]);
+    const names = await env.git(a.tapDir, ["diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", `${oldRev}..${a.head}`]);
     if (gitFailed(names)) return gate(`git could not list the changed tap files (rc ${names.rc}) — manual review`);
     const changed = names.out.split("\0").filter(Boolean);
     if (a.upstream) {
@@ -236,7 +248,7 @@ export async function formulaReview(env: FormulaEnv, r: Reviewer, a: FormulaRevi
           for (const l of [...links]) {
             if (!brewLoads(l) && !underRoot(l, linked)) continue;
             links.delete(l);
-            const t = await env.git(a.tapDir, ["cat-file", "blob", `${a.head}:${l}`]);
+            const t = await env.git(a.tapDir, [...PATHS_AS_GIVEN, "cat-file", "blob", `${a.head}:${l}`]);
             if (gitFailed(t)) return gate(`cannot read the tap symlink ${l} — manual review`);
             const to = linkTarget(l, t.out, (p) => all.has(p));
             if (to !== undefined) {
@@ -251,12 +263,12 @@ export async function formulaReview(env: FormulaEnv, r: Reviewer, a: FormulaRevi
     }
     // The formula's code, read by Ruby only when another tap file changed; when Ruby cannot read it, its raw text is read
     // (fails closed) and the run log and the hold say why, so a hold that never clears can be traced.
-    const lexed = changed.some((f) => f !== "" && f !== rbPath) ? await rubyCode(ftext, env.ruby) : { code: ftext };
+    const lexed = changed.some((f) => f !== "" && f !== rbGit) ? await rubyCode(ftext, env.ruby) : { code: ftext };
     const code = "code" in lexed ? lexed.code : undefined;
     const why = "why" in lexed ? lexed.why : undefined;
     const rawNote = why ? ` (the formula's raw text was read: ${why})` : "";
     if (why) log.push(`${a.pkg}: formula code not read by Ruby (${why}); its raw text is read`);
-    const others = otherTapFiles(changed, rbPath, ftext, code);
+    const others = otherTapFiles(changed, rbGit, ftext, code);
     // The regex reader decides as before; the formula's own parse (formula-ast.ts) only adds holds, and Ruby that cannot parse it holds (readDecision).
     if (others.length) {
       const d = readDecision(ftext, code, await astHolds(ftext, env.ruby));
@@ -328,18 +340,18 @@ export async function formulaReview(env: FormulaEnv, r: Reviewer, a: FormulaRevi
   }
   if (badDeps.length) return gate(`new dependency outside the official taps: ${badDeps.join(" ")} — manual review`);
 
-  let body = `=== ${rbPath} (status: whole current formula file) ===\n${ftext}`;
+  let body = `=== ${rbShown} (status: whole current formula file) ===\n${ftext}`;
   let scope: string;
   if (!wholeNote) {
-    body += `\n=== ${rbPath} (status: formula diff ${oldRev.slice(0, 12)}..HEAD) ===\n${fdiff}`;
+    body += `\n=== ${rbShown} (status: formula diff ${oldRev.slice(0, 12)}..HEAD) ===\n${fdiff}`;
     scope = `the whole current formula file, followed by a git diff of it from the tap revision the installed version came from (${oldRev.slice(0, 12)}) to the current tap checkout`;
-    log.push(`formula: whole ${rbPath} + diff ${oldRev.slice(0, 12)}..${a.head.slice(0, 12)}`);
+    log.push(`formula: whole ${rbShown} + diff ${oldRev.slice(0, 12)}..${a.head.slice(0, 12)}`);
   } else {
     scope = "the whole current formula file only (no diff)";
-    log.push(`formula: whole file ${rbPath} (${wholeNote})`);
+    log.push(`formula: whole file ${rbShown} (${wholeNote})`);
   }
   if (surface) {
-    for (const f of surface.files) body += `\n=== ${f.path} (status: release diff ${oldRev.slice(0, 12)}..HEAD) ===\n${f.diff}`;
+    for (const f of surface.files) body += `\n=== ${logText(f.path)} (status: release diff ${oldRev.slice(0, 12)}..HEAD) ===\n${f.diff}`;
     body += `\n=== release surface summary (status: note) ===\n${surface.files.length} surface files shown above; ${surface.otherCount} other changed files (source code) not shown.`;
     scope += ", then the release diff of its supply-chain surface";
   }
@@ -349,7 +361,7 @@ Package: ${a.pkg}
 Tap: ${a.tap} (single-maintainer / small-team third-party, NOT registry-signed)
 Upgrade: ${upgrade}
 ${surface ? ARTIFACT_LINE.upstream : ARTIFACT_LINE[a.artifact]}
-Formula: ${rbPath} — below is ${scope}.`;
+Formula: ${rbShown} — below is ${scope}.`;
   if (surface) head += `\n${SURFACE_TAIL}`;
   if (wholeNote) head += `\nNOTE: this is the WHOLE current formula file, not a diff, because ${wholeNote}. Judge the formula as it stands.`;
 
@@ -360,7 +372,7 @@ Formula: ${rbPath} — below is ${scope}.`;
     head,
     tail: FORMULA_TAIL,
     diff: body,
-    diffLabel: `Homebrew formula (${rbPath}):`,
+    diffLabel: `Homebrew formula (${rbShown}):`,
     caps: a.caps,
     budgetMs: a.reviewBudgetMs,
     host: a.host,

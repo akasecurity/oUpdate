@@ -4,8 +4,8 @@ import { gatherSurface, gitVia, type Git } from "../../src/apply/surface.ts";
 
 // A fake git: a one-file release diff whose chosen read comes back cut. `how` is what a cut read looks like: the
 // production result of a stopped command (rc 125, truncated) or a read that only carries the flag.
-const RAW = ":100644 100644 aaaaaaa bbbbbbb M\tscripts/install.sh\n";
-const NUM = "1\t0\tscripts/install.sh\n";
+const RAW = ":100644 100644 aaaaaaa bbbbbbb M\0scripts/install.sh\0";
+const NUM = "1\t0\tscripts/install.sh\0";
 const CUT = { rc: 125, out: "", truncated: true as const };
 const fake = (cut: "raw" | "numstat" | "file" | undefined, how: "rc125" | "flag"): Git => async (_dir, args) => {
   const hit = (k: string) => (cut === k ? (how === "rc125" ? CUT : { truncated: true as const }) : {});
