@@ -5,7 +5,7 @@
 import { buildSystemHolds } from "./build-system.ts";
 import { dependencySignals, isNpmManifest } from "./dependency-signals.ts";
 import { ecosystemSignals } from "./ecosystem-signals.ts";
-import { installView, otherInstallEntry, prepareInert, runsRejected } from "./install-closure.ts";
+import { LONG_TEXT_MAX, installView, otherInstallEntry, prepareInert, runsRejected } from "./install-closure.ts";
 
 export type FileMap = Map<string, Uint8Array>;
 export type Ecosystem = "npm" | "pypi";
@@ -300,6 +300,11 @@ function joinSplitVersionReads(text: string): string {
     at = stop + b;
   }
   return out;
+}
+// A new line over this length holds.
+function longLine(lines: string[], had: Set<string>, skip: RegExp): string | undefined {
+  const l = lines.find((x) => x.length > LONG_TEXT_MAX && !had.has(x) && !skip.test(x));
+  return l === undefined ? undefined : `a line of ${l.length} characters, over the ${LONG_TEXT_MAX} that can be judged`;
 }
 function setupExecLines(oldText: string | undefined, newText: string): string[] {
   const had = new Set(sourceLines(oldText ?? ""));
@@ -1257,6 +1262,8 @@ function installClosureSignals(oldFiles: FileMap, newFiles: FileMap): Signal[] {
     const b = newFiles.get(k);
     if (!a || !b || !bytesEqual(a, b)) push(`file ${k}`);
   }
+  // Install text over this length holds. Also after the cap block, for the same reason.
+  for (const why of [...(newV.long ?? []), ...(oldV.long ?? [])]) push(`scanner fault: ${why}`);
   return out;
 }
 
@@ -1450,7 +1457,12 @@ export function prepass(eco: Ecosystem, oldFiles: FileMap, newFiles: FileMap): P
     for (const p of [...added, ...changed]) {
       if (basename(p).toLowerCase() !== "__init__.py") continue;
       const prev = oldFiles.get(p) ?? oldFiles.get(oldUnderOtherRoot(p, oldFiles, newFiles) ?? "");
-      const gained = initImportTimeLines(prev ? dec.decode(prev) : undefined, dec.decode(newFiles.get(p)!));
+      const before = prev ? dec.decode(prev) : undefined;
+      const text = dec.decode(newFiles.get(p)!);
+      const gained = initImportTimeLines(before, text);
+      // the same lines initImportTimeLines searches: column 0, not a comment
+      const long = longLine(initLines(text), new Set(initLines(before ?? "")), /^\f*(?:[ \t#]|$)/);
+      if (long) hard.push({ kind: "init-import-time", path: p, detail: `__init__.py gained ${long}` });
       if (gained.length) hard.push({ kind: "init-import-time", path: p, detail: `__init__.py gained a column-0 line that runs at import (${gained[0]!.kind}): ${gained[0]!.line.trim().slice(0, 200)}` });
     }
     for (const p of [...added, ...changed]) {
@@ -1464,6 +1476,8 @@ export function prepass(eco: Ecosystem, oldFiles: FileMap, newFiles: FileMap): P
       const before = oldFiles.has(p) ? dec.decode(oldFiles.get(p)!) : undefined;
       const text = dec.decode(newFiles.get(p)!);
       const gained = setupExecLines(before, text);
+      const long = longLine(sourceLines(joinSplitVersionReads(text)), new Set(sourceLines(before ?? "")), /^[ \t\f]*#/);
+      if (long) hard.push({ kind: "setup-exec", path: p, detail: `setup.py gained ${long}` });
       if (gained.length) hard.push({ kind: "setup-exec", path: p, detail: `setup.py gained an exec or eval call: ${gained[0]!.trim().slice(0, 200)}` });
       // another source encoding can turn a comment into code
       if (oddCoding(text) && !(before !== undefined && oddCoding(before))) hard.push({ kind: "setup-coding", path: p, detail: "setup.py declares a source encoding other than utf-8, ascii or latin-1, which can turn a comment into code" });

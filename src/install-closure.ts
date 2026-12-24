@@ -10,6 +10,8 @@ import { gypCommands, starMatch, STAR_KEY_MAX, STAR_PATTERN_MAX, STAR_TEXT_MAX, 
 
 export interface InstallView {
   hold?: string;
+  // the install texts over LONG_TEXT_MAX: each one holds
+  long?: string[];
   // every cap the two readings stopped on (hold is the first)
   holds?: string[];
   manifest: string;
@@ -613,7 +615,9 @@ function skipHeredocs<H extends { delim: string; strip: boolean; quoted?: boolea
 const UNCLOSED_SPANS = 8;
 // `inner` collects the text of each substitution a loose read replaced: it runs, and the read of the line does not see it.
 function subst(ctx: Ctx, body: string, loose = false, inner?: string[]): string | null {
-  return withScanBudget(() => substRead(ctx, body, loose, inner));
+  const out = withScanBudget(() => substRead(ctx, body, loose, inner));
+  if (out !== null) noteLong("an install command", out);
+  return out;
 }
 // `heredoc`: the text is a heredoc body, which has no comments (a `#` there is text, and its substitutions run).
 function substRead(ctx: Ctx, body: string, loose: boolean, inner?: string[], heredoc = false, startDq = false): string | null {
@@ -1354,6 +1358,35 @@ function namePiece(v: string): boolean {
   if (DANGEROUS_INDEX_KEY.test(v)) return true;
   return v.length >= 5 && DANGEROUS_WORDS.some((w) => w.includes(v)) && !NAME_SEGMENTS.has(v.toLowerCase());
 }
+// Where a quoted or template literal ends, found by one loop over its characters. The only substitution a template may hold is a
+// quoted string, ${"..."}; with wide that string may hold escapes.
+export type LiteralRead = { why?: undefined; end: number } | { why: "no quote" | "line break" | "substitution" | "not closed" };
+export function readLiteral(s: string, at: number, wide: boolean): LiteralRead {
+  const q = s[at];
+  if (q !== '"' && q !== "'" && q !== "`") return { why: "no quote" };
+  for (let i = at + 1; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "\\") i++;
+    else if (c === q) return { end: i + 1 };
+    else if (c === "\n" && q !== "`") return { why: "line break" };
+    else if (c === "$" && q === "`" && s[i + 1] === "{") {
+      let j = i + 2;
+      while (j < s.length && isSpaceCode(s.charCodeAt(j))) j++;
+      const inner = s[j];
+      if (inner !== '"' && inner !== "'") return { why: "substitution" };
+      let k = j + 1;
+      for (; k < s.length && s[k] !== inner; k++) {
+        if (s[k] === "\n" || (s[k] === "\\" && !wide)) return { why: "substitution" };
+        if (s[k] === "\\") k++;
+      }
+      let close = k + 1;
+      while (close < s.length && isSpaceCode(s.charCodeAt(close))) close++;
+      if (s[close] !== "}") return { why: "substitution" };
+      i = close;
+    }
+  }
+  return { why: "not closed" };
+}
 // The value of a key made only of string literals, template literals of literals, + and parentheses; undefined for anything else.
 // Escapes and line continuations are read as in a name; a piece that does not decode makes the key undefined. A piece with no
 // backslash reads as it always did; in a piece with one, only an unescaped ${"..."} of a template is a substitution.
@@ -1382,24 +1415,23 @@ function templateText(piece: string, wide: boolean): string | undefined {
   const rest = decodeJsString(piece.slice(from), true);
   return rest === undefined ? undefined : out + rest;
 }
-const NARROW_PIECE = /^(?:"((?:[^"\\\n]|\\[\s\S])*)"|'((?:[^'\\\n]|\\[\s\S])*)'|`((?:[^`\\$]|\\[\s\S]|\$(?!\{)|\$\{\s*(?:"[^"\\\n]*"|'[^'\\\n]*')\s*\})*)`)/;
-const WIDE_PIECE = /^(?:"((?:[^"\\\n]|\\[\s\S])*)"|'((?:[^'\\\n]|\\[\s\S])*)'|`((?:[^`\\$]|\\[\s\S]|\$(?!\{)|\$\{\s*(?:"(?:[^"\\\n]|\\[\s\S])*"|'(?:[^'\\\n]|\\[\s\S])*')\s*\})*)`)/;
 export function pureLiteralKey(key: string, wide = false): string | undefined {
   let i = 0;
   let out = "";
   const ws = () => { while (i < key.length && /[\s()]/.test(key[i]!)) i++; };
   for (;;) {
     ws();
-    const m = (wide ? WIDE_PIECE : NARROW_PIECE).exec(key.slice(i));
-    if (!m) return undefined;
-    const piece = m[1] ?? m[2] ?? m[3] ?? "";
+    const lit = readLiteral(key, i, wide);
+    if (lit.why !== undefined) return undefined;
+    const piece = key.slice(i + 1, lit.end - 1);
+    const quoted = key[i] !== "`";
     let text: string | undefined;
-    if (wide && m[3] === undefined && !piece.includes("\\")) text = piece; // a ${...} is text in a quoted string, a substitution only in a template
+    if (wide && quoted && !piece.includes("\\")) text = piece; // a ${...} is text in a quoted string, a substitution only in a template
     else if (!piece.includes("\\")) text = piece.replace(wide ? LITERAL_HOLE_WIDE : LITERAL_HOLE, (_x, a: string | undefined, b: string | undefined) => a ?? b ?? "");
-    else text = m[3] === undefined ? decodeJsString(piece, true) : templateText(piece, wide);
+    else text = quoted ? decodeJsString(piece, true) : templateText(piece, wide);
     if (text === undefined) return undefined;
     out += text;
-    i += m[0].length;
+    i = lit.end;
     ws();
     if (i >= key.length) return out;
     if (key[i] !== "+") return undefined;
@@ -2077,8 +2109,6 @@ const DANGER_WORDS = ["require", "eval", "Function", "module", "import", "vm", "
  * regular expression is decided from the previous token this scan emitted, never from the source text before it: text
  * inside a string, template or regular expression is not a token.
  */
-const TEMPLATE_LITERAL = /(?:[^`\\$\n]|\$(?!\{)|\$\{\s*(?:"[^"\\\n]*"|'[^'\\\n]*')\s*\})*`/y;
-
 // A span of the kept text: a string (raw is its text) or text to blank when brackets are matched (a regular expression, template text).
 type SpanNote = { raw: string; at: number; len: number; mask?: boolean };
 // The char codes JavaScript's \s matches.
@@ -2250,12 +2280,12 @@ function codeOnly(text: string, watch: string[] = [], keep = false, strings?: Sp
       const st = i;
       i++;
       // A template made only of text and ${"literal"} is a plain string (require(`process`)). A tagged one is a call: not changed.
-      TEMPLATE_LITERAL.lastIndex = i;
-      const lit = TEMPLATE_LITERAL.exec(text);
-      if (lit && !isOperandCode(lastSig)) {
-        const value = lit[0].slice(0, -1).replace(/\$\{\s*(?:"([^"]*)"|'([^']*)')\s*\}/g, (_m, a: string | undefined, b: string | undefined) => a ?? b ?? "");
+      const lit = readLiteral(text, st, false);
+      if (lit.why === undefined && !isOperandCode(lastSig)) {
+        // A backslash stays in the value: such a template is left to the read below, which keeps the text as written.
+        const value = text.slice(i, lit.end - 1).replace(/\$\{\s*(?:"([^"]*)"|'([^']*)')\s*\}/g, (_m, a: string | undefined, b: string | undefined) => a ?? b ?? "");
         if (!/["\\\n\r\u2028\u2029]/.test(value)) {
-          i += lit[0].length;
+          i = lit.end;
           strings?.push({ raw: value, at: out.length, len: value.length + 2 });
           add(keep ? `"${value}"` : '""');
           push("str", "");
@@ -5465,6 +5495,7 @@ function scanJs(ctx: Ctx, key: string): void {
   if (ctx.hold || scanDone(ctx, key) || !/\.(?:js|cjs|mjs)$/i.test(key)) return;
   if (ctx.fromGyp) ctx.gypScanned.add(key);
   const text = dec.decode(ctx.bytes.get(key));
+  noteLong(key, text);
   if (text.length > 1_000_000) {
     ctx.scanned.add(key);
     if (stripPkgJsonEnv(text).includes("npm_package_")) fail(ctx, "unresolved: manifest");
@@ -13059,7 +13090,9 @@ function readEnvFile(ctx: Ctx, path: string): void {
     toks = [];
     ctx.envTokens.set(key, toks);
     jsStep(bytes.length);
-    for (const line of dec.decode(bytes).split("\n")) {
+    const text = dec.decode(bytes);
+    noteLong(key, text);
+    for (const line of text.split("\n")) {
       // The prefix is matched alone and the rest trimmed: one pattern for both backtracks on a long run of spaces.
       const m = /^\s*(?:export\s+)?NODE_OPTIONS\s*=/.exec(line);
       if (!m) continue;
@@ -13156,6 +13189,29 @@ function addLiteralToken(ctx: Ctx, token: string, operand = false): void {
   if (hits && hits.length === 1) addLogical(ctx, hits[0]!);
 }
 
+const DECLARATION_FILE = /\.d\.[mc]?ts$/i;
+// The first bytes of an ELF or a Mach-O program.
+const MACHO = new Set([0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe, 0xcafebabe, 0xcafebabf, 0xbebafeca, 0xbfbafeca]);
+function programHeader(b: Uint8Array): boolean {
+  if (b.length < 7) return false;
+  const magic = ((b[0]! << 24) | (b[1]! << 16) | (b[2]! << 8) | b[3]!) >>> 0;
+  if (magic === 0x7f454c46) return (b[4] === 1 || b[4] === 2) && (b[5] === 1 || b[5] === 2) && b[6] === 1;
+  return MACHO.has(magic);
+}
+// A declaration file the line runs is judged by the length: the command word, or an argument of a runner that can run it.
+const RUNS_TS = /^(?:node|nodejs|bun|bunx|deno|tsx|ts-node|npx|pnpx|pnpm|yarn)$/;
+function noteRunDeclaration(ctx: Ctx, argv: string[], i: number, bin: string): void {
+  for (const word of RUNS_TS.test(bin) ? argv.slice(i - 1) : [argv[i - 1] ?? ""]) {
+    if (!DECLARATION_FILE.test(word)) continue;
+    const rel = ctx.cwd && !word.startsWith("/") ? joinDir(ctx.cwd, word) : undefined;
+    const key = (rel !== undefined ? findKey(ctx, normalize(rel)) : undefined) ?? findKey(ctx, normalize(word));
+    if (!key || declarationsSeen.has(key)) continue;
+    declarationsSeen.add(key);
+    const bytes = ctx.bytes.get(key)!;
+    // UTF-8 never gives more characters than bytes
+    if (bytes.length > LONG_TEXT_MAX) noteLong(key, dec.decode(bytes));
+  }
+}
 // loaderAdd: followLoaders is adding this very key, so the scan cap does not charge it. Only this key: a script it reaches scans under the plain rule.
 function scanAdded(ctx: Ctx, key: string, loaderAdd = false): void {
   if (ctx.hold || scanDone(ctx, key)) return;
@@ -13174,7 +13230,10 @@ function scanAdded(ctx: Ctx, key: string, loaderAdd = false): void {
     return;
   }
   if (addon) return;
-  const text = dec.decode(ctx.bytes.get(key));
+  const bytes = ctx.bytes.get(key)!;
+  const text = dec.decode(bytes);
+  // only the types scanAddedOther reads: data, declaration and binary files are compared, never searched
+  if (base.includes(".") ? /\.(?:py|rb|sh|bash|ts|tsx|mts|cts|pl)$/i.test(base) && !DECLARATION_FILE.test(base) : !programHeader(bytes)) noteLong(key, text);
   // A file that is not JavaScript is read under an allowance of its own: it is not charged to the JavaScript file whose scan reached it.
   budgeted(text.length, () => scanAddedOther(ctx, key, base, text), () => fail(ctx, "scanner fault"));
 }
@@ -15799,6 +15858,7 @@ function noteClasses(ctx: Ctx, body: string): void {
 }
 
 function runBody(ctx: Ctx, body: string, carry?: HotLookup): void {
+  noteLong("an install command", body);
   if (ctx.hold) return;
   // The backslash reading reads a body from a cwd once: the bodies of nested sh -c, bash -c and the like are not read again by it.
   if (ctx.inEsc) {
@@ -17074,6 +17134,7 @@ function readFedAt(ctx: Ctx, path: string, shell: boolean): void {
   }
   ctx.ranSh.add(key);
   const text = dec.decode(ctx.bytes.get(key));
+  noteLong(key, text); // fed to a shell or an interpreter
   if (text.length > 1_000_000) {
     ctx.widenInert = true;
     widenAll(ctx);
@@ -18365,6 +18426,7 @@ function dispatchText(ctx: Ctx, cmd: string): void {
   }
   if (WORKSPACE_TOOLS.has(bin) || ((bin === "npx" || bin === "bunx" || bin === "corepack") && WORKSPACE_TOOLS.has(runnerName(argv[i] ?? "")))) widenAll(ctx);
   if (bin === "echo" || bin === "true" || bin === ":") return;
+  noteRunDeclaration(ctx, argv, i, bin);
   if (bin === "node" || bin === "nodejs") {
     const before = ctx.rootRuns;
     ctx.rootRuns = true;
@@ -18892,6 +18954,7 @@ function scanGyp(ctx: Ctx, logical: string, seen: Set<string>): void {
   if (!key || seen.has(key)) return;
   seen.add(key);
   const text = dec.decode(ctx.bytes.get(key));
+  noteLong(key, text);
   // An expansion we do not model is not a reason to skip the rest of the file.
   // The gyp bytes themselves are compared, and a resolved action is still closed.
   if (text.replace(/<!@/g, "").includes("<@") || stripBang(text).includes("<!")) fail(ctx, "unresolved: gyp");
@@ -19473,6 +19536,15 @@ function notePrebuild(ctx: Ctx, root: Record<string, unknown>): void {
   fail(ctx, "unresolved: prebuild");
 }
 
+// Install text over this length holds.
+export const LONG_TEXT_MAX = 250_000;
+// The too-long texts of the view being read, each once, under the name it was first read by.
+let longTexts = new Map<string, string>();
+// The declaration files a line was found to run: each is looked at once.
+const declarationsSeen = new Set<string>();
+function noteLong(what: string, text: string): void {
+  if (text.length > LONG_TEXT_MAX && !longTexts.has(text)) longTexts.set(text, `${what} is ${text.length} characters, over the ${LONG_TEXT_MAX} that can be judged`);
+}
 export function installView(files: FileMap, o: { narrow?: boolean } = {}): InstallView {
   const outer = scanMemos;
   scanMemos ??= { lines: new Map(), stages: new Map() };
@@ -19486,15 +19558,26 @@ function installViewMemo(files: FileMap, o: { narrow?: boolean }): InstallView {
   widened = false;
   fnNames = new Set();
   aliasSeen = false;
-  const full = installViewBackslash(files);
+  longTexts = new Map();
+  declarationsSeen.clear();
+  const read = installViewBackslash(files);
+  const long = () => (longTexts.size ? { long: [...longTexts.values()] } : {});
+  const full = { ...read, ...long() };
   // `narrow: false`: a caller that reads only the wide files (the package review) skips the second read.
-  if (!widened || o.narrow === false) return full;
+  if (!widened || o.narrow === false) {
+    longTexts = new Map();
+    declarationsSeen.clear();
+    return full;
+  }
   // A read without the every-file and whole-package widenings: its reached sets still name what main, bin and a runner reach.
   noWiden = true;
   try {
-    return { ...full, narrow: installViewBackslash(files) };
+    const narrow = installViewBackslash(files);
+    return { ...read, ...long(), narrow };
   } finally {
     noWiden = false;
+    longTexts = new Map();
+    declarationsSeen.clear();
   }
 }
 

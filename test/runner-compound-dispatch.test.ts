@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
-import { setJsScanSteps } from "../src/install-closure.ts";
+import { LONG_TEXT_MAX, setJsScanSteps } from "../src/install-closure.ts";
 import { allowFaults } from "./fault-guard.ts";
 import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 import { SETTLE_ATTEMPTS, settle } from "./settle.ts";
@@ -460,7 +460,11 @@ describe("run-s --npm-path <file> runs that file as npm", () => {
         new Map<string, Uint8Array>([["package.json", enc(JSON.stringify({ name: "p", version: ver, scripts: { postinstall: hook, build: "echo b" } }))], ...Array.from({ length: nfiles }, (_, k) => [`lib/f${k}.js`, enc("1")] as [string, Uint8Array])]);
       const t0 = lapTimer();
       const h = holds(mk("1.0.0"), mk("1.0.1"));
-      return { ms: t0(), held: h.length > 0 };
+      const ms = t0();
+      // a hook over the length limit holds for its length, as written and with a variable substituted: set apart from every other hold
+      const length = new RegExp(`^scanner fault: an install command is \\d+ characters, over the ${LONG_TEXT_MAX} that can be judged$`);
+      const asWritten = h.includes(`scanner fault: an install command is ${hook.length} characters, over the ${LONG_TEXT_MAX} that can be judged`);
+      return { ms, held: h.some((d) => !length.test(d)), long: asWritten ? h.filter((d) => length.test(d)).length : 0 };
     };
     // No millisecond cap a runner must meet: four times the commands over four times the files may take at most 8 times as long (linear gives 4; a widen redone per command is commands x files and gives 16),
     // the two sizes timed in turns and the best of three kept, so a stretch of load falls on both. A floor of 100 ms for the smaller one; a 30 s ceiling is only a sanity cap.
@@ -468,20 +472,23 @@ describe("run-s --npm-path <file> runs that file as npm", () => {
       let small = Infinity;
       let large = Infinity;
       let held = false;
+      let long: number[] = [];
       for (let i = 0; i < 3; i++) {
-        small = Math.min(small, many(value, 5000, nfiles / 4).ms);
+        const s = many(value, 5000, nfiles / 4);
+        small = Math.min(small, s.ms);
         const r = many(value, 20000, nfiles);
         large = Math.min(large, r.ms);
-        held ||= r.held;
+        held ||= s.held || r.held;
+        long = [s.long, r.long];
       }
-      return { small, large, held, ok: large <= Math.max(8 * small, 100) && large < 30_000 };
+      return { small, large, held, long, ok: large <= Math.max(8 * small, 100) && large < 30_000 };
     };
     // Red only when every one of up to three measurements misses the bound (settle): a stalled run is retried, a widen redone per command (16 times) is not rescued.
     const grows = (value: string, nfiles: number) => settle(() => growsOnce(value, nfiles), (g) => g.ok).last;
     // Fails at src/install-closure.ts noteNpmPaths (the `if (ctx.npmWidened) return;` line of widen): without it every command redid the walk over the files and the large run took 16 times the small.
-    test("an unresolved value, 20,000 commands over 2,000 files costs at most 8 times 5,000", () => { const g = grows("$X", 2000); expect({ ok: g.ok, held: g.held }).toEqual({ ok: true, held: false }); }, 120_000 * SETTLE_ATTEMPTS);
-    test("a value outside the package, 20,000 commands over 2,000 files costs at most 8 times 5,000", () => { const g = grows("../x", 2000); expect({ ok: g.ok, held: g.held }).toEqual({ ok: true, held: false }); }, 120_000 * SETTLE_ATTEMPTS);
-    test("a file of the package, 20,000 commands over 8,000 files costs at most 8 times 5,000 over 2,000", () => { const g = grows("lib/f1.js", 8000); expect({ ok: g.ok, held: g.held }).toEqual({ ok: true, held: false }); }, 120_000 * SETTLE_ATTEMPTS);
+    test("an unresolved value, 20,000 commands over 2,000 files costs at most 8 times 5,000", () => { const g = grows("$X", 2000); expect({ ok: g.ok, held: g.held, long: g.long }).toEqual({ ok: true, held: false, long: [0, 2] }); }, 120_000 * SETTLE_ATTEMPTS);
+    test("a value outside the package, 20,000 commands over 2,000 files costs at most 8 times 5,000", () => { const g = grows("../x", 2000); expect({ ok: g.ok, held: g.held, long: g.long }).toEqual({ ok: true, held: false, long: [0, 1] }); }, 120_000 * SETTLE_ATTEMPTS);
+    test("a file of the package, 20,000 commands over 8,000 files costs at most 8 times 5,000 over 2,000", () => { const g = grows("lib/f1.js", 8000); expect({ ok: g.ok, held: g.held, long: g.long }).toEqual({ ok: true, held: false, long: [0, 1] }); }, 120_000 * SETTLE_ATTEMPTS);
   });
 });
 
