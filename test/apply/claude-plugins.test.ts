@@ -29,7 +29,7 @@ const installed = (ps: P[]) =>
   JSON.stringify({ version: 2, plugins: Object.fromEntries(ps.map((p) => [p.id, [{ scope: p.scope ?? "user", version: p.version, installPath: p.installPath ?? `${PROF}/plugins/cache/${p.id.split("@")[1]}/${p.id.split("@")[0]}/${p.version}`, ...(p.commit ? { gitCommitSha: p.commit } : {}) }]])) });
 
 /** A profile: two marketplaces, own-mkt (a directory source) and third-mkt (github, owner example-other). */
-function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Record<string, string>; trees?: Record<string, Map<string, TreeEntry>>; rc?: Record<string, number>; out?: Record<string, string>; ownOwners?: string[]; dryRun?: boolean; review?: boolean; verdict?: { approved: boolean; reason?: string }; afterUpdate?: (id: string) => P | undefined; landed?: Map<string, TreeEntry>; updateRc?: number; readTree?: PluginEnv["readTree"]; ownDirs?: string[]; real?: Record<string, string>; clobberOld?: Map<string, TreeEntry>; deny?: string[]; dirs?: Record<string, string[] | undefined>; envExtra?: Partial<PluginEnv>; stopping?: boolean; failWrite?: string; plists?: Record<string, Record<string, unknown> | undefined> }) {
+function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Record<string, string>; trees?: Record<string, Map<string, TreeEntry>>; rc?: Record<string, number>; out?: Record<string, string>; ownOwners?: string[]; dryRun?: boolean; review?: boolean; verdict?: { approved: boolean; reason?: string; noVerdict?: true }; afterUpdate?: (id: string) => P | undefined; landed?: Map<string, TreeEntry>; updateRc?: number; readTree?: PluginEnv["readTree"]; ownDirs?: string[]; real?: Record<string, string>; clobberOld?: Map<string, TreeEntry>; deny?: string[]; dirs?: Record<string, string[] | undefined>; envExtra?: Partial<PluginEnv>; stopping?: boolean; failWrite?: string; plists?: Record<string, Record<string, unknown> | undefined> }) {
   const files = new Map<string, string>(Object.entries({
     [`${PROF}/plugins/installed_plugins.json`]: installed(o.plugins),
     [`${PROF}/plugins/known_marketplaces.json`]: JSON.stringify({
@@ -570,10 +570,18 @@ describe("apply", () => {
     expect(oneLine(w.log.join("\n"))).toBe(true);
   });
   test("an unavailable reviewer holds without storing a verdict", async () => {
-    // Fails on: the unavailable filter before verdicts.push: one outage stored a lasting FLAG.
-    const w = thirdWorld({ verdict: { approved: false, reason: "[no review output: reviewer unavailable]" } });
+    // Fails on: the noVerdict test before verdicts.push: one outage stored a lasting FLAG.
+    const w = thirdWorld({ verdict: { approved: false, noVerdict: true, reason: "[no review output: reviewer unavailable]" } });
     await w.go();
     expect(w.files.get(verdictsPath(STATE))).toBeUndefined();
+  });
+
+  test("a FLAG is stored whatever words its own first line uses (OUP-786)", async () => {
+    for (const words of ["the hook makes updates unavailable", "the build is aborted by a curl to a remote host", "prints no review output then deletes the home folder"]) {
+      const w = thirdWorld({ verdict: { approved: false, reason: `FLAG: ${words}` } });
+      await w.go();
+      expect(JSON.parse(w.files.get(verdictsPath(STATE)) as string)).toMatchObject({ entries: [{ verdict: "FLAG", reason: `review FLAG: FLAG: ${words}` }] });
+    }
   });
 
   test("a waiver for the candidate's hash updates it with no review", async () => {

@@ -186,6 +186,7 @@ describe("chunkedReview budgetMs", () => {
     });
     expect(res.approved).toBe(false);
     expect(res.reason).toBe("review time budget (100 ms) spent: manual review");
+    expect(res.noVerdict).toBe(true);
     expect(res.log).toContain("APPROVE came in after the review time budget ran out: held");
   }, 8000);
 

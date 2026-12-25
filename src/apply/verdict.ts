@@ -70,6 +70,8 @@ export interface ChunkVerdict {
   reason?: string;
   /** UNAVAILABLE because the budget ran out: none left, the call's cap ended it (a capped ReviewerError), or an APPROVE came in late. */
   spent?: boolean;
+  /** A FLAG only because the answer was empty: the reviewer said nothing. */
+  empty?: true;
 }
 
 /** Every answer goes into the log in a box, as the previous updater printed it, so a held update shows what the reviewer said. */
@@ -135,6 +137,6 @@ export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: G
       ask = prompt;
       continue;
     }
-    return { verdict: "FLAG", calls, log, reason: reason(g === "UNGROUNDED" ? " (ungrounded)" : "") };
+    return { verdict: "FLAG", calls, log, reason: reason(g === "UNGROUNDED" ? " (ungrounded)" : ""), ...(first ? {} : { empty: true }) };
   }
 }
