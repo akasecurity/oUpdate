@@ -50,33 +50,28 @@ describe("chunkedReview", () => {
     expect(v.notices).toHaveLength(1);
     expect(v.notices[0]).toStartWith("⚠️ <b>fixture Type B FLAG — pkgx</b>\nFLAG (chunk 2/3, lines 3001-6000)\nUpgrade: 1.0 → 1.1");
   });
-  test("(c) fabricated quote, the re-review APPROVEs → approved, logged as ungrounded, same prompt again", async () => {
-    const { r, prompts } = scripted([APPROVE, FABRICATED, APPROVE], APPROVE);
-    const v = await review(r, threeFiles);
-    expect(v).toMatchObject({ approved: true, calls: 4 });
-    expect(v.log).toContain("ungrounded FLAG (quotes not in diff): re-reviewing chunk 2 once");
-    expect(prompts[2]).toBe(prompts[1]!);
-    // both reviews of chunk 2 are logged, the fabricated one first
-    const at = v.log.indexOf("┌─ Type B review: pkgx [chunk 2/3]");
-    expect(v.log[at + 1]).toBe(`│ ${FABRICATED}`);
-    expect(v.log.lastIndexOf("┌─ Type B review: pkgx [chunk 2/3]")).toBeGreaterThan(at);
-  });
-  test("(d) fabricated quote twice → FLAG, the notice says (ungrounded)", async () => {
-    const { r } = scripted([APPROVE, FABRICATED, FABRICATED], APPROVE);
-    const v = await review(r, threeFiles);
-    expect(v).toMatchObject({ approved: false, calls: 3 });
-    expect(v.notices[0]).toContain("(ungrounded)");
-  });
-  test("a FLAG with no quote gets one re-review; a repeat still stands", async () => {
-    const { r } = scripted(["FLAG\nsuspicious refactor", "FLAG\nstill suspicious"], APPROVE);
+  test("(c) fabricated quote → FLAG at once, the notice says (ungrounded), later chunks not reviewed", async () => {
+    const { r } = scripted([APPROVE, FABRICATED], APPROVE);
     const v = await review(r, threeFiles);
     expect(v).toMatchObject({ approved: false, calls: 2 });
-    expect(v.log).toContain("FLAG without quoted evidence: re-reviewing chunk 1 once");
+    expect(v.notices[0]).toContain("(ungrounded)");
+  });
+  test("a FLAG with no quote stands at once: no second call, not labelled ungrounded", async () => {
+    const { r } = scripted(["FLAG\nsuspicious refactor"], APPROVE);
+    const v = await review(r, threeFiles);
+    expect(v).toMatchObject({ approved: false, calls: 1 });
     expect(v.notices[0]).not.toContain("(ungrounded)");
   });
-  test("a FLAG with no quote, then a clean APPROVE on re-review → chunk approved", async () => {
-    const { r } = scripted(["FLAG"], APPROVE);
-    expect(await review(r, threeFiles)).toMatchObject({ approved: true, calls: 4 });
+  test("a backtick quote on a later line that is in the chunk is accepted: one call, not labelled ungrounded", async () => {
+    const { r } = scripted(["FLAG\n\nIndicator 4: the update adds `+line 1500 of a.py`, which nothing explains."], APPROVE);
+    const v = await review(r, threeFiles);
+    expect(v).toMatchObject({ approved: false, calls: 1, reason: "FLAG (chunk 1/3, lines 1-3000)" });
+  });
+  test("a backtick quote that is not in the chunk shown is not accepted: labelled ungrounded", async () => {
+    // line 1500 of c.py exists in the diff, but not in the chunk this answer was asked about
+    const { r } = scripted(["FLAG\n\nIndicator 1: it runs `+line 1500 of c.py` at install."], APPROVE);
+    const v = await review(r, threeFiles);
+    expect(v).toMatchObject({ approved: false, calls: 1, reason: "FLAG (ungrounded) (chunk 1/3, lines 1-3000)" });
   });
   test("(e) more chunks than the cap → FLAG without calling the reviewer", async () => {
     const { r } = scripted([], APPROVE);
@@ -114,12 +109,6 @@ describe("chunkedReview", () => {
     const v = await review(r, threeFiles);
     expect(v).toMatchObject({ approved: false, calls: 2 });
     expect(v.notices).toHaveLength(1);
-  });
-  test("M2 an ungrounded FLAG whose re-review is unavailable → FLAG, not labelled ungrounded", async () => {
-    const { r } = scripted([FABRICATED, new Error("down")]);
-    const v = await review(r, threeFiles);
-    expect(v).toMatchObject({ approved: false, calls: 2 });
-    expect(v.reason).not.toContain("(ungrounded)");
   });
   for (const bad of [1, 0, Number.NaN, -5, 99, 1.5]) {
     test(`M1 a chunk size of ${bad} falls back to the default`, async () => {

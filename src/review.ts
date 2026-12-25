@@ -3,6 +3,7 @@
 // the update. Later layers still run after an earlier stop, so a replay shows
 // what each layer would have done on its own.
 
+import { mayAskAgain } from "./apply/ground.ts";
 import { isRegistrySignal, publisherSignals } from "./publisher-signals.ts";
 import { findWaiver, sha256Hex, type Waiver } from "./waiver.ts";
 import { cooldownVerdict } from "./cooldown.ts";
@@ -142,7 +143,7 @@ export interface ReviewResult {
   malicious?: string[];
   prepass?: PrepassResult;
   reviewerText?: string[];
-  /** Parts (1-based) re-asked because their first answer was neither APPROVE nor FLAG on line 1; reviewerText holds the second answer. */
+  /** Parts (1-based) re-asked because their first answer was neither APPROVE nor FLAG on line 1 (and mayAskAgain allowed it); reviewerText holds the second answer. */
   reasked?: number[];
 }
 
@@ -3000,8 +3001,8 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
           const left = () => (budget === undefined ? undefined : budget - (performance.now() - started));
           let text = await reviewPart(input.reviewer, prompt, i, chunks.length, left);
           // A line 1 that is neither APPROVE nor FLAG is a format slip, not a verdict: the part is asked once more (only within the budget).
-          // An exact FLAG is never re-asked, a second malformed answer parses as FLAG, and an error or outage on the re-ask holds as on any part.
-          if (typeof text === "string" && verdictLine(text) === "malformed" && (left() ?? 1) > 0) {
+          // Only an answer mayAskAgain allows is re-asked; a second malformed answer parses as FLAG, and an error or outage on the re-ask holds as on any part.
+          if (typeof text === "string" && verdictLine(text) === "malformed" && mayAskAgain(text) && (left() ?? 1) > 0) {
             reasked.push(i + 1);
             text = await reviewPart(input.reviewer, `${prompt}\n\n${REASK_NOTE}`, i, chunks.length, left);
           }
