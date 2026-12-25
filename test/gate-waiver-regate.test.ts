@@ -38,7 +38,7 @@ const files: Record<string, string> = { "b:bun.lock": LOCK("2.8.1"), "h1:bun.loc
 
 /** One renovate PR whose head already has a final status and the gate's own comment. */
 function forgeWith(state: StatusState, line: string, fileset: Record<string, string> = files) {
-  const pr: Pull = { number: 1, headRef: "renovate/yaml", headSha: "h1", baseSha: "b", author: "renovate[bot]", headRepo: "o/r", baseRepo: "o/r" };
+  const pr: Pull = { number: 1, headRef: "renovate/yaml", headSha: "h1", baseRef: "main", baseSha: "b", author: "renovate[bot]", headRepo: "o/r", baseRepo: "o/r" };
   let status: StatusState = state;
   let body = `${MARKER}\n${line}\n`;
   const forge: Forge = {
@@ -47,6 +47,7 @@ function forgeWith(state: StatusState, line: string, fileset: Record<string, str
     readFile: async (_r, sha, path) => fileset[`${sha}:${path}`],
     changedFiles: async () => ["bun.lock"],
     mergeBase: async (_r, p) => p.baseSha,
+    branchSha: async () => "b",
     statusOf: async () => ({ state: status, creator: "gate" }),
     setStatus: async (_r, _s, s) => void (status = s.state),
     ownComment: async () => body,

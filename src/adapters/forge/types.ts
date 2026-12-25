@@ -5,6 +5,8 @@ export interface Pull {
   number: number;
   headRef: string;
   headSha: string;
+  /** The base branch's name, and the commit the forge lists for it, which may be older than the branch is now (see branchSha). */
+  baseRef: string;
   baseSha: string;
   /** Login of the PR's author. */
   author: string;
@@ -34,6 +36,8 @@ export interface Forge {
   /** The commit the PR's head forked from its base: what the PR changes is the head against this, not against the base's tip. Throws when the forge cannot say. */
   mergeBase(repo: string, pr: Pull): Promise<string>;
   readFile(repo: string, sha: string, path: string): Promise<string | undefined>;
+  /** The commit the branch is on now. Throws when the forge cannot say. */
+  branchSha(repo: string, branch: string): Promise<string>;
   /** Every path the PR changes, the old path of a rename too. Throws when the forge cannot list them all. */
   changedFiles(repo: string, pr: number): Promise<string[]>;
   /** The latest status of `context` on `sha` and who posted it, if any. */

@@ -72,8 +72,8 @@ describe("giteaForge", () => {
       }, log),
     });
     expect(await f.openPulls("o/r")).toEqual([
-      { number: 7, headRef: "renovate/yaml-2.x", headSha: "h1", baseSha: "b1", author: "renovate", headRepo: "o/r", baseRepo: "o/r" },
-      { number: 8, headRef: "renovate/y", headSha: "h2", baseSha: "b1", author: "x", headRepo: "", baseRepo: "o/r" },
+      { number: 7, headRef: "renovate/yaml-2.x", headSha: "h1", baseRef: "main", baseSha: "b1", author: "renovate", headRepo: "o/r", baseRepo: "o/r" },
+      { number: 8, headRef: "renovate/y", headSha: "h2", baseRef: "main", baseSha: "b1", author: "x", headRepo: "", baseRepo: "o/r" },
     ]);
     expect(auth).toBe("token t0k");
     expect(await f.readFile("o/r", "h1", "bun.lock")).toBe("LOCK");
@@ -212,7 +212,7 @@ type MemStatus = StatusState | { state: StatusState; creator: string };
 
 function memForge(files: Record<string, string>, statuses: Record<string, MemStatus> = {}, changed?: Record<number, string[]>, extra: Pull[] = [], forkedAt: Record<string, string> = {}): Forge & { log: string[]; comments: Record<number, string> } {
   const log: string[] = [];
-  const pr = (number: number, headRef: string, headSha: string): Pull => ({ number, headRef, headSha, baseSha: "b", author: "renovate[bot]", headRepo: "o/r", baseRepo: "o/r" });
+  const pr = (number: number, headRef: string, headSha: string): Pull => ({ number, headRef, headSha, baseRef: "main", baseSha: "b", author: "renovate[bot]", headRepo: "o/r", baseRepo: "o/r" });
   const pulls = [pr(1, "renovate/yaml", "h1"), pr(2, "feature/x", "h2"), pr(3, "renovate/done", "h3"), ...extra];
   // A final state the gate posted carries its own comment binding that verdict to the head, as the gate writes it.
   const comments: Record<number, string> = {};
@@ -228,6 +228,7 @@ function memForge(files: Record<string, string>, statuses: Record<string, MemSta
     changedFiles: async (_r, n) => changed?.[n] ?? changedPaths(files, pulls.find((p) => p.number === n)!.headSha),
     openPulls: async () => pulls,
     mergeBase: async (_r, p) => forkedAt[p.headSha] ?? p.baseSha,
+    branchSha: async () => "b",
     readFile: async (_r, sha, path) => files[`${sha}:${path}`],
     statusOf: async (_r, sha) => {
       const s = statuses[sha];
@@ -255,7 +256,7 @@ describe("runGate", () => {
 
   test("a fork PR or one not authored by the update bot is never gated, whatever its branch", async () => {
     const files = { "b:bun.lock": LOCK("2.8.1"), "h4:bun.lock": LOCK("2.8.3"), "h5:bun.lock": LOCK("2.8.3"), "h6:bun.lock": LOCK("2.8.3") };
-    const fork: Pull = { number: 4, headRef: "renovate/x", headSha: "h4", baseSha: "b", author: "renovate[bot]", headRepo: "mallory/r", baseRepo: "o/r" };
+    const fork: Pull = { number: 4, headRef: "renovate/x", headSha: "h4", baseRef: "main", baseSha: "b", author: "renovate[bot]", headRepo: "mallory/r", baseRepo: "o/r" };
     const human: Pull = { ...fork, number: 5, headSha: "h5", headRepo: "o/r", author: "mallory" };
     const gone: Pull = { ...fork, number: 6, headSha: "h6", headRepo: "" };
     const forge = memForge(files, { h3: "failure" }, undefined, [fork, human, gone]);
@@ -266,7 +267,7 @@ describe("runGate", () => {
 
   test("each PR not gated is logged with the reason: branch, author or fork", async () => {
     const files = { "b:bun.lock": LOCK("2.8.1"), "h1:bun.lock": LOCK("2.8.3") };
-    const fork: Pull = { number: 4, headRef: "renovate/x", headSha: "h4", baseSha: "b", author: "renovate[bot]", headRepo: "mallory/r", baseRepo: "o/r" };
+    const fork: Pull = { number: 4, headRef: "renovate/x", headSha: "h4", baseRef: "main", baseSha: "b", author: "renovate[bot]", headRepo: "mallory/r", baseRepo: "o/r" };
     const human: Pull = { ...fork, number: 5, headSha: "h5", headRepo: "o/r", author: "renovate" };
     const lines: string[] = [];
     await runGate({ forge: memForge(files, { h3: "failure" }, undefined, [fork, human]), repo: "o/r", log: (l) => lines.push(l), review: async (c) => result(c, "land") });
@@ -279,7 +280,7 @@ describe("runGate", () => {
 
   test("bot logins are configurable and replace the defaults", async () => {
     const files = { "b:bun.lock": LOCK("2.8.1"), "h5:bun.lock": LOCK("2.8.3") };
-    const own: Pull = { number: 5, headRef: "renovate/x", headSha: "h5", baseSha: "b", author: "Renovate-Self", headRepo: "o/r", baseRepo: "o/r" };
+    const own: Pull = { number: 5, headRef: "renovate/x", headSha: "h5", baseRef: "main", baseSha: "b", author: "Renovate-Self", headRepo: "o/r", baseRepo: "o/r" };
     const out = await runGate({ forge: memForge(files, { h3: "failure" }, undefined, [own]), repo: "o/r", botLogins: ["renovate-self"], review: async (c) => result(c, "land") });
     expect(out.map((p) => p.number)).toEqual([5]);
   });
@@ -1226,5 +1227,77 @@ describe("runGate compares a PR with its merge base (OUP-787)", () => {
     expect(pr!.state).toBe("pending");
     expect(forge.log).toContain("status h1 pending gate error: forge GET compare: 500");
     expect(forge.log.filter((l) => l.includes("success"))).toEqual([]);
+  });
+});
+
+// Comparing with the merge base must not hide a lockfile the base branch added after the PR forked: the merged tree has it.
+describe("runGate and a lockfile the base added after the fork (OUP-803)", () => {
+  const npmLock = (yaml: string) =>
+    JSON.stringify({ lockfileVersion: 3, packages: { "": { name: "app", dependencies: { yaml } }, "node_modules/yaml": { version: yaml, resolved: `https://registry.npmjs.org/yaml/-/yaml-${yaml}.tgz`, integrity: SRI("X") } } });
+  const bunLock = (workspaces: Record<string, unknown> = { "": { name: "app", dependencies: { yaml: "2.8.1" } } }) =>
+    JSON.stringify({ lockfileVersion: 1, workspaces, packages: { yaml: ["yaml@2.8.1", "", {}, SRI("X")] } });
+  const pkg = (yaml: string) => JSON.stringify({ name: "app", dependencies: { yaml } });
+  const fork = { "m:package-lock.json": npmLock("2.8.1"), "h1:package-lock.json": npmLock("2.8.3"), "m:package.json": pkg("2.8.1"), "h1:package.json": pkg("2.8.3") };
+  const tip = { "b:package-lock.json": npmLock("2.8.1"), "b:package.json": pkg("2.8.1") };
+  const run = async (files: Record<string, string>, changed = ["package-lock.json", "package.json"], lockPaths?: string[]) => {
+    const forge = memForge(files, { h3: "failure" }, { 1: changed }, [], { h1: "m" });
+    const [pr] = await runGate({ forge, repo: "o/r", lockPaths, review: async (c) => result(c, "land") });
+    return { state: pr!.state, log: forge.log.join("\n"), comment: forge.comments[1] ?? "" };
+  };
+
+  test("a PR that changes a dependency in a manifest fails: the lockfile the base added does not record it", async () => {
+    const r = await run({ ...fork, ...tip, "b:bun.lock": bunLock() });
+    expect(r.state).toBe("failure");
+    expect(r.log).toContain("status h1 failure cannot see dependency changes: package.json");
+    expect(r.comment).toContain("bun.lock, which the base added after this branch forked");
+  });
+  test("so does a workspace member's manifest that only that lockfile's workspaces name", async () => {
+    const member = (yaml: string) => JSON.stringify({ name: "a", dependencies: { yaml } });
+    const workspaces = { "": { name: "app" }, "packages/a": { name: "a", dependencies: { yaml: "2.8.1" } } };
+    const files = { ...fork, ...tip, "m:packages/a/package.json": member("2.8.1"), "h1:packages/a/package.json": member("2.8.3"), "b:bun.lock": bunLock(workspaces) };
+    const npmMember = (yaml: string) => npmLock(yaml).replace('"packages":{', '"packages":{"packages/a":{"name":"a"},');
+    const r = await run({ ...files, "m:package-lock.json": npmMember("2.8.1"), "h1:package-lock.json": npmMember("2.8.3") }, ["package-lock.json", "packages/a/package.json"]);
+    expect(r.comment).toContain("bun.lock, which the base added after this branch forked");
+  });
+  test("a PR that changes no manifest is not failed for it", async () => {
+    const r = await run({ ...fork, ...tip, "h1:package.json": pkg("2.8.1"), "b:bun.lock": bunLock() }, ["package-lock.json"]);
+    expect(r.state).toBe("success");
+  });
+  test("a lockfile the base added in a folder that does not cover the manifest fails nothing", async () => {
+    const r = await run({ ...fork, ...tip, "b:tools/bun.lock": bunLock() }, undefined, ["package-lock.json", "tools/bun.lock"]);
+    expect(r.state).toBe("success");
+  });
+  // A forge may list a PR with the base commit of its last push, older than what the base branch is on now.
+  const listedOld = (files: Record<string, string>) => {
+    const forge = memForge(files, { h3: "failure" }, { 1: ["package-lock.json", "package.json"] }, [], { h1: "m" });
+    const open = forge.openPulls;
+    forge.openPulls = async (r) => (await open(r)).map((p) => ({ ...p, baseSha: "m" }));
+    return forge;
+  };
+  test("the base branch is read as it is now, not at the commit the PR is listed with", async () => {
+    const forge = listedOld({ ...fork, ...tip, "b:bun.lock": bunLock() });
+    const [pr] = await runGate({ forge, repo: "o/r", review: async (c) => result(c, "land") });
+    expect(pr!.state).toBe("failure");
+    expect(forge.comments[1]).toContain("bun.lock, which the base added after this branch forked");
+  });
+  test("a base branch that cannot be read holds the PR", async () => {
+    const forge = memForge({ ...fork, ...tip }, {}, { 1: ["package-lock.json"] }, [], { h1: "m" });
+    forge.branchSha = async () => { throw new Error("forge GET branch: 404"); };
+    const [pr] = await runGate({ forge, repo: "o/r", review: async (c) => result(c, "land") });
+    expect(pr!.state).toBe("pending");
+    expect(forge.log.filter((l) => l.includes("success"))).toEqual([]);
+  });
+  test("a kept verdict that the waivers no longer match is judged again with the base branch's lockfiles", async () => {
+    const forge = listedOld({ ...fork, ...tip, "b:bun.lock": bunLock() });
+    forge.statusOf = async (_r, sha) => (sha === "h1" ? { state: "success", creator: SELF } : { state: "failure", creator: SELF });
+    forge.comments[1] = `${MARKER}\nan older comment\n`;
+    const waivers = [{ eco: "npm" as const, name: "other", version: "1.0.0", sha256: "a".repeat(64), reason: "r", who: "w", at: "2026-11-03T10:00:00.000Z" }];
+    const [pr] = await runGate({ forge, repo: "o/r", waivers, review: async (c) => result(c, "land") });
+    expect(pr!.state).toBe("failure");
+  });
+  test("a lockfile the base added that does not parse holds the PR", async () => {
+    const r = await run({ ...fork, ...tip, "b:bun.lock": "not a lockfile" });
+    expect(r.state).toBe("pending");
+    expect(r.log).toContain("cannot read bun.lock on the base branch");
   });
 });
