@@ -8,7 +8,7 @@
 // ERROR, not "nothing to update"; the tarball must come from the registry's own origin, not merely
 // mention it; the stuck lane counts "<name>=<latest>" like the brew lane.
 
-import { untrusted, type Reviewer } from "../review.ts";
+import { untrusted, type Reviewer, reviewPrompt } from "../review.ts";
 import { LOG_ONLY, type Exec } from "./exec.ts";
 import { reviewChunk } from "./verdict.ts";
 import { VERDICT_CONTRACT } from "./formula.ts";
@@ -367,6 +367,8 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
   const newDepHolds: string[] = [];
   /** Per package, the added dependencies read and the version each was read at: checked against what lands. */
   const readDeps = new Map<string, [string, string][]>();
+  /** The contents of each added dependency read, for the reviewer. */
+  const contents: { name: string; version: string; parts: string[] }[] = [];
   for (const [pkg, v] of outdated) {
     // A failed view is not "no scripts": what could not be read cannot be reviewed.
     const sv = await exec([o.npm, "view", `${pkg}@${v.next}`, "scripts", "--json"]);
@@ -436,6 +438,7 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
           if (nd.kind === "scannable") {
             depLines.push(`  read ${dn2}@${nd.version}: ${nd.files} files, none with a NUL byte, no install script; files: ${nd.paths.slice(0, 40).join(", ")}${nd.paths.length > 40 ? ` (+${nd.paths.length - 40} more)` : ""}`);
             readDeps.set(pkg, [...(readDeps.get(pkg) ?? []), [dn2, nd.version]]);
+            contents.push({ name: dn2, version: nd.version, parts: nd.parts });
           }
           else if (nd.kind === "unscannable") {
             // Not read, so it waits: once its version has been out for newDepDays days it goes on to the reviewer's verdict as not read.
@@ -500,14 +503,29 @@ One-line reason if FLAG. 6 lines max.`;
   const hard = npmHardHit(details) || hookHit;
   // A monotonic clock, as in reviewUpdate: a wall-clock step must not stretch or cut the budget.
   const deadline = o.reviewBudgetMs ? performance.now() + o.reviewBudgetMs : undefined;
-  const v = await reviewChunk(r, prompt, { ground: () => "GROUNDED", box: "review npm", ...(deadline !== undefined ? { left: () => deadline - performance.now() } : {}) });
+  const budget = deadline !== undefined ? { left: () => deadline - performance.now() } : {};
+  let v = await reviewChunk(r, prompt, { ground: () => "GROUNDED", box: "review npm", ...budget });
   log.push(...v.log);
+  // Each added dependency's contents, part by part under the same budget. The first part not approved holds the
+  // batch; a batch already held pays for no part.
+  let where = "";
+  read: for (const d of contents) {
+    for (const [i, part] of d.parts.entries()) {
+      if (hard || v.verdict !== "APPROVE") break read;
+      const at = `${d.name}@${d.version}`;
+      const ask = reviewPrompt({ eco: "npm", name: d.name, from: "none", to: d.version }, { hard: [], soft: [] }, part, i, d.parts.length, "all");
+      v = await reviewChunk(r, ask, { ground: () => "GROUNDED", box: `review npm ${logText(at)} ${i + 1}/${d.parts.length}`, ...budget });
+      log.push(...v.log);
+      if (v.verdict !== "APPROVE") where = ` (added dependency ${regText(at)}, part ${i + 1}/${d.parts.length})`;
+    }
+  }
   let reason = "";
   if (hard) {
     log.push(`${label}: STRUCTURAL FLAG (pre-gate) — ${hard}`);
     reason = `FLAG: ${hard} (structural pre-gate)`;
   } else if (v.verdict === "UNAVAILABLE") reason = v.spent ? `review time budget (${o.reviewBudgetMs} ms) spent: manual review` : "reviewer unavailable";
   else if (v.verdict === "FLAG") reason = regText(v.reason ?? "FLAG");
+  if (reason && !hard) reason += where;
   // The reviewer's words are free text: one shaped like an off-version line would be read back as an install that already happened.
   if (reason && OFF_VERSION.test(`FLAGGED — ${reason}`)) reason = `FLAG: ${reason}`;
   if (reason) {

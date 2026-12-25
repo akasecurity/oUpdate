@@ -20,7 +20,8 @@
 // reviewed (chunkedReview); a symlink resolving out of the plugin holds it unreviewed. Only an APPROVE, or a waiver for that candidate's tree hash (`oupdate waive add --eco claude-plugin`), updates it. The installed
 // record and tree are kept first; after the update attempt (a failed one too) the installed tree must hash to the reviewed
 // candidate, or the old install is put back (else the plugin is uninstalled) and the part FAILED. A verdict is kept per plugin and
-// candidate hash in <stateDir>/claude-plugin-verdicts.json, so the same candidate is not reviewed again; a changed candidate is.
+// candidate hash in <stateDir>/claude-plugin-verdicts.json, so the same candidate is not reviewed again
+// (an APPROVE given on an older form of the file diff is); a changed candidate is.
 // Auto-update (OUP-517): Claude Code's own background pass (after a session's first message) refreshes every marketplace with
 // auto-update on and updates its plugins, outside the review, hash and rollback above. Per marketplace of a user-scope plugin,
 // the lane reads the effective setting the way Claude Code does: autoUpdate on a managed, then the profile's settings.json

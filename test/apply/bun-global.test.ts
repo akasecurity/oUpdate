@@ -56,7 +56,7 @@ function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; lat
     trackStuck: () => [],
     record: async (e) => void records.push(...e),
     ...(o.budgetMs !== undefined ? { reviewBudgetMs: o.budgetMs } : {}),
-    ...(o.readFresh ? { newDep: async (name: string, version: string) => ({ kind: "scannable" as const, version, files: 3, paths: [`${name}/index.js`] }) } : {}),
+    ...(o.readFresh ? { newDep: async (name: string, version: string) => ({ kind: "scannable" as const, version, files: 3, paths: [`${name}/index.js`], parts: [] }) } : {}),
     ...(o.days !== undefined ? { newDepDays: o.days } : {}),
     ...(o.daysNote !== undefined ? { newDepDaysNote: o.daysNote } : {}),
     into,
