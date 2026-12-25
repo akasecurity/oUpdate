@@ -1,6 +1,7 @@
 // Install-time closure of one npm artifact. A command we cannot reduce to a known
 // form holds the release. Caps hold too: a long pattern, a glob we do not expand,
 // or more keys than the star walk is allowed to touch.
+import { table } from "./table.ts";
 import { flagBody, optNameGroup } from "./shell-classes.ts";
 import { sudoOpt, sudoLookupDir, sudoLookupDirAttached, sudoShellFlag, SUDO_SHORT_VALUE } from "./sudo-opts.ts";
 import { FLOCK_STEP, WRAP_STEP, wrapStep } from "./wrap-step.ts";
@@ -10,6 +11,10 @@ import { gypCommands, starMatch, STAR_KEY_MAX, STAR_PATTERN_MAX, STAR_TEXT_MAX, 
 
 export interface InstallView {
   hold?: string;
+  // Further readings, each compared on its own, so they only add holds: the files a program runs searched whatever they are
+  // called, and the escapes in templates written out.
+  second?: InstallView;
+  spelled?: InstallView;
   // the install texts over LONG_TEXT_MAX: each one holds
   long?: string[];
   // every cap the two readings stopped on (hold is the first)
@@ -2126,7 +2131,7 @@ let operandReads = 0;
 export function operandReadCount(): number {
   return operandReads;
 }
-function codeOnly(text: string, watch: string[] = [], keep = false, strings?: SpanNote[], regexes?: number[]): string | undefined {
+function codeOnly(text: string, watch: string[] = [], keep = false, strings?: SpanNote[], regexes?: number[], templates?: number[]): string | undefined {
   type Tok = { k: "word" | "num" | "str" | "tpl" | "regex" | "punct" | "priv"; t: string };
   let out = "";
   // The last character of `out` that is not white space. Kept as the text grows: reading it back from `out` would flatten the string at every backtick.
@@ -2161,10 +2166,12 @@ function codeOnly(text: string, watch: string[] = [], keep = false, strings?: Sp
   let opened = false;
   const template = (st: number): boolean => {
     opened = false;
+    const from = i;
     for (; i < n; i++) {
       const c = text[i]!;
       if (c === "\\") i++;
       else if (c === "`") {
+        templates?.push(from, i);
         i++;
         // A closing backtick leaves "" so the tokens on either side of a template never join in the output.
         // A template that opens here and holds no substitution is one plain string, whose escapes are read like a quoted one.
@@ -2173,6 +2180,7 @@ function codeOnly(text: string, watch: string[] = [], keep = false, strings?: Sp
         add(keep ? text.slice(st, i) : '""');
         return true;
       } else if (c === "$" && text[i + 1] === "{") {
+        templates?.push(from, i);
         i += 2;
         braces.push(true);
         strings?.push({ raw: "", at: out.length, len: i - st - 2, mask: true });
@@ -2379,6 +2387,55 @@ function codeOnly(text: string, watch: string[] = [], keep = false, strings?: Sp
   return out;
 }
 
+// An escape in a template may spell a name the name checks never see. The copy made here has each such escape written out, in
+// template text only and only where the character cannot end or open anything. It is read on its own (see installViewMemo).
+const SPELLS = /\\(?:[xu]|\r|\n|[^0-9nrtbfv\\`$])/;
+const ESCAPE = /\\(?:x([0-9a-fA-F]{2})|u\{([0-9a-fA-F]{1,6})\}|u([0-9a-fA-F]{4})|(\r\n|[\s\S]))/g;
+const spellPiece = (piece: string): string =>
+  piece.replace(ESCAPE, (whole, x?: string, braced?: string, u?: string, one?: string) => {
+    if (one !== undefined) return /^[\r\n\u2028\u2029]/.test(one) ? "" : /^[^0-9nrtbfvxu\\`$]$/.test(one) ? one : whole;
+    const c = String.fromCodePoint(Math.min(parseInt((x ?? braced ?? u)!, 16), 0x10ffff));
+    return /^[ -~]$/.test(c) && !/[\\`$]/.test(c) ? c : whole;
+  });
+function spelledOut(text: string): string {
+  if (!text.includes("`") || !SPELLS.test(text)) return text;
+  const at: number[] = [];
+  const lexed = budgeted(text.length, () => codeOnly(text, [], false, undefined, undefined, at), () => undefined);
+  if (lexed === undefined) return text;
+  let out = "";
+  let done = 0;
+  for (let k = 0; k < at.length; k += 2) {
+    out += text.slice(done, at[k]) + spellPiece(text.slice(at[k], at[k + 1]));
+    done = at[k + 1]!;
+  }
+  return out + text.slice(done);
+}
+// A script of a manifest is a command line, where a template sits inside quotes: every pair of backticks is written out.
+const spelledCommand = (cmd: string): string => (SPELLS.test(cmd) ? cmd.replace(/`[^`]*`/g, spellPiece) : cmd);
+function spelledScripts(scripts: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(scripts).map(([name, cmd]) => [name, typeof cmd === "string" ? spelledCommand(cmd) : cmd]));
+}
+// Set while the spelled-out reading runs.
+let spelling = false;
+const TEMPLATE_FILE = /(?:\.(?:[cm]?[jt]s|[jt]sx)|(?:^|\/)[^./]+)$/i;
+// The files as the spelled-out reading sees them: a script is spelled out when it is first read, so one nothing reaches costs nothing.
+class SpelledFiles extends Map<string, Uint8Array> {
+  private done = new Map<string, Uint8Array>();
+  constructor(private plain: FileMap, private run: ReadonlyMap<string, unknown>) {
+    super(plain);
+  }
+  override get(key: string): Uint8Array | undefined {
+    const seen = this.done.get(key);
+    if (seen) return seen;
+    const bytes = this.plain.get(key);
+    if (!bytes || !(TEMPLATE_FILE.test(key) || this.run.has(key)) || !bytes.includes(0x60) || !bytes.includes(0x5c)) return bytes;
+    const text = dec.decode(bytes);
+    const out = spelledOut(text);
+    const got = out === text ? bytes : new TextEncoder().encode(out);
+    this.done.set(key, got);
+    return got;
+  }
+}
 // A backslash or a non-ASCII character in code can spell or hide a name (an escaped identifier, a no-break space), and no
 // test below would see it. The file is not static; text inside strings and comments does not count.
 function hidesNames(code: string | undefined): boolean {
@@ -4055,7 +4112,7 @@ function openerBefore(code: string, to: number): number {
   }
   return -1;
 }
-const PAIR: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
+const PAIR: Record<string, string> = table<Record<string, string>>({ "(": ")", "[": "]", "{": "}" });
 
 // True when the name at [p, q) sits in a binding: a parameter list, a catch clause, a destructuring pattern (declared, assigned
 // or a for-of/for-in target). The brackets around it are climbed: a member key, a call's arguments, a block or a statement
@@ -5492,7 +5549,7 @@ function scanDone(ctx: Ctx, key: string): boolean {
 }
 
 function scanJs(ctx: Ctx, key: string): void {
-  if (ctx.hold || scanDone(ctx, key) || !/\.(?:js|cjs|mjs)$/i.test(key)) return;
+  if (ctx.hold || scanDone(ctx, key) || !(/\.(?:js|cjs|mjs)$/i.test(key) || runAs?.get(key) === "js")) return;
   if (ctx.fromGyp) ctx.gypScanned.add(key);
   const text = dec.decode(ctx.bytes.get(key));
   noteLong(key, text);
@@ -12413,7 +12470,7 @@ const NPX_NO_DASH_VALUE = new Set(["--tag", "--scope"]);
 const RUNNER_VALUE_OPTS = new Set(["-p", "--package", "-c", "--call", "-w", "-C", "--dir", "--cwd", "-F", "--filter", ...NPX_VALUE_NAMES.map((n) => `--${n}`)]);
 // Subcommands that are the package manager's own commands, not a script or a bin, per manager: yarn runs a script or a bin for any
 // other word (yarn build, yarn test), pnpm's test and start run scripts only, bun's build, test and repl are its own.
-const PM_OWN: Record<string, Set<string>> = {
+const PM_OWN: Record<string, Set<string>> = table<Record<string, Set<string>>>({
   yarn: new Set(["exec", "dlx", "set", "node", "install", "add", "remove", "upgrade", "up", "upgrade-interactive", "outdated", "audit", "list", "why", "info", "publish",
     "pack", "version", "versions", "link", "unlink", "import", "cache", "config", "global", "login", "logout", "owner", "tag", "team", "licenses", "check", "autoclean",
     "generate-lock-entry", "help", "policies", "plugin", "dedupe", "constraints", "explain", "rebuild", "patch", "patch-commit", "unplug", "workspace", "workspaces",
@@ -12424,7 +12481,7 @@ const PM_OWN: Record<string, Set<string>> = {
     "dedupe", "self-update", "approve-builds", "ignored-builds", "sbom", "view", "info", "login", "logout", "version", "owner", "tag", "team", "help"]),
   bun: new Set(["x", "exec", "test", "repl", "install", "i", "add", "a", "remove", "rm", "update", "outdated", "audit", "link", "unlink", "pm", "build", "init", "create",
     "c", "upgrade", "publish", "patch", "patch-commit", "info", "why", "help", "completions", "feedback"]),
-};
+});
 
 // A package spec or program word whose name is unresolved (`$K`, `@s/$K`, `$K@latest`). A path (`./bin/$X`) is not a package name, and `prettier@$V`
 // names prettier with only its version open: only plain version text after the `@` releases (`foo@npm:$K` and `git+ssh://git@host/$K` name a package).
@@ -12621,14 +12678,14 @@ function commandWordsOf(ws: string[]): string[] {
 // Options with which a wrapper runs nothing: it only looks the command up, lists or prints its help or version.
 // sudo -l, -V and -h list, print or ask for help, and -K refuses a command; -k (--reset-timestamp) still runs it. command -v and -V only
 // look the name up. A cluster is read letter by letter up to an option that takes a value (sudo -uwill: -u with the value "will").
-const WRAPPER_LOOKUP: Record<string, { long: RegExp; short: string; value: string }> = {
+const WRAPPER_LOOKUP: Record<string, { long: RegExp; short: string; value: string }> = table<Record<string, { long: RegExp; short: string; value: string }>>({
   command: { long: /^$/, short: "vV", value: "" },
   sudo: { long: /^--(?:list|version|help|remove-timestamp)$/, short: "lVhK", value: Object.keys(SUDO_SHORT_VALUE).join("") },
   env: { long: /^--(?:help|version)$/, short: "", value: "uCPSaLU" },
   nice: { long: /^--(?:help|version)$/, short: "", value: "n" },
   timeout: { long: /^--(?:help|version)$/, short: "", value: "sk" },
   xargs: { long: /^--(?:help|version)$/, short: "", value: "ILnPsdEa" },
-};
+});
 // Reads a command that is only looked up (command -v, sudo -l, npm exec --help): no bin of this package is read for it, and it keeps
 // read-once records of its own (scripts, sh files, scanned files, bins), kept across lookups, so nothing it reads without its bins counts
 // as read for a later real run of the same script or file, and a script read once under a lookup is not read again under one. Its
@@ -12688,7 +12745,7 @@ function wrapperLookup(wrapper: string, o: string): boolean {
   return false;
 }
 // Wrappers that run the command after them, and their options that take the next word as a value.
-const WRAPPER_VALUE_OPTS: Record<string, Set<string>> = {
+const WRAPPER_VALUE_OPTS: Record<string, Set<string>> = table<Record<string, Set<string>>>({
   env: new Set(["-u", "--unset", "-C", "--chdir", "-P", "-a", "--argv0", "-L", "-U"]),
   exec: new Set(["-a"]),
   command: new Set(),
@@ -12707,9 +12764,9 @@ const WRAPPER_VALUE_OPTS: Record<string, Set<string>> = {
   chrt: new Set(),
   arch: new Set(),
   builtin: new Set(),
-};
+});
 // Words the wrapper takes after its options that are not the command (timeout's duration, chrt's priority).
-const WRAPPER_OPERANDS: Record<string, number> = { timeout: 1, chrt: 1 };
+const WRAPPER_OPERANDS: Record<string, number> = table<Record<string, number>>({ timeout: 1, chrt: 1 });
 // A runner's command, marked: SCRIPT_MARK where the package manager runs a script of that name first (yarn tool, pnpm tool, bun run
 // tool), so the package's scripts decide it when the mark is read; BIN_MARK elsewhere (npx tool).
 function runnerMarks(ws: string[], k: number): string[] {
@@ -13212,10 +13269,83 @@ function noteRunDeclaration(ctx: Ctx, argv: string[], i: number, bin: string): v
     if (bytes.length > LONG_TEXT_MAX) noteLong(key, dec.decode(bytes));
   }
 }
+// A file a program runs that the reader does not search by its name (`node t/a.txt`, `make -f t/a.mk`): the first reading only
+// records it, with the language of the program, and a second reading searches it. The first reading is left as it was.
+type RunAs = "js" | "py" | "rb" | "pl" | "sh" | "names";
+let runUnread = new Map<string, RunAs>();
+// Set while the second reading runs.
+let runAs: Map<string, RunAs> | undefined;
+const SEARCHED_BY_NAME = /\.(?:js|cjs|mjs|py|rb|sh|bash|ts|tsx|mts|cts|pl|json|node|gyp|gypi)$/i;
+const FILE_FLAG = /^(?:-r|--require|--import|--loader|--experimental-loader|-f|--file|--makefile)$/;
+const ATTACHED_FILE = /^(?:--(?:require|import|loader|experimental-loader|file|makefile)=|-f(?=.))/;
+// The programs whose script is an operand; the others (make, awk, sed) run only what -f names.
+function programLang(bin: string): { lang: RunAs; flagOnly?: boolean } | undefined {
+  if (/^(?:node|nodejs|bun|deno|tsx|ts-node)$/.test(bin)) return { lang: "js" };
+  if (/^(?:python[0-9.]*|py)$/.test(bin)) return { lang: "py" };
+  if (bin === "ruby") return { lang: "rb" };
+  if (bin === "perl") return { lang: "pl" };
+  if (/^(?:sh|bash|dash|zsh|ksh|ash)$/.test(bin)) return { lang: "sh" };
+  if (/^(?:csh|tcsh|fish|lua|php)$/.test(bin)) return { lang: "names" };
+  if (/^(?:make|gmake|awk|gawk|nawk|mawk|sed)$/.test(bin)) return { lang: "names", flagOnly: true };
+  return undefined;
+}
+function noteRunUnread(ctx: Ctx, argv: string[], i: number, bin: string): void {
+  let program = programLang(bin);
+  // behind a package runner (`npx node x`, `yarn node x`) the program is a later word
+  if (!program && PKG_RUNNERS.test(runnerName(bin))) {
+    while (i < argv.length && !(program = programLang(runnerName(argv[i]!)))) i++;
+    i++;
+  }
+  if (!program) return;
+  for (let k = i; k < argv.length; k++) {
+    const attached = ATTACHED_FILE.exec(argv[k]!)?.[0];
+    const word = attached ? argv[k]!.slice(attached.length) : argv[k]!;
+    const flagged = Boolean(attached) || FILE_FLAG.test(argv[k - 1] ?? "");
+    if ((program.flagOnly && !flagged) || !word || word.startsWith("-")) continue;
+    const rel = ctx.cwd && !word.startsWith("/") ? joinDir(ctx.cwd, word) : undefined;
+    const logical = rel !== undefined && findKey(ctx, normalize(rel)) ? normalize(rel) : normalize(word);
+    const key = findKey(ctx, logical);
+    if (!key) continue;
+    const base = key.slice(key.lastIndexOf("/") + 1);
+    if (base.includes(".") && !SEARCHED_BY_NAME.test(base)) {
+      if (!runAs) runUnread.set(key, program.lang);
+      else {
+        // the second reading takes the file in here: not every spelling of it is read as a file name elsewhere
+        markHookFile(ctx, logical);
+        addLogical(ctx, logical);
+      }
+    }
+    // the first file that follows no option is the script, and the words after it are its arguments (one after an option may be its value)
+    if (!flagged && !(k > i && argv[k - 1]!.startsWith("-"))) return;
+  }
+}
+function parsesAsJs(text: string): boolean {
+  if (text.length > LONG_TEXT_MAX) return false; // it holds by its length
+  try {
+    new Bun.Transpiler({ loader: "js" }).scan(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+// The files of the package a text names: each word is read as a quoted string of a script is, from the package root and from
+// the text's own folder.
+function followNamed(ctx: Ctx, key: string, text: string): void {
+  const words = new Set(text.match(/[A-Za-z0-9_@.+\/-]+/g));
+  jsStep(words.size);
+  for (const word of words) {
+    if (ctx.hold) return;
+    if (!/[./]/.test(word) || !/[A-Za-z0-9_]/.test(word)) continue;
+    addLiteralToken(ctx, word);
+    const near = relFrom(key, word.startsWith("/") ? `.${word}` : word.startsWith(".") ? word : `./${word}`);
+    if (near && findFile(ctx, near) !== undefined) addLogical(ctx, near);
+  }
+}
 // loaderAdd: followLoaders is adding this very key, so the scan cap does not charge it. Only this key: a script it reaches scans under the plain rule.
 function scanAdded(ctx: Ctx, key: string, loaderAdd = false): void {
   if (ctx.hold || scanDone(ctx, key)) return;
   const base = key.slice(key.lastIndexOf("/") + 1);
+  const as = runAs?.get(key);
   if (/\.(?:js|cjs|mjs)$/i.test(base)) {
     scanJs(ctx, key);
     return;
@@ -13233,9 +13363,22 @@ function scanAdded(ctx: Ctx, key: string, loaderAdd = false): void {
   const bytes = ctx.bytes.get(key)!;
   const text = dec.decode(bytes);
   // only the types scanAddedOther reads: data, declaration and binary files are compared, never searched
-  if (base.includes(".") ? /\.(?:py|rb|sh|bash|ts|tsx|mts|cts|pl)$/i.test(base) && !DECLARATION_FILE.test(base) : !programHeader(bytes)) noteLong(key, text);
+  if (as) noteLong(key, text);
+  if (as === "js" && parsesAsJs(text)) {
+    scanJs(ctx, key);
+    return;
+  }
+  else if (base.includes(".") ? /\.(?:py|rb|sh|bash|ts|tsx|mts|cts|pl)$/i.test(base) && !DECLARATION_FILE.test(base) : !programHeader(bytes)) noteLong(key, text);
   // A file that is not JavaScript is read under an allowance of its own: it is not charged to the JavaScript file whose scan reached it.
-  budgeted(text.length, () => scanAddedOther(ctx, key, base, text), () => fail(ctx, "scanner fault"));
+  // Read as shell, a file of another language is not understood and takes every file in: it is searched for the files it names
+  // instead. So is a file node runs that does not parse as JavaScript.
+  if (as === "names" || (as === "js" && !parsesAsJs(text))) {
+    ctx.scanned.add(key);
+    budgeted(text.length, () => followNamed(ctx, key, text), () => fail(ctx, "scanner fault"));
+    return;
+  }
+  // a file a program runs is read as that program's language: the language stands for its ending
+  budgeted(text.length, () => scanAddedOther(ctx, key, as ? `run.${as}` : base, text), () => fail(ctx, "scanner fault"));
 }
 
 function scanAddedOther(ctx: Ctx, key: string, base: string, text: string): void {
@@ -13698,16 +13841,16 @@ function logicalLinesAt(text: string, heredocs: string[] | undefined, capped: { 
 const SCRIPT_RUNNERS = new Set(["npm", "yarn", "pnpm", "bun", "run-s", "run-p", "npm-run-all"]);
 const STAGE_SCRIPT_WORDS = new Set(["test", "t", "tst", "start", "stop", "restart"]);
 // npm words that run lifecycle scripts without naming them: the scripts each one runs.
-const NPM_LIFECYCLE: Record<string, string[]> = {
+const NPM_LIFECYCLE: Record<string, string[]> = table<Record<string, string[]>>({
   it: ["test"],
   cit: ["test"],
   "install-test": ["test"],
   "install-ci-test": ["test"],
   pack: ["prepack", "prepare", "postpack"],
   version: ["preversion", "version", "postversion"],
-};
+});
 // The lifecycle words that also run a named script themselves: --ignore-scripts does not stop that one.
-const NPM_RUNS_NAMED: Record<string, string[]> = { it: ["test"], cit: ["test"], "install-test": ["test"], "install-ci-test": ["test"] };
+const NPM_RUNS_NAMED: Record<string, string[]> = table<Record<string, string[]>>({ it: ["test"], cit: ["test"], "install-test": ["test"], "install-ci-test": ["test"] });
 // `npm pack` and `npm version` run this package's lifecycle scripts only for a directory spec (pack) or a version operand
 // (version): `npm pack ms@2.1.3` packs a registry package and a bare `npm version` only lists versions.
 // A literal registry spec: a name or @scope/name with an optional @tag, range or version that is not a path. A bare word with no
@@ -14525,7 +14668,7 @@ const STAGE_PM = /^(?:npm|npx|yarn|pnpm)$/;
 const PM_LOOKUP = new Set(["ls", "list", "view", "info", "config", "outdated", "audit", "help", "prefix", "root", "bin", "whoami", "version", "show", "search"]);
 const STAGE_PREFIX = /^(?:env|command|builtin|exec|nohup|time|nice|sudo|stdbuf|timeout)$/;
 // The flags of a prefix command that take a separate value: that word is not the command.
-const PREFIX_VALUE_FLAG: Record<string, { test(w: string): boolean }> = {
+const PREFIX_VALUE_FLAG: Record<string, { test(w: string): boolean }> = table<Record<string, { test(w: string): boolean }>>({
   nice: /^(?:-n|--adjustment)$/,
   sudo: { test: (w: string): boolean => sudoOpt(w).kind === "next" },
   env: ENV_STAGE_VALUE_OPT,
@@ -14533,7 +14676,7 @@ const PREFIX_VALUE_FLAG: Record<string, { test(w: string): boolean }> = {
   timeout: /^(?:-s|-k|--signal|--kill-after)$/,
   stdbuf: /^(?:-i|-o|-e|--input|--output|--error)$/,
   time: /^(?:-f|-o|--format|--output)$/,
-};
+});
 const LAUNCHER_STAGE = /^(?:flock|cross-env|dotenv|dotenv-cli|env-cmd)$/;
 const MAX_LAUNCHER_WALKS = 16;
 // System programs that run another program or script from their arguments and that no branch of the stage reader reads: never a known name, whatever their place in the plain lists.
@@ -14543,11 +14686,11 @@ const STDIN_RUNNER = /^(?:fish|lua|pwsh)$/;
 // An unquoted glob in a command word (`[s]h`, `../../bin/s?`, `/usr/bin/ba*`): the shell expands it to a file it matches, which may be a runner.
 const GLOB_WORD = /[*?]|\[[^\]\/]+\]/;
 // The options of STDIN_RUNNER: `value` takes the next word, `code` names the program (pwsh: `-` as its value is standard input), `quit` runs none; `codeAt` is a short code option with its program attached (`fish -c"echo hi"`, `lua -e"x"`).
-const STDIN_RUNNER_OPTS: Record<string, { value: RegExp; code: RegExp; quit: RegExp; codeAt?: RegExp }> = {
+const STDIN_RUNNER_OPTS: Record<string, { value: RegExp; code: RegExp; quit: RegExp; codeAt?: RegExp }> = table<Record<string, { value: RegExp; code: RegExp; quit: RegExp; codeAt?: RegExp }>>({
   fish: { value: /^(?:-[Cdo]|--init-command|--debug|--debug-output|--profile|--profile-startup|--features|-f)$/, code: /^(?:-[a-z]*c|--command)$/, quit: /^(?:-[a-z]*[vhn][a-z]*|--version|--help|--no-execute)$/, codeAt: /^-[a-z]*c./s },
   lua: { value: /^-l$/, code: /^-e$/, quit: /^-v$/, codeAt: /^-e./s },
   pwsh: { value: /^-(?:ex|executionpolicy|ep|w|wd|workingdirectory|config|configurationname|custompipename|if|inputformat|o|of|outputformat|windowstyle|settingsfile)$/i, code: /^-(?:c|command|e|ec|encodedcommand|f|file|cwa|commandwithargs)$/i, quit: /^-(?:v|version|h|help|\?)$/i },
-};
+});
 // Whether fish, lua or pwsh given these words (the name first) reads its program from standard input: no script and no code option, `-` as the script, or pwsh's `-Command -` / `-File -`.
 // lua with -e or -v and no script runs no standard input; an option the table does not know is read as a flag with no value.
 function stdinProgram(name: string, w: string[]): boolean {
@@ -15113,7 +15256,7 @@ function runnerFlags(name: string): { code: RegExp; value: RegExp } {
   // zsh's O is a plain flag (no value): only an o names an option there.
   if (SHELL_RUNNER.test(name)) return { code: /^-[A-Za-z]*c[A-Za-z]*$/, value: name === "zsh" ? /^(?:-o|--rcfile|--init-file)$/ : /^(?:-o|-O|--rcfile|--init-file)$/ };
   const key = /^(?:node|nodejs)$/.test(name) ? "node" : /^(?:python[0-9.]*|py)$/.test(name) ? "python" : name;
-  const spec = STDIN_INTERPS[key];
+  const spec = Object.hasOwn(STDIN_INTERPS, key) ? STDIN_INTERPS[key] : undefined;
   if (!spec) return { code: /^$/, value: /^$/ };
   return { code: spec.code, value: key === "node" ? new RegExp(spec.value.source.replace(/\)\$$/, "|--title)$")) : spec.value };
 }
@@ -15132,14 +15275,14 @@ function benignSub(b: string): boolean {
 }
 const BENIGN_SUB = /^(?:nproc(?: --all)?|uname(?: -[smrpio])?|arch|getconf (?:_?NPROCESSORS_[A-Z]+|PAGE_?SIZE|ARG_MAX|LONG_BIT)|sysctl -n (?:hw\.(?:ncpu|logicalcpu|physicalcpu|activecpu|availcpu|memsize|pagesize|cpufrequency|l[123]dcachesize|cachelinesize))|node (?:-v|--version))$/;
 // Flags whose substituted value is a number or a target, not a program.
-const SAFE_FLAG_SUB: Record<string, RegExp> = {
+const SAFE_FLAG_SUB: Record<string, RegExp> = table<Record<string, RegExp>>({
   make: /^-j/,
   gmake: /^-j/,
   ninja: /^-j/,
   cmake: /^-D(?:CMAKE_BUILD_TYPE|CMAKE_INSTALL_PREFIX|CMAKE_OSX_ARCHITECTURES|CMAKE_OSX_DEPLOYMENT_TARGET|BUILD_TESTING|BUILD_SHARED_LIBS|[A-Z0-9_]*_VERSION)(?::[A-Z]+)?=/,
   "node-gyp": /^--(?:target|arch|jobs|dist-url|runtime)(?:=|$)/,
   "prebuild-install": /^--(?:target|arch|runtime|platform)(?:=|$)/,
-};
+});
 
 // True when a stage of the line (or of a substitution in it) may run a file of the package that the text does not name.
 // Only plain commands (SHELL_PLAIN, PLAIN_CMDS) are quiet with a substitution in an argument: any other command may run what
@@ -16603,11 +16746,11 @@ function dispatchRuns(ctx: Ctx, argv: string[], i: number): void {
   }
 }
 
-const WORKSPACE_WIDEN: Record<"yarn" | "pnpm" | "bun", RegExp> = {
+const WORKSPACE_WIDEN: Record<"yarn" | "pnpm" | "bun", RegExp> = table<Record<"yarn" | "pnpm" | "bun", RegExp>>({
   pnpm: /^(?:-[A-Za-z]*[FCrw].*|--filter(?:-prod)?(?:=.*)?|--dir(?:=.*)?|--prefix(?:=.*)?|--recursive(?:=.*)?|--workspace-root(?:=.*)?|recursive|m|multi)$/,
   yarn: /^(?:--cwd(?:=.*)?|-C.*|workspace|workspaces)$/, // -C is no yarn flag; hold it, not a skip
   bun: /^(?:-F.*|--filter(?:=.*)?|--cwd(?:=.*)?|--workspaces)$/,
-};
+});
 // npm reaches another package with --prefix/-C, -w/--workspace and --workspaces/-ws.
 const NPM_WORKSPACE_WIDEN = /^(?:--(?:user|global)config(?:=.*)?|--prefix(?:=.*)?|-C.*|-w.*|--workspaces?(?:=.*)?|--include-workspace-root(?:=.*)?|-iwr)$/;
 const RUNNER_BUILTINS = new Set(["exec", "x", "dlx", "create", "init", "add", "remove", "rm", "install", "i", "link", "up", "upgrade", "update", "pm", "patch", "set", "config", "node", "workspace", "workspaces", "rebuild", "unplug"]);
@@ -16879,13 +17022,43 @@ const READS_ZERO = /\$\{?0|\$\{[^}]*[!@*:[]|\beval\b|\$\(|`|ARGV0|ARGZERO|BASHPI
 // printf), or it is `env -i` (or `-`, `--ignore-environment`), which empties the environment the assignments were put in.
 // Names the scanned text defines as functions (`echo() { ...; }`, `function echo { ...; }`); reset by installView.
 let fnNames = new Set<string>();
-const FN_DEF = /(?:^|[;&|(){}\n]|\b(?:then|do|else)\b)\s*(?:function\s+([\w.:+-]+)|([\w.:+-]+)\s*\(\s*\))/g;
+// A definition follows a separator, past any blanks. A newline is a separator itself, so the blanks passed here never cross one: in a
+// run of empty lines each line is read from its own newline only (crossing them read the rest of the run again from every line).
+const FN_SEP = /[;&|(){}\n]|\b(?:then|do|else)\b/g;
+const FN_DEF = /(?:function\s+([\w.:+-]+)|([\w.:+-]+)\s*\(\s*\))/y;
+let spaceSkips = 0;
+export function spaceSkipCount(): number {
+  return spaceSkips;
+}
+export function definedNames(body: string): string[] {
+  const names: string[] = [];
+  // The index after the definition that starts past the blanks at "at", or "at" when there is none.
+  const read = (at: number): number => {
+    let i = at;
+    while (i < body.length && body[i] !== "\n" && /\s/.test(body[i]!)) i++;
+    spaceSkips += i - at;
+    FN_DEF.lastIndex = i;
+    const m = FN_DEF.exec(body);
+    if (!m) return at;
+    names.push((m[1] ?? m[2])!);
+    return FN_DEF.lastIndex;
+  };
+  let from = read(0);
+  for (;;) {
+    FN_SEP.lastIndex = from;
+    const sep = FN_SEP.exec(body);
+    if (!sep) return names;
+    const after = FN_SEP.lastIndex;
+    const end = read(after);
+    from = end > after ? end : after;
+  }
+}
 // An alias can give echo a body too (dash expands aliases when not interactive, bash after `shopt -s expand_aliases`): once the text
 // mentions one, no name is taken as a builtin.
 let aliasSeen = false;
 function noteFunctions(body: string): void {
   if (/\balias\b|expand_aliases/.test(body)) aliasSeen = true;
-  for (const m of body.matchAll(FN_DEF)) fnNames.add((m[1] ?? m[2])!);
+  for (const name of definedNames(body)) fnNames.add(name);
 }
 function deadNodeOptions(argv: string[]): boolean {
   let f = 0;
@@ -16965,7 +17138,7 @@ function movesCore(argv: string[], dirs: string[]): boolean {
   const bin = runnerName(argv[k]!.replace(/^\\+/, "")).replace(/^yarnpkg$/, "yarn").replace(/^pnpx$/, "npx");
   const rest = argv.slice(k + 1);
   // Flags of otherwise plain commands that run a program (`rg --pre sh`, `tar -F sh`, `find -exec`).
-  const rp = RUNS_PROGRAM[bin];
+  const rp = Object.hasOwn(RUNS_PROGRAM, bin) ? RUNS_PROGRAM[bin] : undefined;
   if (rp && rest.some((t) => rp.test(t))) {
     dirs.push(UNSURE);
     return true;
@@ -17503,7 +17676,7 @@ const PLAIN_CMDS = new Set(["echo", "tee", "tar", "find", "printf", "cat", "grep
 
 // Interpreters that read their program from stdin when given no script operand: the flags that carry a program
 // (`-e`), and the flags that take a separate value.
-const STDIN_INTERPS: Record<string, { code: RegExp; value: RegExp }> = {
+const STDIN_INTERPS: Record<string, { code: RegExp; value: RegExp }> = table<Record<string, { code: RegExp; value: RegExp }>>({
   node: { code: /^(?:-[A-Za-z]*[ep][A-Za-z]*|--eval|--print)(?:=|$)/, value: /^(?:-r|--require|--import|--loader|--experimental-loader|--input-type|-C|--conditions)$/ },
   python: { code: /^(?:-[A-Za-z]*[cm][A-Za-z]*)$/, value: /^(?:-W|-X|--check-hash-based-pycs)$/ },
   perl: { code: /^-[A-Za-z0-9]*[eE][A-Za-z0-9]*$/, value: /^(?:-I|-M|-m|-C)$/ },
@@ -17511,13 +17684,13 @@ const STDIN_INTERPS: Record<string, { code: RegExp; value: RegExp }> = {
   deno: { code: /^$/, value: /^(?:--config|-c|--import-map|--reload|--lock|--cert|--location|--seed|--v8-flags)$/ },
   php: { code: /^-[A-Za-z]*[rR]$/, value: /^(?:-d|-c|-z|-n|-f)$/ },
   bun: { code: /^(?:-e|--eval|-p|--print)(?:=|$)/, value: /^(?:--cwd|--config|-c|--preload|-r|--define|-d|--tsconfig-override|--env-file)$/ },
-};
+});
 
 // Whether an interpreter other than a shell reads its program from stdin: no program flag, and no script
 // operand (or `-`). `deno` and `bun` read `run` as a subcommand; `deno eval` and other subcommands are not.
 // Wrappers that run the command after their own options and operands: the options that take a value, and how many
 // operands precede the command (`timeout 300 npm run setup`).
-const WRAPPER_SPEC: Record<string, { value: RegExp; operands: number }> = {
+const WRAPPER_SPEC: Record<string, { value: RegExp; operands: number }> = table<Record<string, { value: RegExp; operands: number }>>({
   nice: { value: /^(?:-n|--adjustment)$/, operands: 0 },
   ionice: { value: /^-[cnpP]$/, operands: 0 },
   timeout: { value: /^(?:-[sk]|--signal|--kill-after)$/, operands: 1 },
@@ -17531,11 +17704,12 @@ const WRAPPER_SPEC: Record<string, { value: RegExp; operands: number }> = {
   taskset: { value: /^-c$/, operands: 1 },
   flock: { value: /^-[wE]$|^--(?:timeout|conflict-exit-code)$/, operands: 1 },
   numactl: { value: /^$/, operands: 0 },
-};
+});
 
 // The command a wrapper from WRAPPER_SPEC runs, or undefined when the first word is not one.
 function stripWrapper(w: string[]): string[] | undefined {
-  const spec = WRAPPER_SPEC[runnerName((w[0] ?? "").replace(/^\\+/, ""))];
+  const wrapper = runnerName((w[0] ?? "").replace(/^\\+/, ""));
+  const spec = Object.hasOwn(WRAPPER_SPEC, wrapper) ? WRAPPER_SPEC[wrapper] : undefined;
   if (!spec) return undefined;
   // The wrappers of WRAP_STEP are read with that table. An option it does not know (or an unresolved value) is stepped as one word, as before the table, and the reading goes on
   // with the words behind it: this reader dispatches the command it finds, so a runner after an option the table lacks is still dispatched.
@@ -17559,7 +17733,7 @@ const STDIN_PATH = /^(?:\/dev\/stdin|\/dev\/fd\/\d+|\/proc\/self\/fd\/0|php:\/\/
 
 function interpReadsStdin(bin: string, w: string[]): boolean {
   const key = /^(?:node|nodejs)$/.test(bin) ? "node" : /^python[0-9.]*$/.test(bin) ? "python" : bin;
-  const spec = STDIN_INTERPS[key];
+  const spec = Object.hasOwn(STDIN_INTERPS, key) ? STDIN_INTERPS[key] : undefined;
   if (!spec) return false;
   const args = w.slice(1);
   let start = 0;
@@ -17612,7 +17786,7 @@ function textRefs(text: string, dirs: string[]): void {
 // `ruby -x x.rb`, `deno run --reload x.ts`), in an unsplit body too. A flag value that is a plain path is read.
 function flagFiles(bin: string, w: string[]): string[] {
   const key = /^(?:node|nodejs)$/.test(bin) ? "node" : /^python[0-9.]*$/.test(bin) ? "python" : bin;
-  const spec = STDIN_INTERPS[key];
+  const spec = Object.hasOwn(STDIN_INTERPS, key) ? STDIN_INTERPS[key] : undefined;
   if (!spec) return [];
   const args = w.slice(1);
   const out: string[] = [];
@@ -17660,7 +17834,7 @@ function scriptOperand(bin: string, w: string[]): string | undefined {
     return undefined;
   }
   const key = /^(?:node|nodejs)$/.test(bin) ? "node" : /^python[0-9.]*$/.test(bin) ? "python" : bin;
-  const spec = STDIN_INTERPS[key];
+  const spec = Object.hasOwn(STDIN_INTERPS, key) ? STDIN_INTERPS[key] : undefined;
   if (!spec) return undefined;
   let j = (key === "deno" || key === "bun") && args[0] === "run" ? 1 : 0;
   for (; j < args.length; j++) {
@@ -17681,7 +17855,7 @@ function scriptOperand(bin: string, w: string[]): string | undefined {
 const STDIN_CODE = /readFileSync\s*\(\s*(?:0\b|['"]\/dev\/stdin)|\/dev\/stdin|\/dev\/fd\/\d|process\.stdin|sys\.stdin|\bSTDIN\b|\$stdin|<&0|\bfileinput\b|\bgets\b|\bread\s+-r?\s*\w/;
 
 // Flags of otherwise plain commands that run a program.
-const RUNS_PROGRAM: Record<string, RegExp> = {
+const RUNS_PROGRAM: Record<string, RegExp> = table<Record<string, RegExp>>({
   tar: /^(?:--(?:to-command|use-compress-program|checkpoint-action|rsh-command|info-script)(?:=.*)?|-[A-Za-z]*[IF].*|--new-volume-script(?:=.*)?)$/,
   zip: /^(?:-TT|--unzip-command(?:=.*)?)$/,
   // node --test runs every test file by default glob, under any test directory.
@@ -17694,7 +17868,7 @@ const RUNS_PROGRAM: Record<string, RegExp> = {
   git: /^(?:--upload-pack|--receive-pack|--exec-path)(?:=.*)?$|^(?:-c)?core\.(?:hooksPath|sshCommand|pager|editor|fsmonitor|askPass)|^(?:alias|credential|diff|merge|filter|gpg)\.\S*(?:=|$)|^-c.*(?:hooksPath|sshCommand|pager|editor|fsmonitor)/,
   less: /^--lesskey-src(?:=.*)?$/,
   rsync: /^(?:-[A-Za-z]*e.*|--rsh(?:=.*)?|--rsync-path(?:=.*)?)$/,
-};
+});
 
 // Whether a shell command reads its script from stdin: no -c, and either -s, /dev/stdin, `-`, or no script file.
 function readsStdin(bin: string, w: string[]): boolean {
@@ -18049,7 +18223,7 @@ function movesRunCore(body: string, dirs: string[] = []): boolean {
       else for (const t of pipeFiles) fedBoth(t);
     }
     // find -exec, tar --to-command and a shell's --rcfile run a file or a program named by their arguments.
-    const rp = RUNS_PROGRAM[un.lead];
+    const rp = Object.hasOwn(RUNS_PROGRAM, un.lead) ? RUNS_PROGRAM[un.lead] : undefined;
     if (rp && w.some((t) => rp.test(t))) {
       hit = true;
       dirs.push(UNSURE);
@@ -18427,6 +18601,7 @@ function dispatchText(ctx: Ctx, cmd: string): void {
   if (WORKSPACE_TOOLS.has(bin) || ((bin === "npx" || bin === "bunx" || bin === "corepack") && WORKSPACE_TOOLS.has(runnerName(argv[i] ?? "")))) widenAll(ctx);
   if (bin === "echo" || bin === "true" || bin === ":") return;
   noteRunDeclaration(ctx, argv, i, bin);
+  noteRunUnread(ctx, argv, i, bin);
   if (bin === "node" || bin === "nodejs") {
     const before = ctx.rootRuns;
     ctx.rootRuns = true;
@@ -18587,8 +18762,8 @@ function dispatchText(ctx: Ctx, cmd: string): void {
     }
     // `npm it`, `npm pack` and the like run lifecycle scripts without naming them: those scripts are read as named ones, unless
     // --ignore-scripts switches them off.
-    if (!ignoreNow && npmLifecycleApplies(sub.word, argv.slice(sub.i + 1))) for (const name of NPM_LIFECYCLE[sub.word] ?? []) runScript(ctx, name, true);
-    else for (const name of NPM_RUNS_NAMED[sub.word] ?? []) runNamed(ctx, name, true);
+    if (!ignoreNow && npmLifecycleApplies(sub.word, argv.slice(sub.i + 1))) for (const name of (Object.hasOwn(NPM_LIFECYCLE, sub.word) ? NPM_LIFECYCLE[sub.word]! : [])) runScript(ctx, name, true);
+    else for (const name of (Object.hasOwn(NPM_RUNS_NAMED, sub.word) ? NPM_RUNS_NAMED[sub.word]! : [])) runNamed(ctx, name, true);
     if (sub.word.includes(UNRESOLVED)) ctx.widenInert = true;
     widenAll(ctx);
     fail(ctx, "unresolved: runner");
@@ -19067,13 +19242,16 @@ function indexFiles(files: FileMap): { logical: Map<string, string>; manifest?: 
   return { logical, manifest, gyp, foldClash: rootFolds.length > 1, scopeUnclear };
 }
 
-function walkStrings(v: unknown, fn: (s: string) => void): void {
-  if (typeof v === "string") fn(v);
-  else if (Array.isArray(v)) for (const x of v) walkStrings(x, fn);
-  else if (v && typeof v === "object") {
-    for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
-      fn(k);
-      walkStrings(x, fn);
+// Every key and string of a manifest value, in the order it is written. The stack is ours: a value nested past the call stack is walked too.
+function walkStrings(value: unknown, fn: (s: string) => void): void {
+  const todo: { key?: string; v: unknown }[] = [{ v: value }];
+  while (todo.length) {
+    const { key, v } = todo.pop()!;
+    if (key !== undefined) fn(key);
+    if (typeof v === "string") fn(v);
+    else if (v && typeof v === "object") {
+      const entries = Array.isArray(v) ? v.map((x) => ({ v: x as unknown })) : Object.entries(v).map(([k, x]) => ({ key: k, v: x as unknown }));
+      for (let i = entries.length - 1; i >= 0; i--) todo.push(entries[i]!);
     }
   }
 }
@@ -19128,7 +19306,15 @@ function stampBin(root: Record<string, unknown>): string {
   }
   // The package name is part of the stamp: a self-run by name (`npx p`, `npm exec -- p@1`) runs the package whose name it is, so a rename moves it. With a string bin npm names the bin String(name) for a truthy name that is not a string (["q"] -> .bin/q, 2 -> .bin/2), so that is compared too; with any other bin a name that is not a string is no name to npm and is not compared.
   const name = typeof root.name === "string" ? root.name : typeof root.bin === "string" && root.name ? String(root.name) : null;
-  return JSON.stringify({ bin: root.bin === undefined ? null : root.bin, directoriesBin, name });
+  const stamp = { bin: root.bin === undefined ? null : root.bin, directoriesBin, name };
+  try {
+    return JSON.stringify(stamp);
+  } catch {
+    // nested past the call stack: its keys and strings, in order, tell two apart
+    const parts: string[] = [];
+    walkStrings(stamp, (s) => parts.push(s));
+    return `deep ${JSON.stringify(parts)}`;
+  }
 }
 
 // npm links a package's bins into the node_modules/.bin of the package that installs it before install and postinstall run, and that
@@ -19555,6 +19741,30 @@ export function installView(files: FileMap, o: { narrow?: boolean } = {}): Insta
   }
 }
 function installViewMemo(files: FileMap, o: { narrow?: boolean }): InstallView {
+  runUnread = new Map();
+  const first = installViewRead(files, o);
+  // `narrow: false` callers read only the files
+  if (o.narrow === false) return first;
+  const run = runUnread;
+  const out = { ...first };
+  try {
+    if (run.size) {
+      runAs = run;
+      out.second = installViewRead(files, o);
+    }
+    const plain = new SpelledFiles(files, run);
+    const reached = [...first.files, ...(out.second?.files ?? [])];
+    if (reached.some((k) => plain.get(k) !== files.get(k)) || Object.values(first.scripts).some((cmd) => spelledCommand(cmd) !== cmd)) {
+      spelling = true;
+      out.spelled = installViewRead(plain, o);
+    }
+  } finally {
+    runAs = undefined;
+    spelling = false;
+  }
+  return out;
+}
+function installViewRead(files: FileMap, o: { narrow?: boolean }): InstallView {
   widened = false;
   fnNames = new Set();
   aliasSeen = false;
@@ -19690,6 +19900,7 @@ function installViewScan(files: FileMap): InstallView {
   const done = (gyp?: string) => finish(ctx, manifest, gyp, hook, stamp);
   const scripts = root.scripts;
   ctx.raw = scripts && typeof scripts === "object" && !Array.isArray(scripts) ? (scripts as Record<string, unknown>) : {};
+  if (spelling) ctx.raw = spelledScripts(ctx.raw);
   ctx.modulePath = modulePathLevels(root.binary);
   ctx.nested = { logical: indexed.logical, files };
   const config = root.config;

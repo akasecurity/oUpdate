@@ -1,3 +1,4 @@
+import { table } from "./table.ts";
 import { sudoOpt, sudoLookupValue, sudoValueUnresolved } from "./sudo-opts.ts";
 import { WRAP_STEP, wrapStep } from "./wrap-step.ts";
 // Classes of install-script shell forms that run code the scan cannot name from the text. `flagBody(text)` reads one
@@ -530,7 +531,7 @@ function bsdUnsetStages(stages: Stage[]): void {
 }
 const COPIES = new Set(["cp", "mv", "ln", "install", "tee"]);
 // Wrappers that run the command behind them, with the options that take a value (the next word, or attached).
-const WRAP: Record<string, { val: string[]; dur?: boolean }> = {
+const WRAP: Record<string, { val: string[]; dur?: boolean }> = table<Record<string, { val: string[]; dur?: boolean }>>({
   env: { val: ["-u", "-C", "-P", "--chdir"] }, // --unset and its prefixes: see ENV_UNSET
   nohup: { val: [] },
   time: { val: ["-o", "-f", "--output", "--format"] },
@@ -550,7 +551,7 @@ const WRAP: Record<string, { val: string[]; dur?: boolean }> = {
   busybox: { val: [] },
   coproc: { val: [] },
   caffeinate: { val: ["-t", "-w"] },
-};
+});
 // env --unset NAME and its prefixes (--u, --un, --uns, --unse): GNU env takes the next word as NAME. BSD env takes it for --u only; --un and longer take none there, so
 // `env --un sh -c ...` runs sh. A stage with such an option is read both ways (see bsdUnsetStages).
 const ENV_UNSET = /^--u(?:n(?:s(?:e(?:t)?)?)?)?$/;
@@ -561,7 +562,7 @@ const PM = /^(?:npm|yarn|pnpm|bun|npx|pnpx|bunx|corepack)$/;
 // Flags that make the interpreter load or run code from somewhere the script text does not name. Inline code
 // (`node -e`, `python -c`, `perl -e`) is not in this list: the existing scan reads it. Short flags can be clustered
 // (`python3 -Bm pkg`, `perl -wMFoo`, `ruby -wrfoo`), so the letter classes match inside a cluster.
-const LOADS: Record<string, RegExp> = {
+const LOADS: Record<string, RegExp> = table<Record<string, RegExp>>({
   node: /^(?:-r|--require|--import|--loader|--experimental-loader|--env-file|--env-file-if-exists|--run|--preload|--test|--snapshot-blob|--experimental-config-file|--experimental-default-config-file|--openssl-config)(?:=|$)|^-r./,
   python: /^-[BEIOPRSbdiqsuvx]*m/, // -m MODULE; not the value of -W or -X (-Wmodule)
   ruby: /^-[A-Za-z0-9]*[rI]/,
@@ -569,7 +570,7 @@ const LOADS: Record<string, RegExp> = {
   php: /^-[cz]|^-d(?:auto_(?:pre|ap)pend_file|extension|zend_extension|include_path)/,
   lua: /^-l/,
   deno: /^--(?:import-map|config|preload|import|cert|lock)(?:=|$)|^-c$/,
-};
+});
 // ruby -r LIB / -I DIR load or add a path, as letters of a cluster before a flag that takes its value attached
 // (-Ebinary, -Csrc, -Kutf8, -Tn, -xdir, -W2, -Fsep, -0777, -e CODE): the letters inside that value are not flags.
 function rubyLoads(a: string): boolean {
@@ -595,7 +596,7 @@ function isInline(kind: string, a: string): boolean {
 }
 const INLINE = /^(?:-p|-pe|-c|-r|-pi|--eval|--print)$|^--(?:eval|print)=|^-[A-Za-z]*[ecE]$/; // -e, -le, -we, -Bc ...
 // Flags whose value is the next word, per interpreter (so the value is not taken for the script).
-const VALUED: Record<string, string[]> = {
+const VALUED: Record<string, string[]> = table<Record<string, string[]>>({
   node: ["--title", "-C", "--conditions", "--input-type", "--inspect-port", "--disable-warning", "--watch-path", "--diagnostic-dir", "--report-dir", "--cpu-prof-dir", "--cpu-prof-name", "--heap-prof-dir", "--heap-prof-name", "--report-filename", "--report-signal", "--max-http-header-size", "--unhandled-rejections", "--dns-result-order", "--experimental-default-type", "--redirect-warnings", "--openssl-config", "--icu-data-dir", "--tls-cipher-list", "--test-name-pattern", "--test-reporter", "--secure-heap", "--heapsnapshot-signal", "--trace-event-categories", "--stack-size"],
   python: ["-W", "-X", "-Q"],
   ruby: ["-E", "-C", "--encoding", "--external-encoding", "--internal-encoding"],
@@ -603,7 +604,7 @@ const VALUED: Record<string, string[]> = {
   php: ["-d", "-c", "-z"],
   deno: ["--config", "-c", "--import-map"],
   lua: [],
-};
+});
 // Node and V8 options that are switches: they take no value, so the word after one is the script.
 const NODE_BOOL = /^--(?:no-|experimental-|enable-|disable-|trace-|abort-|expose|harmony|pending-|throw-|use-|preserve-|allow-|force-|frozen-|prof|inspect|check|interactive|test|watch|zero-fill|deprecation|warnings|jitless|insecure|openssl-|tls-|verify-|v8-|stack-)/;
 const PHP_INI = /^(?:auto_(?:pre|ap)pend_file|extension|zend_extension|include_path|user_ini\.\w+)/;
