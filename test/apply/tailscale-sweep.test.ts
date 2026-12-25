@@ -546,6 +546,13 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         expect(r.text).toContain("1.80.2 is in use and cannot be recorded");
       });
     }
+    // The daemon cannot show brew's revision: one still on 1.80.2 answers like a daemon on 1.80.2_1.
+    test("a revision (_N) in use is never recorded from here, and the run says so", async () => {
+      const r = await run({ ...current, start: "1.80.2_1", candidate: "1.80.2_1" });
+      expect(r.calls).not.toContain("/opt/x/verify");
+      expect(r.files.has(recordPath("/state.test", "1.80.2_1"))).toBe(false);
+      expect(r.text).toContain("1.80.2_1 is in use and cannot be recorded: the daemon cannot show a brew revision");
+    });
     test("a check stopped at its time limit is no pass, whatever its exit status", async () => {
       const r = await run({ ...current, installedTimeout: true });
       expect(r.files.has(REC)).toBe(false);

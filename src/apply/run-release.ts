@@ -53,6 +53,13 @@ export async function recordVersionInUse(rt: RunCtx) {
   if (recorded !== undefined) return;
   // A hold that does not parse may name this version too.
   if (hold !== undefined && ((await readHold(rcEnv, "tailscale"))?.version ?? version) === version) return;
+  // Brew's revision is not in the version the daemon reports, so no check here can tell the two builds apart (nothing restarted the daemon).
+  if (/_\d+$/.test(version)) {
+    const why = `${version} is in use and cannot be recorded: the daemon cannot show a brew revision, the hosts after this one wait`;
+    log.push(`  tailscale sweep: ${why}`);
+    b.rcNotes.push(`tailscale ${why}`);
+    return;
+  }
   if (dryRun) {
     log.push(`  dry-run: tailscale sweep: ${version} is in use with no record — would run its health check and record a pass`);
     return;
