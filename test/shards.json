@@ -118,7 +118,9 @@
   "test/targets/pins-oci.test.ts",
   "test/targets/summary.test.ts",
   "test/verdict-store.test.ts",
-  "test/review-reask.test.ts"
+  "test/review-reask.test.ts",
+  "test/install-closure-prototype-words.test.ts",
+  "test/install-closure-template-escapes.test.ts"
  ],
  "2": [
   "eval/limits/npm-transitive.test.ts",
@@ -238,7 +240,9 @@
   "test/targets/parity.test.ts",
   "test/targets/pins-file.test.ts",
   "test/targets/pins-review.test.ts",
-  "test/waiver.test.ts"
+  "test/waiver.test.ts",
+  "test/install-closure-blank-lines-cost.test.ts",
+  "test/install-closure-run-unread.test.ts"
  ],
  "3": [
   "eval/limits/coverage.test.ts",
@@ -359,6 +363,7 @@
   "test/reviewer-key.test.ts",
   "test/setup.test.ts",
   "test/deploy.test.ts",
-  "test/sighup.test.ts"
+  "test/sighup.test.ts",
+  "test/install-closure-run-unread-benign.test.ts"
  ]
 }

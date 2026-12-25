@@ -1119,8 +1119,34 @@ function shrinkwrapChanged(oldFiles: FileMap, newFiles: FileMap): boolean {
 }
 
 function installClosureSignals(oldFiles: FileMap, newFiles: FileMap): Signal[] {
+  // A release the check cannot get through (a manifest nested past the stack) is held: it is never passed, and never a crash.
+  try {
+    return closureSignals(oldFiles, newFiles);
+  } catch (e) {
+    return [{ kind: "install-script", path: "package.json", detail: `scanner fault: the install check stopped (${e instanceof Error ? e.name : "error"})` }];
+  }
+}
+
+function closureSignals(oldFiles: FileMap, newFiles: FileMap): Signal[] {
   const oldV = installView(oldFiles);
   const newV = installView(newFiles);
+  const out = viewSignals(oldFiles, newFiles, oldV, newV);
+  // A further reading is compared on its own and only adds: what it finds never changes what the first one holds. A side
+  // without it is the reading it would have been built on.
+  const have = new Set(out.map((s) => s.detail));
+  const add = (o: typeof oldV, n: typeof newV) => {
+    for (const s of viewSignals(oldFiles, newFiles, o, n)) {
+      if (have.has(s.detail)) continue;
+      have.add(s.detail);
+      out.push(s);
+    }
+  };
+  if (oldV.second || newV.second) add(oldV.second ?? oldV, newV.second ?? newV);
+  if (oldV.spelled || newV.spelled) add(oldV.spelled ?? oldV.second ?? oldV, newV.spelled ?? newV.second ?? newV);
+  return out;
+}
+
+function viewSignals(oldFiles: FileMap, newFiles: FileMap, oldV: ReturnType<typeof installView>, newV: ReturnType<typeof installView>): Signal[] {
   const path = newV.manifest || oldV.manifest || "package.json";
   const out: Signal[] = [];
   const seen = new Set<string>();

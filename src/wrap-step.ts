@@ -1,6 +1,7 @@
 // The options and operands of the wrappers that run the word after them (timeout, nice, stdbuf, ionice, setsid, chrt, caffeinate, arch), one table read by every reader that steps past such a wrapper (the install closure and the shell reader, as src/sudo-opts.ts is for sudo): flag (no value), val (takes the next word), attached (value in the word), operands (words after the
 // options: timeout's duration, chrt's priority). Anything else starting with a dash is an option the table does not know.
-export const WRAP_STEP: Record<string, WrapStep> = {
+import { table } from "./table.ts";
+export const WRAP_STEP: Record<string, WrapStep> = table<Record<string, WrapStep>>({
   timeout: { sf: "fpv", sv: "sk", lf: ["foreground", "preserve-status", "verbose"], lv: ["signal", "kill-after"], operands: 1 },
   nice: { flag: /^--?[0-9]+$/, sv: "n", lv: ["adjustment"], operands: 0 },
   stdbuf: { sv: "ioe", lv: ["input", "output", "error"], operands: 0 },
@@ -9,7 +10,7 @@ export const WRAP_STEP: Record<string, WrapStep> = {
   chrt: { flag: /^(?:-b|-f|-i|-o|-r|-R|-d|-m|-v|--batch|--fifo|--idle|--other|--rr|--reset-on-fork|--deadline|--m(?:ax)|--verbose)$/, operands: 1, digits: true },
   caffeinate: { sf: "dimsu", sv: "tw", operands: 0 },
   arch: { flag: /^-(?:arm64|arm64e|x86_64|x86_64h|i386|32|64|c)$/, sv: "de", val: /^-arch$/, attached: /^-arch=.*$/, operands: 0 },
-};
+});
 // flock FILE CMD: read by the sink reader only (flock is a launcher word of the stage reader, which walks it by its own rules, so it is not in WRAP_STEP). -c takes the command as a string, so no command word follows: it is no entry here, and an option the table does not know stops the step.
 export const FLOCK_STEP: WrapStep = { sf: "sexuonF", sv: "wE", lf: ["shared", "exclusive", "unlock", "nonblock", "nb", "no-fork", "close", "verbose"], lv: ["timeout", "wait", "conflict-exit-code"], operands: 1 };
 // How the table reads a wrapper's options: sf and sv are the short flags and the short value options (they cluster: `timeout -fs KILL`, `caffeinate -it 5`, with the value attached or the next word),

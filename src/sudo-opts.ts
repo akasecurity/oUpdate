@@ -4,7 +4,8 @@
 // attached. An ambiguous prefix is read as no value (the next word then stays a possible command: it holds more). The value letters and names are
 // sudo's documented synopsis; this host's sudo accepts -T -U -D -C -p -h and the long user, group, host, prompt, close-from, chdir, other-user and
 // command-timeout, and prints usage for -a -c -r -t and their long names (not built in).
-export const SUDO_SHORT_VALUE: Record<string, string> = { a: "auth-type", c: "login-class", C: "close-from", D: "chdir", g: "group", h: "host", p: "prompt", R: "chroot", r: "role", T: "command-timeout", t: "type", U: "other-user", u: "user" };
+import { table } from "./table.ts";
+export const SUDO_SHORT_VALUE: Record<string, string> = table<Record<string, string>>({ a: "auth-type", c: "login-class", C: "close-from", D: "chdir", g: "group", h: "host", p: "prompt", R: "chroot", r: "role", T: "command-timeout", t: "type", U: "other-user", u: "user" });
 const SUDO_LONG_VALUE = Object.values(SUDO_SHORT_VALUE);
 const SUDO_LONG_OTHER = ["askpass", "background", "bell", "edit", "help", "list", "login", "no-update", "non-interactive", "preserve-env", "preserve-groups", "remove-timestamp", "reset-timestamp", "set-home", "shell", "stdin", "validate", "version"];
 export function sudoOpt(w: string): { kind: "none" | "next" | "attached"; name?: string } {
