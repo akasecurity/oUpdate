@@ -163,6 +163,7 @@ describe("reviewChunk under a budget", () => {
       diff: genFile("a.py", 20), host: "fixture", notify: () => {}, budgetMs: 5000,
     });
     expect(res.reason).toBe("review time budget (5000 ms) spent: manual review");
+    expect(res.spent).toBe(true);
   });
   test("a real outage with time left is \"reviewer unavailable\", not the budget", async () => {
     // Guards `left !== undefined &&` in reviewChunk's spent and the clock check beside it.
@@ -172,10 +173,23 @@ describe("reviewChunk under a budget", () => {
       diff: genFile("a.py", 20), host: "fixture", notify: () => {}, budgetMs: 5000,
     });
     expect(res.reason).toBe("[no review output: reviewer unavailable]");
+    expect(res.spent).toBeUndefined();
   });
 });
 
 describe("chunkedReview budgetMs", () => {
+  test("an empty answer and then a late empty one is out of time, not an empty review (OUP-794)", async () => {
+    let n = 0;
+    const r = { name: "t", review: async () => (++n === 1 ? "" : (await Bun.sleep(300), "")) };
+    const res = await chunkedReview(r, {
+      title: "Type B review", label: "pkgx", upgrade: "1.0 → 1.1", head: "HEAD", tail: "TAIL",
+      diff: genFile("a.py", 20), host: "fixture", notify: () => {}, budgetMs: 100,
+    });
+    expect(n).toBe(2);
+    expect(res.spent).toBe(true);
+    expect(res.noVerdict).toBe(true);
+    expect(res.reason).toBe("review time budget (100 ms) spent: manual review");
+  }, 8000);
   test("a re-review that comes too late leaves the first answer's FLAG, and it is a verdict (OUP-786)", async () => {
     let n = 0;
     let left = 100;
