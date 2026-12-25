@@ -122,7 +122,7 @@ function baseOf(json: unknown): string | undefined {
   return typeof first === "string" && REPO_ID.test(first) ? first : undefined;
 }
 
-/** The notice rows: one line per folder, per model and per candidate list, and one hint line when a model's source is unknown. Never throws. */
+/** The notice rows: one line per folder, per model with a known source and per candidate list, and one for all models whose source is unknown. Never throws. */
 export async function modelNotices(cfg: ModelsConfig, env: ModelsEnv): Promise<string[]> {
   const rows: string[] = [];
   const headers: Record<string, string> = { accept: "application/json", "user-agent": "oupdate", ...(env.token ? { authorization: `Bearer ${env.token}` } : {}) };
@@ -197,12 +197,11 @@ export async function modelNotices(cfg: ModelsConfig, env: ModelsEnv): Promise<s
   }
 
   const onDisk = new Set(found.flatMap((f) => (f.repo ? [f.repo] : [])));
-  let unknown = 0;
+  const unknown: string[] = [];
   const candidates: string[] = [];
   for (const f of found) {
     if (!f.repo) {
-      rows.push(`model ${plain(f.rel)}: source unknown`);
-      unknown++;
+      unknown.push(plain(f.rel));
       continue;
     }
     const hub = await ask(f.repo);
@@ -226,6 +225,7 @@ export async function modelNotices(cfg: ModelsConfig, env: ModelsEnv): Promise<s
     }
   }
   rows.push(...candidates);
-  if (unknown) rows.push(`${unknown} model${unknown === 1 ? "" : "s"} with no download record: to record a source by hand, add it to apply.models.sources in the config as "<folder>": "<org>/<model>"`);
+  // One row for all of them. The advice comes before the names: the digest cuts a long line, and only names may be lost.
+  if (unknown.length) rows.push(`${unknown.length} model${unknown.length === 1 ? "" : "s"} with source unknown (no download record; to record one by hand, add it to apply.models.sources in the config as "<folder>": "<org>/<model>"): ${unknown.join(", ")}`);
   return rows;
 }

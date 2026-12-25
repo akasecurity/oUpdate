@@ -652,7 +652,7 @@ export function renderDigest(a: DigestInput): string {
       if (m[2] !== m[3]) o.notes.push(`models: ${m[1]!} has a newer release on the hub (on disk ${m[2]!}, hub ${m[3]!})`);
     } else if (/^model \S+: on disk unknown \(source recorded by hand\), hub [0-9a-f]{7}$/.test(t)) {
       // No commit on disk to compare, so it can never read as current: the summary keeps the row, the digest does not repeat it every day. Only a hub answer that is a commit is dropped here: an unknown repo (a typo in the source) or an unchecked hub falls to the Note below.
-    } else if (!/^\S.*: \d+ models?$/.test(t)) o.notes.push(`models: ${one(t)}`);
+    } else if (/^\d+ models? with source unknown /.test(t) || !/^\S.*: \d+ models?$/.test(t)) o.notes.push(`models: ${one(t)}`);
   }
   // An installer entry that could not be checked (apply/installers.ts): a note, so that an entry never checked is not invisible.
   for (const t of run.installers) o.notes.push(`installers: ${one(t)}`);

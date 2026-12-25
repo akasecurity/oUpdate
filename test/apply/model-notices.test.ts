@@ -85,6 +85,9 @@ const FILES: Record<string, string> = {
   [`${M}/org-b/beta/${REC("config.json")}`]: rec(C2),
 };
 
+/** The names on the one unknown-source row. */
+const unknownNames = (rows: string[]) => rows.find((r) => r.includes("with source unknown"))?.split("): ")[1]?.split(", ") ?? [];
+
 describe("model notices", () => {
   test("a newer commit on the hub: one line per model, the short commits on disk and on the hub, and no write of any kind", async () => {
     const f = fakeFs(FILES);
@@ -123,12 +126,9 @@ describe("model notices", () => {
     const f = fakeFs({ ...FILES, [`${M}/org-c/gamma/config.json`]: "{}", [`${M}/org-c/gamma/w.safetensors`]: "x", [`${M}/delta/config.json`]: "{}" });
     const hub = fakeHub({ repos: { "org-a/alpha": { sha: C1 }, "org-b/beta": { sha: C2 } } });
     const rows = await modelNotices({ dirs: [M], sources: {} }, { fs: f.fs, hubGet: hub.hubGet });
-    expect(rows).toContain("model org-c/gamma: source unknown");
-    expect(rows).toContain("model delta: source unknown");
+    // Fails on: the one unknown-source row in modelNotices: twelve hand-copied models were twelve digest lines and a thirteenth for the hint.
+    expect(rows.filter((r) => r.includes("gamma") || r.includes("delta"))).toEqual(['2 models with source unknown (no download record; to record one by hand, add it to apply.models.sources in the config as "<folder>": "<org>/<model>"): delta, org-c/gamma']);
     expect(hub.urls.some((u) => u.includes("gamma") || u.includes("delta"))).toBe(false);
-    const hints = rows.filter((r) => r.includes("apply.models.sources"));
-    expect(hints).toHaveLength(1);
-    expect(hints[0]).toContain('"<folder>": "<org>/<model>"');
   });
 
   test("a folder named in models.sources, by its path under the models folder or whole: the hub is asked for that repo", async () => {
@@ -152,7 +152,7 @@ describe("model notices", () => {
     const f = fakeFs({ [`${M}/org-g/quant/q4.gguf`]: "x", [`${M}/org-g/quant/${REC("q4.gguf")}`]: rec(C1), [`${M}/loose.gguf`]: "x" });
     const rows = await modelNotices({ dirs: [M], sources: {} }, { fs: f.fs, hubGet: fakeHub({ repos: { "org-g/quant": { sha: C2 } } }).hubGet });
     expect(rows).toContain("model org-g/quant: on disk 1111111, hub 2222222");
-    expect(rows).toContain("model loose.gguf: source unknown");
+    expect(unknownNames(rows)).toContain("loose.gguf");
   });
 
   test("candidate quants: another repo that declares the same base model as a quantization, never the repo itself or one already on disk", async () => {
@@ -200,7 +200,7 @@ describe("model notices", () => {
     const f = fakeFs({ [`${M}/org-z/zed/config.json`]: "{}", [`${M}/org-z/zed/${REC("config.json")}`]: "not a commit\n" });
     const hub = fakeHub();
     const rows = await modelNotices({ dirs: [M], sources: {} }, { fs: f.fs, hubGet: hub.hubGet });
-    expect(rows).toContain("model org-z/zed: source unknown");
+    expect(unknownNames(rows)).toContain("org-z/zed");
     expect(hub.urls).toHaveLength(0);
   });
 });
@@ -241,7 +241,7 @@ describe("records and folders are read without following links, and never block 
     expect(rows).toContain("model org-a/alpha: on disk 1111111, hub 3333333");
     const only = fakeFs({ [`${M}/org-z/zed/config.json`]: "{}" }, { links: { [`${M}/org-z/zed/${REC("config.json")}`]: "/outside/secret" } });
     const none = await modelNotices({ dirs: [M], sources: {} }, { fs: only.fs, hubGet: fakeHub().hubGet });
-    expect(none).toContain("model org-z/zed: source unknown");
+    expect(unknownNames(none)).toContain("org-z/zed");
   });
 
   test("a FIFO named *.metadata gives no record: the other records are read and the call returns", async () => {
@@ -261,7 +261,7 @@ describe("records and folders are read without following links, and never block 
     expect(rows.some((r) => r.includes("linked"))).toBe(false);
     expect(rows[0]).toBe(`${M}: 2 models`);
     // beta's records sit behind a linked .cache: no record, so source unknown.
-    expect(rows).toContain("model org-b/beta: source unknown");
+    expect(unknownNames(rows)).toContain("org-b/beta");
     expect(f.reads.some((r) => r.startsWith("/outside"))).toBe(false);
   });
 

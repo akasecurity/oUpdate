@@ -917,7 +917,7 @@ describe("renderDigest: summary parts", () => {
 
 
 describe("the models rows (OUP-691)", () => {
-  const rows = ["/srv/models: 3 models", "model org-a/alpha: on disk 1111111, hub 3333333", "model org-b/beta: on disk 2222222, hub 2222222", "model org-c/gamma: on disk 4444444, hub unchecked (rate limited)", "model delta: source unknown", "candidate quants for org-a/alpha: q-org/base-4bit"];
+  const rows = ["/srv/models: 3 models", "model org-a/alpha: on disk 1111111, hub 3333333", "model org-b/beta: on disk 2222222, hub 2222222", "model org-c/gamma: on disk 4444444, hub unchecked (rate limited)", '1 model with source unknown (no download record; to record one by hand, add it to apply.models.sources in the config as "<folder>": "<org>/<model>"): delta', "candidate quants for org-a/alpha: q-org/base-4bit"];
   test("summaryLines writes one models: line per row, and the previous-log reader keeps them", () => {
     // Fails on: the models rows in summaryLines (run-steps.ts) or the models reader in prev-log.ts.
     const lines = summaryLines("studio", false, "b", "n", "m", undefined, undefined, undefined, undefined, undefined, undefined, rows);
@@ -930,11 +930,19 @@ describe("the models rows (OUP-691)", () => {
     expect(section(d, "Notes")).toBe([
       "- models: org-a/alpha has a newer release on the hub (on disk 1111111, hub 3333333)",
       "- models: model org-c/gamma: on disk 4444444, hub unchecked (rate limited)",
-      "- models: model delta: source unknown",
+      '- models: 1 model with source unknown (no download record; to record one by hand, add it to apply.models.sources in the config as "\\<folder>": "\\<org>/\\<model>"): delta',
       "- models: candidate quants for org-a/alpha: q-org/base-4bit",
     ].join("\n"));
     expect(d).not.toContain("org-b/beta");
     expect(section(d, "Waiting on you")).toBe("Nothing waits on you.");
+  });
+});
+
+describe("the one unknown-source row (OUP-693)", () => {
+  test("a last name that reads like a folder count does not take the row out of the digest", () => {
+    // Fails on: the folder-count filter in renderDigest (digest.ts): the row ends in a name, so it matched and was dropped whole.
+    const d = digest(`${QUIET}  models: 1 model with source unknown (no download record): x: 2 models\n`);
+    expect(section(d, "Notes")).toBe("- models: 1 model with source unknown (no download record): x: 2 models");
   });
 });
 
