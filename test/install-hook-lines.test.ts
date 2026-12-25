@@ -20,8 +20,8 @@ const reads = (hook: string): boolean => details(hook).includes("file sub/x.js")
 // For bodies whose harmless twin holds on its own (an if block, a pipe into sh, thousands of lines).
 const has = (hook: string): boolean => details(hook).includes("file sub/x.js");
 // How many times longer the CPU time of reading the hooks `mk(4 * n)` is than that of reading `mk(n)`: both are built before the first read (growthOn: best of
-// several reads of each, in turns), so no Mac's speed or load enters it. A linear read gives about 4 and a quadratic one about 16: the limit is linearLimit(4).
-const growthOfHooks = (n: number, mk: (n: number) => string[]): number => growthOn((hooks: string[]) => hooks.forEach((h) => details(h)), mk(n), mk(4 * n), { rounds: 3 });
+// several reads of each, in turns), so no Mac's speed or load enters it. Every read, at both sizes, must still name the payload's file: a reader that drops it on the long text fails the row. A linear read gives about 4 and a quadratic one about 16: the limit is linearLimit(4).
+const growthOfHooks = (n: number, mk: (n: number) => string[]): number => growthOn((hooks: string[]) => hooks.forEach((h) => expect(has(h)).toBe(true)), mk(n), mk(4 * n), { rounds: 3 });
 const quiet = (hook: string): boolean => details(hook).length === 0;
 // Accepted over-hold (OUP-309): `echo a(b)` is a sh syntax error whose split leaves a stage `b`, indistinguishable from a tool, so it widens the
 // package. The payload is still named; the harmless twin is no longer quiet. Safe direction: nothing is released.

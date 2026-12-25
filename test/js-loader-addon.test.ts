@@ -47,12 +47,13 @@ const LENGTHS = [1, 10, 59, 60, 61, 62, 63];
 
 // The growth rows below judge the CPU time of the read of a text four times as long as another (growthOn: best of several reads of each, in turns): a linear read
 // gives about 4 and a quadratic one about 16, so linearLimit(4) lies between. No number of milliseconds is compared, so no Mac's speed or load enters it.
-const growthOfHolds = (mk: (n: number) => string, small: number, large: number): number => {
+const growthOfHolds = (mk: (n: number) => string, small: number, large: number, expected?: boolean): number => {
   const pair = (n: number) => {
     const loader = mk(n);
     return [release("1.0.0", 2, "requires", loader, "docs/note.txt"), release("1.0.1", 2, "requires", loader, "docs/note.txt")] as const;
   };
-  return growthOn(([a, b]) => holds(a, b), pair(small), pair(large), { rounds: 3 });
+  // expected: the answer every read must give (the row's own check that the hold is right, at both sizes, on every read)
+  return growthOn(([a, b]) => (expected === undefined ? holds(a, b) : expect(holds(a, b)).toBe(expected)), pair(small), pair(large), { rounds: 3 });
 };
 
 // First in the file: placed after the other rows the 300 KB row stayed green on the mutant, so it runs before them.
@@ -92,12 +93,12 @@ describe("every directory the loaders search is read", () => {
 
 describe("a long run of spaces after import or from does not stall the reader", () => {
   // Fails on: LOADER_MODULE written with two whitespace runs around an optional paren (`\s*\(?\s*`), which backtracks quadratically on a long
-  // run of spaces. The quoted loader name on the next line gets the text past LOADER_SPEC, so the module test runs on it. The bound is a
-  // multiple of a line as long without the word: the reader is linear in the length, so a slow runner slows both sides alike.
+  // run of spaces. The quoted loader name on the next line gets the text past LOADER_SPEC, so the module test runs on it. Every read must also
+  // answer "not held" (a wrong hold fails the row); the judgement of time is the growth of the CPU time from 50,000 to 200,000 spaces.
   for (const word of ["import", "from", "require"])
     test(`${word} then 200000 spaces reads in linear time`, () => {
       // 50,000 spaces against 200,000: linear gives about 4, the quadratic backtracking about 16.
-      expect(growthOfHolds((n) => `${word}${" ".repeat(n)}x\n"bindings"\n`, 50_000, 200_000)).toBeLessThan(linearLimit(4));
+      expect(growthOfHolds((n) => `${word}${" ".repeat(n)}x\n"bindings"\n`, 50_000, 200_000, false)).toBeLessThan(linearLimit(4));
     }, ROW_TIMEOUT_MS);
 });
 

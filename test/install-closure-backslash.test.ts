@@ -120,7 +120,7 @@ test("the quiet lines do not run the changed file under bash, sh and dash", () =
 
 // Time. A long run of backslashes and many words with backslashes. The judgement is the growth of the CPU time (growthOn) with the file: 0.5 MB against 2 MB
 // (the words 0.25 MB against 1 MB), read on releases built before the clock starts. The file 4 times larger takes about 4 times as long when the read is linear
-// and about 16 times when it is quadratic; linearLimit(4) lies between. The hold is asserted on both sizes. (A time against a control of plain lines is not
+// and about 16 times when it is quadratic; linearLimit(4) lies between. The hold is asserted on every read of both sizes and on a quarter of the smaller. (A time against a control of plain lines is not
 // kept: a hook with a widening line gets a second read, so the constant between the two is not the point; the growth is.)
 const rep = (mb: number, unit: string) => unit.repeat(Math.max(1, Math.floor((mb * 1_000_000) / unit.length)));
 const releases = () => [files(release("1.0.0", "sh install.sh", "docs", "file")), files(release("1.0.1", "sh install.sh", "docs", "file"))] as const;
@@ -138,8 +138,8 @@ const shapes: [string, [number, number], (mb: number) => string][] = [
 for (const [label, [small, large], make] of shapes) {
   test(`${label} grow with the file and still hold`, () => {
     const pairs = [withScript(make(small)), withScript(make(large))] as const;
-    for (const [old, now] of pairs) expect(holds(old, now)).toBe(true);
+    expect(holds(...withScript(make(small / 4)))).toBe(true); // the smallest size of the earlier row (0.125 MB, the words 0.0625)
     // Fails on: a read of the backslashes that costs extra work growing with the square of the file (the backslash reading in install-closure.ts)
-    expect(growthOn(([old, now]: Pair) => holds(old, now), pairs[0], pairs[1], { rounds: 3 })).toBeLessThan(linearLimit(4));
+    expect(growthOn(([old, now]: Pair) => expect(holds(old, now)).toBe(true), pairs[0], pairs[1], { rounds: 3 })).toBeLessThan(linearLimit(4));
   }, HANG_GUARD_MS);
 }

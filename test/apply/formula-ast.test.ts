@@ -533,7 +533,7 @@ describe("astHolds fails closed", () => {
 describe("bounds", () => {
   // Every size row judges growth, never a number of milliseconds: the Ruby process's CPU time (rubyCpuMs: user plus system, which a busy host does not stretch;
   // growthOnAsync takes it as the cost of a read) on texts built before the timing starts. With the text 4 times larger a linear walk gives a ratio of at most about 4
-  // (the start-up of Ruby is paid by both sizes) and a quadratic one about 16; the limit linearLimit(4) lies between. The large size is chosen far above Ruby's start-up.
+  // (the start-up of Ruby is paid by both sizes) and a quadratic one about 16; the limit linearLimit(4) lies between. Some rows below (the regression row and 64K spaces after a send) cost the Ruby walk next to nothing: both sizes then measure Ruby's start-up (about 11 ms of CPU, measured at 11.5 and 11.4 ms for the 16K and 64K spaces), so they fail only for a read that costs at least about 10 ms at the small size and 16 times that at the large one (a ratio over 8), for instance a quadratic walk of 160 ms or more at 64K spaces. They are not shown to fail on a mutant; a slowdown smaller than that, or a constant factor, passes them.
   const rubyGrowth = (mk: (n: number) => string, small: number, large: number) =>
     growthOnAsync((text: string) => astHolds(text, realRuby), mk(small), mk(large), { rounds: 3, cost: rubyCpuMs });
   test("the regression row: instance_variable_get and 64K spaces is linear in the regex reader and the AST", async () => {

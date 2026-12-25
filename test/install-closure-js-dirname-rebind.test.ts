@@ -72,7 +72,7 @@ const growthOfClassify = (mk: (n: number) => string, small: number, large: numbe
 // keyword and must not read on to the end of the text from every one of them.
 for (const unit of ["function "]) {
   // Fails on: the parameter check of a function in classifyJs, which must not read on to the end of the text from every keyword (quadratic: 16x the CPU time for 4x the text).
-  test(`a 1 MB file of ${JSON.stringify(unit)} is read in linear time`, () => {
+  test(`a 1 MB file of '${unit}' is read in linear time`, () => {
     expect(growthOfClassify((n) => unit.repeat(Math.floor(n / unit.length)), 1_000_000, 4_000_000)).toBeLessThan(linearLimit(4));
   }, HANG_GUARD_MS);
 }

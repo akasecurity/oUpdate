@@ -80,7 +80,7 @@ export const growth = (run: (n: number) => void, small: number, large: number, o
  * a FileMap value): a copy of 4096 bytes or more gets `k` space bytes at its end, and a shorter one, or a link target, is copied as it is (with its link mark). A cache keyed on the text (the bracket index
  * and its memo in install-closure.ts) or on the byte object (parsedCache, blobDefsCache in review.ts, importsParsed in install-closure.ts) is then empty for every read.
  * Shown with a quadratic walk in bracketIndex: the process "round 28k" row and the fold "plain bindings" row, both FileMap inputs, are red only with the bytes padded
- * (see the commit message); no mutant has been shown for the other caches named here. Any other value (a number, a function, a class instance) stays as it is, and so does a short string (a version,
+ * (see the commit message); no mutant has been shown for the other caches named here. Any other value (a number, a function, a class instance) stays as it is, and so does what such a value holds (the strings a fake file system answers from a closure), and so does a short string (a version,
  * a name). A reader that must not see trailing spaces in its bytes is not given the padded copy: this helper is for inputs a reader takes with trailing spaces. The padded text is flattened
  * here, before the clock starts.
  */

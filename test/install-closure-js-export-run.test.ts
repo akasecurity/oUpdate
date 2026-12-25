@@ -101,7 +101,7 @@ const growthOfClassify = (mk: (n: number) => string, small: number, large: numbe
 
 for (const unit of ["module.exports=", "export default ", "exports["]) {
   // Fails on: the export scan of classifyJs, which must read each export opener once and not on to the end of the text from every one of them (quadratic: 16x the CPU time for 4x the text).
-  test(`a 1 MB file of ${JSON.stringify(unit)} is read in linear time`, () => {
+  test(`a 1 MB file of '${unit}' is read in linear time`, () => {
     expect(growthOfClassify((n) => unit.repeat(Math.floor(n / unit.length)), 1_000_000, 4_000_000)).toBeLessThan(linearLimit(4));
   }, HANG_GUARD_MS);
 }
