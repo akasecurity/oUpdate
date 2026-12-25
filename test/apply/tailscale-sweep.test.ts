@@ -535,6 +535,10 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       expect(r.files.has(REC)).toBe(false);
       expect(r.text).toContain("1.80.2 is in use but its health check did not pass");
     });
+    test("a hold on another version does not stop the record", async () => {
+      const r = await run({ ...current, files: { "/state.test/release-checks/holds/tailscale.json": JSON.stringify({ formula: "tailscale", version: "1.79.0", from: "1.78.0", at: "x" }) } });
+      expect(r.files.has(REC)).toBe(true);
+    });
     test("a record already there is left alone and not checked again, a failed one included", async () => {
       const failed = JSON.stringify({ host: "host-a", version: "1.80.2", status: "failed", at: "x" });
       const r = await run({ ...current, files: { [REC]: failed } });
@@ -547,6 +551,15 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       ["the last host of the order, which no host waits for", { host: "host-g" }],
       ["a host that is not in the order", { host: "host-h" }],
       ["a run without the sweep lock", { lock: false }],
+      ["a stopping run", { stopping: true }],
+      // The check of an earlier run is still open (no daemon to restart, so it stays pending).
+      ["a host with an open check", { daemon: "none", files: { "/state.test/release-checks/pending/tailscale.json": JSON.stringify({ formula: "tailscale", full: "tailscale", rack: "/brew/Cellar/tailscale", from: "1.78.0", to: "1.80.2", gated: "1.80.2", trusted: false, upgraded: true, upgradeStarted: true, beforeRan: false, at: "x" }) } }],
+      // A check from before the root copy was set up: set aside untouched, so it is neither pending nor done.
+      ["a root-copy host with a check set aside", { rootCopy: { label: "com.example.tailscaled", program: "/usr/local/libexec/tailscaled-main" }, files: { "/state.test/release-checks/pending/tailscale.json": JSON.stringify({ formula: "tailscale", full: "tailscale", rack: "/brew/Cellar/tailscale", from: "1.78.0", to: "1.80.2", gated: "1.80.2", trusted: false, upgraded: true, upgradeStarted: true, beforeRan: false, at: "x" }) } }],
+      ["a host whose pending record cannot be read", { files: { "/state.test/release-checks/pending/tailscale.json": "not json" } }],
+      ["a host that holds the version in use (a rollback that did not land)", { files: { "/state.test/release-checks/holds/tailscale.json": JSON.stringify({ formula: "tailscale", version: "1.80.2", from: "1.78.0", at: "x" }) } }],
+      ["a host whose hold cannot be read", { files: { "/state.test/release-checks/holds/tailscale.json": "not json" } }],
+      ["the run that did the upgrade", { start: "1.78.0", formulas: "tailscale" }],
     ] as const) {
       test(`${name} checks and records nothing`, async () => {
         const r = await run({ ...current, ...o });
@@ -3424,6 +3437,18 @@ describe("the check the config makes, run as the release check runs it, against 
     writeFileSync(recordPath(state, "1.80.2"), "kept");
     expect((await installed(join(dir, "missing"))).rc).toBe(2);
     expect(readFileSync(recordPath(state, "1.80.2"), "utf8")).toBe("kept");
+    rmSync(dir, { recursive: true, force: true });
+  });
+  test("a custom verifier alone never records a version the daemon does not run (GATE_PHASE=installed, OUP-788)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tsverify-"));
+    const state = join(dir, "state");
+    const command = parseApplyConfig(cfg({ stateDir: state, host: "host-b", tailscaleCanaryOrder: ORDER, tailscaleVerify: ["/usr/bin/true"] }), "host-b").releaseChecks!.find((r) => r.formula === "tailscale")!.command;
+    const installed = (tailscale: string) => exec(tailscale)(command, { env: { GATE_VERSION: "1.82.0", GATE_PHASE: "installed" } });
+    expect((await installed(stub(dir, { version: "1.80.2-tabc" }))).rc).toBe(1);
+    expect((await installed(join(dir, "missing"))).rc).toBe(2);
+    expect(existsSync(recordPath(state, "1.82.0"))).toBe(false);
+    expect((await installed(stub(dir, { version: "1.82.0-tabc" }))).rc).toBe(0);
+    expect(JSON.parse(readFileSync(recordPath(state, "1.82.0"), "utf8"))).toMatchObject({ version: "1.82.0", status: "verified" });
     rmSync(dir, { recursive: true, force: true });
   });
   test("a tailscale that cannot be run is the runner's error verdict, with no record", async () => {
