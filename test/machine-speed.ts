@@ -4,6 +4,7 @@
 // The workload is timed once, when this module is first loaded (before any row of a test file times anything, so load during a row cannot raise that row's
 // bound), as the fastest of seven runs, and the factor is capped: a bound a regression could slip past because the factor grew is worse than a flaky row.
 // Only bounds of 1000 ms or less are scaled; a looser bound is left as it is (it already holds a slow runner, and a stretched one would lose its catch).
+import { isLink, markLink } from "../src/prepass.ts";
 const REFERENCE_MS = 21; // the workload below on the machine the bounds were set on (an arm64 development Mac); the CI runners took 1.8 to 2.4 times as long
 const CAP = 3;
 const workload = (): number => {
@@ -71,4 +72,94 @@ export const growth = (run: (n: number) => void, small: number, large: number, o
     l = Math.min(l, lap());
   }
   return l / Math.max(s, o.floorMs ?? 1);
+};
+
+/**
+ * The input of read number `k` (0 is the warm-up read): every text of 4096 characters or more, wherever it lies in the input (a string, an array or tuple, the
+ * values of a plain object, a Map), gets `k` spaces at its end, so each read gets texts the read has never seen. The same goes for bytes (a Uint8Array, such as
+ * a FileMap value): a copy of 4096 bytes or more gets `k` space bytes at its end, and a shorter one, or a link target, is copied as it is (with its link mark). A cache keyed on the text (the bracket index
+ * and its memo in install-closure.ts) or on the byte object (parsedCache, blobDefsCache in review.ts, importsParsed in install-closure.ts) is then empty for every read.
+ * Shown with a quadratic walk in bracketIndex: the process "round 28k" row and the fold "plain bindings" row, both FileMap inputs, are red only with the bytes padded
+ * (see the commit message); no mutant has been shown for the other caches named here. Any other value (a number, a function, a class instance) stays as it is, and so does a short string (a version,
+ * a name). A reader that must not see trailing spaces in its bytes is not given the padded copy: this helper is for inputs a reader takes with trailing spaces. The padded text is flattened
+ * here, before the clock starts.
+ */
+export const freshInput = <T>(t: T, k: number): T => {
+  if (typeof t === "string") {
+    if (t.length < 4096) return t;
+    const p = t + " ".repeat(k);
+    p.charCodeAt(p.length - 1);
+    return p as T;
+  }
+  if (t instanceof Uint8Array) {
+    // A link mark (prepass.ts) is kept on the bytes, so a copy takes it; the target of a link is never padded.
+    const link = isLink(t);
+    const p = new Uint8Array(t.length < 4096 || link ? t.length : t.length + k).fill(32);
+    p.set(t);
+    return (link ? markLink(p) : p) as T;
+  }
+  if (Array.isArray(t)) return t.map((x) => freshInput(x, k)) as T;
+  if (t instanceof Map) return new Map([...t].map(([key, v]) => [key, freshInput(v, k)])) as T;
+  if (t !== null && typeof t === "object" && [Object.prototype, null].includes(Object.getPrototypeOf(t))) {
+    return Object.fromEntries(Object.entries(t).map(([key, v]) => [key, freshInput(v, k)])) as T;
+  }
+  return t;
+};
+
+/**
+ * The growth of a read on inputs that are already built: the CPU time (lapTimer) of the best of `rounds` reads of `large` over that of `small`, after one
+ * read of `small` to warm up. The two sizes take turns, so a load that lasts hits both, and a load that comes and goes only adds time to a read, which the
+ * best of the rounds drops. floorMs keeps a small time near the clock's grain from inflating the ratio. With the input `factor` times larger, a linear read
+ * gives about `factor` and a quadratic one `factor` squared: the limit is `linearLimit(factor)`, between the two. Choose `small` so that its read takes at
+ * least tens of milliseconds on an idle host: the ratio then rests on work, and no host's speed or load enters it. Every read gets a new copy of its input (freshInput:
+ * the same text with a different number of spaces at its end), so no read finds the cache an earlier one filled for that text (strings and bytes).
+ * `confirm` (optional) is the limit the caller judges by: a ratio at or over it is measured again, up to twice, and the least of the measurements is returned.
+ */
+export const growthOn = <T>(read: (t: T) => unknown, small: T, large: T, o: { rounds?: number; floorMs?: number; confirm?: number } = {}): number => {
+  let k = 0;
+  const measure = (): number => {
+    read(freshInput(small, k++));
+    let s = Infinity;
+    let l = Infinity;
+    for (let i = 0; i < (o.rounds ?? 5); i++) {
+      const a = freshInput(small, k++);
+      let lap = lapTimer();
+      read(a);
+      s = Math.min(s, lap());
+      const b = freshInput(large, k++);
+      lap = lapTimer();
+      read(b);
+      l = Math.min(l, lap());
+    }
+    return l / Math.max(s, o.floorMs ?? 5);
+  };
+  // confirm: the limit the caller judges by. A ratio at or over it is measured up to twice more and the least is kept: a stall that hits one measurement (a
+  // collection, a neighbor's burst) does not repeat in the next one, and a quadratic read is over the limit in every one.
+  let g = measure();
+  for (let r = 0; r < 2 && o.confirm !== undefined && g >= o.confirm; r++) g = Math.min(g, measure());
+  return g;
+};
+/** The ratio a read may show when its input is `factor` times larger: the geometric mean of a linear read (`factor`) and a quadratic one (`factor` squared). */
+export const linearLimit = (factor: number): number => factor ** 1.5;
+
+/**
+ * growthOn for a read that is async (against fakes that resolve at once, so its time is work and not a wait). `cost` replaces lapTimer as the measure when
+ * the work is done in another process: it is called after each read and gives that read's CPU milliseconds (a child process's CPU time is invisible to
+ * lapTimer). A child has a start-up cost that both sizes pay, so choose sizes whose large read is far above it.
+ */
+export const growthOnAsync = async <T>(read: (t: T) => Promise<unknown>, small: T, large: T, o: { rounds?: number; floorMs?: number; cost?: () => number } = {}): Promise<number> => {
+  const lapOf = async (t: T): Promise<number> => {
+    const lap = lapTimer();
+    await read(t);
+    return o.cost ? o.cost() : lap();
+  };
+  let k = 0;
+  await lapOf(freshInput(small, k++));
+  let s = Infinity;
+  let l = Infinity;
+  for (let i = 0; i < (o.rounds ?? 5); i++) {
+    s = Math.min(s, await lapOf(freshInput(small, k++)));
+    l = Math.min(l, await lapOf(freshInput(large, k++)));
+  }
+  return l / Math.max(s, o.floorMs ?? 5);
 };

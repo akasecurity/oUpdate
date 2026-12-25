@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { classifyJs, holdsWriteSpawn, installView } from "../src/install-closure.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
-import { lapTimer, scaled, ROW_TIMEOUT_MS } from "./machine-speed.ts";
+import { ROW_TIMEOUT_MS, growthOn, lapTimer, linearLimit, scaled } from "./machine-speed.ts";
 
 // OUP-334: a file that writes to a loader surface (a start file or .bin through any file-system binding, a PATH write, a prototype write on a module root)
 // and starts a process or loads code is held, whatever the spelling. The hold is its own record (wsFiles): the other files of the package are files the release
@@ -204,20 +204,26 @@ const fastest = (f: () => void): number => {
   return best;
 };
 describe("the rule is linear in the size of the file", () => {
+  // Two rows are judged by growth, not by a bound: the CPU time of the best of several reads (growthOn) of a text four times as long over that of a shorter
+  // one, both built before the clock starts. A linear rule gives about 4 and a quadratic one about 16, so linearLimit(4) lies between; no number of milliseconds is compared.
+  test.each([
+    // Fails on: the file-system binding patterns of classifyJs, which must read each binding once (a start from every earlier binding makes the rule quadratic).
+    ["many file-system bindings", (n: number) => Array.from({ length: n / 8 }, (_, i) => `const f${i} = require("fs"); f${i}.readFileSync(1);`).join("\n")],
+    // Fails on: the match of the binding's calls in classifyJs, which must not look through all the earlier calls for each call (the matching one is last, so every call is checked).
+    ["many calls of the binding, the matching one last", (n: number) => `${FS}${"g(x, 1);\n".repeat(n / 4)}g(fs, 1);\n`],
+  ] as [string, (n: number) => string][])("%s", (_n, make) => {
+    expect(growthOn((src: string) => classifyJs("lib/x.js", src), make(64000), make(256000), { rounds: 3 })).toBeLessThan(linearLimit(4));
+  }, ROW_TIMEOUT_MS);
   test.each([
     ["spaces after prototype", (n: number) => `module.constructor.prototype${" ".repeat(n)}+ 1;\n`],
     ["spaces in a prototype bracket", (n: number) => `x.prototype${" ".repeat(n)}]${" ".repeat(n)}`],
     ["spaces in a destructured fs import", (n: number) => `const {${" ".repeat(n)}a${" ".repeat(n)}} = require("fs");\n`],
     ["spaces after .PATH", (n: number) => `${FS}${CP}process.env.PATH${" ".repeat(n)}+ "x";\n`],
-    // 3000 ms for this row: the key read added to classifyJs (OUP-282) makes it about 1.3 times main's time (dev arm64 at 256,000: main 544 ms,
-    // here 715 ms), and the x64 CI runner read 1,542 ms against the 1,500 below; a quadratic pattern still takes tens of seconds.
-    ["many file-system bindings", (n: number) => Array.from({ length: n / 8 }, (_, i) => `const f${i} = require("fs"); f${i}.readFileSync(1);`).join("\n"), 3000],
-    ["many calls of the binding, the matching one last", (n: number) => `${FS}${"g(x, 1);\n".repeat(n / 4)}g(fs, 1);\n`],
-  ] as [string, (n: number) => string, number?][])("%s", (_n, make, bound = 1500) => {
+  ] as [string, (n: number) => string][])("%s", (_n, make) => {
     // Absolute bounds, no floor: a pattern that is quadratic in the run takes seconds at these sizes.
     for (const n of [64000, 256000]) {
       const big = fastest(() => classifyJs("lib/x.js", make(n)));
-      expect(big, `${n} chars: ${big.toFixed(0)} ms`).toBeLessThan(bound);
+      expect(big, `${n} chars: ${big.toFixed(0)} ms`).toBeLessThan(1500);
     }
   }, 30_000);
 });

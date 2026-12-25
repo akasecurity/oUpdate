@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { installView } from "../src/install-closure.ts";
 import { prepass } from "../src/prepass.ts";
+import { growthOn, HANG_GUARD_MS, linearLimit } from "./machine-speed.ts";
 
 const enc = new TextEncoder();
 // The bin's file runs docs/evil.js; docs/ is left out of the plain widen, so only reading the bin's file reaches it.
@@ -398,20 +399,16 @@ describe("a lookup marks nothing as read for a later real run", () => {
 });
 
 describe("lookups keep their own read-once records", () => {
-  const timed = (n: number) => {
+  const built = (n: number) => {
     const scripts = { postinstall: Array.from({ length: n }, () => "sudo -l npm run a").join("; "), a: Array.from({ length: n }, () => "echo ok").join("; ") };
-    const files = new Map(Object.entries({ "package.json": JSON.stringify({ name: "s", bin: { tool: "bin/cli" }, scripts }), "bin/cli": "1;\n" }).map(([k, v]) => [k, enc.encode(v)]));
-    const t = performance.now();
-    installView(files);
-    return performance.now() - t;
+    return new Map(Object.entries({ "package.json": JSON.stringify({ name: "s", bin: { tool: "bin/cli" }, scripts }), "bin/cli": "1;\n" }).map(([k, v]) => [k, enc.encode(v)]));
   };
   test("many lookups of one script read it once under a lookup (linear growth)", () => {
-    timed(100);
-    const best = (n: number) => Math.min(timed(n), timed(n));
-    let ratio = Infinity;
-    for (let a = 0; a < 3 && ratio >= 9; a++) ratio = best(1600) / Math.max(best(400), 5);
-    expect(ratio).toBeLessThan(9);
-  }, 60000);
+    // The judgement is the growth of the read's CPU time (growthOn) on files built before the timing starts: 4 times the lookups gives about 4 when the script is
+    // read once and 16 when it is read per lookup; the limit lies between. No number of milliseconds is compared, so no Mac's speed or load enters it.
+    // Fails on: the read-once record of a script read under a lookup (installView in install-closure.ts): each lookup then reads the script again
+    expect(growthOn((f) => installView(f), built(400), built(1600))).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS);
   test("a script read under a lookup and then for real counts once toward the script limit", () => {
     const scripts: Record<string, string> = {};
     const parts: string[] = [];

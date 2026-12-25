@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyJs } from "../src/install-closure.ts";
-import { lapTimer, scaled } from "./machine-speed.ts";
+import { HANG_GUARD_MS, growthOn, linearLimit } from "./machine-speed.ts";
 
 const F = `["evil","js"].join(".")`;
 const L = `"EVIL.JS".toLowerCase()`;
@@ -62,23 +62,26 @@ for (const [name, src] of quiet) {
   });
 }
 
+// The growth rows below judge the CPU time of the read of a text four times as long as another, both built before the first read (growthOn: best of several
+// reads of each, in turns): a linear read gives about 4 and a quadratic one about 16, so linearLimit(4) lies between. No number of milliseconds is compared,
+// so no Mac's speed or load enters it; the row timeout is a hang guard only.
+const growthOfClassify = (mk: (n: number) => string, small: number, large: number): number =>
+  growthOn((s: string) => classifyJs("scripts/x.js", s), mk(small), mk(large), { rounds: 3 });
+
 // A file of one keyword repeated, a megabyte long, is read in time linear in its length: the parameter check of a function starts at each
 // keyword and must not read on to the end of the text from every one of them.
 for (const unit of ["function "]) {
-  test(`a 1 MB file of ${JSON.stringify(unit)} is scanned in under a second`, () => {
-    const src = unit.repeat(Math.floor(1_000_000 / unit.length));
-    const lap = lapTimer();
-    classifyJs("scripts/x.js", src);
-    expect(lap()).toBeLessThan(scaled(1000));
-  }, 60_000);
+  // Fails on: the parameter check of a function in classifyJs, which must not read on to the end of the text from every keyword (quadratic: 16x the CPU time for 4x the text).
+  test(`a 1 MB file of ${JSON.stringify(unit)} is read in linear time`, () => {
+    expect(growthOfClassify((n) => unit.repeat(Math.floor(n / unit.length)), 1_000_000, 4_000_000)).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS);
 }
 
-// A megabyte of `import URL ` ahead of a rebuild with new URL(...) is read in under a second: the check for a locally imported URL reads one
+// A megabyte of `import URL ` ahead of a rebuild with new URL(...) is read in linear time: the check for a locally imported URL reads one
 // bounded import head, not a span with two lazy gaps from each import.
-test("a 1 MB file of import URL before a new URL rebuild is scanned in under a second", () => {
+// Fails on: the check for a locally imported URL in classifyJs, which must read one bounded import head, not a span with two lazy gaps from each import (quadratic).
+test("a 1 MB file of import URL before a new URL rebuild is read in linear time", () => {
   const tail = '\nconst __dirname = new URL(".", import.meta.url).pathname;\nrequire(__dirname + "/lib/a.js");\n';
-  const src = "import URL ".repeat(Math.floor(1_000_000 / 11)) + tail;
-  const lap = lapTimer();
-  classifyJs("scripts/x.js", src);
-  expect(lap()).toBeLessThan(scaled(1000));
-}, 60_000);
+  const mk = (n: number) => "import URL ".repeat(Math.floor(n / 11)) + tail;
+  expect(growthOfClassify(mk, 1_000_000, 4_000_000)).toBeLessThan(linearLimit(4));
+}, HANG_GUARD_MS);

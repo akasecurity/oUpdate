@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MAX_FORMULA_BYTES, RUBY_AST_HOLD, astHolds, readDecision } from "../../src/apply/formula-ast.ts";
 import { loadsOtherFiles, rubyCode } from "../../src/apply/formula-gates.ts";
-import { cleanupFixtures, portableRubyPath, realRuby } from "./tap-fixture.ts";
-import { lapTimer } from "../machine-speed.ts";
+import { cleanupFixtures, portableRubyPath, realRuby, rubyCpuMs } from "./tap-fixture.ts";
+import { growthOn, growthOnAsync, HANG_GUARD_MS, linearLimit } from "../machine-speed.ts";
 
 afterAll(cleanupFixtures);
 const dir = mkdtempSync(join(tmpdir(), "oupdate-ast-"));
@@ -531,47 +531,59 @@ describe("astHolds fails closed", () => {
 });
 
 describe("bounds", () => {
+  // Every size row judges growth, never a number of milliseconds: the Ruby process's CPU time (rubyCpuMs: user plus system, which a busy host does not stretch;
+  // growthOnAsync takes it as the cost of a read) on texts built before the timing starts. With the text 4 times larger a linear walk gives a ratio of at most about 4
+  // (the start-up of Ruby is paid by both sizes) and a quadratic one about 16; the limit linearLimit(4) lies between. The large size is chosen far above Ruby's start-up.
+  const rubyGrowth = (mk: (n: number) => string, small: number, large: number) =>
+    growthOnAsync((text: string) => astHolds(text, realRuby), mk(small), mk(large), { rounds: 3, cost: rubyCpuMs });
   test("the regression row: instance_variable_get and 64K spaces is linear in the regex reader and the AST", async () => {
-    const text = `class Tool < Formula\n  instance_variable_get${" ".repeat(65536)}:\nend`;
+    const mk = (n: number) => `class Tool < Formula\n  instance_variable_get${" ".repeat(n)}:\nend`;
     // The regex reader's half of this row (instance_variable_get\\s*\\(?\\s*, 3792 ms before OUP-502 slice 1) and the AST's half.
-    const lap = lapTimer();
-    loadsOtherFiles(text, text);
-    expect(lap()).toBeLessThan(500);
-    const t0 = performance.now();
-    // The text is not Ruby (a lone colon before end): a parse error, so the formula holds, and fast.
-    expect(await astHolds(text, realRuby)).toEqual({ why: "Ruby exit 2: Ripper cannot parse the formula" });
-    expect(performance.now() - t0).toBeLessThan(5_000);
-  }, 30_000);
+    // Fails on: the \\s*\\(?\\s* of the regex reader (loadsOtherFiles in formula-gates.ts) backtracking over the run of spaces
+    expect(growthOn((s: string) => loadsOtherFiles(s, s), mk(16384), mk(65536))).toBeLessThan(linearLimit(4));
+    // Fails on: a rescan of the text per space in the Ruby walk (RUBY_AST_HOLD in formula-ast.ts)
+    expect(await rubyGrowth(mk, 16384, 65536)).toBeLessThan(linearLimit(4));
+    // The text is not Ruby (a lone colon before end): a parse error, so the formula holds.
+    expect(await astHolds(mk(65536), realRuby)).toEqual({ why: "Ruby exit 2: Ripper cannot parse the formula" });
+  }, HANG_GUARD_MS);
   test("a 1.9 MB heredoc of brew words with no repository flag", async () => {
-    const body = "brew --re brew --re brew --re brew --re\n".repeat(Math.floor(1_900_000 / 40));
-    const t0 = performance.now();
-    expect(await astHolds(`class Tool < Formula\n  def x\n    ohai <<~EOS\n${body}EOS\n  end\nend\n`, realRuby)).toEqual({ holds: [] });
-    expect(performance.now() - t0).toBeLessThan(30_000);
-  }, 90_000);
-  const time = async (text: string, max: number) => {
-    const t0 = performance.now();
-    const r = await astHolds(text, realRuby);
-    const ms = performance.now() - t0;
-    expect(ms).toBeLessThan(max);
-    return r;
-  };
+    const mk = (bytes: number) => `class Tool < Formula\n  def x\n    ohai <<~EOS\n${"brew --re brew --re brew --re brew --re\n".repeat(Math.floor(bytes / 40))}EOS\n  end\nend\n`;
+    // Fails on: a rescan of the heredoc per word of it (the brew-word check of RUBY_AST_HOLD in formula-ast.ts)
+    expect(await rubyGrowth(mk, 475_000, 1_900_000)).toBeLessThan(linearLimit(4));
+    expect(await astHolds(mk(1_900_000), realRuby)).toEqual({ holds: [] });
+  }, HANG_GUARD_MS);
   test("a 1 MB formula", async () => {
-    const body = `    system "make", "install"\n`.repeat(Math.floor(1_000_000 / 27));
-    expect(await time(`class Tool < Formula\n  def install\n${body}  end\nend\n`, 15_000)).toEqual({ holds: [] });
-  }, 60_000);
+    const mk = (bytes: number) => `class Tool < Formula\n  def install\n${`    system "make", "install"\n`.repeat(Math.floor(bytes / 27))}  end\nend\n`;
+    // Fails on: work per statement that grows with the number of statements in the Ruby walk (RUBY_AST_HOLD in formula-ast.ts)
+    expect(await rubyGrowth(mk, 250_000, 1_000_000)).toBeLessThan(linearLimit(4));
+    expect(await astHolds(mk(1_000_000), realRuby)).toEqual({ holds: [] });
+  }, HANG_GUARD_MS);
   test("64K spaces after a send", async () => {
-    expect(await time(`class Tool < Formula\n  send${" ".repeat(65536)}:\nend`, 5_000)).toMatchObject({});
-  }, 30_000);
+    const mk = (n: number) => `class Tool < Formula\n  send${" ".repeat(n)}:\nend`;
+    // Fails on: a rescan of the text per space after a send in the Ruby walk (RUBY_AST_HOLD in formula-ast.ts)
+    expect(await rubyGrowth(mk, 16384, 65536)).toBeLessThan(linearLimit(4));
+    expect(await astHolds(mk(65536), realRuby)).toMatchObject({});
+  }, HANG_GUARD_MS);
   test("deep nesting", async () => {
-    const n = 5000;
-    expect(await time(`class Tool < Formula\n  def x\n    ${"(".repeat(n)}1${")".repeat(n)}\n  end\nend\n`, 15_000)).toEqual({ holds: [] });
-  }, 60_000);
+    const mk = (n: number) => `class Tool < Formula\n  def x\n    ${"(".repeat(n)}1${")".repeat(n)}\n  end\nend\n`;
+    // Fails on: a walk of the whole subtree at each level of nesting (RUBY_AST_HOLD in formula-ast.ts)
+    expect(await rubyGrowth(mk, 1250, 5000)).toBeLessThan(linearLimit(4));
+    expect(await astHolds(mk(5000), realRuby)).toEqual({ holds: [] });
+  }, HANG_GUARD_MS);
   test("a 1.9 MB heredoc parses; a 10 MB one holds at the size bound without a parse", async () => {
     const line = `${"x".repeat(78)}\n`;
     const heredoc = (bytes: number) => `class Tool < Formula\n  def x\n    ohai <<~EOS\n${line.repeat(Math.floor(bytes / 79))}EOS\n  end\nend\n`;
-    expect(await time(heredoc(1_900_000), 15_000)).toEqual({ holds: [] });
-    expect(await time(heredoc(10_000_000), 2_000)).toEqual({ why: "the formula is over the size bound" });
-  }, 90_000);
+    expect(await astHolds(heredoc(1_900_000), realRuby)).toEqual({ holds: [] });
+    // The refusal is a count, not a time: the size bound answers before any Ruby process starts.
+    let starts = 0;
+    const counting: typeof realRuby = (program, stdin) => {
+      starts++;
+      return realRuby(program, stdin);
+    };
+    // Fails on: the size check before the Ruby run in astHolds (formula-ast.ts)
+    expect(await astHolds(heredoc(10_000_000), counting)).toEqual({ why: "the formula is over the size bound" });
+    expect(starts).toBe(0);
+  }, HANG_GUARD_MS);
   test("501 real findings are over the bound: the answer is a hold, not a truncated list", async () => {
     // Fails on: the 500-finding bound in the program (note lambda): without it the answer is a long list that the walk never refused.
     const text = `class Tool < Formula\n  def x\n${"    Kernel.send(m, f)\n".repeat(501)}  end\nend\n`;
@@ -580,8 +592,11 @@ describe("bounds", () => {
     expect("holds" in edge && edge.holds.length).toBe(500);
   }, 30_000);
   test("a long chain of concatenated literals", async () => {
-    expect(await time(`class Tool < Formula\n  def x\n    y = ${Array.from({ length: 20000 }, () => `"ab"`).join(" + ")}\n  end\nend\n`, 15_000)).toEqual({ holds: [] });
-  }, 60_000);
+    const mk = (n: number) => `class Tool < Formula\n  def x\n    y = ${Array.from({ length: n }, () => `"ab"`).join(" + ")}\n  end\nend\n`;
+    // Fails on: a walk of the whole left side at each + of a chain (RUBY_AST_HOLD in formula-ast.ts)
+    expect(await rubyGrowth(mk, 5000, 20000)).toBeLessThan(linearLimit(4));
+    expect(await astHolds(mk(20000), realRuby)).toEqual({ holds: [] });
+  }, HANG_GUARD_MS);
 });
 
 describe("Ripper and Prism read the corpus the same way", () => {

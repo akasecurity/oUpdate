@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { allowFaults } from "./fault-guard.ts";
-import { growth } from "./machine-speed.ts";
+import { growthOn, linearLimit } from "./machine-speed.ts";
 import { classifyJs, scannerFaultCount, setJsScanSteps } from "../src/install-closure.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -284,14 +284,17 @@ for (const [name, post] of [["a pipe", "node . | cat"]] as const) {
 
 // Whitespace around a `Reflect.apply(` call is read in time linear in its length: the callable is read from a non-space on, and the optional `(` of the
 // receiver and the spaces after it are one group. A quadratic read grows 64 times from 8,000 to 64,000 characters, a linear one 8 times. The ratio is
-// growth()'s (machine-speed.ts): the fastest of interleaved rounds, so a loaded host does not read as growth, with no retry.
+// growthOn's (machine-speed.ts) on the CPU time of one read of texts built before the clock starts: the best of interleaved rounds, so a loaded host does not
+// read as growth, with no retry; linearLimit(8) lies between 8 and 64.
 for (const [name, tail] of [
   ["spaces before a parenthesized callable", (n: number) => `Reflect.apply(${" ".repeat(n)}(Array.prototype.push), args, [1]);\n`],
   ["spaces before a receiver in brackets", (n: number) => `Reflect.apply(Array.prototype.push,${" ".repeat(n)}[args], [1]);\n`],
   ["spaces around a parenthesized receiver", (n: number) => `Reflect.apply(Array.prototype.push,${" ".repeat(n)}(${" ".repeat(n)}[args] ), [1]);\n`],
 ] as const) {
   test(`reading Reflect.apply with ${name} is linear in its size`, () => {
-    expect(growth((n) => void classifyJs("lib/x.js", `${CPX}const args = [];\nargs.push(1);\n${tail(n)}`), 8000, 64000)).toBeLessThan(24);
+    // Fails on: the whitespace group around the receiver of a Reflect.apply( call, which backtracks over the run of spaces (quadratic) if the callable is not read from a non-space on.
+    const text = (n: number) => `${CPX}const args = [];\nargs.push(1);\n${tail(n)}`;
+    expect(growthOn((src: string) => classifyJs("lib/x.js", src), text(8000), text(64000))).toBeLessThan(linearLimit(8));
   });
 }
 

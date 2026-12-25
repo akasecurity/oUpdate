@@ -2,6 +2,7 @@
 // literal tap matching and the "old→new" versions of `brew outdated --verbose`.
 import { describe, expect, test } from "bun:test";
 import { loadApprovedTaps, outdatedVersions, tapIn } from "../../src/apply/taps.ts";
+import { growthOn, HANG_GUARD_MS, linearLimit } from "../machine-speed.ts";
 
 const BASE = ["example/svc"];
 const load = (tsv: string, host: string, opts = {}) => loadApprovedTaps(tsv, host, BASE, opts);
@@ -108,19 +109,10 @@ describe("outdatedVersions", () => {
     ] as const) expect(outdatedVersions("tool", line)).toBe(want);
   });
   test("a long run of open parentheses scales linearly, not quadratically", () => {
-    const best = (n: number): number => {
-      const line = `tool ${"(".repeat(n)} < 2`;
-      let min = Infinity;
-      for (let k = 0; k < 3; k++) {
-        const t0 = performance.now();
-        outdatedVersions("tool", line);
-        min = Math.min(min, performance.now() - t0);
-      }
-      return min;
-    };
-    const small = Math.max(best(40000), 1);
-    const large = best(160000);
-    // 4x the input: linear is about 4x; the quadratic scan is about 16x
-    expect(large / small).toBeLessThan(9);
-  });
+    // The judgement is the growth of the read's CPU time (growthOn) on lines built before the timing starts: 4 times the input gives about 4 for a linear scan and
+    // 16 for a quadratic one; the limit lies between. No number of milliseconds is compared, so no Mac's speed or load enters it.
+    const line = (n: number) => `tool ${"(".repeat(n)} < 2`;
+    // Fails on: a scan to the closing parenthesis from each "(" in outdatedVersions (taps.ts)
+    expect(growthOn((l: string) => outdatedVersions("tool", l), line(40000), line(160000), { rounds: 3 })).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS);
 });

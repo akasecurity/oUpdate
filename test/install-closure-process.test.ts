@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { hasUnbounded, processHazard, provablyStatic, scannerFaultCount } from "../src/install-closure.ts";
 import { allowFaults } from "./fault-guard.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
-import { ROW_TIMEOUT_MS, lapTimer, scaled } from "./machine-speed.ts";
+import { HANG_GUARD_MS, ROW_TIMEOUT_MS, growthOn, linearLimit } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -510,13 +510,14 @@ for (const [label, pre] of [
   test(`${label} is not static (round 17)`, () => expect(held(pre)).toBe(true));
 }
 test("scanning a 200 KB run of block comments, line comments and from/import words finishes quickly (round 17)", () => {
-  const runs = ["/**/".repeat(50_000), "//".repeat(100_000), "from /*".repeat(30_000) + "*/", "import /**/ ".repeat(20_000), "// from \"x\"\n".repeat(15_000)];
-  for (const body of runs) {
-    const t0 = lapTimer();
-    held(`const p = require("process");\n${body}\nexports.main = () => p.cwd()\n`);
-    expect(t0()).toBeLessThan(scaled(1000));
+  // The judgement is the growth of the read's CPU time (growthOn) from a run of 50,000 units to 200,000: linear gives about 4, a quadratic read about 16; linearLimit(4) lies between.
+  const runs: ((n: number) => string)[] = [(n) => "/**/".repeat(n), (n) => "//".repeat(2 * n), (n) => "from /*".repeat(0.6 * n) + "*/", (n) => "import /**/ ".repeat(0.4 * n), (n) => "// from \"x\"\n".repeat(0.3 * n)];
+  const text = (body: string) => `const p = require("process");\n${body}\nexports.main = () => p.cwd()\n`;
+  for (const mk of runs) {
+    // Fails on: a scan of the comment and word run that costs extra work growing with its square (held in install-closure.ts)
+    expect(growthOn((s: string) => held(s), text(mk(50_000)), text(mk(200_000)), { rounds: 3 })).toBeLessThan(linearLimit(4));
   }
-});
+}, HANG_GUARD_MS);
 
 // A literal dynamic import with a comment around it is a literal load: the walk follows it to the file.
 for (const [label, call] of [
@@ -1178,15 +1179,18 @@ test("an inline child_process spawn with the environment widens: the accepted co
 });
 
 // Round 28k: speed on a large minified file, and a fault in each scanner entry point reads as "widen everything".
-test("a 1 MB minified hook with 100k brackets and 10k process.env mentions is scanned in under 4 seconds (round 28k)", () => {
-  let hook = "";
-  for (let i = 0; i < 10000; i++) hook += `f(a[${i}],{b:[(${i})]},process.env.X${i});`;
-  while (hook.length < 1_000_000) hook += "g(h({a:[1,(2)]}));";
-  const rel = (v: string) => release(v, hook);
-  const started = lapTimer();
-  holds(rel("1.0.0"), rel("1.0.1"));
-  expect(started()).toBeLessThan(4000);
-});
+test("a 1 MB minified hook with 100k brackets and 10k process.env mentions is scanned in linear time (round 28k)", () => {
+  // The judgement is the growth of the read's CPU time (growthOn) from a hook of 0.25 MB to one of 1 MB: linear gives about 4, a quadratic read about 16.
+  const hookOf = (mentions: number, size: number) => {
+    let hook = "";
+    for (let i = 0; i < mentions; i++) hook += `f(a[${i}],{b:[(${i})]},process.env.X${i});`;
+    while (hook.length < size) hook += "g(h({a:[1,(2)]}));";
+    return hook;
+  };
+  const rel = (hook: string) => [release("1.0.0", hook), release("1.0.1", hook)] as const;
+  // Fails on: a read of the hook that costs extra work growing with its square (the process.env and bracket scans in install-closure.ts)
+  expect(growthOn(([a, b]) => holds(a, b), rel(hookOf(2500, 250_000)), rel(hookOf(10000, 1_000_000)), { rounds: 3 })).toBeLessThan(linearLimit(4));
+}, HANG_GUARD_MS);
 
 const withThrowOn = (marker: string, fn: () => void) => {
   const real = RegExp.prototype.test;
@@ -1557,35 +1561,32 @@ test("an object in a ternary alternate beyond the scan reach is a block (a docum
   const pre = `const o = false ?${" ".repeat(300)}null : {\n m(a)\n { return arguments[0] }\n};\nexports.main = () => 1\n`;
   expect(held(pre)).toBe(true);
 });
-const bigOf = (unit: string) => unit.repeat(Math.ceil((2048 * 1024) / unit.length)) + "exports.main = () => 1;";
+// The judgement of these rows is the growth of the scan's CPU time (growthOn) from 0.5 MB to 2 MB: linear gives about 4, a quadratic scan about 16; linearLimit(4) lies between.
+const bigOf = (unit: string, bytes: number) => unit.repeat(Math.ceil(bytes / unit.length)) + "exports.main = () => 1;";
 for (const [label, make] of [
-  ["empty blocks", () => bigOf("{}\n")],
-  ["nested blocks", () => "{".repeat(1024 * 1024) + "}".repeat(1024 * 1024) + "\nexports.main = () => 1;"],
-  ["a call statement and an empty block", () => bigOf("f(1)\n{}\n")],
-  ["conditional expressions with an empty object", () => bigOf("c ? 1 : {}\n")],
-  ["empty object methods", () => bigOf("o = { m(a)\n{} }\n")],
+  ["empty blocks", (b: number) => bigOf("{}\n", b)],
+  ["nested blocks", (b: number) => "{".repeat(b / 2) + "}".repeat(b / 2) + "\nexports.main = () => 1;"],
+  ["a call statement and an empty block", (b: number) => bigOf("f(1)\n{}\n", b)],
+  ["conditional expressions with an empty object", (b: number) => bigOf("c ? 1 : {}\n", b)],
+  ["empty object methods", (b: number) => bigOf("o = { m(a)\n{} }\n", b)],
 ] as const) {
   test(`2 MB of ${label} is scanned in linear time`, () => {
-    const text = make();
-    const t0 = lapTimer();
-    provablyStatic(text);
-    expect(t0()).toBeLessThan(4000);
-  }, 60000);
+    // Fails on: a brace scan that runs to the end of the text for every brace (provablyStatic in install-closure.ts)
+    expect(growthOn((s: string) => provablyStatic(s), make(512 * 1024), make(2048 * 1024), { rounds: 3 })).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS);
 }
 // The walk back over a computed method name is bounded, so nested names never rescan one another (this took seconds at a depth of
 // 16,000 and grew by four per doubling).
-for (const [label, n, limit, make] of [
-  ["nested computed method names", 16000, 1000, (d: number) => "const o = " + "{[".repeat(d) + "0" + "]()\n{}}".repeat(d) + ";"],
-  ["nested computed method names, 64,000 deep", 64000, 2000, (d: number) => "const o = " + "{[".repeat(d) + "0" + "]()\n{}}".repeat(d) + ";"],
-  ["nested accessor computed names", 16000, 1000, (d: number) => "const o = " + "{get [".repeat(d) + "0" + "]()\n{}}".repeat(d) + ";"],
-  ["nested mixed brackets and parens", 16000, 1000, (d: number) => "const o = " + "{[(".repeat(d) + "0" + ")]()\n{}}".repeat(d) + ";"],
+for (const [label, n, make] of [
+  ["nested computed method names", 16000, (d: number) => "const o = " + "{[".repeat(d) + "0" + "]()\n{}}".repeat(d) + ";"],
+  ["nested computed method names, 64,000 deep", 64000, (d: number) => "const o = " + "{[".repeat(d) + "0" + "]()\n{}}".repeat(d) + ";"],
+  ["nested accessor computed names", 16000, (d: number) => "const o = " + "{get [".repeat(d) + "0" + "]()\n{}}".repeat(d) + ";"],
+  ["nested mixed brackets and parens", 16000, (d: number) => "const o = " + "{[(".repeat(d) + "0" + ")]()\n{}}".repeat(d) + ";"],
 ] as const) {
   test(`${label} are scanned in linear time`, () => {
-    const text = make(n);
-    const t0 = lapTimer();
-    provablyStatic(text);
-    expect(t0()).toBeLessThan(limit);
-  }, 120000);
+    // Fails on: a walk back over a computed name that rescans the names it holds (provablyStatic in install-closure.ts); a quarter of the depth against the full depth: linear gives about 4, quadratic about 16
+    expect(growthOn((s: string) => provablyStatic(s), make(n / 4), make(n), { rounds: 3 })).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS);
 }
 // A computed method name longer than the walk is not read as a method head: its body is a block (a hold, never a miss).
 test("a computed method name longer than the scan reach holds as a block (a documented false hold)", () => {

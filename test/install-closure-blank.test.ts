@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyJs, processHazard, provablyStatic } from "../src/install-closure.ts";
-import { lapTimer, ROW_TIMEOUT_MS, scaled } from "./machine-speed.ts";
-import { SETTLE_ATTEMPTS, settle } from "./settle.ts";
+import { growthOn, HANG_GUARD_MS, lapTimer, linearLimit, scaled } from "./machine-speed.ts";
 
 // A file with a long run of blank lines must read in linear time. The strict-file check looked for an import or export
 // declaration at the start of a line with a pattern whose whitespace part swallowed the rest of the run at every line break.
@@ -52,20 +51,19 @@ const SHAPES: [string, (n: number) => string][] = [
   ["blank lines behind a dotted import", (n) => "o.\nimport\n" + "\n".repeat(n) + "x = 1;\n"],
 ];
 const MB = 8 * 1024 * 1024;
+// The judgement is the growth of the read's own CPU time from 2 MB to 8 MB (growthOn: best of several reads of each, taken in turns), not a number of
+// milliseconds: a linear read gives about 4, a quadratic one about 16, so the limit lies between them and no Mac's speed or load enters it.
 for (const [name, mk] of SHAPES) {
   test(`8 MB of ${name} reads in linear time`, () => {
-    const src = mk(MB);
-    const read = () => {
-      const lap1 = lapTimer();
+    const small = mk(MB / 4);
+    const large = mk(MB);
+    const read = (src: string) => {
       provablyStatic(src);
-      const ms1 = lap1();
-      const lap2 = lapTimer();
       classifyJs("pkg/lib/x.js", src);
-      return Math.max(ms1, lap2());
     };
-    // Red only when every one of up to three runs misses the bound (settle): a stalled runner stretches one run, a quadratic read every run.
-    expect(settle(read, (ms) => ms < 5000).last).toBeLessThan(5000);
-  }, ROW_TIMEOUT_MS * SETTLE_ATTEMPTS);
+    // Fails on: a read of the whitespace run that costs extra work growing with its square (provablyStatic or classifyJs in install-closure.ts)
+    expect(growthOn(read, small, large, { rounds: 3 })).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS);
 }
 
 // Small enough to run on the quadratic reader too, so this fails there: 64 KiB of blank lines took seconds.

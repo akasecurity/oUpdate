@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { installView } from "../src/install-closure.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
-import { lapTimer } from "./machine-speed.ts";
+import { ROW_TIMEOUT_MS, growthOn, linearLimit } from "./machine-speed.ts";
 
 // A file reached by a string that never spells its extension (node resolves `docs/evil` to docs/evil.js) is in the closure
 // like one reached by `docs/evil.js`, whether the directory is lib, docs or test.
@@ -342,33 +342,22 @@ test("a function body under run( or import( is code: its join arrays name files"
   expect(held(files("1.0.0"), files("1.0.1"))).toBe(true);
 });
 
-// Time of one installView over a hook; the best of three runs.
-const holdTime = (hook: string): number => {
-  let best = Infinity;
-  for (let r = 0; r < 3; r++) {
-    const t = lapTimer();
-    held(rootHook(hook, "1.0.0", "docs/evil.js"), rootHook(hook, "1.0.1", "docs/evil.js"));
-    best = Math.min(best, t());
-  }
-  return best;
-};
+// The two releases of a hook, built before any clock starts: the timed read is the hold check alone.
+const hookPair = (hook: string) => [rootHook(hook, "1.0.0", "docs/evil.js"), rootHook(hook, "1.0.1", "docs/evil.js")] as const;
 
 // Every array a command call closes once looked through all the words before it for node: time grew with words times arrays.
+// Fails on: the scan of the words before each closed args array, which must not restart from the first word of the call (the CPU time then grows with words times arrays).
 test("many args arrays or object literals in one command call scan in linear time", () => {
   const shapes: [string, (n: number) => string, number][] = [
     ["objects and empty arrays after a custom command", (n) => `require("child_process").spawn("custom", ${'{x:"evil"},[],'.repeat(n)} () => {});\n`, 1],
     ["as many words as empty arrays", (n) => `require("child_process").spawn("a", ${`"${"a ".repeat(200)}", `.repeat(n / 200)}${"[],".repeat(n)} 0);\n`, 4],
   ];
   for (const [name, hook, scale] of shapes) {
-    const t4 = holdTime(hook(4000 / scale));
-    const t8 = holdTime(hook(8000 / scale));
-    const t16 = holdTime(hook(16000 / scale));
-    const label = `${name}: ${t4.toFixed(0)} / ${t8.toFixed(0)} / ${t16.toFixed(0)} ms at size 1x / 2x / 4x`;
-    expect(`${label}: ${t16 < 3000}`).toBe(`${label}: true`);
-    // 4x the size: linear is about 4x, quadratic about 16x.
-    expect(`${label}: ${t16 / Math.max(t4, 25) < 9}`).toBe(`${label}: true`);
+    // 4x the size: linear is about 4x the CPU time of one read, quadratic about 16x (growthOn: best of several reads of each size, inputs already built).
+    const growth = growthOn(([a, b]) => held(a, b), hookPair(hook(4000 / scale)), hookPair(hook(16000 / scale)));
+    expect(growth, name).toBeLessThan(linearLimit(4));
   }
-}, 120_000);
+}, ROW_TIMEOUT_MS);
 
 test("a word in a log line stays quiet when an unrelated file of that stem changes", () => {
   const hook = `require.main.require(require("path").join(__dirname, "b.js")); console.log("test");\n`;

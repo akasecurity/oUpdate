@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyJs } from "../src/install-closure.ts";
-import { lapTimer, scaled } from "./machine-speed.ts";
-import { SETTLE_ATTEMPTS, settle } from "./settle.ts";
+import { HANG_GUARD_MS, growthOn, linearLimit } from "./machine-speed.ts";
 
 // A file that hands a child_process run function to its importers (`export { execSync as run } from "node:child_process"`, `export *`,
 // an exported name bound to one, a CommonJS export of one) lets an importer run a command through a name this scan never sees as a
@@ -94,22 +93,20 @@ for (const [name, src] of longQuiet) {
     expect(classifyJs("scripts/h.js", src).all).toBe(false);
   });
 }
+// The rows below judge the CPU time of the read of a text four times as long as another, both built before the first read (growthOn: best of several reads
+// of each, in turns): a linear read gives about 4 and a quadratic one about 16, so linearLimit(4) lies between. No number of milliseconds is compared, so no
+// Mac's speed or load enters it; the row timeout is a hang guard only.
+const growthOfClassify = (mk: (n: number) => string, small: number, large: number): number =>
+  growthOn((s: string) => classifyJs("scripts/h.js", s), mk(small), mk(large), { rounds: 3 });
+
 for (const unit of ["module.exports=", "export default ", "exports["]) {
-  test(`a 1 MB file of ${JSON.stringify(unit)} is scanned in under a second`, () => {
-    const src = unit.repeat(Math.floor(1_000_000 / unit.length));
-    const read = () => {
-      const lap = lapTimer();
-      classifyJs("scripts/h.js", src);
-      return lap();
-    };
-    // Red only when every one of up to three runs misses the bound (settle): a stalled runner stretches one run, a quadratic scan every run.
-    expect(settle(read, (ms) => ms < scaled(1000)).last).toBeLessThan(scaled(1000));
-  }, 60_000 * SETTLE_ATTEMPTS);
+  // Fails on: the export scan of classifyJs, which must read each export opener once and not on to the end of the text from every one of them (quadratic: 16x the CPU time for 4x the text).
+  test(`a 1 MB file of ${JSON.stringify(unit)} is read in linear time`, () => {
+    expect(growthOfClassify((n) => unit.repeat(Math.floor(n / unit.length)), 1_000_000, 4_000_000)).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS);
 }
 
-test("a 300 kB run of blank lines before a continued export is scanned in under a second", () => {
-  const src = "module.exports = a" + "\n".repeat(300_000) + "+ 1;";
-  const lap = lapTimer();
-  classifyJs("scripts/h.js", src);
-  expect(lap()).toBeLessThan(scaled(1000));
-}, 60_000);
+// Fails on: the continued-export check of classifyJs, which must step over a run of blank lines once, not once per blank line (quadratic).
+test("a 300 kB run of blank lines before a continued export is read in linear time", () => {
+  expect(growthOfClassify((n) => "module.exports = a" + "\n".repeat(n) + "+ 1;", 300_000, 1_200_000)).toBeLessThan(linearLimit(4));
+}, HANG_GUARD_MS);

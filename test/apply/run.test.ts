@@ -18,7 +18,7 @@ import { scripted } from "./helpers.ts";
 import { LOG_STREAM_BYTES } from "../../src/apply/exec.ts";
 import { checkRecordedRemoved } from "../../src/apply/removed-casks.ts";
 import type { BinEnv } from "../../src/apply/releasebin.ts";
-import { ROW_TIMEOUT_MS } from "../machine-speed.ts";
+import { ROW_TIMEOUT_MS, lapTimer } from "../machine-speed.ts";
 
 const T = "\t";
 // As the previous updater's brew mocks: a core formula, a third-party tap formula, a third-party tap cask.
@@ -896,9 +896,9 @@ describe("a cask with a running process is deferred (oupdate#4)", () => {
   });
   test("the scheme-less mask is linear on uncapped lines", async () => {
     // Fails on: the bounded `[^\s/]*` of the scheme-less mask (run-brew.ts): a backtracking form such as `(?:[^\s/]|[^\s/])*` made a run of "a" with no "@" take exponential time.
-    const t0 = performance.now();
+    const lap = lapTimer(); // the smaller of wall and CPU time: another job's load stretches the wall time only
     await failedTail(`${` //${"a".repeat(1990)}\n`.repeat(500)} //${"a".repeat(30)}\n`);
-    expect(performance.now() - t0).toBeLessThan(2000);
+    expect(lap()).toBeLessThan(2000);
   });
   test("chained credentials are dropped one after the other", async () => {
     // Fails on: "@" in the boundary set of the scheme-less mask (run-brew.ts): the first match used up the lead-in of the next one.
@@ -936,10 +936,10 @@ describe("a cask with a running process is deferred (oupdate#4)", () => {
   test("a huge line of hyphen runs is cut and masked in bounded time", async () => {
     // Fails on: the line cap and the bounded name lead in failureTail (run-brew.ts): `[\w-]*` before a secret word was quadratic on "a-a-a-..." and hung the run on 1 MiB of stderr (130 KiB took over 20 s; the bound here is generous, capped input takes milliseconds).
     for (const unit of ["a-", "-"]) {
-      const t = performance.now();
+      const lap = lapTimer();
       const tail = await failedTail(`${unit.repeat(65_536)}\nError: end\n`);
       expect(tail.at(-1)).toBe("    brew: Error: end");
-      expect(performance.now() - t).toBeLessThan(5000);
+      expect(lap()).toBeLessThan(5000);
     }
   }, ROW_TIMEOUT_MS);
   test("a cask upgrade that succeeds logs no brew stderr tail", async () => {

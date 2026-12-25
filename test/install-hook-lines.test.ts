@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { installView, scanWork } from "../src/install-closure.ts";
-import { ROW_TIMEOUT_MS, lapTimer } from "./machine-speed.ts";
+import { HANG_GUARD_MS, ROW_TIMEOUT_MS, growthOn, linearLimit } from "./machine-speed.ts";
 
 const enc = new TextEncoder();
 const map = (f: Record<string, string>): FileMap => new Map(Object.entries(f).map(([k, v]) => [k, enc.encode(v)]));
@@ -19,19 +19,9 @@ function details(hook: string): string[] {
 const reads = (hook: string): boolean => details(hook).includes("file sub/x.js") && details(hook.split("make -C sub").join("echo ok")).length === 0;
 // For bodies whose harmless twin holds on its own (an if block, a pipe into sh, thousands of lines).
 const has = (hook: string): boolean => details(hook).includes("file sub/x.js");
-// The median of 3 timings of `run(n)` and of `run(4 * n)`, in ms.
-const scaling = (n: number, run: (n: number) => void): [number, number] => {
-  const median = (size: number) => {
-    const t: number[] = [];
-    for (let i = 0; i < 3; i++) {
-      const t0 = lapTimer();
-      run(size);
-      t.push(t0());
-    }
-    return t.sort((a, b) => a - b)[1]!;
-  };
-  return [median(n), median(4 * n)];
-};
+// How many times longer the CPU time of reading the hooks `mk(4 * n)` is than that of reading `mk(n)`: both are built before the first read (growthOn: best of
+// several reads of each, in turns), so no Mac's speed or load enters it. A linear read gives about 4 and a quadratic one about 16: the limit is linearLimit(4).
+const growthOfHooks = (n: number, mk: (n: number) => string[]): number => growthOn((hooks: string[]) => hooks.forEach((h) => details(h)), mk(n), mk(4 * n), { rounds: 3 });
 const quiet = (hook: string): boolean => details(hook).length === 0;
 // Accepted over-hold (OUP-309): `echo a(b)` is a sh syntax error whose split leaves a stage `b`, indistinguishable from a tool, so it widens the
 // package. The payload is still named; the harmless twin is no longer quiet. Safe direction: nothing is released.
@@ -136,16 +126,16 @@ describe("an install hook of several lines: every line the shell runs is read", 
     expect(details("echo " + "a#".repeat(3000) + "\n" + "echo ok")).toEqual([]);
   });
   test("a body of many # characters is read in linear time", () => {
-    // The ratio of 4n to n (see the many-parentheses test); the absolute cap is about 10x the build time at 200000.
-    const [small, big] = scaling(50000, (n) => {
-      expect(details("a#".repeat(n) + "\n" + P).includes("file sub/x.js")).toBe(true);
-      expect(details("a#".repeat(n) + "; echo $(x)\n" + P).includes("file sub/x.js")).toBe(true); // an unresolved expansion: the line is read leniently
-      expect(details("a#".repeat(n) + "\necho a(b)\n" + P).includes("file sub/x.js")).toBe(true);
-      expect(details("a#".repeat(n) + "\nnode sub/x.js\necho a(b)")).toContain("file sub/x.js"); // a long line, the payload, then a line that does not parse
-    });
-    expect(big / Math.max(small, 20), `${small.toFixed(0)} ms -> ${big.toFixed(0)} ms`).toBeLessThan(7);
-    expect(big, `${big.toFixed(0)} ms`).toBeLessThan(10_000);
-  }, ROW_TIMEOUT_MS);
+    // The ratio of 4n to n (see the many-parentheses test).
+    const n = 50000;
+    expect(details("a#".repeat(n) + "\n" + P).includes("file sub/x.js")).toBe(true);
+    expect(details("a#".repeat(n) + "; echo $(x)\n" + P).includes("file sub/x.js")).toBe(true); // an unresolved expansion: the line is read leniently
+    expect(details("a#".repeat(n) + "\necho a(b)\n" + P).includes("file sub/x.js")).toBe(true);
+    expect(details("a#".repeat(n) + "\nnode sub/x.js\necho a(b)")).toContain("file sub/x.js"); // a long line, the payload, then a line that does not parse
+    // Fails on: the reader of a run of # characters in the install-hook line cutter (shellStages, logicalLines in install-closure.ts), which must read the run once (quadratic: 16x for 4x).
+    const g = growthOfHooks(n, (m) => ["a#".repeat(m) + "\n" + P, "a#".repeat(m) + "; echo $(x)\n" + P, "a#".repeat(m) + "\necho a(b)\n" + P, "a#".repeat(m) + "\nnode sub/x.js\necho a(b)"]);
+    expect(g, `${g.toFixed(1)}x the CPU time for 4x the input`).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS);
   test("a shift in arithmetic is not a heredoc; a backslash in a double-quoted delimiter stays", () => {
     // the twins of the first three hold on their own (a line with << is read as a whole), so has()
     expect(has(`(( 1 << EOF )) && echo $(date)\n${P}\nEOF`)).toBe(true);
@@ -176,17 +166,19 @@ describe("an install hook of several lines: every line the shell runs is read", 
     }
   });
   test("many ( or (( stay linear and the payload is read", () => {
-    // Linear in the size: 4n costs about 4x n (a quadratic 16x). The bound is 7x. A wall-time bound near the cost does not hold: a hook with a
-    // widening line gets a second (narrow) read, 1.75x the single read on build, which tripped a 1200 ms bound on a slower CI shard.
+    // Linear in the size: 4n costs about 4x n (a quadratic 16x). The limit is linearLimit(4), about 8x. The CPU time is compared, not a number of milliseconds: a hook with a
+    // widening line gets a second (narrow) read, 1.75x the single read, which it gets at both sizes.
+    // Fails on: the cut of a line of many ( or (( in shellStages and logicalLines (install-closure.ts), which must read the run once (quadratic: 16x for 4x).
     for (const [what, make] of [
       ["(", (n: number) => `x${"(".repeat(n)}\n${P}\n${B}`],
       ["((1))", (n: number) => `${"x; ((1)) ".repeat(n)}\n${P}\n${B}`],
     ] as const) {
-      const [small, big] = scaling(what === "(" ? 50000 : 3000, (n) => expect(has(make(n))).toBe(true));
-      expect(big / Math.max(small, 20), `${what}: ${small.toFixed(0)} ms -> ${big.toFixed(0)} ms`).toBeLessThan(7);
-      expect(big, `${what}: ${big.toFixed(0)} ms`).toBeLessThan(10_000);
+      const n = what === "(" ? 50000 : 3000;
+      expect(has(make(n)), what).toBe(true);
+      const g = growthOfHooks(n, (m) => [make(m)]);
+      expect(g, `${what}: ${g.toFixed(1)}x the CPU time for 4x the input`).toBeLessThan(linearLimit(4));
     }
-  }, ROW_TIMEOUT_MS);
+  }, HANG_GUARD_MS);
   test("the narrow read of a hook that widens cuts no line the wide read already cut", () => {
     // Fails on: the shared results of shellStages and logicalLines, whose results the wide and the narrow read of installView share: unshared, the narrow read repeats the cut of the
     // 200000-character line. A count of cuts, not a time: a ratio of two timings failed on a loaded shard (1.35 s) though the sharing held.
@@ -257,14 +249,17 @@ describe("an install hook of several lines: every line the shell runs is read", 
     expect(quiet("echo $HOME\necho hi")).toBe(true);
     expect(reads(P)).toBe(true);
   });
-  test("many unreadable lines and nested bodies stay fast and still read the payload", () => {
-    const lines = Array.from({ length: 500 }, (_, i) => (i % 2 ? `echo $(date ${i})` : `echo ${i} > f${i}`)).join("\n");
-    const t = lapTimer();
-    expect(has(`${P}\n${lines}`)).toBe(true);
-    expect(has(`${lines}\n${P}`)).toBe(true);
-    expect(has(`sh -c '${lines.replace(/'/g, "")}\n${P}'`)).toBe(true);
-    expect(t()).toBeLessThan(5000);
-  }, ROW_TIMEOUT_MS);
+  test("many unreadable lines and nested bodies stay linear and still read the payload", () => {
+    const linesOf = (n: number) => Array.from({ length: n }, (_, i) => (i % 2 ? `echo $(date ${i})` : `echo ${i} > f${i}`)).join("\n");
+    const hooks = (n: number) => {
+      const lines = linesOf(n);
+      return [`${P}\n${lines}`, `${lines}\n${P}`, `sh -c '${lines.replace(/'/g, "")}\n${P}'`];
+    };
+    for (const h of hooks(1000)) expect(has(h)).toBe(true);
+    // Fails on: the cut of the unreadable lines in shellStages and logicalLines (install-closure.ts), which must read each line once, not each against every other (quadratic: 16x for 4x).
+    const g = growthOfHooks(1000, hooks);
+    expect(g, `${g.toFixed(1)}x the CPU time for 4x the input`).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS);
 });
 
 // A compound command's keywords and the test and assignment builtins run nothing: a package that did not change never

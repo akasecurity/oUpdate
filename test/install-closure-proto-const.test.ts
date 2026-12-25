@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { classifyJs } from "../src/install-closure.ts";
+import { growthOn, HANG_GUARD_MS, linearLimit } from "./machine-speed.ts";
 
 // A const (or let/var, or a later assignment) bound to `.constructor.prototype` is the loader when the file assigns or
 // defines `.prototype` on a module root: Module.prototype is a writable property of a plain function (OUP-331 hole 3).
@@ -107,18 +108,10 @@ describe("pending a ruling", () => {
   test.skip("B1b: the same with mkdir -p lib spawned first", () => {});
 });
 
-// Speed (OUP-331): a long run of whitespace after `.PATH`, or many alias lines, must not make the scan quadratic. Decided on the fastest of three runs
-// per size; a linear scan grows about 8x from 8,000 to 64,000 characters, a quadratic one about 64x.
-const fastest = (body: () => string): number => {
-  let best = Infinity;
-  for (let i = 0; i < 3; i++) {
-    const src = body();
-    const t0 = performance.now();
-    classifyJs("lib/x.js", src);
-    best = Math.min(best, performance.now() - t0);
-  }
-  return best;
-};
+// Speed (OUP-331): a long run of whitespace after `.PATH`, or many alias lines, must not make the scan quadratic. The judgement is the growth of the scan's CPU
+// time (growthOn) on texts built before the timing starts: 8 times the input gives about 8 for a linear scan and about 64 for a quadratic one; the limit lies
+// between. No number of milliseconds is compared, so no Mac's speed or load enters it.
+const read = (src: string) => classifyJs("lib/x.js", src);
 describe("the PATH and prototype scans stay linear", () => {
   const CP = `const cp = require("child_process");\ncp.spawnSync("mkdir", ["out"]);\n`;
   test.each([
@@ -126,14 +119,12 @@ describe("the PATH and prototype scans stay linear", () => {
     ["spaces after .PATH and a parenthesis", (n: number) => `${CP}(process.env.PATH)${" ".repeat(n)}+ "x";\n`],
     ["spaces after constructor.prototype", (n: number) => `module.constructor.prototype${" ".repeat(n)}+ 1;\nconst P = (module.constructor)${" ".repeat(n)}.x;\n`],
   ])("%s", (_n, make) => {
-    const small = Math.max(fastest(() => make(8000)), 1);
-    const big = fastest(() => make(64000));
-    expect(big / small).toBeLessThan(24);
-  });
+    // Fails on: a rescan of the text for each space after the name (the `.PATH` and `.prototype` scans of classifyJs in install-closure.ts)
+    expect(growthOn(read, make(8000), make(64000))).toBeLessThan(linearLimit(8));
+  }, HANG_GUARD_MS);
   test("many alias lines", () => {
     const make = (n: number) => `const M = module.constructor;\nM.prototype = M;\n${"const P = M.prototype;\n".repeat(n)}`;
-    const small = Math.max(fastest(() => make(2000)), 1);
-    const big = fastest(() => make(16000));
-    expect(big / small).toBeLessThan(24);
-  });
+    // Fails on: a rescan of the text for each alias line of the prototype scan (classifyJs in install-closure.ts)
+    expect(growthOn(read, make(2000), make(16000))).toBeLessThan(linearLimit(8));
+  }, HANG_GUARD_MS);
 });

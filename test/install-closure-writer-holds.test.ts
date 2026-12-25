@@ -2,8 +2,7 @@ import { expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { classifyJs } from "../src/install-closure.ts";
 import { allowFaults } from "./fault-guard.ts";
-import { lapTimer, scaled } from "./machine-speed.ts";
-import { settle } from "./settle.ts";
+import { growthOn, HANG_GUARD_MS, linearLimit } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -39,12 +38,14 @@ for (const [label, body, main, type] of [
     });
 
 // The rebuild check reads the text once per name, not once per assignment: a file of many assignments is classified in a bounded time.
+// The judgement of these three rows is the growth of the read's CPU time (growthOn) from 1,000 to 4,000 assignments: linear gives about 4, a read per assignment of
+// the whole text about 16; the limit lies between. No number of milliseconds is compared, so no Mac's speed or load enters it.
+const read = (body: string) => classifyJs("a.js", body);
 test("a file with thousands of __dirname assignments is classified in a bounded time", () => {
-  const body = `import path from "node:path";\nimport { fileURLToPath } from "node:url";\n${`__dirname = path.dirname(fileURLToPath(import.meta.url));\n`.repeat(4000)}`;
-  const t = lapTimer();
-  classifyJs("a.js", body);
-  expect(t()).toBeLessThan(scaled(500));
-});
+  const mk = (n: number) => `import path from "node:path";\nimport { fileURLToPath } from "node:url";\n${`__dirname = path.dirname(fileURLToPath(import.meta.url));\n`.repeat(n)}`;
+  // Fails on: the rebuild check reading the text once per assignment (classifyJs in install-closure.ts)
+  expect(growthOn(read, mk(1000), mk(4000))).toBeLessThan(linearLimit(4));
+}, HANG_GUARD_MS);
 
 // The runtime's own values are no rebind.
 for (const rhs of ["import.meta.dirname", "import.meta.filename"])
@@ -54,24 +55,18 @@ for (const rhs of ["import.meta.dirname", "import.meta.filename"])
 
 // Distinct spellings of one rebuild, and distinct module aliases, each read the text again unless the reads are kept by what they name.
 const HEAD = `import path from "node:path";\nimport { fileURLToPath } from "node:url";\n`;
-const timed = (body: string): number => {
-  const t = lapTimer();
-  classifyJs("a.js", body);
-  return t();
-};
 test("4,000 assignments that differ only in spacing are classified in a bounded time", () => {
-  const lines = Array.from({ length: 4000 }, (_, i) => `__dirname = path . dirname(${" ".repeat(i % 97)}fileURLToPath(import.meta.url)${" ".repeat(i % 89)});\n`);
-  const body = lines.join("") + HEAD;
-  // red only when every one of up to three runs misses the bound (settle)
-  expect(settle(() => timed(body), (ms) => ms < scaled(500)).last).toBeLessThan(scaled(500));
-});
+  const mk = (n: number) => Array.from({ length: n }, (_, i) => `__dirname = path . dirname(${" ".repeat(i % 97)}fileURLToPath(import.meta.url)${" ".repeat(i % 89)});\n`).join("") + HEAD;
+  // Fails on: the per-spelling re-read of the text in the rebuild check (classifyJs in install-closure.ts)
+  expect(growthOn(read, mk(1000), mk(4000))).toBeLessThan(linearLimit(4));
+}, HANG_GUARD_MS);
 test("4,000 assignments through distinct module aliases are classified in a bounded time (the budget holds the file)", () => {
   allowFaults();
-  const lines = Array.from({ length: 4000 }, (_, i) => `import * as p${i} from "node:path";\n__dirname = p${i}.dirname(fileURLToPath(import.meta.url));\n`);
-  const body = HEAD + lines.join("");
-  expect(settle(() => timed(body), (ms) => ms < scaled(500)).last).toBeLessThan(scaled(500));
-  expect(classifyJs("a.js", body).all).toBe(true);
-});
+  const mk = (n: number) => HEAD + Array.from({ length: n }, (_, i) => `import * as p${i} from "node:path";\n__dirname = p${i}.dirname(fileURLToPath(import.meta.url));\n`).join("");
+  // Fails on: the per-alias re-read of the text in the rebuild check (classifyJs in install-closure.ts)
+  expect(growthOn(read, mk(1000), mk(4000))).toBeLessThan(linearLimit(4));
+  expect(classifyJs("a.js", mk(4000)).all).toBe(true);
+}, HANG_GUARD_MS);
 
 // A whole-package tier from the rebind read, in the replay of an unresolved line, still records the files a written argument reaches (docs included).
 test("an ESM writer that pushes a docs script to its argv holds the docs script under a piped hook", () => {

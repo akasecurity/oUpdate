@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { ecosystemSignals } from "../src/ecosystem-signals.ts";
 import type { FileMap } from "../src/prepass.ts";
-import { ROW_TIMEOUT_MS, lapTimer } from "./machine-speed.ts";
+import { HANG_GUARD_MS, growthOn, lapTimer, linearLimit } from "./machine-speed.ts";
 
 const enc = new TextEncoder();
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc.encode(v)]));
@@ -385,18 +385,15 @@ describe("cost stays linear in the size of the manifests", () => {
     return [files(o), files(w)] as const;
   };
   const MB = 1024 * 1024;
+  // The three growth rows judge the CPU time of the read (growthOn) on manifests built before the timing: 4 times the input gives about 4 for a linear read and
+  // 16 for a quadratic one; the limit lies between. No number of milliseconds is compared, so no Mac's speed or load enters it.
+  const sizeRead = ([o, w]: readonly [FileMap, FileMap]) => ecosystemSignals(o, w);
 
   test("one manifest of many tables: four times the size takes about four times as long, not sixteen", () => {
     // The parser alone takes 0.9 s at 512 KB and 15 s at 2 MB of this shape; the line reader takes a few milliseconds.
-    // No floor under the first time: a quadratic reader at 1 ms then 16 ms fails the ratio.
-    const [o1, w1] = bigManifest(MB / 2);
-    const [o2, w2] = bigManifest(2 * MB);
-    const t1 = best(() => ecosystemSignals(o1, w1));
-    const t2 = best(() => ecosystemSignals(o2, w2));
-    const label = `${t1.toFixed(1)} -> ${t2.toFixed(1)} ms`;
-    expect(t2 / Math.max(t1, 0.1), label).toBeLessThan(8);
-    expect(t2, label).toBeLessThan(500);
-  });
+    // Fails on: the line reader of a manifest the parser refuses handing the text to the TOML parser, or scanning it again per table (ecosystem-signals.ts)
+    expect(growthOn(sizeRead, bigManifest(MB), bigManifest(4 * MB), { rounds: 3, floorMs: 1 })).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS);
   test("a manifest near the size cap is read in a fraction of a second", () => {
     const [o, w] = bigManifest(4.7 * MB);
     const ms = best(() => ecosystemSignals(o, w), 1);
@@ -437,22 +434,16 @@ describe("cost stays linear in the size of the manifests", () => {
   test("one deeply dotted table header followed by many keys: four times the size takes about four times as long, not sixteen", () => {
     const of = (parts: number, keys: number) =>
       [files(OLD), files({ "Cargo.toml": '[package]\nname = "x"\nbuild = "gen.rs"\n[' + "a.".repeat(parts) + "a]\n" + "b=1\n".repeat(keys) + PAD, "gen.rs": "1" })] as const;
-    const [o1, w1] = of(25_000, 1500);
-    const [o2, w2] = of(100_000, 6000);
     expect(sigs(OLD, { "Cargo.toml": '[package]\nbuild = "gen.rs"\n[' + "a.".repeat(1000) + "a]\n" + "b=1\n".repeat(5000), "gen.rs": "1" })).toEqual(GEN);
-    const t1 = best(() => ecosystemSignals(o1, w1));
-    const t2 = best(() => ecosystemSignals(o2, w2));
-    const label = `${t1.toFixed(1)} -> ${t2.toFixed(1)} ms`;
-    expect(t2 / Math.max(t1, 0.1), label).toBeLessThan(8);
-    expect(t2, label).toBeLessThan(500);
-  });
+    // Fails on: a rescan of the dotted header for each key under it (the line reader in ecosystem-signals.ts)
+    // The fixed head and PAD make the larger text only 2.75 times the smaller (not 4): the limit is for the real size ratio, so a quadratic read (about 7.6) fails it.
+    const [small, large] = [of(50_000, 3000), of(200_000, 12000)];
+    const bytes = ([, w]: readonly [FileMap, FileMap]) => [...w.values()].reduce((s, b) => s + b.length, 0);
+    const limit = linearLimit(bytes(large) / bytes(small));
+    expect(growthOn(sizeRead, small, large, { rounds: 7, floorMs: 1, confirm: limit })).toBeLessThan(limit);
+  }, HANG_GUARD_MS);
   test("many small manifests: four times the count takes about four times as long, not sixteen", () => {
-    const [o1, w1] = many(MB);
-    const [o2, w2] = many(4 * MB);
-    const t1 = best(() => ecosystemSignals(o1, w1));
-    const t2 = best(() => ecosystemSignals(o2, w2));
-    const label = `${t1.toFixed(0)} -> ${t2.toFixed(0)} ms`;
-    expect(t2 / Math.max(t1, 0.1), label).toBeLessThan(8);
-    expect(t2, label).toBeLessThan(6000);
-  }, ROW_TIMEOUT_MS);
+    // Fails on: work per manifest that grows with the number of manifests (a rescan of every manifest's text or path per manifest, ecosystem-signals.ts)
+    expect(growthOn(sizeRead, many(MB), many(4 * MB), { rounds: 3, floorMs: 1 })).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS);
 });
