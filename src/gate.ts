@@ -654,6 +654,9 @@ async function gatePull(a: GateArgs, pr: Pull, self: string, paths: string[], co
   // GITHUB_TOKEN) can post one as us.
   const prior = await a.forge.statusOf(a.repo, pr.headSha, context);
   let read: Awaited<ReturnType<typeof lockChanges>> | undefined;
+  // Every base side read below is the merge base, not the base's tip: what only the base changed since the branch is not the PR's change. Asked once, and only when files are read.
+  let forked: Promise<Pull> | undefined;
+  const atMergeBase = () => (forked ??= a.forge.mergeBase(a.repo, pr).then((baseSha) => ({ ...pr, baseSha })));
   if (prior && (prior.state === "success" || prior.state === "failure") && same(prior.creator, self)) {
     const own = await a.forge.ownComment(a.repo, pr.number, MARKER);
     if (own) {
@@ -663,14 +666,16 @@ async function gatePull(a: GateArgs, pr: Pull, self: string, paths: string[], co
         if (lines.includes(verdictLine(pr.headSha, prior.state))) return { number: pr.number, state: "skipped", results: [] };
       } else {
         // The verdict records the waivers that apply to this PR's packages, so the packages are read first. A read that fails here is not a reason to keep the verdict: the review below reads again and reports it.
-        read = await lockChanges(a, pr, paths).catch(() => undefined);
+        read = await atMergeBase().then((at) => lockChanges(a, at, paths)).catch(() => undefined);
         if (read && lines.includes(verdictLine(pr.headSha, prior.state, waiverPrint(a.waivers, read.changes)))) return { number: pr.number, state: "skipped", results: [] };
       }
     }
   }
   let found: string[], deleted: string[], changes: Change[], covers: Map<string, Cover[]>;
+  // Outside the try below: a merge base that cannot be read is the forge's error, not an unreadable lockfile.
+  const at = await atMergeBase();
   try {
-    ({ found, deleted, changes, covers } = read ?? (await lockChanges(a, pr, paths)));
+    ({ found, deleted, changes, covers } = read ?? (await lockChanges(a, at, paths)));
   } catch (e) {
     // A lockfile that does not parse is never read as "no changes": hold the PR and say why.
     const why = e instanceof Error ? e.message : String(e);
@@ -682,7 +687,7 @@ async function gatePull(a: GateArgs, pr: Pull, self: string, paths: string[], co
   const locks = found.join(", ");
   const shownLocks = found.map(codeDetail).join(", ");
   // What the gate cannot see is never a pass: a deleted lockfile, or any changed file it does not read.
-  const hidden = await unseen(a, pr, await a.forge.changedFiles(a.repo, pr.number), found, covers);
+  const hidden = await unseen(a, at, await a.forge.changedFiles(a.repo, pr.number), found, covers);
   if (deleted.length || hidden.length) {
     const blind = [...deleted.map((p) => `${codeDetail(p)}: deleted`), ...hidden.map((h) => `${codeDetail(h.path)}: ${codeDetail(h.why)}`)];
     const description = `cannot see dependency changes: ${[...deleted.map((p) => `${p} deleted`), ...hidden.map((h) => h.path)].join(", ")}`;

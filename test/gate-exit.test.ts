@@ -16,6 +16,7 @@ function forge(): Forge {
     openPulls: async () => [pr],
     readFile: async (_r, sha, path) => FILES[`${sha}:${path}`],
     changedFiles: async () => ["bun.lock"],
+    mergeBase: async (_r, p) => p.baseSha,
     statusOf: async () => undefined,
     setStatus: async () => {},
     ownComment: async () => undefined,

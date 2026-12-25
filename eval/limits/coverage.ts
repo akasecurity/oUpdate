@@ -164,6 +164,7 @@ async function runPr(
       },
     ],
     readFile: async (_r, sha, path) => files[`${sha}:${path}`],
+    mergeBase: async (_r, p) => p.baseSha,
     changedFiles: async () => [file],
     statusOf: async () => undefined,
     setStatus: async () => {},

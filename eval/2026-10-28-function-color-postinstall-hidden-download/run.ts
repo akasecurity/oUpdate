@@ -27,6 +27,7 @@ for (const c of CASES) {
     self: async () => "gate",
     openPulls: async () => [{ number: 1, headRef: "renovate/update", headSha: "h", baseSha: "b", author: "renovate[bot]", headRepo: "o/r", baseRepo: "o/r" }],
     readFile: async (_r, sha, path) => files[`${sha}:${path}`],
+    mergeBase: async (_r, p) => p.baseSha,
     changedFiles: async () => ["bun.lock"],
     statusOf: async () => undefined,
     setStatus: async () => {},
