@@ -429,6 +429,29 @@ describe("review fixes", () => {
     expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
   });
 
+  const binary: TreeEntry = { kind: "file", mode: 0o644, bytes: new Uint8Array([0xff, 0x00]) };
+  const withBinary = (v: string, extra: Record<string, string> = {}) => new Map([...treeOf(v, extra), ["example-ext/data.bin", binary]]);
+
+  test("an added file that cannot be read as text holds the bump before any review (OUP-780)", async () => {
+    const w = world({ trees: { "0.49.0": withBinary("0.49.0") } });
+    const r = await w.go();
+    expect(w.reviews).toEqual([]);
+    expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
+    expect(r.rows[0]).toContain(`held (cannot be read as text: example-ext/data.bin) waive sha256 ${treeHash(withBinary("0.49.0"))}`);
+  });
+
+  test("the current pin with such a file gets no bundle without a waiver, and the other holds are still named (OUP-780)", async () => {
+    const bad = withBinary("0.48.0", { "example-ext/package.json": pkg("example-ext", "0.48.0", { postinstall: "node x.js" }) });
+    const w = world({ trees: { "0.48.0": bad } });
+    const r = await w.go();
+    expect(w.files.has(`${bundle("0.48.0")}/tree.sha256`)).toBe(false);
+    expect(r.rows.join("\n")).toContain("held (cannot be read as text: example-ext/data.bin, new or changed install script: example-ext/package.json postinstall: node x.js) waive sha256");
+    const only = world({ trees: { "0.48.0": withBinary("0.48.0") } });
+    const r2 = await only.go();
+    expect(only.files.has(`${bundle("0.48.0")}/tree.sha256`)).toBe(false);
+    expect(r2.rows.join("\n")).toContain(`held (cannot be read as text: example-ext/data.bin) waive sha256 ${treeHash(withBinary("0.48.0"))}`);
+  });
+
   test("the bundle of the current pin gets the same holds: an install script is no bundle and no update", async () => {
     // Fails on: the holds on the baseline: a bundle (a base for later reviews) written for a package that runs code at install.
     const bad = treeOf("0.48.0", { "example-ext/package.json": pkg("example-ext", "0.48.0", { postinstall: "node x.js" }) });
