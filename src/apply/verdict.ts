@@ -84,6 +84,11 @@ export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: G
   const log: string[] = [];
   const again = `re-reviewing ${opts.chunk === undefined ? "" : `chunk ${opts.chunk} `}once`;
   let ask = prompt;
+  // The reason of an answer that said something other than a clean APPROVE and is being asked again.
+  let held: string | undefined;
+  // No usable answer to this call: a chunk already answered keeps that answer's FLAG, one nobody answered has no verdict.
+  const none = (calls: number, reason: string, spent: boolean): ChunkVerdict =>
+    held !== undefined ? { verdict: "FLAG", calls, log, reason: held } : { verdict: "UNAVAILABLE", calls, log, reason, ...(spent ? { spent } : {}) };
   for (let calls = 1; ; calls++) {
     let text: unknown;
     // Under a budget each call gets only what is left of it; none left, no call (the update holds).
@@ -92,7 +97,7 @@ export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: G
     // No time left, no call: it is not counted.
     if (left !== undefined && left <= 0) {
       log.push(...reviewBox(opts.box ?? "review", "[reviewer unavailable]"));
-      return { verdict: "UNAVAILABLE", calls: calls - 1, log, reason: "[no review output: reviewer unavailable]", spent: true };
+      return none(calls - 1, "[no review output: reviewer unavailable]", true);
     }
     try {
       text = await r.review(ask, left === undefined ? undefined : { timeoutMs: left });
@@ -104,7 +109,7 @@ export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: G
     if (typeof text !== "string") {
       log.push(...reviewBox(opts.box ?? "review", "[reviewer unavailable]"));
       const spent = left !== undefined && (capped || opts.left!() <= 0);
-      return { verdict: "UNAVAILABLE", calls, log, reason: "[no review output: reviewer unavailable]", ...(spent ? { spent } : {}) };
+      return none(calls, "[no review output: reviewer unavailable]", spent);
     }
     // A chain of reviewers says which one answered, so a held update shows who read it.
     const by = r.answeredBy?.();
@@ -117,13 +122,16 @@ export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: G
     // Not the final attempt's contradictory APPROVE: that one is a FLAG below, whatever the clock says, so its reason is kept.
     if (v.first === "APPROVE" && !(v.contradictory && !retry) && left !== undefined && opts.left!() <= 0) {
       log.push("APPROVE came in after the review time budget ran out: held");
-      return { verdict: "UNAVAILABLE", calls, log, reason: "[APPROVE after the review time budget ran out]", spent: true };
+      // Late or not, what it objected to stands: it is kept as the FLAG.
+      if (v.contradictory) held ??= reason(" (contradictory APPROVE)");
+      return none(calls, "[APPROVE after the review time budget ran out]", true);
     }
     if (v.first === "APPROVE" && !v.contradictory) return { verdict: "APPROVE", calls, log };
     if (v.first === "APPROVE") {
       if (!retry) return { verdict: "FLAG", calls, log, reason: reason(" (contradictory APPROVE)") };
       log.push(`contradictory APPROVE (verdict words in an approval): ${again}`);
       ask = `${prompt}\n\n${CLARIFY}`;
+      held = reason(" (contradictory APPROVE)");
       continue;
     }
     let g: ReturnType<Grounding> | undefined;
@@ -135,8 +143,10 @@ export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: G
     if (retry && g === "NOQUOTE") {
       log.push(`neither APPROVE nor FLAG: ${again}`);
       ask = prompt;
+      if (first) held = reason();
       continue;
     }
+    if (!first && held !== undefined) return { verdict: "FLAG", calls, log, reason: held };
     return { verdict: "FLAG", calls, log, reason: reason(g === "UNGROUNDED" ? " (ungrounded)" : ""), ...(first ? {} : { empty: true }) };
   }
 }

@@ -176,6 +176,17 @@ describe("reviewChunk under a budget", () => {
 });
 
 describe("chunkedReview budgetMs", () => {
+  test("a re-review that comes too late leaves the first answer's FLAG, and it is a verdict (OUP-786)", async () => {
+    let n = 0;
+    let left = 100;
+    const r = { name: "t", review: async () => (++n === 1 ? "APPROVE\nnothing to flag" : ((left = 0), "APPROVE")) };
+    const v = await reviewChunk(r, "P", { ground: () => "GROUNDED", left: () => left });
+    expect(v).toMatchObject({ verdict: "FLAG", reason: "APPROVE (contradictory APPROVE)", calls: 2 });
+    n = 0;
+    left = 100;
+    const cut = await reviewChunk({ name: "t", review: async () => (++n === 1 ? ((left = 0), "I cannot tell.") : "APPROVE") }, "P", { ground: () => "NOQUOTE", left: () => left });
+    expect(cut).toMatchObject({ verdict: "FLAG", reason: "I cannot tell.", calls: 1 });
+  });
   test("an APPROVE that comes back after the budget ran out holds on the budget", async () => {
     // Fails on: the late-APPROVE check in reviewChunk (verdict.ts): without it the late APPROVE lands.
     // A reviewer that overruns the timeout it is given (an adapter that starts its timer late).
@@ -204,7 +215,7 @@ describe("chunkedReview budgetMs", () => {
     expect(res.log).not.toContain("APPROVE came in after the review time budget ran out: held");
   }, 8000);
 
-  test("a clean APPROVE on the re-ask that comes back after the budget ran out holds on the budget", async () => {
+  test("a clean APPROVE on the re-ask that comes back after the budget ran out holds with the first answer's FLAG, a verdict (OUP-786)", async () => {
     // Fails on: the `!retry` term of the late-APPROVE check in reviewChunk (verdict.ts) flipped to skip every re-ask's check (`v.contradictory || !retry`): the late clean APPROVE on the second call landed.
     let n = 0;
     const r = { name: "late", review: async () => (n++, n === 2 && (await Bun.sleep(300)), n === 1 ? "APPROVE\nbut do not install this" : "APPROVE\nno attack indicators found") };
@@ -214,10 +225,11 @@ describe("chunkedReview budgetMs", () => {
     });
     expect(n).toBe(2);
     expect(res.approved).toBe(false);
-    expect(res.reason).toBe("review time budget (150 ms) spent: manual review");
+    expect(res.reason).toBe("APPROVE (contradictory APPROVE)");
+    expect(res.noVerdict).toBeUndefined();
     expect(res.log).toContain("APPROVE came in after the review time budget ran out: held");
   }, 8000);
-  test("a contradictory APPROVE on the first call that comes back after the budget ran out holds on the budget, with no re-ask", async () => {
+  test("a contradictory APPROVE on the first call that comes back after the budget ran out is its FLAG, with no re-ask (OUP-786)", async () => {
     // Fails on: the `retry` term of the late-APPROVE check in reviewChunk (verdict.ts): the late first answer was taken for a re-ask's FLAG, or asked again with no time left.
     let n = 0;
     const r = { name: "late", review: async () => (n++, await Bun.sleep(300), "APPROVE\nbut do not install this") };
@@ -227,7 +239,8 @@ describe("chunkedReview budgetMs", () => {
     });
     expect(n).toBe(1);
     expect(res.approved).toBe(false);
-    expect(res.reason).toBe("review time budget (100 ms) spent: manual review");
+    expect(res.reason).toBe("APPROVE (contradictory APPROVE)");
+    expect(res.noVerdict).toBeUndefined();
     expect(res.log).toContain("APPROVE came in after the review time budget ran out: held");
   }, 8000);
 
