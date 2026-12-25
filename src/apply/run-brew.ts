@@ -9,7 +9,8 @@ import { checkRecordedRemoved, checkRemovedAfterReinstall } from "./removed-cask
 import { busyCheck, isTailscaleCask, recordPath, sameVersion, sweepTurn, type Turn } from "./tailscale-sweep.ts";
 import { TAILSCALE } from "./tailscale-verify.ts";
 import { join } from "node:path";
-import { appBundleUpgrade, loadAppWaivers, realAppNet, type AppResult } from "./appbundle.ts";
+import { appBundleUpgrade, appVersionOf, loadAppWaivers, realAppNet, type AppResult } from "./appbundle.ts";
+import { orphanRecords } from "./appbundle-release.ts";
 import { realBinEnv, releaseBinaryUpgrade, type ReleaseResult } from "./releasebin.ts";
 import { upgradeUnits } from "./dependents.ts";
 import { nodeModeFs, openedNote, upgradeAndOpen } from "./keg-modes.ts";
@@ -19,7 +20,7 @@ import { isStopping, LOG_ONLY, STOPPING_NOT_STARTED, onStop, type Exec } from ".
 import { APP_STEP_MS, appEnv, appNotChecked, appReleaseOf, appWaitingOf, appSnapshotOf, gkCheck, gkRelease, gkSnapshot, realGates, type AppPrior, type AppRelease, type GkEnv, type GkOptions } from "./gatekeeper.ts";
 import { caskAppAnyRunning, caskAppRunning, caskRunning, lsofMaps, type KegEnv } from "./kegs.ts";
 import { appPolicy, appsNamed, caskAppPaths, howArgv } from "./running-app.ts";
-import { adoptInstalled, candidateRecordHold, staleSweepRecords, asUser, HOOK_VARS, brewView, kegDirFor, failUnauthorized, findCheck, holdPath, holdState, pendingPath, runHook, runHookEnd, savePending, trustState, type PendingCheck } from "./release-checks.ts";
+import { readUnjudged, UNJUDGED_WAIT_MS, adoptInstalled, candidateRecordHold, staleSweepRecords, asUser, HOOK_VARS, brewView, kegDirFor, failUnauthorized, findCheck, holdPath, holdState, pendingPath, runHook, runHookEnd, savePending, trustState, type PendingCheck } from "./release-checks.ts";
 import { pinFilter } from "./pins.ts";
 import { loadApprovedTaps, outdatedVersions, tapIn } from "./taps.ts";
 import { reviewedVersion, typeAReview, versionMismatch } from "./typea.ts";
@@ -380,9 +381,18 @@ export async function brewSection(rt: RunCtx) {
       }
       const hold = hs.hold;
       if (hold && view.candidate === hold.version) {
-        log.push(`  holding ${f} ${hold.version} (HELD by release check — failed ${hold.at}, rolled back to ${hold.from}; a newer release is tried)`);
+        log.push(`  holding ${f} ${hold.version} (HELD by release check — ${hold.kind === "unjudged" ? "never judged" : "failed"} ${hold.at}, rolled back to ${hold.from}; a newer release is tried)`);
         holdOf(b, "formula", n, `held by release check: ${hold.version}`);
-        b.rcHeld.push(`${f} ${hold.version}`);
+        b.rcHeld.push(hold.kind === "unjudged" ? `${f} (never judged ${hold.version})` : `${f} ${hold.version}`);
+        b.rcHeldNames.push(n);
+        continue;
+      }
+      // A version the check could not judge waits its 20 hours before it is asked again (the count is kept beside the holds).
+      const uj = await readUnjudged(rcEnv, f, view.candidate);
+      if (uj && Date.now() - uj.last < UNJUDGED_WAIT_MS) {
+        log.push(`  holding ${f} ${uj.version} (not judged ${uj.tries} time${uj.tries === 1 ? "" : "s"}; asked again after 20 hours)`);
+        holdOf(b, "formula", n, `not judged: ${uj.version}`);
+        b.rcNotes.push(`${f}: ${uj.version} not judged, tried again later`);
         b.rcHeldNames.push(n);
         continue;
       }
@@ -1274,18 +1284,19 @@ function holdOf(b: BrewState, kind: "formula" | "cask", name: string, why: strin
 
 export async function appBundlesSection(rt: RunCtx) {
   const { opts, dryRun, host, r, log, b, x, notify, tbEnv, cfg, fs, exec } = rt;
-  if (!cfg.appBundles.length) return;
-  log.push("", "--- app bundles ---");
+  // With no entry at all a record of an entry taken out of the config is still told (below); a dry run and an empty config with nothing open say nothing.
+  if (!cfg.appBundles.length && dryRun) return;
+  if (cfg.appBundles.length) log.push("", "--- app bundles ---");
   const net = opts.appNet ?? realAppNet;
   // The stage-only reads (lstat, realpath, the notice record) come from the real ones unless a test's net names its own.
   const env = { lstat: realAppNet.lstat!, realpath: realAppNet.realpath!, read: realAppNet.read!, write: realAppNet.write!, readStore: realAppNet.readStore!, ...net, exec: x, git: tbEnv.git, spawnDetached: fs.spawnDetached };
   // The waivers of the state folder, once per run (a dry run and stageOnly read them the same way); a damaged store waives nothing.
-  const store = await loadAppWaivers(env.readStore, cfg.stateDir);
+  const store: Awaited<ReturnType<typeof loadAppWaivers>> = cfg.appBundles.length ? await loadAppWaivers(env.readStore, cfg.stateDir) : { list: [] };
   if (store.warning) log.push(`  ${store.warning}`);
   for (const app of cfg.appBundles) {
     // One entry's unexpected throw is its failure; the entries after it still run.
     const res: AppResult = await appBundleUpgrade(env, r, app, {
-      dryRun, host, logFile: cfg.logFile, stateDir: cfg.stateDir, waivers: store.list, notify, isStopping: () => !!opts.isStopping?.() || isStopping(), caps: cfg.caps, reviewBudgetMs: cfg.reviewBudgetMs, detachedLog: join(cfg.stateDir, "restart.log"),
+      dryRun, host, logFile: cfg.logFile, stateDir: cfg.stateDir, waivers: store.list, notify, lock: rt.ownerLock, onStop, isStopping: () => !!opts.isStopping?.() || isStopping(), caps: cfg.caps, reviewBudgetMs: cfg.reviewBudgetMs, detachedLog: join(cfg.stateDir, "restart.log"),
     }).catch((e) => thrownEntry(app.name, e));
     log.push(...res.log);
     if (res.status === "upgraded") b.appUpgraded.push(app.name);
@@ -1298,6 +1309,16 @@ export async function appBundlesSection(rt: RunCtx) {
       b.failed.push(`app:${app.name}`);
     }
     if (res.note) b.appNotes.push(res.note);
+  }
+  // A record that belongs to no configured entry is told, once; nothing is moved.
+  if (!dryRun && (await env.lstat?.(join(cfg.stateDir, "appbundle")).catch(() => "none")) === "dir") {
+    const names = cfg.appBundles.map((x) => x.name);
+    const read = async (p: string) => (env.readStore ? env.readStore(p) : env.read?.(p));
+    const lines = await orphanRecords({ exec: x, read, write: async (p, t) => void (await env.write?.(p, t)), remove: async (p) => void (await env.remove(p)), stateDir: cfg.stateDir, host, ...(cfg.logFile ? { logFile: cfg.logFile } : {}), names, notify: async (t) => (await notify(t)) !== false, lstat: async (p) => (await env.lstat?.(p).catch(() => "none")) ?? "none", version: (p) => appVersionOf({ exec: x }, p) }).catch(() => []);
+    for (const l of lines) {
+      b.flagged = true;
+      b.appNotes.push(`app bundle record of no configured entry: ${l}`);
+    }
   }
 }
 

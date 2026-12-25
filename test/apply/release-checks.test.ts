@@ -415,6 +415,22 @@ describe("the restored check waits for its owner (OUP-701)", () => {
   });
 });
 
+describe("a version that was not judged is not worded as failed", () => {
+  const unj = { ...P, ownerRestarted: true, verdict: "unjudged" as const, after: "skip" as const, trusted: true, rolledBack: true, restoredOwnerRestarted: true };
+  test("its restored version waiting for its owner: not judged, rolled back, not held", async () => {
+    const h = env({ check: { "1.2.0": [0] }, dirs: ["/brew/Cellar/gadget/1.2.0"], linked: "1.2.0", kegs: ["1.2.0"] });
+    const d = await resume(h.e, CHECK, { ...unj }, { save: async () => {}, restartOwner: async () => ({ kind: "ok", note: "" }), scan: async () => [{ pid: "9", keg: "/brew/Cellar/gadget/1.3.0" }], stopping: () => false });
+    expect(d.note).toContain("gadget 1.3.0 not judged, rolled back to 1.2.0, its check waits for its owner");
+    expect(d.note).not.toMatch(/FAIL|\(held\)/);
+  });
+  test("its owner restart failing after the rollback: not worded as FAIL", async () => {
+    const h = env({ check: { "1.3.0": [75] } });
+    const d = await decide(h.e, CHECK, P, async () => ({ ok: false, note: "kickstart rc 5" }), {});
+    expect(d.note).toContain("not judged, rolled back to 1.2.0 (held), owner restart failed: kickstart rc 5");
+    expect(d.note).not.toContain("FAIL");
+  });
+});
+
 describe("rollback: review round 3 (3b26f7e)", () => {
   test("2: a rollback killed after the uninstall, before the link: recovery links and trusts again (the opt link is missing, the sole installed version is not taken for it)", async () => {
     // The killed run removed 1.3.0; nothing is linked; only 1.2.0 is installed. It had recorded the trust.

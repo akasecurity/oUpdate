@@ -270,8 +270,13 @@ const PARTS: Part[] = [
     // src/apply/run-brew.ts: "<name> <version>", "<name> (record unreadable)", "<name> (hold unreadable)", space-joined.
     re: /^HELD by release check:(.*)$/,
     on: (m, o) => {
-      const rest = m[1]!.replace(/\s*(\S+) (\((record|hold) unreadable\)|[^\s(]\S*)/g, (_all, name: string, what: string, bad?: string) => {
+      const rest = m[1]!.replace(/\s*(\S+) (\((record|hold) unreadable\)|\(never judged \S+\)|[^\s(]\S*)/g, (_all, name: string, what: string, bad?: string) => {
         const n = one(name);
+        const nj = /^\(never judged (\S+)\)$/.exec(what);
+        if (nj) {
+          o.held.push(`${n}: its release check could not judge ${one(nj[1]!)} in three tries and it was rolled back; a newer release is tried`);
+          return "";
+        }
         if (bad) o.waiting.push(`${n}: its release check ${bad} is unreadable, so it is held; fix or remove it (see the run log)`);
         else o.held.push(`${n}: its release check failed on ${one(what)} and it was rolled back; a newer release is tried`);
         return "";
@@ -353,7 +358,7 @@ const PARTS: Part[] = [
         else if (held) o.waiting.push(`tailscale: held at this host's turn, every later host waits (${one(held[1]!)}); the way out is in docs/tailscale-upgrades.md`);
         else if (open) o.waiting.push(`tailscale: a check of ${open[1]} from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)`);
         // A not-now note carries the operator's own text, which may say "failed": it is a note, never a wait on you.
-        else if (RC_NOT_NOW.test(note) || !RC_BAD.test(note)) o.notes.push(`release check: ${one(note)}`);
+        else if (RC_NOT_NOW.test(note) || (RC_NOT_JUDGED.test(note) && !/, rollback waits \(/.test(note)) || !RC_BAD.test(note)) o.notes.push(`release check: ${one(note)}`);
         // A FAILED part naming the check already waits on you for it.
         else if (!o.failed.has(`release-check:${note.match(/^[^\s:]+/)?.[0] ?? ""}`)) o.waiting.push(`release check: ${one(note)}; read the run log`);
         // What was done about asking for the root step, in the wait's own line.
@@ -424,6 +429,12 @@ const PARTS: Part[] = [
   // The bun lane's integrity check is off for the whole lane: nothing failed, a reader should look.
   { re: /^flag: (.*)$/, lane: "npm", on: (m, o, lane) => void o.waiting.push(`${lane}: ${one(m[1]!)}`) },
   { re: /^not completed(?: — still pending: (.*))?$/, lane: "npm", on: (m, o, lane) => void o.waiting.push(`${lane}: the step did not finish${m[1] ? `; still pending: ${one(m[1])}` : ""}`) },
+  // An app bundle with a release block: a turn that is not now, a version that was not judged or is held on this host. Notes, never a wait on a person (a hold has its own held: or FAILED: row).
+  { re: /^(\S+) waits: before says not now(?:: (.*))?$/, on: (m, o) => void o.notes.push(`${one(m[1]!)}: waits, before says not now${m[2] ? `: ${one(m[2])}` : ""}`) },
+  { re: /^(\S+): (\S+) not judged, tried again later(?:: (.*))?$/, on: (m, o) => void o.notes.push(`${one(m[1]!)}: ${one(m[2]!)} not judged, tried again later${m[3] ? `: ${one(m[3])}` : ""}`) },
+  { re: /^(\S+): the installed version changed while the release was prepared$/, on: (m, o) => void o.notes.push(`${one(m[1]!)}: the installed version changed while the release was prepared, nothing was moved`) },
+  { re: /^app bundle record of no configured entry: (.*)$/, on: (m, o) => void o.waiting.push(`app bundle record of no configured entry: ${one(m[1]!)}; put the entry back or remove the record`) },
+  { re: /^(\S+): (\S+) is held on this host$/, on: (m, o) => void o.notes.push(`${one(m[1]!)}: ${one(m[2]!)} is held on this host`) },
   // An app bundle: "<name> held: <why>", "<name> FAILED: <why>", "<name> <old> → <new> (<restart>)".
   // Its reason can carry "; " between release surface findings, each "<path>: <why>".
   { re: /^(\S+) held: (.*)$/, open: /^[^\s:;]+: /, on: (m, o) => void (o.apps.has(m[1]!) || o.held.push(`${one(m[1]!)}: ${one(m[2]!)}`)) },
@@ -451,10 +462,12 @@ const PARTS: Part[] = [
 
 // src/apply/run-release.ts and release-checks.ts notes, joined by ", " though a note can carry ", "
 // itself: a piece starts a new note only when it reads as one and does not follow a "(held)".
-const RC_START = /^\S+(?::| \S+ (?:PASS|FAIL|check |not checked)| (?:upgrade changed|not checked|not upgraded|upgraded unchecked|waits for|release check error))/;
+const RC_START = /^\S+(?::| \S+ (?:PASS|FAIL|check |not checked|not judged|never judged)| (?:upgrade changed|not checked|not upgraded|upgraded unchecked|waits for|release check error))/;
 const HOLD_END = "(later hosts wait, see docs/tailscale-upgrades.md)";
 const RC_NOT_NOW = /^\S+ waits: before says not now/;
-const RC_BAD = /\bFAIL|failed|could not run|unreadable|\berror\b/;
+const RC_BAD = /\bFAIL|rollback waits|failed|could not run|unreadable|\berror\b/;
+// A version that was not judged is neither good nor bad, whatever words the check's own last line carries.
+const RC_NOT_JUDGED = /^\S+:? \S+ (?:not|never) judged\b/;
 function rcNotes(text: string): string[] {
   const pieces: string[] = [];
   let depth = 0;

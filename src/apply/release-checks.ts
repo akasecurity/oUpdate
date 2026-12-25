@@ -2,8 +2,10 @@
 // previous keg is kept through the upgrade (HOMEBREW_NO_INSTALL_CLEANUP, and the run's cleanup
 // skips it), then after the upgrade and its owner's restart the check command runs with
 // GATE_VERSION=<the installed version>. Exit 0 is PASS, exit 1 FAIL (rerun up to `retries` more
-// times; FAIL every time is a confirmed fail), anything else or a timeout is "could not run": no
-// verdict, the new version stays (with couldNotRun "fail" it is a confirmed fail instead, not retried).
+// times; FAIL every time is a confirmed fail), exit 75 is "not judged" (the old version goes back and is
+// proven, nothing is held, the version is asked again after 20 hours, three tries at most), anything else or a
+// timeout is "could not run": no verdict, the new version stays (with couldNotRun "fail" it is a confirmed
+// fail instead, not retried).
 //
 // Every attempt of every check (on the new version, and on the restored one after a rollback; a
 // retry as much as the first) runs only through the pre-check gate (preCheckGate), which runCheck
@@ -89,6 +91,8 @@ export interface PendingCheck {
   ownerRestarted?: boolean;
   /** The check's verdict on `to`, and its output tail. */
   verdict?: Verdict["kind"];
+  /** With the verdict "unjudged": the count of tries of `to` this one makes (written when the old version is proven). */
+  unjudgedTries?: number;
   /** For a could-not-run verdict (kept, or counted as a fail with couldNotRun "fail"): rc N or timeout. */
   why?: string;
   tail?: string[];
@@ -137,6 +141,8 @@ export interface HoldRecord {
   /** The version it was rolled back to. */
   from: string;
   at: string;
+  /** Why it is held: absent for a failed check, "unjudged" for a version the check could not judge in three tries. */
+  kind?: "unjudged";
 }
 
 export const shortName = (n: string) => n.split("/").at(-1)!;
@@ -158,7 +164,31 @@ export function asUser(rc: ReleaseCheck, argv: string[], names: readonly string[
 export const HOOK_VARS = ["GATE_FORMULA", "GATE_FROM", "GATE_VERSION", "GATE_RESULT", "GATE_CURRENT"] as const;
 
 /** What the check said, as after reads it: pass, fail (the new version failed and the restored one passed) or none (no verdict yet: a stop; kept is made in hookEnv). */
-export const gateResult = (p: Pick<PendingCheck, "verdict" | "restoredVerdict">): "pass" | "fail" | "none" => (p.restoredVerdict === "pass" ? "fail" : p.verdict === "pass" ? "pass" : "none");
+export const gateResult = (p: Pick<PendingCheck, "verdict" | "restoredVerdict">): "pass" | "fail" | "none" | "unjudged" => (p.restoredVerdict === "pass" ? (p.verdict === "unjudged" ? "unjudged" : "fail") : p.verdict === "pass" ? "pass" : "none");
+
+/** The exit code of a check command that means "not judged": the version is neither good nor bad (never a hold at the first answer, a count instead). */
+export const UNJUDGED_RC = 75;
+/** How long a version that was not judged waits before it is asked again, and how many tries it gets on a host. */
+export const UNJUDGED_WAIT_MS = 20 * 3600_000;
+export const UNJUDGED_TRIES = 3;
+export const unjudgedPath = (stateDir: string, f: string) => join(releaseDir(stateDir), "unjudged", `${encodeURIComponent(f)}.json`);
+export interface UnjudgedRecord {
+  version: string;
+  tries: number;
+  /** Epoch milliseconds of the last try. */
+  last: number;
+}
+/** The count of a version that was not judged; none for another version (a newer one starts at zero) or a file that cannot be read. */
+export async function readUnjudged(env: Pick<ReleaseEnv, "readFile" | "stateDir">, f: string, version: string): Promise<UnjudgedRecord | undefined> {
+  try {
+    const t = await env.readFile(unjudgedPath(env.stateDir, f));
+    const j = t === undefined ? undefined : (JSON.parse(t) as Partial<UnjudgedRecord>);
+    if (j && j.version === version && typeof j.tries === "number" && typeof j.last === "number") return { version, tries: j.tries, last: j.last };
+  } catch {
+    /* unreadable counts as none */
+  }
+  return undefined;
+}
 
 export interface BrewView {
   full: string;
@@ -470,23 +500,44 @@ export async function runHookEnd(env: ReleaseEnv, rc: ReleaseCheck, which: "befo
   const argv = asUser(rc, rc[which]!, p ? HOOK_VARS : undefined);
   const f = shortName(rc.formula);
   const vars = p ? await hookEnv(env, rc, which, p, candidate) : undefined;
-  // Log-only: the output feeds tailOf and nothing else, so a hook that prints past the bound and exits 0 still passes.
-  const r = await env.exec(argv, { ...(vars ? { env: vars } : {}), timeoutMs: rc.timeoutSec * 1000, ...LOG_ONLY });
+  return runHookArgv(env, `release check ${f}`, f, which, argv, vars, rc.timeoutSec);
+}
+
+/**
+ * One before or after hook run: the words the formula lane and the app lane share. `who` starts every log line and the notice title ("release check <name>"), `name` is what the
+ * not-now line says is not upgraded. Log-only output: it feeds the tail and nothing else, so a hook that prints past the bound and exits 0 still passes.
+ */
+export async function runHookArgv(env: Pick<ReleaseEnv, "exec" | "log" | "notify" | "host" | "logFile">, who: string, name: string, which: "before" | "after", argv: string[], vars: Record<string, string> | undefined, timeoutSec: number, extra: { force?: boolean; quiet?: boolean } = {}): Promise<"ok" | "failed" | { notNow: string }> {
+  const r = await env.exec(argv, { ...(vars ? { env: vars } : {}), timeoutMs: timeoutSec * 1000, ...LOG_ONLY, ...(extra.force ? { force: true } : {}) });
   if (which === "before" && r.rc === NOT_NOW_RC && !r.timedOut) {
     // The last non-empty line of stdout; stderr only when stdout has none (a client's progress and warnings go to stderr).
     const notNow = saidNote({ out: r.out, err: "" }) || saidNote({ out: "", err: r.err });
-    env.log.push(`  release check ${f}: before ${argv.join(" ")} — not now (rc ${NOT_NOW_RC}): nothing changed; ${f} is not upgraded this run, the next run asks again${notNow ? `: ${notNow}` : ""}`);
+    env.log.push(`  ${who}: before ${argv.join(" ")} — not now (rc ${NOT_NOW_RC}): nothing changed; ${name} is not upgraded this run, the next run asks again${notNow ? `: ${notNow}` : ""}`);
     return { notNow };
   }
   const ok = r.rc === 0 && !r.timedOut;
   const why = r.timedOut ? "timeout" : `rc ${r.rc}`;
-  env.log.push(`  release check ${f}: ${which} ${argv.join(" ")} — ${ok ? "ok" : `FAILED (${why})`}`);
-  if (!ok) await env.notify(`⚠️ <b>${env.host} release check ${f}: ${which} FAILED (${why})</b>\n${argv.join(" ")}\n${tailOf(`${r.out}${r.err}`, 5).join("\n")}\nLog: ${env.logFile ?? "-"}`);
+  env.log.push(`  ${who}: ${which} ${argv.join(" ")} — ${ok ? "ok" : `FAILED (${why})`}`);
+  if (!ok && !extra.quiet) await env.notify(`⚠️ <b>${env.host} ${who}: ${which} FAILED (${why})</b>\n${argv.join(" ")}\n${tailOf(`${r.out}${r.err}`, 5).join("\n")}\nLog: ${env.logFile ?? "-"}`);
   return ok ? "ok" : "failed";
 }
 
+/**
+ * How one run of a check command ends, for both lanes: pass (exit 0); fail (exit 1, which is retried where the lane retries; or, with `couldNotRun`, any run that could not
+ * decide: a timeout or an exit other than 0 and 1, counted as a fail at once); error (a timeout or an exit other than 0 and 1 without it, no verdict).
+ */
+export type CommandEnd = { kind: "pass" } | { kind: "fail"; why: string; retry: boolean; counted: boolean } | { kind: "error"; why: string };
+export function commandEnd(r: { rc: number; timedOut?: boolean }, couldNotRun: boolean): CommandEnd {
+  const why = r.timedOut ? "timeout" : `rc ${r.rc}`;
+  if (couldNotRun && (r.timedOut || (r.rc !== 0 && r.rc !== 1))) return { kind: "fail", why, retry: false, counted: true };
+  if (r.timedOut) return { kind: "error", why: "timeout" };
+  if (r.rc === 0) return { kind: "pass" };
+  if (r.rc !== 1) return { kind: "error", why };
+  return { kind: "fail", why: "", retry: true, counted: false };
+}
+
 export interface Verdict {
-  kind: "pass" | "fail" | "error";
+  kind: "pass" | "fail" | "error" | "unjudged";
   /** For error, and for a fail that was a could-not-run counted as one: rc N or timeout. */
   why: string;
   attempts: number;
@@ -526,16 +577,18 @@ export async function runCheck(env: ReleaseEnv, rc: ReleaseCheck, version: strin
     const r = await env.exec(argv, { env: { GATE_VERSION: version, ...(phase === "restored" ? { GATE_PHASE: "restored" } : {}) }, timeoutMs: rc.timeoutSec * 1000, ...LOG_ONLY });
     tail = tailOf(`${r.out}${r.err}`);
     // couldNotRun "fail": an attempt that could not run (an exit other than 0 and 1, a timeout, a start that failed, a killed child) is a confirmed fail, not retried. Not for the built-in check.
-    const asFail = rc.couldNotRun === "fail" && !rc.builtin && (r.timedOut || (r.rc !== 0 && r.rc !== 1));
+    // Exit 75 is an answer, not a run that could not be made: "not judged" for the new version, never a fail counted by couldNotRun, and no proof for the restored one.
+    if (!rc.builtin && !r.timedOut && r.rc === UNJUDGED_RC) {
+      env.log.push(`  release check ${f} ${version}: attempt ${n}/${total} not judged (rc ${UNJUDGED_RC})`);
+      return phase === "restored" ? { kind: "error", why: `rc ${UNJUDGED_RC}`, attempts: n, tail } : { kind: "unjudged", why: "", attempts: n, tail };
+    }
+    const end = commandEnd(r, rc.couldNotRun === "fail" && !rc.builtin);
+    const asFail = end.kind === "fail" && end.counted;
     const said = (r.timedOut ? `timeout after ${rc.timeoutSec} s` : r.rc === 0 ? "PASS" : r.rc === 1 ? "FAIL" : `could not run (rc ${r.rc})`) + (asFail ? ", counted as a fail" : "");
     env.log.push(`  release check ${f} ${version}: attempt ${n}/${total} ${said}`);
-    if (asFail) {
-      const why = r.timedOut ? "timeout" : `rc ${r.rc}`;
-      return { kind: "fail", why, attempts: n, tail: [`could not run (${why}), counted as a fail`, ...tail] };
-    }
-    if (r.timedOut) return { kind: "error", why: "timeout", attempts: n, tail };
-    if (r.rc === 0) return { kind: "pass", why: "", attempts: n, tail };
-    if (r.rc !== 1) return { kind: "error", why: `rc ${r.rc}`, attempts: n, tail };
+    if (end.kind === "fail" && end.counted) return { kind: "fail", why: end.why, attempts: n, tail: [`could not run (${end.why}), counted as a fail`, ...tail] };
+    if (end.kind === "error") return { kind: "error", why: end.why, attempts: n, tail };
+    if (end.kind === "pass") return { kind: "pass", why: "", attempts: n, tail };
   }
   return { kind: "fail", why: "", attempts: total, tail };
 }
@@ -865,8 +918,8 @@ export async function pruneOlderKegs(env: Pick<ReleaseEnv, "exec" | "brew" | "li
 }
 
 /** Holds the version a confirmed fail was decided on (a later run does not upgrade to it; a newer one is tried). */
-export async function holdFailed(env: Pick<ReleaseEnv, "writeFile" | "stateDir" | "log" | "stamp">, p: PendingCheck & { to: string }): Promise<void> {
-  const rec: HoldRecord = { formula: p.formula, version: p.to, from: p.from, at: env.stamp };
+export async function holdFailed(env: Pick<ReleaseEnv, "writeFile" | "stateDir" | "log" | "stamp">, p: PendingCheck & { to: string }, kind?: "unjudged"): Promise<void> {
+  const rec: HoldRecord = { formula: p.formula, version: p.to, from: p.from, at: env.stamp, ...(kind ? { kind } : {}) };
   await env.writeFile(holdPath(env.stateDir, p.formula), `${JSON.stringify(rec)}\n`);
   env.log.push(`  release check ${p.formula}: ${p.to} HELD (${holdPath(env.stateDir, p.formula)})`);
 }
@@ -1046,7 +1099,10 @@ export async function resume(
       p.verdict = v.kind;
       p.tail = v.tail;
       if (v.why) p.why = v.why;
-      p.after = v.kind === "fail" ? "skip" : "run";
+      // after waits for the restored version's proof when this one is not kept: a fail and a version not judged both put the old one back first.
+      p.after = v.kind === "fail" || v.kind === "unjudged" ? "skip" : "run";
+      // The count this try makes, from the count before it: a cut-off rerun of the end of the check writes the same number.
+      if (v.kind === "unjudged") p.unjudgedTries = ((await readUnjudged(env, f, p.to!))?.tries ?? 0) + 1;
       await o.save();
     }
   }
@@ -1054,6 +1110,8 @@ export async function resume(
   if (p.verdict === "pass") {
     const h = await readHold(env, f);
     if (h && h.version !== p.to) await env.remove(holdPath(env.stateDir, f));
+    // The count of a version that was not judged ends with a version that is judged.
+    await env.remove(unjudgedPath(env.stateDir, f)).catch(() => {});
     // The tailscale check: the version before this one stays (the rollback one command away); any older keg is replaced by it, now that the new one is verified.
     const pruneSkipped = rc.builtin || env.riskyKeep?.includes(shortName(f)) ? await pruneOlderKegs(env, p as PendingCheck & { to: string }) : undefined;
     // A prune that could not run is said so in the result: older kegs pile up until a later pass prunes them.
@@ -1074,20 +1132,25 @@ export async function resume(
     return end({ note: `${f} ${p.to} check could not run (${p.why ?? "?"}), kept` });
   }
   // A confirmed fail: after runs only for a restored version that passes.
+  /** A version that was not judged did not fail and is not held at its first answer: its notes say so. */
+  const nj = p.verdict === "unjudged";
   /** A rollback an earlier run made: its relink is read again before the owners are restarted onto it. */
   const rolledEarlier = p.rolledBack === true;
   if (!p.rolledBack) {
     // Held before the rollback is tried: a failed version is always held, whether the rollback
     // removes it, cannot, or a stop comes first (a rollback by hand is then not undone by a later run).
-    await holdFailed(env, p);
+    // A version that was not judged is not held at its first answer: the old one is put back and proven, and the count decides.
+    if (p.verdict !== "unjudged") await holdFailed(env, p);
     const rb = await rollback(env, p, o.save, { builtin: rc.builtin === true });
     if (o.stopping()) return { stopped: true };
     if (!rb.ok && rb.retry) {
       // Not decided: the link could not be read this time. The fail and its hold stand, the record stays, and the next run rolls back (flagged meanwhile).
       env.log.push(`  release check ${f}: rollback waits — ${rb.why}`);
-      return { wait: true, waitFor: "rollback", waitWhy: rb.why, note: `${f} ${p.to} FAIL, rollback waits (${rb.why.replaceAll(";", ",")})`, failed };
+      return { wait: true, waitFor: "rollback", waitWhy: rb.why, note: `${f} ${p.to} ${nj ? "not judged" : "FAIL"}, rollback waits (${rb.why.replaceAll(";", ",")})`, failed };
     }
     if (!rb.ok) {
+      // A version not judged whose old version cannot be put back is the bad path: held.
+      if (p.verdict === "unjudged") await holdFailed(env, p as PendingCheck & { to: string });
       env.log.push(`  release check ${f}: ROLLBACK FAILED — ${rb.why}`);
       await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, rollback ${rb.removed ? "incomplete" : "impossible"}</b>\n${rb.why}\n${rb.removed ? `${p.to} removed and held` : `${p.to} left installed and held`}. after not run: the host stays as before left it.\n${scores}\nLog: ${log}`);
       return end({ note: `${f} ${p.to} FAIL, rollback ${rb.removed ? "incomplete" : "impossible"} (${rb.why.replaceAll(";", ",")})`, failed });
@@ -1109,19 +1172,21 @@ export async function resume(
       await env.notify(`⚠️ <b>${env.host} release check ${f} ${p.to}: rolled back, ${note}</b>\nLog: ${log}`);
     } else if (now && !(now.optState === "ok" && now.opt === p.from)) {
       const why = `the opt link is ${now.opt ? `on ${now.opt}` : "missing or not on a keg"}, not on ${p.from}, though the rollback was recorded`;
+      if (p.verdict === "unjudged") await holdFailed(env, p as PendingCheck & { to: string });
       env.log.push(`  release check ${f}: ROLLBACK FAILED — ${why}`);
       await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, rollback incomplete</b>\n${why}\n${p.to} removed and held. after not run: the host stays as before left it.\n${scores}\nLog: ${log}`);
       return end({ note: `${f} ${p.to} FAIL, rollback incomplete (${why.replaceAll(";", ",")})`, failed });
     }
   }
   const restoredFailed = async (rs: OwnerResult) => {
+    if (p.verdict === "unjudged") await holdFailed(env, p as PendingCheck & { to: string });
     if (rs.rootRestore) {
       // A root-copy host: the keg is back on `from`, the daemon is not. Never a PASS for the restored version; the copy is the root step's to restore.
       await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, keg rolled back to ${p.from}, ${rs.note}</b>\n${p.to} held. ${p.from} not checked, after not run.\n${scores}\nLog: ${log}`);
       return end({ note: restoredLine(f, p, rs), failed });
     }
     await env.notify(`🚨 <b>${env.host} release check FAILED: ${f} ${p.to}, rolled back to ${p.from}, owner restart failed</b>\n${rs.note}\n${p.to} held. ${p.from} not checked, after not run.\n${scores}\nLog: ${log}`);
-    return end({ note: `${f} ${p.to} FAIL, rolled back to ${p.from} (held), owner restart failed: ${rs.note}`, failed });
+    return end({ note: `${f} ${p.to} ${nj ? "not judged" : "FAIL"}, rolled back to ${p.from} (held), owner restart failed: ${rs.note}`, failed });
   };
   /** The owners were restarted onto the restored version in this run. */
   let restartedRestored = false;
@@ -1161,17 +1226,32 @@ export async function resume(
       const g = v.gate;
       if (g.kind === "failed") return restoredFailed(g);
       // A root-copy record is flagged too: the failed release must not wait quietly.
-      return { wait: true, ...(p.rootCopy ? { failed } : {}), waitWhy: g.note, note: `${f} ${p.to} FAIL, rolled back to ${p.from} (held), its check waits for its owner (${g.note})` };
+      return { wait: true, ...(p.rootCopy ? { failed } : {}), waitWhy: g.note, note: `${f} ${p.to} ${nj ? "not judged" : "FAIL"}, rolled back to ${p.from}${nj ? "" : " (held)"}, its check waits for its owner (${g.note})` };
     }
     p.restoredVerdict = v.kind;
     p.after = v.kind === "pass" ? "run" : "skip";
     again = v.tail;
     await o.save();
   }
+  if (p.restoredVerdict === "pass" && p.verdict === "unjudged") {
+    const tries = p.unjudgedTries ?? 1;
+    await env.writeFile(unjudgedPath(env.stateDir, f), `${JSON.stringify({ version: p.to, tries, last: Date.now() })}\n`);
+    const last = (p.tail ?? []).at(-1);
+    if (tries >= UNJUDGED_TRIES) {
+      await holdFailed(env, p as PendingCheck & { to: string }, "unjudged");
+      await env.notify(`⚠️ <b>${env.host} release check: ${f} ${p.to} was never judged</b>\nThe check said it could not judge ${p.to} ${tries} times (exit ${UNJUDGED_RC}); ${p.from} is back and passes. ${p.to} is held; it is not that the version is bad.\nLog: ${log}`);
+      return end({ note: `${f} ${p.to} never judged (${tries} tries), held, ${p.from} PASS` });
+    }
+    env.log.push(`  release check ${f}: ${p.to} not judged (try ${tries} of ${UNJUDGED_TRIES}); ${p.from} is back and passes; asked again in 20 hours or more`);
+    const said = last ? saidNote({ out: last, err: "" }) : "";
+    return end({ note: `${f}: ${p.to} not judged, tried again later${said ? `: ${said}` : ""}` });
+  }
   if (p.restoredVerdict === "pass") {
     await env.notify(`⚠️ <b>${env.host} release check FAILED: ${f} ${p.to} — rolled back to ${p.from}</b>\n${p.to} held (a newer release is tried). ${p.from} passes.\n${scores}\nLog: ${log}`);
     return end({ note: `${f} ${p.to} FAIL, rolled back to ${p.from} (held, ${p.from} PASS)`, failed });
   }
+  // A version not judged whose old version cannot be proven is the bad path: held.
+  if (p.verdict === "unjudged") await holdFailed(env, p as PendingCheck & { to: string });
   const said = p.restoredVerdict === "fail" ? "FAILED too" : "could not be checked";
   await env.notify(`🚨 <b>${env.host} release check: ${f} ${p.to} FAILED and the restored ${p.from} ${said}</b>\nafter not run: the host stays as before left it.\n${p.to} held.\n${p.to}:\n${scores}\n${p.from}:\n${again.join("\n")}\nLog: ${log}`);
   return end({ note: `${f} ${p.to} FAIL, rolled back to ${p.from} (held), ${p.from} ${p.restoredVerdict === "fail" ? "FAIL" : "check could not run"}, after not run`, failed });

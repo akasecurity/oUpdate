@@ -2118,9 +2118,10 @@ describe("app bundles: waivers", () => {
     const second = { ...APP, name: "exampletwo", app: "/Applications/Two.app" };
     const net: AppNet = {
       releases: async () => { throw new Error("offline"); }, download: async () => {}, sha256: async () => "", exists: async () => false, mkdir: async () => {}, remove: async () => {},
-      readStore: async (p) => (reads.push(p), "{not json"),
+      readStore: async (p) => (/waivers\.json$/.test(p) && reads.push(p), "{not json"),
     };
     const r = await run(BREW, { cfg: { appBundles: [APP, second] }, appNet: net });
+    // The release records of the entries are read through the same store: only the waivers file is counted.
     expect(reads).toHaveLength(1);
     expect(reads[0]).toMatch(/waivers\.json$/);
     expect(r.text.match(/WARNING: could not read the waivers/g)).toHaveLength(1);
