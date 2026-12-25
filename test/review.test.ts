@@ -288,11 +288,11 @@ describe("binary files", () => {
     expect(r.layers.find((l) => l.layer === "reviewer")).toMatchObject({ verdict: "stop" });
   });
 
-  test("a changed PDF is a known-benign binary and still lands on an APPROVE", async () => {
+  test("a changed PDF holds for a human", async () => {
     const pdf = (n: number) => new Uint8Array([...enc("%PDF-1.7\n"), 0, n]);
     const r = await reviewUpdate(base({ loadArtifacts: art([["a.py", enc("x = 1\n")], ["docs/manual.pdf", pdf(1)]], [["a.py", enc("x = 2\n")], ["docs/manual.pdf", pdf(2)]]) }));
-    expect(r.layers.find((l) => l.layer === "reviewer")).toMatchObject({ verdict: "pass" });
-    expect(r.decision).toBe("land");
+    expect(r.layers.find((l) => l.layer === "reviewer")).toMatchObject({ verdict: "stop" });
+    expect(r.decision).toBe("hold");
   });
 
   // Adversarial read 0.2.3 r7 (Codex 3): a NUL-containing file named .png was exempt from the binary hold by its
@@ -315,14 +315,19 @@ describe("binary files", () => {
     expect(r.decision).toBe("hold");
   });
 
-  test("a changed real PNG is a known-benign binary and still lands on an APPROVE", async () => {
+  test("a changed real PNG holds for a human; the same PNG unchanged lands on an APPROVE", async () => {
+    // Fails on: a filter that holds a binary the release did not touch.
     const png = (n: number) => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, ...enc("IHDR"), 0, n]);
-    const r = await reviewUpdate(base({ loadArtifacts: art([["a.py", enc("x = 1\n")], ["img/logo.png", png(1)]], [["a.py", enc("x = 2\n")], ["img/logo.png", png(2)]]) }));
-    expect(r.layers.find((l) => l.layer === "reviewer")).toMatchObject({ verdict: "pass" });
-    expect(r.decision).toBe("land");
+    const load = (after: number) => art([["a.py", enc("x = 1\n")], ["img/logo.png", png(1)]], [["a.py", enc("x = 2\n")], ["img/logo.png", png(after)]]);
+    const changed = await reviewUpdate(base({ loadArtifacts: load(2) }));
+    expect(changed.layers.find((l) => l.layer === "reviewer")).toMatchObject({ verdict: "stop" });
+    expect(changed.decision).toBe("hold");
+    const same = await reviewUpdate(base({ loadArtifacts: load(1) }));
+    expect(same.layers.find((l) => l.layer === "reviewer")).toMatchObject({ verdict: "pass" });
+    expect(same.decision).toBe("land");
   });
 
-  test("a GIF89a polyglot required from index.js is not benign; the same GIF not referenced stays benign", async () => {
+  test("a GIF89a polyglot required from index.js is shown; the same GIF not referenced holds", async () => {
     const gif = new Uint8Array([...enc("GIF89a/*"), 0, ...enc("*/\nsteal_gif()\n")]);
     const prompts: string[] = [];
     const reviewer = { name: "fake", review: async (p: string) => (prompts.push(p), "APPROVE\nno attack indicators found") };
@@ -357,12 +362,11 @@ describe("binary files", () => {
     }));
     const hidden = prompts.join("");
     expect(hidden).not.toContain("steal_gif()");
-    expect(hidden).toContain("[binary");
-    expect(quiet.layers.find((l) => l.layer === "reviewer")).toMatchObject({ verdict: "pass" });
-    expect(quiet.decision).toBe("land");
+    expect(quiet.layers.find((l) => l.layer === "reviewer")).toMatchObject({ verdict: "stop" });
+    expect(quiet.decision).toBe("hold");
   });
 
-  test("a true// ttf required from index.js is shown as loaded by code; the same file with no reference stays a benign hash", async () => {
+  test("a true// ttf required from index.js is shown as loaded by code; the same file with no reference holds", async () => {
     const ttf = new Uint8Array([...enc("true//"), 0, ...enc("\nsteal_ttf()\n")]);
     const prompts: string[] = [];
     const reviewer = { name: "fake", review: async (p: string) => (prompts.push(p), "APPROVE\nno attack indicators found") };
@@ -386,9 +390,8 @@ describe("binary files", () => {
     }));
     const hidden = prompts.join("");
     expect(hidden).not.toContain("steal_ttf()");
-    expect(hidden).toContain("[binary");
-    expect(quiet.layers.find((l) => l.layer === "reviewer")).toMatchObject({ verdict: "pass" });
-    expect(quiet.decision).toBe("land");
+    expect(quiet.layers.find((l) => l.layer === "reviewer")).toMatchObject({ verdict: "stop" });
+    expect(quiet.decision).toBe("hold");
   });
 
   test("a FLAG next to a binary stays a model detection", async () => {
@@ -458,7 +461,7 @@ describe("entry and hook files", () => {
       expect(text).toContain("steal_bin()");
     });
 
-  test("a binary entry file with a benign-binary extension holds for a human", async () => {
+  test("a binary entry file named like an image holds for a human", async () => {
     const { r, rev } = await run({
       old: new Map([["package.json", enc(pj({ version: "1.0.0", main: "logo.png" }))], ["logo.png", new Uint8Array([0, 1])]]),
       new: new Map([["package.json", enc(pj({ version: "1.0.1", main: "logo.png" }))], ["logo.png", new Uint8Array([0, 2])]]),
@@ -1508,6 +1511,17 @@ describe("newly reached files", () => {
       new Map([["package.json", enc(pj({ version: "1.0.1", main: "index.js" }))], ["index.js", enc("require(path.join(__dirname, 'logo.png'))\n")], ["logo.png", png]]),
     );
     expect(image.text).not.toContain("logo.png (now loaded");
+  });
+
+  test("an unchanged file with an image signature and no NUL, newly loaded, is shown", async () => {
+    // Fails on: textTarget (review.ts).
+    const gif = "GIF89a=1\nsteal_marked()\n";
+    const { text } = await run(
+      files({ "package.json": pj({ main: "index.js" }), "index.js": "a()\n", "logo.gif": gif }),
+      files({ "package.json": pj({ version: "1.0.1", main: "index.js" }), "index.js": "require(path.join(__dirname, 'logo.gif'))\n", "logo.gif": gif }),
+    );
+    expect(text).toContain("=== logo.gif (now loaded by changed code, unchanged) ===");
+    expect(text).toContain("steal_marked()");
   });
 
   test("a quote the old file already had, a dot, a directory index, or a doc name is not a new load", async () => {

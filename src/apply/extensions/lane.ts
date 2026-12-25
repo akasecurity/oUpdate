@@ -9,7 +9,7 @@
 //     installed record and tree are kept first; after the update attempt (a failed one too) the installed tree must hash to the
 //     reviewed candidate, or the old install is put back (else the item is uninstalled) and the part FAILED;
 //   - a verdict is kept per item and candidate hash in <stateDir>/<adapter.verdictFile>, so the same candidate is not reviewed
-//     again; a changed candidate is.
+//     again (an APPROVE of another DIFF_FORMAT is); a changed candidate is.
 // Every part is one "; "-separated piece of the root's summary row; a reason never carries "; " itself.
 
 import { basename, join } from "node:path";
@@ -283,7 +283,9 @@ export function treeDiff(old: Map<string, TreeEntry>, now: Map<string, TreeEntry
       const one = ea ?? eb!;
       if (!(ea && eb) && one.kind === "dir" && one.mode === 0o755) continue;
       const what = ea?.kind === "link" || eb?.kind === "link" ? "symlink" : "directory";
-      blocks.push(`=== ${p} (status: ${status}, ${what}) ===\nbefore: ${describe(old, p, ea)}\nafter: ${describe(now, p, eb)}`);
+      // A file on either side of a type change is also shown by its lines, when it is text.
+      const lines = renderLineDiff(ea?.kind === "file" ? asText(ea.bytes) : undefined, eb?.kind === "file" ? asText(eb.bytes) : undefined).replace(/\n$/, "");
+      blocks.push(`=== ${p} (status: ${status}, ${what}) ===\nbefore: ${describe(old, p, ea)}\nafter: ${describe(now, p, eb)}${lines ? `\n${lines}` : ""}`);
       continue;
     }
     const ma = ea ? oct(ea.mode) : undefined;
@@ -296,7 +298,9 @@ export function treeDiff(old: Map<string, TreeEntry>, now: Map<string, TreeEntry
     const tb = b && asText(b);
     if ((a && ta === undefined) || (b && tb === undefined)) {
       const side = (x: Uint8Array | undefined) => (x ? `${x.length} bytes sha256 ${sha256Hex(x)}` : "none");
-      blocks.push(`=== ${p} (status: ${statusText}, binary) ===\nbefore: ${side(a)}\nafter: ${side(b)}`);
+      // A side that is text is also shown by its lines.
+      const lines = renderLineDiff(ta, tb).replace(/\n$/, "");
+      blocks.push(`=== ${p} (status: ${statusText}, binary) ===\nbefore: ${side(a)}\nafter: ${side(b)}${lines ? `\n${lines}` : ""}`);
       continue;
     }
     blocks.push(`=== ${p} (status: ${statusText}) ===\n${renderLineDiff(ta, tb).replace(/\n$/, "")}`);
@@ -310,8 +314,12 @@ interface VerdictEntry {
   verdict: "APPROVE" | "FLAG";
   reason?: string;
   at: string;
+  /** The DIFF_FORMAT the reviewer was shown. */
+  format?: number;
 }
 const MAX_VERDICTS = 500;
+/** Raised when treeDiff shows the reviewer something else: an APPROVE of another format is not reused. A FLAG still holds. */
+const DIFF_FORMAT = 1;
 
 /** The entries of a verdict store (one that does not hold a list is undefined); a missing store is empty. */
 function readVerdicts(text: string | undefined): VerdictEntry[] | undefined {
@@ -321,7 +329,7 @@ function readVerdicts(text: string | undefined): VerdictEntry[] | undefined {
     if (!Array.isArray(j?.entries)) return undefined;
     // A reason that is not a string is dropped, the entry kept: a FLAG still holds its candidate.
     return j.entries
-      .filter((e: any) => e && typeof e.id === "string" && typeof e.sha256 === "string" && (e.verdict === "APPROVE" || e.verdict === "FLAG") && typeof e.at === "string")
+      .filter((e: any) => e && typeof e.id === "string" && typeof e.sha256 === "string" && (e.verdict === "FLAG" || (e.verdict === "APPROVE" && e.format === DIFF_FORMAT)) && typeof e.at === "string")
       .slice(-MAX_VERDICTS)
       .map((e: any) => (e.reason === undefined || typeof e.reason === "string" ? e : (({ reason: _r, ...rest }) => rest)(e)));
   } catch {
@@ -628,7 +636,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
             // The same candidate is held on the next run, not installed (and its scripts run) again; a new registry version is a new candidate.
             const at = verdicts.findIndex((v) => v.id === p.id && v.sha256 === reviewed);
             if (at >= 0) verdicts.splice(at, 1);
-            verdicts.push({ id: p.id, sha256: reviewed, verdict: "FLAG", reason: "last update did not match the review", at: new Date().toISOString() });
+            verdicts.push({ id: p.id, sha256: reviewed, verdict: "FLAG", reason: "last update did not match the review", at: new Date().toISOString(), format: DIFF_FORMAT });
             verdictsDirty = true;
           }
           try {
@@ -734,7 +742,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
     const reason = r.approved ? undefined : `review FLAG: ${partText(r.reason ?? "no verdict")}`;
     // An unavailable reviewer or an aborted review is no verdict: not stored, so the next run asks again.
     if (r.approved || !/unavailable|aborted|no review output/i.test(r.reason ?? "")) {
-      verdicts.push({ id: p.id, sha256: hash, verdict: r.approved ? "APPROVE" : "FLAG", ...(reason ? { reason } : {}), at: new Date().toISOString() });
+      verdicts.push({ id: p.id, sha256: hash, verdict: r.approved ? "APPROVE" : "FLAG", ...(reason ? { reason } : {}), at: new Date().toISOString(), format: DIFF_FORMAT });
       verdictsDirty = true;
     }
     return { approved: r.approved, ...(reason ? { reason } : {}) };

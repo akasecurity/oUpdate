@@ -1,13 +1,13 @@
-// Binaries a model may see as a hash and still land, in the package review and the tap surface scan.
-// A matching extension is not enough: the bytes have to start as that format. A name is no proof
-// (require("./asset.png") runs a NUL-bearing script). Any other added or changed binary holds.
+// The formats a DELETED binary may have and not hold a tap release: a file that is gone cannot run.
+// An added or changed binary always holds, whatever it starts with (a shell runs a script that opens
+// with an image's signature).
 
 const bytesAre = (b: Uint8Array, at: number, sig: (number | string)[]) => {
   const want = sig.flatMap((x) => (typeof x === "string" ? [...x].map((c) => c.charCodeAt(0)) : [x]));
   return b.length >= at + want.length && want.every((v, i) => b[at + i] === v);
 };
 
-/** One list for review.ts and apply/surface.ts. Do not copy it. */
+/** For apply/surface.ts, deletions only. */
 export const BENIGN_BINARY: [RegExp, (b: Uint8Array) => boolean][] = [
   [/\.png$/i, (b) => bytesAre(b, 0, [0x89, "PNG\r\n", 0x1a, "\n"])],
   [/\.jpe?g$/i, (b) => bytesAre(b, 0, [0xff, 0xd8, 0xff])],

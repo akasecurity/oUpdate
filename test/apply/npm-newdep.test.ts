@@ -107,9 +107,9 @@ async function read(bytes: Uint8Array, over: Parameters<typeof world>[1] = {}, e
 }
 
 describe("readNewDependency: sorted", () => {
-  test("text and a benign image: scannable", async () => {
-    const { r, w, left } = await read(tgz([["package/package.json", manifest()], ["package/index.js", "module.exports = 1"], ["package/logo.png", PNG]]));
-    expect(r).toEqual({ kind: "scannable", version: "1.2.0", files: 3, paths: ["index.js", "logo.png", "package.json"] });
+  test("text files only: scannable", async () => {
+    const { r, w, left } = await read(tgz([["package/package.json", manifest()], ["package/index.js", "module.exports = 1"]]));
+    expect(r).toEqual({ kind: "scannable", version: "1.2.0", files: 2, paths: ["index.js", "package.json"], parts: expect.any(Array) });
     expect(w.calls).toEqual(["npm view --json -- dep@1.2.0 version dist.tarball dist.integrity"]);
     expect(left).toEqual([]);
   });
@@ -151,16 +151,47 @@ describe("readNewDependency: sorted", () => {
       expect((await read(tgz([["package/package.json", manifest()], [name, "{}"]]))).r.kind).toBe("unscannable");
     }
   });
-  test("a file with a NUL byte holds whatever it is called; a real image does not", async () => {
+  test("a file with a NUL byte holds whatever it is called, a real image too", async () => {
     for (const name of ["package/build/addon.json", "package/lib/x.js", "package/a.wasm.js", "package/data.txt", "package/x.PNG"]) {
       const { r } = await read(tgz([["package/package.json", manifest()], [name, new Uint8Array([0x4d, 0x5a, 0, 0, 1])]]));
       expect(r.kind).toBe("unscannable");
     }
-    expect((await read(tgz([["package/package.json", manifest()], ["package/a.png", PNG]]))).r.kind).toBe("scannable");
+    expect((await read(tgz([["package/package.json", manifest()], ["package/a.png", PNG]]))).r.kind).toBe("unscannable");
+  });
+  test("a binary with an image or PDF signature is unscannable", async () => {
+    // Fails on: the binary filter of readNewDependency (npm-newdep.ts).
+    for (const [name, head] of [["package/logo.gif", "GIF89a"], ["package/doc.pdf", "%PDF-"]] as const) {
+      const { r } = await read(tgz([["package/package.json", manifest()], [name, new TextEncoder().encode(head + "=1\necho made-up\n\u0000")]]));
+      expect(r.kind).toBe("unscannable");
+    }
   });
   test("an archive problem (a case-fold twin, a repeated path) holds", async () => {
     expect((await read(tgz([["package/package.json", manifest()], ["package/A.js", "1"], ["package/a.js", "2"]]))).r.kind).toBe("unscannable");
     expect((await read(tgz([["package/package.json", manifest()], ["package/a.js", "1"], ["package/a.js", "2"]]))).r.kind).toBe("unscannable");
+  });
+});
+
+describe("readNewDependency: the contents the reviewer is given", () => {
+  const shown = (r: Awaited<ReturnType<typeof read>>["r"]) => (r.kind === "scannable" ? r.parts.join("") : "");
+  test("every text file's lines, whatever it is called, with no install script", async () => {
+    const { r } = await read(tgz([["package/package.json", manifest()], ["package/run.dat", "echo from-dat\n"], ["package/NOTES.md", "echo from-notes\n"], ["package/bin/go", "#!/bin/sh\necho from-go\n"]]));
+    for (const line of ["+echo from-dat", "+echo from-notes", "+echo from-go"]) expect(shown(r)).toContain(line);
+  });
+  test("the sources a source map embeds, not a hash of the map", async () => {
+    const map = JSON.stringify({ version: 3, sources: ["a.ts"], sourcesContent: ["echo from-map"], names: [], mappings: "AAAA" });
+    const { r } = await read(tgz([["package/package.json", manifest()], ["package/d.map", map], ["package/index.js", "module.exports = 1"]]));
+    expect(shown(r)).toContain("echo from-map");
+  });
+  test("a long file is split into parts and none of it is dropped", async () => {
+    const body = Array.from({ length: 6000 }, (_, i) => `echo line-${i}-${"x".repeat(20)}`).join("\n");
+    const { r } = await read(tgz([["package/package.json", manifest()], ["package/a.sh", body]]));
+    expect(r.kind === "scannable" && r.parts.length).toBeGreaterThan(2);
+    for (const i of [0, 3000, 5999]) expect(shown(r)).toContain(`echo line-${i}-`);
+  });
+  test("more parts than a review reads: held as too large to show, with the count", async () => {
+    const big = tgz([["package/package.json", manifest()], ["package/a.sh", "echo x\n".repeat(30_000)]]);
+    const { r } = await read(big, {}, { maxParts: 2 });
+    expect(r).toMatchObject({ kind: "unscannable", version: "1.2.0", why: expect.stringMatching(/too large to show the reviewer: \d+ parts > 2/) });
   });
 });
 

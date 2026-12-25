@@ -104,8 +104,8 @@ export interface Surface {
 
 export type SurfaceResult = { ok: true; surface: Surface } | { ok: false; why: string };
 
-// git's text wrapper turns a PNG's 0x89 into a replacement character, so the magic bytes come from the blob.
-// Only the first bytes are read (the longest signature in BENIGN_BINARY ends at byte 36): a blob of any size costs a few bytes of memory,
+// git's text wrapper does not keep a blob's bytes, so blobBytes reads them from the blob.
+// Only the first bytes are read: a blob of any size costs a few bytes of memory,
 // git is stopped once they are in, and a read past the deadline gives up (it was spawnSync of the whole blob, with no bound and no timeout).
 // On a partial clone (--filter=blob:none, appBundleUpgrade's src.git) cat-file fetches a missing blob, as the whole-blob read did: that is
 // kept (a clean release whose binary numstat did not fetch must still pass). The fetch is bounded instead: git runs in its own process
@@ -295,8 +295,10 @@ export async function gatherSurface(git: Git, dir: string, oldRev: string, head:
     const execNew = m.to === "100755" && m.from !== "100755";
     const link = m.to === "120000" && m.from !== "120000";
     if (binary.has(path)) {
-      const rev = m.status.startsWith("D") ? oldRev : head;
-      if (!benignBinary(path, await blobBytes(dir, rev, path))) found.push({ path, rev, text: logText(`${path}: binary file added or changed`), why: "binary file added or changed" });
+      // A deleted image or font is judged by its old bytes: it cannot run. An added or changed binary always holds.
+      const deleted = m.status.startsWith("D");
+      const rev = deleted ? oldRev : head;
+      if (!deleted || !benignBinary(path, await blobBytes(dir, rev, path))) found.push({ path, rev, text: logText(`${path}: binary file added or changed`), why: "binary file added or changed" });
     }
     if (isSurfaceFile(path) || execNew || link) read.push(path);
     else otherCount++;

@@ -1,8 +1,8 @@
 // A dependency an update ADDS to a global package: code this lane never installed before, pulled in by name.
 // Its tarball is read here (bounded, integrity-checked, into memory and one private directory of its own) and
-// sorted: SCANNABLE (text the reviewer can read, benign media) is shown to the reviewer as an added package
-// with its files; UNSCANNABLE (a file with a NUL byte, or an install script that calls a
-// file) holds. Anything that cannot be read to the end (no integrity, over the cap, a failed fetch, a bad
+// sorted: SCANNABLE (no file has a NUL byte, media files included) carries its files' contents, rendered and cut
+// into parts as the package review does, for the reviewer to read; UNSCANNABLE (a file with a NUL byte, an install
+// script, or more parts than a review reads) holds. Anything that cannot be read to the end (no integrity, over the cap, a failed fetch, a bad
 // archive) holds too, with the reason: fail closed.
 
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -11,8 +11,7 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { downloadIdleMs, downloadTotalMs, fetchIdle } from "../adapters/http.ts";
 import { sriHashes } from "../targets/pins/npm.ts";
-import { benignBinary } from "../benign-binary.ts";
-import { hashedBinary } from "../review.ts";
+import { chunkDiff, DEFAULT_CHUNK_CHARS, hashedBinary, partLimit } from "../review.ts";
 import { ArtifactCapError, normalizePaths, readArtifact } from "../artifact.ts";
 import { tarNoteEntries, type FileMap } from "../prepass.ts";
 import type { Exec } from "./exec.ts";
@@ -26,7 +25,7 @@ export const NEW_DEP_MAX_ENTRIES = 5000;
 const SCRIPT_HOOKS = ["preinstall", "install", "postinstall"];
 
 export type NewDep =
-  | { kind: "scannable"; version: string; files: number; paths: string[] }
+  | { kind: "scannable"; version: string; files: number; paths: string[]; parts: string[] }
   | { kind: "unscannable"; version: string; why: string }
   | { kind: "unread"; why: string };
 
@@ -44,6 +43,8 @@ export interface NewDepOptions {
   maxEntries?: number;
   /** The listing byte cap (default readArtifact's); a test seam. */
   maxListBytes?: number;
+  /** The most parts of contents the reviewer is given (default partLimit()); a test seam. */
+  maxParts?: number;
 }
 
 /** A body read to the end or to `cap` bytes: past the cap it throws, so nothing larger is held in memory. */
@@ -131,8 +132,8 @@ export async function readNewDependency(exec: Exec, name: string, version: strin
     writeFileSync(file, bytes);
     const files = normalizePaths(await readArtifact(file, { maxBytes: o.maxUnpackedBytes ?? NEW_DEP_MAX_UNPACKED_BYTES, maxEntries: o.maxEntries ?? NEW_DEP_MAX_ENTRIES, ...(o.maxListBytes !== undefined ? { maxListBytes: o.maxListBytes } : {}) }));
     // A NUL byte in any file is code the reviewer cannot read, whatever the file is called (a .json that dlopen loads, wasm
-    // under a .js name); only a benign image or font, by its own signature, is exempt.
-    const bin = [...files].filter(([p, b]) => !benignBinary(p, b) && (hashedBinary(p, undefined, b) || b.includes(0))).map(([p]) => p);
+    // under a .js name); an image or font signature exempts nothing.
+    const bin = [...files].filter(([p, b]) => hashedBinary(p, undefined, b) || b.includes(0)).map(([p]) => p);
     if (bin.length) return { kind: "unscannable", version: view.version, why: `${spec} carries a file with binary bytes the reviewer cannot read: ${bin.slice(0, 3).join(", ")}` };
     const problems = archiveProblems(files);
     if (problems.length) return { kind: "unscannable", version: view.version, why: `${spec} has an archive problem: ${problems.slice(0, 3).join("; ").slice(0, 200)}` };
@@ -159,7 +160,12 @@ export async function readNewDependency(exec: Exec, name: string, version: strin
       if (typeof body !== "string") return unread(`${k} is not a string`);
       return { kind: "unscannable", version: view.version, why: `${spec} has an install script ${k}: ${body.slice(0, 120)}` };
     }
-    return { kind: "scannable", version: view.version, files: files.size, paths: [...files.keys()].sort() };
+    // Every file, not only those the manifest names, and as text: any text file can be run by another. Every path is
+    // passed as signalled, so no source map is reduced to a hash. A file with a NUL byte held above, so none is a hash.
+    const parts = chunkDiff(new Map(), files, DEFAULT_CHUNK_CHARS, undefined, false, new Set(files.keys()));
+    const limit = o.maxParts ?? partLimit();
+    if (parts.length > limit) return { kind: "unscannable", version: view.version, why: `${spec} is too large to show the reviewer: ${parts.length} parts > ${limit}` };
+    return { kind: "scannable", version: view.version, files: files.size, paths: [...files.keys()].sort(), parts };
   } catch (e) {
     const why = e instanceof Error ? e.message : String(e);
     // Too big to read is a package this lane cannot scan, not one that could not be fetched: a person decides, or it waits out its age.

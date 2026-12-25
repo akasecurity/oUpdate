@@ -200,7 +200,7 @@ describe("blobBytes", () => {
 });
 
 // A real partial clone, as appBundleUpgrade's src.git is (--filter=blob:none): the blob of a new release tag is not local, and the read
-// fetches it from the origin, as the whole-blob read did, so a clean release passes; a stalled fetch costs the deadline and leaves no process.
+// fetches it from the origin, as the whole-blob read did; a stalled fetch costs the deadline and leaves no process.
 describe("blobBytes on a --filter=blob:none clone", () => {
   const run = (cwd: string, ...a: string[]) => Bun.spawnSync(["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...a]);
   const PNGHEAD = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -210,32 +210,32 @@ describe("blobBytes on a --filter=blob:none clone", () => {
     run(origin, "config", "uploadpack.allowFilter", "true");
     run(origin, "config", "uploadpack.allowAnySHA1InWant", "true");
     writeFileSync(join(origin, ".gitattributes"), "*.png binary\n");
-    writeFileSync(join(origin, "logo.png"), Buffer.concat([PNGHEAD, Buffer.alloc(200, 1)]));
+    writeFileSync(join(origin, "logo.png"), Buffer.concat([PNGHEAD, Buffer.alloc(200, 0)]));
     run(origin, "add", "-A");
     run(origin, "commit", "-q", "-m", "one");
     run(origin, "tag", "v1");
-    writeFileSync(join(origin, "logo.png"), Buffer.concat([PNGHEAD, Buffer.alloc(300, 2)]));
+    writeFileSync(join(origin, "logo.png"), Buffer.concat([PNGHEAD, Buffer.alloc(300, 0)]));
     run(origin, "commit", "-qam", "two");
     run(origin, "tag", "v2");
     const src = join(tmp(), "src.git");
     Bun.spawnSync(["git", "clone", "-q", "--bare", "--filter=blob:none", `file://${origin}`, src]);
     return src;
   };
-  test("the blob of a tag that is not local is fetched and read: a clean release is not held", async () => {
+  test("the blob of a tag that is not local is fetched and read", async () => {
     const src = partial();
     // Not local before the read (a partial clone keeps no blob it was not asked for).
     expect(Bun.spawnSync(["git", "-C", src, "cat-file", "-e", "v2:logo.png"], { env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } }).exitCode).not.toBe(0);
     const got = await blobBytes(src, "v2", "logo.png");
     expect([...got!.subarray(0, 8)]).toEqual([...PNGHEAD]);
   });
-  test("gatherSurface on the clone: a modified real PNG (attributes mark it binary) is benign: no finding", async () => {
+  test("gatherSurface on the clone: a modified PNG with NUL bytes is a binary finding, image signature or not", async () => {
     const src = partial();
     const git = async (dir: string, args: string[]) => {
       const r = Bun.spawnSync(["git", "-C", dir, ...args]);
       return { rc: r.exitCode ?? 1, out: r.stdout.toString() };
     };
     const ok = await gatherSurface(git, src, "v1", "v2");
-    expect(ok.ok && ok.surface.findings).toEqual([]);
+    expect(ok.ok && ok.surface.findings).toEqual(["logo.png: binary file added or changed"]);
   });
   test("a fetch that stalls costs the deadline, and the fetch process is gone after", async () => {
     const src = partial();

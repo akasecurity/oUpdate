@@ -133,16 +133,22 @@ describe("upstream formulaReview", () => {
     expect(v).toMatchObject({ rc: 1, calls: 0 });
     expect(v.reason).toContain("requirements.txt");
   });
-  test("a new binary outside images is FLAGged; a real PNG is not; a .png that is not a PNG is FLAGged", async () => {
+  test("a new binary is FLAGged, a real PNG too", async () => {
     const bin = await review({ after: release((t) => writeFileSync(join(t, "helper"), Buffer.from([0, 1, 2, 0, 255, 0, 7]))) });
     expect(bin).toMatchObject({ rc: 1, calls: 0 });
     expect(bin.reason).toContain("helper");
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
     const img = await review({ after: release((t) => writeFileSync(join(t, "logo.png"), png)) });
-    expect(img.rc).toBe(0);
+    expect(img).toMatchObject({ rc: 1, calls: 0 });
     const fake = await review({ after: release((t) => writeFileSync(join(t, "logo.png"), Buffer.from([0, 1, 2, 0, 255]))) });
     expect(fake).toMatchObject({ rc: 1, calls: 0 });
     expect(fake.reason).toContain("logo.png: binary file added or changed");
+  });
+  test("an added binary with an image signature is FLAGged", async () => {
+    // Fails on: the binary finding of gatherSurface (surface.ts).
+    const v = await review({ after: release((t) => writeFileSync(join(t, "logo.gif"), "GIF89a=1\necho made-up\n\u0000")) });
+    expect(v).toMatchObject({ rc: 1, calls: 0 });
+    expect(v.reason).toContain("logo.gif: binary file added or changed");
   });
   test("a deleted real image is judged by the OLD blob: not flagged (a read of the new revision would find nothing)", async () => {
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
@@ -151,17 +157,15 @@ describe("upstream formulaReview", () => {
     const fake = await review({ before: (t) => writeFileSync(join(t, "logo.png"), Buffer.from([0, 1, 2, 0, 255])), after: release((t) => rmSync(join(t, "logo.png"))) });
     expect(fake.reason).toContain("logo.png: binary file added or changed");
   });
-  test("a large blob is judged by its first bytes only: a real 6 MB PNG is not flagged, a 6 MB blob that only is named .png is, a font's signature at byte 34 (eot) is read", async () => {
+  test("a deleted blob is judged by its first bytes only: a real 6 MB PNG is not flagged, a 6 MB blob that only is named .png is, a font's signature at byte 34 (eot) is read", async () => {
+    const gone = (name: string, bytes: Buffer) => review({ before: (t) => writeFileSync(join(t, name), bytes), after: release((t) => rmSync(join(t, name))) });
     const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(6 * 1024 * 1024, 7)]);
-    const img = await review({ after: release((t) => writeFileSync(join(t, "big.png"), png)) });
-    expect(img.rc).toBe(0);
-    const fake = await review({ after: release((t) => writeFileSync(join(t, "big.png"), Buffer.concat([Buffer.from([0, 1, 2]), Buffer.alloc(6 * 1024 * 1024, 7)]))) });
+    expect((await gone("big.png", png)).rc).toBe(0);
+    const fake = await gone("big.png", Buffer.concat([Buffer.from([0, 1, 2]), Buffer.alloc(6 * 1024 * 1024, 7)]));
     expect(fake).toMatchObject({ rc: 1, calls: 0 });
     expect(fake.reason).toContain("big.png: binary file added or changed");
-    const eot = Buffer.concat([Buffer.alloc(34, 0), Buffer.from("LP"), Buffer.alloc(1000, 0)]);
-    expect((await review({ after: release((t) => writeFileSync(join(t, "f.eot"), eot)) })).rc).toBe(0);
-    const notEot = Buffer.concat([Buffer.alloc(34, 0), Buffer.from("XX"), Buffer.alloc(1000, 0)]);
-    expect((await review({ after: release((t) => writeFileSync(join(t, "f.eot"), notEot)) })).rc).toBe(1);
+    expect((await gone("f.eot", Buffer.concat([Buffer.alloc(34, 0), Buffer.from("LP"), Buffer.alloc(1000, 0)]))).rc).toBe(0);
+    expect((await gone("f.eot", Buffer.concat([Buffer.alloc(34, 0), Buffer.from("XX"), Buffer.alloc(1000, 0)]))).rc).toBe(1);
   });
   test("a new executable script is read as surface wherever it is", async () => {
     const v = await review({ after: release((t) => { put(t, "tools/run", "#!/bin/sh\necho hi\n"); chmodSync(join(t, "tools/run"), 0o755); }) });

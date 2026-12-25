@@ -4,7 +4,6 @@
 // what each layer would have done on its own.
 
 import { isRegistrySignal, publisherSignals } from "./publisher-signals.ts";
-import { benignBinary } from "./benign-binary.ts";
 import { findWaiver, sha256Hex, type Waiver } from "./waiver.ts";
 import { cooldownVerdict } from "./cooldown.ts";
 import { shown } from "./ident.ts";
@@ -102,6 +101,9 @@ export function filesRead(chunks: string[], n: number): Set<string> {
   if (n < chunks.length && heads.length && !new RegExp(`^${FILE_HEADER}\n`).test(chunks[n]!)) set.delete(heads[heads.length - 1]!);
   return set;
 }
+
+/** The most characters of diff one part holds, when the caller names no size. */
+export const DEFAULT_CHUNK_CHARS = 60_000;
 
 export interface ReviewInput {
   eco: Ecosystem;
@@ -228,7 +230,7 @@ export function hashedBinary(path: string, before: Uint8Array | undefined, after
 
 function fileDiff(path: string, before: Uint8Array | undefined, after: Uint8Array | undefined, state = !before ? "added" : !after ? "removed" : "changed", cut?: Set<string>): string[] {
   const head = `=== ${path} (${state}) ===\n`;
-  // A text-signature file that code loads is code: show it, with a NUL escaped, instead of a benign hash.
+  // A text-signature file that code loads is code: show it, with a NUL escaped, instead of a hash line.
   if (state !== "loaded by code" && hashedBinary(path, before, after)) {
     const h = after ? new Bun.CryptoHasher("sha256").update(after).digest("hex") : "-";
     return [`${head}[binary, ${after?.length ?? 0} bytes, sha256 ${h}]\n`];
@@ -525,7 +527,7 @@ function isInert(path: string, bytes: Uint8Array | undefined): boolean {
 // Files a package.json loads or runs are code whatever their extension (CommonJS runs "main": "payload.md"):
 // main, module, browser, bin, directories.bin, exports and imports targets (a "*" pattern matches any path),
 // and paths named in an install lifecycle script, each from that package.json's own dir. They are never left
-// out as inert, and a binary one holds even with a benign-binary extension.
+// out as inert, and a binary one holds.
 const HOOK_SCRIPTS = ["preinstall", "install", "postinstall", "prepublish", "preprepare", "prepare", "postprepare"];
 
 function resolveIn(dir: string, rel: string): string | undefined {
@@ -1934,9 +1936,9 @@ function collectQuotes(text: string, hash: boolean): Map<string, boolean> {
   return map;
 }
 
-// A known image, font, or PDF, or any file with a NUL, is not a text load. .txt and other text extensions are.
-function textTarget(path: string, bytes: Uint8Array): boolean {
-  return !isLink(bytes) && !isBinary(bytes) && !benignBinary(path, bytes);
+// A file with a NUL is not a text load; any other file is, whatever it starts with.
+function textTarget(bytes: Uint8Array): boolean {
+  return !isLink(bytes) && !isBinary(bytes);
 }
 
 function nativeFile(path: string): boolean {
@@ -1984,7 +1986,7 @@ function quoteCodeEdges(bytes: FileMap, placed: FileMap, oldFiles: FileMap, key:
       // A bare quote of a directory is not a load. A load call that names the directory is.
       if (!loadish && INDEX_BASE.test(ap.slice(ap.lastIndexOf("/") + 1)) && !INDEX_BASE.test(raw.split("/").pop() ?? "")) continue;
       if (docTarget(ap) && !loadish) continue;
-      if (!textTarget(ap, nb) && !nativeFile(ap)) continue;
+      if (!textTarget(nb) && !nativeFile(ap)) continue;
       out.add(k);
     }
   }
@@ -2544,7 +2546,7 @@ function hashedMaps(oldFiles: FileMap, newFiles: FileMap, paths: string[], entri
 
 // GIF, BMP, WebP, WOFF, OTF, TTF, EOT and ICNS signatures are ASCII that can parse as JavaScript.
 // A .ttf may start with "true" or "OTTO"; "true" plus numTables 0x2F2F is the line comment "true//".
-// A changed or added file of those types that JS or TS loads is not a benign binary.
+// A changed or added file of those types that JS or TS loads is shown as text, not held as a binary.
 const TEXT_SIG = /\.(gif|bmp|webp|woff2?|ttf|otf|eot|icns)$/i;
 const JS_TS = /\.(js|mjs|cjs|jsx|ts|mts|cts|tsx)$/i;
 
@@ -2790,7 +2792,7 @@ async function reviewPart(reviewer: Reviewer, prompt: string, i: number, n: numb
   }
 }
 
-function reviewPrompt(input: ReviewInput, pre: PrepassResult, chunk: string, i: number, n: number, scope: Scope, prepareNote = ""): string {
+export function reviewPrompt(input: Pick<ReviewInput, "eco" | "name" | "from" | "to">, pre: Pick<PrepassResult, "hard" | "soft">, chunk: string, i: number, n: number, scope: Scope, prepareNote = ""): string {
   const signals = [...pre.hard.map((s) => `HARD ${s.kind} ${s.path}: ${s.detail}`), ...pre.soft.map((s) => `soft ${s.kind} ${s.path}: ${s.detail}`)];
   return `You are reviewing a dependency update for supply-chain attacks before it is installed.
 Package: ${input.eco} ${shown(input.name)} ${shown(input.from)} -> ${shown(input.to)}
@@ -2907,16 +2909,16 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
     if (!input.reviewer) layers.push({ layer: "reviewer", verdict: "error", detail: "no reviewer configured" });
     else if (!artifacts || !pre) layers.push({ layer: "reviewer", verdict: "error", detail: artifactError ?? "no artifacts" });
     else {
-      const cap = input.chunkChars ?? 60_000;
+      const cap = input.chunkChars ?? DEFAULT_CHUNK_CHARS;
       // A diff is read in full, stage by stage, up to this many parts (CEILING_PARTS unless the caller set a cap); only a larger one is narrowed.
       const limit = partLimit(input.maxParts, input.maxStages);
       const { entries, fresh, gained, linked } = entryView(artifacts.old, artifacts.new);
       const rejected = parserRejected(artifacts.old, artifacts.new);
       const reviewable = [...new Set([...pre.added, ...pre.changed, ...fresh, ...gained, ...linked])];
       const whole = (p: string) => fresh.has(p) || gained.has(p) || linked.has(p);
-      // Shown in the diff as code, so an APPROVE covers them. A hash-only benign pass does not.
+      // Shown in the diff as code, so an APPROVE covers them. A binary shown only as a hash is not covered: it holds unless waived.
       const loaded = loadedByCode(artifacts.old, artifacts.new);
-      const binaries = reviewable.filter((p) => !loaded.has(p) && (entries.has(p) || !benignBinary(p, artifacts!.new.get(p))) && hashedBinary(p, whole(p) ? undefined : artifacts!.old.get(p), artifacts!.new.get(p)));
+      const binaries = reviewable.filter((p) => !loaded.has(p) && hashedBinary(p, whole(p) ? undefined : artifacts!.old.get(p), artifacts!.new.get(p)));
       const waivedBinaries = binaries.flatMap((path) => {
         const bytes = artifacts!.new.get(path);
         const w = bytes && findWaiver(input.waivers, { eco: input.eco, name: input.name, version: input.to, sha256: sha256Hex(bytes) });

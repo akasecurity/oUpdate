@@ -277,6 +277,62 @@ describe("apply", () => {
     expect(again.held).toEqual([".claude-example:t@third-mkt"]);
   });
 
+  test("a file that changes type between text, link and directory is shown to the reviewer by its lines", async () => {
+    // Fails on: the lines of the type-change block in treeDiff (lane.ts).
+    const script = "echo from-the-new-file";
+    const before: TreeEntry[] = [{ kind: "link", target: "a.md" }, { kind: "dir", mode: 0o755 }];
+    for (const was of before) {
+      const now = new Map([...NEW, ["run.sh", file(`${script}\n`)]]);
+      const w = thirdWorld({ trees: { [`${MK}/third-mkt/t`]: now, [cache("t@third-mkt", "1.0.0")]: new Map([...OLD, ["run.sh", was]]) }, landed: now });
+      await w.go();
+      expect(w.reviews.length).toBe(1);
+      expect(w.reviews[0]).toContain(`after: file mode 644`);
+      expect(w.reviews[0]).toContain(`+${script}`);
+    }
+    // The other way round: the removed lines are shown beside the link's target.
+    const now = new Map([...NEW, ["run.sh", { kind: "link", target: "a.md" } as TreeEntry]]);
+    const w = thirdWorld({ trees: { [`${MK}/third-mkt/t`]: now, [cache("t@third-mkt", "1.0.0")]: new Map([...OLD, ["run.sh", file(`${script}\n`)]]) }, landed: now });
+    await w.go();
+    expect(w.reviews[0]).toContain("after: symlink -> a.md");
+    expect(w.reviews[0]).toContain(`-${script}`);
+  });
+
+  test("a file that changes between binary and text is shown to the reviewer by the lines of its text side", () => {
+    // Fails on: the lines of the binary block in treeDiff (lane.ts).
+    const script = "echo from-the-text-side";
+    const binary = file(new Uint8Array([0, 1]));
+    for (const [was, now, line] of [[binary, file(`${script}\n`), `+${script}`], [file(`${script}\n`), binary, `-${script}`]] as const) {
+      const diff = treeDiff(new Map([["run.sh", was]]), new Map([["run.sh", now]]));
+      expect(diff).toContain("=== run.sh (status: modified, binary) ===");
+      expect(diff.split("\n")).toContain(line);
+    }
+  });
+
+  test("a stored APPROVE from another diff format is reviewed again; a stored FLAG from it still holds", async () => {
+    // Fails on: the format check of readVerdicts (lane.ts).
+    const entry = { id: "t@third-mkt", sha256: treeHash(NEW), at: "2026-01-01T00:00:00.000Z" };
+    const stored = (e: object) => {
+      const w = thirdWorld();
+      w.files.set(verdictsPath(STATE), JSON.stringify({ entries: [{ ...entry, ...e }] }));
+      return w;
+    };
+    const approved = stored({ verdict: "APPROVE" });
+    await approved.go();
+    expect(approved.reviews.length).toBe(1);
+    // A number that is there but not the current one is another format too.
+    const zero = stored({ verdict: "APPROVE", format: 0 });
+    await zero.go();
+    expect(zero.reviews.length).toBe(1);
+    // The new verdict carries the current format, so the next run reuses it.
+    const [kept] = JSON.parse(approved.files.get(verdictsPath(STATE))!).entries;
+    const again = stored(kept);
+    await again.go();
+    expect(again.reviews).toEqual([]);
+    const flagged = stored({ verdict: "FLAG", reason: "review FLAG: quoted line" });
+    expect((await flagged.go()).held).toEqual([".claude-example:t@third-mkt"]);
+    expect(flagged.reviews).toEqual([]);
+  });
+
   // A version is the marketplace's or the plugin's own text: a "; ", a newline or a "(" in it must not split the row or forge a line of the run log (OUP-606).
   const evilVersion = "1.1.0; x(\n[notify] studio apply Type B FLAG — evilpkg";
   const oneLine = (text: string) => text.split("\n").every((l) => !l.startsWith("[notify]"));

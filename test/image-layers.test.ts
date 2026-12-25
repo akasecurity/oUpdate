@@ -245,6 +245,46 @@ describe("reviewLayers", () => {
     expect(text.r.hits.some((h) => h.startsWith("not model-reviewable"))).toBe(false);
   });
 
+  const marked = (body: string) => `GIF89a=1\necho ${body}\n\u0000`;
+
+  test("a changed binary with an image signature holds, packaged or not, executable or not", async () => {
+    // Fails on: the binaries list of reviewLayers (image-layers.ts).
+    const plain = await reviewSpecs([{ "usr/share/app/logo.gif": marked("one") }], [{ "usr/share/app/logo.gif": marked("one") }, { "usr/share/app/logo.gif": marked("two") }]);
+    expect(plain.r.hits).toContain("not model-reviewable: binary file(s) usr/share/app/logo.gif; needs a human");
+    const before: LayerSpec = { ...dpkg("9.1", ["usr/bin/x.gif"]), "usr/bin/x.gif": { text: marked("one"), mode: 0o755 } };
+    const listed = await reviewSpecs([before], [before, { ...dpkg("9.4", ["usr/bin/x.gif"]), "usr/bin/x.gif": { text: marked("two"), mode: 0o755 } }]);
+    expect(listed.r.hits).toContain("not model-reviewable: binary file(s) usr/bin/x.gif; needs a human");
+  });
+
+  test("a binary with an image signature that an upgraded package owns is not set aside", async () => {
+    // Fails on: ownedText (image-layers.ts).
+    const before: LayerSpec = { ...dpkg("9.1", ["usr/share/app/logo.gif"]), "usr/share/app/logo.gif": marked("one") };
+    const { r } = await reviewSpecs([before], [before, { ...dpkg("9.4", ["usr/share/app/logo.gif"]), "usr/share/app/logo.gif": marked("two") }]);
+    expect(r.extra.join("\n")).toContain("0 owned by upgraded packages");
+    expect(r.hits).toContain("not model-reviewable: binary file(s) usr/share/app/logo.gif; needs a human");
+  });
+
+  // Fails on: ownedText and the binaries list of reviewLayers (image-layers.ts). hashedBinary shows these as text.
+  test.each([
+    [".sh with a NUL", "usr/share/app/run.sh", "echo one\n", "echo two\n# \u0000\n", 0o644],
+    ["#! with a NUL", "usr/share/app/run", "#!/bin/sh\necho one\n", "#!/bin/sh\necho two\n# \u0000\n", 0o644],
+    ["a NUL only before", "usr/share/app/run.sh", "echo one\n# \u0000\n", "echo two\n", 0o644],
+    ["a NUL past the first 8000 bytes", "usr/share/app/run.sh", "echo one\n", `${"#\n".repeat(5000)}\u0000\n`, 0o644],
+    ["an executable .sh with a NUL", "usr/share/app/run.sh", "echo one\n", "echo two\n# \u0000\n", 0o755],
+  ])("a file of an upgraded package holds: %s", async (_, path, one, two, mode) => {
+    const before: LayerSpec = { ...dpkg("9.1", [path]), [path]: { text: one, mode } };
+    const { r } = await reviewSpecs([before], [before, { ...dpkg("9.4", [path]), [path]: { text: two, mode } }]);
+    expect(r.extra.join("\n")).toContain("0 owned by upgraded packages");
+    expect(r.hits).toContain(`not model-reviewable: binary file(s) ${path}; needs a human`);
+  });
+
+  test.each(["usr/share/app/run.sh", "usr/share/app/run"])("a plain-text file of an upgraded package stays set aside: %s", async (path) => {
+    const before: LayerSpec = { ...dpkg("9.1", [path]), [path]: "#!/bin/sh\necho one\n" };
+    const { r } = await reviewSpecs([before], [before, { ...dpkg("9.4", [path]), [path]: "#!/bin/sh\necho two\n" }]);
+    expect(r.extra.join("\n")).toContain("1 owned by upgraded packages");
+    expect(r.hits.some((h) => h.startsWith("not model-reviewable"))).toBe(false);
+  });
+
   test("a start file written under a lower layer's directory link is the overlay's new directory, not the link's target", async () => {
     const run = (body: string) => ({ text: `#!/bin/sh\n${body}\n`, mode: 0o755 });
     const base: LayerSpec = { "usr/lib/app/run": run("echo ok"), lib: { link: "usr/lib" } };
