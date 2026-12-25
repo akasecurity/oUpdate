@@ -192,13 +192,62 @@ export interface GkPrior {
   team: string;
 }
 
+/**
+ * Commands linked past the Caskroom (a copy run from elsewhere): <prefix>/bin links named after a file of the version dir whose target is outside the Caskroom.
+ */
+function gkOutside(env: GkEnv, ver: string): { installed: string; copy: string }[] | undefined {
+  const bin = join(env.prefix, "bin");
+  const out: { installed: string; copy: string }[] = [];
+  for (const dir of [ver, join(ver, "bin")]) {
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const n of names) {
+      if (!isLink(join(bin, n))) continue;
+      try {
+        const target = realpathSync(join(bin, n));
+        // A command that leads back into the Caskroom by another way has no copy to speak for it: the whole answer is unknown.
+        if (target.startsWith(`${realpathSync(env.caskroom)}/`)) return undefined;
+        out.push({ installed: join(dir, n), copy: target });
+      } catch {
+        return undefined; // a command link that cannot be followed
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * With no link into the version dir, a copy outside the Caskroom stands for the installed version, but only when the installed program of that name and every such copy is not waiting for approval,
+ * verifies, is notarized, and is signed by the team already pinned for this cask. No pin: unknown.
+ */
+async function gkOutsidePrior(env: GkEnv, cask: string, ver: string): Promise<GkPrior> {
+  const unknown: GkPrior = { prior: "unknown", team: "" };
+  const pin = (await readTsv(join(env.stateDir, "gatekeeper-teams.tsv")))?.filter((r) => r[0] === cask).at(-1)?.[1];
+  const copies = gkOutside(env, ver);
+  if (!pin || !copies?.length) return unknown;
+  const cleared = async (file: string) => ["approved", "none"].includes(await gkState(env, file));
+  for (const { installed, copy: f } of copies) {
+    // The installed program the copy stands for must not itself be waiting for approval (nor unreadable).
+    if (!isFile(installed) || !(await cleared(installed)) || !(await cleared(f))) return unknown;
+    if ((await env.exec(["codesign", "--verify", "--strict", f])).rc !== 0) return unknown;
+    if ((await env.team(f)) !== pin || !(await env.notarized(f, pin))) return unknown;
+  }
+  return { prior: "ok", team: pin };
+}
+
 /** Before an upgrade: were the installed version's linked binaries approved, and by which single team? */
 export async function gkSnapshot(env: GkEnv, cask: string): Promise<GkPrior> {
   const ver = verDir(env, cask);
   if (!ver) return { prior: "unknown", team: "" };
+  const linked = gkLinked(env, ver);
+  if (!linked.length) return gkOutsidePrior(env, cask, ver);
   let prior: GkPrior["prior"] = "ok";
   const teams = new Set<string>();
-  for (const f of gkLinked(env, ver)) {
+  for (const f of linked) {
     const state = await gkState(env, f);
     if (state === "unreadable") return { prior: "unknown", team: "" };
     if (state === "pending") prior = "pending";
@@ -383,6 +432,13 @@ export async function gkCheck(env: GkEnv, cask: string, o: GkOptions): Promise<{
 const isDirectory = (p: string) => {
   try {
     return statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+};
+const isFile = (p: string) => {
+  try {
+    return statSync(p).isFile();
   } catch {
     return false;
   }
