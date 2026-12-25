@@ -187,6 +187,16 @@ describe("the turn in the canary order", () => {
 });
 
 describe("the verify and its record", () => {
+  // A status that names the version but did not finish, or was cut short, has not said which version runs.
+  for (const [name, status] of [["exited non-zero", { rc: 1 }], ["was cut short", { rc: 0, cut: true }]] as const) {
+    test(`before a custom verifier, a status that ${name} is no version: could not run, and the verifier is not asked (OUP-788)`, async () => {
+      const ran: string[] = [];
+      const run: Run = async (argv) => (ran.push(argv[0]!), argv[0] === "/x/custom" ? { rc: 0, out: "" } : { ...status, out: JSON.stringify({ Version: "1.80.2" }) });
+      const code = await verify({ host: "host-a", state: "/state.test", peers: [], custom: ["/x/custom"] }, { run, version: "1.80.2", now: () => new Date(0), record: "pass", log: () => {}, sleep: async () => {}, write: async () => {}, remove: async () => {} });
+      expect(code).toBe(2);
+      expect(ran).not.toContain("/x/custom");
+    });
+  }
   const STATUS = (o: { BackendState?: string; Online?: boolean; Version?: string }) => JSON.stringify({ BackendState: o.BackendState ?? "Running", Version: o.Version ?? "1.80.2-t1a2b3c", Self: { Online: o.Online ?? true } });
   const harness = (answers: Record<string, { rc: number | undefined; out?: string }>, version: string | null = "1.80.2") => {
     const ran: string[] = [];
@@ -532,10 +542,13 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       expect(turnFor("host-b", ORDER, parseSweepList("host-a 1.80.2", "1.80.2"), true)).toEqual({ go: true });
     });
     test("a health check that fails writes no record at all (a failed one would stop every later host), and the run says so", async () => {
-      const r = await run({ ...current, daemon: "old" });
+      // The daemon answers the version in use before the check and another one when the check asks.
+      let asked = 0;
+      const r = await run({ ...current, rootAnswer: (l) => (l === "tailscale status --json" && ++asked > 1 ? { rc: 0, out: JSON.stringify({ Version: "1.70.0" }), err: "" } : undefined) });
       expect(r.calls).toContain("/opt/x/verify");
       expect(r.files.has(REC)).toBe(false);
       expect(r.text).toContain("1.80.2 is in use but its health check did not pass");
+      expect(r.summary.join("\n")).toContain("1.80.2 is in use but its health check did not pass");
     });
     // A file that is there and cannot be read, as the real fs gives it: readFile says undefined, readState throws.
     for (const [name, path] of [["hold", "/state.test/release-checks/holds/tailscale.json"], ["record of the version", REC]] as const) {
@@ -546,6 +559,37 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         expect(r.text).toContain("1.80.2 is in use and cannot be recorded");
       });
     }
+    // What answers `tailscale status` may not be the daemon brew runs (the vendor app, one started by hand): the upgrade path's pre-check decides first.
+    for (const [name, o, why] of [
+      ["no daemon plist", { daemon: "none" }, "no tailscale daemon plist found"],
+      ["a daemon job that is not running", { daemon: "stopped" }, "is not running"],
+      ["a daemon on another version", { daemon: "old" }, "the daemon runs 1.70.0-tabc, not the 1.80.2 in use"],
+    ] as const) {
+      test(`${name} records nothing, whatever answers the status, and the run says so`, async () => {
+        const r = await run({ ...current, ...o });
+        expect(r.calls).not.toContain("/opt/x/verify");
+        expect(r.files.has(REC)).toBe(false);
+        expect(r.summary.join("\n")).toContain("1.80.2 is in use and cannot be recorded");
+        expect(r.text).toContain(why);
+      });
+    }
+    for (const [name, path, body] of [
+      ["hold that does not parse", "/state.test/release-checks/holds/tailscale.json", "not json"],
+      ["record that does not parse", REC, "x"],
+      ["record that is empty", REC, ""],
+      ["record that names another host", REC, JSON.stringify({ host: "host-g", version: "1.80.2", status: "verified", at: "x" })],
+    ] as const) {
+      test(`a ${name} stops the record, and the run says so`, async () => {
+        const r = await run({ ...current, files: { [path]: body } });
+        expect(r.calls).not.toContain("/opt/x/verify");
+        expect(r.files.get(path)).toBe(body);
+        expect(r.summary.join("\n")).toContain("1.80.2 is in use and cannot be recorded");
+      });
+    }
+    test("this host's own record, verified, is nothing to say", async () => {
+      const r = await run({ ...current, files: { [REC]: JSON.stringify({ host: "host-a", version: "1.80.2", status: "verified", at: "x" }) } });
+      expect(r.text).not.toContain("cannot be recorded");
+    });
     // The daemon cannot show brew's revision: one still on 1.80.2 answers like a daemon on 1.80.2_1.
     test("a revision (_N) in use is never recorded from here, and the run says so", async () => {
       const r = await run({ ...current, start: "1.80.2_1", candidate: "1.80.2_1" });
@@ -623,6 +667,14 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         })(l);
     };
     const rc = { label: LBL, program: PROG, result: RESULT };
+    for (const [name, down, records] of [["running its copy", false, true], ["not running", true, false]] as const) {
+      test(`a host already on the offered version with its root-copy job ${name} is${records ? "" : " not"} recorded (OUP-788)`, async () => {
+        const up = { rc: 0, out: JSON.stringify({ BackendState: "Running", Version: "1.80.2-tabc", Self: { Online: true } }), err: "" };
+        const answer = root("1.80.2-tabc", (l) => (down && l === `launchctl print system/${LBL}` ? { rc: 113, out: "", err: "not found" } : l === "tailscale status --json" ? up : undefined));
+        const r = await run({ host: "host-a", dry: false, daemon: "none", start: "1.80.2", formulas: "", files, rootCopy: rc, rootAnswer: answer });
+        expect(r.files.has(recordPath("/state.test", "1.80.2"))).toBe(records);
+      });
+    }
     const line = (o: string, at: string, v: string, text = "") => `${o} ${at} label=${LBL} version=${v} bottle=b sha256=abc${text ? ` ${text}` : ""}\n`;
     const restarts = (r: { brew: string[] }) => r.brew.filter((c) => /kickstart|bootout|bootstrap|launchctl (stop|start|unload|load)|\/x\/helper|sudo/.test(c));
     test("a dry run installs nothing and says it would upgrade", async () => {

@@ -4,15 +4,25 @@
 import { type Exec } from "./exec.ts";
 import { basename, dirname, join } from "node:path";
 import { kegHolders, lsofMaps, type Holder, type KegEnv } from "./kegs.ts";
-import { helperOption, matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, shownArgv, shownLabel, writeQueue, type OwnerWaiterEnv, type QueuedOwner } from "./owner-waiter.ts";
+import { helperOption, matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, printedRunning, shownArgv, shownLabel, writeQueue, type OwnerWaiterEnv, type QueuedOwner } from "./owner-waiter.ts";
 import { ownerPendingOf, rollback, adoptInstalled, asUser, HOOK_VARS, brewView, installedAbove, kegDirFor, failOptLink, failUnauthorized, invalidateRecord, pendingText, resume, findCheck, holdFailed, holdPath, loadPending, pendingPath, readHold, runHook, savePending, type PendingCheck } from "./release-checks.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { TAILSCALE_LABELS, plistTarget, tailscaleLabelsOr } from "./restart-gate.ts";
 import { baseVersion, busyCheck, recordPath, recordText, sameVersion } from "./tailscale-sweep.ts";
-import { byHandAdvice, waitingLine, leavesQueuedTailscaleAlone, openCheckText, queuedLeftAloneText, readDaemon, requestWords, restoredAnswer, rootCopyMarkOf, rootRequestOf, rootRequestStep, rootStepForNew, rootStepForRestored, supersededNow, type RootCopyEnv } from "./tailscale-root-copy.ts";
+import { byHandAdvice, waitingLine, leavesQueuedTailscaleAlone, openCheckText, queuedLeftAloneText, readDaemon, requestWords, restoredAnswer, rootCopyMarkOf, rootCopyNotReady, rootRequestOf, rootRequestStep, rootStepForNew, rootStepForRestored, supersededNow, type RootCopyEnv } from "./tailscale-root-copy.ts";
 import { TAILSCALE } from "./tailscale-verify.ts";
 import { seedWithheld } from "./helper-seeds.ts";
 import { type RunCtx, last, helperStartTime, liveRestartPid, named, noteHelper, ownerArgvKey, ownerArgvs, waiterHolders } from "./run-ctx.ts";
+
+/** Whether a sweep record's text is this host's own answer on the version, verified or failed. */
+function ownRecord(text: string, host: string, version: string): boolean {
+  try {
+    const r = JSON.parse(text) as { host?: unknown; version?: unknown; status?: unknown } | null;
+    return r?.host === host && r.version === version && (r.status === "verified" || r.status === "failed");
+  } catch {
+    return false;
+  }
+}
 
 /** How long a release check waits for the owner waiter's lock before its check waits for a later run. */
 const LOCK_WAIT_MS = 10 * 60_000;
@@ -24,9 +34,38 @@ const AFTER_WITHHELD_RUNS = 3;
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/** Why the tailscale daemon of this host is not ready for an upgrade (no plist, not running, or running a version other than the one in use), or "" when it is. */
+export async function daemonNotReady(rt: RunCtx, current: string | undefined): Promise<string> {
+  const { x, fs } = rt;
+  const labels = TAILSCALE_LABELS;
+  // The same labels and places the owner restart requires: every plist that exists, one target each (the system daemon before the user agent). One that is not running
+  // would fail the restart after the install, and a fleet `failed` with it.
+  const targets: string[] = [];
+  for (const label of labels) {
+    const target = await plistTarget(fs, label);
+    if (target) targets.push(target);
+  }
+  if (!targets.length) return `no tailscale daemon plist found (${labels.join(", ")})`;
+  for (const target of targets) {
+    const printed = await x(["launchctl", "print", target], { soft: true });
+    if (printed.rc !== 0 || !printedRunning(printed.out)) return `${target} is not running`;
+  }
+  const st = await x([TAILSCALE, "status", "--json"], { soft: true });
+  if (st.rc !== 0) return `tailscale status exited ${st.rc}, the daemon's version could not be read`;
+  let daemon: unknown;
+  try {
+    daemon = (JSON.parse(st.out) as { Version?: unknown } | null)?.Version;
+  } catch {
+    daemon = undefined;
+  }
+  if (typeof daemon !== "string" || !current) return `the running daemon's version could not be read`;
+  if (!sameVersion(daemon, current)) return `the daemon runs ${daemon}, not the ${current} in use`;
+  return "";
+}
+
 /**
  * A host that already runs the version brew offers (installed by hand, or before it joined the order) upgrades nothing, so no release check ever writes its sweep record and every
- * host after it would wait. Its verify is run on the version in use instead: a pass writes the verified record; anything else writes nothing (there is no upgrade to roll back, and
+ * host after it would wait. When its daemon is ready by the upgrade's own pre-check, its verify is run on the version in use instead: a pass writes the verified record; anything else writes nothing (there is no upgrade to roll back, and
  * a failed record would stop the hosts after it), and the next run asks again. A record already there for the version, an open check (readable or not) or a hold on the version (a release
  * left in place after a failed rollback) is left to stand: nothing is checked. A run that upgraded needs no rule of its own: it leaves the check open, the record written or the hold.
  */
@@ -50,16 +89,30 @@ export async function recordVersionInUse(rt: RunCtx) {
     b.rcNotes.push(`tailscale ${why.replaceAll(";", ",")}`);
     return;
   }
-  if (recorded !== undefined) return;
-  // A hold that does not parse may name this version too.
-  if (hold !== undefined && ((await readHold(rcEnv, "tailscale"))?.version ?? version) === version) return;
-  // Brew's revision is not in the version the daemon reports, so no check here can tell the two builds apart (nothing restarted the daemon).
-  if (/_\d+$/.test(version)) {
-    const why = `${version} is in use and cannot be recorded: the daemon cannot show a brew revision, the hosts after this one wait`;
-    log.push(`  tailscale sweep: ${why}`);
-    b.rcNotes.push(`tailscale ${why}`);
+  const stuck = (why: string) => {
+    const text = `${version} is in use and cannot be recorded: ${why}, the hosts after this one wait`;
+    log.push(`  tailscale sweep: ${text}`);
+    b.rcNotes.push(`tailscale ${text.replaceAll(";", ",")}`);
+  };
+  if (recorded !== undefined) {
+    // This host's own record says what it says. Anything else at its path gives the hosts after it nothing to go on.
+    if (!ownRecord(recorded, cfg.host, version)) stuck(`the file at ${recordPath(cfg.stateDir, version)} is not this host's record of it`);
     return;
   }
+  if (hold !== undefined) {
+    const held = (await readHold(rcEnv, "tailscale"))?.version;
+    if (held === version) return;
+    // A hold that does not parse may name this version too.
+    if (held === undefined) return stuck(`${holdPath(cfg.stateDir, "tailscale")} does not parse`);
+  }
+  // Brew's revision is not in the version the daemon reports, so no check here can tell the two builds apart (nothing restarted the daemon).
+  if (/_\d+$/.test(version)) return stuck("the daemon cannot show a brew revision");
+  // `tailscale status` may be answered by a daemon other than the one brew's keg runs (the vendor app, one started by hand): the upgrade path's pre-check decides first.
+  const rootCopy = cfg.tailscaleRootCopy;
+  const notReady = rootCopy
+    ? await rootCopyNotReady({ ask: (argv) => x(argv, { soft: true }), exists: rt.fs.exists, readFile: rt.fs.readFile, home: rt.fs.home, uid: rt.fs.uid, tailscale: TAILSCALE }, rootCopy, version)
+    : await daemonNotReady(rt, version);
+  if (notReady) return stuck(notReady);
   if (dryRun) {
     log.push(`  dry-run: tailscale sweep: ${version} is in use with no record — would run its health check and record a pass`);
     return;
