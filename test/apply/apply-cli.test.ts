@@ -765,14 +765,15 @@ describe("realExec: process groups (slice 7 re-review)", () => {
       expect(took).toBeGreaterThanOrEqual(280);
       expect(took).toBeLessThan(1000);
       expect(looks).toBeGreaterThan(2);
-      // The default bound is a few seconds, not more.
-      expect(KILL_WAIT_MS).toBeGreaterThan(0);
-      expect(KILL_WAIT_MS).toBeLessThanOrEqual(5000);
       await p;
     } finally {
       resetStopping();
     }
   }, 10_000);
+
+  test("the default bound is 3 s, as the stopLive doc says", () => {
+    expect(KILL_WAIT_MS).toBe(3000);
+  });
 
   test("a stop with no live command is not delayed by the wait", async () => {
     let looks = 0;
