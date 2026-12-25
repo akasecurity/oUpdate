@@ -31,7 +31,7 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
  * left in place after a failed rollback) is left to stand: nothing is checked. A run that upgraded needs no rule of its own: it leaves the check open, the record written or the hold.
  */
 export async function recordVersionInUse(rt: RunCtx) {
-  const { cfg, dryRun, log, b, x, rcEnv, rcPending, rcOpenLeft, rcBroken, sweepLock, stoppingNow, fs } = rt;
+  const { cfg, dryRun, log, b, x, rcEnv, rcPending, rcOpenLeft, rcBroken, sweepLock, stoppingNow } = rt;
   const rc = findCheck(cfg.releaseChecks, "tailscale");
   const at = cfg.tailscaleCanaryOrder.indexOf(cfg.host);
   if (!rc?.builtin || at < 0 || at === cfg.tailscaleCanaryOrder.length - 1) return;
@@ -39,9 +39,20 @@ export async function recordVersionInUse(rt: RunCtx) {
   const view = await brewView(rcEnv.exec, cfg.brew, rc.formula, kegDirFor(rcEnv));
   if (view?.optState !== "ok" || !view.opt || view.opt !== view.candidate) return;
   const version = view.opt;
-  if ((await fs.readFile(recordPath(cfg.stateDir, version))) !== undefined) return;
-  // A hold that cannot be read may name this version.
-  if ((await fs.readFile(holdPath(cfg.stateDir, "tailscale"))) !== undefined && ((await readHold(rcEnv, "tailscale"))?.version ?? version) === version) return;
+  // Read through rcEnv, the state reader: undefined only for a file that is not there. One that is there and cannot be read may be a failed record or a hold on this version.
+  let recorded: string | undefined, hold: string | undefined;
+  try {
+    recorded = await rcEnv.readFile(recordPath(cfg.stateDir, version));
+    hold = await rcEnv.readFile(holdPath(cfg.stateDir, "tailscale"));
+  } catch (e) {
+    const why = `${version} is in use and cannot be recorded: its sweep record or hold cannot be read (${errText(e)})`;
+    log.push(`  tailscale sweep: ${why}`);
+    b.rcNotes.push(`tailscale ${why.replaceAll(";", ",")}`);
+    return;
+  }
+  if (recorded !== undefined) return;
+  // A hold that does not parse may name this version too.
+  if (hold !== undefined && ((await readHold(rcEnv, "tailscale"))?.version ?? version) === version) return;
   if (dryRun) {
     log.push(`  dry-run: tailscale sweep: ${version} is in use with no record — would run its health check and record a pass`);
     return;

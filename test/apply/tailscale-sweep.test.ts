@@ -410,7 +410,7 @@ describe("the verify and its record", () => {
 describe("the apply run holds tailscale until it is this host's turn", () => {
   /** A stopped job whose nested block (an endpoint) says "state = running" deeper in: the job's own line is the one tab in (OUP-668). */
   const NESTED_STOPPED = "system/sh.brew.tailscale = {\n\tactive count = 0\n\tpath = /Library/LaunchDaemons/sh.brew.tailscale.plist\n\tstate = not running\n\tendpoints = {\n\t\t\"sh.brew.tailscale\" = {\n\t\t\tstate = running\n\t\t}\n\t}\n}\n";
-  async function run(o: { order?: string[]; stopping?: boolean; stopOn?: string; noOffer?: boolean; busyOut?: string; throwText?: string; reviewed?: string; host: string; read?: string[]; reader?: string; candidate?: string; candidates?: string[]; dry?: boolean; casks?: string; formulas?: string; lock?: boolean | "throws"; lockSeq?: boolean[]; stopAfterTake?: boolean; onTake?: (files: Map<string, string>) => void; onLine?: (line: string, files: Map<string, string>) => void; onRelease?: (files: Map<string, string>) => void; noCheck?: boolean; owners?: boolean; two?: boolean; ownersStray?: boolean; infoFails?: boolean; builtin?: boolean; files?: Record<string, string>; installedList?: string; installed?: string; moveAfterCellar?: string; upgradeRc?: number; risky?: string[]; deps?: Record<string, string>; daemon?: "none" | "stopped" | "old"; detached?: boolean; systemServices?: string; helperRc?: number; probeIdle?: boolean; busy?: number | "throw" | "timeout" | number[]; busyAfter?: string; request?: (n: number) => { rc: number; out?: string; err?: string; timedOut?: true; spawnFailed?: true } | "throw"; startUpgraded?: boolean; waiter?: boolean; noOpt?: boolean; optAfter?: "gone" | "unread"; optAfterUpgrade?: boolean; unreadOpt?: boolean; linkedDir?: boolean; start?: string; startUninstalled?: boolean; rackList?: string[]; startLinkedBack?: boolean; extraKegs?: string[]; plistAfterUpgrade?: string; currentAfterCellar?: string; failRead?: string[]; failRemove?: string[]; stoppedLabel?: string; statusRc?: number; failWrite?: string[]; lsof?: string[]; ps?: Record<string, { comm?: string; command?: string; ppid?: string }>; daemonAfterPid?: string; daemonAfterDead?: boolean; staleMatch?: string; rootCopy?: { label: string; program: string; result?: string }; rootAnswer?: (line: string, argv: string[]) => { rc: number; out: string; err: string } | undefined; printNested?: boolean; deferred?: NonNullable<Parameters<typeof testConfig>[0]>["deferred"] }) {
+  async function run(o: { order?: string[]; stopping?: boolean; stopOn?: string; noOffer?: boolean; busyOut?: string; throwText?: string; reviewed?: string; host: string; read?: string[]; reader?: string; candidate?: string; candidates?: string[]; dry?: boolean; casks?: string; formulas?: string; lock?: boolean | "throws"; lockSeq?: boolean[]; stopAfterTake?: boolean; onTake?: (files: Map<string, string>) => void; onLine?: (line: string, files: Map<string, string>) => void; onRelease?: (files: Map<string, string>) => void; noCheck?: boolean; owners?: boolean; two?: boolean; ownersStray?: boolean; infoFails?: boolean; builtin?: boolean; files?: Record<string, string>; installedList?: string; installed?: string; moveAfterCellar?: string; upgradeRc?: number; risky?: string[]; deps?: Record<string, string>; daemon?: "none" | "stopped" | "old"; detached?: boolean; systemServices?: string; helperRc?: number; probeIdle?: boolean; busy?: number | "throw" | "timeout" | number[]; busyAfter?: string; request?: (n: number) => { rc: number; out?: string; err?: string; timedOut?: true; spawnFailed?: true } | "throw"; startUpgraded?: boolean; waiter?: boolean; noOpt?: boolean; optAfter?: "gone" | "unread"; optAfterUpgrade?: boolean; unreadOpt?: boolean; linkedDir?: boolean; start?: string; startUninstalled?: boolean; rackList?: string[]; startLinkedBack?: boolean; extraKegs?: string[]; plistAfterUpgrade?: string; currentAfterCellar?: string; failRead?: string[]; failRemove?: string[]; stoppedLabel?: string; statusRc?: number; failWrite?: string[]; lsof?: string[]; ps?: Record<string, { comm?: string; command?: string; ppid?: string }>; daemonAfterPid?: string; daemonAfterDead?: boolean; staleMatch?: string; rootCopy?: { label: string; program: string; result?: string }; rootAnswer?: (line: string, argv: string[]) => { rc: number; out: string; err: string } | undefined; printNested?: boolean; installedTimeout?: boolean; deferred?: NonNullable<Parameters<typeof testConfig>[0]>["deferred"] }) {
     const h = fakeHost({ formulas: o.formulas ?? "tailscale", verbose: `tailscale (${o.start ?? "1.78.0"}) < ${o.reviewed ?? "1.80.2"}\ngood-a (1.0) < 1.1`, formulaTaps: { tailscale: "homebrew/core", "good-a": "homebrew/core" }, dirs: ["/brew/Cellar", `/brew/Cellar/tailscale/${o.start ?? "1.78.0"}`, ...(o.extraKegs ?? []).map((k) => `/brew/Cellar/tailscale/${k}`), ...(o.linkedDir ? ["/brew/var/homebrew/linked"] : [])], ...(o.daemon === "none" ? { ...(o.files ? { files: o.files } : {}) } : { files: { "/Library/LaunchDaemons/sh.brew.tailscale.plist": "", ...o.files } }), ...(o.upgradeRc ? { upgradeRc: { tailscale: o.upgradeRc } } : {}), ...(o.lsof ? { lsof: o.lsof, ps: o.ps } : {}), ...(o.failWrite ? { failWrite: o.failWrite } : {}), ...(o.failRemove ? { failRemove: o.failRemove } : {}), ...(o.failRead ? { failRead: o.failRead } : {}), ...(o.deps ? { deps: o.deps } : {}), ...(o.installedList ? { answers: { "brew list --formula --full-name": { rc: 0, out: o.installedList } } } : {}), ...(o.casks ? { casks: o.casks, caskTaps: { [o.casks]: "homebrew/cask" } } : {}) });
     const listDir = h.fs.listDir;
     h.fs.listDir = async (d) => o.rackList && d === "/brew/Cellar/tailscale" ? o.rackList : (d.startsWith("/state.test/release-checks") || d === "/state.test/tailscale-sweep" || d.startsWith("/state.test/owner") ? [...h.files.keys()].filter((k) => k.startsWith(`${d}/`)).map((k) => k.slice(d.length + 1)) : listDir(d));
@@ -486,6 +486,8 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       }
       if (argv[0] === "/opt/x/verify" && opt?.env?.GATE_PHASE === "installed") {
         calls.push(line);
+        // Stopped at its limit: an exit status of 0 beside the timeout is not a pass.
+        if (o.installedTimeout) return { rc: 0, out: "", err: "", timedOut: true };
         const rc = await verify({ host: o.host, state: "/state.test", peers: [] }, {
           run: async (a) => { const out = await exec0(a); return { rc: out.rc, out: out.out }; },
           version: opt?.env?.GATE_VERSION, now: () => new Date(0), record: "pass", log: () => {}, sleep: async () => {},
@@ -535,6 +537,21 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       expect(r.files.has(REC)).toBe(false);
       expect(r.text).toContain("1.80.2 is in use but its health check did not pass");
     });
+    // A file that is there and cannot be read, as the real fs gives it: readFile says undefined, readState throws.
+    for (const [name, path] of [["hold", "/state.test/release-checks/holds/tailscale.json"], ["record of the version", REC]] as const) {
+      test(`an unreadable ${name} file is never taken for none: nothing is checked or written, and the run says so`, async () => {
+        const r = await run({ ...current, files: { [path]: undefined as unknown as string } });
+        expect(r.calls).not.toContain("/opt/x/verify");
+        expect(r.files.get(path)).toBeUndefined();
+        expect(r.text).toContain("1.80.2 is in use and cannot be recorded");
+      });
+    }
+    test("a check stopped at its time limit is no pass, whatever its exit status", async () => {
+      const r = await run({ ...current, installedTimeout: true });
+      expect(r.files.has(REC)).toBe(false);
+      expect(r.text).toContain("did not pass (timeout)");
+      expect(r.text).not.toContain("recorded verified");
+    });
     test("a hold on another version does not stop the record", async () => {
       const r = await run({ ...current, files: { "/state.test/release-checks/holds/tailscale.json": JSON.stringify({ formula: "tailscale", version: "1.79.0", from: "1.78.0", at: "x" }) } });
       expect(r.files.has(REC)).toBe(true);
@@ -552,6 +569,7 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
       ["a host that is not in the order", { host: "host-h" }],
       ["a run without the sweep lock", { lock: false }],
       ["a stopping run", { stopping: true }],
+      ["a check that is not the built-in verify", { builtin: false }],
       // The check of an earlier run is still open (no daemon to restart, so it stays pending).
       ["a host with an open check", { daemon: "none", files: { "/state.test/release-checks/pending/tailscale.json": JSON.stringify({ formula: "tailscale", full: "tailscale", rack: "/brew/Cellar/tailscale", from: "1.78.0", to: "1.80.2", gated: "1.80.2", trusted: false, upgraded: true, upgradeStarted: true, beforeRan: false, at: "x" }) } }],
       // A check from before the root copy was set up: set aside untouched, so it is neither pending nor done.
