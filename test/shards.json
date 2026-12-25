@@ -64,6 +64,7 @@
   "test/install-closure-scan-budget.test.ts",
   "test/install-closure-scanner-gaps.test.ts",
   "test/install-closure-literal-reader.test.ts",
+  "test/install-check-held.test.ts",
   "test/install-closure-long-text.test.ts",
   "test/install-closure-search-limits.test.ts",
   "test/install-closure-strict.test.ts",
