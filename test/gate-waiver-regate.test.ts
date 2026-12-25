@@ -46,6 +46,7 @@ function forgeWith(state: StatusState, line: string, fileset: Record<string, str
     openPulls: async () => [pr],
     readFile: async (_r, sha, path) => fileset[`${sha}:${path}`],
     changedFiles: async () => ["bun.lock"],
+    mergeBase: async (_r, p) => p.baseSha,
     statusOf: async () => ({ state: status, creator: "gate" }),
     setStatus: async (_r, _s, s) => void (status = s.state),
     ownComment: async () => body,

@@ -102,6 +102,12 @@ export function githubForge(deps: GithubDeps): Forge {
       }
       return out;
     },
+    async mergeBase(repo, pr) {
+      // per_page bounds the commits listed; only merge_base_commit is read.
+      const r = await json<{ merge_base_commit?: { sha?: string } }>("GET", `/repos/${enc(repo)}/compare/${encodeURIComponent(pr.baseSha)}...${encodeURIComponent(pr.headSha)}?per_page=1`);
+      if (!r.merge_base_commit?.sha) throw new Error(`PR #${pr.number}: the forge names no merge base`);
+      return r.merge_base_commit.sha;
+    },
     async readFile(repo, sha, path) {
       // The raw media type returns the bytes themselves, up to 100 MB; the default JSON response carries base64
       // content only up to 1 MB, which a large package-lock.json passes.

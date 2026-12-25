@@ -223,3 +223,13 @@ describe("githubForge", () => {
     await expect(f.setStatus("o/r", "x", { state: "success", context: "c", description: "d" })).rejects.toThrow("forge POST /repos/o/r/statuses/x: 404");
   });
 });
+
+describe("githubForge mergeBase (OUP-787)", () => {
+  const pr = { number: 7, headRef: "renovate/x", headSha: "h1", baseSha: "b1", author: "renovate[bot]", headRepo: "o/r", baseRepo: "o/r" };
+  const make = (body: unknown, status = 200) => githubForge({ token: "t", fetch: fakeFetch({ "GET /repos/o/r/compare/b1...h1?per_page=1": () => Response.json(body, { status }) }, []) });
+  test("is the compare's merge_base_commit; an answer without one, or a failed one, throws", async () => {
+    expect(await make({ merge_base_commit: { sha: "m1" } }).mergeBase("o/r", pr)).toBe("m1");
+    await expect(make({}).mergeBase("o/r", pr)).rejects.toThrow(/no merge base/);
+    await expect(make({}, 500).mergeBase("o/r", pr)).rejects.toThrow(/500/);
+  });
+});

@@ -74,6 +74,11 @@ export function giteaForge(deps: GiteaDeps): Forge {
         if (batch.length < 50) return out;
       }
     },
+    async mergeBase(repo, pr) {
+      const p = await json<{ merge_base?: string }>("GET", `/repos/${enc(repo)}/pulls/${pr.number}`);
+      if (!p.merge_base) throw new Error(`PR #${pr.number}: the forge names no merge base`);
+      return p.merge_base;
+    },
     async readFile(repo, sha, path) {
       const r = await call("GET", `/repos/${enc(repo)}/raw/${path.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(sha)}`);
       if (r.status === 404) { await r.body?.cancel().catch(() => {}); return undefined; }

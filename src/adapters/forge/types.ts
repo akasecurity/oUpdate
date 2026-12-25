@@ -31,6 +31,8 @@ export interface Forge {
   /** Login of the user the token acts as. Throws when the forge cannot say. */
   self(): Promise<string>;
   openPulls(repo: string): Promise<Pull[]>;
+  /** The commit the PR's head forked from its base: what the PR changes is the head against this, not against the base's tip. Throws when the forge cannot say. */
+  mergeBase(repo: string, pr: Pull): Promise<string>;
   readFile(repo: string, sha: string, path: string): Promise<string | undefined>;
   /** Every path the PR changes, the old path of a rename too. Throws when the forge cannot list them all. */
   changedFiles(repo: string, pr: number): Promise<string[]>;

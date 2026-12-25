@@ -210,7 +210,7 @@ const SELF = "oupdate-gate";
 /** A status given as a bare state was posted by the gate's own token. */
 type MemStatus = StatusState | { state: StatusState; creator: string };
 
-function memForge(files: Record<string, string>, statuses: Record<string, MemStatus> = {}, changed?: Record<number, string[]>, extra: Pull[] = []): Forge & { log: string[]; comments: Record<number, string> } {
+function memForge(files: Record<string, string>, statuses: Record<string, MemStatus> = {}, changed?: Record<number, string[]>, extra: Pull[] = [], forkedAt: Record<string, string> = {}): Forge & { log: string[]; comments: Record<number, string> } {
   const log: string[] = [];
   const pr = (number: number, headRef: string, headSha: string): Pull => ({ number, headRef, headSha, baseSha: "b", author: "renovate[bot]", headRepo: "o/r", baseRepo: "o/r" });
   const pulls = [pr(1, "renovate/yaml", "h1"), pr(2, "feature/x", "h2"), pr(3, "renovate/done", "h3"), ...extra];
@@ -227,6 +227,7 @@ function memForge(files: Record<string, string>, statuses: Record<string, MemSta
     ownComment: async (_r, n) => comments[n],
     changedFiles: async (_r, n) => changed?.[n] ?? changedPaths(files, pulls.find((p) => p.number === n)!.headSha),
     openPulls: async () => pulls,
+    mergeBase: async (_r, p) => forkedAt[p.headSha] ?? p.baseSha,
     readFile: async (_r, sha, path) => files[`${sha}:${path}`],
     statusOf: async (_r, sha) => {
       const s = statuses[sha];
@@ -1190,5 +1191,40 @@ describe("the gate comment shows a layer detail with its invisible characters es
     const body = comment("h1", "package-lock.json", "failure", [r], []);
     expect(body).toContain("evil\\u{60}\\u{5d}(http://x)\\u{202e}");
     expect(body).not.toMatch(/[\u202e]/);
+  });
+});
+
+// The base branch moved on after the PR branched at `m`: what only the base changed is not the PR's change.
+describe("runGate compares a PR with its merge base (OUP-787)", () => {
+  const lock = (yaml: string, ms: string) => `{"lockfileVersion":1,"workspaces":{"":{"name":"app","dependencies":{"yaml":"${yaml}"}}},"packages":{"yaml":["yaml@${yaml}","",{},"${SRI("X")}"],"ms":["ms@${ms}","",{},"${SRI("X")}"],}}`;
+  const pkg = (yaml: string, more: Record<string, unknown> = {}) => JSON.stringify({ name: "app", dependencies: { yaml }, ...more });
+  const run = async (files: Record<string, string>) => {
+    const forge = memForge(files, { h3: "failure" }, { 1: ["bun.lock", "package.json"] }, [], { h1: "m" });
+    const seen: Change[] = [];
+    const [pr] = await runGate({ forge, repo: "o/r", review: async (c) => (seen.push(c), result(c, "land")) });
+    return { state: pr!.state, seen: seen.map((c) => `${c.name} ${c.from} -> ${c.to}`), log: forge.log };
+  };
+  const fork = { "m:bun.lock": lock("2.8.1", "2.1.2"), "h1:bun.lock": lock("2.8.3", "2.1.2"), "m:package.json": pkg("2.8.1"), "h1:package.json": pkg("2.8.3") };
+  test("a manifest field only the base changed does not fail the PR", async () => {
+    const r = await run({ ...fork, "b:bun.lock": lock("2.8.1", "2.1.2"), "b:package.json": pkg("2.8.1", { scripts: { build: "tsc" } }) });
+    expect(r.log.filter((l) => l.includes("cannot see"))).toEqual([]);
+    expect(r.state).toBe("success");
+  });
+  test("a package only the base moved is not a change of the PR", async () => {
+    const r = await run({ ...fork, "b:bun.lock": lock("2.8.1", "2.1.3"), "b:package.json": pkg("2.8.1") });
+    expect(r.seen).toEqual(["yaml 2.8.1 -> 2.8.3"]);
+  });
+  test("a manifest field the PR itself changed still fails, whatever the base has since", async () => {
+    const evil = { scripts: { postinstall: "node evil.js" } };
+    const r = await run({ ...fork, "h1:package.json": pkg("2.8.3", evil), "b:bun.lock": lock("2.8.1", "2.1.2"), "b:package.json": pkg("2.8.1", evil) });
+    expect(r.state).toBe("failure");
+  });
+  test("a merge base that cannot be read holds the PR, never a pass", async () => {
+    const forge = memForge(fork, {}, { 1: ["bun.lock"] });
+    forge.mergeBase = async () => { throw new Error("forge GET compare: 500"); };
+    const [pr] = await runGate({ forge, repo: "o/r", review: async (c) => result(c, "land") });
+    expect(pr!.state).toBe("pending");
+    expect(forge.log).toContain("status h1 pending gate error: forge GET compare: 500");
+    expect(forge.log.filter((l) => l.includes("success"))).toEqual([]);
   });
 });
