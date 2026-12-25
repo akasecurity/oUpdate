@@ -40,8 +40,8 @@ export interface VerifyDeps {
   run: Run;
   version: string | undefined;
   now: () => Date;
-  /** False for the check of a restored (rolled back) version: its answer is returned, no record is written or removed. */
-  record?: boolean;
+  /** False for the check of a restored (rolled back) version: its answer is returned, no record is written or removed. "pass" for the check of a version that was already in use: only a pass is written, nothing is removed. */
+  record?: boolean | "pass";
   write: (dir: string, path: string, text: string) => Promise<void>;
   remove: (path: string) => Promise<void>;
   sleep: (ms: number) => Promise<void>;
@@ -168,10 +168,10 @@ async function decide(a: VerifyArgs, d: VerifyDeps): Promise<0 | 1 | 2> {
   }
   if (code === 2) {
     // No verdict: a record left by an earlier try of this version must not stand for it.
-    if (d.record !== false) await d.remove(path).catch((e) => d.log(`record not removed: ${e instanceof Error ? e.message : String(e)}`));
+    if (d.record !== false && d.record !== "pass") await d.remove(path).catch((e) => d.log(`record not removed: ${e instanceof Error ? e.message : String(e)}`));
     return 2;
   }
-  if (d.record === false) return code;
+  if (d.record === false || (d.record === "pass" && code !== 0)) return code;
   const rec: SweepRecord = { host: a.host, version: d.version, status: code === 0 ? "verified" : "failed", at: d.now().toISOString() };
   try {
     await d.write(recordDir(a.state), path, recordText(rec));
@@ -305,7 +305,7 @@ if (import.meta.main) {
       await writeFile(tmp, text);
       await rename(tmp, path);
     },
-    record: process.env.GATE_PHASE !== "restored",
+    record: process.env.GATE_PHASE === "restored" ? false : process.env.GATE_PHASE === "installed" ? "pass" : true,
     remove: (path) => rm(path, { force: true }),
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     settleMs: fromEnv("TAILSCALE_VERIFY_SETTLE_MS", SETTLE_MS),

@@ -43,6 +43,8 @@ Across hosts the reader decides, and only the records decide: there is no `start
 
 The tailscale cask (the GUI app, `tailscale` or `tailscale-app`) is never upgraded by the apply run while `tailscale` is risky, on any host: update the app by hand.
 
+**A host already on the version.** A host whose keg is the version brew offers (installed by hand, or current before it joined the order) upgrades nothing, so no release check runs for it. When a host follows it in the order and it has no record and no open check for that version, the run runs the verify on it (`GATE_PHASE=installed`). A pass writes the `verified` record. Any other result writes nothing and removes nothing: nothing was upgraded, so there is nothing to roll back; the run's notes say so, the hosts after it wait, and the next run asks again.
+
 ## The upgrade, the verify and the rollback
 
 The upgrade is a release check (see `src/apply/release-checks.ts`): the previous keg is kept (install cleanup is off and the run's own cleanup skips tailscale, see above), `brew upgrade`, then the owner is restarted, then the verify runs with `GATE_VERSION=<installed version>`.

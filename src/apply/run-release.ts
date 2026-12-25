@@ -24,6 +24,35 @@ const AFTER_WITHHELD_RUNS = 3;
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/**
+ * A host that already runs the version brew offers (installed by hand, or before it joined the order) upgrades nothing, so no release check ever writes its sweep record and every
+ * host after it would wait. Its verify is run on the version in use instead: a pass writes the verified record; anything else writes nothing (there is no upgrade to roll back, and
+ * a failed record would stop the hosts after it), and the next run asks again. A record already there for the version, or an open check, is left to stand.
+ */
+export async function recordVersionInUse(rt: RunCtx) {
+  const { cfg, dryRun, log, b, x, rcEnv, rcPending, rcOpenLeft, rcThisRun, sweepLock, stoppingNow, fs } = rt;
+  const rc = findCheck(cfg.releaseChecks, "tailscale");
+  const at = cfg.tailscaleCanaryOrder.indexOf(cfg.host);
+  if (!rc?.builtin || at < 0 || at === cfg.tailscaleCanaryOrder.length - 1) return;
+  if ((!dryRun && sweepLock.held !== true) || rcPending.has("tailscale") || rcOpenLeft.has("tailscale") || rcThisRun.has("tailscale") || stoppingNow()) return;
+  const view = await brewView(rcEnv.exec, cfg.brew, rc.formula, kegDirFor(rcEnv));
+  if (view?.optState !== "ok" || !view.opt || view.opt !== view.candidate) return;
+  const version = view.opt;
+  if ((await fs.readFile(recordPath(cfg.stateDir, version))) !== undefined) return;
+  if (dryRun) {
+    log.push(`  dry-run: tailscale sweep: ${version} is in use with no record — would run its health check and record a pass`);
+    return;
+  }
+  const r = await x(asUser(rc, rc.command), { env: { GATE_VERSION: version, GATE_PHASE: "installed" }, timeoutMs: rc.timeoutSec * 1000, soft: true });
+  if (r.rc === 0 && !r.timedOut) {
+    log.push(`  tailscale sweep: ${version} was already in use and passed its health check — recorded verified`);
+    return;
+  }
+  const why = `${version} is in use but its health check did not pass (${r.timedOut ? "timeout" : `rc ${r.rc}`}); no sweep record, the hosts after this one wait`;
+  log.push(`  tailscale sweep: ${why}`);
+  b.rcNotes.push(`tailscale ${why.replaceAll(";", ",")}`);
+}
+
 export async function releaseChecksSection(rt: RunCtx) {
   const { opts, dryRun, now, host, stamp, log, b, x, notify, step, rcEnv, rcPending, mergeOwners, rcStopOff, stoppingNow, afterOwed, expectedKeg, retiredFor, ownerLock, sweepLock, clock, restartOpts, cfg, fs, exec, waiterEnv } = rt;
   // A root-copy host leaves tailscale alone (leavesTailscaleAlone): an open check from before the root copy was set aside untouched at load. Said here, in a dry run too.

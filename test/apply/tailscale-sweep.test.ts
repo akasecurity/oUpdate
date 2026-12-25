@@ -484,6 +484,15 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
         if (a === "throw") throw new Error(o.throwText ?? "spawn ENOENT");
         return { rc: a.rc, out: a.out ?? "", err: a.err ?? "", ...(a.timedOut ? { timedOut: true } : {}), ...(a.spawnFailed ? { spawnFailed: true } : {}) };
       }
+      if (argv[0] === "/opt/x/verify" && opt?.env?.GATE_PHASE === "installed") {
+        calls.push(line);
+        const rc = await verify({ host: o.host, state: "/state.test", peers: [] }, {
+          run: async (a) => { const out = await exec0(a); return { rc: out.rc, out: out.out }; },
+          version: opt?.env?.GATE_VERSION, now: () => new Date(0), record: "pass", log: () => {}, sleep: async () => {},
+          write: async (_d, p, text) => void h.files.set(p, text), remove: async (p) => void h.files.delete(p),
+        });
+        return { rc, out: "", err: "" };
+      }
       if (argv[0] === "/x/busy") {
         calls.push(line);
         if (o.busy === "throw") throw new Error("spawn ENOENT");
@@ -510,6 +519,42 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     );
     return { ...res, reqCalls, files: h.files, filesAtUpgrade: () => filesAtUpgrade, contentsAtUpgrade: () => contentsAtUpgrade, optsOf: (prefix: string) => h.callOpts.filter((c) => c.line.startsWith(prefix)).map((c) => c.opts), calls, locks, takeAt, spawned: h.spawned, envOf: (prefix: string) => h.callOpts.filter((c) => c.line.startsWith(prefix)).map((c) => c.opts?.env), text: [...res.log, ...res.summary].join("\n"), brew: h.calls };
   }
+  describe("a host that already runs the offered version records it for the hosts after it (OUP-788)", () => {
+    const REC = recordPath("/state.test", "1.80.2");
+    // Nothing to upgrade: tailscale is not outdated, and the keg and the daemon are on the version brew offers.
+    const current = { host: "host-a", formulas: "", start: "1.80.2", candidate: "1.80.2", dry: false } as const;
+    test("the health check passes: a verified record is written, nothing is upgraded or restarted, and the next host may go", async () => {
+      const r = await run(current);
+      expect(JSON.parse(r.files.get(REC) as string)).toMatchObject({ host: "host-a", version: "1.80.2", status: "verified" });
+      expect(r.brew.filter((l) => /^brew (upgrade|uninstall|link) |kickstart/.test(l))).toEqual([]);
+      expect(turnFor("host-b", ORDER, parseSweepList("host-a 1.80.2", "1.80.2"), true)).toEqual({ go: true });
+    });
+    test("a health check that fails writes no record at all (a failed one would stop every later host), and the run says so", async () => {
+      const r = await run({ ...current, daemon: "old" });
+      expect(r.calls).toContain("/opt/x/verify");
+      expect(r.files.has(REC)).toBe(false);
+      expect(r.text).toContain("1.80.2 is in use but its health check did not pass");
+    });
+    test("a record already there is left alone and not checked again, a failed one included", async () => {
+      const failed = JSON.stringify({ host: "host-a", version: "1.80.2", status: "failed", at: "x" });
+      const r = await run({ ...current, files: { [REC]: failed } });
+      expect(r.files.get(REC)).toBe(failed);
+      expect(r.calls).not.toContain("/opt/x/verify");
+    });
+    for (const [name, o] of [
+      ["a dry run", { dry: true }],
+      ["a host still behind the offered version", { candidate: "1.82.0" }],
+      ["the last host of the order, which no host waits for", { host: "host-g" }],
+      ["a host that is not in the order", { host: "host-h" }],
+      ["a run without the sweep lock", { lock: false }],
+    ] as const) {
+      test(`${name} checks and records nothing`, async () => {
+        const r = await run({ ...current, ...o });
+        expect(r.calls).not.toContain("/opt/x/verify");
+        expect(r.files.has(REC)).toBe(false);
+      });
+    }
+  });
   describe("a host whose daemon runs from a root-owned copy upgrades only the keg and waits for the root step (OUP-701)", () => {
     const LBL = "com.example.tailscaled";
     const PROG = "/usr/local/libexec/tailscaled-main";
@@ -3367,6 +3412,18 @@ describe("the check the config makes, run as the release check runs it, against 
     expect(JSON.parse(readFileSync(recordPath(state, "1.80.2"), "utf8"))).toMatchObject({ host: "host-b", version: "1.80.2", status: "verified" });
     // Written whole under a name of its own and renamed: no temp file is left.
     expect(readdirSync(join(state, "tailscale-sweep"))).toEqual(["1.80.2.json"]);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  test("the check of a version already in use (GATE_PHASE=installed) writes nothing when it fails, and leaves what is there when it cannot run (OUP-788)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tsverify-"));
+    const state = join(dir, "state");
+    const installed = (tailscale: string) => exec(tailscale)(built(state).command, { env: { GATE_VERSION: "1.80.2", GATE_PHASE: "installed" } });
+    expect((await installed(stub(dir, { version: "1.70.0-tabc" }))).rc).toBe(1);
+    expect(existsSync(recordPath(state, "1.80.2"))).toBe(false);
+    mkdirSync(recordDir(state), { recursive: true });
+    writeFileSync(recordPath(state, "1.80.2"), "kept");
+    expect((await installed(join(dir, "missing"))).rc).toBe(2);
+    expect(readFileSync(recordPath(state, "1.80.2"), "utf8")).toBe("kept");
     rmSync(dir, { recursive: true, force: true });
   });
   test("a tailscale that cannot be run is the runner's error verdict, with no record", async () => {

@@ -65,7 +65,7 @@ import { pendingFromOutdated, trackStuck } from "./stuck.ts";
 import { awaitingTapApproval, typeBUpgrades, type TypeBEnv, type TypeBOptions } from "./typeb.ts";
 import { handoff, waiterArmed, waiterReport, type DeferredService, type WaiterEnv } from "./waiter.ts";
 import { appListCheck, brewSection, casksSection, appBundlesSection, releaseBinariesSection, cleanup, gkEnv, runtimeRestartStep } from "./run-brew.ts";
-import { releaseChecksSection } from "./run-release.ts";
+import { recordVersionInUse, releaseChecksSection } from "./run-release.ts";
 import { sweepLockPath } from "./tailscale-sweep.ts";
 import { installersStep } from "./installers.ts";
 import { bunStep, claudeCodeStep, finishRun, npmStep, piPackagesStep, modelsStep, pluginsStep, postUpgradeChecks, staleKegStep } from "./run-steps.ts";
@@ -659,6 +659,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   await step("brew", "release binaries", () => releaseBinariesSection(rt));
   await step("brew", "stale-keg check", () => staleKegStep(rt));
   await step("brew", "release checks", () => releaseChecksSection(rt));
+  await step("brew", "tailscale record", () => recordVersionInUse(rt));
   // The keg moved, but the daemon launchd runs may be a pinned copy outside it: report it, never touch it (pinned-daemon.ts).
   await step("brew", "pinned daemon", async () => {
     // A root-copy host is reported whether or not the keg moved this run (a run that holds the upgrade does not move it).
