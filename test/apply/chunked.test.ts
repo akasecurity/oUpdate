@@ -275,3 +275,20 @@ describe("splitDiff", () => {
     expect(s).toEqual({ ok: true, lines: 2, chunks: [{ text: "+a\n+b", from: 1, to: 2 }] });
   });
 });
+
+describe("chunkedReview says when there was no verdict (OUP-786)", () => {
+  const diff = genFile("a.py", 20);
+  test("a reviewer that fails, an empty answer and a review that breaks are no verdict", async () => {
+    expect((await review(scripted([new Error("down")], APPROVE).r, diff)).noVerdict).toBe(true);
+    expect((await review(scripted([], "").r, diff)).noVerdict).toBe(true);
+    const broken = await review(scripted([], APPROVE).r, diff, { get lines(): number { throw new Error("boom"); } });
+    expect(broken.noVerdict).toBe(true);
+  });
+  test("a FLAG that uses those words, and a diff too large to review, are verdicts", async () => {
+    const said = await review(scripted(["FLAG: the server is unavailable and the install is aborted, no review output"], APPROVE).r, diff);
+    expect(said).toMatchObject({ approved: false });
+    expect(said.noVerdict).toBeUndefined();
+    const large = await review(scripted([], APPROVE).r, threeFiles, { lines: 4000, maxChunks: 2 });
+    expect(large.noVerdict).toBeUndefined();
+  });
+});

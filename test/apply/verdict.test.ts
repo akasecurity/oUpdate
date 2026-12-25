@@ -208,10 +208,20 @@ describe("reviewChunk: one chunk, at most two calls", () => {
     const v = await reviewChunk(r, "P", { ground: grounded, box: "T: x" });
     expect(v.log).toEqual(["┌─ T: x", "│ APPROVE", "│ nothing to flag", "└─", "contradictory APPROVE (verdict words in an approval): re-reviewing once", "┌─ T: x", "│ APPROVE", "│ no attack indicators found", "└─"]);
   });
-  test("an outage on the re-review is UNAVAILABLE", async () => {
-    const { r } = scripted(["APPROVE\nnothing to flag", new Error("down")]);
-    const v = await reviewChunk(r, "P", { ground: grounded });
-    expect(v).toMatchObject({ verdict: "UNAVAILABLE", calls: 2 });
+  test("once a chunk was answered without a clean APPROVE, a failed or empty re-review leaves that answer's FLAG (OUP-786)", async () => {
+    for (const [first, reason] of [["APPROVE\nnothing to flag", "APPROVE (contradictory APPROVE)"], ["I cannot tell what this does.", "I cannot tell what this does."]] as const) {
+      for (const second of [new Error("down"), ""]) {
+        const v = await reviewChunk(scripted([first, second]).r, "P", { ground: () => "NOQUOTE" });
+        expect(v).toMatchObject({ verdict: "FLAG", calls: 2, reason });
+        expect(v.empty).toBeUndefined();
+      }
+    }
+  });
+  test("a chunk nobody answered is no verdict: two failures, two empty answers, or one of each", async () => {
+    for (const answers of [[new Error("down")], ["", new Error("down")], ["", ""]]) {
+      const v = await reviewChunk(scripted(answers).r, "P", { ground: () => "NOQUOTE" });
+      expect(v.verdict === "UNAVAILABLE" || v.empty).toBeTruthy();
+    }
   });
 });
 

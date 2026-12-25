@@ -158,15 +158,19 @@ export interface ChunkedReviewResult {
   log: string[];
   /** Why it was not approved; also the notice's second line. */
   reason?: string;
+  /** Not approved because no verdict came (reviewer unavailable, an empty answer, the budget spent, a review that broke): not to be stored as a FLAG. */
+  noVerdict?: true;
 }
 
 export async function chunkedReview(r: Reviewer, a: ChunkedReviewInput): Promise<ChunkedReviewResult> {
   const log: string[] = [];
   let calls = 0;
   let reason: string | undefined;
+  let noVerdict = false;
   try {
     reason = await decide();
   } catch (e) {
+    noVerdict = true;
     log.push(`${a.label}: review aborted before a verdict: FLAG`);
     reason = `Review aborted before a verdict (${e instanceof Error ? e.name : "error"}). Manual review required.`;
   }
@@ -177,7 +181,7 @@ export async function chunkedReview(r: Reviewer, a: ChunkedReviewInput): Promise
   } catch {
     log.push(`${a.label}: the FLAG notice could not be sent`);
   }
-  return { approved: false, calls, log, reason };
+  return { approved: false, calls, log, reason, ...(noVerdict ? { noVerdict: true as const } : {}) };
 
   // The reason the review did not approve, or undefined when every chunk APPROVEd.
   async function decide(): Promise<string | undefined> {
@@ -212,6 +216,7 @@ export async function chunkedReview(r: Reviewer, a: ChunkedReviewInput): Promise
         continue;
       }
       log.push(`review chunk ${i}/${n}: FLAG (lines ${c.from}-${c.to})`);
+      noVerdict = v.verdict === "UNAVAILABLE" || !!v.empty;
       let reason = v.reason ?? "FLAG";
       if (v.verdict === "UNAVAILABLE" && v.spent) reason = `review time budget (${budget} ms) spent: manual review`;
       if (n > 1) reason += ` (chunk ${i}/${n}, lines ${c.from}-${c.to})`;

@@ -1,4 +1,5 @@
 // The Claude Code plugins lane (claude-plugins.ts): report, own updates, reviewed third-party updates, holds and waivers.
+import { chunkedReview } from "../../src/apply/chunked.ts";
 import { pluginsStep } from "../../src/apply/run-steps.ts";
 import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -29,7 +30,7 @@ const installed = (ps: P[]) =>
   JSON.stringify({ version: 2, plugins: Object.fromEntries(ps.map((p) => [p.id, [{ scope: p.scope ?? "user", version: p.version, installPath: p.installPath ?? `${PROF}/plugins/cache/${p.id.split("@")[1]}/${p.id.split("@")[0]}/${p.version}`, ...(p.commit ? { gitCommitSha: p.commit } : {}) }]])) });
 
 /** A profile: two marketplaces, own-mkt (a directory source) and third-mkt (github, owner example-other). */
-function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Record<string, string>; trees?: Record<string, Map<string, TreeEntry>>; rc?: Record<string, number>; out?: Record<string, string>; ownOwners?: string[]; dryRun?: boolean; review?: boolean; verdict?: { approved: boolean; reason?: string }; afterUpdate?: (id: string) => P | undefined; landed?: Map<string, TreeEntry>; updateRc?: number; readTree?: PluginEnv["readTree"]; ownDirs?: string[]; real?: Record<string, string>; clobberOld?: Map<string, TreeEntry>; deny?: string[]; dirs?: Record<string, string[] | undefined>; envExtra?: Partial<PluginEnv>; stopping?: boolean; failWrite?: string; plists?: Record<string, Record<string, unknown> | undefined> }) {
+function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Record<string, string>; trees?: Record<string, Map<string, TreeEntry>>; rc?: Record<string, number>; out?: Record<string, string>; ownOwners?: string[]; dryRun?: boolean; judge?: (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => Promise<{ approved: boolean; reason?: string; noVerdict?: true }>; review?: boolean; verdict?: { approved: boolean; reason?: string; noVerdict?: true }; afterUpdate?: (id: string) => P | undefined; landed?: Map<string, TreeEntry>; updateRc?: number; readTree?: PluginEnv["readTree"]; ownDirs?: string[]; real?: Record<string, string>; clobberOld?: Map<string, TreeEntry>; deny?: string[]; dirs?: Record<string, string[] | undefined>; envExtra?: Partial<PluginEnv>; stopping?: boolean; failWrite?: string; plists?: Record<string, Record<string, unknown> | undefined> }) {
   const files = new Map<string, string>(Object.entries({
     [`${PROF}/plugins/installed_plugins.json`]: installed(o.plugins),
     [`${PROF}/plugins/known_marketplaces.json`]: JSON.stringify({
@@ -83,7 +84,7 @@ function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Re
       files.set(p, t);
     },
     readTree: async (d, side) => (sides.push(`${side ?? "candidate"} ${d}`), trees.has(d) ? { ok: true, files: trees.get(d)! } : o.readTree ? o.readTree(d) : { ok: false, why: "missing" }),
-    review: async (a) => (reviews.push(a.diff), o.verdict ?? { approved: true }),
+    review: async (a) => (reviews.push(a.diff), o.judge ? o.judge(a) : (o.verdict ?? { approved: true })),
     notify: async (t) => void notices.push(t),
     managedSettings: MANAGED,
     ...o.envExtra,
@@ -570,10 +571,37 @@ describe("apply", () => {
     expect(oneLine(w.log.join("\n"))).toBe(true);
   });
   test("an unavailable reviewer holds without storing a verdict", async () => {
-    // Fails on: the unavailable filter before verdicts.push: one outage stored a lasting FLAG.
-    const w = thirdWorld({ verdict: { approved: false, reason: "[no review output: reviewer unavailable]" } });
+    // Fails on: the noVerdict test before verdicts.push: one outage stored a lasting FLAG.
+    const w = thirdWorld({ verdict: { approved: false, noVerdict: true, reason: "[no review output: reviewer unavailable]" } });
     await w.go();
     expect(w.files.get(verdictsPath(STATE))).toBeUndefined();
+  });
+
+  test("the real chunked review: a re-review that fails still stores the first answer's FLAG (OUP-786)", async () => {
+    let n = 0;
+    const r = { name: "t", review: async () => { if (++n === 1) return "APPROVE\nnothing to flag"; throw new Error("down"); } };
+    const w = thirdWorld({ judge: (a) => chunkedReview(r, { host: "h", notify: async () => true, title: "t", label: a.id, upgrade: a.upgrade, head: a.head, tail: a.tail, diff: a.diff }) });
+    await w.go();
+    expect(n).toBe(2);
+    expect(JSON.parse(w.files.get(verdictsPath(STATE)) ?? "{}")).toMatchObject({ entries: [{ verdict: "FLAG", reason: expect.stringContaining("APPROVE [contradictory APPROVE]") }] });
+  });
+
+  test("an APPROVE that objects and comes after the budget is stored as a FLAG, so a later clean APPROVE installs nothing (OUP-786)", async () => {
+    let n = 0;
+    const r = { name: "t", review: async () => (++n === 1 ? (await Bun.sleep(300), "APPROVE\nBLOCK: the hook pipes a download to a shell") : "APPROVE") };
+    const w = thirdWorld({ judge: (a) => chunkedReview(r, { host: "h", notify: async () => true, title: "t", label: a.id, upgrade: a.upgrade, head: a.head, tail: a.tail, diff: a.diff, budgetMs: 100 }) });
+    await w.go();
+    expect(JSON.parse(w.files.get(verdictsPath(STATE)) ?? "{}")).toMatchObject({ entries: [{ verdict: "FLAG", reason: expect.stringContaining("contradictory APPROVE") }] });
+    expect((await w.go()).updated).toEqual([]);
+    expect(n).toBe(1);
+  }, 8000);
+
+  test("a FLAG is stored whatever words its own first line uses (OUP-786)", async () => {
+    for (const words of ["the hook makes updates unavailable", "the build is aborted by a curl to a remote host", "prints no review output then deletes the home folder"]) {
+      const w = thirdWorld({ verdict: { approved: false, reason: `FLAG: ${words}` } });
+      await w.go();
+      expect(JSON.parse(w.files.get(verdictsPath(STATE)) as string)).toMatchObject({ entries: [{ verdict: "FLAG", reason: `review FLAG: FLAG: ${words}` }] });
+    }
   });
 
   test("a waiver for the candidate's hash updates it with no review", async () => {
