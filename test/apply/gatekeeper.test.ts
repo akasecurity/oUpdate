@@ -1,7 +1,7 @@
 // Ported from the previous updater's cask-gatekeeper cases. They run on real xattr, file
 // and find (macOS only) against copies of /bin/echo, with the Team ID and notarization gates faked.
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { realExec } from "../../src/apply/exec.ts";
@@ -547,5 +547,97 @@ describe.skipIf(!mac)("a command_wrapper cask", () => {
     // Fails on: the size cap in gkLinked.
     const f = wrapped({ script: (t) => `#!/bin/bash\n${"# pad\n".repeat(900)}exec "${t}" "$@"\n` });
     expect(gkLinked(f.env, f.ver)).toEqual([f.script]);
+  });
+});
+
+// A program run from a copy outside the Caskroom: <prefix>/bin/tool points there, so no link leads into the version dir.
+describe.if(mac)("a command linked to a copy outside the Caskroom", () => {
+  function outsideLink(o: { pin?: string; flags?: string; name?: string; fixture?: Parameters<typeof fixture>[0] } = {}) {
+    const f = fixture(o.fixture);
+    const old = f.version("1.1", "01c1");
+    const copy = join(f.dir, "copy", o.name ?? "tool");
+    mkdirSync(join(f.dir, "copy"), { recursive: true });
+    copyFileSync("/bin/echo", copy);
+    if (o.flags) q(o.flags, copy);
+    symlinkSync(copy, join(f.env.prefix, "bin", o.name ?? "tool"));
+    if (o.pin !== "") writeFileSync(join(f.env.stateDir, "gatekeeper-teams.tsv"), `tool\t${o.pin ?? "TEAMAAAAAA"}\n`);
+    return { ...f, old, copy };
+  }
+  const unknown = { prior: "unknown", team: "" } as const;
+
+  test("same team as the pin: the next version is released by itself", async () => {
+    const f = outsideLink();
+    const prior = await gkSnapshot(f.env, "tool");
+    expect(prior).toEqual({ prior: "ok", team: "TEAMAAAAAA" });
+    const ver = f.upgrade(f.old);
+    await gkRelease(f.env, "tool", f.opts(), { prior });
+    expect(st(join(ver, "bin/tool"))).toBe("none");
+  });
+  test("no pinned team: unknown", async () => {
+    expect(await gkSnapshot(outsideLink({ pin: "" }).env, "tool")).toEqual(unknown);
+  });
+  test("a team other than the pinned one: unknown", async () => {
+    // Notarization is faked to pass for any team here, so only the team comparison can refuse.
+    expect(await gkSnapshot(outsideLink({ pin: "TEAMBBBBBB", fixture: { notarizedAny: true } }).env, "tool")).toEqual(unknown);
+  });
+  test("a copy still waiting for approval: unknown", async () => {
+    expect(await gkSnapshot(outsideLink({ flags: "0181" }).env, "tool")).toEqual(unknown);
+  });
+  test("a copy Gatekeeper does not accept: unknown", async () => {
+    const f = outsideLink();
+    expect(await gkSnapshot({ ...f.env, notarized: async () => false }, "tool")).toEqual(unknown);
+  });
+  test("a copy whose signature no longer verifies: unknown", async () => {
+    const f = outsideLink();
+    const bytes = readFileSync(f.copy);
+    bytes[bytes.length >> 1]! ^= 0xff;
+    bytes[0x8000]! ^= 0xff;
+    writeFileSync(f.copy, bytes);
+    expect(await gkSnapshot(f.env, "tool")).toEqual(unknown);
+  });
+  test("a link into another version dir of the Caskroom is not an outside copy", async () => {
+    const f = outsideLink();
+    const stale = f.version("1.0", "01c1");
+    utimesSync(stale, new Date("2026-01-01"), new Date("2026-01-01"));
+    unlinkSync(join(f.env.prefix, "bin", "tool"));
+    symlinkSync(join(stale, "bin", "tool"), join(f.env.prefix, "bin", "tool"));
+    expect(await gkSnapshot(f.env, "tool")).toEqual(unknown);
+  });
+  test("the installed program of that name is itself still waiting for approval: unknown, whatever the copy says", async () => {
+    const f = outsideLink();
+    q("0181", join(f.old, "bin/tool"));
+    expect(await gkSnapshot(f.env, "tool")).toEqual(unknown);
+  });
+  test("a marked file nothing is linked to does not change the answer", async () => {
+    const f = outsideLink();
+    q("0181", join(f.old, "bin/helper"));
+    expect(await gkSnapshot(f.env, "tool")).toEqual({ prior: "ok", team: "TEAMAAAAAA" });
+  });
+  test("a plain file in <prefix>/bin is not an outside copy", async () => {
+    const f = outsideLink();
+    const at = join(f.env.prefix, "bin", "tool");
+    unlinkSync(at);
+    copyFileSync("/bin/echo", at);
+    expect(await gkSnapshot(f.env, "tool")).toEqual(unknown);
+  });
+  test("a folder of the command's name does not stand for the installed program: unknown", async () => {
+    const f = outsideLink({ name: "other" });
+    mkdirSync(join(f.old, "other"));
+    expect(await gkSnapshot(f.env, "tool")).toEqual(unknown);
+  });
+  test("a command link that cannot be followed: unknown, not left to a sibling's copy", async () => {
+    const f = outsideLink();
+    symlinkSync(join(f.dir, "gone"), join(f.env.prefix, "bin", "helper"));
+    expect(await gkSnapshot(f.env, "tool")).toEqual(unknown);
+  });
+  test("a command that reaches the Caskroom through a second link: unknown, not left to a sibling's copy", async () => {
+    const f = outsideLink();
+    const hop = join(f.dir, "hop");
+    symlinkSync(join(f.old, "bin", "helper"), hop);
+    symlinkSync(hop, join(f.env.prefix, "bin", "helper"));
+    expect(await gkSnapshot(f.env, "tool")).toEqual(unknown);
+  });
+  test("a link whose name is no file of the cask is not looked at", async () => {
+    expect(await gkSnapshot(outsideLink({ name: "other" }).env, "tool")).toEqual(unknown);
   });
 });
