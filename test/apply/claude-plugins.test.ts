@@ -250,6 +250,67 @@ describe("apply", () => {
       ...extra,
     });
 
+  describe("files that cannot be read as text (OUP-780)", () => {
+    const bytes = new Uint8Array([0xff, 0x00]);
+    const withFiles = (paths: string[], mode = 0o644, b = bytes) => new Map([...NEW, ...paths.map((p) => [p, file(b, mode)] as const)]);
+    const world2 = (now: Map<string, TreeEntry>, old = OLD, extra: Partial<Parameters<typeof thirdWorld>[0]> = {}) => thirdWorld({ trees: { [`${MK}/third-mkt/t`]: now, [cache("t@third-mkt", "1.0.0")]: old }, landed: now, ...extra });
+    const one = withFiles(["data.bin"]);
+
+    for (const [name, now, old] of [
+      ["added", one, OLD],
+      ["changed", one, new Map([...OLD, ["data.bin", file("0\n")]])],
+      ["changed only in its mode", withFiles(["data.bin"], 0o755), new Map([...OLD, ["data.bin", file(bytes)]])],
+      ["not valid UTF-8, with no zero byte", withFiles(["data.bin"], 0o644, new Uint8Array([0xff, 0xfe, 0x41])), OLD],
+    ] as const) {
+      test(`one that is ${name} holds the update before any review`, async () => {
+        const w = world2(now, old);
+        const r = await w.go();
+        expect(w.reviews).toEqual([]);
+        expect(r.updated).toEqual([]);
+        expect(r.rows[0]).toContain("held (cannot be read as text: data.bin)");
+        expect(r.rows[0]).toContain(`waive sha256 ${treeHash(now)}`);
+        expect(w.files.get(verdictsPath(STATE))).toBeUndefined();
+      });
+    }
+
+    test("every such file is named, after the words, however long the paths are", async () => {
+      const paths = ["a.bin", `${"d/".repeat(120)}b.bin`, "e (1); f.bin"];
+      const w = world2(withFiles(paths));
+      const r = await w.go();
+      expect(r.rows[0]).toContain(`held (cannot be read as text: a.bin, ${paths[1]}, e [1], f.bin) waive`);
+      expect(w.log.join("\n")).toContain(`cannot be read as text: a.bin, ${paths[1]}, e [1], f.bin; to take it`);
+    });
+
+    test("an update held for a link out of the plugin still names such a file", async () => {
+      const now = new Map([...one, ["out", { kind: "link", mode: 0o777, target: "../../elsewhere" } as TreeEntry]]);
+      const r = await world2(now).go();
+      expect(r.rows[0]).toContain("held (cannot be read as text: data.bin, symlink out points outside the plugin) waive sha256");
+    });
+
+    test("an APPROVE stored for the same candidate does not release it", async () => {
+      const store = JSON.stringify({ entries: [{ id: "t@third-mkt", sha256: treeHash(one), verdict: "APPROVE", format: 1, at: "2026-12-09T00:00:00Z" }] });
+      const w = world2(one, OLD, { files: { [verdictsPath(STATE)]: store } });
+      const r = await w.go();
+      expect(r.updated).toEqual([]);
+      expect(r.rows[0]).toContain("cannot be read as text: data.bin");
+    });
+
+    test("a waiver for the candidate's hash releases it with no review", async () => {
+      const waiver = { eco: "claude-plugin", name: "t@third-mkt", version: "1.1.0", sha256: treeHash(one), reason: "read it", who: "someone", at: "2026-12-09T00:00:00Z" };
+      const w = world2(one, OLD, { files: { [`${STATE}/waivers.json`]: JSON.stringify([waiver]) } });
+      const r = await w.go();
+      expect(w.reviews).toEqual([]);
+      expect(r.updated.length).toBe(1);
+    });
+
+    test("one the update leaves as it was does not hold it", async () => {
+      const w = world2(one, new Map([...OLD, ["data.bin", file(bytes)]]));
+      const r = await w.go();
+      expect(w.reviews.length).toBe(1);
+      expect(r.updated.length).toBe(1);
+    });
+  });
+
   test("a third-party plugin is reviewed as a file diff; APPROVE updates it, the landed tree matches, and the verdict is kept", async () => {
     // Fails on: the review call in decide(): a third-party plugin updated unreviewed.
     const w = thirdWorld();

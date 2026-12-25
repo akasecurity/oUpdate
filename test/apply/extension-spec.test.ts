@@ -1,5 +1,6 @@
 // The declarative extension spec (extensions/spec.ts) and its first user, Pi packages (extensions/pi.ts), over the generic lane.
 // Stubs: exec, the registry (exec output) and the file system. The lane and the spec interpreter run for real.
+import { treeHash } from "../../src/apply/extensions/lane.ts";
 import { describe, expect, test } from "bun:test";
 import { parseApplyConfig } from "../../src/apply/config.ts";
 import { installHookHold, piPackagesLane, type PiEnv } from "../../src/apply/extensions/pi.ts";
@@ -251,6 +252,16 @@ describe("apply", () => {
     expect(r.failed).toEqual(["pi-package:agent:example-pi-ext"]);
     expect(r.rows[0]).toContain("example-pi-ext FAILED (could not stage 0.49.0: staged 0.48.9, expected 0.49.0)");
     expect(w.calls.filter((c) => c.startsWith("pi "))).toEqual([]);
+  });
+
+  test("an added file that cannot be read as text holds the update before any review (OUP-780)", async () => {
+    const cand = NEW();
+    cand.set("dep/data.bin", { kind: "file", mode: 0o644, bytes: new Uint8Array([0xff, 0x00]) });
+    const w = world({ candidate: cand });
+    const r = await w.go();
+    expect(w.calls.filter((c) => c.startsWith("pi "))).toEqual([]);
+    expect(w.reviews).toEqual([]);
+    expect(r.rows[0]).toContain(`held (cannot be read as text: dep/data.bin) waive sha256 ${treeHash(cand)}`);
   });
 
   test("a new install script in a dependency holds the update; the waiver hash is named and nothing is installed", async () => {

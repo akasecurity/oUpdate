@@ -267,6 +267,18 @@ const sameEntry = (a: TreeEntry, b: TreeEntry) =>
  * diff, a binary file by size and hash, a symlink by its target (marked when it resolves outside the item), a directory by
  * its mode; a file mode other than 644 or a changed mode is in the header. A directory added or removed at 755 is left to its files.
  */
+/** Holds a tree that adds or changes a file that cannot be read as text: the reason names every such file. Every lane applies it. */
+export function unreadHold(old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): string | undefined {
+  const paths: string[] = [];
+  for (const [path, e] of now) {
+    if (e.kind !== "file" || asText(e.bytes) !== undefined) continue;
+    const was = old.get(path);
+    if (was?.kind === "file" && was.mode === e.mode && Buffer.from(was.bytes).equals(Buffer.from(e.bytes))) continue;
+    paths.push(pathText(path));
+  }
+  return paths.length ? `cannot be read as text: ${paths.join(", ")}` : undefined;
+}
+
 export function treeDiff(old: Map<string, TreeEntry>, now: Map<string, TreeEntry>, word = "plugin"): string {
   const blocks: string[] = [];
   const describe = (files: Map<string, TreeEntry>, p: string, e: TreeEntry | undefined) =>
@@ -561,8 +573,9 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
         const ok = await decide(label, p, latest.version, upgrade, hash, old, now.files);
         if (!ok.approved) {
           res.held.push(`${label}:${p.id}`);
-          log(`${label}: ${p.id} held: ${partText(ok.reason ?? "review FLAG")}; to take it: oupdate waive add --state-dir ${env.stateDir} --eco ${adapter.eco} --name ${p.id} --version ${verText(latest.version)} --sha256 ${hash} --reason <why> --who <you>`);
-          tail.push(`${p.id} ${upgrade} held (${partText(ok.reason ?? "review FLAG")}) waive sha256 ${hash}`);
+          const why = (ok.whole ? pathText : partText)(ok.reason ?? "review FLAG");
+          log(`${label}: ${p.id} held: ${why}; to take it: oupdate waive add --state-dir ${env.stateDir} --eco ${adapter.eco} --name ${p.id} --version ${verText(latest.version)} --sha256 ${hash} --reason <why> --who <you>`);
+          tail.push(`${p.id} ${upgrade} held (${why}) waive sha256 ${hash}`);
           return undefined;
         }
         reviewed = hash;
@@ -717,17 +730,19 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
   }
 
   /** The verdict for this candidate: a waiver, a stored verdict for the same plugin and tree hash, else a review (stored). */
-  async function decide(label: string, p: I, to: string, upgrade: string, hash: string, old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): Promise<{ approved: boolean; reason?: string }> {
+  async function decide(label: string, p: I, to: string, upgrade: string, hash: string, old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): Promise<{ approved: boolean; reason?: string; whole?: true }> {
     const w = findWaiver(waivers, { eco: adapter.eco, name: p.id, version: to, sha256: hash });
     if (w) {
       log(`${label}: ${p.id} ${verText(to)}: waived by ${partText(w.who)} (${partText(w.reason)})`);
       return { approved: true };
     }
-    // A link out of the plugin points at files no review sees: held before any review, and not stored (it is no reviewer's verdict).
+    // A link out of the tree, or a file that cannot be read, is held before any review, and not stored (it is no reviewer's verdict).
     const out = [...now.keys()].find((path) => linkEscapes(now, path));
-    if (out) return { approved: false, reason: `symlink ${partText(out)} points outside the ${adapter.word}` };
-    const hold = adapter.screenCandidate?.(old, now);
-    if (hold) return { approved: false, reason: hold };
+    const other = out ? `symlink ${partText(out)} points outside the ${adapter.word}` : adapter.screenCandidate?.(old, now);
+    // A waiver releases every hold on the candidate, so the files that cannot be read are named beside any other.
+    const unread = unreadHold(old, now);
+    if (unread) return { approved: false, reason: other ? `${unread}, ${other}` : unread, whole: true };
+    if (other) return { approved: false, reason: other };
     const stored = verdicts.find((v) => v.id === p.id && v.sha256 === hash);
     if (stored) {
       log(`${label}: ${p.id} ${verText(to)}: ${stored.verdict} stored ${stored.at.slice(0, 10)} for sha256 ${hash}`);

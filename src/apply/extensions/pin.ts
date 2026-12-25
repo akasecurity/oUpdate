@@ -21,7 +21,7 @@ import { findWaiver, parseWaiverList, sha256Hex } from "../../waiver.ts";
 import { treeSha256V1 } from "./bundle.ts";
 import { REVIEW_TAIL } from "./pi.ts";
 import { NAME_OK, installHookHold, originHold, registryLatest } from "./spec.ts";
-import { extensionLane, withTreeLimits, linkEscapes, partText, pathText, rcText, treeHash, type ExtensionAdapter, type ExtItem, type LaneEnv, type LaneResult, type Run, type Screen } from "./lane.ts";
+import { extensionLane, withTreeLimits, linkEscapes, partText, pathText, rcText, treeHash, type ExtensionAdapter, type ExtItem, type LaneEnv, type LaneResult, type Run, type Screen, unreadHold } from "./lane.ts";
 import type { TreeEntry } from "../tree.ts";
 
 export interface PiPinConfig {
@@ -205,7 +205,9 @@ export function pinAdapter(cfg: PiPinConfig, o: { npm: string; registry: string;
   /** The holds a candidate gets, for a version that has no review to stand on: a bundle is no base for later reviews when it fails them. */
   const bundleHold = async (p: PinItem, files: Map<string, TreeEntry>, log: (l: string) => void): Promise<string | undefined> => {
     const out = [...files.keys()].find((path) => linkEscapes(files, path));
-    const hold = out ? `symlink ${partText(out)} points outside the package` : (installHookHold(new Map(), files) ?? originHold(files, o.registry));
+    const other = out ? `symlink ${partText(out)} points outside the package` : (installHookHold(new Map(), files) ?? originHold(files, o.registry));
+    const unread = unreadHold(new Map(), files);
+    const hold = unread && other ? `${unread}, ${pathText(other)}` : (unread ?? other);
     if (!hold) return undefined;
     // Held like a candidate, and waived the same way: by name, version and the tree hash.
     const hash = treeHash(files);
