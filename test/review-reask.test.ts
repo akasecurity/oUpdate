@@ -5,14 +5,17 @@ const { reviewUpdate, parseVerdict } = R;
 const verdictLine = (t: string) => R.verdictLine(t);
 import type { Registry } from "../src/adapters/ecosystem/types.ts";
 import type { FileMap } from "../src/prepass.ts";
+import { ASK_AGAIN, FINAL } from "./apply/helpers.ts";
 
 // OUP-504: two acceptance controls were held by answers whose text approves, because line 1 was neither APPROVE nor FLAG.
 // The two shapes below are those answers, cut short; the newlines are where the model put them.
 const ECHOED_LABEL = `Line 1: APPROVE This part is bundled application code from the CLI (webpack-bundled common modules): the sync service, audit service and event upload services.
 - No install/lifecycle scripts, no child_process, no eval/Function/dynamic import() of remote code.
 No attack indicators found.`;
-const NO_VERDICT = `This part consists entirely of additions to a model pricing/capability metadata table (token costs, context limits, capability flags, source URLs).
+const FLAGS_PROSE = `This part consists entirely of additions to a model pricing/capability metadata table (token costs, context limits, capability flags, source URLs).
 It is static data with no executable code, no install hooks, no network calls and no encoded payloads. No attack indicators found.`;
+// The same answer without its mention of "capability flags": any "flag" in an answer that does not open with APPROVE is final.
+const NO_VERDICT = FLAGS_PROSE.replace("capability flags", "capability switches");
 const OK = "APPROVE\nno attack indicators found";
 
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -110,6 +113,25 @@ describe("re-ask after a malformed line 1", () => {
     expect(r.reasked).toBeUndefined();
     expect(reviewerLayer(r).detail).toBe("fake FLAG on part(s) 1 of 1: exfil");
   });
+
+  for (const first of [...FINAL, FLAGS_PROSE]) {
+    test(`a first answer that is final (${JSON.stringify(first.slice(0, 60))}) holds with no re-ask`, async () => {
+      const s = scripted(first, OK);
+      const r = await run(s.reviewer);
+      expect(r.decision).toBe("hold");
+      expect(s.prompts.length).toBe(1);
+      expect(r.reasked).toBeUndefined();
+    });
+  }
+
+  for (const first of ASK_AGAIN) {
+    test(`a first answer that may be asked again (${JSON.stringify(first)}) is re-asked once`, async () => {
+      const s = scripted(first, OK);
+      const r = await run(s.reviewer);
+      expect(r.decision).toBe("land");
+      expect(s.prompts.length).toBe(2);
+    });
+  }
 
   test("an exact APPROVE is never re-asked", async () => {
     const s = scripted(OK, OK);

@@ -2,8 +2,12 @@
 // line) must be exactly APPROVE, ignoring case and a trailing "." or "!". Anything else on
 // that line, or an empty answer, is a FLAG. An APPROVE whose body still carries a verdict
 // word is contradictory: the chunk is asked once more with CLARIFY, and a repeat is a FLAG.
-// A FLAG without grounded quotes is asked once more too; the two reasons share one retry,
-// so a chunk never costs more than two reviewer calls.
+// A second ask is allowed only for an answer mayAskAgain (ground.ts) names: one that opens with
+// APPROVE, or one with no "flag" in it at all (an empty one included). Every other answer that
+// does not approve is final at once. An allowed answer that is not an APPROVE and quotes nothing
+// is asked once more with the same prompt. The two reasons share one retry, so a chunk never
+// costs more than two reviewer calls. Grounding also labels the reason of a FLAG whose quotes
+// are not in the chunk.
 //
 // Two deliberate changes from the previous updater: it also needed its reviewer's own literal
 // first-line check, so a leading blank line cost a retry and "APPROVE." was a FLAG; here both
@@ -18,7 +22,7 @@
 // CLARIFY and the second-verdict rule are the previous updater's, word for word.
 
 import { ReviewerError, type Reviewer } from "../review.ts";
-import { foldConfusables } from "./ground.ts";
+import { foldConfusables, mayAskAgain } from "./ground.ts";
 
 export const CLARIFY =
   "Answer with APPROVE or FLAG alone on the first line. If you APPROVE, do not use the words flag, block, blocks, hold, reject or deny anywhere in your reply.";
@@ -106,7 +110,7 @@ export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: G
     const first = text.replace(/\r\n?/g, "\n").split("\n").find((l) => l.trim() !== "")?.trim() ?? "";
     const reason = (why = "") => (first ? first + why : "[no review output]");
     const v = firstVerdict(text);
-    const retry = calls === 1;
+    const retry = calls === 1 && mayAskAgain(text);
     // An APPROVE that came in after the budget ran out cannot land (as in reviewUpdate): the update holds on the budget.
     // Not the final attempt's contradictory APPROVE: that one is a FLAG below, whatever the clock says, so its reason is kept.
     if (v.first === "APPROVE" && !(v.contradictory && !retry) && left !== undefined && opts.left!() <= 0) {
@@ -120,19 +124,14 @@ export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: G
       ask = `${prompt}\n\n${CLARIFY}`;
       continue;
     }
-    let g: ReturnType<Grounding> | "TOOLFAIL";
+    let g: ReturnType<Grounding> | undefined;
     try {
       g = opts.ground(text);
     } catch {
-      g = "TOOLFAIL";
-    }
-    if (retry && g === "UNGROUNDED") {
-      log.push(`ungrounded FLAG (quotes not in diff): ${again}`);
-      ask = prompt;
-      continue;
+      // A grounding check that fails gives no label and no retry: the FLAG stands.
     }
     if (retry && g === "NOQUOTE") {
-      log.push(`FLAG without quoted evidence: ${again}`);
+      log.push(`neither APPROVE nor FLAG: ${again}`);
       ask = prompt;
       continue;
     }
