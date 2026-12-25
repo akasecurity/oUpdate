@@ -1,5 +1,7 @@
 // The Claude Code plugins lane (claude-plugins.ts): report, own updates, reviewed third-party updates, holds and waivers.
 import { chunkedReview } from "../../src/apply/chunked.ts";
+import { unreadHold } from "../../src/apply/extensions/lane.ts";
+import { renderDigest } from "../../src/host/digest.ts";
 import { pluginsStep } from "../../src/apply/run-steps.ts";
 import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -256,36 +258,101 @@ describe("apply", () => {
     const withFiles = (paths: string[], mode = 0o644, b = bytes) => new Map([...NEW, ...paths.map((p) => [p, file(b, mode)] as const)]);
     const world2 = (now: Map<string, TreeEntry>, old = OLD, extra: Partial<Parameters<typeof thirdWorld>[0]> = {}) => thirdWorld({ trees: { [`${MK}/third-mkt/t`]: now, [cache("t@third-mkt", "1.0.0")]: old }, landed: now, ...extra });
     const one = withFiles(["data.bin"]);
+    const link = (target: string): TreeEntry => ({ kind: "link", target });
+    const dir = (mode: number): TreeEntry => ({ kind: "dir", mode });
+    const kept: [string, TreeEntry] = ["assets/data.bin", file(bytes)];
+    const tree = (...e: [string, TreeEntry][]) => new Map<string, TreeEntry>([...OLD, ...e]);
 
     for (const [name, now, old] of [
       ["added", one, OLD],
-      ["changed", one, new Map([...OLD, ["data.bin", file("0\n")]])],
-      ["changed only in its mode", withFiles(["data.bin"], 0o755), new Map([...OLD, ["data.bin", file(bytes)]])],
+      ["changed", one, tree(["data.bin", file("0\n")])],
+      ["changed only in its mode", withFiles(["data.bin"], 0o755), tree(["data.bin", file(bytes)])],
       ["not valid UTF-8, with no zero byte", withFiles(["data.bin"], 0o644, new Uint8Array([0xff, 0xfe, 0x41])), OLD],
+      ["kept while other files change", one, tree(["data.bin", file(bytes)])],
     ] as const) {
       test(`one that is ${name} holds the update before any review`, async () => {
         const w = world2(now, old);
         const r = await w.go();
         expect(w.reviews).toEqual([]);
         expect(r.updated).toEqual([]);
-        expect(r.rows[0]).toContain("held (cannot be read as text: data.bin)");
-        expect(r.rows[0]).toContain(`waive sha256 ${treeHash(now)}`);
+        expect(r.rows[0]).toContain(`held (data.bin cannot be read as text, agent to read) waive sha256 ${treeHash(now)}`);
+        expect(w.log.join("\n")).toContain("held: 1 file cannot be read as text: data.bin; to take it");
         expect(w.files.get(verdictsPath(STATE))).toBeUndefined();
       });
     }
 
-    test("every such file is named, after the words, however long the paths are", async () => {
+    // One difference each.
+    for (const [n, before, after, readme] of [
+      [1, [kept], [kept, ["l.js", link("assets/data.bin")]], true],
+      [2, [kept, ["s", link("assets")]], [kept, ["s", dir(0o755)]], true],
+      [3, [kept, ["b", dir(0o600)]], [kept, ["b", dir(0o755)]], false],
+      [4, [kept, ["gone.md", file("x\n")]], [kept], false],
+      [5, [["assets/icon.png", file(bytes)]], [["assets/icon.png", file(bytes)]], true],
+    ] as [number, [string, TreeEntry][], [string, TreeEntry][], boolean][]) {
+      test(`stricter handling, difference ${n}`, async () => {
+        const w = world2(readme ? new Map<string, TreeEntry>([...NEW, ...after]) : tree(...after), tree(...before));
+        const r = await w.go();
+        expect(w.reviews).toEqual([]);
+        expect(r.updated).toEqual([]);
+        expect(r.rows[0]).toContain("cannot be read as text, agent to read) waive sha256");
+      });
+    }
+
+    test("a tree that is the same is not held", () => {
+      expect(unreadHold(one, new Map(one))).toBeUndefined();
+    });
+
+    for (const [name, version, sum] of [
+      ["another version of the same tree", "1.0.9", treeHash(one)],
+      ["the same version with another tree", "1.1.0", treeHash(withFiles(["data.bin"], 0o755))],
+    ] as const) {
+      test(`a waiver is for one version and one sum, not ${name}`, async () => {
+        const waiver = { eco: "claude-plugin", name: "t@third-mkt", version, sha256: sum, reason: "read it", who: "someone", at: "2026-12-09T00:00:00Z" };
+        const r = await world2(one, OLD, { files: { [`${STATE}/waivers.json`]: JSON.stringify([waiver]) } }).go();
+        expect(r.updated).toEqual([]);
+        expect(r.rows[0]).toContain("data.bin cannot be read as text");
+      });
+    }
+
+    test("an update that removes the last such file is reviewed", async () => {
+      const w = world2(NEW, tree(["data.bin", file(bytes)]));
+      expect((await w.go()).updated.length).toBe(1);
+      expect(w.reviews.length).toBe(1);
+    });
+
+    test("every such file is named in the run log, the added and changed ones first", async () => {
       const paths = ["a.bin", `${"d/".repeat(120)}b.bin`, "e (1); f.bin"];
-      const w = world2(withFiles(paths));
+      const old = tree(["kept.bin", file(bytes)]);
+      const w = world2(new Map([...withFiles(paths), ["kept.bin", file(bytes)]]), old);
       const r = await w.go();
-      expect(r.rows[0]).toContain(`held (cannot be read as text: a.bin, ${paths[1]}, e [1], f.bin) waive`);
-      expect(w.log.join("\n")).toContain(`cannot be read as text: a.bin, ${paths[1]}, e [1], f.bin; to take it`);
+      expect(r.rows[0]).toContain("held (a.bin +3 cannot be read as text, agent to read) waive");
+      expect(w.log.join("\n")).toContain(`4 files cannot be read as text: a.bin, ${paths[1]}, e [1], f.bin, kept.bin; to take it`);
+    });
+
+    test("the row names one file in safe characters, its end kept", async () => {
+      const first = async (p: string) => (await world2(withFiles([p])).go()).rows[0];
+      expect(await first("do this (now); please.bin")).toContain("held (o_this__now___please.bin cannot");
+      expect(await first(`${"d/".repeat(60)}last.bin`)).toContain(`held (${"d/".repeat(8)}last.bin cannot`);
     });
 
     test("an update held for a link out of the plugin still names such a file", async () => {
-      const now = new Map([...one, ["out", { kind: "link", mode: 0o777, target: "../../elsewhere" } as TreeEntry]]);
-      const r = await world2(now).go();
-      expect(r.rows[0]).toContain("held (cannot be read as text: data.bin, symlink out points outside the plugin) waive sha256");
+      const r = await world2(new Map([...one, ["out", link("../../elsewhere")]])).go();
+      expect(r.rows[0]).toContain("held (data.bin cannot be read as text, agent to read, symlink out points outside the plugin) waive sha256");
+    });
+
+    test("a long hold is one short line in the row and the digest, which keeps the waiver (OUP-799)", async () => {
+      const paths = Array.from({ length: 300 }, (_, i) => `assets/image-${i}.bin`);
+      const now = withFiles([...paths, "z/last.bin"]);
+      const w = world2(now);
+      const r = await w.go();
+      expect(r.rows[0]).toContain(`held (assets/image-0.bin +300 cannot be read as text, agent to read) waive sha256 ${treeHash(now)}`);
+      const line = w.log.find((l) => l.includes("held: 301 files cannot be read as text: "))!;
+      for (const p of [...paths, "z/last.bin"]) expect(line).toContain(p);
+      const d = renderDigest({ host: "studio", date: "2026-11-03", log: `=== studio summary ===\n  brew: nothing to update\n  npm:  nothing to update\n  plugins: ${r.rows[0]}\n` });
+      expect(d).toContain("(.claude-example, Claude Code plugin): assets/image-0.bin +300 cannot be read as text, agent to read\n");
+      expect(d).toContain("t@third-mkt (.claude-example): an agent reads the held files in the run log; to take it, `oupdate waive add");
+      expect(d).toContain(treeHash(now));
+      expect(d).not.toContain("read the plugin diff");
     });
 
     test("an APPROVE stored for the same candidate does not release it", async () => {
@@ -293,7 +360,7 @@ describe("apply", () => {
       const w = world2(one, OLD, { files: { [verdictsPath(STATE)]: store } });
       const r = await w.go();
       expect(r.updated).toEqual([]);
-      expect(r.rows[0]).toContain("cannot be read as text: data.bin");
+      expect(r.rows[0]).toContain("data.bin cannot be read as text");
     });
 
     test("a waiver for the candidate's hash releases it with no review", async () => {
@@ -304,12 +371,6 @@ describe("apply", () => {
       expect(r.updated.length).toBe(1);
     });
 
-    test("one the update leaves as it was does not hold it", async () => {
-      const w = world2(one, new Map([...OLD, ["data.bin", file(bytes)]]));
-      const r = await w.go();
-      expect(w.reviews.length).toBe(1);
-      expect(r.updated.length).toBe(1);
-    });
   });
 
   test("a third-party plugin is reviewed as a file diff; APPROVE updates it, the landed tree matches, and the verdict is kept", async () => {

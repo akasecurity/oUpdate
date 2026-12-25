@@ -262,23 +262,32 @@ const sameEntry = (a: TreeEntry, b: TreeEntry) =>
   : a.kind === "dir" ? b.kind === "dir" && a.mode === b.mode
   : b.kind === "file" && a.mode === b.mode && a.bytes.length === b.bytes.length && sha256Hex(a.bytes) === sha256Hex(b.bytes);
 
+/** A path as one short word of safe characters, for a line an agent reads: its end is kept. */
+const safeName = (path: string) => path.replace(/[^A-Za-z0-9._@\/+-]/g, "_").slice(-24);
+
+/**
+ * Stricter handling of files that cannot be read as text. Every lane applies it: any change to a tree that keeps or gains
+ * one holds it. The added and changed ones are named first.
+ */
+export function unreadHold(old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): { say: string; detail: string } | undefined {
+  const unread = [...now].filter(([, e]) => e.kind === "file" && asText(e.bytes) === undefined);
+  if (!unread.length) return undefined;
+  const same = (path: string, e: TreeEntry) => old.has(path) && sameEntry(old.get(path)!, e);
+  if (old.size === now.size && [...now].every(([path, e]) => same(path, e))) return undefined;
+  const paths = [...unread.filter(([p, e]) => !same(p, e)), ...unread.filter(([p, e]) => same(p, e))].map(([p]) => p);
+  // Short, since the digest cuts a line at 200 characters and the waiver hash follows: one file, the rest counted. The detail, for the run log, names every one.
+  const more = paths.length - 1;
+  return {
+    say: `${safeName(paths[0]!)}${more ? ` +${more}` : ""} cannot be read as text, agent to read`,
+    detail: `${paths.length} file${more ? "s" : ""} cannot be read as text: ${paths.map(pathText).join(", ")}`,
+  };
+}
+
 /**
  * The review body: one "=== <path> (status: ...) ===" block per added, removed or changed entry. A text file by its line
  * diff, a binary file by size and hash, a symlink by its target (marked when it resolves outside the item), a directory by
  * its mode; a file mode other than 644 or a changed mode is in the header. A directory added or removed at 755 is left to its files.
  */
-/** Holds a tree that adds or changes a file that cannot be read as text: the reason names every such file. Every lane applies it. */
-export function unreadHold(old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): string | undefined {
-  const paths: string[] = [];
-  for (const [path, e] of now) {
-    if (e.kind !== "file" || asText(e.bytes) !== undefined) continue;
-    const was = old.get(path);
-    if (was?.kind === "file" && was.mode === e.mode && Buffer.from(was.bytes).equals(Buffer.from(e.bytes))) continue;
-    paths.push(pathText(path));
-  }
-  return paths.length ? `cannot be read as text: ${paths.join(", ")}` : undefined;
-}
-
 export function treeDiff(old: Map<string, TreeEntry>, now: Map<string, TreeEntry>, word = "plugin"): string {
   const blocks: string[] = [];
   const describe = (files: Map<string, TreeEntry>, p: string, e: TreeEntry | undefined) =>
@@ -573,8 +582,8 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
         const ok = await decide(label, p, latest.version, upgrade, hash, old, now.files);
         if (!ok.approved) {
           res.held.push(`${label}:${p.id}`);
-          const why = (ok.whole ? pathText : partText)(ok.reason ?? "review FLAG");
-          log(`${label}: ${p.id} held: ${why}; to take it: oupdate waive add --state-dir ${env.stateDir} --eco ${adapter.eco} --name ${p.id} --version ${verText(latest.version)} --sha256 ${hash} --reason <why> --who <you>`);
+          const why = partText(ok.reason ?? "review FLAG");
+          log(`${label}: ${p.id} held: ${ok.detail ? pathText(ok.detail) : why}; to take it: oupdate waive add --state-dir ${env.stateDir} --eco ${adapter.eco} --name ${p.id} --version ${verText(latest.version)} --sha256 ${hash} --reason <why> --who <you>`);
           tail.push(`${p.id} ${upgrade} held (${why}) waive sha256 ${hash}`);
           return undefined;
         }
@@ -730,7 +739,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
   }
 
   /** The verdict for this candidate: a waiver, a stored verdict for the same plugin and tree hash, else a review (stored). */
-  async function decide(label: string, p: I, to: string, upgrade: string, hash: string, old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): Promise<{ approved: boolean; reason?: string; whole?: true }> {
+  async function decide(label: string, p: I, to: string, upgrade: string, hash: string, old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): Promise<{ approved: boolean; reason?: string; detail?: string }> {
     const w = findWaiver(waivers, { eco: adapter.eco, name: p.id, version: to, sha256: hash });
     if (w) {
       log(`${label}: ${p.id} ${verText(to)}: waived by ${partText(w.who)} (${partText(w.reason)})`);
@@ -741,7 +750,8 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
     const other = out ? `symlink ${partText(out)} points outside the ${adapter.word}` : adapter.screenCandidate?.(old, now);
     // A waiver releases every hold on the candidate, so the files that cannot be read are named beside any other.
     const unread = unreadHold(old, now);
-    if (unread) return { approved: false, reason: other ? `${unread}, ${other}` : unread, whole: true };
+    const and = (s: string) => (other ? `${s}, ${other}` : s);
+    if (unread) return { approved: false, reason: and(unread.say), detail: and(unread.detail) };
     if (other) return { approved: false, reason: other };
     const stored = verdicts.find((v) => v.id === p.id && v.sha256 === hash);
     if (stored) {

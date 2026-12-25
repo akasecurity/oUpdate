@@ -261,7 +261,7 @@ describe("apply", () => {
     const r = await w.go();
     expect(w.calls.filter((c) => c.startsWith("pi "))).toEqual([]);
     expect(w.reviews).toEqual([]);
-    expect(r.rows[0]).toContain(`held (cannot be read as text: dep/data.bin) waive sha256 ${treeHash(cand)}`);
+    expect(r.rows[0]).toContain(`held (dep/data.bin cannot be read as text, agent to read) waive sha256 ${treeHash(cand)}`);
   });
 
   test("a new install script in a dependency holds the update; the waiver hash is named and nothing is installed", async () => {

@@ -207,7 +207,8 @@ export function pinAdapter(cfg: PiPinConfig, o: { npm: string; registry: string;
     const out = [...files.keys()].find((path) => linkEscapes(files, path));
     const other = out ? `symlink ${partText(out)} points outside the package` : (installHookHold(new Map(), files) ?? originHold(files, o.registry));
     const unread = unreadHold(new Map(), files);
-    const hold = unread && other ? `${unread}, ${pathText(other)}` : (unread ?? other);
+    const and = (s: string) => (other ? `${s}, ${pathText(other)}` : s);
+    const hold = unread ? and(unread.say) : other;
     if (!hold) return undefined;
     // Held like a candidate, and waived the same way: by name, version and the tree hash.
     const hash = treeHash(files);
@@ -222,7 +223,7 @@ export function pinAdapter(cfg: PiPinConfig, o: { npm: string; registry: string;
       log(`${p.id} ${p.version}: waived by ${partText(w.who)} (${partText(w.reason)})`);
       return undefined;
     }
-    log(`${p.id} ${p.version}: held: ${hold}; to take it: oupdate waive add --state-dir ${env.stateDir} --eco pi-package --name ${p.id} --version ${p.version} --sha256 ${hash} --reason <why> --who <you>`);
+    log(`${p.id} ${p.version}: held: ${unread ? and(unread.detail) : hold}; to take it: oupdate waive add --state-dir ${env.stateDir} --eco pi-package --name ${p.id} --version ${p.version} --sha256 ${hash} --reason <why> --who <you>`);
     return `${hold}) waive sha256 ${hash}`;
   };
 
