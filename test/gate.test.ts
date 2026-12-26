@@ -434,6 +434,25 @@ describe("runGate", () => {
     expect(body).toContain("/etc/passwd");
   });
 
+  // The commit status is as public as the comment, and cut shorter.
+  for (const [what, fail] of [
+    ["a forge error", "statusOf"],
+    ["a lockfile that cannot be read", "readFile"],
+  ] as const) {
+    test(`no folder name survives in the commit status: ${what}`, async () => {
+      for (let pad = 150; pad < 200; pad += 3) {
+        const forge = memForge({ "b:bun.lock": LOCK("2.8.1"), "h1:bun.lock": LOCK("2.8.3") });
+        forge[fail] = async () => {
+          throw new Error(`${"x".repeat(pad)} /opt/builder/tool/cli.js`);
+        };
+        await runGate({ forge, repo: "o/r", review: async (c) => result(c, "land") });
+        const status = forge.log.find((l) => l.startsWith("status h1 pending"))!;
+        expect(status).toContain("xxx");
+        expect(status).not.toMatch(/\/opt|builde|\/tool/);
+      }
+    });
+  }
+
   test("a forge error on one PR holds that PR at pending and the others are still gated", async () => {
     const forge = memForge({ "b:bun.lock": LOCK("2.8.1"), "h1:bun.lock": LOCK("2.8.3"), "h3:bun.lock": LOCK("2.8.3") });
     const inner = forge.statusOf;

@@ -685,7 +685,7 @@ export async function runGate(a: GateArgs): Promise<GatePull[]> {
     } catch (e) {
       // One PR's forge error holds that PR, never the run: the others are still gated. The status is best effort.
       const why = `gate error: ${e instanceof Error ? e.message : String(e)}`;
-      await a.forge.setStatus(a.repo, pr.headSha, { state: "pending", context, description: why.slice(0, 200) }).catch(() => {});
+      await a.forge.setStatus(a.repo, pr.headSha, { state: "pending", context, description: noLocal(why).slice(0, 200) }).catch(() => {});
       out.push({ number: pr.number, state: "pending", results: [] });
     }
   }
@@ -728,7 +728,7 @@ async function gatePull(a: GateArgs, pr: Pull, self: string, paths: string[], co
   } catch (e) {
     // A lockfile that does not parse is never read as "no changes": hold the PR and say why.
     const why = e instanceof Error ? e.message : String(e);
-    await a.forge.setStatus(a.repo, pr.headSha, { state: "pending", context, description: why.slice(0, 200) });
+    await a.forge.setStatus(a.repo, pr.headSha, { state: "pending", context, description: noLocal(why).slice(0, 200) });
     await a.forge.upsertComment(a.repo, pr.number, MARKER, assemble([MARKER, `**oupdate: pending** (${paths.map((p) => codeDetail(p)).join(", ")})`, "", codeDetail(why)]));
     return { number: pr.number, state: "pending", results: [], undecided: "lockfile unreadable" };
   }
