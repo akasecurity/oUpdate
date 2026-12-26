@@ -3086,7 +3086,7 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
             ...(scope === "ranked" && rankedTotal > texts.length ? [`${rankedTotal - texts.length} ranked parts not reviewed`] : []),
             "needs a human",
             // What failed when the budget ran out (an outage that ate it), at the end: readers match the start of the detail.
-            ...(lastTry ? [`last try: ${noLocalLine(stripTerminal(noLocalLine(lastTry))).slice(0, 200)}`] : []),
+            ...(lastTry ? [`last try: ${noLocalLine(stripTerminal(noLocalLine(lastTry.replace(/\s+/g, " ")))).slice(0, 200)}`] : []),
           ];
           layers.push({ layer: "reviewer", verdict: "stop", detail: budgetParts.join("; ") });
         } else if (scope === "ranked")

@@ -83,6 +83,22 @@ describe("a control character in the last try leaves no folder behind", () => {
   });
 });
 
+describe("the last-try line keeps no folder below any kind of space, or after a color code", () => {
+  const detail = async (message: string) => {
+    const reviewer: Reviewer = { name: "r", review: async () => (await Bun.sleep(30), Promise.reject(new Error(message))) };
+    return (await run(reviewer, 20)).layers.find((l) => l.layer === "reviewer")!.detail;
+  };
+  test("non-ASCII spaces", async () => {
+    // Fails on: the \s+ collapse in the last-try line (review.ts): noLocalLine collapses ASCII whitespace only, so these ended the path.
+    for (const gap of ["\u00a0", "\u202f", "\u2028", "\ufeff"])
+      expect(await detail(`open /srv/a${gap}b/alice/x.js`)).toContain("last try: part 1/1: open …/x.js");
+  });
+  test("a color code before the path", async () => {
+    // Fails on: the inner noLocalLine of the last-try line (review.ts): stripTerminal drops the ESC first, and "[31m/srv" reads as part of a word.
+    expect(await detail("open \u001b[31m/srv/alice/x.js")).not.toContain("alice");
+  });
+});
+
 describe("what a reviewer failure is worth asking again", () => {
   for (const [what, make] of [
     ["a 422", () => status(422)],
