@@ -78,6 +78,8 @@ export interface ApplyResult {
   /** The summary block. */
   summary: string[];
   rc: 0 | 1;
+  /** The tokens of what failed, as the result file lists them. */
+  failed: string[];
   /** What the brew phase decided per name, as data (readiness.ts reads it; never parsed back out of the log text). */
   plan: ApplyPlan;
   /** A dry run's `brew update` failed: its rc, or "timeout" (the run went on against the index as it is). Absent otherwise. */

@@ -8,6 +8,8 @@
 // restart waiter the apply run starts (see apply/owner-waiter.ts); not meant to be run by hand.
 
 import { SIGHUP_IGNORED_AT_START } from "../sighup.ts";
+import { noLocal, noLocalLine } from "../ident.ts";
+import { stripTerminal } from "../review.ts";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { homedir, hostname, userInfo } from "node:os";
@@ -33,6 +35,7 @@ import { appRoot, parseLaunchdArgs, stableKegPath, type LaunchdArgs } from "./la
 import { parseScheduleArgs, type ScheduleArgs } from "./schedule.ts";
 import { HOST_OK, outcomeLines, type Read } from "./outcome.ts";
 import { readLockInventory, readRegularFile } from "./lock-inventory.ts";
+import { failureTail } from "../apply/failure-tail.ts";
 import { sweepReadLines } from "../apply/tailscale-sweep-read.ts";
 import { leavesQueuedTailscaleAlone, queuedLeftAloneText } from "../apply/tailscale-root-copy.ts";
 import { inventoryLines, pluginDrift, type InvFs } from "../apply/plugin-inventory.ts";
@@ -506,6 +509,17 @@ export interface ApplyDeps {
   stdinIsTTY?: boolean;
   /** Whether SIGHUP was ignored at the start (default: read from the OS at load, src/sighup.ts; unknown counts as not ignored). */
   hupIgnored?: boolean;
+  /**
+   * The process, watched from the run's start to its own end (the CLI passes it): an error nothing caught, or an exit with a code the run did not give, is
+   * named in one last "oupdate: exit <code>: ..." line. Absent: only the run's own result is named.
+   */
+  proc?: {
+    on(event: "exit", f: (code: number) => void): unknown;
+    on(event: "uncaughtException" | "unhandledRejection", f: (e: unknown) => void): unknown;
+    exit(code: number): unknown;
+  };
+  /** Where the stack of an error nothing caught goes (default: stderr). */
+  err?: (l: string) => void;
 }
 
 /**
@@ -525,6 +539,55 @@ export function logFileFor(c: Extract<HostCommand, { mode: "apply" | "gatekeeper
  */
 export function digestPath(logFile: string): string {
   return logFile.replace(/\.[^./]*$/, "") + ".digest.md";
+}
+
+/** Terminal codes, whole: with only the escape byte gone, the rest of a code would stand before a path and hide it from noLocal. */
+const CODES = /(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[()*+][0-~]/g;
+
+/**
+ * A text as lines with the folders of this machine cut. A line break inside a path is taken out first (a folder name can hold one): a line that
+ * ends inside a path and one that goes on with more of it are one. Each line is scrubbed, its codes and control characters removed, and scrubbed again.
+ */
+function localLines(text: string): string[] {
+  const joined: string[] = [];
+  for (const l of text.split(/(?:\r?\n|[\u2028\u2029])+/)) {
+    const last = joined.at(-1);
+    if (last !== undefined && /\/[^'"`()]*$/.test(last) && /^(?!\s+at )[^'"`()/]*\//.test(l)) joined[joined.length - 1] = `${last} ${l}`;
+    else joined.push(l);
+  }
+  return joined.map((l) => {
+    const indent = /^ */.exec(l)![0];
+    return indent + noLocal(stripTerminal(noLocalLine(l.slice(indent.length)).replace(CODES, "")));
+  });
+}
+
+/** What a thrown value says; a plain object by its fields, not "[object Object]". */
+function thrownText(e: unknown, stack = false): string {
+  try {
+    if (e instanceof Error) return stack && typeof e.stack === "string" ? e.stack : String(e);
+    return e !== null && typeof e === "object" ? Bun.inspect(e) : String(e);
+  } catch {
+    return "a thrown value that cannot be shown";
+  }
+}
+
+/** An error with its causes, and the errors of an AggregateError, as lines for a log: folders of this machine cut first, then each line masked and cut (failureTail). */
+function errorReport(e: unknown): string[] {
+  const lines: string[] = [];
+  const seen = new Set<unknown>();
+  const queue: { at: unknown; as: string }[] = [{ at: e, as: "" }];
+  while (queue.length && seen.size < 5) {
+    const { at, as } = queue.shift()!;
+    if (seen.has(at)) continue;
+    seen.add(at);
+    const part = localLines(thrownText(at, true)).flatMap((l) => failureTail(l));
+    if (as && part.length) part[0] = `${as}: ${part[0]}`;
+    lines.push(...part);
+    if (at instanceof AggregateError) queue.push(...at.errors.map((x) => ({ at: x, as: "one of" })));
+    if (at instanceof Error && at.cause !== undefined) queue.push({ at: at.cause, as: "caused by" });
+  }
+  const left = new Set(queue.map((q) => q.at).filter((at) => !seen.has(at))).size;
+  return [...lines.slice(0, 200), ...(left ? [`${left} more errors not shown`] : [])];
 }
 
 /**
@@ -572,6 +635,44 @@ export async function applyMain(c: Extract<HostCommand, { mode: "apply" | "gatek
     }
     out(l);
   };
+  // The last line of a non-zero end. `given` is the code the run returned, once it has; `said` the code already named.
+  let given: number | undefined;
+  let said: number | undefined;
+  const sayExit = (code: number, why: string) => {
+    said = code;
+    emit(`oupdate: exit ${code}: ${why}`, true);
+  };
+  const err = deps.err ?? ((l: string) => console.error(l));
+  const uncaught = (e: unknown) => {
+    const text = thrownText(e);
+    // A plain object is shown on several lines: all of them are its name.
+    // A message that starts with a line break leaves only the name on the first line: the next one is its text.
+    const all = localLines(text);
+    const first = !(e instanceof Error) ? all.join(" ") : /^\w*Error: *$/.test(all[0]!) && all[1] ? `${all[0]!.trim()} ${all[1].trim()}` : all[0]!;
+    sayExit(1, `an error nothing caught: ${failureTail(first).join(" ").slice(0, 300)}`);
+    // What Bun's own report would have shown: the stack, every line of the message and each cause.
+    for (const l of errorReport(e)) {
+      if (cfg.logFile && !logBroken) {
+        try {
+          appendFileSync(cfg.logFile, `${l}\n`);
+        } catch {
+          logBroken = true;
+        }
+      }
+      try {
+        err(l);
+      } catch {
+        // stderr gone: the log file still has the line
+      }
+    }
+    deps.proc!.exit(1);
+  };
+  deps.proc?.on("uncaughtException", uncaught);
+  deps.proc?.on("unhandledRejection", uncaught);
+  deps.proc?.on("exit", (code) => {
+    // A stop by a signal has its own line.
+    if (code !== 0 && code !== said && stopCode === undefined) sayExit(code, `the process ended with this code after the run gave ${given ?? "no result"}`);
+  });
   const real = c.mode === "apply" && !c.dryRun;
   const label = c.mode === "apply" ? (c.dryRun ? "oupdate dry run" : `oupdate-${deps.previousUpdater ?? DEFAULT_COMPAT.previousUpdater}`) : `oupdate --gatekeeper-${c.action}`;
   const stopped = (why: string) =>
@@ -609,7 +710,11 @@ export async function applyMain(c: Extract<HostCommand, { mode: "apply" | "gatek
       mkdirSync(cfg.stateDir, { recursive: true });
       const g = await gatekeeperAction(cfg, deps.exec, c.action, c.cask);
       for (const l of g.lines) emit(l);
-      return { text: lines.join("\n"), rc: await settle(g.rc) };
+      given = await settle(g.rc);
+      // The action says why in its own lines, not always in the last one (an approval ends with the files still held): that line is named again.
+      const why = g.lines.find((l) => /quarantine kept|kept quarantined/.test(l)) ?? g.lines.find((l) => /nothing|could not be read|cannot read|left alone|restored quarantine on 0 /.test(l));
+      if (given !== 0 && stopCode === undefined) sayExit(given, noLocalLine(why ?? "").trim().slice(0, 300) || `nothing was ${c.action === "approve" ? "released" : "restored"} for ${c.cask}`);
+      return { text: lines.join("\n"), rc: given };
     }
     if (!c.dryRun) mkdirSync(cfg.stateDir, { recursive: true });
     // config.json's mtime before the run: the backup cleanup is skipped if it changed meanwhile.
@@ -645,10 +750,16 @@ export async function applyMain(c: Extract<HostCommand, { mode: "apply" | "gatek
     } catch (e) {
       out(`WARNING: could not build the digest (${e instanceof Error ? e.message : String(e)})`);
     }
-    return { text: lines.join("\n"), rc: await settle(logBroken ? 1 : r.rc) };
+    given = await settle(logBroken ? 1 : r.rc);
+    if (given !== 0 && stopCode === undefined) {
+      const why = [logBroken ? "the log file could not be written" : "", r.rc ? (r.failed.length ? `failed: ${r.failed.join(", ").slice(0, 300)}` : "a step of the run failed") : ""].filter(Boolean).join("; ");
+      sayExit(given, why);
+    }
+    return { text: lines.join("\n"), rc: given };
   } catch (e) {
     if (stopCode !== undefined) return { text: lines.join("\n"), rc: await settle(2) };
-    stopped(`exited 2 (${e instanceof Error ? e.message : String(e)})`);
+    stopped(`exited 2 (${noLocalLine(e instanceof Error ? e.message : String(e))})`);
+    said = 2; // the line above is the last one: the caller ends with 2
     throw e;
   } finally {
     for (const [sig, f] of handlers) signals.off(sig, f);
