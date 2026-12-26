@@ -31,6 +31,14 @@ export function noLocal(text: string): string {
   return text.replace(/file:\/\/[^/\s]*(?=\/)/g, "").replace(local, "…/");
 }
 
+/**
+ * noLocal for a text that is about to be cut or shown on one line: ASCII whitespace runs become one space first. A folder name's words are
+ * joined by single spaces for noLocal, so a longer run would end the path there and leave the folders below it.
+ */
+export function noLocalLine(text: string): string {
+  return noLocal(text.replace(/[ \t\n\r\f\v]+/g, " "));
+}
+
 /** Text from a lockfile as it may be printed: anything outside a plain identifier charset is written as \u{hex}, and long text is cut. */
 export function shown(text: string | null | undefined): string {
   const t = text ?? "";

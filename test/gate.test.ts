@@ -411,6 +411,28 @@ describe("runGate", () => {
     }
   });
 
+  // A run of whitespace in a folder name is one space in the posted text, so it is one space before the scrub too.
+  test("whitespace runs in a folder name keep no folder below them in the comment", () => {
+    const c: Change = { name: "x", from: "1.0.0", to: "1.0.1", eco: "npm" };
+    for (const path of ["/srv/a  b/alice/x.js", "/Volumes/My\tDisk/alice/x.js", "/srv/a \n b/alice/x.js"]) {
+      const layers: ReviewResult["layers"] = [{ layer: "scan", verdict: "error", detail: `open ${path}` }];
+      const text = comment("abc", "`bun.lock`", "failure", [{ ...result(c, "hold"), layers }], []);
+      expect(text).toContain("scan error: `open …/x.js`");
+    }
+  });
+
+  test("whitespace runs in a folder name keep no folder below them in either commit status", async () => {
+    for (const fail of ["statusOf", "readFile"] as const) {
+      const forge = memForge({ "b:bun.lock": LOCK("2.8.1"), "h1:bun.lock": LOCK("2.8.3") });
+      forge[fail] = async () => {
+        throw new Error("open /srv/a  b/alice/x.js");
+      };
+      await runGate({ forge, repo: "o/r", review: async (c) => result(c, "land") });
+      const status = forge.log.find((l) => l.startsWith("status h1 pending"))!;
+      expect(status).toEndWith("open …/x.js");
+    }
+  });
+
   test("no local path reaches the comment from an error text, counted or not", async () => {
     const forge = one();
     const at = `${tmpdir()}/oupdate-dl-x1/pkg.tgz`;

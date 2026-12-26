@@ -65,6 +65,15 @@ describe("an error text is scrubbed before it is cut", () => {
   });
 });
 
+describe("whitespace runs in a folder name keep no folder below them", () => {
+  test("a command reviewer's stderr", async () => {
+    const code = `process.stderr.write(${JSON.stringify("open /srv/a  b/alice/x.js")}); process.exit(3)`;
+    const e = await commandReviewer({ name: "c", argv: [process.execPath, "-e", code] }).review("p").then(() => "answered", (x) => (x as Error).message);
+    expect(e).toBe("reviewer c exit 3: open …/x.js");
+  });
+
+});
+
 describe("what a reviewer failure is worth asking again", () => {
   for (const [what, make] of [
     ["a 422", () => status(422)],

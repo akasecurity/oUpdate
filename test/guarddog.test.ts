@@ -9,6 +9,27 @@ const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
 const fake = join(import.meta.dir, "fixtures/fake-guarddog.ts");
 
+describe("a failed scanner's stderr is scrubbed before it is cut", () => {
+  const failing = async (line: string) => {
+    const code = `process.stderr.write(${JSON.stringify(line)}); process.exit(1)`;
+    return guarddogScanner({ name: "guarddog", argv: [process.execPath, "-e", code] })
+      .scan("npm", files({ "i.js": "a" }))
+      .then(() => "scanned", (x) => (x as Error).message);
+  };
+
+  test("wherever the cut falls in the path", async () => {
+    for (let pad = 280; pad < 300; pad += 2) {
+      const e = await failing(`${"x".repeat(pad)} /opt/builder/tool/cli.js`);
+      expect(e).toContain("exit 1: x");
+      expect(e).not.toMatch(/\/opt|builde|\/tool/);
+    }
+  });
+
+  test("with whitespace runs in a folder name", async () => {
+    expect(await failing("open /srv/a  b/alice/x.js")).toBe("scanner guarddog exit 1: open …/x.js");
+  });
+});
+
 describe("parseGuardDog", () => {
   test("real sandbox output: one finding per matched location, empty rules ignored", () => {
     const out = readFileSync(join(import.meta.dir, "fixtures/guarddog-npm-probe.json"), "utf8");

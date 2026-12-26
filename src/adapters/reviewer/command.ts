@@ -12,7 +12,7 @@
 // is called, so time spent waiting behind another review counts against it, and a call
 // whose cap runs out while it waits never starts its command.
 
-import { noLocal } from "../../ident.ts";
+import { noLocalLine } from "../../ident.ts";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -73,7 +73,7 @@ export function commandReviewer(cfg: CommandReviewerConfig): Reviewer {
         try {
           const r = await realExec(cfg.argv, { cwd: dir, stdin: prompt, timeoutMs: capped ? left : own });
           if (r.timedOut) throw capped ? spent() : new ReviewerError(`reviewer ${cfg.name} timed out`, false, false, "timeout");
-          if (r.rc !== 0) throw new Error(`reviewer ${cfg.name} exit ${r.rc}: ${noLocal(r.err.trim()).slice(0, 300)}`);
+          if (r.rc !== 0) throw new Error(`reviewer ${cfg.name} exit ${r.rc}: ${noLocalLine(r.err.trim()).slice(0, 300)}`);
           return r.out;
         } finally {
           // Best effort: a reviewer still writing during its kill grace can make this throw, which must not mask the result.
