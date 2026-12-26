@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { lapTimer } from "./machine-speed.ts";
+import { growthOn, HANG_GUARD_MS, linearLimit } from "./machine-speed.ts";
 import { prepass } from "../src/prepass.ts";
 
 // OUP-456: a load of a parameter or catch binding (require(n)) is held when a same-file call site, read one level, passes it a value that is not a
@@ -328,13 +328,15 @@ test("require.resolve given as a callback loads nothing", () => {
   expect(held(`[${D}].map(require.resolve);\n`)).toBe(false);
 });
 
-test("30000 loads of distinct callback parameters are read in bounded time", () => {
+// Judged by growth, not by a fixed time: a busy host takes several times as long for the same work.
+test("loads of distinct callback parameters are read in time linear in their number", () => {
   // Fails on: a whole-file scan per distinct loaded name in paramRead (quadratic; the budget never trips because only matches were charged).
-  const body = Array.from({ length: 30000 }, (_, i) => `[1].map(a${i} => require(a${i}));\n`).join("");
-  const t0 = lapTimer();
-  held(body);
-  expect(t0()).toBeLessThan(15_000);
-}, 30_000);
+  const body = (n: number) => Array.from({ length: n }, (_, i) => `[1].map(a${i} => require(a${i}));\n`).join("");
+  const [small, large] = [body(1000), body(4000)];
+  // Both are read to the end and released: a read that gave up early would be cheap whatever the scan costs.
+  expect([held(small), held(large)]).toEqual([false, false]);
+  expect(growthOn(held, small, large, { confirm: linearLimit(4) })).toBeLessThan(linearLimit(4));
+}, HANG_GUARD_MS);
 
 // OUP-520: an exported loader is called by any file that requires it, with values the read of its own file does not see: a literal relative load of
 // the file from another file of the package holds it. Before the fix the sibling call was never read and the export released the load.
