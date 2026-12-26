@@ -50,10 +50,12 @@ async function listed(rt: RunCtx, cask: string): Promise<"yes" | "no" | "unread"
 
 async function report(rt: RunCtx, cask: string): Promise<void> {
   const fix = `brew install --cask ${cask}`;
-  rt.log.push(`  ${cask}: REMOVED, not reinstalled — ${fix}`);
+  // The record cannot tell a cask the reinstall removed from one later uninstalled by hand, so the way out of the latter is named (OUP-824).
+  const drop = `uninstalled on purpose? take it out of ${removedCasksPath(rt.cfg.stateDir)}`;
+  rt.log.push(`  ${cask}: REMOVED, not reinstalled — ${fix} (${drop})`);
   rt.b.failed.push(`cask-removed:${cask}`);
   rt.b.flagged = true;
-  await rt.notify(`⚠️ <b>${rt.host} ${cask} REMOVED, not reinstalled</b>\nA failed brew reinstall left it uninstalled. Fix: ${fix}\nLog: ${rt.cfg.logFile ?? "-"}`);
+  await rt.notify(`⚠️ <b>${rt.host} ${cask} REMOVED, not reinstalled</b>\nA failed brew reinstall left it uninstalled. Fix: ${fix} (${drop})\nLog: ${rt.cfg.logFile ?? "-"}`);
 }
 
 /** After a failed reinstall: a cask brew no longer lists is reported and recorded. One whose list cannot be read is recorded too: the app may be gone, and no later run would look. */

@@ -3087,6 +3087,11 @@ describe("an auto-updating cask with a prefixed bundle version brew will not upg
     expect(r.text).toContain("browser-x: REMOVED, not reinstalled — brew install --cask browser-x");
     expect(JSON.parse(r.files.get(REMOVED) ?? "{}")).toEqual({ casks: ["browser-x"] });
   });
+  test("a REMOVED report names the record to edit for a cask that was uninstalled on purpose (OUP-824)", async () => {
+    // Fails on: the record hint in report (removed-casks.ts): a cask uninstalled by hand failed every run with reinstalling as the only way out.
+    const r = await run({ casks: "", files: { [REMOVED]: JSON.stringify({ casks: ["browser-x"] }) }, answers: { [INFO]: { rc: 0, out: JSON.stringify({ casks: [] }) }, [LIST]: NOT_INSTALLED } });
+    expect(r.text).toContain(`browser-x: REMOVED, not reinstalled — brew install --cask browser-x (uninstalled on purpose? take it out of ${REMOVED})`);
+  });
   test("a reinstall that fails while brew still lists the cask is a plain failure, not REMOVED", async () => {
     // Fails on: the listed check: a failed download (nothing uninstalled) would be reported as removed.
     const r = await run({ ...base, upgradeRc: { "reinstall --cask browser-x": 1 }, answers: { [INFO]: info, [LIST]: { rc: 0, out: "browser-x 1.100.62.0,200.62\n" } } });
