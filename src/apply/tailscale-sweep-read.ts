@@ -1,7 +1,8 @@
 // The Tailscale sweep's reader (tailscaleSweepRead): prints one line per earlier host whose record for a version it can read, `<host> <version>` for a verified host and
 // `<host> <version> failed` for a failed one, which is what readSweep (tailscale-sweep.ts) parses. Each host writes its own record (<state>/tailscale-sweep/<version>.json);
 // this reads the others' over ssh, one `cat` of that one file each. Read-only: it writes nothing, and runs nothing on a host but that `cat`. A host it cannot read (no
-// record, a bad one, ssh failing or slow, a record of another host or another version) gets no line, so the turn check says "waiting for <host>", never "verified".
+// record, a bad one, a record of another host or another version) gets no line, so the turn check says "waiting for <host>", never "verified". A host that does not answer at all (ssh
+// fails with its own status 255, times out, or could not be started: realExec answers rc 127 with spawnFailed and does not throw) gets `<host> <version> unanswered`, so the turn check names it: "waiting for <host>: it gave no answer".
 //
 // The ssh keeps its defaults for the host key (an unknown host key is not accepted on its own; the host must already be known) and never asks for a password (BatchMode).
 // Every piece of the argv is checked first: a host name is a plain DNS name, the state folder an absolute path of plain characters, the version plain characters.
@@ -13,6 +14,8 @@ import { recordName, sameVersion, type SweepStatus } from "./tailscale-sweep.ts"
 export const SSH_TIMEOUT_MS = 20_000;
 const CONNECT_SECONDS = 10;
 const RECORD_MAX_BYTES = 4096;
+/** The exit status of ssh itself when it could not connect or log in (the `cat` of a missing record exits 1 and is an answer). */
+const SSH_FAILED = 255;
 export const MAX_HOSTS = 64;
 /** A value shown in a message: JSON-quoted, cut at 64 characters, with DEL, the C1 controls and the line separators U+2028/U+2029 written out (JSON.stringify leaves them raw). */
 export const shown = (s: string): string => JSON.stringify(s.slice(0, 64)).replace(/[\u007f-\u009f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
@@ -89,9 +92,10 @@ export async function sweepReadLines(exec: Exec, hosts: readonly string[], state
       try {
         r = await exec(sshArgv(host, (dir ?? stateDir)!, version), { timeoutMs: SSH_TIMEOUT_MS, maxBytes: RECORD_MAX_BYTES, soft: true });
       } catch {
-        return undefined;
+        return `${host} ${version} unanswered`;
       }
-      if (r.rc !== 0 || r.timedOut || r.truncated) return undefined;
+      if (r.timedOut || r.spawnFailed || r.rc === SSH_FAILED) return `${host} ${version} unanswered`;
+      if (r.rc !== 0 || r.truncated) return undefined;
       const status = recordStatus(r.out, host, version);
       return status ? (status === "failed" ? `${host} ${version} failed` : `${host} ${version}`) : undefined;
     }),

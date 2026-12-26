@@ -126,6 +126,15 @@ describe("the turn in the canary order", () => {
     expect(turnFor("host-b", ORDER, undefined, false)).toEqual({ go: false, why: "waiting for host-a: tailscaleSweepRead not set" });
     expect(turnFor("host-g", ORDER, undefined, false).why).toBe("waiting for host-f: tailscaleSweepRead not set");
   });
+  test("a host the reader could not reach is named in the reason; one that only has no record yet is not said to be unreachable", () => {
+    // Fails on: the unanswered line of parseSweepList and the missing-host reason of turnFor (tailscale-sweep.ts).
+    const read = parseSweepList(`host-a 1.80.2\nhost-b 1.80.2 unanswered\n`, "1.80.2");
+    expect(read?.get("host-b")).toBe("unanswered");
+    expect(turnFor("host-c", ORDER, read, true)).toEqual({ go: false, why: "waiting for host-b: it gave no answer to the reader (ssh failed or timed out)" });
+    expect(turnFor("host-c", ORDER, parseSweepList("host-a 1.80.2\n", "1.80.2"), true)).toEqual({ go: false, why: "waiting for host-b" });
+    // A failed host before it still stops the sweep first.
+    expect(turnFor("host-d", ORDER, parseSweepList("host-a 1.80.2 failed\nhost-b 1.80.2 unanswered\nhost-c 1.80.2\n", "1.80.2"), true).why).toBe("the sweep stopped at host-a: its verify failed");
+  });
   test("a reader that gave no answer is not our turn", () => {
     expect(turnFor("host-b", ORDER, undefined, true)).toEqual({ go: false, why: "waiting for host-a: tailscaleSweepRead gave no answer" });
   });
