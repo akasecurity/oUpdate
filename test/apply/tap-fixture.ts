@@ -61,8 +61,14 @@ export const realRuby = async (program: string, stdin: string) => {
   if (!ruby) throw new Error("these tests need a ruby on PATH");
   const p = Bun.spawn([ruby, "--disable-gems", "-e", program], { stdin: new TextEncoder().encode(stdin), stdout: "pipe", stderr: "ignore" });
   const out = await new Response(p.stdout).text();
-  return { rc: await p.exited, out };
+  const rc = await p.exited;
+  const u = p.resourceUsage();
+  lastRubyCpu = u?.cpuTime ? Number(u.cpuTime.total) / 1000 : Infinity; // microseconds, as a bigint
+  return { rc, out };
 };
+let lastRubyCpu = Infinity;
+/** The CPU milliseconds (user plus system) the Ruby process of the last realRuby call used: a bound on the work, which no host's load or speed stretches. */
+export const rubyCpuMs = (): number => lastRubyCpu;
 
 /**
  * One git call, hermetic: no user or system config, no auto gc or maintenance (a detached one can hold the output

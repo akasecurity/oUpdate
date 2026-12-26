@@ -2,13 +2,20 @@ import { describe, expect, test } from "bun:test";
 import { corpusPair } from "../acceptance/synthetic/corpus.ts";
 import { cargoBuildScript, ecosystemSignals, permissionsRemoved, workflowTriggers, workflowWriteGrants } from "../src/ecosystem-signals.ts";
 import { LARGE_FILE_BYTES, markLink, prepass, type FileMap } from "../src/prepass.ts";
-import { lapTimer, ROW_TIMEOUT_MS } from "./machine-speed.ts";
+import { growthOn, HANG_GUARD_MS, linearLimit, ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc.encode(v)]));
 const kinds = (s: { kind: string }[]) => s.map((x) => x.kind);
 const WF = ".github/workflows/ci.yml";
+// The cost rows below judge the CPU time of the read of an input `factor` times larger than another, both built before the first read (growthOn: best of several
+// reads of each, in turns): a linear read gives about `factor` and a quadratic one its square, so linearLimit(factor) lies between. No number of milliseconds is
+// compared, so no Mac's speed or load enters it; the row timeouts are hang guards only.
+const grows = (label: string, mk: (n: number) => [FileMap, FileMap], small: number, large: number, factor = 4, rounds = 3) => {
+  const g = growthOn(([a, b]: [FileMap, FileMap]) => ecosystemSignals(a, b), mk(small), mk(large), { rounds });
+  expect(g, `${label}: ${g.toFixed(1)}x the CPU time for ${factor}x the input`).toBeLessThan(linearLimit(factor));
+};
 
 describe("rust build.rs", () => {
   test("a new build.rs and a changed one are soft signals; an unchanged one and a build.rs-like name are none", () => {
@@ -295,21 +302,17 @@ describe("review fixes, round 4", () => {
 });
 
 describe("cost on hostile input stays linear", () => {
-  const timed = (label: string, f: () => unknown) => {
-    const t = lapTimer();
-    f();
-    const ms = t();
-    expect(ms, `${label}: ${ms.toFixed(0)} ms`).toBeLessThan(1000);
-  };
   const wf = (src: string) => files({ ".github/workflows/x.yml": src });
   const empty = files({});
 
   test("an unclosed flow bracket the parser refuses is not rejoined line by line", () => {
-    const a = "on: [push" + "\n  a: b".repeat(40_000) + "\n";
-    expect(() => Bun.YAML.parse(a)).toThrow();
-    timed("on: [push + 40,000 lines", () => ecosystemSignals(empty, wf(a)));
-    timed("x: [ x 20,000", () => ecosystemSignals(empty, wf("x: [\n".repeat(20_000))));
-  }, ROW_TIMEOUT_MS);
+    const a = (n: number) => "on: [push" + "\n  a: b".repeat(n) + "\n";
+    expect(() => Bun.YAML.parse(a(40_000))).toThrow();
+    // Fails on: the join of a flow bracket's lines in the fallback reader of ecosystemSignals, which must not rejoin the text line by line (quadratic).
+    grows("on: [push + lines", (n) => [empty, wf(a(n))], 40_000, 160_000);
+    // Fails on: the same join for `x: [` repeated, which opens a new bracket on every line.
+    grows("x: [ repeated", (n) => [empty, wf("x: [\n".repeat(n))], 20_000, 80_000);
+  }, HANG_GUARD_MS);
 
   test("a join stops at an indent-0 line and after 200 lines", () => {
     expect([...workflowTriggers("x: [\non: pull_request_target\n")]).toEqual(["pull_request_target"]);
@@ -319,39 +322,45 @@ describe("cost on hostile input stays linear", () => {
   });
 
   test("a long run of letters in a flow permissions value, and a Go file of blank lines, are read once", () => {
-    timed("permissions: { + 200,000 letters", () => ecosystemSignals(empty, wf("permissions: {" + "a".repeat(200_000) + "\n")));
-    timed("2,000,000 blank lines of Go", () => ecosystemSignals(files({ "main.go": "package main\n" }), files({ "main.go": "package main\n" + "\n".repeat(2_000_000) + "func main() {}\n" })));
-  }, ROW_TIMEOUT_MS);
+    // Fails on: the reader of a flow permissions value in ecosystemSignals, which must read the run of letters once (quadratic).
+    grows("permissions: { + letters", (n) => [empty, wf("permissions: {" + "a".repeat(n) + "\n")], 200_000, 800_000);
+    // Fails on: the Go import reader in ecosystemSignals, which must step over a run of blank lines once (quadratic).
+    grows("blank lines of Go", (n) => [files({ "main.go": "package main\n" }), files({ "main.go": "package main\n" + "\n".repeat(n) + "func main() {}\n" })], 500_000, 2_000_000);
+  }, HANG_GUARD_MS);
 });
 
 describe("review fixes, round 6", () => {
   const wf = (src: string) => files({ [WF]: src });
-  const timed = (label: string, f: () => unknown) => {
-    const t = lapTimer();
-    f();
-    const ms = t();
-    expect(ms, `${label}: ${ms.toFixed(0)} ms`).toBeLessThan(1000);
-  };
 
   test("nested permissions keys at ever deeper indents are read in one pass", () => {
-    const src = Array.from({ length: 3000 }, (_, i) => " ".repeat(i + 1) + "permissions:").join("\n") + "\nbroken: [\n";
-    expect(src.length).toBeGreaterThan(4_000_000);
-    timed("3000 nested permissions keys", () => ecosystemSignals(files({}), files({ "action.yml": src })));
+    const mk = (keys: number) => Array.from({ length: keys }, (_, i) => " ".repeat(i + 1) + "permissions:").join("\n") + "\nbroken: [\n";
+    expect(mk(3000).length).toBeGreaterThan(4_000_000);
+    // The text grows with the square of the key count: 1500 keys against 3000 is a text 4 times as long (1.1 MB against 4.5 MB).
+    // Fails on: the permissions-block reader in ecosystemSignals, which must read each key's indent once; a rescan of the deeper lines for every key is quadratic in the text (16x for 4x).
+    grows("nested permissions keys", (keys) => [files({}), files({ "action.yml": mk(keys) })], 1500, 3000);
     expect([...workflowWriteGrants("jobs:\n  a:\n    permissions:\n      contents: write\n      issues: read\n    runs-on: x\n  b:\n    x: [\n")]).toEqual(["contents write"]);
   }, ROW_TIMEOUT_MS);
 
   test("a build script many manifests share is compared and reported once", () => {
-    const script = "fn main() {}\n" + "// pad\n".repeat(150_000);
     const toml = (i: number, v: string) => `[package]\nname = "c${i}"\nversion = "${v}"\nbuild = "../shared/gen.rs"\n`;
-    const old: Record<string, string> = { "shared/gen.rs": script };
-    const nu: Record<string, string> = { "shared/gen.rs": script };
-    for (let i = 0; i < 1000; i++) {
-      old[`c${i}/Cargo.toml`] = toml(i, "1.0.0");
-      nu[`c${i}/Cargo.toml`] = toml(i, "1.0.1");
-    }
+    // Manifests and script grow together (250 manifests and a 250 kB script against 1000 and 1 MB): read once, the cost is linear in the sum (4x); read again for each
+    // manifest it is the product (16x).
+    const sides = (manifests: number): [Record<string, string>, Record<string, string>] => {
+      const script = "fn main() {}\n" + "// pad\n".repeat(manifests * 150);
+      const old: Record<string, string> = { "shared/gen.rs": script };
+      const nu: Record<string, string> = { "shared/gen.rs": script };
+      for (let i = 0; i < manifests; i++) {
+        old[`c${i}/Cargo.toml`] = toml(i, "1.0.0");
+        nu[`c${i}/Cargo.toml`] = toml(i, "1.0.1");
+      }
+      return [old, nu];
+    };
+    const [old, nu] = sides(1000);
     const o = files(old);
-    timed("1000 manifests sharing a 1 MB script", () => expect(ecosystemSignals(o, files(nu))).toEqual([]));
-    nu["shared/gen.rs"] = script + "// changed\n";
+    expect(ecosystemSignals(o, files(nu))).toEqual([]);
+    // Fails on: the table of build scripts already compared in ecosystemSignals (cargoState): without it each manifest reads and compares the shared script again.
+    grows("manifests sharing a script", (m) => { const [a, b] = sides(m); return [files(a), files(b)]; }, 250, 1000);
+    nu["shared/gen.rs"] = nu["shared/gen.rs"] + "// changed\n";
     expect(ecosystemSignals(o, files(nu)).map((x) => [x.kind, x.path])).toEqual([["rust-build-script-changed", "shared/gen.rs"]]);
   }, ROW_TIMEOUT_MS);
 
@@ -401,13 +410,19 @@ describe("review fixes, round 8", () => {
   });
 
   test("CRLF comment lines between import and ( are read in linear time", () => {
-    const t = lapTimer();
-    ecosystemSignals(files({}), files({ "main.go": "package main\nimport" + "//a\r\n".repeat(40) + "x\n" }));
-    expect(t()).toBeLessThan(1000);
-  }, ROW_TIMEOUT_MS);
+    // Fails on: the Go import reader in ecosystemSignals, which must step over the comment lines between import and ( once (backtracking over the CRLF pairs is not linear).
+    grows("CRLF comment lines after import", (n) => [files({}), files({ "main.go": "package main\nimport" + "//a\r\n".repeat(n) + "x\n" })], 5_000, 20_000);
+    // An exponential pattern (each CRLF pair read two ways) costs about 12 times as much for each doubling of the pairs until the regex engine's backtrack limit,
+    // then the same for any size past it (and the engine answers faster after its first limit hit): 5,000 pairs against 20,000 would show a ratio of about 1. The
+    // cost of 12 pairs against 24 is where it grows. Each side is under 4,096 characters. Measured with the mutant `import(?:\s+)+\(` on Bun 1.5.0: 12.1x here, 1.9x for 5,000 against 20,000.
+    // Fails on: the Go import reader in ecosystemSignals, when a CRLF pair can be matched by two alternatives of one repeated group
+    grows("CRLF comment lines then ( after import, 12 against 24 pairs", (n) => [files({}), files({ "main.go": "package main\nimport" + "//a\r\n".repeat(n) + "x\n()" })], 12, 24, 2);
+  }, HANG_GUARD_MS);
 });
 
-describe("guard: every line reader stays linear on 1 MB of repeated input", () => {
+describe("guard: every line reader stays linear on a megabyte of repeated input", () => {
+  // 125 kB against 1 MB of the same filler: 8 times the input. A linear read measured up to 7.6x for 4x here (the YAML and cache effects of a bigger text), so the
+  // sizes are 8 apart: linear gives 8 to 11, a quadratic one 64, and the limit lies at 22.
   const SIZE = 1_000_000;
   const PATTERNS: Record<string, string> = {
     spaces: " ", tabs: "\t", newlines: "\n", "[": "[", "{": "{", quotes: '"', "import ": "import ", "permissions:": "permissions:", letters: "a",
@@ -416,7 +431,7 @@ describe("guard: every line reader stays linear on 1 MB of repeated input", () =
     // Lone carriage returns, a line end for YAML only.
     "a\\r": "a\r", "  a:\\r": "  a:\r", "- a\\r": "- a\r", '_ "C"\\r': '_ "C"\r', "`\\r": "`\r", "//`\\r": "//`\r", "/*\\r": "/*\r", "import (": "import (", 'import _"': 'import _"', '"\\\\\\r': '"\\\r',
   };
-  const fill = (p: string) => p.repeat(Math.ceil(SIZE / p.length));
+  const fill = (p: string, size: number) => p.repeat(Math.ceil(size / p.length));
   // Each entry wraps the filler so the line reader (not only the parser) reads it: a Go file, a Cargo.toml the TOML
   // parser refuses, and a workflow the YAML parser refuses. Bare, after the key the reader looks for, and before a lone \r
   // (a line end for ^ and $ but not for . or a split on \r?\n).
@@ -428,13 +443,12 @@ describe("guard: every line reader stays linear on 1 MB of repeated input", () =
   for (const [entry, { path, wrap }] of Object.entries(ENTRIES)) {
     for (const [name, pattern] of Object.entries(PATTERNS)) {
       test(`${entry}: ${name}`, () => {
-        for (const [i, src] of wrap(fill(pattern)).entries()) {
-          const t = lapTimer();
-          ecosystemSignals(files({ [path]: "" }), files({ [path]: src }));
-          const ms = t();
-          expect(ms, `${entry} ${name} form ${i}: ${ms.toFixed(0)} ms`).toBeLessThan(1000);
+        // Fails on: the line reader of the entry's kind in ecosystemSignals (a Go, Cargo.toml or workflow reader), which must read the filler once, not once per repeat (quadratic: 64x for 8x).
+        for (let i = 0; i < wrap("").length; i++) {
+          const mk = (size: number): [FileMap, FileMap] => [files({ [path]: "" }), files({ [path]: wrap(fill(pattern, size))[i]! })];
+          grows(`${entry} ${name} form ${i}`, mk, SIZE / 8, SIZE, 8, 7);
         }
-      }, ROW_TIMEOUT_MS);
+      }, HANG_GUARD_MS);
     }
   }
 });
@@ -709,18 +723,9 @@ describe("a list-form Cargo build key raises soft signals", () => {
     expect(run({ "Cargo.toml": "[x]\n" }, { "Cargo.toml": '[dependencies]\nbuild = ["a.rs"]\nbroken = [\n', "a.rs": "1" })).toEqual([]);
   });
   test("cost: an unterminated or huge list stays linear in size", () => {
-    const time = (n: number) => {
-      const body = `[package]\nbuild = [\n${'  "a.rs", # c\n'.repeat(n)}\nbroken = [\n`;
-      const f = { "Cargo.toml": body, "a.rs": "1" };
-      const t = lapTimer();
-      ecosystemSignals(files({ "Cargo.toml": "[package]\n" }), files(f));
-      return t();
-    };
-    time(1000);
-    const small = Math.max(time(20_000), 1);
-    const big = time(160_000);
+    const mk = (n: number): [FileMap, FileMap] => [files({ "Cargo.toml": "[package]\n" }), files({ "Cargo.toml": `[package]\nbuild = [\n${'  "a.rs", # c\n'.repeat(n)}\nbroken = [\n`, "a.rs": "1" })];
     // 8x the input: linear is about 8x; a quadratic reader would be about 64x.
-    expect(big / small, `${small.toFixed(0)} ms -> ${big.toFixed(0)} ms`).toBeLessThan(24);
-    expect(big).toBeLessThan(5000);
-  }, ROW_TIMEOUT_MS);
+    // Fails on: the reader of a build list in ecosystemSignals, which must read each entry of an unterminated list once (quadratic).
+    grows("an unterminated build list", mk, 20_000, 160_000, 8);
+  }, HANG_GUARD_MS);
 });

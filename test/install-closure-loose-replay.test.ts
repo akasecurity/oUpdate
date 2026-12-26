@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { growthOn, HANG_GUARD_MS, linearLimit } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -325,14 +326,14 @@ describe("a replayed line that runs a package runner an unresolved word names", 
 
 describe("a replayed line with many unclosed process substitutions is read in linear time", () => {
   // `node $K ` is a replayed line; each `<(` with no `)` after it must not scan to the end of the line again.
-  const took = (n: number): number => {
-    const t0 = performance.now();
-    details({ postinstall: "node $K " + "<(".repeat(n) });
-    return performance.now() - t0;
+  // The judgement is the growth of the read's CPU time (growthOn) on releases built before the timing starts: 4 times the opens gives about 4 for a linear
+  // read and 16 for a quadratic one; the limit lies between. No number of milliseconds is compared, so no Mac's speed or load enters it.
+  const sides = (n: number) => {
+    const scripts = { postinstall: "node $K " + "<(".repeat(n) };
+    return [mkSide("1.0.0", "x.js", scripts), mkSide("1.0.1", "y.js", scripts)] as const;
   };
   test("4n opens take under 8 times as long as n", () => {
-    took(2000);
-    const small = Math.max(took(10000), 1);
-    expect(took(40000) / small).toBeLessThan(8);
-  }, 120000);
+    // Fails on: the scan to the end of the line for each unclosed `<(` of a replayed line (the process-substitution reader in install-closure.ts)
+    expect(growthOn(([o, n]) => prepass("npm", o, n), sides(20000), sides(80000))).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS);
 });

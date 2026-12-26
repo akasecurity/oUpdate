@@ -5,7 +5,7 @@ import { LayerStore, LIMITS } from "../src/oci-fs.ts";
 import type { FileMap } from "../src/prepass.ts";
 import type { ImageEvidence } from "../src/targets/broker/answer.ts";
 import { specLayers, withTmp } from "./oci-helpers.ts";
-import { HANG_GUARD_MS, ROW_TIMEOUT_MS, lapTimer } from "./machine-speed.ts";
+import { HANG_GUARD_MS, ROW_TIMEOUT_MS, growthOn, lapTimer, linearLimit } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const map = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -329,16 +329,24 @@ describe("selection by a shell variable, no lexer left, no hang", () => {
     expect(src).not.toMatch(/function\\b\\s\*\\\*\?/); // the function-parameter pattern of the removed scan
   });
 
-  test("minified long identifier runs and a name repeated 100,000 times cost about what the same size of short tokens costs", () => {
+  test("minified long identifier runs and a name repeated 100,000 times are read in linear time", () => {
     const o = `const D="${BIG}";\n`;
-    const run = (added: string) => () => cutOf(o, `${o}${added}\n`);
-    const MB = 4 * 1024 * 1024;
-    const shortTokens = "x;".repeat(MB / 2);
-    expect(cutOf(o, `${o}${"a".repeat(MB)}\n`).cut).toBe(0);
+    const MB = 1024 * 1024;
+    expect(cutOf(o, `${o}${"a".repeat(4 * MB)}\n`).cut).toBe(0);
     expect(cutOf(o, `${o}${"D;".repeat(100_000)}\n`).cut).toBe(1);
-    expect(ratio(run("a".repeat(MB)), run(shortTokens))).toBeLessThan(10); // one long identifier
-    expect(ratio(run(Array.from({ length: 400_000 }, (_, i) => `v${i}`).join("+")), run(shortTokens))).toBeLessThan(10); // many distinct names
-    expect(ratio(run("D;".repeat(100_000)), run("x;".repeat(100_000)))).toBeLessThan(10); // one selected name, many times
+    // The CPU time of the read of an added text four times as long as another, both built before the first read (growthOn: best of several reads of each, in
+    // turns): a linear read gives about 4 and a quadratic one about 16, so linearLimit(4) lies between. No number of milliseconds is compared.
+    const growthOfAdded = (added: (n: number) => string, small: number, large: number): number => {
+      const pair = (n: number) => [map({ "package.json": pkg, "index.js": o }), map({ "package.json": pkg, "index.js": `${o}${added(n)}\n` })] as const;
+      return growthOn(([a, b]) => chunkDiff(a, b, 10_000_000, undefined, false, new Set(), new Set()), pair(small), pair(large), { rounds: 3 });
+    };
+    // Fails on: the use scan of chunkDiff (review.ts) that selects the definitions a changed line names: it must read an identifier run once and look each name up in a set, not rescan the added text per name or per character (quadratic: 16x for 4x).
+    const one = growthOfAdded((n) => "a".repeat(n), MB, 4 * MB); // one long identifier
+    expect(one, `one long identifier: ${one.toFixed(1)}x the CPU time for 4x the text`).toBeLessThan(linearLimit(4));
+    const many = growthOfAdded((n) => Array.from({ length: n }, (_, i) => `v${i}`).join("+"), 100_000, 400_000); // many distinct names
+    expect(many, `many distinct names: ${many.toFixed(1)}x the CPU time for 4x the text`).toBeLessThan(linearLimit(4));
+    const same = growthOfAdded((n) => "D;".repeat(n), 25_000, 100_000); // one selected name, many times
+    expect(same, `one selected name, many times: ${same.toFixed(1)}x the CPU time for 4x the text`).toBeLessThan(linearLimit(4));
   }, HANG_GUARD_MS);
 });
 

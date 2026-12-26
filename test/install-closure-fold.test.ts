@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { growthOn, HANG_GUARD_MS, linearLimit } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -92,24 +93,17 @@ for (const [label, entry, body] of quiet) {
   });
 }
 
-// Time is judged against the same shape at a smaller size on the same host (median of 3), never against a fixed number of seconds.
-const median = (f: () => void): number => {
-  const ts = [0, 0, 0].map(() => {
-    const s = performance.now();
-    f();
-    return performance.now() - s;
-  });
-  return ts.sort((a, b) => a - b)[1]!;
-};
-const FLOOR_MS = 50;
+// Time is judged by the growth of the read's CPU time (growthOn) on releases built before the timing starts, never by a number of milliseconds: with the input
+// k times larger a linear read gives about k and a quadratic one k squared, and the limit (linearLimit(k)) lies between. No Mac's speed or load enters it.
+const pair = (body: string) => [release("1.0.0", "lib/x.js", body, "postinstall"), release("1.0.1", "lib/x.js", body, "postinstall")] as const;
+const read = ([a, b]: readonly [FileMap, FileMap]) => holds(a, b);
 
 test("a file near 1 MB with many folded names and computed requires is read in time that follows the number of names", () => {
   const make = (names: number) => Array.from({ length: names }, (_, i) => `const n${i} = "a" + "${i}";\nrequire("../lib/" + n${i});\n`).join("") + `const pad = "${"x".repeat(850_000)}";\n`;
   expect(held("lib/x.js", make(3000))).toBe(true);
-  const small = median(() => held("lib/x.js", make(300)));
-  const big = median(() => held("lib/x.js", make(3000)));
-  expect(big / Math.max(small, FLOOR_MS)).toBeLessThan(12);
-}, 600_000);
+  // Fails on: work per folded name that grows with the number of names (the fold of a computed require in classifyJs, install-closure.ts)
+  expect(growthOn(read, pair(make(1000)), pair(make(3000)), { rounds: 3 })).toBeLessThan(linearLimit(3));
+}, HANG_GUARD_MS);
 
 // A command that runs docs/evil.js through a folded name: the runner forms read the name like a require does.
 const RUN = `const cp = require("child_process");\n`;
@@ -180,15 +174,12 @@ const bindings = (kind: "plain" | "template", size: number) => {
   return Array.from({ length: Math.floor((size * 1_000_000) / 22) }, (_, i) => `n=${q}value_${i}${q};\n`).join("") + `require("./" + n);\n`;
 };
 test("one name with many plain bindings is read in time that grows with the file, 0.25 to 4 MB", () => {
-  const t = [0.25, 1, 4].map((mb) => {
-    const body = bindings("plain", mb);
-    return median(() => held("lib/x.js", body));
-  });
-  expect(t[1]! / Math.max(t[0]!, FLOOR_MS)).toBeLessThan(12);
-  expect(t[2]! / Math.max(t[1]!, FLOOR_MS)).toBeLessThan(12);
-}, 600_000);
+  const [p025, p1, p4] = [0.25, 1, 4].map((mb) => pair(bindings("plain", mb)));
+  // Fails on: a rescan of the text for each binding of one name (the fold of a computed require in classifyJs, install-closure.ts)
+  expect(growthOn(read, p025!, p1!, { rounds: 3 })).toBeLessThan(linearLimit(4));
+  expect(growthOn(read, p1!, p4!, { rounds: 3 })).toBeLessThan(linearLimit(4));
+}, HANG_GUARD_MS);
 test("one name with many template bindings is read in time that grows with the file, 0.02 to 0.05 MB", () => {
-  const small = bindings("template", 0.02);
-  const big = bindings("template", 0.05);
-  expect(median(() => held("lib/x.js", big)) / Math.max(median(() => held("lib/x.js", small)), FLOOR_MS)).toBeLessThan(25);
-}, 600_000);
+  // Fails on: a rescan of the text for each template binding of one name (the fold of a computed require in classifyJs, install-closure.ts)
+  expect(growthOn(read, pair(bindings("template", 0.02)), pair(bindings("template", 0.05)), { rounds: 3 })).toBeLessThan(linearLimit(2.5));
+}, HANG_GUARD_MS);

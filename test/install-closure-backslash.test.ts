@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { prepass, type FileMap } from "../src/prepass.ts";
-import { lapTimer } from "./machine-speed.ts";
+import { HANG_GUARD_MS, growthOn, linearLimit } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -118,39 +118,28 @@ test("the quiet lines do not run the changed file under bash, sh and dash", () =
   }
 });
 
-// Time. A long run of backslashes and many words with backslashes: 0.125, 0.5 and 2 MB (the words from 0.0625 to 1 MB). Each read is timed with lapTimer (the
-// smaller of the wall and the CPU time: a loaded host's waits do not count), and the largest size is 2 MB, not 8: at 8 MB the row took about a minute alone
-// and past its 90 s bound in a loaded shard. Each size must
-// stay within a small multiple (12: a hook with a widening line gets a second, narrow, read, so it costs about twice what the plain control does; grows() below is the linearity guard) of the same size of plain lines, plus a floor that grows with the size, and must grow no faster than the
-// size from one size to the next: at most twice the size factor (a size step of 4 allows 8 times the time; a quadratic scan takes 16 times).
-const grows = (small: number, large: number, factor: number, floor = 2): boolean => large < 2 * factor * Math.max(small, floor);
+// Time. A long run of backslashes and many words with backslashes. The judgement is the growth of the CPU time (growthOn) with the file: 0.5 MB against 2 MB
+// (the words 0.25 MB against 1 MB), read on releases built before the clock starts. The file 4 times larger takes about 4 times as long when the read is linear
+// and about 16 times when it is quadratic; linearLimit(4) lies between. The hold is asserted on every read of both sizes and on a quarter of the smaller. (A time against a control of plain lines is not
+// kept: a hook with a widening line gets a second read, so the constant between the two is not the point; the growth is.)
 const rep = (mb: number, unit: string) => unit.repeat(Math.max(1, Math.floor((mb * 1_000_000) / unit.length)));
-const timed = (line: string): { ms: number; held: boolean } => {
-  const old = files(release("1.0.0", "sh install.sh", "docs", "file"));
-  const now = files(release("1.0.1", "sh install.sh", "docs", "file"));
+const releases = () => [files(release("1.0.0", "sh install.sh", "docs", "file")), files(release("1.0.1", "sh install.sh", "docs", "file"))] as const;
+type Pair = ReturnType<typeof releases>;
+const withScript = (line: string): Pair => {
+  const [old, now] = releases();
   old.set("install.sh", enc(line));
   now.set("install.sh", enc(line));
-  const lap = lapTimer();
-  const h = holds(old, now);
-  return { ms: lap(), held: h };
+  return [old, now];
 };
-// The control is the same size of plain lines, or for many words the same words with quotes where the others have backslashes.
-const shapes: [string, number[], (mb: number) => string, (mb: number) => string][] = [
-  ["a run of doubled backslashes", [0.125, 0.5, 2], (mb) => `echo ${rep(mb, "\\\\")}; node d\\ocs/evil.js\n`, (mb) => `${rep(mb, "echo ab cd ef\n")}node docs/evil.js\n`],
-  ["many words with backslashes", [0.0625, 0.25, 1], (mb) => `${rep(mb, "a\\ b\\\\c ")}\nnode d\\ocs/evil.js\n`, (mb) => `${rep(mb, "a 'b' 'bc' ")}\nnode docs/evil.js\n`],
+const shapes: [string, [number, number], (mb: number) => string][] = [
+  ["a run of doubled backslashes", [0.5, 2], (mb) => `echo ${rep(mb, "\\\\")}; node d\\ocs/evil.js\n`],
+  ["many words with backslashes", [0.25, 1], (mb) => `${rep(mb, "a\\ b\\\\c ")}\nnode d\\ocs/evil.js\n`],
 ];
-for (const [label, sizes, make, plain] of shapes) {
+for (const [label, [small, large], make] of shapes) {
   test(`${label} grow with the file and still hold`, () => {
-    let prev = 0;
-    let prevMb = 0;
-    for (const mb of sizes) {
-      const r = timed(make(mb));
-      const control = timed(plain(mb)).ms;
-      expect(r.held).toBe(true);
-      expect(r.ms).toBeLessThan(12 * control + 100 * mb + 100);
-      if (prev > 0) expect(grows(prev, r.ms, mb / prevMb)).toBe(true);
-      prev = r.ms;
-      prevMb = mb;
-    }
-  }, 90_000);
+    const pairs = [withScript(make(small)), withScript(make(large))] as const;
+    expect(holds(...withScript(make(small / 4)))).toBe(true); // the smallest size of the earlier row (0.125 MB, the words 0.0625)
+    // Fails on: a read of the backslashes that costs extra work growing with the square of the file (the backslash reading in install-closure.ts)
+    expect(growthOn(([old, now]: Pair) => expect(holds(old, now)).toBe(true), pairs[0], pairs[1], { rounds: 3 })).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS);
 }

@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyJs, processHazard, provablyStatic } from "../src/install-closure.ts";
-import { lapTimer, scaled } from "./machine-speed.ts";
-import { SETTLE_ATTEMPTS, settle } from "./settle.ts";
+import { HANG_GUARD_MS, growthOn, lapTimer, linearLimit, scaled } from "./machine-speed.ts";
 
 // The kind of a { after a ) depends on the ( that closes it. That ( is found once per file, not by a walk back from every
 // brace, so nested groups before braces read in linear time and the verdicts stay what the walk back gave.
@@ -82,29 +81,22 @@ const time = (src: string, run: (s: string) => unknown): number => {
   run(src);
   return lap();
 };
-// The faster of two runs: a pause in one (a collection, a loaded runner) does not decide the row. The full quadratic (a walk back at every bracket) is
-// hours at 8 MB and is caught at 128 KiB by the 1 s row below, which runs classifyJs only: a full quadratic in a step only provablyStatic takes is
-// caught by this 8 MB row alone. The 20 s bound at 8 MB is a backstop for slower regressions: it catches a slowdown of about 4x on the slowest shape on a
-// dev machine (4.9 s) to about 7x on a build host (2.8 to 3.1 s), and about 1.5x on a runner 2.6x slower than a dev machine (the slowest single
-// CI run seen is 13 s). The builder's mutant (a walk back from every 1024th { or ( in the code reader) takes 31 to 180 s at 8 MB on its slower
-// call on five of the six shapes (the long parameter list has one bracket pair) and 100 ms at 128 KiB. A slower-growing one is not caught on a
-// dev machine: a walk back at every 1024th call in thisOrArgumentsLeaks took 10 to 13 s there (it is caught on a runner about 2.6x slower).
-// Each timed read is of its own text: the two reads of a call take the text with `pad` and `pad + 1` spaces at the end (the shape does not change),
-// the two calls take different pads, and each retry of settle takes pads of its own. Only bracketCache (the last four texts' bracket indexes) and the memo inside each
-// index survive a call; the pair tables and the paren indexes are dropped when a file's scan ends. So a text read twice would be found warm in
-// bracketCache and a slowdown in building the index would not show.
-const fastest = (src: string, run: (s: string) => unknown, pad: number): number =>
-  Math.min(time(src + " ".repeat(pad), run), time(src + " ".repeat(pad + 1), run));
+// The 8 MB rows judge the growth of the CPU time (growthOn) from 2 MB to 8 MB, not a wall bound: with the text 4 times larger a linear read takes about
+// 4 times as long and a quadratic one (a walk back at every bracket) about 16 times; linearLimit(4) lies between. The full quadratic is also caught at
+// 128 KiB by the 1 s row below, which runs classifyJs only. Every text is built before the clock starts, and growthOn gives each read a text of its own
+// (freshInput: the same text with k spaces at the end; the shape does not change), so a text read twice would not be found warm in bracketCache (the last
+// four texts' bracket indexes). `pad` spaces at the end keep the provablyStatic row from reusing the texts of the classifyJs row.
+const ROUNDS = 3;
+const growthOf = (make: (n: number) => string, run: (s: string) => unknown, pad: number): number =>
+  growthOn(run, make(2 * 1024 * 1024) + " ".repeat(pad), make(8 * 1024 * 1024) + " ".repeat(pad), { rounds: ROUNDS });
 for (const [name, make] of SHAPES) {
   test(`128 KiB of ${name} reads in under 1 s`, () => {
     expect(time(make(128 * 1024), (s) => classifyJs("pkg/lib/x.js", s))).toBeLessThan(scaled(1000));
   });
-  test(`8 MB of ${name} reads in under 20 s`, () => {
-    // Red only when every one of up to three runs (each the faster of two reads) misses the bound (settle): a stalled runner stretches one run, a slow scan every run.
-    // Each run takes new pads, so a retry never finds its texts warm in bracketCache.
-    let k = 0;
-    expect(settle(() => fastest(make(8 * 1024 * 1024), (s) => classifyJs("pkg/lib/x.js", s), 2 * k++), (ms) => ms < 20000).last).toBeLessThan(20000);
-    k = 0;
-    expect(settle(() => fastest(make(8 * 1024 * 1024), (s) => provablyStatic(s), 100 + 2 * k++), (ms) => ms < 20000).last).toBeLessThan(20000);
-  }, 120_000 * SETTLE_ATTEMPTS);
+  test(`8 MB of ${name} reads in linear time`, () => {
+    // Fails on: a walk back from every bracket to the ( that closes it in classifyJs (install-closure.ts); the 2 MB text against the 8 MB one: linear gives about 4, quadratic about 16
+    expect(growthOf(make, (s) => classifyJs("pkg/lib/x.js", s), 0)).toBeLessThan(linearLimit(4));
+    // Fails on: the same walk back in provablyStatic (install-closure.ts), a step only provablyStatic takes
+    expect(growthOf(make, (s) => provablyStatic(s), 100)).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS);
 }

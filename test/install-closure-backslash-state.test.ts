@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
-import { lapTimer } from "./machine-speed.ts";
-import { SETTLE_ATTEMPTS, settle } from "./settle.ts";
+import { HANG_GUARD_MS, growthOn } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -95,31 +94,19 @@ const nestFix = (hook: string, changed = false): Fix => (v) => ({
   "package.json": JSON.stringify({ name: "p", version: v, scripts: { postinstall: hook } }),
   "lib/a.js": changed && v !== "1.0.0" ? js(v) : "console.log(1);\n",
 });
+// The judgement is the ratio of the CPU time (growthOn: the best of five reads of each, taken in turn) of the escaped line to that of the plain one, on
+// releases built before the clock starts. The escaped line is 1.5 times longer and its words get the second, backslash, read; an idle host showed a ratio of
+// about 10, and a read of each level twice (the backslash reading not shared) is thousands of times slower, so 25 lies between.
+const pair = (hook: string) => {
+  const fix = nestFix(hook);
+  return [files(fix("1.0.0")), files(fix("1.0.1"))] as const;
+};
+type Pair = ReturnType<typeof pair>;
+const readPair = ([old, now]: Pair) => holds(old, now);
 test("eval nested fourteen levels with an escaped word reads in a small multiple of the line without it", () => {
-  // One warm-up read per side, then five samples taken in turn (plain, escaped, plain, ...) so a burst of noise hits both sides, and the
-  // smallest of each: a slow run (a busy machine) only adds time. Reading each level twice makes fourteen levels thousands of times
-  // slower, so a multiple of 15 still catches it.
-  const hooks = { plain: nested(14, false), escaped: nested(14, true) };
-  const read = (hook: string): number => {
-    const t = lapTimer(); // the smaller of wall and CPU: load stretches the wall time, a collector stretches the CPU time, more work stretches both
-    held(nestFix(hook));
-    return t();
-  };
-  const measure = () => {
-    read(hooks.plain);
-    read(hooks.escaped);
-    let plain = Infinity;
-    let escaped = Infinity;
-    for (let i = 0; i < 5; i++) {
-      plain = Math.min(plain, read(hooks.plain));
-      escaped = Math.min(escaped, read(hooks.escaped));
-    }
-    return { plain, escaped };
-  };
-  // Red only when every one of up to three independent measurements misses the bound (settle): a stalled run is retried, a read that is really slower is not rescued.
-  const { last } = settle(measure, (m) => m.escaped < Math.max(m.plain, 5) * 15 + 100);
-  expect(last.escaped).toBeLessThan(Math.max(last.plain, 5) * 15 + 100);
-}, 30_000 * SETTLE_ATTEMPTS);
+  // Fails on: the share of the read of a body between its levels (the evalRead skips in runBody and evalHazard, install-closure.ts): a body read again at each level makes fourteen levels thousands of times slower
+  expect(growthOn(readPair, pair(nested(14, false)), pair(nested(14, true)), { rounds: 5 })).toBeLessThan(25);
+}, HANG_GUARD_MS);
 test("eval nested three levels with an escaped word holds the changed file it runs", () => {
   expect(held(nestFix(nested(3, true), true))).toBe(true);
 });
@@ -136,20 +123,10 @@ const nestedSh = (levels: number, esc: boolean): string => {
   return body;
 };
 test("sh -c nested fourteen levels with an escaped word reads in a small multiple of the line without it", () => {
-  const time = (esc: boolean): number => {
-    const hook = nestedSh(14, esc);
-    const t = lapTimer();
-    held(nestFix(hook));
-    return t();
-  };
-  const measure = () => {
-    time(false);
-    const plain = Math.max(time(false), 5);
-    return { plain, escaped: time(true) };
-  };
-  const { last } = settle(measure, (m) => m.escaped < m.plain * 40 + 400);
-  expect(last.escaped).toBeLessThan(last.plain * 40 + 400);
-}, 30_000 * SETTLE_ATTEMPTS);
+  // The same, for sh -c: an idle host showed a ratio of about 22, and a read of each level twice is thousands of times slower, so 60 lies between.
+  // Fails on: the share of the read of a body between its levels (the evalRead skip in runBody and ctx.escRun, install-closure.ts)
+  expect(growthOn(readPair, pair(nestedSh(14, false)), pair(nestedSh(14, true)), { rounds: 5 })).toBeLessThan(60);
+}, HANG_GUARD_MS);
 test("pin: sh -c nested three levels with an escaped word holds the changed file it runs", () => {
   expect(held(nestFix(nestedSh(3, true), true))).toBe(true);
 });

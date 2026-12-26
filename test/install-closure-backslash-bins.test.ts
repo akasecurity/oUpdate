@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { HANG_GUARD_MS, growthOn, linearLimit } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -208,22 +209,24 @@ test("a retarget of main holds when a later line of a body that does not split e
 });
 
 // Time: many distinct escaped lines after a cd that widens, in a package of many files, read in time that does not grow with
-// (lines x files): the backslash reading copies no record per line.
-test("many distinct escaped lines in a package of many files read within a loose bound", () => {
-  const fix: Fix = (v) => {
-    const o: Record<string, string> = {
-      "package.json": sjson(v, { scripts: { postinstall: `node x.js > out${NL}cd sub${NL}` + Array.from({ length: 12000 }, (_, i) => `printf a${BS}b${i}`).join(NL) } }),
-      "x.js": "1\n",
+// (lines x files): the backslash reading copies no record per line. The judgement is the growth of the CPU time (growthOn) from 3,000 lines and 3,000
+// files to 12,000 of each, on releases built before the clock starts: with both 4 times larger a linear read takes about 4 times as long and a read that
+// costs (lines x files) about 16 times; linearLimit(4) lies between. The widening makes the package read twice (the narrow read) on both sizes alike.
+test("many distinct escaped lines in a package of many files read in linear time", () => {
+  const release = (n: number) => {
+    const fix: Fix = (v) => {
+      const o: Record<string, string> = {
+        "package.json": sjson(v, { scripts: { postinstall: `node x.js > out${NL}cd sub${NL}` + Array.from({ length: n }, (_, i) => `printf a${BS}b${i}`).join(NL) } }),
+        "x.js": "1\n",
+      };
+      for (let i = 0; i < n; i++) o[`lib/f${i}.js`] = "1\n";
+      return o;
     };
-    for (let i = 0; i < 12000; i++) o[`lib/f${i}.js`] = "1\n";
-    return o;
+    return [files(fix("1.0.0")), files(fix("1.0.1"))] as const;
   };
-  const t = performance.now();
-  held(fix);
-  // A loose bound: a time that grew with (lines x files) would be minutes. The widening makes the package read twice (the narrow read), and
-  // a CI shard on a slow runner takes several times the time of an idle build host.
-  expect(performance.now() - t).toBeLessThan(30_000);
-}, 120_000);
+  // Fails on: a copy of the records of the package for every escaped line (the backslash reading in install-closure.ts), which costs lines x files
+  expect(growthOn(([a, b]) => holds(a, b), release(3000), release(12000), { rounds: 3 })).toBeLessThan(linearLimit(4));
+}, HANG_GUARD_MS);
 
 // A body of one line is read as main read it: main noted it whole in the caller, and the escaped line's own note is not added on main's
 // records (it reached files of the regular read, so the old release already reached the file main moves to).

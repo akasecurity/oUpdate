@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
 import { allowFaults } from "./fault-guard.ts";
-import { ROW_TIMEOUT_MS, lapTimer } from "./machine-speed.ts";
+import { HANG_GUARD_MS, ROW_TIMEOUT_MS, growthOn, lapTimer, linearLimit } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const holds = (old: FileMap, now: FileMap) => prepass("npm", old, now).hard.some((s) => s.kind === "install-script");
@@ -45,27 +45,30 @@ const LOADERS: Record<string, string> = {
 const SHAPES: Shape[] = ["requires", "dirs", "and"];
 const LENGTHS = [1, 10, 59, 60, 61, 62, 63];
 
+// The growth rows below judge the CPU time of the read of a text four times as long as another (growthOn: best of several reads of each, in turns): a linear read
+// gives about 4 and a quadratic one about 16, so linearLimit(4) lies between. No number of milliseconds is compared, so no Mac's speed or load enters it.
+const growthOfHolds = (mk: (n: number) => string, small: number, large: number, expected?: boolean): number => {
+  const pair = (n: number) => {
+    const loader = mk(n);
+    return [release("1.0.0", 2, "requires", loader, "docs/note.txt"), release("1.0.1", 2, "requires", loader, "docs/note.txt")] as const;
+  };
+  // expected: the answer every read must give (the row's own check that the hold is right, at both sizes, on every read)
+  return growthOn(([a, b]) => (expected === undefined ? holds(a, b) : expect(holds(a, b)).toBe(expected)), pair(small), pair(large), { rounds: 3 });
+};
+
 // First in the file: placed after the other rows the 300 KB row stayed green on the mutant, so it runs before them.
 describe("a long text beside a loader call is read in linear time", () => {
   // Fails on: the comma-form regex in loadsLoader, which without a lookbehind restarts at every character of an identifier run (4x per doubling: 3 s at 80 KB, a minute at 300 KB).
   test("a 300 KB identifier run beside a loader call finishes fast", () => {
     allowFaults();
-    const loader = `import { createRequire } from "node:module";\n${"a".repeat(300_000)}\nfoo("bindings");\n`;
-    const a = release("1.0.0", 2, "requires", loader, "docs/note.txt");
-    const b = release("1.0.1", 2, "requires", loader, "docs/note.txt");
-    const t = lapTimer();
-    holds(a, b);
-    expect(t()).toBeLessThan(5000);
+    const mk = (n: number) => `import { createRequire } from "node:module";\n${"a".repeat(n)}\nfoo("bindings");\n`;
+    expect(growthOfHolds(mk, 75_000, 300_000)).toBeLessThan(linearLimit(4));
   }, ROW_TIMEOUT_MS);
   // Measured, not a fix: many nested createRequire( calls read through argsOf must not be quadratic.
   test("20000 nested createRequire( calls finish fast", () => {
     allowFaults();
-    const loader = `${"createRequire(".repeat(20_000)}x${")".repeat(20_000)}\nfoo("bindings");\n`;
-    const a = release("1.0.0", 2, "requires", loader, "docs/note.txt");
-    const b = release("1.0.1", 2, "requires", loader, "docs/note.txt");
-    const t = lapTimer();
-    holds(a, b);
-    expect(t()).toBeLessThan(20000);
+    const mk = (n: number) => `${"createRequire(".repeat(n)}x${")".repeat(n)}\nfoo("bindings");\n`;
+    expect(growthOfHolds(mk, 5_000, 20_000)).toBeLessThan(linearLimit(4));
   }, ROW_TIMEOUT_MS);
 });
 
@@ -90,23 +93,12 @@ describe("every directory the loaders search is read", () => {
 
 describe("a long run of spaces after import or from does not stall the reader", () => {
   // Fails on: LOADER_MODULE written with two whitespace runs around an optional paren (`\s*\(?\s*`), which backtracks quadratically on a long
-  // run of spaces. The quoted loader name on the next line gets the text past LOADER_SPEC, so the module test runs on it. The bound is a
-  // multiple of a line as long without the word: the reader is linear in the length, so a slow runner slows both sides alike.
-  const read = (loader: string): number => {
-    const a = release("1.0.0", 2, "requires", loader, "docs/note.txt");
-    const b = release("1.0.1", 2, "requires", loader, "docs/note.txt");
-    const t = lapTimer();
-    expect(holds(a, b)).toBe(false);
-    return t();
-  };
-  const spaces = " ".repeat(200_000);
+  // run of spaces. The quoted loader name on the next line gets the text past LOADER_SPEC, so the module test runs on it. Every read must also
+  // answer "not held" (a wrong hold fails the row); the judgement of time is the growth of the CPU time from 50,000 to 200,000 spaces.
   for (const word of ["import", "from", "require"])
-    test(`${word} then 200000 spaces reads in a small multiple of a line as long without the word`, () => {
-      read(`x${spaces}x\n"bindings"\n`);
-      let plain = Infinity;
-      for (let i = 0; i < 3; i++) plain = Math.min(plain, read(`x${spaces}x\n"bindings"\n`));
-      const long = read(`${word}${spaces}x\n"bindings"\n`);
-      expect(long).toBeLessThan(plain * 40 + 400);
+    test(`${word} then 200000 spaces reads in linear time`, () => {
+      // 50,000 spaces against 200,000: linear gives about 4, the quadratic backtracking about 16.
+      expect(growthOfHolds((n) => `${word}${" ".repeat(n)}x\n"bindings"\n`, 50_000, 200_000, false)).toBeLessThan(linearLimit(4));
     }, ROW_TIMEOUT_MS);
 });
 
@@ -231,13 +223,9 @@ describe("a call on a name bound to createRequire(...) or to require reaches the
   // Fails on: loadsLoader, which must read a text of 100000 aliases in one pass (a regex built from the names backtracks over all of them at each call).
   test("100000 aliases of require finish fast", () => {
     allowFaults(); // other readers of the scan fault on a text this size; the time bound is on the whole pass
-    const loader = `${Array.from({ length: 100_000 }, (_, i) => `a${i}=require;`).join("")}\nfoo("bindings");\n`;
-    const a = release("1.0.0", 2, "requires", loader, "docs/note.txt");
-    const b = release("1.0.1", 2, "requires", loader, "docs/note.txt");
-    const t = lapTimer();
-    holds(a, b);
-    expect(t()).toBeLessThan(20000);
-  }, ROW_TIMEOUT_MS);
+    const mk = (n: number) => `${Array.from({ length: n }, (_, i) => `a${i}=require;`).join("")}\nfoo("bindings");\n`;
+    expect(growthOfHolds(mk, 25_000, 100_000)).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS); // reads a 1.5 MB text ten times: tens of seconds on a busy host, so the guard against a hang, not the 60 s row timeout
 });
 
 describe("the pkg-prebuilds and node-pre-gyp loaders read the directories they search", () => {

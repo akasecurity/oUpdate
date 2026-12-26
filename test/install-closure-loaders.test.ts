@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { classifyJs, provablyStatic } from "../src/install-closure.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
-import { HANG_GUARD_MS, lapTimer } from "./machine-speed.ts";
+import { HANG_GUARD_MS, growthOn, lapTimer, linearLimit } from "./machine-speed.ts";
 
 // A hook that starts an import declaration is an ES module: its package says so, and it has no require.
 const isEsm = (src: string) => /(?:^|[;\n])\s*import\s+[\w{*"']/.test(src);
@@ -180,9 +180,19 @@ const fastest = (make: (n: number) => string, sizes: number[], rounds = 3): numb
   for (let r = 0; r < rounds; r++) sizes.forEach((_, i) => (best[i] = Math.min(best[i]!, readMs(texts[i]!))));
   return best;
 };
-const shapes: [string, (n: number) => string][] = [
+// Two shapes are judged by the growth of the CPU time of one read (growthOn): the text is built before the clock starts, a text four times as long reads in about
+// four times the time if linear and sixteen times if quadratic, so linearLimit(4) lies between. No slope over sizes and no number of milliseconds is compared.
+const growthShapes: [string, (n: number) => string][] = [
   ["bracket keys in a string beside module", (n) => `require("module");console.log("${"['_load']".repeat(n / 9)}")`],
   ["bracket keys in code beside module", (n) => `const m = require("module"); ${"m['x'];".repeat(n / 7)}`],
+];
+for (const [name, make] of growthShapes) {
+  // Fails on: the bracket-key read of classifyJs after a module load, which must take each key once (a start from every earlier key makes the read quadratic).
+  test(`reading a long text is linear in its size: ${name}`, () => {
+    expect(growthOn((src: string) => classifyJs("h.js", src), make(1 << 21), make(1 << 23))).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS);
+}
+const shapes: [string, (n: number) => string][] = [
   ["braces in one string beside node:test", (n) => `const t = require("node:test"); console.log("${"{".repeat(n)}")\n`],
   ["nested open braces with run beside node:test", (n) => `require("node:test"); ${"{ run; ".repeat(n / 7)}${"}".repeat(n / 7)}\n`],
   ["brackets in a string beside cluster", (n) => `const c = require("cluster"); console.log("${'["'.repeat(n / 2)}")\n`],

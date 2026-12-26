@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { classifyJs } from "../src/install-closure.ts";
-import { lapTimer, scaled } from "./machine-speed.ts";
+import { HANG_GUARD_MS, growthOn, linearLimit } from "./machine-speed.ts";
 
 const CP = `const cp = require("child_process");\n`;
 const L = `"EVIL.JS".toLowerCase()`;
@@ -69,34 +69,38 @@ for (const [name, src] of quiet) {
   });
 }
 
-// Many independent run paths and many simple aliases are carried along the alias edges, not crossed pair by pair: 12000 of each (760 kB) is read in
-// under a second, and an alias of a holder still gets its run path.
-test("12000 run paths and 12000 holder aliases are scanned in under a second", () => {
-  const src = CP + Array.from({ length: 12000 }, (_, i) => `const r${i} = {}; r${i}.go = cp.execSync;\nconst q${i} = r${i};\n`).join("");
-  const t0 = lapTimer();
-  classifyJs("scripts/x.js", src);
-  expect(t0()).toBeLessThan(scaled(1000));
-}, 60_000);
+// The rows below judge the CPU time of the read of an input four times as large as another, both built before the first read (growthOn: best of several reads
+// of each, in turns): a linear read gives about 4 and a quadratic one about 16, so linearLimit(4) lies between. No number of milliseconds is compared, so no
+// Mac's speed or load enters it; the row timeout is a hang guard only.
+const growthOfClassify = (mk: (n: number) => string, small: number, large: number): number =>
+  growthOn((s: string) => classifyJs("scripts/x.js", s), mk(small), mk(large), { rounds: 3 });
 
-// An export statement per run path is not read against every run path: 10000 paths and 10000 exports in under a second. The scan reads this in about a
-// sixth of that on a development Mac, so a slow runner stays under the bound; a pass over every run path for each export statement (100 million
-// comparisons) is far over it.
-test("10000 run paths and 10000 export statements are scanned in under a second", () => {
-  const src = CP + Array.from({ length: 10000 }, (_, i) => `const r${i} = {}; r${i}.go = cp.execSync;\nexport const e${i} = 1;\n`).join("");
-  const t0 = lapTimer();
-  const res = classifyJs("scripts/x.js", src);
-  expect(t0()).toBeLessThan(scaled(1000));
-  expect(res.all).toBe(false);
-}, 60_000);
+// Many independent run paths and many simple aliases are carried along the alias edges, not crossed pair by pair: 12000 of each (760 kB) is read in
+// linear time, and an alias of a holder still gets its run path.
+// Fails on: the walk of the alias edges in classifyJs, which must carry the run paths along each edge once and not cross every run path with every alias (quadratic: 16x for 4x the input).
+test("12000 run paths and 12000 holder aliases are read in linear time", () => {
+  const mk = (n: number) => CP + Array.from({ length: n }, (_, i) => `const r${i} = {}; r${i}.go = cp.execSync;\nconst q${i} = r${i};\n`).join("");
+  expect(growthOfClassify(mk, 12000, 48000)).toBeLessThan(linearLimit(4));
+}, HANG_GUARD_MS);
+
+// An export statement per run path is not read against every run path: 10000 paths and 10000 exports are read in linear time (a pass over every run path
+// for each export statement is quadratic: 16x for 4x the input).
+// Fails on: the export lookup of classifyJs, which must not pass over every run path for each export statement.
+test("10000 run paths and 10000 export statements are read in linear time", () => {
+  const mk = (n: number) => CP + Array.from({ length: n }, (_, i) => `const r${i} = {}; r${i}.go = cp.execSync;\nexport const e${i} = 1;\n`).join("");
+  expect(classifyJs("scripts/x.js", mk(10000)).all).toBe(false);
+  expect(growthOfClassify(mk, 10000, 40000)).toBeLessThan(linearLimit(4));
+}, HANG_GUARD_MS);
 
 // A lookup of an export value is charged by the length of what it compares, so a very long run-path root against a very long value is held, not read at full cost.
-test("one 250000-character root against a 700000-character export value is held or read in well under a second", () => {
-  const root = NAMES(250000, "a");
-  const src = CP + `const ${root} = {}; ${root}.go = cp.execSync;\nexport default ${"0+".repeat(350000)}0;\n`;
-  const t0 = lapTimer();
-  classifyJs("scripts/x.js", src);
-  expect(t0()).toBeLessThan(scaled(1000));
-}, 60_000);
+// Fails on: the charge of the export-value lookup in classifyJs, which must count the length of what it compares: uncharged, a root of length n against a value of length 2.8n costs n times 2.8n.
+test("one 250000-character root against a 700000-character export value is held or read in linear time", () => {
+  const mk = (n: number) => {
+    const root = NAMES(n, "a");
+    return CP + `const ${root} = {}; ${root}.go = cp.execSync;\nexport default ${"0+".repeat(Math.floor(n * 1.4))}0;\n`;
+  };
+  expect(growthOfClassify(mk, 250000, 1000000)).toBeLessThan(linearLimit(4));
+}, HANG_GUARD_MS);
 
 // The work counter of that lookup holds the file once it is spent: 300 roots that share a long prefix, against a value that repeats the prefix but never completes a root.
 test("300 roots sharing a prefix against a 100000-character export value that completes none are held by the work counter", () => {
@@ -106,12 +110,11 @@ test("300 roots sharing a prefix against a 100000-character export value that co
 });
 
 // An alias edge is charged by the length of the path it builds: a 100000-character member name and 8000 aliases of its holder is held, quickly, without building a string per edge.
-test("a 100000-character member name and 8000 aliases of its holder are held in under a second with bounded memory", () => {
-  const src = CP + `const r = {}; r.${NAMES(100000, "m")} = cp.execSync;\n` + Array.from({ length: 8000 }, (_, i) => `const q${i} = r;\n`).join("");
+// Fails on: the charge of an alias edge in classifyJs: uncharged, each of the aliases builds a string as long as the member name.
+test("a 100000-character member name and 8000 aliases of its holder are held in linear time with bounded memory", () => {
+  const mk = (n: number) => CP + `const r = {}; r.${NAMES(n, "m")} = cp.execSync;\n` + Array.from({ length: Math.floor(n / 12.5) }, (_, i) => `const q${i} = r;\n`).join("");
   const before = process.memoryUsage().rss;
-  const t0 = lapTimer();
-  const res = classifyJs("scripts/x.js", src);
-  expect(t0()).toBeLessThan(scaled(1000));
-  expect(res.all).toBe(true);
+  expect(classifyJs("scripts/x.js", mk(100000)).all).toBe(true);
   expect(process.memoryUsage().rss - before).toBeLessThan(400 * 1024 * 1024);
-}, 60_000);
+  expect(growthOfClassify(mk, 25000, 100000)).toBeLessThan(linearLimit(4));
+}, HANG_GUARD_MS);

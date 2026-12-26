@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { installView, scannerFaultCount, setJsScanSteps } from "../src/install-closure.ts";
 import { allowFaults } from "./fault-guard.ts";
+import { growthOn, HANG_GUARD_MS, linearLimit } from "./machine-speed.ts";
 
 const enc = new TextEncoder();
 const view = (files: Record<string, string>) => installView(new Map(Object.entries(files).map(([k, v]) => [k, enc.encode(v)])));
@@ -43,25 +44,30 @@ describe("node in a shell string: what the first reader missed", () => {
     expect(spaced).toContain("nr84.js");
   });
   // The cost of reading an env file is linear in it and paid once, however many commands name it.
-  const ms = (f: Record<string, string>): number => {
-    let best = Infinity;
-    for (let k = 0; k < 2; k++) {
-      const t0 = performance.now();
-      view(f);
-      best = Math.min(best, performance.now() - t0);
-    }
-    return best;
-  };
   // Mutation: in readEnvFile, the prefix pattern back to `...NODE_OPTIONS\\s*=\\s*(.*?)\\s*$` (a long run of spaces is then quadratic).
   test("node --env-file: a long run of spaces in a NODE_OPTIONS line costs linear time", () => {
-    const at = (n: number) => ms({ ...fixture(execOf("node --env-file=nr95.env nr96"), "nr96.js"), "nr95.env": `NODE_OPTIONS=a${" ".repeat(n)}b\n` });
-    expect(at(80_000) / Math.max(at(20_000), 1)).toBeLessThan(8);
-  });
+    const mk = (n: number) => ({ ...fixture(execOf("node --env-file=nr95.env nr96"), "nr96.js"), "nr95.env": `NODE_OPTIONS=a${" ".repeat(n)}b\n` });
+    // The judgement is the growth of the read's CPU time (growthOn) on inputs built before the timing: 4 times the run gives about 4 for a linear read and 16 for a
+    // quadratic one; the limit lies between. No number of milliseconds is compared.
+    // Fails on: the prefix pattern of readEnvFile matching the run of spaces together with the rest of the line (install-closure.ts)
+    expect(growthOn((f) => view(f), mk(30_000), mk(120_000))).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS);
   // Mutation: in readEnvFile, drop the `envTokens` lookup (every command string that names the file parses it again).
   test("node --env-file: a file named by many commands is read once", () => {
+    allowFaults();
+    // The judgement is a count: every read of an env file is charged its size to the scan budget (jsStep), so a budget of three files' worth of steps is
+    // enough for a read or two and runs out long before the 400th read. 400 commands name the file; no clock is read.
     const env = "NODE_OPTIONS=-r ./nr98\n" + "A_LONG_VARIABLE_NAME=some value here\n".repeat(12_000);
-    const at = (e: string) => ms({ ...fixture(cp + `cp.execSync("node --env-file=nr97.env nr99");\n`.repeat(400), "nr98.js", "nr99.js"), "nr97.env": e });
-    expect(at(env) / Math.max(at("NODE_OPTIONS=-r ./nr98\n"), 1)).toBeLessThan(3);
+    const before = scannerFaultCount();
+    setJsScanSteps(3 * env.length);
+    try {
+      const v = view({ ...fixture(cp + `cp.execSync("node --env-file=nr97.env nr99");\n`.repeat(400), "nr98.js", "nr99.js"), "nr97.env": env });
+      expect(v.files).toContain("nr98.js");
+    } finally {
+      setJsScanSteps(undefined);
+    }
+    // Fails on: readEnvFile parsing the file again for each command string that names it (the envTokens lookup in install-closure.ts)
+    expect(scannerFaultCount() - before).toBe(0);
   });
   // Mutation: delete `jsStep(toks.length)` before the replay in readEnvFile (400 strings that name a 4000-line file then cost the scan nothing).
   test("node --env-file: a file named by many strings runs the scan budget out", () => {

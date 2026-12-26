@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { prepass, type FileMap } from "../src/prepass.ts";
+import { growthOn, HANG_GUARD_MS, linearLimit } from "./machine-speed.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const files = (o: Record<string, string>): FileMap => new Map(Object.entries(o).map(([k, v]) => [k, enc(v)]));
@@ -98,16 +99,14 @@ test("a quoted newline, an escaped space and a changed file the line runs hold",
   expect(held(fix)).toBe(true);
 });
 
-// Time: one long line with a quoted newline and many escaped spaces reads in a small multiple of the same line without the backslashes.
+// Time: one long line with a quoted newline and many escaped spaces reads in time that grows with its length.
+// The judgement is the growth of the read's CPU time (growthOn) on releases built before the timing starts: 4 times the words gives about 4 for a linear read and
+// 16 for a quadratic one; the limit lies between. No number of milliseconds is compared, so no Mac's speed or load enters it.
 test("a long line with a quoted newline and escaped spaces reads in linear time", () => {
-  const body = (esc: boolean) => `echo "x${NL}y" ; ` + (esc ? `a${BS} ` : "a ").repeat(20_000);
-  const time = (line: string) => {
-    const t = performance.now();
-    held(quietFix(line));
-    return performance.now() - t;
+  const sides = (n: number) => {
+    const fix = quietFix(`echo "x${NL}y" ; ` + `a${BS} `.repeat(n));
+    return [files(fix("1.0.0")), files(fix("1.0.1"))] as const;
   };
-  time(body(false));
-  const plain = Math.max(time(body(false)), 5);
-  const escaped = time(body(true));
-  expect(escaped).toBeLessThan(plain * 20 + 500);
-});
+  // Fails on: a rescan of the line for each escaped space or after the quoted newline (the backslash reader of installView in install-closure.ts)
+  expect(growthOn(([o, n]) => holds(o, n), sides(5_000), sides(20_000))).toBeLessThan(linearLimit(4));
+}, HANG_GUARD_MS);

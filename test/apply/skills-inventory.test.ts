@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { skillsLines, type SkillsFs } from "../../src/apply/skills-inventory.ts";
 import { pluginDrift as drift } from "../../src/apply/plugin-inventory.ts";
 import type { Tree, TreeEntry } from "../../src/apply/tree.ts";
+import { growthOnAsync, HANG_GUARD_MS, linearLimit } from "../machine-speed.ts";
 
 const skillsDrift = (r: { name: string; text: string }[]) => drift(r, "skills");
 const enc = new TextEncoder();
@@ -134,11 +135,12 @@ describe("the third independent read (this head's read of 1b3dd26)", () => {
   });
   test("a long version line does not take quadratic time", async () => {
     // Fails on: the linear version parse in frontmatterVersion: the lazy-quantifier regex took 27 s at 100k and 111 s at 200k.
-    const text = `---\nname: x\nversion: a${" \t".repeat(100_000)}b\n---\n`;
-    const t0 = performance.now();
-    await skillsLines(fsOf({ [SK]: { s: { "SKILL.md": text } } }), { host: "h", dirs: [SK] });
-    expect(performance.now() - t0).toBeLessThan(2000);
-  });
+    // The judgement is the growth of the read's CPU time (growthOnAsync, against a fake file system that answers at once) on inputs built before the timing starts:
+    // 4 times the run gives about 4 for a linear parse and 16 for a quadratic one; the limit lies between. No number of milliseconds is compared.
+    const fsWith = (pairs: number) => fsOf({ [SK]: { s: { "SKILL.md": `---\nname: x\nversion: a${" \t".repeat(pairs)}b\n---\n` } } });
+    const read = (f: SkillsFs) => skillsLines(f, { host: "h", dirs: [SK] });
+    expect(await growthOnAsync(read, fsWith(25_000), fsWith(100_000), { rounds: 3 })).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS);
   test("the hash covers .package-lock.json too", async () => {
     const h = async (v: string) => (await skillsLines(fsOf({ [SK]: { s: { "SKILL.md": md(), ".package-lock.json": v } } }), { host: "h", dirs: [SK] })).find((l) => l.includes(" skill s "))!.match(/tree=([0-9a-f]{12})/)![1];
     expect(await h("a")).not.toBe(await h("b"));
@@ -358,12 +360,14 @@ describe("the fourth read (the Pilot's Opus read of 4e0d41eb)", () => {
   });
   test("an unclosed frontmatter of 200 KB of `---\\nx` is read in linear time", async () => {
     // Fails on: the ^ anchor of the frontmatter regex in frontmatterVersion: with it dropped every `---\n` start scans to the end (quadratic).
-    const text = "---\nx".repeat(40_000);
-    const t0 = performance.now();
-    const lines = await skillsLines(fsOf({ [SK]: { s: { "SKILL.md": text } } }), { host: "h", dirs: [SK] });
-    expect(performance.now() - t0).toBeLessThan(500);
+    // The judgement is the growth of the read's CPU time (growthOnAsync) on inputs built before the timing starts: 4 times the text gives about 4 for a linear
+    // read and 16 for a quadratic one; the limit lies between. No number of milliseconds is compared.
+    const fsWith = (reps: number) => fsOf({ [SK]: { s: { "SKILL.md": "---\nx".repeat(reps) } } });
+    const read = (f: SkillsFs) => skillsLines(f, { host: "h", dirs: [SK] });
+    expect(await growthOnAsync(read, fsWith(10_000), fsWith(40_000), { rounds: 3 })).toBeLessThan(linearLimit(4));
+    const lines = await read(fsWith(40_000));
     expect(lines.find((l) => l.includes(" skill s "))).toMatch(/version=-$/);
-  });
+  }, HANG_GUARD_MS);
 });
 
 describe("the Pilot's second read (83d6f96)", () => {
