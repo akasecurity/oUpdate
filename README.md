@@ -128,6 +128,8 @@ Heads that already have a success or failure this gate's token posted, and whose
 
 For each PR that fails, the run prints one `PR #<number> held: <reason>` line per reason, on the run that decides it and on each later run that skips that head, so the run's output alone lists what waits for a person.
 
+A reviewer failure that will not pass by asking again is not retried for ever. A request the server refuses as it is (HTTP 413 or 422) or an answer cut off at the output limit holds the package for a person on the first run; an empty answer or a timeout does so after three runs in a row for the same part. The PR then fails like any other hold and is skipped until it gets a new head (or the gate's comment on it is deleted). An outage (any other failure) stays pending.
+
 ### On GitHub
 
 The gate reports with a commit status, not a check run, so it works with the Actions `GITHUB_TOKEN` and with a personal access token alike, and branch protection can require `oupdate/review` like any other check. Lockfiles are read raw, so a `package-lock.json` over 1 MB is read in full.

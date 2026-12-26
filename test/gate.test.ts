@@ -1,3 +1,4 @@
+import { homedir, tmpdir } from "node:os";
 import { describe, expect, test } from "bun:test";
 import { diffLocks } from "../src/lockdiff.ts";
 import { giteaForge } from "../src/adapters/forge/gitea.ts";
@@ -342,6 +343,84 @@ describe("runGate", () => {
     const posted = forge.statusOf;
     forge.statusOf = async (r, sha, ctx) => (sha === "h1" ? { state: "failure", creator: SELF } : sha === "h3" ? { state: "success", creator: SELF } : posted(r, sha, ctx));
     expect(heldLines(await runGate({ forge, repo: "o/r", review: async (c) => result(c, "land") }))).toEqual(lines);
+  });
+
+  const failingWith = (why: () => Failure) => async (c: Change): Promise<ReviewResult> => ({ ...result(c, "hold"), layers: [{ layer: "reviewer", verdict: "error", detail: "Error: the reviewer failed", failure: why() }] });
+  type Failure = NonNullable<ReviewResult["layers"][number]["failure"]>;
+  const answer = (part: number, kind: Failure["kind"]): Failure => ({ kind, part: `${part}/9` });
+  const one = () => memForge({ "b:bun.lock": LOCK("2.8.1"), "h1:bun.lock": LOCK("2.8.3"), "h3:bun.lock": LOCK("2.8.1") });
+  /** The states of PR 1 over runs that each fail with the next of `whys`. */
+  async function states(forge: ReturnType<typeof memForge>, whys: Failure[]) {
+    const out: string[] = [];
+    for (const w of whys) out.push((await runGate({ forge, repo: "o/r", review: failingWith(() => w) })).find((p) => p.number === 1)!.state);
+    return out;
+  }
+
+  test("a failure that never gets better holds the package at once, names it, and is not asked again", async () => {
+    const forge = one();
+    const first = await runGate({ forge, repo: "o/r", review: failingWith(() => answer(3, "too-large")) });
+    expect(first[0]!.state).toBe("failure");
+    expect(heldLines(first)[0]).toStartWith("PR #1 held: yaml 2.8.1 -> 2.8.3: reviewer not model-reviewable: Error: the reviewer failed");
+    expect(forge.comments[1]).toContain("asked 1 time");
+    forge.statusOf = async () => ({ state: "failure", creator: SELF });
+    let asked = 0;
+    const later = await runGate({ forge, repo: "o/r", review: async (c) => (asked++, result(c, "land")) });
+    expect([asked, later[0]!.state]).toEqual([0, "skipped"]);
+  });
+
+  test("an empty answer holds on the third run in a row for the same part", async () => {
+    const empty = answer(3, "empty");
+    expect(await states(one(), [empty, empty, empty])).toEqual(["pending", "pending", "failure"]);
+  });
+
+  test("the count starts again after another part, another kind of failure or another head", async () => {
+    const empty = answer(3, "empty");
+    expect(await states(one(), [empty, empty, answer(4, "empty"), answer(4, "empty")])).toEqual(["pending", "pending", "pending", "pending"]);
+    expect(await states(one(), [empty, empty, answer(3, "outage"), empty, empty])).toEqual(["pending", "pending", "pending", "pending", "pending"]);
+    const forge = one();
+    await states(forge, [empty, empty]);
+    forge.comments[1] = forge.comments[1]!.replace("oupdate-stuck: h1 ", "oupdate-stuck: h9 ");
+    expect(await states(forge, [empty])).toEqual(["pending"]);
+  });
+
+  test("an outage never holds, however long it lasts", async () => {
+    const down = answer(3, "outage");
+    expect(await states(one(), [down, down, down, down])).toEqual(["pending", "pending", "pending", "pending"]);
+  });
+
+  for (const [what, layer] of [
+    ["a file URL in an error", { layer: "reviewer", verdict: "error", detail: "Error: boom at run (file:///opt/builder/tool/cli.js:1:2)" }],
+    ["the last try of a budget stop", { layer: "reviewer", verdict: "stop", detail: "the read time budget of 20 ms ran out; needs a human; last try: open '/opt/builder/tool/cli.js' failed" }],
+  ] as const) {
+    test(`no local path reaches the comment: ${what}`, () => {
+      const c: Change = { name: "x", from: "1.0.0", to: "1.0.1", eco: "npm" };
+      const text = comment("abc", "`bun.lock`", "failure", [{ ...result(c, "hold"), layers: [layer] }], []);
+      expect(text).not.toContain("/opt/builder");
+      expect(text).toContain("cli.js");
+    });
+  }
+
+  test("no local path reaches the comment from an error text, counted or not", async () => {
+    const forge = one();
+    const at = `${tmpdir()}/oupdate-dl-x1/pkg.tgz`;
+    const elsewhere = "/opt/build area/state/pkg.tgz";
+    const review = async (c: Change): Promise<ReviewResult> => ({
+      ...result(c, "hold"),
+      layers: [
+        { layer: "prepass", verdict: "error", detail: `artifacts unavailable: Error: special file in ${at}` },
+        { layer: "scan", verdict: "error", detail: `cannot read ${homedir()}/x/y.json and /srv/data/oupdate/z.json` },
+        { layer: "advisory", verdict: "error", detail: `no such file: ${elsewhere} at https://r.test/a/b` },
+        { layer: "reviewer", verdict: "error", detail: "Error: the reviewer failed", failure: answer(1, "timeout") },
+        { layer: "reviewer", verdict: "stop", detail: "router FLAG on part(s) 1 of 1: the release reads /etc/passwd", finding: true },
+      ],
+    });
+    await runGate({ forge, repo: "o/r", review });
+    const body = forge.comments[1]!;
+    for (const local of [tmpdir(), homedir(), "/srv/data", "/opt/build", "build area"]) expect(body).not.toContain(local);
+    expect(body).toContain("pkg.tgz");
+    expect(body).toContain("https://r.test/a/b");
+    // A finding is not an error text: what it names stays.
+    expect(body).toContain("/etc/passwd");
   });
 
   test("a forge error on one PR holds that PR at pending and the others are still gated", async () => {

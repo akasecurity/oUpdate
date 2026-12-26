@@ -3,7 +3,7 @@
 
 import { hasDuplicateKey } from "./json-keys.ts";
 import { checkBaseUrl, checkExpectHeaders, checkReviewerName, checkServedByHeader, loopbackHost, loopbackName, type HostLookup } from "./config-rules.ts";
-import { parseVerdict, ReviewerError, type Reviewer } from "../../review.ts";
+import { parseVerdict, ReviewerError, type Reviewer, type ReviewerFailure } from "../../review.ts";
 import { scrub } from "../../scrub-url.ts";
 import { keyLabel, readApiKey } from "./key.ts";
 export { scrub };
@@ -266,6 +266,16 @@ function readServedBy(headers: Headers, name: string | undefined): string | unde
  * call throws ReviewerError, transient only when every base tried failed with a 5xx or 408, a network error or a timeout
  * before a 2xx answer.
  */
+/**
+ * One kind for a call over several bases. It is one that the same request would meet again only when every base said such a thing:
+ * a base that was down or failed some other way may answer next time, so its kind stands for the call.
+ */
+function kindOfAll(kinds: readonly ReviewerFailure[]): ReviewerFailure {
+  const open = kinds.find((k) => k === "outage" || k === "other");
+  if (open) return open;
+  return kinds.find((k) => k === "cut-off" || k === "too-large") ?? kinds.find((k) => k === "timeout") ?? kinds[0] ?? "other";
+}
+
 /** Test seams: the .localhost name lookup, and the clock the caller's cap is measured on (monotonic by default). */
 export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostLookup; now?: () => number } = {}): Reviewer {
   const now = deps.now ?? (() => performance.now());
@@ -299,7 +309,10 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
       // Set when the caller's time cap (opts.timeoutMs) is what ended a base: its deadline fired, or none was left to try it.
       let capped = false;
       let at = 0; // the place in the list of the base being tried, for "base #i"
-      const fail = (base: string, why: string, again = false) => {
+      // What each base's failure was, alongside `errors`: see kindOfAll.
+      const kinds: ReviewerFailure[] = [];
+      const fail = (base: string, why: string, again = false, kind: ReviewerFailure = "other") => {
+        kinds.push(kind);
         errors.push(`${shownBase(base, at)}: ${scrub(why)}`);
         if (!again) transient = false;
       };
@@ -354,6 +367,8 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
         // The network part: only a failure here is transient.
         let r: Response | undefined;
         let said = "";
+        // The base's last answer was a 503 or a refused connection: it is down, also when our deadline ends the retries.
+        let down = false;
         // One deadline for this base, retries included; a fallback base gets its own. The caller's cap, when it is the shorter.
         const own = cfg.timeoutMs ?? 900_000;
         // Rounded up: the timer truncates a fraction and could fire before the deadline.
@@ -379,10 +394,12 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
           for (const wait of [...(cfg.retryDelaysMs ?? COLD_LOAD_DELAYS_MS), undefined]) {
             try {
               r = await send();
-              if (r.status !== 503) break;
+              down = r.status === 503;
+              if (!down) break;
               if (wait !== undefined) await r.body?.cancel().catch(() => {});
             } catch (e) {
               if (!refused(e) || wait === undefined) throw e;
+              down = true;
             }
             if (wait === undefined) break;
             // A deadline that fired while the 503's body was being canceled ends the base now, not after the backoff.
@@ -398,7 +415,7 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
           else if (!r.ok) await r.body?.cancel().catch(() => {});
         } catch (e) {
           if (signal.aborted && left !== undefined && left < own) capped = true;
-          fail(base, e instanceof Error ? e.message : String(e), true);
+          fail(base, e instanceof Error ? e.message : String(e), true, signal.aborted && !down ? "timeout" : "outage");
           continue;
         }
         if (r.status >= 300 && r.status < 400) {
@@ -409,10 +426,10 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
           // A 422 that names the output limit reached while thinking is a cut-off answer: the same prompt with the same limit would end the same way on the
           // next base, so the call ends here (a hold), with no retry.
           if (r.status === 422 && outputLimitInThinking(said)) {
-            fail(base, `answer cut off: the output limit (max_tokens ${cfg.maxTokens ?? DEFAULT_MAX_TOKENS}) was reached while the model was thinking (422 output_limit_in_thinking)`);
+            fail(base, `answer cut off: the output limit (max_tokens ${cfg.maxTokens ?? DEFAULT_MAX_TOKENS}) was reached while the model was thinking (422 output_limit_in_thinking)`, false, "cut-off");
             break;
           }
-          fail(base, String(r.status), r.status >= 500 || r.status === 408);
+          fail(base, String(r.status), r.status >= 500 || r.status === 408, r.status === 413 || r.status === 422 ? "too-large" : r.status >= 500 || r.status === 408 ? "outage" : "other");
           continue;
         }
         // A response without the expected header is no verdict this reviewer vouches for, but its body is still read: a FLAG
@@ -433,10 +450,10 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
           if (signal.aborted) {
             const byCap = left !== undefined && left < own;
             if (byCap) capped = true;
-            fail(base, m, byCap);
+            fail(base, m, byCap, "timeout");
             break;
           }
-          fail(base, why(`the answer's body broke off: ${m}`));
+          fail(base, why(`the answer's body broke off: ${m}`), false, "outage");
           break;
         }
         let body: unknown;
@@ -480,7 +497,7 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
             : end === "tool_calls" || end === "function_call" ? `answer ended in a tool call (${end})`
             : typeof end === "string" && /^[a-z_]{1,32}$/.test(end) ? `answer ended with finish_reason ${end}`
             : "answer ended with an unknown finish_reason";
-          fail(base, `${mismatch ? `${mismatch}; ` : ""}${stop}`);
+          fail(base, `${mismatch ? `${mismatch}; ` : ""}${stop}`, false, end === "length" ? "cut-off" : "other");
           break;
         }
         const message = choice?.message && typeof choice.message === "object" ? (choice.message as { content?: unknown; refusal?: unknown; tool_calls?: unknown; function_call?: unknown; role?: unknown; audio?: unknown }) : undefined;
@@ -517,7 +534,7 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
         // A thinking model may put its reasoning ahead of the answer; line 1 must be the verdict.
         const text = (message.content ?? "").replace(/^\s*<think>[\s\S]*?<\/think>\s*/, "");
         if (!text.trim()) {
-          fail(base, why("empty answer"));
+          fail(base, why("empty answer"), false, mismatch ? "other" : "empty");
           break;
         }
         if (mismatch && parseVerdict(text) !== "FLAG") {
@@ -529,7 +546,7 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
         return text;
       }
       const again = transient && errors.length > 0;
-      throw new ReviewerError(`reviewer ${cfg.name} failed: ${errors.join("; ")}`, again, again && capped);
+      throw new ReviewerError(`reviewer ${cfg.name} failed: ${errors.join("; ")}`, again, again && capped, kindOfAll(kinds));
     },
   };
 }

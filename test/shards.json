@@ -36,6 +36,7 @@
   "test/export-public.test.ts",
   "test/fw-allow-script.test.ts",
   "test/os-update-script.test.ts",
+  "test/gate-stuck.test.ts",
   "test/gate.test.ts",
   "test/host-npm-line.test.ts",
   "test/http-timeout.test.ts",

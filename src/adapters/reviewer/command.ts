@@ -71,7 +71,7 @@ export function commandReviewer(cfg: CommandReviewerConfig): Reviewer {
         const capped = left !== undefined && left < own;
         try {
           const r = await realExec(cfg.argv, { cwd: dir, stdin: prompt, timeoutMs: capped ? left : own });
-          if (r.timedOut) throw capped ? spent() : new Error(`reviewer ${cfg.name} timed out`);
+          if (r.timedOut) throw capped ? spent() : new ReviewerError(`reviewer ${cfg.name} timed out`, false, false, "timeout");
           if (r.rc !== 0) throw new Error(`reviewer ${cfg.name} exit ${r.rc}: ${r.err.trim().slice(0, 300)}`);
           return r.out;
         } finally {

@@ -6,6 +6,7 @@
 // in its own comment, are not re-reviewed; pending is, on the next run: a hold
 // from cooldown alone or from layer errors can clear.
 
+import { holdStuck, stuckCounts, stuckLine } from "./gate-stuck.ts";
 import { posix } from "node:path";
 import type { Forge, Pull, StatusState } from "./adapters/forge/types.ts";
 import { diffLocks, type LockChange } from "./lockdiff.ts";
@@ -172,16 +173,31 @@ function flat(text: string): string {
   return [...text.replace(/[ \t\n\r\f\v]+/g, " ")].slice(0, 300).join("");
 }
 
+/**
+ * Every comment body is put together here. A line can carry the text of an error, which may name folders of this machine: an absolute path or
+ * a file URL is cut to the file's name, a folder name with single spaces included; an http URL is no such path. Only the lines in `findings`,
+ * a reviewer's FLAG, go out as written.
+ */
+function assemble(lines: string[], findings: ReadonlySet<string> = new Set()): string {
+  const local = /(?<![\w.…/-])\/(?:[^\s"'`/:,;()<>]+(?: [^\s"'`/:,;()<>]+)*\/)+(?=[^\s"'`/:,;()<>])/g;
+  return lines.map((l) => (findings.has(l) ? l : l.replace(/file:\/\/[^/\s]*(?=\/)/g, "").replace(local, "…/"))).join("\n");
+}
+
 /** `locks` is markdown text: the caller code-spans each lock path first (codeDetail), because a path can hold an @ mention or an issue reference. */
 export function comment(sha: string, locks: string, state: StatusState, results: ReviewResult[], unreviewed: Change[], waivers?: string): string {
   const lines = [MARKER, verdictLine(sha, state, waivers), `**oupdate: ${state}** (${locks})`, ""];
   for (const r of results) if (r.malicious?.length) lines.push(`**MALICIOUS: \`${shown(r.name)} ${shown(r.to)}\` (${codeDetail(r.malicious.join(", "))}).** Do not merge, and check where this version is already installed.`, "");
+  const findings = new Set<string>();
   for (const r of results) {
     lines.push(`- \`${shown(r.name)} ${r.from ? shown(r.from) : "(new)"} -> ${shown(r.to)}\`: **${r.decision}**`);
-    for (const l of r.layers) lines.push(`  - ${l.layer} ${l.verdict}: ${codeDetail(l.detail)}`);
+    for (const l of r.layers) {
+      const line = `  - ${l.layer} ${l.verdict}: ${codeDetail(l.detail)}`;
+      if (l.finding) findings.add(line);
+      lines.push(line);
+    }
   }
   for (const c of unreviewed) lines.push(`- \`${shown(c.name)} ${c.from ? shown(c.from) : "(new)"} -> ${shown(c.to)}\`: not reviewed (private registry ${c.registry ? codeDetail(c.registry) : "unknown"})`);
-  return lines.join("\n");
+  return assemble(lines, findings);
 }
 
 /**
@@ -715,7 +731,7 @@ async function gatePull(a: GateArgs, pr: Pull, self: string, paths: string[], co
     // A lockfile that does not parse is never read as "no changes": hold the PR and say why.
     const why = e instanceof Error ? e.message : String(e);
     await a.forge.setStatus(a.repo, pr.headSha, { state: "pending", context, description: why.slice(0, 200) });
-    await a.forge.upsertComment(a.repo, pr.number, MARKER, [MARKER, `**oupdate: pending** (${paths.map(codeDetail).join(", ")})`, "", codeDetail(why)].join("\n"));
+    await a.forge.upsertComment(a.repo, pr.number, MARKER, assemble([MARKER, `**oupdate: pending** (${paths.map(codeDetail).join(", ")})`, "", codeDetail(why)]));
     return { number: pr.number, state: "pending", results: [], undecided: "lockfile unreadable" };
   }
   const print = waiverPrint(a.waivers, changes);
@@ -727,14 +743,14 @@ async function gatePull(a: GateArgs, pr: Pull, self: string, paths: string[], co
     const blind = [...deleted.map((p) => `${codeDetail(p)}: deleted`), ...hidden.map((h) => `${codeDetail(h.path)}: ${codeDetail(h.why)}`)];
     const description = `cannot see dependency changes: ${[...deleted.map((p) => `${p} deleted`), ...hidden.map((h) => h.path)].join(", ")}`;
     await a.forge.setStatus(a.repo, pr.headSha, { state: "failure", context, description: description.slice(0, 200) });
-    const body = [MARKER, verdictLine(pr.headSha, "failure", print), `**oupdate: failure** (${shownLocks || "no lockfile read"})`, "", "A person reviews these dependency changes; oupdate cannot:", ...blind.map((b) => `- ${b}`)].join("\n");
+    const body = assemble([MARKER, verdictLine(pr.headSha, "failure", print), `**oupdate: failure** (${shownLocks || "no lockfile read"})`, "", "A person reviews these dependency changes; oupdate cannot:", ...blind.map((b) => `- ${b}`)]);
     await a.forge.upsertComment(a.repo, pr.number, MARKER, body);
     return { number: pr.number, state: "failure", results: [], held: holdReasons(body) };
   }
   if (!changes.length) {
     const description = found.length ? `no package changes in ${locks}` : "no dependency files changed";
     await a.forge.setStatus(a.repo, pr.headSha, { state: "success", context, description });
-    await a.forge.upsertComment(a.repo, pr.number, MARKER, [MARKER, verdictLine(pr.headSha, "success", print), `**oupdate: success** (${shownLocks || "no lockfile read"})`, "", found.length ? `no package changes in ${shownLocks}` : description].join("\n"));
+    await a.forge.upsertComment(a.repo, pr.number, MARKER, assemble([MARKER, verdictLine(pr.headSha, "success", print), `**oupdate: success** (${shownLocks || "no lockfile read"})`, "", found.length ? `no package changes in ${shownLocks}` : description]));
     return { number: pr.number, state: "success", results: [] };
   }
   // A git, url or file source has no registry release to review; the same version with another source or hash
@@ -756,11 +772,14 @@ async function gatePull(a: GateArgs, pr: Pull, self: string, paths: string[], co
   if (policy === "hold") results.push(...priv.map(heldPrivate));
   const toReview = changes.filter((c) => !priv.includes(c) && !unreviewable.includes(c));
   if (toReview.length) await a.forge.setStatus(a.repo, pr.headSha, { state: "pending", context, description: `reviewing ${toReview.length} package change${toReview.length === 1 ? "" : "s"}` });
+  // The counts of earlier runs, from the gate's own comment; one that cannot be read counts from nothing.
+  const own = toReview.length ? await a.forge.ownComment(a.repo, pr.number, MARKER).catch(() => undefined) : undefined;
   for (const c of toReview) results.push(await a.review(c).catch((e) => errored(c, e)));
+  const stuck = stuckLine(pr.headSha, holdStuck(results, stuckCounts(own, pr.headSha)));
   const state = gateState(results);
   const land = results.filter((r) => r.decision === "land").length;
   const skipped = unreviewed.length ? `, ${unreviewed.length} not reviewed (private registry)` : "";
   await a.forge.setStatus(a.repo, pr.headSha, { state, context, description: `${results.length} package${results.length === 1 ? "" : "s"}: ${land} land, ${results.length - land} hold${skipped}` });
-  if (state !== "pending" || priv.length || results.some((r) => r.layers.some((l) => l.verdict === "stop"))) await a.forge.upsertComment(a.repo, pr.number, MARKER, comment(pr.headSha, shownLocks, state, results, unreviewed, print));
+  if (state !== "pending" || priv.length || results.some((r) => r.layers.some((l) => l.verdict === "stop")) || stuck || stuckCounts(own, pr.headSha).size) await a.forge.upsertComment(a.repo, pr.number, MARKER, [comment(pr.headSha, shownLocks, state, results, unreviewed, print), stuck].filter(Boolean).join("\n"));
   return { number: pr.number, state, results, ...(state === "failure" ? { held: holdReasons(comment(pr.headSha, shownLocks, state, results, unreviewed, print)) } : {}), ...(!results.length && unreviewed.length ? { undecided: "private registry list" } : {}) };
 }
