@@ -321,3 +321,27 @@ describe("render", () => {
     expect(out).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/);
   });
 });
+
+describe("oupdate --version", () => {
+  const want = (JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")) as { version: string }).version;
+  const run = (args: string[]) => Bun.spawnSync(["bun", join(import.meta.dir, "..", "src", "cli.ts"), ...args], { stdout: "pipe", stderr: "pipe" });
+  test("prints the version of package.json on one line and exits 0, with no usage text", () => {
+    // Fails on: the --version branch of cli.ts main: without it the command fell through to the review usage error and exited 2.
+    const r = run(["--version"]);
+    expect([r.exitCode, r.stdout.toString(), r.stderr.toString()]).toEqual([0, `${want}\n`, ""]);
+  });
+  test("the version is a plain version number, not a placeholder", () => {
+    expect(want).toMatch(/^\d+\.\d+\.\d+/);
+  });
+  test("--version with another argument is not the version flag: usage error, exit 2", () => {
+    // Fails on: the `rest.length === 0` of the --version branch of cli.ts main: without it `--version x` printed the version and exited 0 (red on that change).
+    const r = run(["--version", "x"]);
+    expect([r.exitCode, r.stdout.toString()]).toEqual([2, ""]);
+    expect(r.stderr.toString()).toContain("usage: oupdate review");
+  });
+  test("a version flag after a command is not taken for the command's own argument", () => {
+    // Only a first argument of exactly --version prints the version; a command still reads its own arguments.
+    const r = run(["keys", "--version"]);
+    expect(r.stdout.toString()).not.toBe(`${want}\n`);
+  });
+});
