@@ -56,9 +56,26 @@ async function get(f: typeof fetch, url: string, max: number): Promise<Buffer> {
     await r.body?.cancel().catch(() => {});
     throw new Error(`GET ${url}: ${r.status}`);
   }
-  const b = Buffer.from(await r.arrayBuffer());
-  if (b.length > max) throw new Error(`GET ${url}: more than ${max} bytes`);
-  return b;
+  // Counted as it arrives: the throw leaves the loop, which cancels the rest of the body.
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of (r.body ?? []) as unknown as AsyncIterable<Uint8Array>) {
+    total += chunk.length;
+    if (total > max) throw new Error(`GET ${url}: more than ${max} bytes`);
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+/** The linux-x64 hash and size from manifest bytes whose signature was checked; throws unless it is all there and for `version`. */
+export function linuxEntry(manifest: Buffer, version: string): { sha256: string; size: number } {
+  const m = JSON.parse(manifest.toString("utf8")) as { version?: unknown; platforms?: Record<string, { binary?: unknown; checksum?: unknown; size?: unknown } | undefined> } | null;
+  if (m?.version !== version) throw new Error(`the signed manifest names version ${JSON.stringify(m?.version)}, not ${version}`);
+  const p = m.platforms?.["linux-x64"];
+  if (p?.binary !== "claude" || typeof p.checksum !== "string" || !/^[0-9a-f]{64}$/.test(p.checksum) || !Number.isSafeInteger(p.size) || (p.size as number) <= 0) {
+    throw new Error("the signed manifest has no usable linux-x64 entry");
+  }
+  return { sha256: p.checksum, size: p.size as number };
 }
 
 export async function claudeCodeVerdict(a: { version: string; cooldownDays: number }, d: VendorDeps): Promise<VendorVerdict> {
@@ -78,13 +95,7 @@ export async function claudeCodeVerdict(a: { version: string; cooldownDays: numb
       get(d.fetch, `${dir}/manifest.json.sig`, MAX_SMALL),
     ]);
     verifyDetached({ data: manifest, signature, key, fingerprint: VENDOR_FINGERPRINT, now: d.now });
-    const m = JSON.parse(manifest.toString("utf8")) as { version?: unknown; platforms?: Record<string, { binary?: unknown; checksum?: unknown; size?: unknown } | undefined> } | null;
-    if (m?.version !== a.version) throw new Error(`the signed manifest names version ${JSON.stringify(m?.version)}, not ${a.version}`);
-    const p = m.platforms?.["linux-x64"];
-    if (p?.binary !== "claude" || typeof p.checksum !== "string" || !/^[0-9a-f]{64}$/.test(p.checksum) || !Number.isSafeInteger(p.size) || (p.size as number) <= 0) {
-      throw new Error("the signed manifest has no usable linux-x64 entry");
-    }
-    signed = { sha256: p.checksum, size: p.size as number, manifestSha256: createHash("sha256").update(manifest).digest("hex") };
+    signed = { ...linuxEntry(manifest, a.version), manifestSha256: createHash("sha256").update(manifest).digest("hex") };
   } catch (e) {
     out.reasons.push(`signed manifest: ${message(e)}`);
   }
@@ -121,10 +132,10 @@ export const VENDOR_USAGE = "usage: oupdate vendor claude-code <version> [--cool
 
 /** Exit 0: LAND. 1: HOLD. 2: a usage error. The one JSON line on stdout is the answer, and `--json FILE` holds the same. */
 export async function vendorMain(argv: string[], d: VendorDeps & { out: (line: string) => void }): Promise<number> {
-  const at = argv.indexOf("--json");
-  const file = at >= 0 ? argv[at + 1] : undefined;
+  const files = argv.flatMap((x, i) => (x === "--json" && argv[i + 1] ? [argv[i + 1]!] : []));
   // An answer left by an earlier run must never be read as this one's.
-  if (file) rmSync(file, { force: true });
+  for (const f of files) rmSync(f, { force: true });
+  const file = files[0];
   const usage = () => (d.out(VENDOR_USAGE), 2);
   const pos: string[] = [];
   let cooldownDays = 2;
@@ -135,11 +146,12 @@ export async function vendorMain(argv: string[], d: VendorDeps & { out: (line: s
     } else if (x === "--cooldown-days") {
       const v = argv[++i];
       cooldownDays = Number(v);
-      if (!v || !Number.isFinite(cooldownDays) || cooldownDays < 0) return usage();
+      // Digits only: a blank value from an unset variable in a build script must not turn the cooldown off.
+      if (!v || !/^\d+(\.\d+)?$/.test(v) || !Number.isFinite(cooldownDays)) return usage();
     } else if (x.startsWith("-")) return usage();
     else pos.push(x);
   }
-  if (pos.length !== 2 || pos[0] !== "claude-code") return usage();
+  if (files.length > 1 || pos.length !== 2 || pos[0] !== "claude-code") return usage();
   const line = JSON.stringify(await claudeCodeVerdict({ version: pos[1]!, cooldownDays }, d));
   if (file) {
     writeFileSync(`${file}.tmp`, `${line}\n`);

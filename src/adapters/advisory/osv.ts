@@ -1,6 +1,7 @@
 // OSV advisory feed: one querybatch for the inventory, then one GET per
-// distinct vuln id for severity and fixed versions. Any HTTP error throws:
-// a failed lookup must never read as "no advisories".
+// distinct vuln id for severity and fixed versions. Any HTTP error, and a result
+// with more pages to come, throws: a failed or partial lookup must never read as
+// "no advisories".
 
 import { fetchIdle } from "../http.ts";
 
@@ -73,9 +74,11 @@ export function osvFeed(deps: { fetch?: typeof fetch; base?: string; timeoutMs?:
           body: JSON.stringify({ queries: chunk.map((p) => ({ package: { ecosystem: p.ecosystem, name: p.name }, version: p.version })) }),
         }, deps.timeoutMs);
         if (!r.ok) { await r.body?.cancel().catch(() => {}); throw new Error(`osv ${r.status} for querybatch`); }
-        const body = (await r.json()) as { results?: { vulns?: { id: string }[] }[] };
+        const body = (await r.json()) as { results?: { vulns?: { id: string }[]; next_page_token?: string }[] };
         const results = body.results ?? [];
         if (results.length !== chunk.length) throw new Error(`osv querybatch returned ${results.length} results for ${chunk.length} queries`);
+        const partial = results.findIndex((x) => x.next_page_token);
+        if (partial >= 0) throw new Error(`osv querybatch: more pages of advisories for ${chunk[partial]!.name}@${chunk[partial]!.version} than were read`);
         for (let j = 0; j < chunk.length; j++) {
           const pkg = chunk[j]!;
           for (const { id } of results[j]!.vulns ?? []) {
