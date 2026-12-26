@@ -135,7 +135,8 @@ export async function vendorMain(argv: string[], d: VendorDeps & { out: (line: s
     } else if (x === "--cooldown-days") {
       const v = argv[++i];
       cooldownDays = Number(v);
-      if (!v || !Number.isFinite(cooldownDays) || cooldownDays < 0) return usage();
+      // Digits only: a blank value from an unset variable in a build script must not turn the cooldown off.
+      if (!v || !/^\d+(\.\d+)?$/.test(v) || !Number.isFinite(cooldownDays)) return usage();
     } else if (x.startsWith("-")) return usage();
     else pos.push(x);
   }

@@ -212,6 +212,15 @@ describe("oupdate vendor claude-code", () => {
     expect(JSON.parse(readFileSync(file, "utf8")).decision).toBe("HOLD");
     rmSync(dir, { recursive: true, force: true });
   });
+  // A blank or odd value must not read as zero days.
+  for (const value of [" ", "", "  2", "2 ", "1e1", "0x2", ".5", "2.", "+2", "Infinity"]) {
+    test(`--cooldown-days ${JSON.stringify(value)} is a usage error`, async () => {
+      expect((await run(["claude-code", "2.1.357", "--cooldown-days", value])).rc).toBe(2);
+    });
+  }
+  test("--cooldown-days takes a whole or decimal number of days", async () => {
+    for (const value of ["0", "2", "1.5"]) expect((await run(["claude-code", "2.1.357", "--cooldown-days", value])).rc).toBe(0);
+  });
   for (const args of [[], ["claude-code"], ["codex", "1.0.0"], ["claude-code", "2.1.357", "--cooldown-days", "-1"], ["claude-code", "2.1.357", "--fingerprint", "x"], ["claude-code", "2.1.357", "extra"]]) {
     test(`${JSON.stringify(args)} is a usage error, and an old file at --json is not left as an answer`, async () => {
       const dir = mkdtempSync(join(tmpdir(), "vendor-"));
