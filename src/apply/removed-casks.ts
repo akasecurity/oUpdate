@@ -33,7 +33,10 @@ async function writeRemoved(rt: RunCtx, casks: string[]): Promise<void> {
   try {
     await rt.fs.writeFile(path, JSON.stringify({ casks }) + "\n");
   } catch (e) {
-    rt.log.push(`  WARNING: could not write ${path} (${e instanceof Error ? e.message : String(e)})`);
+    // A cask that does not get into the record is not looked for by a later run (a full disk can fail the reinstall and this write together): the run fails, as for a record that cannot be read.
+    rt.log.push(`  FAILED: could not write ${path} (${e instanceof Error ? e.message : String(e)}); the record is not updated, and a cask removed by this run may be missing from it`);
+    if (!rt.b.failed.includes("removed-casks-write")) rt.b.failed.push("removed-casks-write");
+    rt.b.flagged = true;
   }
 }
 
