@@ -323,10 +323,10 @@ describe("render", () => {
 });
 
 describe("the general usage", () => {
-  test("names models install", () => {
+  test("names models install and update", () => {
     // Fails on: the usage text of cli.ts main for an unknown command, which listed the other commands and left out models install.
     const r = Bun.spawnSync(["bun", join(import.meta.dir, "..", "src", "cli.ts"), "nonsense"], { stdout: "pipe", stderr: "pipe" });
-    expect(r.stderr.toString()).toContain("oupdate models install <org>/<model> [--config FILE] [--dir DIR] [--dry-run]");
+    expect(r.stderr.toString()).toContain("oupdate models install|update <org>/<model> [--config FILE] [--dir DIR] [--dry-run]");
   });
 });
 
