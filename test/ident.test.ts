@@ -1,3 +1,5 @@
+import { noLocal } from "../src/ident.ts";
+import { homedir } from "node:os";
 import { expect, test } from "bun:test";
 import { badName, badVersion, inert, shown } from "../src/ident.ts";
 
@@ -70,4 +72,13 @@ test("inert escapes a lone surrogate, a private-use and an unassigned code point
 test("inert leaves combining marks and the object replacement character, and still escapes the braille blank", () => {
   expect(inert("é a\u{fffc}b")).toBe("é a\u{fffc}b");
   expect(inert("a⠀b")).toBe("a\\u{2800}b");
+});
+
+test("only a forge API path stays after an HTTP method; any other path there is scrubbed", () => {
+  for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE"]) {
+    expect(noLocal(`forge ${method} /repos/o/r/statuses/h1: 502`)).toBe(`forge ${method} /repos/o/r/statuses/h1: 502`);
+    const out = noLocal(`${method} ${homedir()}/tool/cli.js failed`);
+    expect(out).toBe(`${method} …/cli.js failed`);
+  }
+  expect(noLocal("open /repos/o/r/cli.js")).toBe("open …/cli.js");
 });

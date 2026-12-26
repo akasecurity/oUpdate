@@ -23,11 +23,11 @@ export function badVersion(version: string): string | undefined {
 
 /**
  * An error's text can name folders of this machine. An absolute path or a file URL is cut to the file's name, a folder name with single spaces
- * included; an http URL is no such path, nor is the API path after an HTTP method (a forge error names the call that failed). Run it before any cut of the text: a path cut in the middle reads as a short one and would keep a
+ * included; an http URL is no such path, nor is a forge API path (/repos/…) after an HTTP method, which says what call failed. Run it before any cut of the text: a path cut in the middle reads as a short one and would keep a
  * folder's or a user's name.
  */
 export function noLocal(text: string): string {
-  const local = /(?<![\w.…/-]|\b(?:GET|POST|PUT|PATCH|DELETE) )\/(?:[^\s"'`/:,;()<>]+(?: [^\s"'`/:,;()<>]+)*\/)+(?=[^\s"'`/:,;()<>])/g;
+  const local = /(?<![\w.…/-])(?!(?<=\b(?:GET|POST|PUT|PATCH|DELETE) )\/repos\/)\/(?:[^\s"'`/:,;()<>]+(?: [^\s"'`/:,;()<>]+)*\/)+(?=[^\s"'`/:,;()<>])/g;
   return text.replace(/file:\/\/[^/\s]*(?=\/)/g, "").replace(local, "…/");
 }
 
