@@ -3138,12 +3138,15 @@ describe("an auto-updating cask with a prefixed bundle version brew will not upg
     const r = await run({ ...failsReinstall, answers: { [INFO]: info, [LIST]: { ...NOT_INSTALLED, out: "browser-x 1.100.62.0,200.62\n" } } });
     expect(r.brew).toContain("cask-removed:browser-x");
   });
-  test("a brew list failure that does not say not installed is cask-list-unread: not REMOVED, nothing recorded", async () => {
+  test("a brew list failure that does not say not installed is cask-list-unread: not REMOVED, but kept for the next run (OUP-814)", async () => {
     // Fails on: the `not installed` match in listed (removed-casks.ts): any failed list was taken as the cask being gone.
     const r = await run({ ...failsReinstall, answers: { [INFO]: info, [LIST]: { rc: 1, out: "", err: "Error: permission denied" } } });
     expect(r.brew).toContain("cask-list-unread:browser-x");
     expect(r.brew).not.toContain("cask-removed:browser-x");
-    expect(r.files.get(REMOVED)).toBeUndefined();
+    expect(JSON.parse(r.files.get(REMOVED) ?? "{}")).toEqual({ casks: ["browser-x"] });
+    // The next run, with brew answering again, reports the app that is gone.
+    const next = await run({ casks: "", files: { [REMOVED]: r.files.get(REMOVED)! }, answers: { [INFO]: { rc: 0, out: JSON.stringify({ casks: [] }) }, [LIST]: NOT_INSTALLED } });
+    expect(next.brew).toContain("cask-removed:browser-x");
   });
   test("an unreadable record is FAILED removed-casks-read and is not written over", async () => {
     // Fails on: the undefined return of readRemoved (removed-casks.ts): the corrupt record was replaced by one holding only this cask.
