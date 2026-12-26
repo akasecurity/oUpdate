@@ -7,9 +7,9 @@
 // accepts it as notarized Developer ID code of that team. Every removal is logged so revert can
 // put it back. The check then reports whatever is still waiting on a prompt.
 
-import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { closeSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import type { Exec } from "./exec.ts";
 import { caskAppPaths } from "./running-app.ts";
 
@@ -146,8 +146,79 @@ function wrapperTarget(file: string, ver: string): string | undefined {
   }
 }
 
-/** The targets of <prefix>/bin symlinks that point into the version dir. */
-export function gkLinked(env: GkEnv, ver: string): string[] {
+/** The largest file the copy match compares (the codex binary is about 300 MB); a larger one is never a copy, and the log says so. */
+export const COPY_MAX_BYTES = 4 * 1024 * 1024 * 1024;
+const COPY_WALK_MAX = 20_000;
+const CHUNK = 1024 * 1024;
+
+/** Whether two regular files of the same size hold the same bytes, read a chunk at a time. */
+function sameBytes(a: string, b: string): boolean {
+  const fa = openSync(a, "r");
+  try {
+    const fb = openSync(b, "r");
+    try {
+      const x = Buffer.allocUnsafe(CHUNK);
+      const y = Buffer.allocUnsafe(CHUNK);
+      for (;;) {
+        const n = readSync(fa, x, 0, CHUNK, null);
+        const m = readSync(fb, y, 0, CHUNK, null);
+        if (n !== m || !x.subarray(0, n).equals(y.subarray(0, m))) return false;
+        if (n === 0) return true;
+      }
+    } finally {
+      closeSync(fb);
+    }
+  } finally {
+    closeSync(fa);
+  }
+}
+
+/**
+ * The file of the version dir that a regular file outside it is a byte-for-byte copy of, among those whose path inside the version dir is exactly `source` (the path the
+ * cask declares for the command, `$APPDIR/` and the like taken off): a command linked to a copy the cask made, as a cask's binary artifact is copied out of the Caskroom. The walk
+ * of the version dir is bounded and follows no link. The caller takes the Team ID from the file inside the version dir, never from the copy: identical bytes carry the same
+ * signature, so a copy made by another cask lends nothing of its own, and a copy swapped after this read changes nothing. `notes` gets a line when a limit stopped the match.
+ */
+function versionFileOfCopy(target: string, ver: string, source: string, notes?: string[]): string | undefined {
+  try {
+    const st = lstatSync(target);
+    if (!st.isFile()) return undefined;
+    if (st.size > COPY_MAX_BYTES) {
+      notes?.push(`${target} is larger than the ${COPY_MAX_BYTES} bytes the copy match compares, so it was not taken for a copy of a file of the cask`);
+      return undefined;
+    }
+    const base = basename(source);
+    const stack: [string, number][] = [[ver, 0]];
+    let seen = 0;
+    while (stack.length) {
+      const [dir, depth] = stack.pop()!;
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        if (++seen > COPY_WALK_MAX) {
+          notes?.push(`the version folder holds more than ${COPY_WALK_MAX} entries, so ${target} was not taken for a copy of a file of the cask`);
+          return undefined;
+        }
+        const p = join(dir, e.name);
+        if (e.isDirectory()) {
+          if (depth < 8) stack.push([p, depth + 1]);
+        } else if (e.isFile() && e.name === base) {
+          const rel = relative(ver, p);
+          if (rel === source && lstatSync(p).size === st.size && sameBytes(target, p)) return p;
+        }
+      }
+    }
+  } catch {
+    // an unreadable target or folder is no copy
+  }
+  return undefined;
+}
+
+/**
+ * The targets of <prefix>/bin symlinks that point into the version dir. With `declared` (the operator's approve: the commands the cask itself declares, as command name to the
+ * path of the source it names) a link of such a command to a byte-identical copy of that source, outside the version dir, counts as well, as the file of the version dir it
+ * copies: the team is read from that file, and every file released is still checked against it. A command the cask does not declare counts only when it points into the version dir:
+ * bytes alone cannot say whose command a link is. A relative link target is taken from the folder of the link, not from the working directory.
+ */
+export function gkLinked(env: GkEnv, ver: string, declared?: Map<string, string>, notes?: string[]): string[] {
   const bin = join(env.prefix, "bin");
   const out: string[] = [];
   let names: string[];
@@ -160,8 +231,13 @@ export function gkLinked(env: GkEnv, ver: string): string[] {
     const l = join(bin, n);
     try {
       if (!lstatSync(l).isSymbolicLink()) continue;
-      const t = readlinkSync(l);
+      // Normalized, so a .. in the target cannot leave the version dir behind its prefix.
+      const t = resolve(bin, readlinkSync(l));
       if (t.startsWith(`${ver}/`)) out.push(wrapperTarget(t, ver) ?? t);
+      else if (declared?.has(n)) {
+        const own = versionFileOfCopy(t, ver, declared.get(n)!, notes);
+        if (own && !out.includes(own)) out.push(own);
+      }
     } catch {
       // unreadable link
     }
@@ -305,11 +381,13 @@ export async function gkRelease(env: GkEnv, cask: string, o: GkOptions, mode: { 
   if (mode === "approve") {
     const teams = new Set<string>();
     // An unsigned linked file has no team and does not count, as the bash's empty codesign line.
-    for (const f of gkLinked(env, ver)) {
+    const notes: string[] = [];
+    for (const f of gkLinked(env, ver, await caskCommands(env, cask), notes)) {
       const t = await env.team(f);
       if (t) teams.add(t);
     }
     team = teams.size === 1 ? [...teams][0]! : "";
+    for (const n of notes) log.push(`  ${cask}: ${n}`);
   } else if (mode.prior.prior === "ok") {
     team = mode.prior.team;
   } else {
@@ -472,6 +550,34 @@ export async function appWaitingOf(env: GkEnv, apps: string[]): Promise<boolean 
     if (s === "unreadable") unread = true;
   }
   return unread ? undefined : false;
+}
+
+/**
+ * The commands a cask declares, from brew's own artifact list: each `binary` artifact as the name it is linked under in <prefix>/bin (its rename target, else the base name of its
+ * source) and the path of its source, `$APPDIR/` and the like taken off. A rename target that names a path (one that does not lie in <prefix>/bin) is not a command of <prefix>/bin
+ * and is left out. undefined when brew's answer could not be read (the copy match is then off).
+ */
+export async function caskCommands(env: GkEnv, cask: string): Promise<Map<string, string> | undefined> {
+  if (!env.brew) return undefined;
+  const r = await env.exec([env.brew, "info", "--json=v2", "--cask", cask]);
+  if (r.rc !== 0) return undefined;
+  try {
+    const arts = (JSON.parse(r.out) as { casks?: { artifacts?: unknown }[] }).casks?.[0]?.artifacts;
+    if (!Array.isArray(arts)) return undefined;
+    const out = new Map<string, string>();
+    for (const a of arts) {
+      const list = a && typeof a === "object" ? (a as { binary?: unknown }).binary : undefined;
+      if (!Array.isArray(list)) continue;
+      const src = list.find((x): x is string => typeof x === "string");
+      const target = list.find((x): x is { target: string } => !!x && typeof x === "object" && typeof (x as { target?: unknown }).target === "string")?.target;
+      if (!src) continue;
+      if (target !== undefined && (target.includes("/") ? resolve(target) !== join(env.prefix, "bin", basename(target)) : false)) continue;
+      out.set(basename(target ?? src), src.replace(/^\$\w+\//, "").replace(/^\.\//, ""));
+    }
+    return out;
+  } catch {
+    return undefined;
+  }
 }
 
 /** The app bundles a cask installs, from brew's own artifact list; undefined when brew's answer could not be read. */

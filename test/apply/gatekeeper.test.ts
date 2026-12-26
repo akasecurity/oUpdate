@@ -1,11 +1,11 @@
 // Ported from the previous updater's cask-gatekeeper cases. They run on real xattr, file
 // and find (macOS only) against copies of /bin/echo, with the Team ID and notarization gates faked.
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { realExec } from "../../src/apply/exec.ts";
-import { gkCheck, gkLinked, gkPending, gkRelease, gkRevert, gkSnapshot, gkState, realGates, type GkEnv, type GkOptions } from "../../src/apply/gatekeeper.ts";
+import { COPY_MAX_BYTES, caskCommands, gkCheck, gkLinked, gkPending, gkRelease, gkRevert, gkSnapshot, gkState, realGates, type GkEnv, type GkOptions } from "../../src/apply/gatekeeper.ts";
 
 const mac = process.platform === "darwin";
 const root = mkdtempSync(join(tmpdir(), "oupdate-gk-"));
@@ -22,15 +22,20 @@ const st = (file: string) => {
 
 let n = 0;
 // teams and reject apply to files of the new version (1.2) only, by base name.
-function fixture(o: { teams?: Record<string, string>; reject?: string[]; notarizedAny?: boolean } = {}) {
+function fixture(o: { teams?: Record<string, string>; reject?: string[]; notarizedAny?: boolean; outside?: string } = {}) {
   const dir = join(root, `case-${++n}`);
-  const teamOf = (f: string) => (f.includes("/1.2/") ? o.teams?.[f.split("/").at(-1)!] : undefined) ?? "TEAMAAAAAA";
+  // outside: the team a file outside the version (a copy another cask made) would show if it were read
+  const teamOf = (f: string) => (f.includes("/1.2/") ? o.teams?.[f.split("/").at(-1)!] : o.outside) ?? "TEAMAAAAAA";
+  const read: string[] = [];
   const env: GkEnv = {
     exec: realExec,
     caskroom: join(dir, "Caskroom"),
     prefix: join(dir, "prefix"),
     stateDir: join(dir, "state"),
-    team: async (f) => teamOf(f),
+    team: async (f) => {
+      read.push(f);
+      return teamOf(f);
+    },
     notarized: async (f, team) => !(f.includes("/1.2/") && (o.reject ?? []).includes(f.split("/").at(-1)!)) && (o.notarizedAny || teamOf(f) === team),
   };
   mkdirSync(join(env.prefix, "bin"), { recursive: true });
@@ -62,7 +67,7 @@ function fixture(o: { teams?: Record<string, string>; reject?: string[]; notariz
   };
   const notices: string[] = [];
   const opts = (dryRun = false): GkOptions => ({ dryRun, host: "fixture", notify: (t) => void notices.push(t) });
-  return { env, version, link, upgrade, notices, opts, dir };
+  return { env, version, link, upgrade, notices, opts, dir, read };
 }
 
 describe.if(mac)("gkCheck", () => {
@@ -227,6 +232,267 @@ describe.if(mac)("gkRelease", () => {
     await gkRelease(f.env, "tool", f.opts(), "approve");
     expect([st(join(ver, "bin/tool")), st(join(ver, "bin/helper"))]).toEqual(["none", "none"]);
     expect(await Bun.file(join(f.env.stateDir, "gatekeeper-teams.tsv")).text()).toBe("tool\tTEAMAAAAAA\n");
+  });
+  type Fx = ReturnType<typeof fixture>;
+  // The cask declares these commands: brew info answers with one binary artifact for each (a rename target, and the source it names under the app folder).
+  const declare = (f: Fx, cmds: [name: string, src: string][]) => {
+    const json = JSON.stringify({ casks: [{ artifacts: cmds.map(([n, s]) => ({ binary: [`$APPDIR/${s}`, { target: n }] })) }] });
+    const brew = join(f.dir, "brew");
+    writeFileSync(brew, `#!/bin/sh\ncat <<'JSON'\n${json}\nJSON\n`);
+    chmodSync(brew, 0o755);
+    f.env.brew = brew;
+  };
+  const decl = (...names: string[]): [string, string][] => names.map((n) => [n, `bin/${n}`]);
+  // Links the named commands to a copy of the version's file outside the Caskroom (relative: written as ../../apps/<name>); the rest link into the version.
+  const copyLinks = (f: Fx, names: string[], relative = false) => {
+    const ver = f.version("1.2", "0181");
+    mkdirSync(join(f.dir, "apps"), { recursive: true });
+    for (const b of ["tool", "helper"]) {
+      const l = join(f.env.prefix, "bin", b);
+      if (names.includes(b)) {
+        copyFileSync(join(ver, "bin", b), join(f.dir, "apps", b));
+        symlinkSync(relative ? `../../apps/${b}` : join(f.dir, "apps", b), l);
+      } else symlinkSync(join(ver, "bin", b), l);
+    }
+    return ver;
+  };
+  test("approve takes the team from a declared command linked to a copy of a file of the version, outside the Caskroom", async () => {
+    const f = fixture();
+    const ver = copyLinks(f, ["tool", "helper"]);
+    declare(f, decl("tool", "helper"));
+    await gkRelease(f.env, "tool", f.opts(), "approve");
+    expect([st(join(ver, "bin/tool")), st(join(ver, "bin/helper"))]).toEqual(["none", "none"]);
+    expect(await Bun.file(join(f.env.stateDir, "gatekeeper-teams.tsv")).text()).toBe("tool\tTEAMAAAAAA\n");
+  });
+  test("the team comes from the file of the version the copy equals: the copy is never read", async () => {
+    const f = fixture({ outside: "TEAMOTHERX" });
+    const ver = copyLinks(f, ["tool", "helper"]);
+    declare(f, decl("tool", "helper"));
+    await gkRelease(f.env, "tool", f.opts(), "approve");
+    expect([st(join(ver, "bin/tool")), st(join(ver, "bin/helper"))]).toEqual(["none", "none"]);
+    expect(await Bun.file(join(f.env.stateDir, "gatekeeper-teams.tsv")).text()).toBe("tool\tTEAMAAAAAA\n");
+    expect(f.read.filter((p) => !p.includes("/1.2/"))).toEqual([]);
+  });
+  test("a command the cask does not declare lends nothing, though it is a copy of a file of the version: the cask's own command is released, the helper with another team stays", async () => {
+    // The helper has another team than the tool: counted, the third party's link would give two teams and nothing would be released
+    const f = fixture({ teams: { helper: "TEAMOTHERX" } });
+    const ver = f.version("1.2", "0181");
+    mkdirSync(join(f.dir, "apps"), { recursive: true });
+    copyFileSync(join(ver, "bin/helper"), join(f.dir, "apps/helper"));
+    symlinkSync(join(ver, "bin/tool"), join(f.env.prefix, "bin/tool"));
+    symlinkSync(join(f.dir, "apps/helper"), join(f.env.prefix, "bin/other"));
+    declare(f, decl("tool"));
+    await gkRelease(f.env, "tool", f.opts(), "approve");
+    expect([st(join(ver, "bin/tool")), st(join(ver, "bin/helper"))]).toEqual(["none", "0181"]);
+    expect(await Bun.file(join(f.env.stateDir, "gatekeeper-teams.tsv")).text()).toBe("tool\tTEAMAAAAAA\n");
+  });
+  test("a command that is not the cask's, identical to a file the cask bundles, releases nothing and pins nothing", async () => {
+    const f = fixture();
+    const ver = f.version("1.2", "0181");
+    mkdirSync(join(f.dir, "apps"), { recursive: true });
+    copyFileSync(join(ver, "bin/helper"), join(f.dir, "apps/helper"));
+    symlinkSync(join(f.dir, "apps/helper"), join(f.env.prefix, "bin/other"));
+    declare(f, decl("tool"));
+    const log = await gkRelease(f.env, "tool", f.opts(), "approve");
+    expect([st(join(ver, "bin/tool")), st(join(ver, "bin/helper"))]).toEqual(["0181", "0181"]);
+    expect(log).toContain("  tool: quarantine kept — no single Team ID on the linked binaries");
+    expect(existsSync(join(f.env.stateDir, "gatekeeper-teams.tsv"))).toBe(false);
+  });
+  test("a relative link is taken from the folder of the link; one into the version folder is a link into it, not a copy", async () => {
+    const f = fixture();
+    const ver = copyLinks(f, ["tool", "helper"], true);
+    declare(f, decl("tool", "helper"));
+    await gkRelease(f.env, "tool", f.opts(), "approve");
+    expect([st(join(ver, "bin/tool")), st(join(ver, "bin/helper"))]).toEqual(["none", "none"]);
+    const g = fixture();
+    const gver = g.version("1.2", "0181");
+    rmSync(join(g.env.prefix, "bin"), { recursive: true, force: true });
+    mkdirSync(join(g.env.prefix, "bin"), { recursive: true });
+    symlinkSync("../../Caskroom/tool/1.2/bin/tool", join(g.env.prefix, "bin/tool"));
+    symlinkSync("../../Caskroom/tool/1.2/bin/../../other/helper", join(g.env.prefix, "bin/helper"));
+    expect(gkLinked(g.env, gver)).toEqual([join(gver, "bin/tool")]);
+  });
+  // The copy match, one guard at a time: gkLinked is read directly (the files and links are real).
+  const one = (setup: (f: Fx, ver: string, out: string) => void, names: [string, string][] = decl("tool")) => {
+    const f = fixture();
+    const ver = f.version("1.2", "0181");
+    const out = join(f.dir, "apps");
+    mkdirSync(out, { recursive: true });
+    rmSync(join(f.env.prefix, "bin"), { recursive: true, force: true });
+    mkdirSync(join(f.env.prefix, "bin"), { recursive: true });
+    setup(f, ver, out);
+    declare(f, names);
+    const notes: string[] = [];
+    return { f, ver, notes, linked: gkLinked(f.env, ver, new Map(names), notes) };
+  };
+  const toOut = (f: Fx, out: string, name = "tool") => symlinkSync(join(out, name), join(f.env.prefix, "bin", name));
+  test("a declared command linked to a file of the same name and size but other bytes is not a copy", () => {
+    const r = one((f, ver, out) => {
+      const bytes = readFileSync(join(ver, "bin/tool"));
+      bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 0xff;
+      writeFileSync(join(out, "tool"), bytes);
+      toOut(f, out);
+    });
+    expect(r.linked).toEqual([]);
+  });
+  test("a copy of another file of the version, under another name than the declared source, is not the command's copy", () => {
+    const r = one((f, ver, out) => {
+      copyFileSync("/bin/ls", join(ver, "bin/helper"));
+      copyFileSync("/bin/ls", join(out, "tool"));
+      toOut(f, out);
+    });
+    expect(r.linked).toEqual([]);
+  });
+  const sparse = (p: string, bytes: number) => {
+    writeFileSync(p, "");
+    truncateSync(p, bytes);
+  };
+  test("a file of 300 MB is compared and counted", () => {
+    const r = one((f, ver, out) => {
+      sparse(join(ver, "bin/tool"), 300 * 1024 * 1024);
+      sparse(join(out, "tool"), 300 * 1024 * 1024);
+      toOut(f, out);
+    });
+    expect(r.linked).toEqual([join(r.ver, "bin/tool")]);
+    expect(r.notes).toEqual([]);
+  });
+  test("files that differ only after the first chunk read are not copies", () => {
+    const r = one((f, ver, out) => {
+      const bytes = Buffer.alloc(3 * 1024 * 1024, 7);
+      writeFileSync(join(ver, "bin/tool"), bytes);
+      bytes[2 * 1024 * 1024 + 5] = 8;
+      writeFileSync(join(out, "tool"), bytes);
+      toOut(f, out);
+    });
+    expect(r.linked).toEqual([]);
+  });
+  test("a declared source with no folder is the file at that path, not a copy of a same-named file in a folder", () => {
+    const r = one((f, ver, out) => {
+      mkdirSync(join(ver, "vendor"), { recursive: true });
+      copyFileSync("/bin/echo", join(ver, "vendor/tool"));
+      rmSync(join(ver, "bin/tool"));
+      copyFileSync("/bin/echo", join(out, "tool"));
+      toOut(f, out);
+    }, [["tool", "tool"]]);
+    expect(r.linked).toEqual([]);
+  });
+  test("a file over the cap is not compared, and the notes say that the cap stopped it", () => {
+    const r = one((f, ver, out) => {
+      sparse(join(ver, "bin/tool"), COPY_MAX_BYTES + 1);
+      sparse(join(out, "tool"), COPY_MAX_BYTES + 1);
+      toOut(f, out);
+    });
+    expect(r.linked).toEqual([]);
+    expect(r.notes.join("\n")).toContain("larger than");
+  });
+  test("the release log says when the cap stopped a copy", async () => {
+    const f = fixture();
+    const ver = f.version("1.2", "0181");
+    mkdirSync(join(f.dir, "apps"), { recursive: true });
+    sparse(join(ver, "bin/tool"), COPY_MAX_BYTES + 1);
+    sparse(join(f.dir, "apps/tool"), COPY_MAX_BYTES + 1);
+    symlinkSync(join(f.dir, "apps/tool"), join(f.env.prefix, "bin/tool"));
+    declare(f, decl("tool"));
+    const log = await gkRelease(f.env, "tool", f.opts(), "approve");
+    expect(log.join("\n")).toContain("larger than");
+  });
+  test("the declared path decides, not the base name alone: a file of the same name under another folder is not the command's copy", () => {
+    const r = one(
+      (f, ver, out) => {
+        mkdirSync(join(ver, "other"), { recursive: true });
+        copyFileSync("/bin/echo", join(ver, "other/tool"));
+        rmSync(join(ver, "bin/tool"));
+        copyFileSync("/bin/echo", join(out, "tool"));
+        toOut(f, out);
+      },
+      [["tool", "vendor/tool"]],
+    );
+    expect(r.linked).toEqual([]);
+    const ok = one(
+      (f, ver, out) => {
+        mkdirSync(join(ver, "vendor"), { recursive: true });
+        copyFileSync("/bin/echo", join(ver, "vendor/tool"));
+        copyFileSync("/bin/echo", join(out, "tool"));
+        toOut(f, out);
+      },
+      [["tool", "vendor/tool"]],
+    );
+    expect(ok.linked).toEqual([join(ok.ver, "vendor/tool")]);
+  });
+  test("an absolute link with .. is taken as the place it names: one that leaves the version folder lends no team", () => {
+    const f = fixture();
+    const ver = f.version("1.2", "0181");
+    mkdirSync(join(f.dir, "elsewhere"), { recursive: true });
+    copyFileSync("/bin/echo", join(f.dir, "elsewhere/tool"));
+    rmSync(join(f.env.prefix, "bin"), { recursive: true, force: true });
+    mkdirSync(join(f.env.prefix, "bin"), { recursive: true });
+    symlinkSync(`${ver}/../../../elsewhere/tool`, join(f.env.prefix, "bin/tool"));
+    expect(gkLinked(f.env, ver)).toEqual([]);
+  });
+  test("a link inside the version folder is not a file, and a file nine folders down is not reached", () => {
+    const viaLink = one((f, ver, out) => {
+      copyFileSync("/bin/echo", join(out, "tool"));
+      rmSync(join(ver, "bin/tool"));
+      symlinkSync(join(out, "tool"), join(ver, "bin/tool"));
+      toOut(f, out);
+    });
+    expect(viaLink.linked).toEqual([]);
+    const at = (dirs: string) =>
+      one(
+        (f, ver, out) => {
+          mkdirSync(join(ver, dirs), { recursive: true });
+          copyFileSync("/bin/echo", join(ver, dirs, "tool"));
+          rmSync(join(ver, "bin/tool"));
+          copyFileSync("/bin/echo", join(out, "tool"));
+          toOut(f, out);
+        },
+        [["tool", `${dirs}/tool`]],
+      );
+    expect(at("a/b/c/d/e/f/g/h/i").linked).toEqual([]);
+    expect(at("a/b/c/d/e/f/g/h").linked).toHaveLength(1);
+    const near = one((f, ver, out) => {
+      copyFileSync("/bin/echo", join(out, "tool"));
+      toOut(f, out);
+    });
+    expect(near.linked).toEqual([join(near.ver, "bin/tool")]);
+  });
+  test("with no brew answer the copy match is off", async () => {
+    const f = fixture();
+    const ver = copyLinks(f, ["tool", "helper"]);
+    const log = await gkRelease(f.env, "tool", f.opts(), "approve");
+    expect([st(join(ver, "bin/tool")), st(join(ver, "bin/helper"))]).toEqual(["0181", "0181"]);
+    expect(log).toContain("  tool: quarantine kept — no single Team ID on the linked binaries");
+  });
+  describe("caskCommands", () => {
+    const answer = (f: Fx, script: string) => {
+      const brew = join(f.dir, "brew");
+      writeFileSync(brew, `#!/bin/sh\n${script}\n`);
+      chmodSync(brew, 0o755);
+      f.env.brew = brew;
+    };
+    const json = (artifacts: unknown) => `cat <<'JSON'\n${JSON.stringify({ casks: [{ artifacts }] })}\nJSON`;
+    test("a renamed command is named by its target and keeps its source path; one with no target is named by its source", async () => {
+      const f = fixture();
+      answer(f, json([{ binary: ["$APPDIR/Tool.app/Contents/MacOS/tool", { target: "tl" }] }, { binary: ["bin/plain"] }, { app: ["Tool.app"] }]));
+      expect([...(await caskCommands(f.env, "tool"))!]).toEqual([["tl", "Tool.app/Contents/MacOS/tool"], ["plain", "bin/plain"]]);
+    });
+    test("a rename target that names a path outside <prefix>/bin is not a command of it", async () => {
+      const f = fixture();
+      answer(f, json([{ binary: ["bin/a", { target: "/elsewhere/a" }] }, { binary: ["bin/b", { target: join(f.env.prefix, "bin/b") }] }]));
+      expect([...(await caskCommands(f.env, "tool"))!]).toEqual([["b", "bin/b"]]);
+    });
+    test("brew failing (even after a valid answer), bad JSON, no artifact list and no brew at all say nothing", async () => {
+      const f = fixture();
+      expect(await caskCommands(f.env, "tool")).toBeUndefined();
+      answer(f, `${json([{ binary: ["bin/tool"] }])}\nexit 1`);
+      expect(await caskCommands(f.env, "tool")).toBeUndefined();
+      answer(f, "exit 1");
+      expect(await caskCommands(f.env, "tool")).toBeUndefined();
+      answer(f, "echo not-json");
+      expect(await caskCommands(f.env, "tool")).toBeUndefined();
+      answer(f, `echo '{"casks":[{}]}'`);
+      expect(await caskCommands(f.env, "tool")).toBeUndefined();
+    });
   });
   test("the real gates reject a copy of a system binary (no Developer ID team, not notarized)", async () => {
     const f = fixture();
