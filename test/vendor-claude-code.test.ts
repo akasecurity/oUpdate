@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { verifyDetached } from "../src/vendor/pgp.ts";
-import { claudeCodeVerdict, VENDOR_FINGERPRINT, vendorMain, type VendorDeps } from "../src/vendor/claude-code.ts";
+import { claudeCodeVerdict, linuxEntry, VENDOR_FINGERPRINT, vendorMain, type VendorDeps } from "../src/vendor/claude-code.ts";
 
 const FIX = `${import.meta.dir}/fixtures/claude-code-2.1.357`;
 const KEY = readFileSync(`${FIX}/claude-code.asc`);
@@ -32,12 +32,13 @@ function makeKey(o: { revoked?: boolean; expiresAfter?: number } = {}) {
   if (o.expiresAfter !== undefined) extra.push(packet(2, sigBody(privateKey, Buffer.from("x"), { type: 0x13, hashed: [sub(9, u32(o.expiresAfter))] })));
   return { privateKey, fingerprint, armored: armor("PUBLIC KEY BLOCK", Buffer.concat([packet(6, body), ...extra])) };
 }
-function sigBody(key: KeyObject, data: Buffer, o: { type?: number; hashed?: Buffer[] } = {}) {
+function sigBody(key: KeyObject, data: Buffer, o: { type?: number; hashed?: Buffer[]; hash?: [number, string] } = {}) {
+  const [hashId, hashName] = o.hash ?? [8, "sha256"];
   const hashed = Buffer.concat([sub(2, u32(CREATED)), ...(o.hashed ?? [])]);
-  const head = Buffer.concat([Buffer.from([4, o.type ?? 0, 1, 8]), u16(hashed.length), hashed]);
+  const head = Buffer.concat([Buffer.from([4, o.type ?? 0, 1, hashId]), u16(hashed.length), hashed]);
   const signed = Buffer.concat([data, head, Buffer.from([4, 0xff]), u32(head.length)]);
-  const s = sign("sha256", signed, key);
-  return Buffer.concat([head, u16(0), createHash("sha256").update(signed).digest().subarray(0, 2), mpi(s)]);
+  const s = sign(hashName, signed, key);
+  return Buffer.concat([head, u16(0), createHash(hashName).update(signed).digest().subarray(0, 2), mpi(s)]);
 }
 const detached = (key: KeyObject, data: Buffer, o: Parameters<typeof sigBody>[2] = {}) => armor("SIGNATURE", packet(2, sigBody(key, data, o)));
 
@@ -73,6 +74,8 @@ describe("verifyDetached", () => {
     ["an expired signature", {}, { hashed: [sub(3, u32(3600))] }, "signature expired"],
     ["a critical subpacket it does not know", {}, { hashed: [sub(100, Buffer.from([1]), true)] }, "critical"],
     ["a text-mode signature", {}, { type: 1 }, "binary"],
+    ["a SHA-1 signature", {}, { hash: [2, "sha1"] }, "SHA-2"],
+    ["a SHA-224 signature", {}, { hash: [11, "sha224"] }, "SHA-2"],
   ] as const) {
     test(`${name} is refused`, () => {
       const k = makeKey(key);
@@ -95,6 +98,33 @@ describe("verifyDetached", () => {
       expect(() => verify(a)).toThrow();
     });
   }
+});
+
+// The signed manifest's own checks: no test can sign for the pinned key, so they are tried on the bytes.
+describe("linuxEntry", () => {
+  const good = { binary: "claude", checksum: "a".repeat(64), size: 1 };
+  const read = (entry: object, version = "2.1.357") => linuxEntry(Buffer.from(JSON.stringify({ version, platforms: { "linux-x64": entry } })), "2.1.357");
+  test("takes the hash and size of a whole entry", () => {
+    expect(read(good)).toEqual({ sha256: "a".repeat(64), size: 1 });
+  });
+  for (const [name, entry] of [
+    ["another binary name", { ...good, binary: "claude.exe" }],
+    ["a short checksum", { ...good, checksum: "a".repeat(63) }],
+    ["a checksum with other characters", { ...good, checksum: "g".repeat(64) }],
+    ["a checksum with a newline after it", { ...good, checksum: `${"a".repeat(64)}\n` }],
+    ["a size of zero", { ...good, size: 0 }],
+    ["a negative size", { ...good, size: -1 }],
+    ["a fractional size", { ...good, size: 1.5 }],
+    ["a size as text", { ...good, size: "1" }],
+  ] as const) {
+    test(`refuses ${name}`, () => {
+      expect(() => read(entry)).toThrow("no usable linux-x64 entry");
+    });
+  }
+  test("refuses a manifest of another version, and one that is null", () => {
+    expect(() => read(good, "2.1.356")).toThrow("names version");
+    expect(() => linuxEntry(Buffer.from("null"), "2.1.357")).toThrow("names version");
+  });
 });
 
 const BASE = "https://downloads.claude.ai";
@@ -125,6 +155,22 @@ function deps(o: { files?: Record<string, Buffer | number>; packument?: unknown;
 }
 
 describe("claudeCodeVerdict", () => {
+  // The vendor's host is not trusted for length either: reading stops at the limit instead of after the last byte.
+  test("a body over the size limit is HOLD, and stops being read at the limit", async () => {
+    let sent = 0, cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull: (c) => (sent >= 50_000_000 ? c.close() : (sent += 100_000, c.enqueue(new Uint8Array(100_000)))),
+      cancel: () => void (cancelled = true),
+    });
+    const d = deps();
+    const f = d.fetch;
+    d.fetch = (async (url: string, init?: RequestInit) => (String(url).endsWith("/manifest.json") ? new Response(body) : f(url, init))) as typeof fetch;
+    const v = await claudeCodeVerdict({ version: "2.1.357", cooldownDays: 2 }, d);
+    expect(v.decision).toBe("HOLD");
+    expect(v.reasons.join()).toContain("more than 1000000 bytes");
+    expect(cancelled).toBe(true);
+    expect(sent).toBeLessThan(3_000_000);
+  });
   test("the published 2.1.357 linux-x64 build lands, with the URL and the hash the manifest signs", async () => {
     expect(await claudeCodeVerdict({ version: "2.1.357", cooldownDays: 2 }, deps())).toEqual({
       schema: 1,
@@ -220,6 +266,15 @@ describe("oupdate vendor claude-code", () => {
   }
   test("--cooldown-days takes a whole or decimal number of days", async () => {
     for (const value of ["0", "2", "1.5"]) expect((await run(["claude-code", "2.1.357", "--cooldown-days", value])).rc).toBe(0);
+  });
+  test("--json twice is a usage error, and neither file keeps an older answer", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vendor-"));
+    const [a, b] = [join(dir, "a.json"), join(dir, "b.json")];
+    for (const f of [a, b]) writeFileSync(f, '{"decision":"LAND"}\n');
+    const r = await run(["claude-code", "2.1.357", "--json", a, "--json", b]);
+    expect(r.rc).toBe(2);
+    expect([existsSync(a), existsSync(b)]).toEqual([false, false]);
+    rmSync(dir, { recursive: true, force: true });
   });
   for (const args of [[], ["claude-code"], ["codex", "1.0.0"], ["claude-code", "2.1.357", "--cooldown-days", "-1"], ["claude-code", "2.1.357", "--fingerprint", "x"], ["claude-code", "2.1.357", "extra"]]) {
     test(`${JSON.stringify(args)} is a usage error, and an old file at --json is not left as an answer`, async () => {

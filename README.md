@@ -239,7 +239,7 @@ Both refs must name the same repository; each is a tag or a `@sha256:` digest, a
 - npm lists `@anthropic-ai/claude-code` at that version, not deprecated, published at least `--cooldown-days` ago (default 2; the manifest's build date is not used);
 - OSV has no advisory for that npm version.
 
-Anything missing, unreadable or unverifiable is `HOLD`. Exit status 0 is `LAND`, 1 is `HOLD`, 2 is a usage error. The answer is one JSON line on stdout; `--json FILE` holds the same line, and a file already there is removed first.
+Anything missing, unreadable or unverifiable is `HOLD`. Exit status 0 is `LAND`, 1 is `HOLD`, 2 is a usage error. The answer is one JSON line on stdout; `--json FILE` holds the same line, and a file already there is removed first. `--json` may be given once, and `--cooldown-days` takes digits only, such as 2 or 1.5.
 
 ```json
 {"schema":1,"product":"claude-code","platform":"linux-x64","version":"2.1.357","decision":"LAND","reasons":[],"checkedAt":"2026-12-26T00:56:59.081Z","publishedAt":"2026-12-23T02:55:03.622Z","url":"https://downloads.claude.ai/claude-code-releases/2.1.357/linux-x64/claude","sha256":"13a0a73b1ffac5dd027d6ae91715fe2d23f5c64d6a48ddf70b7012f9ece5dc62","size":326443696,"signedBy":"31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE","manifestSha256":"b922c68cd02e01dff4c88dc94e1ea419a22e03ba501337cf61daed1e1c49366f"}
