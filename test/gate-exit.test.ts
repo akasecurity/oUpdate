@@ -10,13 +10,14 @@ const FILES: Record<string, string> = { "b:bun.lock": LOCK("2.8.1"), "h1:bun.loc
 
 /** One bot PR with no verdict yet, so the gate reviews it. */
 function forge(): Forge {
-  const pr: Pull = { number: 1, headRef: "renovate/yaml", headSha: "h1", baseSha: "b", author: "renovate[bot]", headRepo: "o/r", baseRepo: "o/r" };
+  const pr: Pull = { number: 1, headRef: "renovate/yaml", headSha: "h1", baseRef: "main", baseSha: "b", author: "renovate[bot]", headRepo: "o/r", baseRepo: "o/r" };
   return {
     self: async () => "gate",
     openPulls: async () => [pr],
     readFile: async (_r, sha, path) => FILES[`${sha}:${path}`],
     changedFiles: async () => ["bun.lock"],
     mergeBase: async (_r, p) => p.baseSha,
+    branchSha: async () => "b",
     statusOf: async () => undefined,
     setStatus: async () => {},
     ownComment: async () => undefined,

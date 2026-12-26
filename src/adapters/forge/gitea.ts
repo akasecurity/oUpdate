@@ -19,7 +19,7 @@ interface ApiPull {
   number: number;
   user?: { login?: string };
   head: { ref: string; sha: string; repo?: { full_name?: string } | null };
-  base: { sha: string; repo?: { full_name?: string } | null };
+  base: { ref: string; sha: string; repo?: { full_name?: string } | null };
 }
 
 export function giteaForge(deps: GiteaDeps): Forge {
@@ -70,7 +70,7 @@ export function giteaForge(deps: GiteaDeps): Forge {
       const out: Pull[] = [];
       for (let page = 1; ; page++) {
         const batch = await json<ApiPull[]>("GET", `/repos/${enc(repo)}/pulls?state=open&limit=50&page=${page}`);
-        for (const p of batch) out.push({ number: p.number, headRef: p.head.ref, headSha: p.head.sha, baseSha: p.base.sha, author: p.user?.login ?? "", headRepo: p.head.repo?.full_name ?? "", baseRepo: p.base.repo?.full_name ?? "" });
+        for (const p of batch) out.push({ number: p.number, headRef: p.head.ref, headSha: p.head.sha, baseRef: p.base.ref, baseSha: p.base.sha, author: p.user?.login ?? "", headRepo: p.head.repo?.full_name ?? "", baseRepo: p.base.repo?.full_name ?? "" });
         if (batch.length < 50) return out;
       }
     },
@@ -78,6 +78,11 @@ export function giteaForge(deps: GiteaDeps): Forge {
       const p = await json<{ merge_base?: string }>("GET", `/repos/${enc(repo)}/pulls/${pr.number}`);
       if (!p.merge_base) throw new Error(`PR #${pr.number}: the forge names no merge base`);
       return p.merge_base;
+    },
+    async branchSha(repo, branch) {
+      const b = await json<{ commit?: { id?: string } }>("GET", `/repos/${enc(repo)}/branches/${encodeURIComponent(branch)}`);
+      if (!b.commit?.id) throw new Error(`branch ${branch}: the forge names no commit`);
+      return b.commit.id;
     },
     async readFile(repo, sha, path) {
       const r = await call("GET", `/repos/${enc(repo)}/raw/${path.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(sha)}`);

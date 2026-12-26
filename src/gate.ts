@@ -194,7 +194,8 @@ const dirOf = (path: string) => (path.includes("/") ? path.slice(0, path.lastInd
 
 /**
  * A read lockfile covering a manifest folder: its path, that folder's key inside it ("" its own), its head text,
- * whether the PR changes it, the package versions its diff brings in and the ones its head locks.
+ * whether the PR changes it, the package versions its diff brings in and the ones its head locks. `onBase`: the
+ * base added it after the branch forked, so the head does not have it, the text is the base's and nothing changes it.
  */
 interface Cover {
   path: string;
@@ -203,6 +204,7 @@ interface Cover {
   changed: boolean;
   diff: LockChange[];
   locked: { name: string; version: string }[];
+  onBase?: true;
 }
 
 const rec = (o: unknown) => (o && typeof o === "object" && !Array.isArray(o) ? (o as Record<string, unknown>) : {});
@@ -547,7 +549,7 @@ async function manifestUnseen(a: GateArgs, pr: Pull, path: string, covers: Map<s
     // An alias's root record names only the alias: the diff must show the package it installs.
     const alias = d.kind === "npm" && !!npmAlias(d.spec);
     for (const c of locks) {
-      if (!c.changed) return `changes ${what}, and ${c.path} does not change`;
+      if (!c.changed) return `changes ${what}, and ${c.path}${c.onBase ? ", which the base added after this branch forked (rebase it)," : ""} does not change`;
       const root = rootMatches(c, file, d);
       if (root === false) return `changes ${what}, and ${c.path} does not record it`;
       // With no root record to compare, any text change would do: each such lockfile's own diff must bring in this
@@ -579,38 +581,46 @@ async function unseen(a: GateArgs, pr: Pull, changed: string[], found: string[],
 
 /**
  * The changes a PR's head brings in across the lockfiles, each version once; `found` names the lockfiles the head
- * has, `deleted` the ones the base has and the head does not.
+ * has, `deleted` the ones the base has and the head does not. `pr.baseSha` is the merge base; `tip` is the commit
+ * the base branch is on now. A lockfile of `paths` that only the tip has covers its folders too: the merged tree has it.
  */
-async function lockChanges(a: GateArgs, pr: Pull, paths: string[]): Promise<{ found: string[]; deleted: string[]; changes: Change[]; covers: Map<string, Cover[]> }> {
+async function lockChanges(a: GateArgs, pr: Pull, paths: string[], tip: string): Promise<{ found: string[]; deleted: string[]; changes: Change[]; covers: Map<string, Cover[]> }> {
   const found: string[] = [];
   const covers = new Map<string, Cover[]>();
   const deleted: string[] = [];
   const changes: Change[] = [];
   const seen = new Set<string>();
+  // The lockfile's folder and its workspace members, as `eco:dir`: a manifest there is the lockfile's to show.
+  const coverAll = (head: ReturnType<typeof parseLock>, c: Omit<Cover, "member" | "locked">) => {
+    for (const m of ["", ...head.members]) {
+      const key = `${head.eco}:${posix.normalize(posix.join(dirOf(c.path), m)).replace(/^\.$|\/$/g, "")}`;
+      const list = covers.get(key) ?? [];
+      if (!list.some((x) => x.path === c.path)) list.push({ ...c, member: m, locked: head.pkgs });
+      covers.set(key, list);
+    }
+  };
   for (const path of paths) {
     const [baseText, headText] = await Promise.all([a.forge.readFile(a.repo, pr.baseSha, path), a.forge.readFile(a.repo, pr.headSha, path)]);
-    if (headText === undefined) {
-      if (baseText !== undefined) deleted.push(path);
-      continue;
-    }
-    found.push(path);
-    const parse = (text: string) => {
+    const parse = (text: string, where = "") => {
       try {
         return parseLock(path, text);
       } catch (e) {
-        throw new Error(`cannot read ${path}: ${e instanceof Error ? e.message : String(e)}`);
+        throw new Error(`cannot read ${path}${where}: ${e instanceof Error ? e.message : String(e)}`);
       }
     };
+    if (headText === undefined) {
+      if (baseText !== undefined) deleted.push(path);
+      else if (tip !== pr.baseSha) {
+        const onBase = await a.forge.readFile(a.repo, tip, path);
+        if (onBase !== undefined) coverAll(parse(onBase, " on the base branch"), { path, text: onBase, changed: false, diff: [], onBase: true });
+      }
+      continue;
+    }
+    found.push(path);
     const head = parse(headText);
     const base = baseText === undefined ? [] : parse(baseText).pkgs;
     const diff = diffLocks(base, head.pkgs);
-    // The lockfile's folder and its workspace members, as `eco:dir`: a manifest there is the lockfile's to show.
-    for (const m of ["", ...head.members]) {
-      const key = `${head.eco}:${posix.normalize(posix.join(dirOf(path), m)).replace(/^\.$|\/$/g, "")}`;
-      const list = covers.get(key) ?? [];
-      if (!list.some((c) => c.path === path)) list.push({ path, member: m, text: headText, changed: baseText !== headText, diff, locked: head.pkgs });
-      covers.set(key, list);
-    }
+    coverAll(head, { path, text: headText, changed: baseText !== headText, diff });
     for (const c of diff) {
       // A version is one review only when every lockfile has it from the same place: a copy from git, another
       // registry, other bytes or a swapped source is kept, so its restriction is never lost to a public twin.
@@ -657,6 +667,9 @@ async function gatePull(a: GateArgs, pr: Pull, self: string, paths: string[], co
   // Every base side read below is the merge base, not the base's tip: what only the base changed since the branch is not the PR's change. Asked once, and only when files are read.
   let forked: Promise<Pull> | undefined;
   const atMergeBase = () => (forked ??= a.forge.mergeBase(a.repo, pr).then((baseSha) => ({ ...pr, baseSha })));
+  // Read by name: the commit a forge lists for the base can be older than the branch is now.
+  let tipAt: Promise<string> | undefined;
+  const baseNow = () => (tipAt ??= a.forge.branchSha(a.repo, pr.baseRef));
   if (prior && (prior.state === "success" || prior.state === "failure") && same(prior.creator, self)) {
     const own = await a.forge.ownComment(a.repo, pr.number, MARKER);
     if (own) {
@@ -666,7 +679,7 @@ async function gatePull(a: GateArgs, pr: Pull, self: string, paths: string[], co
         if (lines.includes(verdictLine(pr.headSha, prior.state))) return { number: pr.number, state: "skipped", results: [] };
       } else {
         // The verdict records the waivers that apply to this PR's packages, so the packages are read first. A read that fails here is not a reason to keep the verdict: the review below reads again and reports it.
-        read = await atMergeBase().then((at) => lockChanges(a, at, paths)).catch(() => undefined);
+        read = await atMergeBase().then(async (at) => lockChanges(a, at, paths, await baseNow())).catch(() => undefined);
         if (read && lines.includes(verdictLine(pr.headSha, prior.state, waiverPrint(a.waivers, read.changes)))) return { number: pr.number, state: "skipped", results: [] };
       }
     }
@@ -674,8 +687,9 @@ async function gatePull(a: GateArgs, pr: Pull, self: string, paths: string[], co
   let found: string[], deleted: string[], changes: Change[], covers: Map<string, Cover[]>;
   // Outside the try below: a merge base that cannot be read is the forge's error, not an unreadable lockfile.
   const at = await atMergeBase();
+  const tip = await baseNow();
   try {
-    ({ found, deleted, changes, covers } = read ?? (await lockChanges(a, at, paths)));
+    ({ found, deleted, changes, covers } = read ?? (await lockChanges(a, at, paths, tip)));
   } catch (e) {
     // A lockfile that does not parse is never read as "no changes": hold the PR and say why.
     const why = e instanceof Error ? e.message : String(e);

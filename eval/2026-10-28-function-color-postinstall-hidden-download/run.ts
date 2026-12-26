@@ -25,9 +25,10 @@ for (const c of CASES) {
   const files: Record<string, string> = { "b:bun.lock": lock(c.base), "h:bun.lock": lock(c.head) };
   const forge: Forge = {
     self: async () => "gate",
-    openPulls: async () => [{ number: 1, headRef: "renovate/update", headSha: "h", baseSha: "b", author: "renovate[bot]", headRepo: "o/r", baseRepo: "o/r" }],
+    openPulls: async () => [{ number: 1, headRef: "renovate/update", headSha: "h", baseRef: "main", baseSha: "b", author: "renovate[bot]", headRepo: "o/r", baseRepo: "o/r" }],
     readFile: async (_r, sha, path) => files[`${sha}:${path}`],
     mergeBase: async (_r, p) => p.baseSha,
+    branchSha: async () => "b",
     changedFiles: async () => ["bun.lock"],
     statusOf: async () => undefined,
     setStatus: async () => {},

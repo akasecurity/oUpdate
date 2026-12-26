@@ -25,7 +25,7 @@ interface ApiPull {
   number: number;
   user?: { login?: string } | null;
   head: { ref: string; sha: string; repo?: { full_name?: string } | null };
-  base: { sha: string; repo?: { full_name?: string } | null };
+  base: { ref: string; sha: string; repo?: { full_name?: string } | null };
 }
 
 const PAGE = 100;
@@ -98,7 +98,7 @@ export function githubForge(deps: GithubDeps): Forge {
     async openPulls(repo) {
       const out: Pull[] = [];
       for await (const p of pages(`/repos/${enc(repo)}/pulls?state=open`, list<ApiPull>)) {
-        out.push({ number: p.number, headRef: p.head.ref, headSha: p.head.sha, baseSha: p.base.sha, author: p.user?.login ?? "", headRepo: p.head.repo?.full_name ?? "", baseRepo: p.base.repo?.full_name ?? "" });
+        out.push({ number: p.number, headRef: p.head.ref, headSha: p.head.sha, baseRef: p.base.ref, baseSha: p.base.sha, author: p.user?.login ?? "", headRepo: p.head.repo?.full_name ?? "", baseRepo: p.base.repo?.full_name ?? "" });
       }
       return out;
     },
@@ -107,6 +107,11 @@ export function githubForge(deps: GithubDeps): Forge {
       const r = await json<{ merge_base_commit?: { sha?: string } }>("GET", `/repos/${enc(repo)}/compare/${encodeURIComponent(pr.baseSha)}...${encodeURIComponent(pr.headSha)}?per_page=1`);
       if (!r.merge_base_commit?.sha) throw new Error(`PR #${pr.number}: the forge names no merge base`);
       return r.merge_base_commit.sha;
+    },
+    async branchSha(repo, branch) {
+      const r = await json<{ object?: { sha?: string } }>("GET", `/repos/${enc(repo)}/git/ref/heads/${branch.split("/").map(encodeURIComponent).join("/")}`);
+      if (!r.object?.sha) throw new Error(`branch ${branch}: the forge names no commit`);
+      return r.object.sha;
     },
     async readFile(repo, sha, path) {
       // The raw media type returns the bytes themselves, up to 100 MB; the default JSON response carries base64

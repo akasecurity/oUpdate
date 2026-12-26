@@ -65,8 +65,8 @@ describe("githubForge", () => {
     });
     const out = await f.openPulls("octo-org/app");
     expect(out).toHaveLength(101);
-    expect(out[0]).toEqual({ number: 1, headRef: "renovate/p1", headSha: "h1", baseSha: "b", author: "renovate[bot]", headRepo: "octo-org/app", baseRepo: "octo-org/app" });
-    expect(out[100]).toEqual({ number: 42, headRef: "dependabot/npm_and_yarn/yaml-2.8.3", headSha: "4b1e5c0a3f2d9e8b7c6a5f4e3d2c1b0a9f8e7d6c", baseSha: "0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e", author: "dependabot[bot]", headRepo: "octo-org/app", baseRepo: "octo-org/app" });
+    expect(out[0]).toEqual({ number: 1, headRef: "renovate/p1", headSha: "h1", baseRef: "main", baseSha: "b", author: "renovate[bot]", headRepo: "octo-org/app", baseRepo: "octo-org/app" });
+    expect(out[100]).toEqual({ number: 42, headRef: "dependabot/npm_and_yarn/yaml-2.8.3", headSha: "4b1e5c0a3f2d9e8b7c6a5f4e3d2c1b0a9f8e7d6c", baseRef: "main", baseSha: "0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e", author: "dependabot[bot]", headRepo: "octo-org/app", baseRepo: "octo-org/app" });
     expect(calls).toHaveLength(2);
   });
 
@@ -225,11 +225,29 @@ describe("githubForge", () => {
 });
 
 describe("githubForge mergeBase (OUP-787)", () => {
-  const pr = { number: 7, headRef: "renovate/x", headSha: "h1", baseSha: "b1", author: "renovate[bot]", headRepo: "o/r", baseRepo: "o/r" };
+  const pr = { number: 7, headRef: "renovate/x", headSha: "h1", baseRef: "main", baseSha: "b1", author: "renovate[bot]", headRepo: "o/r", baseRepo: "o/r" };
   const make = (body: unknown, status = 200) => githubForge({ token: "t", fetch: fakeFetch({ "GET /repos/o/r/compare/b1...h1?per_page=1": () => Response.json(body, { status }) }, []) });
   test("is the compare's merge_base_commit; an answer without one, or a failed one, throws", async () => {
     expect(await make({ merge_base_commit: { sha: "m1" } }).mergeBase("o/r", pr)).toBe("m1");
     await expect(make({}).mergeBase("o/r", pr)).rejects.toThrow(/no merge base/);
     await expect(make({}, 500).mergeBase("o/r", pr)).rejects.toThrow(/500/);
+  });
+});
+
+describe("githubForge reads a base branch's current commit (OUP-803)", () => {
+  const make = (answer: () => Response, seen: string[]) =>
+    githubForge({ endpoint: "https://forge.test/api", token: "t", fetch: (async (input: string | URL | Request) => (seen.push(String(input)), answer())) as typeof fetch });
+  test("by the branch's name", async () => {
+    const seen: string[] = [];
+    expect(await make(() => Response.json({ object: { sha: "tip1" } }), seen).branchSha("o/r", "release/1.x")).toBe("tip1");
+    expect(seen).toEqual(["https://forge.test/api/repos/o/r/git/ref/heads/release/1.x"]);
+  });
+  test("no answer or no sha throws", async () => {
+    await expect(make(() => new Response("x", { status: 404 }), []).branchSha("o/r", "main")).rejects.toThrow("404");
+    await expect(make(() => Response.json({}), []).branchSha("o/r", "main")).rejects.toThrow("names no commit");
+  });
+  test("a PR is listed with its base branch's name", async () => {
+    const pr = { number: 1, user: { login: "u" }, head: { ref: "renovate/x", sha: "h", repo: { full_name: "o/r" } }, base: { ref: "main", sha: "b", repo: { full_name: "o/r" } } };
+    expect((await make(() => Response.json([pr]), []).openPulls("o/r"))[0]!.baseRef).toBe("main");
   });
 });

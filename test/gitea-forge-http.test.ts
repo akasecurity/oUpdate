@@ -15,11 +15,29 @@ describe("giteaForge plain http", () => {
 });
 
 describe("giteaForge mergeBase (OUP-787)", () => {
-  const pr = { number: 7, headRef: "renovate/x", headSha: "h1", baseSha: "b1", author: "renovate", headRepo: "o/r", baseRepo: "o/r" };
+  const pr = { number: 7, headRef: "renovate/x", headSha: "h1", baseRef: "main", baseSha: "b1", author: "renovate", headRepo: "o/r", baseRepo: "o/r" };
   const make = (body: unknown, status = 200) => giteaForge({ token: "t", login: "bot", endpoint: "https://forge.example/api/v1", fetch: (async (u: string) => (String(u).endsWith("/repos/o/r/pulls/7") ? Response.json(body, { status }) : new Response("", { status: 404 }))) as unknown as typeof fetch });
   test("is the pull request's merge_base; an answer without one, or a failed one, throws", async () => {
     expect(await make({ merge_base: "m1" }).mergeBase("o/r", pr)).toBe("m1");
     await expect(make({ merge_base: "" }).mergeBase("o/r", pr)).rejects.toThrow(/no merge base/);
     await expect(make({}, 500).mergeBase("o/r", pr)).rejects.toThrow(/500/);
+  });
+});
+
+describe("giteaForge reads a base branch's current commit (OUP-803)", () => {
+  const make = (answer: () => Response, seen: string[]) =>
+    giteaForge({ endpoint: "https://forge.test/api", token: "t", fetch: (async (input: string | URL | Request) => (seen.push(String(input)), answer())) as typeof fetch });
+  test("by the branch's name", async () => {
+    const seen: string[] = [];
+    expect(await make(() => Response.json({ commit: { id: "tip1" } }), seen).branchSha("o/r", "release/1.x")).toBe("tip1");
+    expect(seen).toEqual(["https://forge.test/api/repos/o/r/branches/release%2F1.x"]);
+  });
+  test("no answer or no sha throws", async () => {
+    await expect(make(() => new Response("x", { status: 404 }), []).branchSha("o/r", "main")).rejects.toThrow("404");
+    await expect(make(() => Response.json({}), []).branchSha("o/r", "main")).rejects.toThrow("names no commit");
+  });
+  test("a PR is listed with its base branch's name", async () => {
+    const pr = { number: 1, user: { login: "u" }, head: { ref: "renovate/x", sha: "h", repo: { full_name: "o/r" } }, base: { ref: "main", sha: "b", repo: { full_name: "o/r" } } };
+    expect((await make(() => Response.json([pr]), []).openPulls("o/r"))[0]!.baseRef).toBe("main");
   });
 });
