@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import * as closure from "../src/install-closure.ts";
-import { lapTimer, scaled } from "./machine-speed.ts";
+import { growthOn, lapTimer, scaled } from "./machine-speed.ts";
 
 const { classifyJs } = closure;
 // The index work is counted where the scan has the counter; a scan without it reads as no index work, so those rows are guards there.
@@ -14,17 +14,11 @@ const time = (src: string) => {
 };
 const fill = (unit: string, bytes: number) => unit.repeat(Math.ceil(bytes / unit.length));
 /**
- * Growth of the scan cost: the time at four times the size over the time at the base size, after one warm-up call, each the better of two runs. A
- * linear scan gives about 4 and a quadratic one about 16, whatever the speed of the machine; the limit sits between them. A loaded machine can
- * spoil one measurement, so a result over the limit is measured again, up to three times.
+ * Growth of the scan cost: the CPU time of the scan at four times the size over the CPU time at the base size (growthOn: best of three reads of each, in turns, each on a
+ * new copy of its text, after a warm-up read). A linear scan gives about 4 and a quadratic one about 16, whatever the speed or the load of the machine, which stretches the wall
+ * time and not the CPU time; the limit sits between them. A result over the limit is measured again, up to twice, and the least is kept. The base time counts as at least 25 ms.
  */
-const growth = (gen: (bytes: number) => string, base: number): number => {
-  classifyJs("a.js", gen(base / 8));
-  const best = (bytes: number) => Math.min(time(gen(bytes)).took, time(gen(bytes)).took); // the better of two: a collection pause is not growth
-  let ratio = Infinity;
-  for (let attempt = 0; attempt < 3 && ratio >= LIMIT; attempt++) ratio = best(base * 4) / Math.max(best(base), 25);
-  return ratio;
-};
+const growth = (gen: (bytes: number) => string, base: number): number => growthOn((s: string) => classifyJs("a.js", s), gen(base), gen(base * 4), { rounds: 3, floorMs: 25, confirm: LIMIT });
 
 describe("JS scan cost stays linear", () => {
   test("many Reflect aliases", () => {

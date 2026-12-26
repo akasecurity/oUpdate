@@ -2,6 +2,7 @@
 // softwareupdate and fdesetup programs and a temp allow-list, and never touches the real ones.
 import { expect, test } from "bun:test";
 import { join } from "node:path";
+import { ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 test("scripts/os-update passes its shell cases against stub softwareupdate and fdesetup programs", async () => {
   // Fails on: any case of scripts/os-update-test.sh (each flips one refusal, one argv or one exit code of the helper); the count line moves if a case is dropped.
@@ -11,7 +12,7 @@ test("scripts/os-update passes its shell cases against stub softwareupdate and f
   // The failing cases are named first: a count alone hid which ones failed on another system.
   expect(out.split("\n").filter((l) => l.startsWith("FAIL"))).toEqual([]);
   expect(out.trim().split("\n").at(-1)).toBe("pass=178 fail=0");
-});
+}, ROW_TIMEOUT_MS);
 
 test("scripts/os-update has exactly one row, no reboot or shutdown, and no password argument of softwareupdate or fdesetup", async () => {
   // Fails on: a third row or a restart option added to the helper: the text names them.

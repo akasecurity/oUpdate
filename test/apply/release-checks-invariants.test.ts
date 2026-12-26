@@ -595,17 +595,34 @@ const OWNERS: Owners[] = ["none", "svc", "svc-leak", "named", "named-leak", "wra
 const OUTCOMES: Outcome[] = ["pass", "error", "fail-pass", "fail-fail", "flaky"];
 const describeCase = (c: Case) => `hooks=${c.hooks} owners=${c.owners} outcome=${c.outcome}${c.upgrade ? ` upgrade=${c.upgrade}` : ""}${c.respawn ? ` respawn=${c.respawn}` : ""}${c.startOld ? " startOld" : ""}${c.dependent ? ` dependent=${c.dependent}` : ""}${c.absent ? ` absent=${c.absent}` : ""}${c.retained ? ` retained=${c.retained}` : ""}${c.retryRespawn ? ` retryRespawn=${c.retryRespawn}` : ""}${c.retries !== undefined ? ` retries=${c.retries}` : ""} faults=${c.faults.map((f) => `r${f.run}#${f.op}:${f.kind}${f.persistent ? "*" : ""}`).join(",") || "none"}`;
 
+/** The counts of the explorations below, shared by their parts (checked together by the last test of the describe). */
+const tally = { upgradedLater: 0, cameUpOld: 0, checkedAfterRespawn: 0, restoredAfterRespawn: 0, startOldChecked: 0, respawnedNew: 0, respawnedRestored: 0, decided: 0 };
+/**
+ * One exploration as PARTS tests: each part walks the whole enumeration of cases (so the counts and the thresholds of the enumeration are the same in each) and explores every
+ * PARTS-th case, so a busy machine finishes each part inside its limit. `own()` is asked once per case, in the order of the enumeration.
+ */
+const PARTS = 3;
+function inParts(title: string, body: (own: () => boolean) => Promise<void>, ms = 120_000): void {
+  for (let k = 0; k < PARTS; k++) {
+    test(`${title} [part ${k + 1} of ${PARTS}]`, () => {
+      let i = 0;
+      return body(() => i++ % PARTS === k);
+    }, ms);
+  }
+}
+
 describe("release checks: the state machine explored (invariants I1-I8)", () => {
-  test("a clean run of every configuration holds every invariant", async () => {
+  inParts("a clean run of every configuration holds every invariant", async (own) => {
     const bad: string[] = [];
     for (const hooks of HOOKS) for (const owners of OWNERS) for (const outcome of OUTCOMES) {
       const c: Case = { hooks, owners, outcome, faults: [] };
+      if (!own()) continue;
       for (const v of violations(c, await explore(c))) bad.push(`${describeCase(c)}: ${v}`);
     }
     expect(bad).toEqual([]);
   });
 
-  test("a crash (SIGKILL before or after the step, or SIGTERM) at every persisted step and external effect of the first run, recovered by later runs", async () => {
+  inParts("a crash (SIGKILL before or after the step, or SIGTERM) at every persisted step and external effect of the first run, recovered by later runs", async (own) => {
     const bad: string[] = [];
     let cases = 0;
     for (const hooks of HOOKS) for (const owners of OWNERS) for (const outcome of ["pass", "error", "fail-pass", "fail-fail"] as Outcome[]) {
@@ -613,6 +630,7 @@ describe("release checks: the state machine explored (invariants I1-I8)", () => 
       for (const op of await persistedSteps({ hooks, owners, outcome })) for (const kind of ["kill-before", "kill-after", "term"] as Kind[]) {
         const c: Case = { hooks, owners, outcome, faults: [{ run: 1, op, kind }] };
         cases++;
+        if (!own()) continue;
         for (const v of violations(c, await explore(c))) bad.push(`${describeCase(c)}: ${v}`);
       }
     }
@@ -621,7 +639,7 @@ describe("release checks: the state machine explored (invariants I1-I8)", () => 
     expect(bad.slice(0, 40)).toEqual([]);
   }, 120_000);
 
-  test("EACCES on every state-file op of the first run (read, list, write, remove), recovered by later runs", async () => {
+  inParts("EACCES on every state-file op of the first run (read, list, write, remove), recovered by later runs", async (own) => {
     const bad: string[] = [];
     let cases = 0;
     for (const hooks of HOOKS) for (const owners of OWNERS) for (const outcome of ["pass", "error", "fail-pass", "fail-fail"] as Outcome[]) {
@@ -630,6 +648,7 @@ describe("release checks: the state machine explored (invariants I1-I8)", () => 
         if (!/^(read|list|write|rm|append) /.test(l)) continue;
         const c: Case = { hooks, owners, outcome, faults: [{ run: 1, op, kind: "eacces" }] };
         cases++;
+        if (!own()) continue;
         for (const v of violations(c, await explore(c))) bad.push(`${describeCase(c)} (${l}): ${v}`);
       }
     }
@@ -637,7 +656,7 @@ describe("release checks: the state machine explored (invariants I1-I8)", () => 
     expect(bad.slice(0, 40)).toEqual([]);
   }, 120_000);
 
-  test("seeded external-call failures (nonzero, after its effect, malformed, timeout, EACCES, busy lock), once or on every run", async () => {
+  inParts("seeded external-call failures (nonzero, after its effect, malformed, timeout, EACCES, busy lock), once or on every run", async (own) => {
     const r = rng(0x5eed);
     const pick = <T,>(xs: readonly T[]) => xs[Math.floor(r() * xs.length)]!;
     const bad: string[] = [];
@@ -664,6 +683,7 @@ describe("release checks: the state machine explored (invariants I1-I8)", () => 
       if (second) faults.push(second);
       const c: Case = { ...base, faults };
       tried++;
+      if (!own()) continue;
       const w = await explore(c);
       runs += w.ops.length;
       for (const v of violations(c, w)) bad.push(`${describeCase(c)} (${c.faults.map((f) => w.opLabels[f.run - 1]?.[f.op]).join(", ")}): ${v}`);
@@ -672,7 +692,7 @@ describe("release checks: the state machine explored (invariants I1-I8)", () => 
     expect(bad.slice(0, 40)).toEqual([]);
   }, 120_000);
 
-  test("every external call failing the same way on every run (nonzero, malformed, timeout, a busy lock)", async () => {
+  inParts("every external call failing the same way on every run (nonzero, malformed, timeout, a busy lock)", async (own) => {
     const bad: string[] = [];
     let cases = 0;
     for (const owners of OWNERS) for (const outcome of ["pass", "fail-pass"] as Outcome[]) {
@@ -688,6 +708,7 @@ describe("release checks: the state machine explored (invariants I1-I8)", () => 
         for (const kind of (l === "lock take" ? ["busy"] : ["rc1", "malformed", "timeout"]) as Kind[]) {
           const c: Case = { ...base, faults: [{ run: 1, op, kind, persistent: true }] };
           cases++;
+          if (!own()) continue;
           for (const v of violations(c, await explore(c))) bad.push(`${describeCase(c)} (${l}): ${v}`);
         }
       }
@@ -696,7 +717,7 @@ describe("release checks: the state machine explored (invariants I1-I8)", () => 
     expect(bad.slice(0, 40)).toEqual([]);
   }, 120_000);
 
-  test("a brew upgrade that exits 0 without changing the version (itself, or another updater first): no check, no rollback, never the only keg uninstalled", async () => {
+  inParts("a brew upgrade that exits 0 without changing the version (itself, or another updater first): no check, no rollback, never the only keg uninstalled", async (own) => {
     const bad: string[] = [];
     let cases = 0;
     for (const upgrade of ["noop", "concurrent"] as const) for (const hooks of HOOKS) for (const owners of OWNERS) for (const outcome of OUTCOMES) {
@@ -705,6 +726,7 @@ describe("release checks: the state machine explored (invariants I1-I8)", () => 
       for (const faults of [[], ...crashes] as Fault[][]) {
         const c: Case = { ...base, faults };
         cases++;
+        if (!own()) continue;
         const w = await explore(c);
         for (const v of violations(c, w)) bad.push(`${describeCase(c)}: ${v}`);
         if (w.events.some((e) => e.k === "check")) bad.push(`${describeCase(c)}: a check ran though the version never changed`);
@@ -714,13 +736,14 @@ describe("release checks: the state machine explored (invariants I1-I8)", () => 
     expect(bad.slice(0, 40)).toEqual([]);
   }, 120_000);
 
-  test("the owner job respawning on the previous keg between runs, after a crash at every persisted step of the first run", async () => {
+  inParts("the owner job respawning on the previous keg between runs, after a crash at every persisted step of the first run", async (own) => {
     const bad: string[] = [];
     let cases = 0;
     for (const hooks of ["both", "none"] as Hooks[]) for (const owners of OWNERS.filter((o) => o !== "none" && !o.startsWith("orphan"))) for (const outcome of ["pass", "error", "fail-pass", "fail-fail"] as Outcome[]) {
       for (const op of await persistedSteps({ hooks, owners, outcome })) for (const kind of ["kill-before", "kill-after", "term"] as Kind[]) {
         const c: Case = { hooks, owners, outcome, respawn: FROM, faults: [{ run: 1, op, kind }] };
         cases++;
+        if (!own()) continue;
         for (const v of violations(c, await explore(c))) bad.push(`${describeCase(c)}: ${v}`);
       }
     }
@@ -729,10 +752,9 @@ describe("release checks: the state machine explored (invariants I1-I8)", () => 
     expect(bad.slice(0, 40)).toEqual([]);
   }, 120_000);
 
-  test("another formula whose new release depends on the gated one (runtime, or build only): never upgraded while the gated one is outdated, after a crash at every persisted step or its dependency query failing on every run", async () => {
+  inParts("another formula whose new release depends on the gated one (runtime, or build only): never upgraded while the gated one is outdated, after a crash at every persisted step or its dependency query failing on every run", async (own) => {
     const bad: string[] = [];
     let cases = 0;
-    let upgradedLater = 0;
     for (const dependent of ["runtime", "build-only"] as const) for (const hooks of ["both", "none"] as Hooks[]) for (const owners of ["none", "svc", "wrapper"] as Owners[]) for (const outcome of ["pass", "fail-pass", "fail-fail"] as Outcome[]) {
       const base = { hooks, owners, outcome, dependent };
       const labels = await cleanLabels(base);
@@ -743,22 +765,22 @@ describe("release checks: the state machine explored (invariants I1-I8)", () => 
       for (const faults of [[], ...crashes, ...queryFails]) {
         const c: Case = { ...base, faults };
         cases++;
+        if (!own()) continue;
         const w = await explore(c);
         for (const v of violations(c, w)) bad.push(`${describeCase(c)}: ${v}`);
         // Not vacuous: once the gated formula passes, the dependent goes ahead.
         if (!faults.length && outcome === "pass") {
-          if (w.depDone) upgradedLater++;
+          if (w.depDone) tally.upgradedLater++;
           else bad.push(`${describeCase(c)}: good-a never upgraded after gadget passed`);
         }
       }
     }
     if (process.env.INV_DEBUG) console.log(`dependent: ${cases} cases`);
     expect(cases).toBeGreaterThan(200);
-    expect(upgradedLater).toBe(2 * 2 * 3);
     expect(bad.slice(0, 40)).toEqual([]);
   }, 120_000);
 
-  test("the gated formula not installed, its release held or not: a dependent's upgrade never installs it, after a crash at every persisted step or its installed list or dependency query failing on every run", async () => {
+  inParts("the gated formula not installed, its release held or not: a dependent's upgrade never installs it, after a crash at every persisted step or its installed list or dependency query failing on every run", async (own) => {
     const bad: string[] = [];
     let cases = 0;
     for (const absent of ["held", "unheld"] as const) for (const dependent of ["runtime", "build-only"] as const) for (const hooks of ["both", "none"] as Hooks[]) {
@@ -771,6 +793,7 @@ describe("release checks: the state machine explored (invariants I1-I8)", () => 
       for (const faults of [[], ...crashes, ...queryFails]) {
         const c: Case = { ...base, faults };
         cases++;
+        if (!own()) continue;
         const w = await explore(c);
         for (const v of violations(c, w)) bad.push(`${describeCase(c)}: ${v}`);
         if (w.events.some((e) => e.k === "check" || e.k === "upgrade")) bad.push(`${describeCase(c)}: gadget was checked or upgraded though it is not installed`);
@@ -781,10 +804,9 @@ describe("release checks: the state machine explored (invariants I1-I8)", () => 
     expect(bad.slice(0, 40)).toEqual([]);
   }, 120_000);
 
-  test("an older keg retained too, the owner job coming up on it once after the upgrade or after the rollback: no check while it runs there, after a crash at every persisted step of the first run", async () => {
+  inParts("an older keg retained too, the owner job coming up on it once after the upgrade or after the rollback: no check while it runs there, after a crash at every persisted step of the first run", async (own) => {
     const bad: string[] = [];
     let cases = 0;
-    let cameUpOld = 0;
     const owners = OWNERS.filter((o) => o !== "none" && !o.startsWith("orphan"));
     for (const retained of ["new", "restored"] as const) for (const hooks of ["both", "none"] as Hooks[]) for (const o of owners) for (const outcome of (retained === "new" ? ["pass", "error", "fail-pass", "fail-fail"] : ["fail-pass", "fail-fail"]) as Outcome[]) {
       const base = { hooks, owners: o, outcome, retained };
@@ -792,99 +814,105 @@ describe("release checks: the state machine explored (invariants I1-I8)", () => 
       for (const faults of [[], ...crashes]) {
         const c: Case = { ...base, faults };
         cases++;
+        if (!own()) continue;
         const w = await explore(c);
-        if (!faults.length && w.oldStarted) cameUpOld++;
+        if (!faults.length && w.oldStarted) tally.cameUpOld++;
         for (const v of violations(c, w)) bad.push(`${describeCase(c)}: ${v}`);
       }
     }
-    if (process.env.INV_DEBUG) console.log(`retained: ${cases} cases, ${cameUpOld} clean ones came up on ${OLD}`);
+    if (process.env.INV_DEBUG) console.log(`retained: ${cases} cases`);
     // Not vacuous: every clean case's owner came up on the older keg (restored: but a leaking owner's,
     // whose child outlives every restart on the previous keg, so its check and rollback never come).
-    expect(cameUpOld).toBe(owners.length * 2 * 4 + owners.filter((o) => !o.endsWith("-leak")).length * 2 * 2);
     expect(cases).toBeGreaterThan(300);
     expect(bad.slice(0, 40)).toEqual([]);
   }, 240_000);
 
-  test("the owner job respawning on an older retained keg between runs (before the restored check too), after a crash at every persisted step of the first run", async () => {
+  inParts("the owner job respawning on an older retained keg between runs (before the restored check too), after a crash at every persisted step of the first run", async (own) => {
     const bad: string[] = [];
     let cases = 0;
-    /** Cases whose check (on the candidate or the restored version) ran in a run after the respawn. */
-    let checkedAfterRespawn = 0;
-    let restoredAfterRespawn = 0;
     for (const hooks of ["both", "none"] as Hooks[]) for (const owners of OWNERS.filter((o) => o !== "none" && !o.startsWith("orphan"))) for (const outcome of ["pass", "error", "fail-pass", "fail-fail"] as Outcome[]) {
       for (const op of await persistedSteps({ hooks, owners, outcome, respawn: OLD })) for (const kind of ["kill-before", "kill-after", "term"] as Kind[]) {
         const c: Case = { hooks, owners, outcome, respawn: OLD, faults: [{ run: 1, op, kind }] };
         cases++;
+        if (!own()) continue;
         const w = await explore(c);
-        if (w.events.some((e) => e.k === "check" && e.run >= 2 && e.rc !== 143)) checkedAfterRespawn++;
-        if (w.events.some((e) => e.k === "check" && e.run >= 2 && e.v === FROM && e.rc !== 143)) restoredAfterRespawn++;
+        if (w.events.some((e) => e.k === "check" && e.run >= 2 && e.rc !== 143)) tally.checkedAfterRespawn++;
+        if (w.events.some((e) => e.k === "check" && e.run >= 2 && e.v === FROM && e.rc !== 143)) tally.restoredAfterRespawn++;
         for (const v of violations(c, w)) bad.push(`${describeCase(c)}: ${v}`);
       }
     }
-    if (process.env.INV_DEBUG) console.log(`respawn older: ${cases} cases, ${checkedAfterRespawn} checked after it, ${restoredAfterRespawn} restored`);
+    if (process.env.INV_DEBUG) console.log(`respawn older: ${cases} cases`);
     expect(cases).toBeGreaterThan(200);
     // Not vacuous: checks, the restored one too, ran in a run the owner respawned before.
-    expect(checkedAfterRespawn).toBeGreaterThan(50);
-    expect(restoredAfterRespawn).toBeGreaterThan(10);
     expect(bad.slice(0, 40)).toEqual([]);
   }, 240_000);
 
-  test("the owner job already running an older retained keg before the first run (neither the previous keg nor a deleted one): no check while it runs there, clean and after a crash at every persisted step", async () => {
+  inParts("the owner job already running an older retained keg before the first run (neither the previous keg nor a deleted one): no check while it runs there, clean and after a crash at every persisted step", async (own) => {
     const bad: string[] = [];
     let cases = 0;
-    let checked = 0;
     for (const hooks of ["both", "none"] as Hooks[]) for (const owners of OWNERS.filter((o) => o !== "none" && !o.startsWith("orphan"))) for (const outcome of OUTCOMES) {
       const base = { hooks, owners, outcome, startOld: true };
       const crashes = hooks === "both" && outcome !== "flaky" ? (await persistedSteps(base)).flatMap((op) => (["kill-before", "kill-after", "term"] as Kind[]).map((kind): Fault[] => [{ run: 1, op, kind }])) : [];
       for (const faults of [[], ...crashes]) {
         const c: Case = { ...base, faults };
         cases++;
+        if (!own()) continue;
         const w = await explore(c);
-        if (!faults.length && w.events.some((e) => e.k === "check" && e.rc !== 143)) checked++;
+        if (!faults.length && w.events.some((e) => e.k === "check" && e.rc !== 143)) tally.startOldChecked++;
         for (const v of violations(c, w)) bad.push(`${describeCase(c)}: ${v}`);
       }
     }
-    if (process.env.INV_DEBUG) console.log(`start old: ${cases} cases, ${checked} clean ones checked`);
+    if (process.env.INV_DEBUG) console.log(`start old: ${cases} cases`);
     expect(cases).toBeGreaterThan(200);
     // Not vacuous: a clean case's check runs once its owner is off the older keg (a leaking owner's
     // child outlives every restart there, so its check never comes).
-    expect(checked).toBeGreaterThan(0);
     expect(bad.slice(0, 40)).toEqual([]);
   }, 240_000);
 
-  test("the owner job respawning between a check's attempts (on the previous keg before the candidate's retry, on an older retained keg before the restored retry too), retries 1 or 2, clean and after a crash at every persisted step", async () => {
+  inParts("the owner job respawning between a check's attempts (on the previous keg before the candidate's retry, on an older retained keg before the restored retry too), retries 1 or 2, clean and after a crash at every persisted step", async (own) => {
     const bad: string[] = [];
     let cases = 0;
-    /** Clean cases whose owner respawned after a failing attempt on the candidate, and on the restored version. */
-    let respawnedNew = 0;
-    let respawnedRestored = 0;
-    /** Clean cases that still reached a verdict on the candidate after it (a later run's check). */
-    let decided = 0;
     for (const retryRespawn of [FROM, OLD]) for (const retries of [1, 2]) for (const hooks of ["both", "none"] as Hooks[]) for (const owners of OWNERS.filter((o) => o !== "none" && !o.startsWith("orphan"))) for (const outcome of ["fail-pass", "fail-fail", "flaky"] as Outcome[]) {
       const base = { hooks, owners, outcome, retryRespawn, retries };
       const crashes = hooks === "both" && retries === 1 && outcome !== "flaky" ? (await persistedSteps(base)).flatMap((op) => (["kill-before", "kill-after", "term"] as Kind[]).map((kind): Fault[] => [{ run: 1, op, kind }])) : [];
       for (const faults of [[], ...crashes]) {
         const c: Case = { ...base, faults };
         cases++;
+        if (!own()) continue;
         const w = await explore(c);
         if (!faults.length) {
           const checks = w.events.filter((e): e is Extract<Ev, { k: "check" }> => e.k === "check");
-          if (checks.some((e) => e.v === TO && e.rc === 1)) respawnedNew++;
-          if (checks.some((e) => e.v === FROM && e.rc === 1)) respawnedRestored++;
-          if (w.events.some((e) => e.k === "pending" && e.rec.verdict && e.run >= 2)) decided++;
+          if (checks.some((e) => e.v === TO && e.rc === 1)) tally.respawnedNew++;
+          if (checks.some((e) => e.v === FROM && e.rc === 1)) tally.respawnedRestored++;
+          if (w.events.some((e) => e.k === "pending" && e.rec.verdict && e.run >= 2)) tally.decided++;
         }
         for (const v of violations(c, w)) bad.push(`${describeCase(c)}: ${v}`);
       }
     }
-    if (process.env.INV_DEBUG) console.log(`retry respawn: ${cases} cases, ${respawnedNew} new, ${respawnedRestored} restored, ${decided} decided later`);
+    if (process.env.INV_DEBUG) console.log(`retry respawn: ${cases} cases`);
     expect(cases).toBeGreaterThan(200);
     // Not vacuous: a failing attempt (so a respawn before the next) on the candidate and on the restored version.
-    expect(respawnedNew).toBeGreaterThan(50);
-    expect(respawnedRestored).toBeGreaterThan(5);
-    expect(decided).toBeGreaterThan(10);
     expect(bad.slice(0, 40)).toEqual([]);
   }, 240_000);
+
+  // The tallies that show the explorations are not vacuous are counted over all the parts of each, so they are checked once, after the last part.
+  test("what the explorations counted over all their parts", () => {
+    const owners = OWNERS.filter((o) => o !== "none" && !o.startsWith("orphan"));
+    expect(tally.upgradedLater).toBe(2 * 2 * 3);
+    // Every clean case's owner came up on the older keg (restored: but a leaking owner's, whose child outlives every restart on the previous keg, so its check and rollback never come).
+    expect(tally.cameUpOld).toBe(owners.length * 2 * 4 + owners.filter((o) => !o.endsWith("-leak")).length * 2 * 2);
+    // Checks, the restored one too, ran in a run the owner respawned before.
+    expect(tally.checkedAfterRespawn).toBeGreaterThan(50);
+    expect(tally.restoredAfterRespawn).toBeGreaterThan(10);
+    // A clean case's check runs once its owner is off the older keg (a leaking owner's child outlives every restart there, so its check never comes).
+    expect(tally.startOldChecked).toBeGreaterThan(0);
+    // A failing attempt (so a respawn before the next) on the candidate and on the restored version, and a later verdict.
+    expect(tally.respawnedNew).toBeGreaterThan(50);
+    expect(tally.respawnedRestored).toBeGreaterThan(5);
+    expect(tally.decided).toBeGreaterThan(10);
+  });
 });
+
 
 const clean = new Map<string, string[]>();
 /** The ops of a clean first run of this configuration. */

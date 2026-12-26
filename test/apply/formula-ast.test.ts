@@ -482,21 +482,28 @@ describe("benign formulas are not held", () => {
 
 describe("readDecision: the regex reader holds what it held, the parse only adds", () => {
   const text = (extra: string) => `class Tool < Formula\n  def x\n${extra}\n  end\nend\n`;
-  test("every corpus spelling the regex reader held at base is held by the decision, with the parse clean, failed or absent", async () => {
-    // Fails on: readDecision's first line (the regex reader's hold): without it a spelling only the regex reader holds is released when the parse is clean.
-    const list = ["load", "require", "eval"].flatMap((w) => corpus(w).map((c) => c.replaceAll("WORD", w)));
-    const regexHeld: { t: string; c: string | undefined }[] = [];
-    for (const c of list) {
-      const t = text(`    ${c}`);
-      const code = await rubyCode(t, realRuby);
-      const cc = "code" in code ? code.code : undefined;
-      if (loadsOtherFiles(t, cc)) regexHeld.push({ t, c: cc });
-    }
-    expect(regexHeld.length).toBeGreaterThan(100);
-    for (const { t, c } of regexHeld) {
-      for (const ast of [{ holds: [] }, { why: "x" }, { why: "no Ruby", absent: true as const }]) expect(readDecision(t, c, ast)).not.toBeNull();
-    }
-  }, 120_000);
+  // One test per loader word (each runs real Ruby once per spelling); the count of spellings the regex reader held is checked over the three after the last.
+  const regexHeldCount = { n: 0 };
+  for (const w of ["load", "require", "eval"]) {
+    test(`every ${w} spelling the regex reader held at base is held by the decision, with the parse clean, failed or absent`, async () => {
+      // Fails on: readDecision's first line (the regex reader's hold): without it a spelling only the regex reader holds is released when the parse is clean.
+      const list = corpus(w).map((c) => c.replaceAll("WORD", w));
+      const regexHeld: { t: string; c: string | undefined }[] = [];
+      for (const c of list) {
+        const t = text(`    ${c}`);
+        const code = await rubyCode(t, realRuby);
+        const cc = "code" in code ? code.code : undefined;
+        if (loadsOtherFiles(t, cc)) regexHeld.push({ t, c: cc });
+      }
+      regexHeldCount.n += regexHeld.length;
+      for (const { t, c } of regexHeld) {
+        for (const ast of [{ holds: [] }, { why: "x" }, { why: "no Ruby", absent: true as const }]) expect(readDecision(t, c, ast)).not.toBeNull();
+      }
+    }, 120_000);
+  }
+  test("the regex reader held over a hundred of the corpus spellings of load, require and eval together", () => {
+    expect(regexHeldCount.n).toBeGreaterThan(100);
+  });
   test("a clean parse of a formula the regex reader does not hold releases it; a finding, a failure and no Ruby hold", () => {
     const t = text(`    system "make"`);
     expect(readDecision(t, t, { holds: [] })).toBeNull();

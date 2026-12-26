@@ -719,6 +719,14 @@ function box(plist = `<!-- ${SCHEDULE_MARKER} -->\n<plist>new</plist>\n`): Box {
 const installText = (b: Box, over: { plistSha?: string; user?: string } = {}) =>
   installScript({ label: L0, user: over.user ?? "svc", root: b.root, target: b.target, state: b.state, plistSha: over.plistSha ?? sha(b.plist), stdoutDir: b.stdout, tools: b.tools });
 const removeText = (b: Box) => removeScript({ label: L0, root: b.root, target: b.target, tools: b.tools });
+/** The steps a sweep cuts at, in PARTS tests: part k takes steps k + 1, k + 1 + PARTS, ... so a busy machine finishes each part inside its limit. Counts the parts add to are summed in one last test. */
+const PARTS = 3;
+type Acc = { reached: number; afterRecord: number; inside: number; leaving: number };
+function parts(title: string, body: (part: number, acc: Acc) => void | Promise<void>, ms = ROW_TIMEOUT_MS, check?: (acc: Acc) => void): void {
+  const acc: Acc = { reached: 0, afterRecord: 0, inside: 0, leaving: 0 };
+  for (let k = 0; k < PARTS; k++) test(`${title} [part ${k + 1} of ${PARTS}]`, () => body(k, acc), ms);
+  if (check) test(`${title}: counted over all its parts`, () => check(acc));
+}
 const go = (b: Box, over: { plistSha?: string; user?: string } = {}) => b.runScript(installText(b, over));
 // The printed root command makes the root folder before it runs the script.
 const goRemove = (b: Box) => (mkdirSync(b.root, { recursive: true }), b.runScript(removeText(b)));
@@ -1027,20 +1035,18 @@ describe("the install script", () => {
     expect(readFileSync(b.target, "utf8")).toBe(b.plist);
     expect(readFileSync(join(b.root, "original", "plist"), "utf8")).toBe(KEPT);
   });
-  test("an original made by a run is gone when a signal comes at any step of the run and the failure puts everything back", () => {
+  parts("an original made by a run is gone when a signal comes at any step of the run and the failure puts everything back", (part, acc) => {
     // Fails on: the `made=1` that comes before the `mv` of the original.
-    let reached = 0;
-    for (let n = 1; n < 100; n++) {
+    for (let n = 1 + part; n < 100; n += PARTS) {
       const b = fresh(STATES[4]![1]);
       b.killAt(n, "TERM");
       const r = go(b);
       if (!b.fired()) break;
-      reached++;
+      acc.reached++;
       if (r.rc === 0) continue;
       expect([n, existsSync(join(b.root, "original")), existsSync(join(b.root, "original.new"))]).toEqual([n, false, false]);
     }
-    expect(reached).toBeGreaterThan(4);
-  }, ROW_TIMEOUT_MS);
+  }, ROW_TIMEOUT_MS, (acc) => expect(acc.reached).toBeGreaterThan(4));
 
   for (const [state, prep] of STATES) {
     test(`${state}: a bootstrap that exits 0 and leaves no job loaded is a failure that puts everything back`, () => {
@@ -1073,12 +1079,12 @@ describe("the install script", () => {
   });
 
   for (const [state, prep] of STATES) {
-    test(`${state}: a hard kill between any two steps, then a clean run, ends as an uninterrupted run does`, () => {
+    parts(`${state}: a hard kill between any two steps, then a clean run, ends as an uninterrupted run does`, (part) => {
       // Fails on: the record and the retry of the script.
       const ref = fresh(prep);
       expect(go(ref).rc).toBe(0);
       const want = snap(ref);
-      for (let n = 1; n < 100; n++) {
+      for (let n = 1 + part; n < 100; n += PARTS) {
         const b = fresh(prep);
         b.killAt(n, 9);
         go(b);
@@ -1094,13 +1100,13 @@ describe("the install script", () => {
       throw new Error("the sweep never reached the end of the script");
     }, ROW_TIMEOUT_MS);
 
-    test(`${state}: a hard kill at any step, then a run that fails, goes back to the state before the first run`, () => {
+    parts(`${state}: a hard kill at any step, then a run that fails, goes back to the state before the first run`, (part) => {
       // Fails on: the record being read by the second run's restore.
       const before = snap(fresh(prep));
       const ref = fresh(prep);
       go(ref);
       const done = { ...snap(ref), journal: false, leftover: false };
-      for (let n = 1; n < 100; n++) {
+      for (let n = 1 + part; n < 100; n += PARTS) {
         const b = fresh(prep);
         b.killAt(n, 9);
         go(b);
@@ -1116,13 +1122,13 @@ describe("the install script", () => {
       throw new Error("the sweep never reached the end of the script");
     }, ROW_TIMEOUT_MS);
 
-    test.each(["TERM", "QUIT"] as const)(`${state}: a %s at any step goes through the failure path: the old state is back and the record is gone`, (sig) => {
+    for (const sig of ["TERM", "QUIT"] as const) parts(`${state}: a ${sig} at any step goes through the failure path: the old state is back and the record is gone`, (part) => {
       // Fails on: the trap line of the install script.
       const before = snap(fresh(prep));
       const ref = fresh(prep);
       go(ref);
       const done = snap(ref);
-      for (let n = 1; n < 100; n++) {
+      for (let n = 1 + part; n < 100; n += PARTS) {
         const b = fresh(prep);
         b.killAt(n, sig);
         const r = go(b);
@@ -1219,12 +1225,12 @@ describe("the remove script", () => {
   });
 
   for (const [state, prep] of [STATES[1]!, STATES[2]!] as const) {
-    test(`${state}: a hard kill between any two steps, then --remove again, ends as an uninterrupted --remove`, () => {
+    parts(`${state}: a hard kill between any two steps, then --remove again, ends as an uninterrupted --remove`, (part) => {
       // Fails on: the record of the remove script.
       const ref = fresh(prep);
       goRemove(ref);
       const want = snap(ref);
-      for (let n = 1; n < 100; n++) {
+      for (let n = 1 + part; n < 100; n += PARTS) {
         const b = fresh(prep);
         b.killAt(n, 9);
         goRemove(b);
@@ -1234,13 +1240,13 @@ describe("the remove script", () => {
       }
       throw new Error("the sweep never reached the end of the script");
     }, ROW_TIMEOUT_MS);
-    test.each(["TERM", "QUIT"] as const)(`${state}: a %s at any step of --remove leaves the job as it was`, (sig) => {
+    for (const sig of ["TERM", "QUIT"] as const) parts(`${state}: a ${sig} at any step of --remove leaves the job as it was`, (part) => {
       // Fails on: the trap line of the remove script.
       const before = snap(fresh(prep));
       const ref = fresh(prep);
       goRemove(ref);
       const done = snap(ref);
-      for (let n = 1; n < 100; n++) {
+      for (let n = 1 + part; n < 100; n += PARTS) {
         const b = fresh(prep);
         b.killAt(n, sig);
         const r = goRemove(b);
@@ -1443,24 +1449,22 @@ describe("the scripts: a plist root would put back", () => {
 
 describe("the scripts: a second signal while the old state is put back", () => {
   const sweep = (label: string, prep: Prep, runIt: (b: Box) => { rc: number; err: string }, base?: (b: Box) => void, first: "TERM" | "QUIT" = "TERM", second: true | "QUIT" | "PIPE" = true) =>
-    test(label, () => {
+    parts(label, (part, acc) => {
       // Fails on: `trap '' HUP INT TERM QUIT PIPE` in `fail`.
-      let reached = 0;
-      for (let n = 1; n < 100; n++) {
+      for (let n = 1 + part; n < 100; n += PARTS) {
         const b = fresh(prep);
         base?.(b);
         const before = snap(b);
         b.killAt(n, first, second);
         const r = runIt(b);
         if (!b.fired()) break;
-        reached++;
+        acc.reached++;
         if (r.rc === 0) continue; // the signals came after the job was in place
         expect([n, r.rc, snap(b)]).toEqual([n, 1, before]);
         // The second signal does not start the failure path again.
         expect([n, r.err.split("schedule: interrupted").length - 1]).toEqual([n, 1]);
       }
-      expect(reached).toBeGreaterThan(4);
-    }, ROW_TIMEOUT_MS);
+    }, ROW_TIMEOUT_MS, (acc) => expect(acc.reached).toBeGreaterThan(4));
   sweep("install on a loaded job", STATES[1]![1], go);
   sweep("install on a loaded and disabled job", STATES[2]![1], go);
   sweep("--remove with an original that comes back", STATES[4]![1], goRemove, (b) => void go(b));
@@ -1583,25 +1587,23 @@ describe("a hard kill between any two steps of --remove, then --remove again thr
     ["ours, loaded", STATES[1]![1], undefined],
     ["a hand-written job that --force replaced (the original comes back)", STATES[4]![1], (b: Box) => void go(b)],
   ] as const) {
-    test(`${state}`, async () => {
+    parts(`${state}`, async (part, acc) => {
       // Fails on: the order of the steps of the remove script, or the record.
       const ref = fresh(prep);
       first?.(ref);
       goRemove(ref);
       const want = [snap(ref), tree(ref.root)];
-      let reached = 0;
-      let afterRecord = 0;
-      for (let n = 1; n < 100; n++) {
+      for (let n = 1 + part; n < 100; n += PARTS) {
         const b = fresh(prep);
         first?.(b);
         b.killAt(n, 9);
         goRemove(b);
         if (!b.fired()) break;
-        reached++;
+        acc.reached++;
         b.noKill();
         // The job is back as it was and the record is gone: a rerun stops at the marker check and leaves the job alone.
         const put = first !== undefined && snap(b).plist === HAND && !snap(b).journal;
-        if (put && existsSync(b.root)) afterRecord++;
+        if (put && existsSync(b.root)) acc.afterRecord++;
         const u = await userSide(b, { remove: true });
         // The user side cannot read the root folder: it either lets the script finish, or says to run the printed command again.
         if (u.rc !== 0) expect([n, u.out]).toEqual([n, expect.stringMatching(/[Ii]f a --remove was cut off/)]);
@@ -1609,35 +1611,35 @@ describe("a hard kill between any two steps of --remove, then --remove again thr
         if (put) expect([n, r.rc, { ...snap(b), leftover: false }]).toEqual([n, 1, want[0] as ReturnType<typeof snap>]);
         else expect([n, r.rc, snap(b), tree(b.root)]).toEqual([n, 0, ...want]);
       }
-      expect(reached).toBeGreaterThan(2);
+    }, ROW_TIMEOUT_MS, (acc) => {
+      expect(acc.reached).toBeGreaterThan(2);
       // With an original: a cut between the two steps of the record leaving, and one right before the `rm` that removes the folder (a step of its own).
-      if (first) expect(afterRecord).toBeGreaterThan(1);
-    }, ROW_TIMEOUT_MS);
+      if (first) expect(acc.afterRecord).toBeGreaterThan(1);
+    });
   }
 });
 
 describe("a hard kill between the single steps of the record", () => {
   for (const [state, prep] of [STATES[1]!, STATES[4]!] as const) {
-    test(`${state}: a kill inside keep, then a clean run, ends as an uninterrupted run and leaves no half record`, () => {
+    parts(`${state}: a kill inside keep, then a clean run, ends as an uninterrupted run and leaves no half record`, (part, acc) => {
       // Fails on: any step of `keep` or `drop` that is not safe to cut.
       const ref = fresh(prep);
       go(ref);
       const want = [snap(ref), tree(ref.root)];
-      let inside = 0;
-      let leaving = 0;
-      for (let n = 1; n < 100; n++) {
+      for (let n = 1 + part; n < 100; n += PARTS) {
         const b = fresh(prep);
         b.killAt(n, 9);
         go(b);
         if (!b.fired()) break;
         // The record leaves in two steps: a kill between them leaves the whole record under another name, never a half one under its own.
-        if (existsSync(join(b.root, "journal.done")) && !existsSync(join(b.root, "journal"))) leaving++;
-        if (existsSync(join(b.root, "journal.new")) || existsSync(join(b.root, "journal")) || existsSync(join(b.root, "original.new"))) inside++;
+        if (existsSync(join(b.root, "journal.done")) && !existsSync(join(b.root, "journal"))) acc.leaving++;
+        if (existsSync(join(b.root, "journal.new")) || existsSync(join(b.root, "journal")) || existsSync(join(b.root, "original.new"))) acc.inside++;
         b.noKill();
         expect([n, go(b).rc, snap(b), tree(b.root)]).toEqual([n, 0, ...want]);
       }
-      expect(inside).toBeGreaterThan(2);
-      expect(leaving).toBeGreaterThan(0);
-    }, ROW_TIMEOUT_MS);
+    }, ROW_TIMEOUT_MS, (acc) => {
+      expect(acc.inside).toBeGreaterThan(2);
+      expect(acc.leaving).toBeGreaterThan(0);
+    });
   }
 });

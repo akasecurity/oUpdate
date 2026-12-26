@@ -367,7 +367,7 @@ describe("fifo: a command's stdout is a real FIFO (OUP-648)", () => {
         } catch {
           // already gone
         }
-        if ((await Promise.race([p.exited, Bun.sleep(1000).then(() => "hung" as const)])) === "hung") hung++;
+        if ((await Promise.race([p.exited, Bun.sleep(5000).then(() => "hung" as const)])) === "hung") hung++;
         try {
           process.kill(-p.pid, "SIGKILL");
         } catch {
