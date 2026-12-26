@@ -27,8 +27,9 @@ export function badVersion(version: string): string | undefined {
  * folder's or a user's name.
  */
 export function noLocal(text: string): string {
-  // A terminal color code ends in a letter: the path after it starts there, and is not the rest of a word (OUP-825).
-  const local = /(?:(?<=\x1b\[[0-9;]*m)|(?<![\w.…/-]))(?!(?<=\b(?:GET|POST|PUT|PATCH|DELETE) )\/repos\/)\/(?:[^\s"'`/:,;()<>]+(?: [^\s"'`/:,;()<>]+)*\/)+(?=[^\s"'`/:,;()<>])/g;
+  // A terminal code (a CSI sequence, in the 7-bit form ESC [ or the C1 form) usually ends in a letter: the path after it starts there, and is not the rest of a word (OUP-825, OUP-827).
+  // The parameter and intermediate runs have no length limit: a truecolor code with foreground and background is over 30 characters long.
+  const local = /(?:(?<=(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~])|(?<![\w.…/-]))(?!(?<=\b(?:GET|POST|PUT|PATCH|DELETE) )\/repos\/)\/(?:[^\s"'`/:,;()<>]+(?: [^\s"'`/:,;()<>]+)*\/)+(?=[^\s"'`/:,;()<>])/g;
   return text.replace(/file:\/\/[^/\s]*(?=\/)/g, "").replace(local, "…/");
 }
 

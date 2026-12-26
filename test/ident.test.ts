@@ -89,3 +89,13 @@ test("a path right after a terminal color code is scrubbed, and the code stays",
   expect(noLocal("\u001b[1;38;5;9m/srv/alice/x.js")).toBe("\u001b[1;38;5;9m…/x.js");
   expect(noLocal("item/srv/alice/x.js")).toBe("item/srv/alice/x.js"); // a letter that ends no code still joins the path to its word
 });
+
+test("a path right after any terminal code is scrubbed: erase codes, colon-form colors, C1 codes", () => {
+  // Fails on: the lookbehind of the local-path pattern (ident.ts): it knew only a code of digits and semicolons that ends in m, so the final letter of any other code read as part of a word.
+  for (const code of ["\u001b[K", "\u001b[2K", "\u001b[0J", "\u001b[38:5:9m", "\u001b[38:2::1:2:3m", "\u001b[?25l", "\u001b[1 q", "\u009b31m", "\u009bK", "\u009b38:5:9m", "\u001b[38;2;255;255;255;48;2;255;255;255m", "\u001b[38:2::255:255:255;48:2::255:255:255m"])
+    expect(noLocal(`open ${code}/srv/alice/x.js`)).toBe(`open ${code}…/x.js`);
+  expect(noLocal("open \u0090/srv/alice/x.js")).toBe("open \u0090…/x.js"); // a single C1 control is no part of a word: the path after it starts there
+  expect(noLocal("item\u001b[K/srv/alice/x.js")).toBe("item\u001b[K…/x.js"); // after a code the path starts new, whatever came before the code
+  expect(noLocal("item/srv/alice/x.js")).toBe("item/srv/alice/x.js"); // a letter that ends no code still joins the path to its word
+  expect(noLocal("a[K/srv/alice/x.js")).toBe("a[K/srv/alice/x.js"); // a bracket without the escape is no code
+});

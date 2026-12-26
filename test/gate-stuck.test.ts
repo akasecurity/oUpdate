@@ -155,3 +155,24 @@ describe("a server that is down stays an outage when the time runs out between i
     });
   }
 });
+
+describe("the last-try line scrubs a path after any terminal code, and a file URL a control character split (OUP-827)", () => {
+  const detail = async (message: string) => {
+    const reviewer: Reviewer = { name: "r", review: async () => (await Bun.sleep(30), Promise.reject(new Error(message))) };
+    return (await run(reviewer, 20)).layers.find((l) => l.layer === "reviewer")!.detail;
+  };
+  test("the outer pass: a BEL inside file:// is dropped by stripTerminal and the URL then reads whole", async () => {
+    // Fails on: the outer noLocalLine around stripTerminal in the last-try line (review.ts): remove it and the host and folders stay.
+    const d = await detail("open file:\u0007//host/srv/alice/x.js");
+    expect(d).toContain("last try: part 1/1: open …/x.js");
+    expect(d).not.toMatch(/alice|srv|host/);
+  });
+  test("an erase code, a colon-form color and C1 codes before the path", async () => {
+    // Fails on: the lookbehind of the local-path pattern (ident.ts), which read the final letter of the code as part of a word.
+    for (const code of ["\u001b[K", "\u001b[38:5:9m", "\u009b31m", "\u009bK", "\u0090"]) {
+      const d = await detail(`open ${code}/srv/alice/x.js`);
+      expect(d).not.toContain("alice");
+      expect(d).toContain("…/x.js");
+    }
+  });
+});
