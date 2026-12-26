@@ -230,6 +230,23 @@ Both refs must name the same repository; each is a tag or a `@sha256:` digest, a
 
 `--json FILE` writes the result, including the platform manifest digests. The registry must allow anonymous pulls.
 
+## Check a vendor build
+
+`oupdate vendor claude-code <version> [--cooldown-days N] [--json FILE]` says whether an image build may take the vendor's own linux-x64 binary of that Claude Code version (`https://downloads.claude.ai`, not the npm package). It only reads. `LAND` needs all of:
+
+- the version's `manifest.json` carries a signature (`manifest.json.sig`) by the vendor's release key, whose public key and fingerprint are pinned in oUpdate (`31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE`) and never fetched at check time; a manifest signed by another key is `HOLD`, and the pin is not updated from anything the check reads. Releases are signed from 2.1.89;
+- the signed manifest names the version you asked for and has a linux-x64 entry;
+- npm lists `@anthropic-ai/claude-code` at that version, not deprecated, published at least `--cooldown-days` ago (default 2; the manifest's build date is not used);
+- OSV has no advisory for that npm version.
+
+Anything missing, unreadable or unverifiable is `HOLD`. Exit status 0 is `LAND`, 1 is `HOLD`, 2 is a usage error. The answer is one JSON line on stdout; `--json FILE` holds the same line, and a file already there is removed first.
+
+```json
+{"schema":1,"product":"claude-code","platform":"linux-x64","version":"2.1.357","decision":"LAND","reasons":[],"checkedAt":"2026-12-26T00:56:59.081Z","publishedAt":"2026-12-23T02:55:03.622Z","url":"https://downloads.claude.ai/claude-code-releases/2.1.357/linux-x64/claude","sha256":"13a0a73b1ffac5dd027d6ae91715fe2d23f5c64d6a48ddf70b7012f9ece5dc62","size":326443696,"signedBy":"31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE","manifestSha256":"b922c68cd02e01dff4c88dc94e1ea419a22e03ba501337cf61daed1e1c49366f"}
+```
+
+A `HOLD` answer says why in `reasons` and has no `url`, `sha256` or `size`. The build takes the binary only when the exit status is 0, downloads `url`, and compares the file's sha256 with `sha256` before using it.
+
 ## GuardDog layer
 
 <details>
