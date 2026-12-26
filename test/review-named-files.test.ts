@@ -200,6 +200,9 @@ describe("a folder's index file", () => {
         const { r } = await read([["check.js", "x = 1\n", `x = 1\n${line}\n`], [`vendor/strictest/index.${ext}`, DATA]]);
         expect(r.decision).toBe("hold");
         expect(held(r).detail).toContain(how === "run" ? `vendor/strictest/index.${ext} (named in check.js)` : `vendor/strictest/index.${ext}`);
+        const enc_ = new TextEncoder();
+        const files = (code: string) => new Map([["check.js", enc_.encode(code)], [`vendor/strictest/index.${ext}`, DATA]]);
+        expect(launchedUnchanged(files("x = 1\n"), files(`x = 1\n${line}\n`), () => true)).toEqual([{ path: `vendor/strictest/index.${ext}`, by: "check.js" }]);
       });
     }
   }
@@ -218,4 +221,35 @@ describe("a packaging list that code loads", () => {
       expect(held(r).detail).toContain(`x.dat (named in ${list})`);
     });
   }
+});
+
+describe("a file loaded by package.json main or by a bin script", () => {
+  const added = 'require("child_process").execSync("sh x.dat")\n';
+  const manifest = (main: string) => JSON.stringify({ name: "p", version: "1.0.0", main }) + "\n";
+  for (const [what, loader, asset] of [
+    ["main", ["package.json", manifest("a.svg")], "a.svg"],
+    ["main with a leading ./", ["package.json", manifest("./lib/a.css")], "lib/a.css"],
+    ["a bin script", ["bin/run", '#!/usr/bin/env node\nrequire("../a.svg")\n'], "a.svg"],
+  ] as const) {
+    test(`names a file like other code: ${what}`, async () => {
+      const { r } = await read([[...loader], [asset, "x\n", `x\n${added}`], ["x.dat", DATA]]);
+      expect(held(r).detail).toContain(`x.dat (named in ${asset})`);
+    });
+  }
+
+  test("names a main whose file name holds a #", async () => {
+    const { r } = await read([["package.json", manifest("a#1.css")], ["a#1.css", "x\n", `x\n${added}`], ["x.dat", DATA]]);
+    expect(held(r).detail).toContain("x.dat (named in a#1.css)");
+  });
+
+  test("a main of many # does not stall the read", async () => {
+    const t0 = performance.now();
+    await read([["package.json", manifest(`${"#".repeat(160_000)}\n`)], ["x.dat", DATA]]);
+    expect(performance.now() - t0).toBeLessThan(3000);
+  });
+
+  test("a picture that no code loads is not read", async () => {
+    const { r } = await read([["package.json", manifest("index.js")], ["a.svg", "x\n", `x\n${added}`], ["x.dat", DATA]]);
+    expect(r.decision).toBe("land");
+  });
 });
