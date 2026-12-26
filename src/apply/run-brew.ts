@@ -1,7 +1,6 @@
 // The brew phase's steps of the host apply run (run.ts drives them): the section itself, cleanup, the cask and
 // app-bundle steps, and the brew status line.
 
-import { TAILSCALE_LABELS, plistTarget } from "./restart-gate.ts";
 import { markFor, rootCopyNotReady } from "./tailscale-root-copy.ts";
 import { keptPath, loadKept, saveKept } from "./kept-kegs.ts";
 import { atCaskVersion, BUNDLE_MARK, prefixedCasks, prefixedCompare } from "./cask-prefix.ts";
@@ -26,8 +25,8 @@ import { loadApprovedTaps, outdatedVersions, tapIn } from "./taps.ts";
 import { reviewedVersion, typeAReview, versionMismatch } from "./typea.ts";
 import type { TypeBRun } from "./typeb.ts";
 import { handoff } from "./waiter.ts";
-import { parsePrint, printedRunning } from "./owner-waiter.ts";
-import { describeOwnerRestarts, formulaPids, ownersNotRunning } from "./run-release.ts";
+import { parsePrint } from "./owner-waiter.ts";
+import { describeOwnerRestarts, formulaPids, ownersNotRunning, daemonNotReady } from "./run-release.ts";
 import { planKey, type BrewState, type GkOps, type RunCtx, words, uniq, last, named, holdRunningBun, PKG_NAME, DECLARED_DEPS } from "./run-ctx.ts";
 
 /** A command the exec refused because oupdate is already stopping (143, not started): it never ran, so it answered nothing. */
@@ -1265,35 +1264,6 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
     holdOf(b, "formula", n, `tailscale sweep: ${turn.why}`);
   }
   return { formulas: keep, casks: keptCasks };
-}
-
-/** Why the tailscale daemon of this host is not ready for an upgrade (no plist, not running, or running a version other than the one in use), or "" when it is. */
-async function daemonNotReady(rt: RunCtx, current: string | undefined): Promise<string> {
-  const { x, fs } = rt;
-  const labels = TAILSCALE_LABELS;
-  // The same labels and places the owner restart requires: every plist that exists, one target each (the system daemon before the user agent). One that is not running
-  // would fail the restart after the install, and a fleet `failed` with it.
-  const targets: string[] = [];
-  for (const label of labels) {
-    const target = await plistTarget(fs, label);
-    if (target) targets.push(target);
-  }
-  if (!targets.length) return `no tailscale daemon plist found (${labels.join(", ")})`;
-  for (const target of targets) {
-    const printed = await x(["launchctl", "print", target], { soft: true });
-    if (printed.rc !== 0 || !printedRunning(printed.out)) return `${target} is not running`;
-  }
-  const st = await x([TAILSCALE, "status", "--json"], { soft: true });
-  if (st.rc !== 0) return `tailscale status exited ${st.rc}, the daemon's version could not be read`;
-  let daemon: unknown;
-  try {
-    daemon = (JSON.parse(st.out) as { Version?: unknown } | null)?.Version;
-  } catch {
-    daemon = undefined;
-  }
-  if (typeof daemon !== "string" || !current) return `the running daemon's version could not be read`;
-  if (!sameVersion(daemon, current)) return `the daemon runs ${daemon}, not the ${current} in use`;
-  return "";
 }
 
 /** Records why a name is held, as data, under its kind and full name; the first hold of that stays. */

@@ -8,6 +8,8 @@
 // The whole check is tried up to ATTEMPTS times before a failure is the verdict, so the record is written once, from the final verdict (the release check
 // runs it with no retry of its own). With `-- argv` that command decides (exit 0 pass, 1 fail, anything else could not run), e.g. one that runs the ping
 // from a peer.
+// GATE_PHASE=installed (the check of a version that was already in use, no upgrade behind it): only a pass writes a record and nothing is removed. With `-- argv`, `tailscale status` must
+// first say the daemon runs GATE_VERSION, as the local check does: the command alone does not say which version it reached, and nothing restarted the daemon.
 
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
@@ -40,8 +42,8 @@ export interface VerifyDeps {
   run: Run;
   version: string | undefined;
   now: () => Date;
-  /** False for the check of a restored (rolled back) version: its answer is returned, no record is written or removed. */
-  record?: boolean;
+  /** False for the check of a restored (rolled back) version: its answer is returned, no record is written or removed. "pass" for the check of a version that was already in use: only a pass is written, nothing is removed. */
+  record?: boolean | "pass";
   write: (dir: string, path: string, text: string) => Promise<void>;
   remove: (path: string) => Promise<void>;
   sleep: (ms: number) => Promise<void>;
@@ -136,6 +138,24 @@ async function localReach(run: Run, named: readonly string[], version: string, l
   return 1;
 }
 
+/** 0: the daemon says it runs `version`; 1: it says another; 2: it did not say. */
+async function daemonOn(run: Run, version: string, log: (s: string) => void): Promise<0 | 1 | 2> {
+  const st = await run([TAILSCALE, "status", "--json"]);
+  let v: unknown;
+  try {
+    v = st.rc === 0 && !st.cut ? (JSON.parse(st.out) as { Version?: unknown }).Version : undefined;
+  } catch {
+    v = undefined;
+  }
+  if (typeof v !== "string") {
+    log("tailscale status --json: the daemon's version could not be read");
+    return 2;
+  }
+  if (sameVersion(v, version)) return 0;
+  log(`tailscale status: the daemon runs ${v}, not ${version}`);
+  return 1;
+}
+
 /** The verify, with every unexpected error (a throw, a failed write or removal) answered as 2, could not run: an uncaught error would exit 1, which the release check reads as a rollback. */
 export async function verify(a: VerifyArgs, d: VerifyDeps): Promise<0 | 1 | 2> {
   try {
@@ -154,6 +174,8 @@ async function decide(a: VerifyArgs, d: VerifyDeps): Promise<0 | 1 | 2> {
   const path = recordPath(a.state, d.version);
   let code: 0 | 1 | 2;
   if (a.custom?.length) {
+    const on = d.record === "pass" ? await daemonOn(d.run, d.version, d.log) : 0;
+    if (on !== 0) return on;
     const r = await d.run(a.custom);
     // A custom verifier that printed more than the verify reads has not answered: a failed verify, whatever it exited.
     code = r.cut || r.rc === 1 ? 1 : r.rc === 0 ? 0 : 2;
@@ -168,10 +190,10 @@ async function decide(a: VerifyArgs, d: VerifyDeps): Promise<0 | 1 | 2> {
   }
   if (code === 2) {
     // No verdict: a record left by an earlier try of this version must not stand for it.
-    if (d.record !== false) await d.remove(path).catch((e) => d.log(`record not removed: ${e instanceof Error ? e.message : String(e)}`));
+    if (d.record !== false && d.record !== "pass") await d.remove(path).catch((e) => d.log(`record not removed: ${e instanceof Error ? e.message : String(e)}`));
     return 2;
   }
-  if (d.record === false) return code;
+  if (d.record === false || (d.record === "pass" && code !== 0)) return code;
   const rec: SweepRecord = { host: a.host, version: d.version, status: code === 0 ? "verified" : "failed", at: d.now().toISOString() };
   try {
     await d.write(recordDir(a.state), path, recordText(rec));
@@ -305,7 +327,7 @@ if (import.meta.main) {
       await writeFile(tmp, text);
       await rename(tmp, path);
     },
-    record: process.env.GATE_PHASE !== "restored",
+    record: process.env.GATE_PHASE === "restored" ? false : process.env.GATE_PHASE === "installed" ? "pass" : true,
     remove: (path) => rm(path, { force: true }),
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     settleMs: fromEnv("TAILSCALE_VERIFY_SETTLE_MS", SETTLE_MS),
