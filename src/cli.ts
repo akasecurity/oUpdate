@@ -607,6 +607,11 @@ async function targetsCli(argv: string[]): Promise<number> {
 if (import.meta.main) {
   const [cmd, ...rest] = process.argv.slice(2);
   try {
+    if (cmd === "--version" && rest.length === 0) {
+      const { readFileSync } = await import("node:fs");
+      console.log((JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version);
+      process.exit(0);
+    }
     if (cmd === "gate") process.exit(await gateMain(rest));
     if (cmd === "verdicts") process.exit(await verdictsMain(rest));
     if (cmd === "keys") process.exit(keysMain(rest));

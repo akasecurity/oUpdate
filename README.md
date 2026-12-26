@@ -53,6 +53,8 @@ bun src/cli.ts review npm ms 2.1.2 2.1.3
 
 `bin` in `package.json` maps `oupdate` to `src/cli.ts`, so `bun link` gives you an `oupdate` command.
 
+`oupdate --version` prints the installed version (the one in `package.json`) and exits 0.
+
 On a Mac with Homebrew, these commands install a release tag and an `oupdate` command (Homebrew installs Bun with it):
 
 ```sh
