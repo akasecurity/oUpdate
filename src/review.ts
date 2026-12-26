@@ -8,7 +8,7 @@ import { mayAskAgain } from "./apply/ground.ts";
 import { isRegistrySignal, publisherSignals } from "./publisher-signals.ts";
 import { findWaiver, sha256Hex, type Waiver } from "./waiver.ts";
 import { cooldownVerdict } from "./cooldown.ts";
-import { shown } from "./ident.ts";
+import { shown, noLocal } from "./ident.ts";
 import { prepass, SOFT_PATTERNS, LARGE_FILE_BYTES, bytesEqual, isLink, artifactPath, artifactMembers, artifactKey, expandNpmScripts, npmHookFileArgs, starMatch, bindingRunsGyp, gypCommands, hookEnvPaths, STAR_PATTERN_MAX, STAR_KEY_MAX, type Ecosystem, type FileMap, type PrepassResult } from "./prepass.ts";
 import { installView, otherInstallEntry, prepareInert } from "./install-closure.ts";
 import type { Registry } from "./adapters/ecosystem/types.ts";
@@ -3086,7 +3086,7 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
             ...(scope === "ranked" && rankedTotal > texts.length ? [`${rankedTotal - texts.length} ranked parts not reviewed`] : []),
             "needs a human",
             // What failed when the budget ran out (an outage that ate it), at the end: readers match the start of the detail.
-            ...(lastTry ? [`last try: ${stripTerminal(lastTry.replace(/\s+/g, " ")).slice(0, 200)}`] : []),
+            ...(lastTry ? [`last try: ${noLocal(stripTerminal(lastTry.replace(/\s+/g, " "))).slice(0, 200)}`] : []),
           ];
           layers.push({ layer: "reviewer", verdict: "stop", detail: budgetParts.join("; ") });
         } else if (scope === "ranked")

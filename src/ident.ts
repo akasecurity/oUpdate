@@ -21,6 +21,24 @@ export function badVersion(version: string): string | undefined {
   return version.length <= 256 && VERSION.test(version) ? undefined : `version ${shown(version)} has characters no registry version has`;
 }
 
+/**
+ * An error's text can name folders of this machine. An absolute path or a file URL is cut to the file's name, a folder name with single spaces
+ * included; an http URL is no such path, nor is a forge API path (/repos/…) after an HTTP method, which says what call failed. Run it before any cut of the text: a path cut in the middle reads as a short one and would keep a
+ * folder's or a user's name.
+ */
+export function noLocal(text: string): string {
+  const local = /(?<![\w.…/-])(?!(?<=\b(?:GET|POST|PUT|PATCH|DELETE) )\/repos\/)\/(?:[^\s"'`/:,;()<>]+(?: [^\s"'`/:,;()<>]+)*\/)+(?=[^\s"'`/:,;()<>])/g;
+  return text.replace(/file:\/\/[^/\s]*(?=\/)/g, "").replace(local, "…/");
+}
+
+/**
+ * noLocal for a text that is about to be cut or shown on one line: ASCII whitespace runs become one space first. A folder name's words are
+ * joined by single spaces for noLocal, so a longer run would end the path there and leave the folders below it.
+ */
+export function noLocalLine(text: string): string {
+  return noLocal(text.replace(/[ \t\n\r\f\v]+/g, " "));
+}
+
 /** Text from a lockfile as it may be printed: anything outside a plain identifier charset is written as \u{hex}, and long text is cut. */
 export function shown(text: string | null | undefined): string {
   const t = text ?? "";

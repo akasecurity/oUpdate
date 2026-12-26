@@ -400,6 +400,39 @@ describe("runGate", () => {
     });
   }
 
+  // A path cut in the middle reads as a short, whole one and would keep a folder's or a user's name: the scrub comes first.
+  test("no folder name survives the comment's cut, wherever it falls in the path", () => {
+    const c: Change = { name: "x", from: "1.0.0", to: "1.0.1", eco: "npm" };
+    const path = "/opt/builder/tool/cli.js";
+    for (let pad = 270; pad < 300; pad++) {
+      const layers: ReviewResult["layers"] = [{ layer: "prepass", verdict: "error", detail: `${"x".repeat(pad)} ${path}` }];
+      const text = comment("abc", "`bun.lock`", "failure", [{ ...result(c, "hold"), layers }], []);
+      expect(text).not.toMatch(/\/opt|builde|\/tool/);
+    }
+  });
+
+  // A run of whitespace in a folder name is one space in the posted text, so it is one space before the scrub too.
+  test("whitespace runs in a folder name keep no folder below them in the comment", () => {
+    const c: Change = { name: "x", from: "1.0.0", to: "1.0.1", eco: "npm" };
+    for (const path of ["/srv/a  b/alice/x.js", "/Volumes/My\tDisk/alice/x.js", "/srv/a \n b/alice/x.js"]) {
+      const layers: ReviewResult["layers"] = [{ layer: "scan", verdict: "error", detail: `open ${path}` }];
+      const text = comment("abc", "`bun.lock`", "failure", [{ ...result(c, "hold"), layers }], []);
+      expect(text).toContain("scan error: `open …/x.js`");
+    }
+  });
+
+  test("whitespace runs in a folder name keep no folder below them in either commit status", async () => {
+    for (const fail of ["statusOf", "readFile"] as const) {
+      const forge = memForge({ "b:bun.lock": LOCK("2.8.1"), "h1:bun.lock": LOCK("2.8.3") });
+      forge[fail] = async () => {
+        throw new Error("open /srv/a  b/alice/x.js");
+      };
+      await runGate({ forge, repo: "o/r", review: async (c) => result(c, "land") });
+      const status = forge.log.find((l) => l.startsWith("status h1 pending"))!;
+      expect(status).toEndWith("open …/x.js");
+    }
+  });
+
   test("no local path reaches the comment from an error text, counted or not", async () => {
     const forge = one();
     const at = `${tmpdir()}/oupdate-dl-x1/pkg.tgz`;
@@ -422,6 +455,25 @@ describe("runGate", () => {
     // A finding is not an error text: what it names stays.
     expect(body).toContain("/etc/passwd");
   });
+
+  // The commit status is as public as the comment, and cut shorter.
+  for (const [what, fail] of [
+    ["a forge error", "statusOf"],
+    ["a lockfile that cannot be read", "readFile"],
+  ] as const) {
+    test(`no folder name survives in the commit status: ${what}`, async () => {
+      for (let pad = 150; pad < 200; pad += 3) {
+        const forge = memForge({ "b:bun.lock": LOCK("2.8.1"), "h1:bun.lock": LOCK("2.8.3") });
+        forge[fail] = async () => {
+          throw new Error(`${"x".repeat(pad)} /opt/builder/tool/cli.js`);
+        };
+        await runGate({ forge, repo: "o/r", review: async (c) => result(c, "land") });
+        const status = forge.log.find((l) => l.startsWith("status h1 pending"))!;
+        expect(status).toContain("xxx");
+        expect(status).not.toMatch(/\/opt|builde|\/tool/);
+      }
+    });
+  }
 
   test("a forge error on one PR holds that PR at pending and the others are still gated", async () => {
     const forge = memForge({ "b:bun.lock": LOCK("2.8.1"), "h1:bun.lock": LOCK("2.8.3"), "h3:bun.lock": LOCK("2.8.3") });

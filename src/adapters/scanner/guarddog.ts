@@ -4,6 +4,7 @@
 // GuardDog's own archive extraction never runs. Only findings new in the new
 // release count.
 
+import { noLocalLine } from "../../ident.ts";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -97,7 +98,7 @@ export function guarddogScanner(cfg: GuardDogScannerConfig): Scanner {
         const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
         clearTimeout(timer);
         if (timedOut) throw new Error(`scanner ${cfg.name} timed out`);
-        if (code !== 0) throw new Error(`scanner ${cfg.name} exit ${code}: ${err.trim().split("\n").pop()?.slice(0, 300) ?? ""}`);
+        if (code !== 0) throw new Error(`scanner ${cfg.name} exit ${code}: ${noLocalLine(err.trim().split("\n").pop() ?? "").slice(0, 300)}`);
         return parseGuardDog(out, cfg.stripPrefix ?? dir);
       } finally {
         rmSync(root, { recursive: true, force: true });
