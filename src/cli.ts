@@ -666,7 +666,7 @@ if (import.meta.main) {
       const compat = (await loadRegistry()).compat;
       const named = compat.previousUpdater ? { previousUpdater: compat.previousUpdater } : {};
       if (hc.mode !== "report") {
-        const { rc } = await applyMain(hc, { exec: realExec, fs: realFs, ...named, ...(compat.jobRunners ? { jobRunners: compat.jobRunners } : {}) });
+        const { rc } = await applyMain(hc, { exec: realExec, fs: realFs, proc: process, ...named, ...(compat.jobRunners ? { jobRunners: compat.jobRunners } : {}) });
         process.exit(rc);
       }
       const { text } = await hostMain(hc.args, { run: spawnRunner, feed: osvFeed(), now: new Date(), ...named });

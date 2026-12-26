@@ -436,6 +436,7 @@ export async function gkRelease(env: GkEnv, cask: string, o: GkOptions, mode: { 
       continue;
     }
     if ((await env.exec(["xattr", "-d", Q, f])).rc === 0) ok++;
+    else bad.push(`${rel}(the quarantine flag could not be removed)`);
   }
   if (!o.dryRun && ok > 0 && !pin) {
     try {

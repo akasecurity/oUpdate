@@ -238,7 +238,7 @@ describe("applyMain", () => {
     const calls: string[] = [];
     const exec: Exec = async (argv) => (calls.push(argv.join(" ")), { rc: 1, out: "", err: "" });
     const r = await applyMain({ mode: "gatekeeper", action: "approve", cask: "tool", config: c.path }, { exec, fs: fakeHost().fs, out: () => {} });
-    expect(r).toEqual({ text: "  tool: cannot resolve brew --caskroom / --prefix — nothing released", rc: 1 });
+    expect(r).toEqual({ text: "  tool: cannot resolve brew --caskroom / --prefix — nothing released\noupdate: exit 1: tool: cannot resolve brew --caskroom / --prefix — nothing released", rc: 1 });
     expect(calls).toEqual(["brew --caskroom", "brew --prefix"]);
   });
 

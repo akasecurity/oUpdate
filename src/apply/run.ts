@@ -194,7 +194,7 @@ async function osUpdateAfter(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: Ap
   if (!os) return res;
   const lines = ["", "--- os update ---", ...os.log, `  os: ${os.line}`];
   for (const l of lines) opts.onLine?.(l);
-  return { ...res, log: [...res.log, ...lines], rc: os.failed.length ? 1 : res.rc };
+  return { ...res, log: [...res.log, ...lines], rc: os.failed.length ? 1 : res.rc, failed: [...res.failed, ...os.failed] };
 }
 
 async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOptions, sweepLock: { path: string; held: boolean | undefined; why: string }, brewMarker: { path: string; held: boolean }): Promise<ApplyResult> {

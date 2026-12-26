@@ -233,6 +233,14 @@ describe.if(mac)("gkRelease", () => {
     expect([st(join(ver, "bin/tool")), st(join(ver, "bin/helper"))]).toEqual(["none", "none"]);
     expect(await Bun.file(join(f.env.stateDir, "gatekeeper-teams.tsv")).text()).toBe("tool\tTEAMAAAAAA\n");
   });
+  test("a removal that fails is said, with the file it failed on", async () => {
+    const f = fixture();
+    const ver = f.version("1.2", "0181");
+    f.link(ver);
+    const exec: typeof f.env.exec = async (argv, o) => (argv[0] === "xattr" && argv[1] === "-d" && argv.at(-1)!.endsWith("/tool") ? { rc: 1, out: "", err: "" } : f.env.exec(argv, o));
+    const log = await gkRelease({ ...f.env, exec }, "tool", f.opts(), "approve");
+    expect(log).toContain("  tool: quarantine kept on: bin/tool(the quarantine flag could not be removed) ");
+  });
   type Fx = ReturnType<typeof fixture>;
   // The cask declares these commands: brew info answers with one binary artifact for each (a rename target, and the source it names under the app folder).
   const declare = (f: Fx, cmds: [name: string, src: string][]) => {

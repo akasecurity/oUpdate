@@ -12,6 +12,7 @@
   "test/apply/config-backups.test.ts",
   "test/apply/config.test.ts",
   "test/apply/containers.test.ts",
+  "test/apply/exit-line.test.ts",
   "test/apply/extension-pin.test.ts",
   "test/apply/extension-spec.test.ts",
   "test/apply/model-notices.test.ts",
