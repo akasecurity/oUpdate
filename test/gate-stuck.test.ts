@@ -23,7 +23,7 @@ const router = (bases: string[], timeoutMs = 5000) => openaiReviewer({ name: "ro
 const command = (name: string, argv: string[]) => commandReviewer({ name, argv, timeoutMs: 150 } as never);
 
 /** One review run, the retry after a passing failure included. */
-function run(reviewer: Reviewer) {
+function run(reviewer: Reviewer, maxReadMs?: number) {
   const enc = new TextEncoder();
   return reviewUpdate({
     eco: "npm",
@@ -37,10 +37,33 @@ function run(reviewer: Reviewer) {
     cooldownDays: 0,
     now: new Date(),
     only: ["reviewer"],
+    maxReadMs,
   });
 }
 const layer = async (reviewer: Reviewer) => (await run(reviewer)).layers.find((l) => l.layer === "reviewer")!;
 const kind = async (reviewer: Reviewer) => stuckKind((await layer(reviewer)).failure?.kind);
+
+describe("an error text is scrubbed before it is cut", () => {
+  const paths = (pad: number) => `${"x".repeat(pad)} /opt/builder/tool/cli.js`;
+  test("a command reviewer's stderr", async () => {
+    for (let pad = 280; pad < 300; pad += 2) {
+      const code = `process.stderr.write(${JSON.stringify(paths(pad))}); process.exit(3)`;
+      const e = await commandReviewer({ name: "c", argv: [process.execPath, "-e", code] }).review("p").then(() => "answered", (x) => (x as Error).message);
+      expect(e).toContain("exit 3: x");
+      expect(e).not.toMatch(/\/opt|builde|\/tool/);
+    }
+  });
+
+  test("the last try of a budget stop", async () => {
+    for (let pad = 180; pad < 200; pad += 2) {
+      const reviewer: Reviewer = { name: "r", review: async () => (await Bun.sleep(30), Promise.reject(new Error(paths(pad)))) };
+      const r = await run(reviewer, 20);
+      const d = r.layers.find((l) => l.layer === "reviewer")!.detail;
+      expect(d).toContain("last try: ");
+      expect(d).not.toMatch(/\/opt|builde|\/tool/);
+    }
+  });
+});
 
 describe("what a reviewer failure is worth asking again", () => {
   for (const [what, make] of [

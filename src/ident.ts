@@ -21,6 +21,16 @@ export function badVersion(version: string): string | undefined {
   return version.length <= 256 && VERSION.test(version) ? undefined : `version ${shown(version)} has characters no registry version has`;
 }
 
+/**
+ * An error's text can name folders of this machine. An absolute path or a file URL is cut to the file's name, a folder name with single spaces
+ * included; an http URL is no such path. Run it before any cut of the text: a path cut in the middle reads as a short one and would keep a
+ * folder's or a user's name.
+ */
+export function noLocal(text: string): string {
+  const local = /(?<![\w.…/-])\/(?:[^\s"'`/:,;()<>]+(?: [^\s"'`/:,;()<>]+)*\/)+(?=[^\s"'`/:,;()<>])/g;
+  return text.replace(/file:\/\/[^/\s]*(?=\/)/g, "").replace(local, "…/");
+}
+
 /** Text from a lockfile as it may be printed: anything outside a plain identifier charset is written as \u{hex}, and long text is cut. */
 export function shown(text: string | null | undefined): string {
   const t = text ?? "";

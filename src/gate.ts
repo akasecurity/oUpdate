@@ -14,7 +14,7 @@ import { LOCK_NAMES, parseLock } from "./lockfile/index.ts";
 import { stripTrailingCommas } from "./lockfile/bunlock.ts";
 import { pep503 } from "./lockfile/pylock.ts";
 import type { Ecosystem } from "./prepass.ts";
-import { badName, badVersion, inert, shown } from "./ident.ts";
+import { badName, badVersion, inert, noLocal, shown } from "./ident.ts";
 import type { ReviewResult } from "./review.ts";
 import { waiverFingerprint, waiversFor, type Waiver } from "./waiver.ts";
 
@@ -164,8 +164,8 @@ function errored(c: Change, e: unknown): ReviewResult {
 }
 
 /** Package-controlled text as one code span. Backticks are escaped first, so the span stays closed and nothing inside it autolinks, mentions or references. */
-function codeDetail(text: string): string {
-  return `\`${inert(flat(text))}\``;
+function codeDetail(text: string, finding?: boolean): string {
+  return `\`${inert(flat(finding ? text : noLocal(text)))}\``;
 }
 
 /** Text on one line and cut to 300 characters (whole code points): only ASCII whitespace collapses, so the other invisibles reach inert() to be written out. */
@@ -174,13 +174,11 @@ function flat(text: string): string {
 }
 
 /**
- * Every comment body is put together here. A line can carry the text of an error, which may name folders of this machine: an absolute path or
- * a file URL is cut to the file's name, a folder name with single spaces included; an http URL is no such path. Only the lines in `findings`,
- * a reviewer's FLAG, go out as written.
+ * Every comment body is put together here. A line can carry the text of an error, so each is scrubbed (noLocal); only the lines in `findings`,
+ * a reviewer's FLAG, go out as written. A line that was cut is scrubbed before the cut too (codeDetail).
  */
 function assemble(lines: string[], findings: ReadonlySet<string> = new Set()): string {
-  const local = /(?<![\w.…/-])\/(?:[^\s"'`/:,;()<>]+(?: [^\s"'`/:,;()<>]+)*\/)+(?=[^\s"'`/:,;()<>])/g;
-  return lines.map((l) => (findings.has(l) ? l : l.replace(/file:\/\/[^/\s]*(?=\/)/g, "").replace(local, "…/"))).join("\n");
+  return lines.map((l) => (findings.has(l) ? l : noLocal(l))).join("\n");
 }
 
 /** `locks` is markdown text: the caller code-spans each lock path first (codeDetail), because a path can hold an @ mention or an issue reference. */
@@ -191,7 +189,7 @@ export function comment(sha: string, locks: string, state: StatusState, results:
   for (const r of results) {
     lines.push(`- \`${shown(r.name)} ${r.from ? shown(r.from) : "(new)"} -> ${shown(r.to)}\`: **${r.decision}**`);
     for (const l of r.layers) {
-      const line = `  - ${l.layer} ${l.verdict}: ${codeDetail(l.detail)}`;
+      const line = `  - ${l.layer} ${l.verdict}: ${codeDetail(l.detail, l.finding)}`;
       if (l.finding) findings.add(line);
       lines.push(line);
     }
@@ -731,12 +729,12 @@ async function gatePull(a: GateArgs, pr: Pull, self: string, paths: string[], co
     // A lockfile that does not parse is never read as "no changes": hold the PR and say why.
     const why = e instanceof Error ? e.message : String(e);
     await a.forge.setStatus(a.repo, pr.headSha, { state: "pending", context, description: why.slice(0, 200) });
-    await a.forge.upsertComment(a.repo, pr.number, MARKER, assemble([MARKER, `**oupdate: pending** (${paths.map(codeDetail).join(", ")})`, "", codeDetail(why)]));
+    await a.forge.upsertComment(a.repo, pr.number, MARKER, assemble([MARKER, `**oupdate: pending** (${paths.map((p) => codeDetail(p)).join(", ")})`, "", codeDetail(why)]));
     return { number: pr.number, state: "pending", results: [], undecided: "lockfile unreadable" };
   }
   const print = waiverPrint(a.waivers, changes);
   const locks = found.join(", ");
-  const shownLocks = found.map(codeDetail).join(", ");
+  const shownLocks = found.map((p) => codeDetail(p)).join(", ");
   // What the gate cannot see is never a pass: a deleted lockfile, or any changed file it does not read.
   const hidden = await unseen(a, at, await a.forge.changedFiles(a.repo, pr.number), found, covers);
   if (deleted.length || hidden.length) {

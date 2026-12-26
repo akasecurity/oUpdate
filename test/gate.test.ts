@@ -400,6 +400,17 @@ describe("runGate", () => {
     });
   }
 
+  // A path cut in the middle reads as a short, whole one and would keep a folder's or a user's name: the scrub comes first.
+  test("no folder name survives the comment's cut, wherever it falls in the path", () => {
+    const c: Change = { name: "x", from: "1.0.0", to: "1.0.1", eco: "npm" };
+    const path = "/opt/builder/tool/cli.js";
+    for (let pad = 270; pad < 300; pad++) {
+      const layers: ReviewResult["layers"] = [{ layer: "prepass", verdict: "error", detail: `${"x".repeat(pad)} ${path}` }];
+      const text = comment("abc", "`bun.lock`", "failure", [{ ...result(c, "hold"), layers }], []);
+      expect(text).not.toMatch(/\/opt|builde|\/tool/);
+    }
+  });
+
   test("no local path reaches the comment from an error text, counted or not", async () => {
     const forge = one();
     const at = `${tmpdir()}/oupdate-dl-x1/pkg.tgz`;
