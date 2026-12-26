@@ -2,7 +2,7 @@
 // its Caskroom before it stages the new one, and unlike `brew upgrade` it has no rollback, so a failure after that point (disk
 // full, permissions, xattr) leaves no app and no record: `brew info --installed` no longer lists the cask, and nothing would
 // track, retry or count it. Such a cask is kept in <stateDir>/removed-casks.json and fails every run, with the command that
-// fixes it, until `brew list --cask --versions <cask>` lists it again.
+// fixes it (or, while brew's list cannot be read, as unread), until `brew list --cask --versions <cask>` lists it again.
 
 import type { RunCtx } from "./run-ctx.ts";
 
@@ -56,10 +56,11 @@ async function report(rt: RunCtx, cask: string): Promise<void> {
   await rt.notify(`⚠️ <b>${rt.host} ${cask} REMOVED, not reinstalled</b>\nA failed brew reinstall left it uninstalled. Fix: ${fix}\nLog: ${rt.cfg.logFile ?? "-"}`);
 }
 
-/** After a failed reinstall: a cask brew no longer lists is reported and recorded. */
+/** After a failed reinstall: a cask brew no longer lists is reported and recorded. One whose list cannot be read is recorded too: the app may be gone, and no later run would look. */
 export async function checkRemovedAfterReinstall(rt: RunCtx, cask: string): Promise<void> {
-  if ((await listed(rt, cask)) !== "no") return;
-  await report(rt, cask);
+  const l = await listed(rt, cask);
+  if (l === "yes") return;
+  if (l === "no") await report(rt, cask);
   const now = await readRemoved(rt);
   if (now && !now.includes(cask)) await writeRemoved(rt, [...now, cask]);
 }
