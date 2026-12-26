@@ -36,6 +36,46 @@ export const DEFAULT_TEMPERATURE = 0;
 
 const COLD_LOAD_DELAYS_MS = [1000, 2000, 4000, 6000, 8000];
 
+/** The most of a 422 answer that is read, and the longest the read waits: the body only has to say whether the output limit was reached while thinking. */
+const ERROR_BODY_MAX_BYTES = 64 * 1024;
+const ERROR_BODY_WAIT_MS = 2000;
+
+/**
+ * Up to ERROR_BODY_MAX_BYTES of a response body, waiting at most ERROR_BODY_WAIT_MS; what was read before a stall, a reset or the limit is kept. Never throws.
+ */
+async function readErrorBody(r: Response): Promise<string> {
+  const reader = r.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const timer = setTimeout(() => void reader.cancel().catch(() => {}), ERROR_BODY_WAIT_MS);
+  try {
+    while (size < ERROR_BODY_MAX_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      size += value.length;
+    }
+  } catch {
+    // a stall cut by the wait, or a reset: what was read counts
+  } finally {
+    clearTimeout(timer);
+    void reader.cancel().catch(() => {});
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks).subarray(0, ERROR_BODY_MAX_BYTES));
+}
+
+/** Whether a 422 body names, as its error code, that the output limit was reached while the model was thinking (the code, not the words anywhere in the body). */
+function outputLimitInThinking(body: string): boolean {
+  try {
+    const j = JSON.parse(body) as { error?: { code?: unknown } };
+    return j?.error?.code === "output_limit_in_thinking";
+  } catch {
+    // a body cut off before its end: the code as a key and a value of its own
+    return /"code"\s*:\s*"output_limit_in_thinking"/.test(body);
+  }
+}
+
 const refused = (e: unknown) => /ECONNREFUSED|ConnectionRefused/.test(`${(e as { code?: string })?.code ?? ""} ${e instanceof Error ? e.message : String(e)}`);
 
 // A 2xx from another server is not an answer. The first mismatch is the reason; this base is not retried.
@@ -216,7 +256,8 @@ function readServedBy(headers: Headers, name: string | undefined): string | unde
 
 /**
  * A reviewer behind an OpenAI-compatible chat endpoint, tried base by base. A base that gives no answer (a non-2xx or a
- * network failure) falls through to the next, and so does an APPROVE from a base without the expected header; any FLAG
+ * network failure) falls through to the next, except a 422 whose error code is output_limit_in_thinking (the model used its whole output limit while
+ * thinking: the same prompt with the same limit ends the same way on the next base), which ends the call as a cut-off answer, not transient, with no retry; so does an APPROVE from a base without the expected header; any FLAG
  * from any base stands. A 2xx answer that cannot be read (not JSON, no choice or more than one, a refusal, content that
  * is not text or is empty, a body the peer breaks off, a finish_reason other than "stop", a tool call, a repeated JSON
  * key, a top-level error object, a role other than assistant, audio) ends the call: it
@@ -312,6 +353,7 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
         }
         // The network part: only a failure here is transient.
         let r: Response | undefined;
+        let said = "";
         // One deadline for this base, retries included; a fallback base gets its own. The caller's cap, when it is the shorter.
         const own = cfg.timeoutMs ?? 900_000;
         // Rounded up: the timer truncates a fraction and could fire before the deadline.
@@ -351,7 +393,9 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
             });
           }
           if (!r) throw new Error("no response");
-          if (!r.ok) await r.body?.cancel().catch(() => {});
+          // The body of a 422 is read, a little (it may name the output limit, as its error code); any other error answer's body is dropped.
+          if (r.status === 422) said = await readErrorBody(r);
+          else if (!r.ok) await r.body?.cancel().catch(() => {});
         } catch (e) {
           if (signal.aborted && left !== undefined && left < own) capped = true;
           fail(base, e instanceof Error ? e.message : String(e), true);
@@ -362,6 +406,12 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
           continue;
         }
         if (!r.ok) {
+          // A 422 that names the output limit reached while thinking is a cut-off answer: the same prompt with the same limit would end the same way on the
+          // next base, so the call ends here (a hold), with no retry.
+          if (r.status === 422 && outputLimitInThinking(said)) {
+            fail(base, `answer cut off: the output limit (max_tokens ${cfg.maxTokens ?? DEFAULT_MAX_TOKENS}) was reached while the model was thinking (422 output_limit_in_thinking)`);
+            break;
+          }
           fail(base, String(r.status), r.status >= 500 || r.status === 408);
           continue;
         }
