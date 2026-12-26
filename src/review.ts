@@ -2580,13 +2580,13 @@ function resolveSpec(from: string, spec: string): string | undefined {
 }
 
 /** Added or changed text-signature files named from JS or TS by require, import, Worker, importScripts or script src. */
-function loadedByCode(oldFiles: FileMap, newFiles: FileMap): Set<string> {
+function loadedByCode(oldFiles: FileMap, newFiles: FileMap, types = TEXT_SIG): Set<string> {
   const out = new Set<string>();
   for (const [p, b] of newFiles) {
     if (!JS_TS.test(p) || isLink(b)) continue;
     for (const spec of codeRefs(dec.decode(b))) {
       const r = resolveSpec(p, spec);
-      if (r === undefined || !TEXT_SIG.test(r)) continue;
+      if (r === undefined || !types.test(r)) continue;
       const now = newFiles.get(r);
       if (!now || isLink(now)) continue;
       const prev = oldFiles.get(r);
@@ -2921,7 +2921,7 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
       // Shown in the diff as code, so an APPROVE covers them. A binary shown only as a hash is not covered: it holds unless waived.
       const loaded = loadedByCode(artifacts.old, artifacts.new);
       // An unchanged file with binary bytes is in no diff part. One that new code names is held like a changed one.
-      const named = new Map(launchedUnchanged(artifacts.old, artifacts.new, shownAsText).filter((h) => !loaded.has(h.path) && !isLink(artifacts!.new.get(h.path)!)).map((h) => [h.path, h.by]));
+      const named = new Map(launchedUnchanged(artifacts.old, artifacts.new, shownAsText, loadedByCode(artifacts.old, artifacts.new, /(?:)/)).filter((h) => !loaded.has(h.path) && !isLink(artifacts!.new.get(h.path)!)).map((h) => [h.path, h.by]));
       const binaries = [...new Set([...reviewable.filter((p) => !loaded.has(p) && hashedBinary(p, whole(p) ? undefined : artifacts!.old.get(p), artifacts!.new.get(p))), ...named.keys()])];
       const told = (p: string) => (named.has(p) ? `${p} (named in ${named.get(p)})` : p);
       const waivedBinaries = binaries.flatMap((path) => {

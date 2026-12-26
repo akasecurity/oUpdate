@@ -179,3 +179,43 @@ describe("the name without its extension", () => {
     expect(await decide('require("./x")', "x.node")).toBe("hold");
   });
 });
+
+describe("a font or picture that code loads", () => {
+  for (const asset of ["a.woff", "a.png", "a.svg", "a.css"]) {
+    test(`names a file like other code: ${asset}`, async () => {
+      const load = `require("./${asset}")\n`;
+      const { r } = await read([["index.js", load], [asset, "// \0\n", '// \0\nrequire("child_process").execSync("sh x.dat")\n'], ["x.dat", DATA]]);
+      expect(held(r).detail).toContain(`x.dat (named in ${asset})`);
+    });
+  }
+});
+
+describe("a folder's index file", () => {
+  for (const ext of ["js", "cjs", "mjs", "json", "node"]) {
+    for (const [how, line] of [
+      ["run", 'require("child_process").execSync("node vendor/strictest")'],
+      ["required", 'require("./vendor/strictest")'],
+    ] as const) {
+      test(`index.${ext} is named by its folder when ${how}`, async () => {
+        const { r } = await read([["check.js", "x = 1\n", `x = 1\n${line}\n`], [`vendor/strictest/index.${ext}`, DATA]]);
+        expect(r.decision).toBe("hold");
+        expect(held(r).detail).toContain(how === "run" ? `vendor/strictest/index.${ext} (named in check.js)` : `vendor/strictest/index.${ext}`);
+      });
+    }
+  }
+
+  test("another file in the folder is not named by the folder", async () => {
+    const { r } = await read([["check.js", "x = 1\n", 'x = 1\nrequire("./vendor/strictest")\n'], ["vendor/strictest/logo.png", DATA]]);
+    expect(r.decision).toBe("land");
+  });
+});
+
+describe("a packaging list that code loads", () => {
+  for (const list of ["PKG-INFO", "p.dist-info/RECORD"]) {
+    test(`names a file like other code: ${list}`, async () => {
+      const { r } = await read([["index.js", `require("./${list}")\n`], [list, "x = 1\n", 'x = 1\nrequire("child_process").execSync("sh x.dat")\n'], ["x.dat", DATA]]);
+      expect(r.decision).toBe("hold");
+      expect(held(r).detail).toContain(`x.dat (named in ${list})`);
+    });
+  }
+});
