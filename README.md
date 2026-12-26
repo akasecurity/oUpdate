@@ -543,6 +543,17 @@ The Gatekeeper one-offs exit 1 when nothing was released or restored. They log t
 - **The hub token** is optional (public repos need none): one of `apiKeyEnv`, `apiKeyKeychain` or `apiKeyFile`, as for a reviewer. It is sent only to the hub's own address, and a redirect is an error, so it goes nowhere else.
 - A dry run (`host --apply --dry-run`) lists the same rows; it writes nothing.
 
+### Model install
+
+`oupdate models install <org>/<model>` puts the files of the hub repo's current commit into `<dir>/<org>/<model>`. It is run by hand only: no scheduled run downloads anything. The folder is `--dir`, or the one entry of `apply.models.dirs`; the hub token is the one of `apply.models`. `--dry-run` prints the files, the bytes to fetch, the free bytes and the target, and writes nothing.
+
+- **Only the owner of the models folder** installs into it; any other user is told who that is.
+- **A new folder, verified, then renamed in.** Files go to `<dir>/.oupdate-new/<org>/<model>` first. Each is checked for size and hash (sha256 for a large file, the git blob id for the rest) and gets the hub client's record, so the model notices know its source. The folder moves into place only when every file passed.
+- **A run that stops** (a short download, a lost connection) puts nothing in place; run it again and it goes on from the staged files. A second run of a model that is being installed is refused; its lock leaves two small files in `<dir>/.oupdate-new/<org>`.
+- **It refuses** when there is less free space than the bytes to fetch, when the model is already there (updating one is not built), and when the listing holds a path that would leave the model's folder.
+
+Exit 0 installed, 1 not installed, 2 the command or the config does not say what to do.
+
 ### Firewall allow (macOS)
 
 The macOS application firewall blocks an app that accepts incoming connections unless the app is allowed, and an entry is keyed by the binary's path. A Homebrew formula that is ad-hoc signed gets a new keg path on every upgrade, so each upgrade needs the new path allowed again. `apply.firewallAllow` lists the apps to keep allowed; it is `[]` (the step is off) by default and has no effect off macOS.

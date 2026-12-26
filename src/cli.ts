@@ -23,7 +23,7 @@ import type { Forge } from "./adapters/forge/types.ts";
 import { BOT_LOGINS, PRIVATE_REGISTRY_DEFAULT, PRIVATE_REGISTRY_POLICIES, gateExitCode, gatePendingLine, heldLines, runGate, type PrivateRegistryPolicy } from "./gate.ts";
 import { lockKind } from "./lockfile/index.ts";
 import type { LockedFile } from "./lockfile/types.ts";
-import { parseHostCommand, hostMain, applyMain, ownerWaiterMain, readinessMain, sweepReadMain, pluginInventoryMain, skillsInventoryMain, cruftMain, outcomeMain, firewallGrantMain, osUpdateGrantMain } from "./host/cli.ts";
+import { parseHostCommand, hostMain, applyMain, ownerWaiterMain, readinessMain, sweepReadMain, pluginInventoryMain, skillsInventoryMain, cruftMain, outcomeMain, firewallGrantMain, osUpdateGrantMain, modelsMain } from "./host/cli.ts";
 import { launchdPlist } from "./host/launchd.ts";
 import { killLive, realExec } from "./apply/exec.ts";
 import { SIGHUP_IGNORED_AT_START, stopSignalsToHandle } from "./sighup.ts";
@@ -618,6 +618,7 @@ if (import.meta.main) {
     if (cmd === "keys") process.exit(keysMain(rest));
     if (cmd === "waive") process.exit(waiveMain(parseWaiveArgs(rest), { out: (l) => console.log(l), now: new Date() }));
     if (cmd === "image") process.exit(await imageMain(rest));
+    if (cmd === "models") process.exit(await modelsMain(rest, { fetch: (u, i) => fetch(u, i), uid: process.getuid!(), out: (l) => console.log(l) }));
     if (cmd === "vendor") process.exit(await vendorMain(rest, { fetch, advisories: osvFeed(), now: new Date(), out: (l) => console.log(l) }));
     if (cmd === "targets") process.exit(await targetsCli(rest));
     if (cmd === "setup") {
