@@ -26,7 +26,7 @@ describe("the reader's lines", () => {
     const { exec } = fake({ "host-a": res({ out: rec("host-a") }), "host-b": res({ out: rec("host-b", "failed") }), "host-c": res({ out: rec("host-c") }) });
     expect(await sweepReadLines(exec, ["host-a", "host-b", "host-c"], STATE, V)).toEqual([`host-a ${V}`, `host-b ${V} failed`, `host-c ${V}`]);
   });
-  test("no line for a host whose record is missing, unreadable, another host's, another release, garbage, slow, too big, or whose ssh fails", async () => {
+  test("no line for a host whose record is missing, unreadable, another host's, another release, garbage or too big", async () => {
     const { exec } = fake({
       "h-missing": res({ rc: 1, err: "cat: No such file" }),
       "h-copied": res({ out: rec("host-a") }),
@@ -34,13 +34,31 @@ describe("the reader's lines", () => {
       "h-garbage": res({ out: "{not json" }),
       "h-array": res({ out: "[]" }),
       "h-status": res({ out: JSON.stringify({ host: "h-status", version: V, status: "maybe" }) }),
-      "h-slow": res({ rc: 0, out: rec("h-slow"), timedOut: true }),
       "h-big": res({ rc: 125, out: "", truncated: true }),
-      "h-throw": "throw",
       "h-ok": res({ out: rec("h-ok") }),
     });
-    const hosts = ["h-missing", "h-copied", "h-stale", "h-garbage", "h-array", "h-status", "h-slow", "h-big", "h-throw", "h-ok"];
+    const hosts = ["h-missing", "h-copied", "h-stale", "h-garbage", "h-array", "h-status", "h-big", "h-ok"];
     expect(await sweepReadLines(exec, hosts, STATE, V)).toEqual([`h-ok ${V}`]);
+  });
+  test("a host that does not answer (ssh exits 255, times out, or cannot run) gets an unanswered line, in its place in the order", async () => {
+    // Fails on: the catch, the timedOut and the 255 test in sweepReadLines (tailscale-sweep-read.ts): without them the host got no line and the turn only said waiting for it.
+    const { exec } = fake({
+      "h-a": res({ out: rec("h-a") }),
+      "h-down": res({ rc: 255, err: "ssh: connect to host h-down: Operation timed out" }),
+      "h-slow": res({ rc: 0, out: rec("h-slow"), timedOut: true }),
+      "h-throw": "throw",
+      "h-b": res({ out: rec("h-b", "failed") }),
+    });
+    expect(await sweepReadLines(exec, ["h-a", "h-down", "h-slow", "h-throw", "h-b"], STATE, V)).toEqual([`h-a ${V}`, `h-down ${V} unanswered`, `h-slow ${V} unanswered`, `h-throw ${V} unanswered`, `h-b ${V} failed`]);
+  });
+  test("an ssh that could not be started (realExec answers rc 127 with spawnFailed, it does not throw) is unanswered too", async () => {
+    // Fails on: the spawnFailed test in sweepReadLines (tailscale-sweep-read.ts): without it the host got no line and the turn only said waiting for it.
+    const { exec } = fake({ "h-nossh": res({ rc: 127, err: "spawn ssh ENOENT", spawnFailed: true }), "h-ok": res({ out: rec("h-ok") }) });
+    expect(await sweepReadLines(exec, ["h-nossh", "h-ok"], STATE, V)).toEqual([`h-nossh ${V} unanswered`, `h-ok ${V}`]);
+  });
+  test("a host that answered with a missing record (the cat exits 1) is not unanswered: it gets no line", async () => {
+    const { exec } = fake({ "h-missing": res({ rc: 1, err: "cat: No such file" }) });
+    expect(await sweepReadLines(exec, ["h-missing"], STATE, V)).toEqual([]);
   });
   test("a release written with a decoration (v-prefix, +build) is the same release; another suffix is another release", () => {
     expect(recordStatus(rec("h", "verified", "v1.80.2"), "h", V)).toBe("verified");
@@ -69,7 +87,7 @@ describe("the reader's lines", () => {
     const stopped = parseSweepList(await lines({ "host-a": res({ out: rec("host-a") }), "host-b": res({ out: rec("host-b", "failed") }) }), V);
     expect(turnFor("host-c", order, stopped, true).go).toBe(false);
     expect(turnFor("host-c", order, stopped, true).why).toContain("host-b");
-    const waiting = parseSweepList(await lines({ "host-a": res({ out: rec("host-a") }) }), V);
+    const waiting = parseSweepList(await lines({ "host-a": res({ out: rec("host-a") }), "host-b": res({ rc: 1, err: "cat: No such file" }) }), V);
     expect(turnFor("host-c", order, waiting, true)).toEqual({ go: false, why: "waiting for host-b" });
   });
   test("through readSweep and sweepTurn: the reader's own argv, the version appended last, is what the sweep runs", async () => {
@@ -154,7 +172,7 @@ describe("oupdate host --sweep-read", () => {
   });
   test("it prints the lines and exits 0; a hostile host exits 2 with nothing printed and nothing run", async () => {
     const out: string[] = [];
-    const { exec, calls } = fake({ "host-a": res({ out: rec("host-a") }) });
+    const { exec, calls } = fake({ "host-a": res({ out: rec("host-a") }), "host-b": res({ rc: 1, err: "cat: No such file" }) });
     expect(await sweepReadMain({ mode: "sweep-read", hosts: ["host-a", "host-b"], state: STATE, version: V }, { exec, out: (l) => out.push(l) })).toBe(0);
     expect(out).toEqual([`host-a ${V}`]);
     const bad = fake({});
@@ -295,7 +313,7 @@ describe("per-host state folders (host=DIR in --hosts)", () => {
   });
   test("through the CLI: pairs print their lines and exit 0; a bad pair exits 2 with nothing run", async () => {
     const out: string[] = [];
-    const { exec, calls } = fake({ "host-a": res({ out: rec("host-a") }) });
+    const { exec, calls } = fake({ "host-a": res({ out: rec("host-a") }), "host-b": res({ rc: 1, err: "cat: No such file" }) });
     const c = parseHostCommand(["--sweep-read", "--hosts", "host-a=/var/lib/oupdate-alpha/s,host-b=/var/lib/oupdate-beta/s", V]);
     if (c.mode !== "sweep-read") throw new Error("mode");
     expect(await sweepReadMain(c, { exec, out: (l) => out.push(l) })).toBe(0);

@@ -5,7 +5,7 @@
 //
 // Records: each host writes its own <stateDir>/tailscale-sweep/<version>.json when its verify decides (tailscale-verify.ts). The other hosts' records are read
 // through the `tailscaleSweepRead` command (argv; the target version is appended; it prints one line per host record, `<host> <version>` for a verified host
-// and `<host> <version> failed` for a failed one). A line counts only when its version is the target version: a line for another version (a stale record) is
+// and `<host> <version> failed` for a failed one, `<host> <version> unanswered` for a host that did not answer at all). A line counts only when its version is the target version: a line for another version (a stale record) is
 // ignored, never taken for this one. With no reader only the first host of the order may upgrade. A reader that fails, times out or prints garbage is "not
 // our turn": the formula is held, the run goes on.
 //
@@ -25,6 +25,8 @@ const READ_TIMEOUT_MS = 60_000;
 const READ_MAX_BYTES = 64 * 1024;
 
 export type SweepStatus = "verified" | "failed";
+/** What the reader says of a host: its record's status, or `unanswered` for a host the reader could not reach (ssh failed, timed out or could not run), which is no record. */
+export type SweepRead = SweepStatus | "unanswered";
 export interface SweepRecord {
   host: string;
   version: string;
@@ -76,14 +78,14 @@ export function verifyPeers(order: readonly string[], host: string, n = 2): stri
  * A reader's output as a map host -> status for `version`, or undefined when any line is not `<host> <version>` or `<host> <version> failed` (garbage, and a
  * line without a version, is no answer). A line for another version is skipped: it says nothing about this one.
  */
-export function parseSweepList(out: string, version: string): Map<string, SweepStatus> | undefined {
-  const m = new Map<string, SweepStatus>();
+export function parseSweepList(out: string, version: string): Map<string, SweepRead> | undefined {
+  const m = new Map<string, SweepRead>();
   for (const line of out.split("\n")) {
     const t = line.trim();
     if (!t) continue;
     const parts = t.split(/\s+/);
     const [host, v, status = "verified"] = parts;
-    if (parts.length < 2 || parts.length > 3 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(host!) || (status !== "verified" && status !== "failed")) return undefined;
+    if (parts.length < 2 || parts.length > 3 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(host!) || (status !== "verified" && status !== "failed" && status !== "unanswered")) return undefined;
     if (v !== version) continue;
     // A host named twice: failed wins (a failure is never hidden by a later line).
     if (m.get(host!) !== "failed") m.set(host!, status);
@@ -101,7 +103,7 @@ export interface Turn {
  * Whether `host` may upgrade now. `records` is what the reader printed for the version (undefined: no reader, or it failed); `readerSet` says which.
  * A host not in the order is refused; the first host needs no record; any other needs every host before it verified and none failed.
  */
-export function turnFor(host: string, order: readonly string[], records: ReadonlyMap<string, SweepStatus> | undefined, readerSet: boolean): Turn {
+export function turnFor(host: string, order: readonly string[], records: ReadonlyMap<string, SweepRead> | undefined, readerSet: boolean): Turn {
   if (!order.length) return { go: false, why: "no tailscaleCanaryOrder is set: no host upgrades tailscale until the config lists the hosts, canary first" };
   const i = order.indexOf(host);
   if (i < 0) return { go: false, why: `host ${host} is not in tailscaleCanaryOrder (refused)` };
@@ -111,7 +113,7 @@ export function turnFor(host: string, order: readonly string[], records: Readonl
   if (!records) return { go: false, why: `waiting for ${before.at(-1)}: tailscaleSweepRead gave no answer` };
   for (const h of before) if (records.get(h) === "failed") return { go: false, why: `the sweep stopped at ${h}: its verify failed` };
   const missing = before.find((h) => records.get(h) !== "verified");
-  if (missing) return { go: false, why: `waiting for ${missing}` };
+  if (missing) return { go: false, why: records.get(missing) === "unanswered" ? `waiting for ${missing}: it gave no answer to the reader (ssh failed or timed out)` : `waiting for ${missing}` };
   return { go: true };
 }
 
@@ -136,7 +138,7 @@ export async function busyCheck(exec: Exec, argv: readonly string[]): Promise<st
 }
 
 /** Runs the reader for a version; undefined when it fails, times out, prints too much or prints garbage. */
-export async function readSweep(exec: Exec, argv: readonly string[], version: string): Promise<Map<string, SweepStatus> | undefined> {
+export async function readSweep(exec: Exec, argv: readonly string[], version: string): Promise<Map<string, SweepRead> | undefined> {
   let r;
   try {
     r = await exec([...argv, version], { timeoutMs: READ_TIMEOUT_MS, maxBytes: READ_MAX_BYTES, soft: true });
