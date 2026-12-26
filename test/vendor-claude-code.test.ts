@@ -276,13 +276,39 @@ describe("oupdate vendor claude-code", () => {
     expect([existsSync(a), existsSync(b)]).toEqual([false, false]);
     rmSync(dir, { recursive: true, force: true });
   });
+  // A command that is wrong may hold a word that only looks like the answer file: nothing is removed for it.
+  for (const [name, args] of [
+    ["an empty variable after --json", (f: string) => ["--json", "--json", f]],
+    ["--json taking the product word", (f: string) => ["--json", f, "2.1.357"]],
+    ["a value of --cooldown-days that reads like --json", (f: string) => ["claude-code", "2.1.357", "--cooldown-days", "--json", f]],
+    ["a repeated --json beside another fault", (f: string) => ["--json", f, "--json", f, "codex", "1.0.0"]],
+    ["an option it does not know", (f: string) => ["claude-code", "2.1.357", "--json", f, "--fingerprint", "x"]],
+    ["--json followed by an option", (f: string) => ["claude-code", "2.1.357", "--json", "--cooldown-days", "--json", f]],
+  ] as const) {
+    test(`a usage error from ${name} removes no file`, async () => {
+      const dir = mkdtempSync(join(tmpdir(), "vendor-"));
+      const f = join(dir, "claude-code");
+      writeFileSync(f, "kept\n");
+      expect((await run([...args(f)])).rc).toBe(2);
+      expect(existsSync(f)).toBe(true);
+      rmSync(dir, { recursive: true, force: true });
+    });
+  }
+  test("a --json that cannot be removed does not keep the next one's older answer", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vendor-"));
+    const b = join(dir, "b.json");
+    writeFileSync(b, '{"decision":"LAND"}\n');
+    await expect(run(["claude-code", "2.1.357", "--json", dir, "--json", b])).rejects.toThrow();
+    expect(existsSync(b)).toBe(false);
+    rmSync(dir, { recursive: true, force: true });
+  });
   for (const args of [[], ["claude-code"], ["codex", "1.0.0"], ["claude-code", "2.1.357", "--cooldown-days", "-1"], ["claude-code", "2.1.357", "--fingerprint", "x"], ["claude-code", "2.1.357", "extra"]]) {
-    test(`${JSON.stringify(args)} is a usage error, and an old file at --json is not left as an answer`, async () => {
+    test(`${JSON.stringify(args)} is a usage error: exit 2, and nothing is removed`, async () => {
       const dir = mkdtempSync(join(tmpdir(), "vendor-"));
       const file = join(dir, "v.json");
       writeFileSync(file, '{"decision":"LAND"}\n');
       expect((await run([...args, "--json", file])).rc).toBe(2);
-      expect(existsSync(file)).toBe(false);
+      expect(existsSync(file)).toBe(true);
       rmSync(dir, { recursive: true, force: true });
     });
   }

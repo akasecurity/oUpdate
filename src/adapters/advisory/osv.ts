@@ -1,7 +1,7 @@
 // OSV advisory feed: one querybatch for the inventory, then one GET per
-// distinct vuln id for severity and fixed versions. Any HTTP error, and a result
-// with more pages to come, throws: a failed or partial lookup must never read as
-// "no advisories".
+// distinct vuln id for severity and fixed versions. A result with more pages is
+// followed. Any HTTP error, and a result whose pages do not end, throws: a failed
+// or partial lookup must never read as "no advisories".
 
 import { fetchIdle } from "../http.ts";
 
@@ -40,6 +40,8 @@ interface OsvVuln {
 const MALWARE_WORDING = /\bmalware\b|\b(contain(s|ed)?|embedded|with) malicious (code|software|crypto)|crypto ?miner|backdoor/i;
 
 const BATCH = 1000;
+/** The most querybatch requests made for one batch, its pages included. */
+const MAX_PAGES = 20;
 
 export function osvFeed(deps: { fetch?: typeof fetch; base?: string; timeoutMs?: number } = {}): AdvisoryFeed {
   const f = deps.fetch ?? fetch;
@@ -62,26 +64,43 @@ export function osvFeed(deps: { fetch?: typeof fetch; base?: string; timeoutMs?:
     return p;
   };
 
+  // The vuln ids of each package in one batch. Only the queries that came with a page token are asked again.
+  const batchIds = async (chunk: PackageRef[]): Promise<Set<string>[]> => {
+    const ids = chunk.map(() => new Set<string>());
+    let pending: { j: number; token?: string }[] = chunk.map((_, j) => ({ j }));
+    for (let page = 0; pending.length; page++) {
+      const first = chunk[pending[0]!.j]!;
+      if (page === MAX_PAGES) throw new Error(`osv querybatch: more pages of advisories for ${first.name}@${first.version} than the ${MAX_PAGES} read`);
+      const r = await fetchIdle(f, `${base}/querybatch`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          queries: pending.map(({ j, token }) => ({ package: { ecosystem: chunk[j]!.ecosystem, name: chunk[j]!.name }, version: chunk[j]!.version, ...(token ? { page_token: token } : {}) })),
+        }),
+      }, deps.timeoutMs);
+      if (!r.ok) { await r.body?.cancel().catch(() => {}); throw new Error(`osv ${r.status} for querybatch`); }
+      const body = (await r.json()) as { results?: { vulns?: { id: string }[]; next_page_token?: string }[] };
+      const results = body.results ?? [];
+      if (results.length !== pending.length) throw new Error(`osv querybatch returned ${results.length} results for ${pending.length} queries`);
+      const next: typeof pending = [];
+      for (const [k, { j }] of pending.entries()) {
+        for (const { id } of results[k]!.vulns ?? []) ids[j]!.add(id);
+        if (results[k]!.next_page_token) next.push({ j, token: results[k]!.next_page_token });
+      }
+      pending = next;
+    }
+    return ids;
+  };
+
   return {
     async query(pkgs) {
       const out: Advisory[] = [];
       for (let i = 0; i < pkgs.length; i += BATCH) {
         const chunk = pkgs.slice(i, i + BATCH);
-        const url = `${base}/querybatch`;
-        const r = await fetchIdle(f, url, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ queries: chunk.map((p) => ({ package: { ecosystem: p.ecosystem, name: p.name }, version: p.version })) }),
-        }, deps.timeoutMs);
-        if (!r.ok) { await r.body?.cancel().catch(() => {}); throw new Error(`osv ${r.status} for querybatch`); }
-        const body = (await r.json()) as { results?: { vulns?: { id: string }[]; next_page_token?: string }[] };
-        const results = body.results ?? [];
-        if (results.length !== chunk.length) throw new Error(`osv querybatch returned ${results.length} results for ${chunk.length} queries`);
-        const partial = results.findIndex((x) => x.next_page_token);
-        if (partial >= 0) throw new Error(`osv querybatch: more pages of advisories for ${chunk[partial]!.name}@${chunk[partial]!.version} than were read`);
+        const ids = await batchIds(chunk);
         for (let j = 0; j < chunk.length; j++) {
           const pkg = chunk[j]!;
-          for (const { id } of results[j]!.vulns ?? []) {
+          for (const id of ids[j]!) {
             const v = await detail(id);
             const fixed = new Set<string>();
             for (const a of v.affected ?? []) {
