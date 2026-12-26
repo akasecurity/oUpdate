@@ -7,9 +7,9 @@ const PROSE = /\.(md|markdown|rst|adoc|html?|css|svg|map|lock)$|(^|\/)(readme|ch
 const MANIFEST = /(^|\/)[^/]*\.(dist|egg)-info\/(RECORD|SOURCES\.txt|METADATA|PKG-INFO|scm_(file_list|version)\.json)$|^(?:[^/]+\/)?PKG-INFO$/;
 /** A compiled module, imported by its module path. */
 const COMPILED = /\.(so|pyd|pyc)$/i;
-/** A run of characters a file name is made of; anything else ends a name. */
 /** Extensions a loader or a shell fills in, so the file is named without one. */
 const FILLED = /\.(js|cjs|mjs|json|node|py|pyc|so|pyd|exe|cmd|bat)$/i;
+/** A run of characters a file name is made of; anything else ends a name. */
 const NAME = /[\p{L}\p{N}_.@+-]+/gu;
 
 export interface Launched {
@@ -34,7 +34,13 @@ function undotted(word: string): string {
   return word.slice(a, b);
 }
 
-export function launchedUnchanged(old: ReadonlyMap<string, Uint8Array>, now: ReadonlyMap<string, Uint8Array>, readable: (path: string, bytes: Uint8Array) => boolean): Launched[] {
+export function launchedUnchanged(
+  old: ReadonlyMap<string, Uint8Array>,
+  now: ReadonlyMap<string, Uint8Array>,
+  readable: (path: string, bytes: Uint8Array) => boolean,
+  /** Files that code loads: they run, whatever their name or bytes say. */
+  loaded: ReadonlySet<string> = new Set(),
+): Launched[] {
   // Keyed by lower-case name: a file system that folds case runs Setup.SH for setup.sh.
   const names = new Map<string, string[]>();
   const modules = new Map<string, string[]>();
@@ -46,15 +52,19 @@ export function launchedUnchanged(old: ReadonlyMap<string, Uint8Array>, now: Rea
     put(names, name, path);
     const dot = name.lastIndexOf(".");
     if (dot > 0 && FILLED.test(name)) put(names, name.slice(0, dot), path);
+    const folder = path.split("/").at(-2)?.toLowerCase() ?? "";
+    // A folder's index file is run and required by the folder's name.
+    if (/^index\.(js|cjs|mjs|json|node)$/.test(name)) put(names, folder, path);
     // A package's own __init__ is imported by the folder's name.
     const first = name.split(".")[0]!;
-    if (COMPILED.test(name)) put(modules, first === "__init__" ? (path.split("/").at(-2) ?? "").toLowerCase() : first, path);
+    if (COMPILED.test(name)) put(modules, first === "__init__" ? folder : first, path);
   }
   const found = new Map<string, Launched>();
   if (!names.size) return [];
   for (const [by, bytes] of now) {
     const before = old.get(by);
-    if ((PROSE.test(by) && !runs(by, bytes)) || MANIFEST.test(by) || (binary(bytes) && !readable(by, bytes)) || (before && same(before, bytes))) continue;
+    const unread = (PROSE.test(by) && !runs(by, bytes)) || (binary(bytes) && !readable(by, bytes));
+    if (((unread || MANIFEST.test(by)) && !loaded.has(by)) || (before && same(before, bytes))) continue;
     // A name is looked up until it is found once, so many files of one name cost one pass.
     const take = (m: Map<string, string[]>, word: string) => {
       for (const path of m.get(word) ?? []) if (!found.has(path)) found.set(path, { path, by });
