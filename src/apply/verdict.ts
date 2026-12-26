@@ -147,6 +147,6 @@ export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: G
       continue;
     }
     if (!first && held !== undefined) return { verdict: "FLAG", calls, log, reason: held };
-    return { verdict: "FLAG", calls, log, reason: reason(g === "UNGROUNDED" ? " (ungrounded)" : ""), ...(first ? {} : { empty: true }) };
+    return { verdict: "FLAG", calls, log, reason: reason(g === "UNGROUNDED" ? " (ungrounded)" : ""), ...(first ? {} : { empty: true, ...(left !== undefined && opts.left!() <= 0 ? { spent: true } : {}) }) };
   }
 }

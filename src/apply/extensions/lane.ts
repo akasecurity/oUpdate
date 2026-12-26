@@ -32,7 +32,7 @@ export interface LaneEnv {
   /** The real path (symlinks resolved); undefined when it does not exist or cannot be read. */
   realpath: (path: string) => Promise<string | undefined>;
   /** One chunked review of an item's file diff; approved only on APPROVE of every chunk. */
-  review: (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => Promise<{ approved: boolean; reason?: string; noVerdict?: true }>;
+  review: (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => Promise<{ approved: boolean; reason?: string; noVerdict?: true; spent?: true }>;
   notify: (text: string) => Promise<void | boolean>;
   host: string;
   log: string[];
@@ -332,7 +332,9 @@ export function treeDiff(old: Map<string, TreeEntry>, now: Map<string, TreeEntry
 interface VerdictEntry {
   id: string;
   sha256: string;
-  verdict: "APPROVE" | "FLAG";
+  /** SPENT is no verdict: it counts the runs in a row in which the review time budget ran out (see SPENT_RUNS). */
+  verdict: "APPROVE" | "FLAG" | "SPENT";
+  runs?: number;
   reason?: string;
   at: string;
   /** The DIFF_FORMAT the reviewer was shown. */
@@ -341,6 +343,23 @@ interface VerdictEntry {
 const MAX_VERDICTS = 500;
 /** Raised when treeDiff shows the reviewer something else: an APPROVE of another format is not reused. A FLAG still holds. */
 const DIFF_FORMAT = 1;
+/** After this many runs in a row out of review time, a candidate is held for a person and not read again. */
+const SPENT_RUNS = 3;
+const SPENT_HELD = `review FLAG: review time budget spent ${SPENT_RUNS} runs in a row: held for a person`;
+
+const verdictKey = (id: string, sha256: string) => `${id}\n${sha256}`;
+/** A FLAG outranks an APPROVE, and both outrank a count of spent runs or nothing. */
+const rank = (e: VerdictEntry | undefined) => (e?.verdict === "FLAG" ? 2 : e?.verdict === "APPROVE" ? 1 : 0);
+
+/**
+ * What to write: the store as it is on disk now, with this run's entry (or its removal) for each id and hash it changed. A verdict another
+ * run stored for one of those outranking this run's stays: a count never replaces a FLAG or an APPROVE, and nothing replaces a FLAG but a FLAG.
+ */
+function mergedVerdicts(theirs: VerdictEntry[], mine: VerdictEntry[], changed: Set<string>): VerdictEntry[] {
+  const of = (list: VerdictEntry[], key: string) => list.find((e) => verdictKey(e.id, e.sha256) === key);
+  const take = new Set([...changed].filter((key) => rank(of(theirs, key)) <= rank(of(mine, key))));
+  return [...theirs.filter((e) => !take.has(verdictKey(e.id, e.sha256))), ...mine.filter((e) => take.has(verdictKey(e.id, e.sha256)))];
+}
 
 /** The entries of a verdict store (one that does not hold a list is undefined); a missing store is empty. */
 function readVerdicts(text: string | undefined): VerdictEntry[] | undefined {
@@ -350,7 +369,7 @@ function readVerdicts(text: string | undefined): VerdictEntry[] | undefined {
     if (!Array.isArray(j?.entries)) return undefined;
     // A reason that is not a string is dropped, the entry kept: a FLAG still holds its candidate.
     return j.entries
-      .filter((e: any) => e && typeof e.id === "string" && typeof e.sha256 === "string" && (e.verdict === "FLAG" || (e.verdict === "APPROVE" && e.format === DIFF_FORMAT)) && typeof e.at === "string")
+      .filter((e: any) => e && typeof e.id === "string" && typeof e.sha256 === "string" && (e.verdict === "FLAG" || (e.verdict === "APPROVE" && e.format === DIFF_FORMAT) || (e.verdict === "SPENT" && e.format === DIFF_FORMAT && Number.isInteger(e.runs) && e.runs > 0)) && typeof e.at === "string")
       .slice(-MAX_VERDICTS)
       .map((e: any) => (e.reason === undefined || typeof e.reason === "string" ? e : (({ reason: _r, ...rest }) => rest)(e)));
   } catch {
@@ -415,7 +434,10 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
   const readList = readVerdicts(storeText);
   if (!readList) return refuse("is not a verdict list; fix it or remove it by hand");
   const verdicts: VerdictEntry[] = readList;
-  let verdictsDirty = false;
+  // The ids and hashes this run changed: only these are written over what is on disk by then (see mergedVerdicts).
+  const changed = new Set<string>();
+  // Out of review time in this run: a second root with the same candidate is not read, or counted, again.
+  const spentNow = new Map<string, string>();
 
   env.log.push("", `--- ${adapter.title} ---`);
   const dirs = await expandRoots();
@@ -431,9 +453,12 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
     await root(dir, label, parts, fail);
     res.rows.push(`${label}: ${parts.join("; ")}`);
   }
-  if (verdictsDirty) {
+  if (changed.size) {
     try {
-      await env.writeText(verdictsFile, JSON.stringify({ entries: verdicts.slice(-MAX_VERDICTS) }, null, 2) + "\n");
+      // Read again: another run may have written while this one's reviews were out.
+      const theirs = readVerdicts(await env.readState!(verdictsFile));
+      if (!theirs) throw new Error("it is no longer a verdict list");
+      await env.writeText(verdictsFile, JSON.stringify({ entries: mergedVerdicts(theirs, verdicts, changed).slice(-MAX_VERDICTS) }, null, 2) + "\n");
     } catch (e) {
       log(`WARNING: could not write ${verdictsFile} (${partText(e instanceof Error ? e.message : String(e))})`);
     }
@@ -658,8 +683,8 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
             // The same candidate is held on the next run, not installed (and its scripts run) again; a new registry version is a new candidate.
             const at = verdicts.findIndex((v) => v.id === p.id && v.sha256 === reviewed);
             if (at >= 0) verdicts.splice(at, 1);
+            changed.add(verdictKey(p.id, reviewed));
             verdicts.push({ id: p.id, sha256: reviewed, verdict: "FLAG", reason: "last update did not match the review", at: new Date().toISOString(), format: DIFF_FORMAT });
-            verdictsDirty = true;
           }
           try {
             await env.notify(`⚠️ <b>${env.host} ${adapter.noun} ${p.id} (${label})</b>\n${upgrade}: ${why}, ${back}`);
@@ -754,21 +779,43 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
     if (unread) return { approved: false, reason: and(unread.say), detail: and(unread.detail) };
     if (other) return { approved: false, reason: other };
     const stored = verdicts.find((v) => v.id === p.id && v.sha256 === hash);
-    if (stored) {
+    if (stored && stored.verdict !== "SPENT") {
       log(`${label}: ${p.id} ${verText(to)}: ${stored.verdict} stored ${stored.at.slice(0, 10)} for sha256 ${hash}`);
       return stored.verdict === "APPROVE" ? { approved: true } : { approved: false, reason: stored.reason ?? "review FLAG" };
     }
+    if (stored && stored.runs! >= SPENT_RUNS) {
+      log(`${label}: ${p.id} ${verText(to)}: out of review time ${stored.runs} runs in a row, stored ${stored.at.slice(0, 10)} for sha256 ${hash}`);
+      // Held for as long as it is the candidate: marked changed, so the write puts it at the end and newer entries do not push it out.
+      changed.add(verdictKey(p.id, hash));
+      return { approved: false, reason: SPENT_HELD };
+    }
+    const key = verdictKey(p.id, hash);
+    const again = spentNow.get(key);
+    if (again) return { approved: false, reason: again };
     const diff = treeDiff(old, now, adapter.word);
     if (!diff) {
       log(`${label}: ${p.id} ${verText(to)}: no file changes`);
       return { approved: true };
     }
     const r = await env.review({ id: p.id, upgrade, ...adapter.reviewText(p.id, label, upgrade), diff });
-    const reason = r.approved ? undefined : `review FLAG: ${partText(r.reason ?? "no verdict")}`;
+    let reason = r.approved ? undefined : `review FLAG: ${partText(r.reason ?? "no verdict")}`;
+    // Any other end of a review starts the count again.
+    if (stored) {
+      verdicts.splice(verdicts.indexOf(stored), 1);
+      changed.add(key);
+    }
+    if (r.spent) {
+      const runs = (stored?.runs ?? 0) + 1;
+      verdicts.push({ id: p.id, sha256: hash, verdict: "SPENT", runs, at: new Date().toISOString(), format: DIFF_FORMAT });
+      changed.add(key);
+      if (runs >= SPENT_RUNS) reason = SPENT_HELD;
+      spentNow.set(key, reason!);
+      return { approved: false, reason };
+    }
     // No verdict (see ChunkedReviewResult.noVerdict) is not stored, so the next run asks again. The reason's words decide nothing: they are the reviewer's own.
     if (r.approved || !r.noVerdict) {
       verdicts.push({ id: p.id, sha256: hash, verdict: r.approved ? "APPROVE" : "FLAG", ...(reason ? { reason } : {}), at: new Date().toISOString(), format: DIFF_FORMAT });
-      verdictsDirty = true;
+      changed.add(key);
     }
     return { approved: r.approved, ...(reason ? { reason } : {}) };
   }

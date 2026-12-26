@@ -32,7 +32,7 @@ const installed = (ps: P[]) =>
   JSON.stringify({ version: 2, plugins: Object.fromEntries(ps.map((p) => [p.id, [{ scope: p.scope ?? "user", version: p.version, installPath: p.installPath ?? `${PROF}/plugins/cache/${p.id.split("@")[1]}/${p.id.split("@")[0]}/${p.version}`, ...(p.commit ? { gitCommitSha: p.commit } : {}) }]])) });
 
 /** A profile: two marketplaces, own-mkt (a directory source) and third-mkt (github, owner example-other). */
-function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Record<string, string>; trees?: Record<string, Map<string, TreeEntry>>; rc?: Record<string, number>; out?: Record<string, string>; ownOwners?: string[]; dryRun?: boolean; judge?: (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => Promise<{ approved: boolean; reason?: string; noVerdict?: true }>; review?: boolean; verdict?: { approved: boolean; reason?: string; noVerdict?: true }; afterUpdate?: (id: string) => P | undefined; landed?: Map<string, TreeEntry>; updateRc?: number; readTree?: PluginEnv["readTree"]; ownDirs?: string[]; real?: Record<string, string>; clobberOld?: Map<string, TreeEntry>; deny?: string[]; dirs?: Record<string, string[] | undefined>; envExtra?: Partial<PluginEnv>; stopping?: boolean; failWrite?: string; plists?: Record<string, Record<string, unknown> | undefined> }) {
+function world(o: { profiles?: string[]; plugins: P[]; entries: Record<string, unknown[]>; files?: Record<string, string>; trees?: Record<string, Map<string, TreeEntry>>; rc?: Record<string, number>; out?: Record<string, string>; ownOwners?: string[]; dryRun?: boolean; judge?: (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => Promise<{ approved: boolean; reason?: string; noVerdict?: true }>; review?: boolean; verdict?: { approved: boolean; reason?: string; noVerdict?: true }; afterUpdate?: (id: string) => P | undefined; landed?: Map<string, TreeEntry>; updateRc?: number; readTree?: PluginEnv["readTree"]; ownDirs?: string[]; real?: Record<string, string>; clobberOld?: Map<string, TreeEntry>; deny?: string[]; dirs?: Record<string, string[] | undefined>; envExtra?: Partial<PluginEnv>; stopping?: boolean; failWrite?: string; plists?: Record<string, Record<string, unknown> | undefined> }) {
   const files = new Map<string, string>(Object.entries({
     [`${PROF}/plugins/installed_plugins.json`]: installed(o.plugins),
     [`${PROF}/plugins/known_marketplaces.json`]: JSON.stringify({
@@ -92,7 +92,7 @@ function world(o: { plugins: P[]; entries: Record<string, unknown[]>; files?: Re
     ...o.envExtra,
   };
   if (o.stopping) env.stopping = () => true;
-  const cfg: ClaudePluginsConfig = { profiles: ["~/.claude-example"], ownOwners: o.ownOwners ?? [], ownDirs: o.ownDirs ?? ["/srv.test/own"], review: o.review ?? true };
+  const cfg: ClaudePluginsConfig = { profiles: o.profiles ?? ["~/.claude-example"], ownOwners: o.ownOwners ?? [], ownDirs: o.ownDirs ?? ["/srv.test/own"], review: o.review ?? true };
   return { cfg, env, calls, envs, reviews, notices, files, log, sides, go: () => claudePluginsLane(cfg, env) };
 }
 const MANAGED = "/managed.test/managed-settings.json";
@@ -252,6 +252,159 @@ describe("apply", () => {
       landed: NEW,
       ...extra,
     });
+
+  describe("a review that runs out of its time budget three runs in a row (OUP-794)", () => {
+    const spent = { approved: false, reason: "review time budget (900000 ms) spent: manual review", noVerdict: true as const, spent: true as const };
+    const down = { approved: false, reason: "[no review output: reviewer unavailable]", noVerdict: true as const };
+    const HELD = "held (review FLAG: review time budget spent 3 runs in a row: held for a person)";
+    const script = (...answers: object[]) => {
+      let n = 0;
+      return thirdWorld({ judge: async () => (answers[n++] ?? spent) as never });
+    };
+    const stored = (w: ReturnType<typeof thirdWorld>) => JSON.parse(w.files.get(verdictsPath(STATE))!).entries;
+    const entry = (runs: unknown, extra: object = {}) => ({ id: "t@third-mkt", sha256: treeHash(NEW), verdict: "SPENT", runs, at: "2026-12-09T00:00:00Z", format: 1, ...extra });
+    const preload = (...entries: object[]) => ({ files: { [verdictsPath(STATE)]: JSON.stringify({ entries }) } });
+
+    test("the first two runs count it and read it again, the third holds it, and no later run reads it", async () => {
+      const w = script();
+      for (const runs of [1, 2]) {
+        const r = await w.go();
+        expect(r.rows[0]).toContain("held (review FLAG: review time budget [900000 ms] spent: manual review)");
+        expect(stored(w)).toEqual([expect.objectContaining({ id: "t@third-mkt", sha256: treeHash(NEW), verdict: "SPENT", runs })]);
+      }
+      expect((await w.go()).rows[0]).toContain(HELD);
+      expect(stored(w)).toEqual([expect.objectContaining({ verdict: "SPENT", runs: 3 })]);
+      const fourth = await w.go();
+      expect(fourth.rows[0]).toContain(HELD);
+      expect(fourth.updated).toEqual([]);
+      expect(w.reviews.length).toBe(3);
+    });
+
+    test("a run that ends any other way starts the count again", async () => {
+      const w = script(spent, spent, down, spent, spent);
+      for (let i = 0; i < 5; i++) await w.go();
+      expect(w.reviews.length).toBe(5);
+      expect(stored(w)).toEqual([expect.objectContaining({ verdict: "SPENT", runs: 2 })]);
+    });
+
+    for (const [name, answer, verdict] of [["an APPROVE", { approved: true }, "APPROVE"], ["a FLAG", { approved: false, reason: "quoted line" }, "FLAG"]] as const) {
+      test(`${name} replaces the count`, async () => {
+        const w = thirdWorld({ judge: async () => answer as never, ...preload(entry(2)) });
+        await w.go();
+        expect(stored(w)).toEqual([expect.objectContaining({ verdict })]);
+      });
+    }
+
+    test("two profiles with the same candidate are one read and one count in a run", async () => {
+      const second = "/home.test/.claude-second";
+      const at = cache("t@third-mkt", "1.0.0");
+      const w = thirdWorld({
+        profiles: ["~/.claude-example", "~/.claude-second"],
+        judge: async () => spent as never,
+        files: {
+          [`${second}/plugins/installed_plugins.json`]: installed([{ id: "t@third-mkt", version: "1.0.0", installPath: at }]),
+          [`${second}/plugins/known_marketplaces.json`]: known(),
+        },
+      });
+      const r = await w.go();
+      expect(r.held.length).toBe(2);
+      expect(w.reviews.length).toBe(1);
+      expect(stored(w)).toEqual([expect.objectContaining({ runs: 1 })]);
+    });
+
+    // Another run of the lane writes the store while this run's review is out.
+    const meanwhile = (other: string, answer: object, before: object[] = []) => {
+      const w: ReturnType<typeof thirdWorld> = thirdWorld({ judge: async () => (w.files.set(verdictsPath(STATE), other), answer as never), ...preload(...before) });
+      return w;
+    };
+    const verdict = (v: "FLAG" | "APPROVE") => entry(undefined, { verdict: v, ...(v === "FLAG" ? { reason: "review FLAG: quoted line" } : {}) });
+
+    for (const [name, theirs, answer] of [
+      ["a spent count never replaces a FLAG", verdict("FLAG"), spent],
+      ["a spent count never replaces an APPROVE", verdict("APPROVE"), spent],
+      ["a review that got no verdict does not remove a FLAG", verdict("FLAG"), down],
+      ["an APPROVE never replaces a FLAG", verdict("FLAG"), { approved: true }],
+    ] as const) {
+      test(`${name} another run stored meanwhile`, async () => {
+        const w = meanwhile(JSON.stringify({ entries: [theirs] }), answer, [entry(2)]);
+        await w.go();
+        expect(stored(w)).toEqual([JSON.parse(JSON.stringify(theirs))]);
+      });
+    }
+
+    test("what another run stored for another candidate meanwhile is kept", async () => {
+      const theirs = entry(undefined, { verdict: "FLAG", sha256: "c".repeat(64) });
+      const w = meanwhile(JSON.stringify({ entries: [theirs] }), spent);
+      await w.go();
+      expect(stored(w)).toEqual([JSON.parse(JSON.stringify(theirs)), expect.objectContaining({ sha256: treeHash(NEW), runs: 1 })]);
+    });
+
+    test("a store that stopped being a verdict list meanwhile is not written over, and the run says so", async () => {
+      const w = meanwhile("not json", spent);
+      await w.go();
+      expect(w.files.get(verdictsPath(STATE))).toBe("not json");
+      expect(w.log.join("\n")).toContain("WARNING: could not write");
+    });
+
+    test("a held candidate is not dropped by newer entries while it stands", async () => {
+      const newer = Array.from({ length: 499 }, (_, i) => entry(undefined, { id: `p${i}@third-mkt`, verdict: "APPROVE" }));
+      const w = thirdWorld({ ...preload(entry(3), ...newer) });
+      await w.go();
+      expect(stored(w).at(-1)).toMatchObject({ id: "t@third-mkt", runs: 3 });
+    });
+
+    test("a count below one is not one", async () => {
+      const w = thirdWorld({ judge: async () => spent as never, ...preload(entry(-5)) });
+      await w.go();
+      expect(stored(w)).toEqual([expect.objectContaining({ runs: 1 })]);
+    });
+
+    test("a count is one plugin's: the same tree under another name is read", async () => {
+      const w = thirdWorld({ judge: async () => spent as never, ...preload(entry(3, { id: "u@third-mkt" })) });
+      await w.go();
+      expect(w.reviews.length).toBe(1);
+    });
+
+    test("two profiles with different candidates of one plugin are each read and counted", async () => {
+      const second = "/home.test/.claude-second";
+      const mk = `${second}/plugins/marketplaces/third-mkt`;
+      const w = thirdWorld({
+        profiles: ["~/.claude-example", "~/.claude-second"],
+        judge: async () => spent as never,
+        trees: { [`${MK}/third-mkt/t`]: NEW, [`${mk}/t`]: new Map([...NEW, ["more.md", file("more")]]), [cache("t@third-mkt", "1.0.0")]: OLD },
+        files: {
+          [`${second}/plugins/installed_plugins.json`]: installed([{ id: "t@third-mkt", version: "1.0.0", installPath: cache("t@third-mkt", "1.0.0") }]),
+          [`${second}/plugins/known_marketplaces.json`]: JSON.stringify({ "third-mkt": { source: { source: "github", repo: "example-other/plugins" }, installLocation: mk } }),
+          [`${mk}/.claude-plugin/marketplace.json`]: JSON.stringify({ name: "third-mkt", plugins: [{ name: "t", source: "./t", version: "1.1.0" }] }),
+        },
+      });
+      await w.go();
+      expect(w.reviews.length).toBe(2);
+      expect(stored(w).map((e: { runs: number }) => e.runs)).toEqual([1, 1]);
+    });
+
+    test("another candidate of the same plugin starts at one", async () => {
+      const w = thirdWorld({ judge: async () => spent as never, ...preload(entry(2, { sha256: "c".repeat(64) })) });
+      await w.go();
+      expect(stored(w)).toContainEqual(expect.objectContaining({ sha256: treeHash(NEW), runs: 1 }));
+    });
+
+    test("a waiver for the held candidate releases it with no review", async () => {
+      const waiver = { eco: "claude-plugin", name: "t@third-mkt", version: "1.1.0", sha256: treeHash(NEW), reason: "read it", who: "someone", at: "2026-12-09T00:00:00Z" };
+      const w = thirdWorld({ files: { [verdictsPath(STATE)]: JSON.stringify({ entries: [entry(3)] }), [`${STATE}/waivers.json`]: JSON.stringify([waiver]) } });
+      expect((await w.go()).updated.length).toBe(1);
+      expect(w.reviews).toEqual([]);
+    });
+
+    for (const [name, e] of [["a count that is no number", entry("3")], ["a count of zero", entry(0)], ["a count made for another diff format", entry(3, { format: 0 })]] as const) {
+      test(`${name} is not one`, async () => {
+        const w = thirdWorld({ judge: async () => spent as never, ...preload(e) });
+        await w.go();
+        expect(w.reviews.length).toBe(1);
+        expect(stored(w)).toEqual([expect.objectContaining({ runs: 1 })]);
+      });
+    }
+  });
 
   describe("files that cannot be read as text (OUP-780)", () => {
     const bytes = new Uint8Array([0xff, 0x00]);
