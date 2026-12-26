@@ -81,6 +81,7 @@
   "test/map-parity-order.test.ts",
   "test/map-tail.test.ts",
   "test/npm-exec-cwd-and-dashes.test.ts",
+  "test/oci-fs-unpack.test.ts",
   "test/oci-fs.test.ts",
   "test/oss-scan.test.ts",
   "test/oup027-bypass11.test.ts",

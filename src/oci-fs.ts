@@ -3,6 +3,10 @@
 // honoring `.wh.<name>` and `.wh..wh..opq`; one file's bytes come out of its layer on demand (`bsdtar -xOf`). Every
 // limit is checked before the work it bounds and throws a LayerError, which the review turns into a hold.
 
+import { createReadStream, createWriteStream, rmSync } from "node:fs";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { createGunzip, createZstdDecompress } from "node:zlib";
 import { bsdtarEnv, isUnsafeMember, LOCALE_FAILED } from "./artifact.ts";
 import type { LayerInfo } from "./adapters/oci/registry.ts";
 
@@ -15,11 +19,13 @@ export interface Limits {
   maxContent: number;
   /** Largest file shown to a reviewer; a bigger one is only named. */
   maxShown: number;
+  /** Bytes of layers kept unpacked on disk, across every layer; a layer past it is read compressed. */
+  maxUnpacked?: number;
   /** Milliseconds one bsdtar call (a listing or one file's read) may run before it is stopped. */
   timeoutMs?: number;
 }
 
-export const LIMITS: Limits = { maxCompressed: 2_000_000_000, maxEntries: 500_000, maxContent: 300_000_000, maxShown: 1_000_000, timeoutMs: 300_000 };
+export const LIMITS: Limits = { maxCompressed: 2_000_000_000, maxEntries: 500_000, maxContent: 300_000_000, maxShown: 1_000_000, timeoutMs: 300_000, maxUnpacked: 4_000_000_000 };
 
 /** Stops `p` after `ms`; `timedOut()` says whether it was this that stopped it. */
 function deadline(p: { kill(): void }, ms: number): { timedOut: () => boolean; clear: () => void } {
@@ -166,8 +172,8 @@ const globSafe = (member: string): string => member.replace(/[\\*?[\]]/g, "\\$&"
  * `bsdtar -tv` output read as it arrives: the entry cap (counted in lines) and a per-entry byte bound are enforced while
  * reading, and bsdtar is stopped the moment either passes, so a hostile layer cannot make the listing grow without limit.
  */
-async function streamListing(digest: string, file: string, maxEntries: number, timeoutMs: number): Promise<string> {
-  const p = Bun.spawn(["bsdtar", "-tv", "--numeric-owner", "-f", file], { stdout: "pipe", stderr: "pipe", env: bsdtarEnv() });
+async function streamListing(digest: string, file: string, maxEntries: number, timeoutMs: number, verbose = "-tv"): Promise<string> {
+  const p = Bun.spawn(["bsdtar", verbose, "--numeric-owner", "-f", file], { stdout: "pipe", stderr: "pipe", env: bsdtarEnv() });
   const timer = deadline(p, timeoutMs);
   const errText = new Response(p.stderr).text();
   const dec = new TextDecoder();
@@ -200,12 +206,17 @@ async function streamListing(digest: string, file: string, maxEntries: number, t
   return text + dec.decode();
 }
 
+const TAR_FORMAT = /^Archive Format: (?:POSIX ustar|POSIX pax|GNU tar|tar \()[^,]*/;
+
 /** Layer blobs kept in one private directory, each listed once and fetched only when something asks for it. */
 export class LayerStore {
   private listings = new Map<string, Promise<LayerListing>>();
   private contents = new Map<string, Promise<Uint8Array>>();
   entries = 0;
   contentRead = 0;
+  private unpacked = 0;
+  /** How each compression is undone for the unpacked copy. */
+  decoders = { gzip: createGunzip as () => Transform, zstd: createZstdDecompress as () => Transform };
   /** Digests fetched, in order. */
   readonly fetched: string[] = [];
 
@@ -235,9 +246,44 @@ export class LayerStore {
     const room = this.limits.maxEntries - this.entries;
     const listed = await streamListing(layer.digest, file, room, this.limits.timeoutMs ?? LIMITS.timeoutMs!);
     const listing = parseListing(layer.digest, file, listed, room);
+    listing.file = await this.unpack(layer, file, listed, room);
     this.entries += listing.entries.size + listing.whiteouts.size + listing.opaque.size;
     if (this.entries > this.limits.maxEntries) throw new LayerError(layer.digest, `layers list over the ${this.limits.maxEntries} entry cap`);
     return listing;
+  }
+
+  /**
+   * The file later reads come from. A compressed layer is decompressed once, because every read would otherwise decompress it from the start. The
+   * copy is used only when bsdtar lists exactly what it listed for the layer itself and reads both as tar (a ZIP, say, reads differently from a
+   * file than from a stream); in any other case (the size limit, a decoder error, another listing or format) the layer is read as it is, as before.
+   */
+  private async unpack(layer: LayerInfo, file: string, listed: string, room: number): Promise<string> {
+    const decoder = /[+.]gzip$/.test(layer.mediaType) ? this.decoders.gzip : /[+.]zstd$/.test(layer.mediaType) ? this.decoders.zstd : undefined;
+    if (!decoder) return file;
+    const plain = `${file}.tar`;
+    const max = this.limits.maxUnpacked ?? LIMITS.maxUnpacked!;
+    const ms = this.limits.timeoutMs ?? LIMITS.timeoutMs!;
+    const count = new Transform({
+      transform: (chunk: Buffer, _enc, done) => {
+        this.unpacked += chunk.length;
+        done(this.unpacked > max ? new Error("over the unpacked limit") : null, chunk);
+      },
+    });
+    const before = this.unpacked;
+    try {
+      await pipeline(createReadStream(file), decoder(), count, createWriteStream(plain), { signal: AbortSignal.timeout(ms) });
+      if ((await streamListing(layer.digest, plain, room, ms)) === listed) {
+        // `-tvv` ends with the format bsdtar read; one line more than the entries.
+        const format = async (f: string) => TAR_FORMAT.exec((await streamListing(layer.digest, f, room + 1, ms, "-tvv")).trimEnd().split("\n").pop()!)?.[0];
+        const read = await format(plain);
+        if (read !== undefined && read === (await format(file))) return plain;
+      }
+    } catch {
+      // Read as it is: whatever is wrong with the layer shows there.
+    }
+    this.unpacked = before;
+    rmSync(plain, { force: true });
+    return file;
   }
 
   /** The bytes of a regular file, counted against the content budget and cached. */
