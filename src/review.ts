@@ -14,6 +14,7 @@ import type { Registry } from "./adapters/ecosystem/types.ts";
 import type { Advisory, AdvisoryFeed } from "./adapters/advisory/osv.ts";
 import { newFindings, type Finding } from "./adapters/scanner/types.ts";
 import { diffSeq, lexMode, lineEndingsOnly, renderLineDiff, renderShifted, type Op } from "./linediff.ts";
+import { launchedUnchanged } from "./launched.ts";
 
 export type LayerName = "cooldown" | "advisory" | "prepass" | "scan" | "reviewer" | "gate";
 export const LAYERS: LayerName[] = ["cooldown", "advisory", "prepass", "scan", "reviewer", "gate"];
@@ -2919,7 +2920,10 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
       const whole = (p: string) => fresh.has(p) || gained.has(p) || linked.has(p);
       // Shown in the diff as code, so an APPROVE covers them. A binary shown only as a hash is not covered: it holds unless waived.
       const loaded = loadedByCode(artifacts.old, artifacts.new);
-      const binaries = reviewable.filter((p) => !loaded.has(p) && hashedBinary(p, whole(p) ? undefined : artifacts!.old.get(p), artifacts!.new.get(p)));
+      // An unchanged file with binary bytes is in no diff part. One that new code names is held like a changed one.
+      const named = new Map(launchedUnchanged(artifacts.old, artifacts.new, shownAsText).filter((h) => !loaded.has(h.path) && !isLink(artifacts!.new.get(h.path)!)).map((h) => [h.path, h.by]));
+      const binaries = [...new Set([...reviewable.filter((p) => !loaded.has(p) && hashedBinary(p, whole(p) ? undefined : artifacts!.old.get(p), artifacts!.new.get(p))), ...named.keys()])];
+      const told = (p: string) => (named.has(p) ? `${p} (named in ${named.get(p)})` : p);
       const waivedBinaries = binaries.flatMap((path) => {
         const bytes = artifacts!.new.get(path);
         const w = bytes && findWaiver(input.waivers, { eco: input.eco, name: input.name, version: input.to, sha256: sha256Hex(bytes) });
@@ -3072,7 +3076,7 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
           layers.push({ layer: "reviewer", verdict: "pass", detail: `${input.reviewer.name} APPROVE on ${chunks.length} part(s)${note}; binary file(s) waived: ${waivedBinaries.map((b) => `${b.path} sha256 ${b.w.sha256} by ${b.w.who} at ${b.w.at}: ${b.w.reason}`).join("; ")}` });
         else if (binaries.length && !flagged.length)
           // The model saw these only as a hash, so its APPROVE does not cover them.
-          layers.push({ layer: "reviewer", verdict: "stop", detail: `not model-reviewable: binary file(s) ${binaries.join(", ")}; ${binaries.map((b) => { const bytes = artifacts!.new.get(b); return `${b} sha256 ${bytes ? sha256Hex(bytes) : "-"}`; }).join(", ")} for ${input.eco} ${input.name}@${input.to}; ${input.reviewer.name} APPROVE on ${chunks.length} part(s)${note}${cutNote}; needs a human` });
+          layers.push({ layer: "reviewer", verdict: "stop", detail: `not model-reviewable: binary file(s) ${binaries.map(told).join(", ")}; ${binaries.map((b) => { const bytes = artifacts!.new.get(b); return `${b} sha256 ${bytes ? sha256Hex(bytes) : "-"}`; }).join(", ")} for ${input.eco} ${input.name}@${input.to}; ${input.reviewer.name} APPROVE on ${chunks.length} part(s)${note}${cutNote}; needs a human` });
         else if (cutDefs.size && !flagged.length)
           // A definition the diff names but cannot show whole (too long, past the caps) can hold the payload: the APPROVE does not cover it.
           layers.push({ layer: "reviewer", verdict: "stop", detail: `not model-reviewable: definition too large to show in ${[...cutDefs].join(", ")}; ${input.reviewer.name} APPROVE on ${chunks.length} part(s)${note}; needs a human` });

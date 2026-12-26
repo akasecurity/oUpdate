@@ -244,6 +244,7 @@
   "test/targets/pins-review.test.ts",
   "test/vendor-claude-code.test.ts",
   "test/advisory-page-token.test.ts",
+  "test/review-named-files.test.ts",
   "test/waiver.test.ts",
   "test/install-closure-blank-lines-cost.test.ts",
   "test/install-closure-run-unread.test.ts"
