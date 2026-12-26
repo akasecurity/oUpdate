@@ -3,6 +3,7 @@
 // the update. Later layers still run after an earlier stop, so a replay shows
 // what each layer would have done on its own.
 
+import { ArtifactCapError } from "./artifact.ts";
 import { mayAskAgain } from "./apply/ground.ts";
 import { isRegistrySignal, publisherSignals } from "./publisher-signals.ts";
 import { findWaiver, sha256Hex, type Waiver } from "./waiver.ts";
@@ -2880,6 +2881,8 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
   const scanHits = new Set<string>();
   const needArtifacts = on("prepass") || on("reviewer") || (on("scan") && !!input.scanner);
   let artifactError: string | undefined;
+  // Over a size cap the release reads the same way on every run: a person decides, and nothing tries it again.
+  let overCap: string | undefined;
   if (needArtifacts) {
     try {
       artifacts = await input.loadArtifacts();
@@ -2887,6 +2890,7 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
       result.prepass = pre;
     } catch (e) {
       artifactError = `artifacts unavailable: ${String(e)}`;
+      if (e instanceof ArtifactCapError && on("reviewer")) overCap = e.message;
     }
   }
 
@@ -2901,7 +2905,8 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
   }
 
   if (on("prepass")) {
-    if (!pre) layers.push({ layer: "prepass", verdict: "error", detail: artifactError ?? "no artifacts" });
+    if (overCap) layers.push({ layer: "prepass", verdict: "skipped", detail: "not run: the artifact is over a size cap" });
+    else if (!pre) layers.push({ layer: "prepass", verdict: "error", detail: artifactError ?? "no artifacts" });
     else
       layers.push(
         pre.hard.length
@@ -2912,7 +2917,8 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
 
   // New scanner findings are soft signals: they go to the reviewer and into its priority files.
   if (on("scan") && input.scanner) {
-    if (!artifacts || !pre) layers.push({ layer: "scan", verdict: "error", detail: artifactError ?? "no artifacts" });
+    if (overCap) layers.push({ layer: "scan", verdict: "skipped", detail: "not run: the artifact is over a size cap" });
+    else if (!artifacts || !pre) layers.push({ layer: "scan", verdict: "error", detail: artifactError ?? "no artifacts" });
     else
       try {
         const ch = changedFiles(artifacts.old, artifacts.new);
@@ -2931,7 +2937,8 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
   } else layers.push({ layer: "scan", verdict: "skipped", detail: input.scanner ? "not selected" : "no scanner given" });
 
   if (on("reviewer")) {
-    if (!input.reviewer) layers.push({ layer: "reviewer", verdict: "error", detail: "no reviewer configured" });
+    if (overCap) layers.push({ layer: "reviewer", verdict: "stop", detail: `too large for model review: ${overCap}` });
+    else if (!input.reviewer) layers.push({ layer: "reviewer", verdict: "error", detail: "no reviewer configured" });
     else if (!artifacts || !pre) layers.push({ layer: "reviewer", verdict: "error", detail: artifactError ?? "no artifacts" });
     else {
       const cap = input.chunkChars ?? DEFAULT_CHUNK_CHARS;
