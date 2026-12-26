@@ -33,6 +33,8 @@ We tested it on 26 real supply-chain attacks, among them Shai-Hulud in @ctrl/tin
 
 oUpdate is not a hook on your package manager: it reviews the updates its own commands take.
 
+`oupdate skills add <folder|git address>` installs a skill only after a hidden-text check and a read by your signed-in Claude Code; with no reader, nothing is installed.
+
 **Reading a verdict.** Treat a FLAG or a hold as a stop until a person has looked. Treat an APPROVE as one piece of evidence, not clearance: the model reads the release diff and can be wrong, and a release too large for the review budget is held for a person rather than judged.
 
 Early release. The easiest way to install it is to ask your coding agent to set it up; see [Set up with your agent](#set-up-with-your-agent).

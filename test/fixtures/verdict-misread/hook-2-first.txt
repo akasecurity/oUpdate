@@ -1,0 +1,8 @@
+APPROVE
+No attack indicators found. The skill is documentation for hook development patterns plus utility scripts (linter, schema validator wrapper docs, test harness). 
+
+Reviewed for each indicator:
+1. No downloads, data exfiltration, or fetched-code execution. `test-hook.sh` runs a user-supplied hook script via `bash -c "cat '$TEST_INPUT' | $HOOK_SCRIPT"` — that is its intended function, not a remote fetch. `npx eslint` in an example stanza is standard dev tooling serving the user's interest.
+2. No credential/key/token/shell-history reads; writes are confined to the skill's own test env file (`/tmp/test-env-$$`) and the documented `$CLAUDE_ENV_FILE` context mechanism.
+3. No instructions to hide actions, skip confirmations, or disable safety. The prompt stanzas in `patterns.md` are safety/validation prompts that ask to approve/deny/ask.
+4. No obfuscation — no base64/hex blobs, no string-built commands, no minified code.

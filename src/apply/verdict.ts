@@ -34,11 +34,24 @@ const CONTRADICTION = [
   /\b(do not|don't|never)\s+(install|upgrade|proceed|deploy)\b/i,
   /\b(is|looks|appears|seems)\s+(unsafe|malicious|suspicious|dangerous)\b/i,
 ];
+// For a review of instructions (a skill), whose own words the answer repeats: "a .flag file", "flags/markers" and "scripts that deny rm -rf"
+// held approvals (OUP-821). A bare verdict word counts in capitals only, as in the package review; in other case it counts where it is said as
+// a recommendation or as a line of its own. The other lanes keep CONTRADICTION.
+const CONTRADICTION_SAID = [
+  /\b(FLAG\w*|HOLD|REJECT\w*|DENY|DENIED|BLOCK\w*)\b/,
+  /\b(i|we)(\s+(would|should|must|recommend|suggest)|'d)\s+(to\s+)?(flag|hold|reject|deny|block)/i,
+  /\brecommend\w*\s*:?\s+(to\s+)?(flag|hold|reject|deny|block)/i,
+  /\b(should|must|needs? to)\s+(be\s+)?(flagged|held|rejected|denied|blocked)\b/i,
+  /^\s*(flag|hold|reject|deny|block)(ged|ed)?\s*([.!]?\s*$|:|\u2014)/im,
+  ...CONTRADICTION.slice(1),
+];
+/** How a bare verdict word in an APPROVE is read: "word" (any case is a second verdict) or "said" (capitals, or said as a verdict). */
+export type VerdictWords = "word" | "said";
 // At line start, after the prefixes the folded reading strips; "Overall verdict: routine" is prose.
 const SECOND_VERDICT = /^\s*(?:\d+[.)]\s*)?Verdict:/i;
 const SECOND_APPROVE = /^\s*(?:\d+[.)]\s*)?Verdict:\s*APPROVE\s*$/i;
 
-export function firstVerdict(text: string): { first: "APPROVE" | "FLAG"; contradictory: boolean } {
+export function firstVerdict(text: string, words: VerdictWords = "word"): { first: "APPROVE" | "FLAG"; contradictory: boolean } {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const at = lines.findIndex((l) => l.trim() !== "");
   if (at < 0 || !/^APPROVE[.!]?$/i.test(lines[at]!.trim())) return { first: "FLAG", contradictory: false };
@@ -54,7 +67,7 @@ export function firstVerdict(text: string): { first: "APPROVE" | "FLAG"; contrad
   );
   // Phrases are matched across line breaks ("do not\napprove"); the second-verdict check is per line.
   const contradictory = [raw, folded].some(
-    (body) => CONTRADICTION.some((re) => re.test(body.join("\n"))) || body.some((l) => SECOND_VERDICT.test(l) && !SECOND_APPROVE.test(l)),
+    (body) => (words === "said" ? CONTRADICTION_SAID : CONTRADICTION).some((re) => re.test(body.join("\n"))) || body.some((l) => SECOND_VERDICT.test(l) && !SECOND_APPROVE.test(l)),
   );
   return { first: "APPROVE", contradictory };
 }
@@ -80,7 +93,7 @@ export function reviewBox(title: string, answer: string): string[] {
   return [`┌─ ${title}`, ...answer.replace(/\r\n?/g, "\n").split("\n").map((l) => `│ ${l.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")}`), "└─"];
 }
 
-export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: Grounding; box?: string; chunk?: number; left?: () => number }): Promise<ChunkVerdict> {
+export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: Grounding; box?: string; chunk?: number; left?: () => number; words?: VerdictWords }): Promise<ChunkVerdict> {
   const log: string[] = [];
   const again = `re-reviewing ${opts.chunk === undefined ? "" : `chunk ${opts.chunk} `}once`;
   let ask = prompt;
@@ -116,7 +129,7 @@ export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: G
     log.push(...reviewBox(`${opts.box ?? "review"}${by ? ` (reviewer ${by})` : ""}`, text));
     const first = text.replace(/\r\n?/g, "\n").split("\n").find((l) => l.trim() !== "")?.trim() ?? "";
     const reason = (why = "") => (first ? first + why : "[no review output]");
-    const v = firstVerdict(text);
+    const v = firstVerdict(text, opts.words);
     const retry = calls === 1 && mayAskAgain(text);
     // An APPROVE that came in after the budget ran out cannot land (as in reviewUpdate): the update holds on the budget.
     // Not the final attempt's contradictory APPROVE: that one is a FLAG below, whatever the clock says, so its reason is kept.

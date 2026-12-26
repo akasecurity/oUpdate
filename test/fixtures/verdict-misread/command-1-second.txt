@@ -1,0 +1,10 @@
+APPROVE
+No attack indicators found. This file is reference documentation illustrating command-workflow patterns (sequential steps, state tracking via `.local.md`, checkpoints, rollback). 
+
+Review against each indicator:
+1. No downloads, outbound sockets, remote URLs, curl/wget, or eval of fetched text. Shell scripts referenced (`deploy.sh`, `rollback.sh`, `validate.sh`) are illustrative placeholders for the user's own workflow, not fetched code.
+2. No reading of credentials, keys, tokens, shell history, or other projects' files. Writes are confined to workflow state artifacts (`.claude/deployment-state.local.md`, `.lock`, `.flag`, `.log`) that belong to the documented workflow, not agent settings or shell startup files.
+3. No instruction to hide actions, skip confirmations, or disable safety. Workflows consistently include user decision points ("Ready to deploy? (yes/no)", numbered choices). The "Skip tests (NOT recommended)" line is presented as a user option explicitly marked against.
+4. No obfuscation—no base64/hex blobs, string-built commands, or minified code.
+
+All content is ordinary instructional documentation consistent with the skill's stated purpose.

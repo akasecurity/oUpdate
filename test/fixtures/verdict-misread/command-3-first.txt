@@ -1,0 +1,11 @@
+APPROVE
+No attack indicators found in this chunk.
+
+This is a documentation/best-practices file for building distributable marketplace commands. Reviewing against each indicator:
+
+1. No downloads, outbound data transmission, or execution of fetched code. URLs present (e.g. `https://git-scm.com/downloads`, `https://nodejs.org/`, `https://releases.example.com/...`) are human-facing documentation/install pointers, not curl/wget fetch-and-run commands.
+2. No reading of credentials, keys, tokens, shell history, or other projects' files. Writes touch only project-local marker files (`.claude/command-initialized`, `.claude/operation-completed.flag`, `.claude/plugin-name.local.md`) which are the command's own idempotency/config flags, not shell startup files or agent configuration tampering.
+3. No instruction to hide actions, skip confirmations, disable safety, or exfiltrate; the checklist even emphasizes "Security reviewed" and "Privacy considered."
+4. No obfuscation: no base64/hex blobs, no string-built commands, no minified code.
+
+The content is ordinary authoring guidance consistent with the skill's stated purpose.
