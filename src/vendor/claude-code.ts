@@ -132,26 +132,40 @@ export const VENDOR_USAGE = "usage: oupdate vendor claude-code <version> [--cool
 
 /** Exit 0: LAND. 1: HOLD. 2: a usage error. The one JSON line on stdout is the answer, and `--json FILE` holds the same. */
 export async function vendorMain(argv: string[], d: VendorDeps & { out: (line: string) => void }): Promise<number> {
-  const files = argv.flatMap((x, i) => (x === "--json" && argv[i + 1] ? [argv[i + 1]!] : []));
-  // An answer left by an earlier run must never be read as this one's.
-  for (const f of files) rmSync(f, { force: true });
-  const file = files[0];
-  const usage = () => (d.out(VENDOR_USAGE), 2);
+  const files: string[] = [];
   const pos: string[] = [];
   let cooldownDays = 2;
+  let wrong = false;
   for (let i = 0; i < argv.length; i++) {
     const x = argv[i]!;
     if (x === "--json") {
-      if (!argv[++i]) return usage();
+      const v = argv[++i];
+      if (!v || v.startsWith("-")) wrong = true;
+      else files.push(v);
     } else if (x === "--cooldown-days") {
       const v = argv[++i];
       cooldownDays = Number(v);
       // Digits only: a blank value from an unset variable in a build script must not turn the cooldown off.
-      if (!v || !/^\d+(\.\d+)?$/.test(v) || !Number.isFinite(cooldownDays)) return usage();
-    } else if (x.startsWith("-")) return usage();
+      if (!v || !/^\d+(\.\d+)?$/.test(v) || !Number.isFinite(cooldownDays)) wrong = true;
+    } else if (x.startsWith("-")) wrong = true;
     else pos.push(x);
   }
-  if (files.length > 1 || pos.length !== 2 || pos[0] !== "claude-code") return usage();
+  const usage = () => (d.out(VENDOR_USAGE), 2);
+  // In a wrong command a word that looks like the answer file may be something else, so no file is touched.
+  if (wrong || pos.length !== 2 || pos[0] !== "claude-code") return usage();
+  // An answer left by an earlier run must never be read as this one's. Every file named is tried, then the first failure thrown.
+  const failed: unknown[] = [];
+  for (const f of files) {
+    try {
+      rmSync(f, { force: true });
+    } catch (e) {
+      failed.push(e);
+    }
+  }
+  if (failed.length) throw failed[0];
+  // Two answer files is a usage error too, but both are named as answers, so both were cleared above.
+  if (files.length > 1) return usage();
+  const file = files[0];
   const line = JSON.stringify(await claudeCodeVerdict({ version: pos[1]!, cooldownDays }, d));
   if (file) {
     writeFileSync(`${file}.tmp`, `${line}\n`);
