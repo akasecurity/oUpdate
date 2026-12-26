@@ -27,7 +27,8 @@ export function badVersion(version: string): string | undefined {
  * folder's or a user's name.
  */
 export function noLocal(text: string): string {
-  const local = /(?<![\w.…/-])(?!(?<=\b(?:GET|POST|PUT|PATCH|DELETE) )\/repos\/)\/(?:[^\s"'`/:,;()<>]+(?: [^\s"'`/:,;()<>]+)*\/)+(?=[^\s"'`/:,;()<>])/g;
+  // A terminal color code ends in a letter: the path after it starts there, and is not the rest of a word (OUP-820).
+  const local = /(?:(?<=\x1b\[[0-9;]*m)|(?<![\w.…/-]))(?!(?<=\b(?:GET|POST|PUT|PATCH|DELETE) )\/repos\/)\/(?:[^\s"'`/:,;()<>]+(?: [^\s"'`/:,;()<>]+)*\/)+(?=[^\s"'`/:,;()<>])/g;
   return text.replace(/file:\/\/[^/\s]*(?=\/)/g, "").replace(local, "…/");
 }
 

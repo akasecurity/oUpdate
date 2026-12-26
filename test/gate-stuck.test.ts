@@ -74,6 +74,15 @@ describe("whitespace runs in a folder name keep no folder below them", () => {
 
 });
 
+describe("a control character in the last try leaves no folder behind", () => {
+  test("the last try of a budget stop", async () => {
+    // Fails on: the order of stripTerminal and the collapse in the last-try line (review.ts): a dropped BEL left two spaces, which ended the path there.
+    const reviewer: Reviewer = { name: "r", review: async () => (await Bun.sleep(30), Promise.reject(new Error("open /srv/a \u0007 b/alice/x.js"))) };
+    const d = (await run(reviewer, 20)).layers.find((l) => l.layer === "reviewer")!.detail;
+    expect(d).toContain("last try: part 1/1: open …/x.js");
+  });
+});
+
 describe("what a reviewer failure is worth asking again", () => {
   for (const [what, make] of [
     ["a 422", () => status(422)],

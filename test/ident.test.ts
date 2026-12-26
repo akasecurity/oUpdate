@@ -82,3 +82,10 @@ test("only a forge API path stays after an HTTP method; any other path there is 
   }
   expect(noLocal("open /repos/o/r/cli.js")).toBe("open …/cli.js");
 });
+
+test("a path right after a terminal color code is scrubbed, and the code stays", () => {
+  // Fails on: the lookbehind of the local-path pattern (ident.ts): the code ends in a letter, so the path read as part of a word.
+  expect(noLocal("\u001b[31m/srv/alice/x.js failed")).toBe("\u001b[31m…/x.js failed");
+  expect(noLocal("\u001b[1;38;5;9m/srv/alice/x.js")).toBe("\u001b[1;38;5;9m…/x.js");
+  expect(noLocal("item/srv/alice/x.js")).toBe("item/srv/alice/x.js"); // a letter that ends no code still joins the path to its word
+});
