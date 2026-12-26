@@ -24,7 +24,8 @@ const stopWhileCommandRuns = async (fix: Fix) => {
 const owed = (fix: Fix) => fix.read("state/appbundle/example/release-owed.json");
 const versionAt = (path: string) => /<key>CFBundleShortVersionString<\/key><string>([^<]*)</.exec(Bun.spawnSync(["/bin/cat", `${path}/Contents/Info.plist`]).stdout.toString())?.[1];
 
-describe("a real SIGTERM while the new version's command runs", () => {
+// macOS only: the program reads the bundles with /usr/bin/plutil, so elsewhere the release holds before its command starts.
+describe.skipIf(process.platform !== "darwin")("a real SIGTERM while the new version's command runs", () => {
   test("the restart of the old version works: the old one serves, after(none) ran, no owed notice says the process may still run the new one", async () => {
     const fix = fresh();
     expect(await stopWhileCommandRuns(fix)).toBe(143);
