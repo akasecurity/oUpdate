@@ -49,7 +49,15 @@ describe("the reader's lines", () => {
       "h-throw": "throw",
       "h-b": res({ out: rec("h-b", "failed") }),
     });
-    expect(await sweepReadLines(exec, ["h-a", "h-down", "h-slow", "h-throw", "h-b"], STATE, V)).toEqual([`h-a ${V}`, `h-down ${V} unanswered`, `h-slow ${V} unanswered`, `h-throw ${V} unanswered`, `h-b ${V} failed`]);
+    expect(await sweepReadLines(exec, ["h-a", "h-down", "h-slow", "h-throw", "h-b"], STATE, V)).toEqual([`h-a ${V}`, `h-down ${V} unanswered:unreachable`, `h-slow ${V} unanswered:timeout`, `h-throw ${V} unanswered`, `h-b ${V} failed`]);
+  });
+  test("a login that fails is said as that, never with ssh's own text, also when ssh hangs on an additional check", async () => {
+    const { exec } = fake({
+      "h-denied": res({ rc: 255, err: "user@h-denied: Permission denied (publickey)." }),
+      "h-check": res({ rc: 124, err: "# Tailscale SSH requires an additional check.", timedOut: true }),
+      "h-key": res({ rc: 255, err: "Host key verification failed." }),
+    });
+    expect(await sweepReadLines(exec, ["h-denied", "h-check", "h-key"], STATE, V)).toEqual([`h-denied ${V} unanswered:login-failed`, `h-check ${V} unanswered:login-failed`, `h-key ${V} unanswered:host-key`]);
   });
   test("an ssh that could not be started (realExec answers rc 127 with spawnFailed, it does not throw) is unanswered too", async () => {
     // Fails on: the spawnFailed test in sweepReadLines (tailscale-sweep-read.ts): without it the host got no line and the turn only said waiting for it.

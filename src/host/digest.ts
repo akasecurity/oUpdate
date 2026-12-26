@@ -323,6 +323,7 @@ const PARTS: Part[] = [
         const daemonOff = /^tailscale: the daemon runs (\S+), not (\S+): root restore needed$/.exec(note);
         const backRead = /^tailscale: the keg is back on (\S+)(, but | and )(.+)$/.exec(note);
         const held = /^tailscale held at this host's turn: (.+?)(?: \(later hosts wait, see docs\/tailscale-upgrades\.md\))?$/.exec(note);
+        const cannot = /^tailscale: cannot read (.+) \(later hosts wait, see docs\/tailscale-upgrades\.md\)$/.exec(note);
         const jobWhy = wait?.[4] ?? wait?.[5];
         // A read that failed says which read failed and that it is read again at the next run; it names no root action. Only a daemon read on another version, with the job running the copy, sends the operator to the root step.
         const third = wait?.[2] ? ` (the daemon is on a third version, ${wait[2]})` : "";
@@ -355,6 +356,7 @@ const PARTS: Part[] = [
         else if (daemonOff) o.waiting.push(`tailscale: the keg is back on ${daemonOff[2]} and the daemon runs ${daemonOff[1]}: the root step has to restore the copy; the way out is in docs/tailscale-upgrades.md`);
         else if (backRead) o.waiting.push(`tailscale: the keg is back on ${backRead[1]}${backRead[2]}${oneKeepingCheckJob(backRead[3]!)}${/root restore needed$/.test(backRead[3]!) ? "; the root step has to restore the copy" : /check the job$/.test(backRead[3]!) ? "" : "; check the job and the daemon"}; the way out is in docs/tailscale-upgrades.md`);
         else if (gone) o.waiting.push("tailscale: a root-copy check is open but apply.tailscaleRootCopy is no longer set or its mark cannot be read; set it again or finish by hand (docs/tailscale-upgrades.md)");
+        else if (cannot) o.waiting.push(`tailscale: cannot read ${one(cannot[1]!)}, so this host and every later one hold it; fix the login or the connection (docs/tailscale-upgrades.md)`);
         else if (held) o.waiting.push(`tailscale: held at this host's turn, every later host waits (${one(held[1]!)}); the way out is in docs/tailscale-upgrades.md`);
         else if (open) o.waiting.push(`tailscale: a check of ${open[1]} from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)`);
         // A not-now note carries the operator's own text, which may say "failed": it is a note, never a wait on you.

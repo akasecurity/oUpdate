@@ -130,8 +130,15 @@ describe("the turn in the canary order", () => {
     // Fails on: the unanswered line of parseSweepList and the missing-host reason of turnFor (tailscale-sweep.ts).
     const read = parseSweepList(`host-a 1.80.2\nhost-b 1.80.2 unanswered\n`, "1.80.2");
     expect(read?.get("host-b")).toBe("unanswered");
-    expect(turnFor("host-c", ORDER, read, true)).toEqual({ go: false, why: "waiting for host-b: it gave no answer to the reader (ssh failed or timed out)" });
+    expect(turnFor("host-c", ORDER, read, true)).toEqual({ go: false, why: "cannot read host-b (no answer)", unreadable: true });
     expect(turnFor("host-c", ORDER, parseSweepList("host-a 1.80.2\n", "1.80.2"), true)).toEqual({ go: false, why: "waiting for host-b" });
+    // Every such host before this one is named with its reason; one after it changes nothing.
+    const two = parseSweepList("host-a 1.80.2 unanswered:timeout\nhost-b 1.80.2 unanswered:login-failed\nhost-d 1.80.2 unanswered\n", "1.80.2");
+    expect(turnFor("host-c", ORDER, two, true).why).toBe("cannot read host-a (timeout) and host-b (login-failed)");
+    expect(turnFor("host-b", ORDER, parseSweepList("host-a 1.80.2\nhost-c 1.80.2 unanswered:timeout\n", "1.80.2"), true)).toEqual({ go: true });
+    // A record that was read says more than a line that says it was not, in either order.
+    expect(turnFor("host-c", ORDER, parseSweepList("host-a 1.80.2 unanswered\nhost-a 1.80.2\nhost-b 1.80.2\nhost-b 1.80.2 unanswered\n", "1.80.2"), true)).toEqual({ go: true });
+    for (const bad of ["unanswered:", "unanswered:Bad_Reason", `unanswered:${"x".repeat(33)}`]) expect(parseSweepList(`host-a 1.80.2 ${bad}\n`, "1.80.2"), bad).toBeUndefined();
     // A failed host before it still stops the sweep first.
     expect(turnFor("host-d", ORDER, parseSweepList("host-a 1.80.2 failed\nhost-b 1.80.2 unanswered\nhost-c 1.80.2\n", "1.80.2"), true).why).toBe("the sweep stopped at host-a: its verify failed");
   });
@@ -2267,6 +2274,13 @@ describe("the apply run holds tailscale until it is this host's turn", () => {
     expect(stale.text).toContain("holding tailscale (tailscale sweep: waiting for host-a)");
     const old = await run({ host: "host-b", read: ["/x/read"], reader: "host-a 1.80.2\nhost-a 1.78.0 failed\n" });
     expect(old.text).toContain("dry-run: release check tailscale: would run");
+  });
+  test("an earlier host the reader could not read is named in the run result, not only in the log", async () => {
+    const r = await run({ host: "host-b", read: ["/x/read"], reader: "host-a 1.80.2 unanswered:login-failed\n" });
+    expect(r.text).toContain("holding tailscale (tailscale sweep: cannot read host-a (login-failed))");
+    expect(r.summary.join("\n")).toContain("tailscale: cannot read host-a (login-failed) (later hosts wait, see docs/tailscale-upgrades.md)");
+    const waiting = await run({ host: "host-b", read: ["/x/read"], reader: "" });
+    expect(waiting.summary.join("\n")).not.toContain("later hosts wait");
   });
   test("the tailscale cask is held on every host, the first included, and another cask goes on", async () => {
     const r = await run({ host: "host-a", casks: "tailscale-app" });
