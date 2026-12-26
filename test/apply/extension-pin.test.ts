@@ -437,7 +437,7 @@ describe("review fixes", () => {
     const r = await w.go();
     expect(w.reviews).toEqual([]);
     expect(w.files.get(FILE)).toBe(pinFile(OLD_PIN));
-    expect(r.rows[0]).toContain(`held (cannot be read as text: example-ext/data.bin) waive sha256 ${treeHash(withBinary("0.49.0"))}`);
+    expect(r.rows[0]).toContain(`held (example-ext/data.bin cannot be read as text, agent to read) waive sha256 ${treeHash(withBinary("0.49.0"))}`);
   });
 
   test("the current pin with such a file gets no bundle without a waiver, and the other holds are still named (OUP-780)", async () => {
@@ -445,11 +445,25 @@ describe("review fixes", () => {
     const w = world({ trees: { "0.48.0": bad } });
     const r = await w.go();
     expect(w.files.has(`${bundle("0.48.0")}/tree.sha256`)).toBe(false);
-    expect(r.rows.join("\n")).toContain("held (cannot be read as text: example-ext/data.bin, new or changed install script: example-ext/package.json postinstall: node x.js) waive sha256");
+    expect(r.rows.join("\n")).toContain("held (example-ext/data.bin cannot be read as text, agent to read, new or changed install script: example-ext/package.json postinstall: node x.js) waive sha256");
     const only = world({ trees: { "0.48.0": withBinary("0.48.0") } });
     const r2 = await only.go();
     expect(only.files.has(`${bundle("0.48.0")}/tree.sha256`)).toBe(false);
-    expect(r2.rows.join("\n")).toContain(`held (cannot be read as text: example-ext/data.bin) waive sha256 ${treeHash(withBinary("0.48.0"))}`);
+    expect(r2.rows.join("\n")).toContain(`held (example-ext/data.bin cannot be read as text, agent to read) waive sha256 ${treeHash(withBinary("0.48.0"))}`);
+  });
+
+  test("the digest keeps the whole waiver hash of every held line, however long its words are", async () => {
+    const file = `example-ext/${"a".repeat(40)}.bin`;
+    const held = (v: string) => new Map([...treeOf(v, { "example-ext/package.json": pkg("example-ext", v, { postinstall: "node x.js" }) }), [file, binary]]);
+    for (const latest of ["0.48.0", "0.49.0"]) {
+      const w = world({ latest, trees: { "0.48.0": held("0.48.0"), "0.49.0": held("0.49.0") } });
+      const rows = (await w.go()).rows;
+      const hashes = rows.join("\n").match(/[0-9a-f]{64}/g)!;
+      expect(hashes.length).toBeGreaterThan(0);
+      const d = pinDigest(rows);
+      for (const h of hashes) expect(d).toContain(h);
+      expect(d).toContain("the run log has every file name and the command");
+    }
   });
 
   test("the bundle of the current pin gets the same holds: an install script is no bundle and no update", async () => {

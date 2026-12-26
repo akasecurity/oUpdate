@@ -572,10 +572,12 @@ function laneRow(row: string, o: Out, k: RowKind) {
     else if (held) {
       const [, id, , to, why, hash] = held;
       o.held.push(`${one(id!)} (${label}, ${k.kind}): ${one(why!)}`);
+      // A hold on files that cannot be read logs their names, not a diff.
+      const read = /^\S+( \+\d+)? cannot be read as text, /.test(why!) ? "an agent reads the held files" : `read the ${k.word} diff`;
       o.waiting.push(
         SAFE_NAME.test(id!) && SAFE_NAME.test(to!)
-          ? `${one(id!)} (${label}): read the ${k.word} diff in the run log; to take it, \`oupdate waive add --state-dir <apply.stateDir> --eco ${k.eco} --name ${id} --version ${to} --sha256 ${hash} --reason <why> --who <you>\`, and the next run updates it`
-          : `${one(id!)} (${label}): read the ${k.word} diff in the run log; its name has unusual characters, see the run log for the waiver`,
+          ? `${one(id!)} (${label}): ${read} in the run log; to take it, \`oupdate waive add --state-dir <apply.stateDir> --eco ${k.eco} --name ${id} --version ${to} --sha256 ${hash} --reason <why> --who <you>\`, and the next run updates it`
+          : `${one(id!)} (${label}): ${read} in the run log; its name has unusual characters, see the run log for the waiver`,
       );
     } else if (/^\d+ current$|^\S+ \S+ -> \S+ behind\b/.test(t)) continue; // the Behind block lists what is behind
     else if (/^\S+ unknown \(|^\d+ project-scope not checked$|^no plugins\/installed_plugins\.json$/.test(t)) o.notes.push(`${k.row} (${label}): ${one(t)}`);
@@ -584,7 +586,10 @@ function laneRow(row: string, o: Out, k: RowKind) {
     else if (k.missing?.test(t)) o.notes.push(`${k.row} (${label}): ${one(t)}`);
     else {
       // The settings lane and the pin lane both say a damaged shared verdicts file: once is enough.
-      const w = `${k.row} (${label}): ${one(t)}`;
+      // Any other hold a waiver clears (a pinned version): the hash goes first, where the line's cut cannot reach it.
+      const sha = /\) waive sha256 ([0-9a-f]{64})\)?$/.exec(t)?.[1];
+      const i = t.indexOf(" (");
+      const w = sha && i > 0 ? `${k.row} (${label}): ${one(t.slice(0, i))} (waive sha256 ${sha}, the run log has every file name and the command) ${one(t.slice(i + 1))}` : `${k.row} (${label}): ${one(t)}`;
       if (!o.waiting.includes(w)) o.waiting.push(w);
     }
   }
