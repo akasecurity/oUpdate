@@ -670,10 +670,12 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
       const u = await run(uc.argv, { env: uc.env, ...(uc.cwd ? { cwd: uc.cwd } : {}) });
       for (const l of `${u.out}${u.err}`.split("\n")) if (l.trim()) log(`${p.id}: ${logText(l)}`);
       const after = await adapter.own((await env.readText(installedFile).catch(() => undefined)) ?? "", p, dir);
+      let unchanged = false; // the installed tree still hashes to what it was before the update
       if (reviewed) {
         // Hashed after every attempt, a failed or timed-out one too: a changed tree that is not the reviewed one is rolled back.
         const landed = await env.readTree(treeOf(after ?? p), "installed");
         const got = landed.ok ? treeHash(landed.files) : undefined;
+        unchanged = got !== undefined && got === oldHash;
         if (got !== reviewed && !(got !== undefined && got === oldHash)) {
           const why = `${u.rc !== 0 ? `update ${rcText(u.rc)}, ` : ""}${got ? `installed files differ from the reviewed candidate (sha256 ${got})` : `installed copy not readable: ${partText((landed as { why: string }).why)}`}`;
           const back = await rollBack(dir, p, prevText!, after ? treeOf(after) : undefined, oldHash, snapshot, alsoPrev, alsoAbsent);
@@ -693,7 +695,10 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
         }
       }
       if (u.rc !== 0 || !after || after.version === p.version) {
-        fail(p.id, `${p.id} FAILED (update ${u.rc !== 0 ? rcText(u.rc) : `left ${verText(p.version)}`})`);
+        // prepareUpdate wrote the reviewed manifest and lockfile before the update ran, and an update that did not land leaves them. With the tree unchanged only those files are put back
+        // (never the record file, which the user may have edited meanwhile, and never an uninstall: the installed copy works); each file that cannot be written is named.
+        const back = unchanged && stage && adapter.prepareUpdate ? `, ${await putBackPrepared(p, alsoPrev, alsoAbsent)}` : "";
+        fail(p.id, `${p.id} FAILED (update ${u.rc !== 0 ? rcText(u.rc) : `left ${verText(p.version)}`}${back})`);
         return undefined;
       }
       tail.push(`${p.id} ${verText(p.version)} -> ${verText(after.version)} updated`);
@@ -718,6 +723,27 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
     const left: string[] = [];
     const back = await rollBackSteps(dir, p, prevText, newPath, oldHash, snapshot, alsoPrev, alsoAbsent, left);
     return left.length ? `${back}; ${left.join("; ")}` : back;
+  }
+
+  /** The files the update's preparation wrote, put back as they were (or removed, when they did not exist); the words for the FAILED part. */
+  async function putBackPrepared(p: I, alsoPrev: Map<string, string>, alsoAbsent: string[]): Promise<string> {
+    const left: string[] = [];
+    for (const [f, text] of alsoPrev) {
+      try {
+        await env.writeText(f, text);
+      } catch (e) {
+        log(`${p.id}: ${f} could not be written back (${partText(e instanceof Error ? e.message : String(e))})`);
+        left.push(`${basename(f)} could not be written back (${partText(e instanceof Error ? e.message : String(e))}): restore it by hand`);
+      }
+    }
+    for (const f of alsoAbsent) {
+      const r = await run(["rm", "-f", "--", f]);
+      if (r.rc !== 0) {
+        log(`${p.id}: ${f} could not be removed (rm ${rcText(r.rc)})`);
+        left.push(`${basename(f)} could not be removed (rm ${rcText(r.rc)}): remove it by hand`);
+      }
+    }
+    return left.length ? left.join("; ") : "the files prepared for the update are put back";
   }
 
   async function rollBackSteps(dir: string, p: I, prevText: string, newPath: string | undefined, oldHash: string | undefined, snapshot: string | undefined, alsoPrev: Map<string, string>, alsoAbsent: string[], left: string[]): Promise<string> {

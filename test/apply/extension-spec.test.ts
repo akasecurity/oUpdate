@@ -209,6 +209,43 @@ describe("apply", () => {
     expect(w.piSaw).toEqual([{ lock: STAGE_LOCK, pkgJson: '{"dependencies":{"example-pi-ext":"^0.49.0"}}' }]);
   });
 
+  test("a failed update that leaves the installed tree as it was still puts the old manifest back and removes the carried lockfile", async () => {
+    // Fails on: the putBackPrepared call in the not-landed branch of the lane (lane.ts): prepareUpdate had already written the reviewed package.json and package-lock.json, and the failed update left them there.
+    const w = world({ piRc: 1 });
+    const oldManifest = w.files.get(`${ROOT}/npm/package.json`);
+    const r = await w.go();
+    // The write is proven first: pi saw the reviewed candidate files in the npm dir.
+    expect(w.piSaw).toEqual([{ lock: STAGE_LOCK, pkgJson: '{"dependencies":{"example-pi-ext":"^0.49.0"}}' }]);
+    expect(r.failed).toEqual(["pi-package:agent:example-pi-ext"]);
+    expect(w.files.get(`${ROOT}/npm/package.json`)).toBe(oldManifest);
+    expect(w.calls).toContain(`rm -f -- ${ROOT}/npm/package-lock.json`);
+    expect(r.rows[0]).toContain("example-pi-ext FAILED (update rc=1, the files prepared for the update are put back)");
+  });
+  test("with the tree unchanged a file that cannot be written back is named and the extension is never uninstalled", async () => {
+    // Fails on: the unchanged-tree branch after the update (lane.ts): it ran the full rollBack, whose write error ends in uninstall (pi remove) of a working extension.
+    const w = world({ piRc: 1 });
+    const write = w.env.writeText;
+    w.env.writeText = async (p, text) => {
+      if (w.piSaw.length > 0) throw new Error("ENOSPC: no space left on device");
+      return write(p, text);
+    };
+    const r = await w.go();
+    expect(r.failed).toEqual(["pi-package:agent:example-pi-ext"]);
+    expect(w.calls.filter((c) => c.startsWith("pi remove"))).toEqual([]);
+    expect(r.rows[0]).toContain("example-pi-ext FAILED (update rc=1, package.json could not be written back");
+    expect(r.rows[0]).not.toContain("uninstalled");
+  });
+  test("with the tree unchanged settings.json is left as it is: an edit made while the failing update ran is kept", async () => {
+    // Fails on: the same branch (lane.ts): the pre-update settings.json was written over the user's edit.
+    const w = world({ piRc: 1 });
+    const x = w.env.x;
+    w.env.x = async (argv, eo) => {
+      if (argv[0] === "pi") w.files.set(SETTINGS, JSON.stringify({ theme: "mine", packages: ["npm:example-pi-ext@0.48.0"] }));
+      return x(argv, eo);
+    };
+    await w.go();
+    expect(JSON.parse(w.files.get(SETTINGS)!).theme).toBe("mine");
+  });
   test("a lockfile that cannot be carried over is a FAILED part and pi is never run", async () => {
     // Fails on: the prepareUpdate failure branch in the lane: pi run without the reviewed lockfile.
     const w = world({});
