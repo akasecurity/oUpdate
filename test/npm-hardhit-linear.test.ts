@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { npmHardHit } from "../src/apply/npm.ts";
+import { growthOn, HANG_GUARD_MS, lapTimer, linearLimit } from "./machine-speed.ts";
 
 // npmHardHit scanned from every `curl` / `wget` / `base64 -d` to the next pipe, so a long value with many of them and no pipe took time quadratic in its length.
 const FETCH = "pipes a network fetch straight into a shell";
@@ -10,17 +11,8 @@ const OLD_FETCH = /(curl|wget)[^|]*\|\s*(sudo\s+)?(ba|z|da)?sh([^A-Za-z0-9_.-]|$
 const OLD_DECODE = /base64\s+(-d|--decode)[^|]*\|\s*(sudo\s+)?(ba|z|da)?sh([^A-Za-z0-9_.-]|$)/im;
 const old = (s: string) => (OLD_FETCH.test(s) ? FETCH : OLD_DECODE.test(s) ? DECODE : "");
 
-const best = (s: string) => {
-  let m = Infinity;
-  for (let i = 0; i < 3; i++) {
-    const t0 = performance.now();
-    npmHardHit(s);
-    m = Math.min(m, performance.now() - t0);
-  }
-  return m;
-};
-
 describe("npmHardHit takes time linear in the value", () => {
+  // One call takes microseconds, too little to compare: each sample is as many calls as fill 20 ms on the small text, and as many on the large one.
   // Linear work gives a ratio near 4 for 4x the text, quadratic work near 16: the pin is 8.
   test.each([
     ["curl", "curl "],
@@ -30,11 +22,17 @@ describe("npmHardHit takes time linear in the value", () => {
     ["base64 --decode", "base64 --decode "],
   ])("%s repeated, no pipe: 4x the text is under 8x the time", (_n, unit) => {
     const mk = (n: number) => unit.repeat(Math.ceil(n / unit.length));
-    npmHardHit(mk(4096));
-    const small = best(mk(32 * 1024));
-    const big = best(mk(128 * 1024));
-    expect(big / Math.max(small, 0.05)).toBeLessThan(8);
-  });
+    const small = mk(32 * 1024);
+    npmHardHit(small);
+    let calls = 0;
+    const lap = lapTimer();
+    do (npmHardHit(small), calls++);
+    while (lap() < 20);
+    const sample = (s: string) => {
+      for (let i = 0; i < calls; i++) npmHardHit(s);
+    };
+    expect(growthOn(sample, small, mk(128 * 1024), { confirm: linearLimit(4) })).toBeLessThan(linearLimit(4));
+  }, HANG_GUARD_MS);
 });
 
 describe("npmHardHit holds and accepts what it did", () => {
