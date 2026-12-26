@@ -811,6 +811,12 @@ describe("release checks: review fixes (OUP review of feat/release-checks)", () 
     expect(r.notices().some((n) => n.includes("not run, the owner restart failed"))).toBe(true);
     expect(r.brew).toContain("FAILED: release-check:gadget");
   });
+  test("exit 75 and an owner restart onto the restored version that fails: held, after not run", async () => {
+    const o = owner((n) => (n >= 5 ? "" : undefined));
+    const r = await rcRun({ ...o, cfg: SVC, script: o.script, check: { "1.3.0": [75] } });
+    expect(r.flow.includes("svcctl on")).toBe(false);
+    expect(r.files.has(HOLD)).toBe(true);
+  });
   test("6: an owner gone during the rollback restart: the restored version is not checked and after is not run", async () => {
     const o = owner((n) => (n >= 5 ? "" : undefined));
     const r = await rcRun({ ...o, cfg: SVC, script: o.script, check: { "1.3.0": [1, 1] } });
@@ -3691,8 +3697,11 @@ describe("before says not now (exit 75), couldNotRun, and the hooks' environment
     const a = await rcRun({ answer: (l) => (l === "svcctl on" ? { rc: 75, out: "", err: "" } : undefined) });
     expect(a.brew).toContain("FAILED: release-check-after:gadget");
     expect(a.res.log.some((l) => l.includes("— not now"))).toBe(false);
+  });
+  test("exit 75 of the check is 'not judged' (OUP-744): it was no could-not-run, and no attempt is retried", async () => {
     const c = await rcRun({ check: { "1.3.0": [75] } });
-    expect(c.brew).toContain("gadget 1.3.0 check could not run (rc 75), kept");
+    expect(c.brew).not.toContain("could not run");
+    expect(c.flow.filter((x) => x === "/opt/gate.test/check GATE_VERSION=1.3.0")).toHaveLength(1);
   });
   test("a signal during before: the record and the stop task stay, after is owed and runs from the stop path", async () => {
     // Fails on: removing the record or the stop task for a before that was killed (only an exit of 75 does that).
@@ -3704,7 +3713,67 @@ describe("before says not now (exit 75), couldNotRun, and the hooks' environment
     resetStopping();
   });
 
+  const UNJ = "/state.test/release-checks/unjudged/gadget.json";
   const FAIL = { ...CHECK, couldNotRun: "fail" as const };
+  const UNJUDGED_FLOW = ["svcctl off --now", "brew upgrade example/tap/gadget", "/opt/gate.test/check GATE_VERSION=1.3.0", "brew uninstall example/tap/gadget", "brew link example/tap/gadget", "/opt/gate.test/check GATE_VERSION=1.2.0", "svcctl on"];
+  test.each([["the default", CHECK], ["couldNotRun fail", FAIL], ["couldNotRun keep", { ...CHECK, couldNotRun: "keep" as const }]] as [string, ReleaseCheck][])("exit 75 of the check (%s): the old version goes back and is proven, after gets unjudged, no hold, no failure, one note, a count of one", async (_n, rc) => {
+    const r = await rcRun({ cfg: { releaseChecks: [rc] }, check: { "1.3.0": [75] } });
+    expect(r.flow.join("\n")).toBe(UNJUDGED_FLOW.join("\n"));
+    expect(r.files.has(HOLD)).toBe(false);
+    expect(r.res.rc).toBe(0);
+    expect(r.brew).not.toContain("FAILED");
+    expect(r.brew).toContain("gadget: 1.3.0 not judged, tried again later");
+    expect(hookEnv(r, "svcctl on")).toMatchObject({ GATE_RESULT: "unjudged", GATE_CURRENT: "1.2.0", GATE_VERSION: "1.3.0" });
+    expect(JSON.parse(r.files.get(UNJ)!)).toMatchObject({ version: "1.3.0", tries: 1 });
+  });
+  test("exit 75 while the old version is proven is no proof: held, after not run, the loud notice", async () => {
+    const r = await rcRun({ check: { "1.3.0": [75], "1.2.0": [75] } });
+    expect(r.flow.includes("svcctl on")).toBe(false);
+    expect(r.files.has(HOLD)).toBe(true);
+    expect(r.notices().some((n) => n.includes("🚨") && n.includes("FAILED"))).toBe(true);
+  });
+  test("the third try without a verdict holds the version with a notice that says it was never judged; a newer version starts at zero", async () => {
+    const old = { version: "1.3.0", tries: 2, last: 0 };
+    const r = await rcRun({ check: { "1.3.0": [75] }, files: { [UNJ]: JSON.stringify(old) } });
+    expect(JSON.parse(r.files.get(HOLD)!)).toMatchObject({ version: "1.3.0" });
+    expect(r.notices().some((n) => n.includes("never judged") && !n.includes("FAILED"))).toBe(true);
+    const next = await rcRun({ candidate: "1.4.0", files: { [UNJ]: JSON.stringify({ version: "1.3.0", tries: 2, last: Date.now() }) } });
+    expect(next.calls).toContain("brew upgrade example/tap/gadget");
+  });
+  test("exit 75 and an old version that cannot be linked back: held, after not run", async () => {
+    const r = await rcRun({ check: { "1.3.0": [75] }, answer: (l) => (l === "brew link example/tap/gadget" ? { rc: 1, out: "", err: "no link" } : undefined) });
+    expect(r.flow.includes("svcctl on")).toBe(false);
+    expect(r.files.has(HOLD)).toBe(true);
+    expect(JSON.parse(r.files.get(UNJ) ?? "{}")).toEqual({});
+  });
+  test("the last line of a version not judged is cleaned: no semicolon, no comma, no bracket, no escape code", async () => {
+    const say = (l: string, _a: string[], o: { env?: Record<string, string> } | undefined) => (l === "/opt/gate.test/check" && o?.env?.GATE_VERSION === "1.3.0" ? { rc: 75, out: "waiting; for, data (soon)\n", err: "" } : undefined);
+    const once = await rcRun({ check: { "1.3.0": [75] }, answer: say as never });
+    expect(once.brew).toContain("gadget: 1.3.0 not judged, tried again later: waiting / for / data soon");
+    const third = await rcRun({ check: { "1.3.0": [75] }, files: { [UNJ]: JSON.stringify({ version: "1.3.0", tries: 2, last: 0 }) } });
+    expect(third.brew).toContain("gadget 1.3.0 never judged (3 tries), held, 1.2.0 PASS");
+  });
+  test("the last line of a version not judged keeps no secret", async () => {
+    const say = (l: string, _a: string[], o: { env?: Record<string, string> } | undefined) => (l === "/opt/gate.test/check" && o?.env?.GATE_VERSION === "1.3.0" ? { rc: 75, out: "token ghp_ABCDEFGHIJKLMNOPQRSTUV not ready yet", err: "" } : undefined);
+    const r = await rcRun({ check: { "1.3.0": [75] }, answer: say as never });
+    expect(r.brew).toContain("gadget: 1.3.0 not judged, tried again later");
+    expect(r.brew).not.toContain("ghp_");
+  });
+  test("a version held after three tries without a verdict says it was never judged, not that it failed", async () => {
+    const third = await rcRun({ check: { "1.3.0": [75] }, files: { [UNJ]: JSON.stringify({ version: "1.3.0", tries: 2, last: 0 }) } });
+    expect(JSON.parse(third.files.get(HOLD)!)).toMatchObject({ version: "1.3.0", kind: "unjudged" });
+    const next = await rcRun({ files: { [HOLD]: third.files.get(HOLD)! } });
+    expect(next.res.log.some((l) => l.includes("holding") && l.includes("never judged"))).toBe(true);
+    expect(next.res.log.some((l) => l.includes("holding") && l.includes("failed"))).toBe(false);
+    expect(next.brew).toContain("(never judged 1.3.0)");
+  });
+  test("a version that was not judged is asked again only after 20 hours", async () => {
+    const recent = await rcRun({ files: { [UNJ]: JSON.stringify({ version: "1.3.0", tries: 1, last: Date.now() - 19 * 3600_000 }) } });
+    expect(recent.calls).not.toContain("brew upgrade example/tap/gadget");
+    expect(recent.brew).toContain("gadget: 1.3.0 not judged, tried again later");
+    const later = await rcRun({ files: { [UNJ]: JSON.stringify({ version: "1.3.0", tries: 1, last: Date.now() - 21 * 3600_000 }) } });
+    expect(later.calls).toContain("brew upgrade example/tap/gadget");
+  });
   const FAILED_FLOW = ["svcctl off --now", "brew upgrade example/tap/gadget", "/opt/gate.test/check GATE_VERSION=1.3.0", "brew uninstall example/tap/gadget", "brew link example/tap/gadget", "/opt/gate.test/check GATE_VERSION=1.2.0", "svcctl on"];
   test("couldNotRun fail, exit 2: one attempt (no retry), rollback, hold, the restored version passes, after runs with result fail; the log and the notice say what happened", async () => {
     // Fails on: the asFail branch of runCheck (a kept version, no rollback).

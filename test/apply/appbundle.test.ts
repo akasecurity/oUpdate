@@ -972,6 +972,15 @@ describe("config", () => {
     expect(() => one({ stageOnly: true, restart: ["/bin/bash", "/w.sh"] })).toThrow("stageOnly and restart cannot be set together");
     expect(one({ stageOnly: false, restart: ["/bin/bash", "/w.sh"] }).restart).toEqual(["/bin/bash", "/w.sh"]);
   });
+  test("two entries with one name or one app path are refused when one has a release block, and load as before when none has", () => {
+    const rel = { restart: ["/b/restart"], command: ["/b/command"] };
+    const entry = (name: string, app: string, release = false) => ({ name, app, repo: REPO, asset: "x", ...(release ? { stageOnly: true, release: rel } : {}) });
+    const parse = (...e: unknown[]) => parseApplyConfig(JSON.stringify({ apply: { ...base.apply, appBundles: e } }), "h");
+    expect(() => parse(entry("a", "/A/a.app", true), entry("a", "/A/b.app"))).toThrow("the name a is used by another entry");
+    expect(() => parse(entry("a", "/A/a.app"), entry("b", "/A/a.app", true))).toThrow("the app /A/a.app is used by another entry");
+    expect(parse(entry("a", "/A/a.app"), entry("a", "/A/b.app")).appBundles).toHaveLength(2);
+    expect(parse(entry("a", "/A/a.app"), entry("b", "/A/b.app")).appBundles).toHaveLength(2);
+  });
   test("appBundles parses and defaults to none", () => {
     expect(parseApplyConfig(JSON.stringify(base), "h").appBundles).toEqual([]);
     const c = parseApplyConfig(JSON.stringify({ apply: { ...base.apply, appBundles: [{ name: "exampleapp", app: "/Applications/Example.app", repo: REPO, asset: "x", restart: ["/bin/bash", "/w.sh"] }] } }), "h");

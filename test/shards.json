@@ -253,6 +253,8 @@
   "test/acceptance-max-read.test.ts",
   "test/apply/appbundle.test.ts",
   "test/apply/appbundle-waive.test.ts",
+  "test/apply/appbundle-release.test.ts",
+  "test/apply/appbundle-release-signal.test.ts",
   "test/apply/dependents-unit.test.ts",
   "test/apply/firewall.test.ts",
   "test/apply/formula-gates.test.ts",

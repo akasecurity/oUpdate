@@ -25,6 +25,20 @@ describe("renderDigest: a staged app bundle", () => {
   });
 });
 
+describe("renderDigest: an app bundle with a release block (OUP-744)", () => {
+  test("a turn that is not now, a version not judged and a version held are notes, never a wait on a person", () => {
+    const notes = "exampleapp waits: before says not now: a backup is running; exampleapp: 0.7.1 not judged, tried again later: no data yet; exampleapp: 0.7.2 is held on this host";
+    for (let i = 0; i < 3; i++) {
+      const text = digest(`=== studio summary ===\n  brew: nothing approved for upgrade; ${notes}\n  npm:  nothing to update\n`);
+      expect(section(text, "Notes")).toContain("- exampleapp: waits, before says not now: a backup is running");
+      expect(section(text, "Notes")).toContain("- exampleapp: 0.7.1 not judged, tried again later: no data yet");
+      expect(section(text, "Notes")).toContain("- exampleapp: 0.7.2 is held on this host");
+      expect(section(text, "Waiting on you")).not.toContain("exampleapp");
+      expect(text).not.toContain("stuck");
+    }
+  });
+});
+
 describe("renderDigest", () => {
   test("golden: an update, a hold and a waiting item", () => {
     const text = renderDigest({ host: "studio", date: "2026-11-03", log: fixture("apply.log") });
@@ -320,6 +334,41 @@ describe("renderDigest: summary parts", () => {
       "- bar: its release check record is unreadable, so it is held; fix or remove it (see the run log)\n- baz: its release check hold is unreadable, so it is held; fix or remove it (see the run log)",
     );
     expect(text).not.toContain("unrecognized");
+  });
+
+  test("a release check that could not judge a version holds it as such, not as a failure", () => {
+    const text = digest("=== studio summary ===\n  brew: nothing to update; HELD by release check: foo (never judged 1.2.3) bar 1.4.0\n");
+    expect(section(text, "Held")).toBe(
+      "- foo: its release check could not judge 1.2.3 in three tries and it was rolled back; a newer release is tried\n- bar: its release check failed on 1.4.0 and it was rolled back; a newer release is tried",
+    );
+    expect(text).not.toContain("unrecognized");
+  });
+
+  test("a version that was not judged is a note, whatever words the check's last line has, and it does not glue to the note before it", () => {
+    const text = digest("=== studio summary ===\n  brew: nothing to update; release check: gadget 1.3.0 never judged (3 tries), held, 1.2.0 PASS, other: 2.0.0 not judged, tried again later: the check failed with an error\n");
+    expect(section(text, "Waiting on you")).not.toContain("release check");
+    expect(section(text, "Notes")).toContain("- release check: gadget 1.3.0 never judged (3 tries), held, 1.2.0 PASS");
+    expect(section(text, "Notes")).toContain("- release check: other: 2.0.0 not judged, tried again later: the check failed with an error");
+  });
+
+  test("a not judged or never judged piece starts a note of its own, also with no colon after the name", () => {
+    const text = digest("=== studio summary ===\n  brew: nothing to update; release check: other: 1.2.0 PASS, gadget 1.3.0 never judged (3 tries), held, widget 2.0.0 not judged, tried again later\n");
+    expect(section(text, "Notes")).toContain("- release check: other: 1.2.0 PASS");
+    expect(section(text, "Notes")).toContain("- release check: gadget 1.3.0 never judged (3 tries), held");
+    expect(section(text, "Notes")).toContain("- release check: widget 2.0.0 not judged, tried again later");
+  });
+
+  test("an app bundle record of no configured entry waits on a person; a version that changed while the release was prepared is a note", () => {
+    const text = digest("=== studio summary ===\n  brew: nothing to update; app bundle record of no configured entry: gone: record at /Apps/Gone.app, 1.0.0 → 1.1.0; exampleapp: the installed version changed while the release was prepared\n");
+    expect(section(text, "Waiting on you")).toContain("app bundle record of no configured entry: gone: record at /Apps/Gone.app, 1.0.0 → 1.1.0");
+    expect(section(text, "Waiting on you")).not.toContain("unrecognized");
+    expect(section(text, "Notes")).toContain("exampleapp: the installed version changed while the release was prepared");
+    expect(section(text, "Waiting on you")).not.toContain("installed version changed");
+  });
+
+  test("a rollback that waits for a version not judged waits on a person, as after a FAIL", () => {
+    const text = digest("=== studio summary ===\n  brew: nothing to update; release check: gadget 1.3.0 not judged, rollback waits (the link could not be read)\n");
+    expect(section(text, "Waiting on you")).toContain("release check: gadget 1.3.0 not judged, rollback waits (the link could not be read); read the run log");
   });
 
   test("claude-code is checked, never listed as updated: the run has no before-version", () => {

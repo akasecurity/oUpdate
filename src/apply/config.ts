@@ -7,7 +7,7 @@ import { expandEnv } from "../env.ts";
 import type { Caps } from "./chunked.ts";
 import type { DeferredService } from "./waiter.ts";
 import type { LabelRestart } from "./kegs.ts";
-import type { AppBundle } from "./appbundle.ts";
+import type { AppBundle, AppRelease } from "./appbundle.ts";
 import type { PkgInstaller } from "./installers.ts";
 import { DEFAULT_COOLDOWN_DAYS, DEFAULT_MAX_BYTES, type ReleaseBinary } from "./releasebin.ts";
 import { RESTART_ARGV_MAX, labelIsServiceName, matchOwner, type StaleOwner } from "./owner-waiter.ts";
@@ -432,7 +432,40 @@ function service(v: unknown, i: number): DeferredService {
   return out as unknown as DeferredService;
 }
 
-const APP_KEYS = ["name", "app", "repo", "asset", "restart", "stageOnly"];
+const APP_KEYS = ["name", "app", "repo", "asset", "restart", "stageOnly", "release"];
+const RELEASE_KEYS = ["before", "restart", "command", "after", "timeoutSec"];
+
+/** The release block of a stageOnly entry: the swap, restart and proof oUpdate does itself. restart and command are required, each argv starts with an absolute path. */
+function appRelease(v: unknown, where: string): AppRelease {
+  if (!isObj(v)) throw new Error(`${where} must be an object`);
+  for (const k of Object.keys(v)) if (!RELEASE_KEYS.includes(k)) throw new Error(`${where}: unknown key ${k}`);
+  const out: AppRelease = { restart: [], command: [], timeoutSec: posInt(v, "timeoutSec", where) ?? 900 };
+  for (const k of ["before", "restart", "command", "after"] as const) {
+    const a = list(v, k, where, true);
+    if (a && !isAbsolute(a[0]!)) throw new Error(`${where}.${k}[0] must be an absolute path`);
+    if (!a && (k === "restart" || k === "command")) throw new Error(`${where}.${k} is required`);
+    if (a) out[k] = [...a];
+  }
+  return out;
+}
+
+/**
+ * Two entries with one name or one app path would have two locks and two records for one app: refused when either of them has a release block (an entry without the
+ * block keeps no record and takes no lock, so a config of such entries loads as it did).
+ */
+function uniqueApps(list: AppBundle[], w: string): AppBundle[] {
+  const names = new Map<string, boolean>();
+  const apps = new Map<string, boolean>();
+  list.forEach((b, i) => {
+    const has = !!b.release;
+    const app = posix.resolve(b.app);
+    if (names.has(b.name) && (has || names.get(b.name))) throw new Error(`${w}.appBundles[${i}]: the name ${b.name} is used by another entry`);
+    if (apps.has(app) && (has || apps.get(app))) throw new Error(`${w}.appBundles[${i}]: the app ${b.app} is used by another entry`);
+    names.set(b.name, (names.get(b.name) ?? false) || has);
+    apps.set(app, (apps.get(app) ?? false) || has);
+  });
+  return list;
+}
 
 function appBundle(v: unknown, i: number): AppBundle {
   const where = `apply.appBundles[${i}]`;
@@ -455,7 +488,9 @@ function appBundle(v: unknown, i: number): AppBundle {
   if (v.stageOnly !== undefined && typeof v.stageOnly !== "boolean") throw new Error(`${where}.stageOnly must be true or false`);
   // Nothing is swapped, so there is nothing to restart: the two together are a mistake, not a quiet no-op.
   if (v.stageOnly === true && restart) throw new Error(`${where}: stageOnly and restart cannot be set together (nothing is swapped, so nothing restarts)`);
-  return { name, app, repo, asset, ...(restart ? { restart } : {}), ...(v.stageOnly === true ? { stageOnly: true } : {}) };
+  if (v.release !== undefined && v.stageOnly !== true) throw new Error(`${where}.release needs stageOnly: true (oUpdate swaps only a copy it has staged)`);
+  const release = v.release !== undefined ? appRelease(v.release, `${where}.release`) : undefined;
+  return { name, app, repo, asset, ...(restart ? { restart } : {}), ...(v.stageOnly === true ? { stageOnly: true } : {}), ...(release ? { release } : {}) };
 }
 
 const PKG_KEYS = ["name", "receipt", "repo"];
@@ -754,7 +789,13 @@ function rootCopyArgvs(w: string, apps: RunningApp[], restart: RuntimeRestart | 
   for (const [i, r] of apps.entries()) for (const k of ["stop", "start"] as const) add(`${w}.runningApps[${i}].${k}`, r[k]);
   for (const [i, s] of (restart?.services ?? []).entries()) add(`${w}.restart.services[${i}].command`, s.command);
   add(`${w}.restart.guard`, restart?.guard);
-  if (Array.isArray(bundles)) for (const [i, b] of bundles.entries()) if (isObj(b)) add(`${w}.appBundles[${i}].restart`, b.restart);
+  if (Array.isArray(bundles)) {
+    for (const [i, b] of bundles.entries()) {
+      if (!isObj(b)) continue;
+      add(`${w}.appBundles[${i}].restart`, b.restart);
+      if (isObj(b.release)) for (const k of ["before", "restart", "command", "after"]) add(`${w}.appBundles[${i}].release.${k}`, b.release[k]);
+    }
+  }
   for (const [i, o] of (staleOwners ?? []).entries()) for (const k of ["restart"] as const) add(`${w}.staleOwners[${i}].${k}`, o[k]);
   for (const [l, v] of Object.entries(labelRestart ?? {})) add(`${w}.labelRestart[${JSON.stringify(l)}]`, v);
   for (const [i, c] of (checks ?? []).entries()) for (const k of ["command", "before", "after"] as const) add(`${w}.releaseChecks[${i}].${k}`, c[k]);
@@ -1175,7 +1216,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     ...(jobRunners ? { jobRunners } : {}),
     ...(staleOwners ? { staleOwners } : {}),
     ...(rootCopy ? { tailscaleRootCopy: rootCopy } : {}),
-    appBundles: ((a.appBundles as unknown[] | undefined) ?? []).map(appBundle),
+    appBundles: uniqueApps(((a.appBundles as unknown[] | undefined) ?? []).map(appBundle), w),
     pkgInstallers,
     releaseBinaries,
     notify: list(a, "notify", w),

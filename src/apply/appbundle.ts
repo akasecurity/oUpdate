@@ -31,6 +31,7 @@ import { VERDICT_CONTRACT } from "./formula.ts";
 import { blobSha256, gatherSurface, gitFailed, type Git, type GitResult } from "./surface.ts";
 import { logText, partText } from "./extensions/lane.ts";
 import { findWaiver, parseWaiverList, type Waiver } from "../waiver.ts";
+import { recordPath, Release, type RelDeps, type RelOut } from "./appbundle-release.ts";
 
 export interface AppBundle {
   name: string;
@@ -44,6 +45,17 @@ export interface AppBundle {
   restart?: string[];
   /** true: verify the new bundle and keep it beside the app as <app>.staged-oupdate-<version>; the live app is not touched (a person swaps it). Not together with `restart`. */
   stageOnly?: boolean;
+  /** Only with stageOnly: oUpdate asks for the turn, swaps the staged copy in, restarts, proves the new version and puts the old one back when the proof is not good (appbundle-release.ts). */
+  release?: AppRelease;
+}
+
+/** The release sequence of an app bundle (apply.appBundles[].release). Each argv starts with an absolute path; timeoutSec is per command. */
+export interface AppRelease {
+  before?: string[];
+  restart: string[];
+  command: string[];
+  after?: string[];
+  timeoutSec: number;
 }
 
 export interface GhAsset {
@@ -104,6 +116,12 @@ export interface AppOptions {
   waivers?: Waiver[];
   /** The detached restart's stderr file. */
   detachedLog: string;
+  /** The lock of an entry with a release block (as the release-binary lane's). */
+  lock?: { take(path: string): Promise<boolean>; release(path: string): Promise<void> };
+  /** Registers work a stop must still finish (the owed after of a release); returns its removal. */
+  onStop?: (f: (log: (line: string) => void) => Promise<void>) => () => void;
+  /** The clock of the not-judged wait (default Date.now). */
+  now?: () => number;
 }
 
 /** The waivers of a state folder, read once per run: [] and no warning when there is no file; a file that cannot be read or parsed waives nothing, with the warning line the run logs. */
@@ -180,6 +198,9 @@ Ordinary version bumps, new registry-pinned dependencies of well-known packages 
 ${VERDICT_CONTRACT}
 If FLAG, quote the specific offending line(s) verbatim and name the indicator from the list above. 12 lines max.`;
 
+/** The version a bundle's Info.plist names, or "". */
+export const appVersionOf = (env: Pick<AppEnv, "exec">, app: string): Promise<string> => plistValue(env as AppEnv, app, "CFBundleShortVersionString");
+
 /** Reads one value of an Info.plist, or "". */
 async function plistValue(env: AppEnv, app: string, key: string): Promise<string> {
   const r = await env.exec(["/usr/bin/plutil", "-extract", key, "raw", "-o", "-", join(app, "Contents", "Info.plist")]);
@@ -221,7 +242,88 @@ async function copiesBeside(env: AppEnv, app: string): Promise<Copy[] | undefine
   return out;
 }
 
+/** The deps of one entry's release: the file operations of the lane, its notice and its copy removal. */
+export function releaseDeps(env: AppEnv, b: AppBundle & { release: AppRelease }, o: AppOptions, x: { say: (s: string) => void; tell: (t: string) => Promise<boolean>; removeCopy: (p: string, why: string) => Promise<boolean>; log: string[] }): RelDeps {
+  // Every command of the release is soft: a timeout comes back as a result the sequence judges (a bad proof goes back, a hook that timed out is a failed hook), it does not
+  // throw out of the entry and leave the new version in place.
+  const exec: Exec = (argv, opts) => env.exec(argv, { ...opts, soft: true });
+  const env2: AppEnv = { ...env, exec };
+  return {
+    b,
+    exec,
+    // A file that is not there reads as undefined; one that cannot be read throws, and the sequence holds the entry for it.
+    read: async (p) => (env.readStore ? env.readStore(p) : env.read?.(p)),
+    write: async (p, text) => void (await env.write?.(p, text)),
+    mkdir: (p) => env.mkdir(p),
+    remove: (p) => env.remove(p),
+    lstat: async (p) => (await env.lstat?.(p)) ?? "none",
+    version: async (app, force) => (await plistValue(force ? { ...env2, exec: (argv, opts) => exec(argv, { ...opts, force: true }) } : env2, app, "CFBundleShortVersionString")) ?? "",
+    removeCopy: x.removeCopy,
+    backups: async () => backupsBeside(env, b.app),
+    host: o.host,
+    ...(o.logFile ? { logFile: o.logFile } : {}),
+    stateDir: o.stateDir,
+    dryRun: o.dryRun,
+    notify: x.tell,
+    say: x.say,
+    log: x.log,
+    isStopping: () => !!o.isStopping?.(),
+    ...(o.onStop ? { onStop: o.onStop } : {}),
+    newer,
+    now: o.now ?? Date.now,
+  };
+}
+
+/** The backups of this lane beside the app: real directories named exactly <app>.bak-oupdate-<x.y.z>. undefined: the listing was not made. */
+export async function backupsBeside(env: AppEnv, app: string): Promise<{ path: string; ver: string }[] | undefined> {
+  const dir = dirname(app);
+  const base = basename(app);
+  const re = new RegExp(`^${escRe(base)}\\.bak-oupdate-(\\d+\\.\\d+\\.\\d+)$`);
+  const r = await env.exec(["/usr/bin/find", `${dir}/`, "-maxdepth", "1", "-type", "d", "-name", `${escGlob(base)}.bak-oupdate-*`, "-print0"], { soft: true });
+  if (r.rc !== 0 || r.truncated || r.timedOut) return undefined;
+  const out: { path: string; ver: string }[] = [];
+  for (const p of r.out.split("\0")) {
+    const name = p.slice(p.lastIndexOf("/") + 1);
+    const m = re.exec(name);
+    if (m) out.push({ path: join(dir, name), ver: m[1]! });
+  }
+  return out;
+}
+
+/**
+ * An entry with a release block holds its own lock for the whole run of the entry: a second run leaves it alone with one line. So does an entry without the block
+ * while a release record of it is open (its old bundle may be put back), so a run with a changed config never moves a backup between two renames of another.
+ */
 export async function appBundleUpgrade(env: AppEnv, r: Reviewer, b: AppBundle, o: AppOptions): Promise<AppResult> {
+  if (o.dryRun || !o.lock) return appBundleInner(env, r, b, o);
+  if (!b.release && !(await recordIsOpen(env, o.stateDir, b.name))) return appBundleInner(env, r, b, o);
+  const dir = join(o.stateDir, "appbundle", b.name);
+  const lock = join(dir, "release.lock");
+  let held = false;
+  try {
+    await env.mkdir(dir);
+    held = await o.lock.take(lock);
+  } catch (e) {
+    return { status: "failed", note: `${b.name} FAILED: the release lock could not be taken (${e instanceof Error ? e.message : "error"})`, log: [`  ${b.name}: the release lock could not be taken`] };
+  }
+  if (!held) return { status: "unchecked", note: "", log: [`  ${b.name}: another run holds this entry's release lock; left alone`] };
+  try {
+    return await appBundleInner(env, r, b, o);
+  } finally {
+    await o.lock.release(lock).catch(() => undefined);
+  }
+}
+
+/** Whether a release record of the entry is on disk (one that cannot be read counts as open). */
+async function recordIsOpen(env: AppEnv, stateDir: string, name: string): Promise<boolean> {
+  try {
+    return (env.readStore ? await env.readStore(recordPath(stateDir, name)) : await env.read?.(recordPath(stateDir, name))) !== undefined;
+  } catch {
+    return true;
+  }
+}
+
+async function appBundleInner(env: AppEnv, r: Reviewer, b: AppBundle, o: AppOptions): Promise<AppResult> {
   const log: string[] = [];
   const say = (s: string) => void log.push(`  ${b.name}: ${s}`);
   /** true: the notice was sent (no notify command counts as sent). */
@@ -254,58 +356,9 @@ export async function appBundleUpgrade(env: AppEnv, r: Reviewer, b: AppBundle, o
   } catch {
     return failed("asset is not a valid regular expression");
   }
-  const oldVer = await plistValue(env, b.app, "CFBundleShortVersionString");
-  const bundleId = await plistValue(env, b.app, "CFBundleIdentifier");
-  const team = await teamOf(env, b.app);
-  if (!oldVer || !bundleId || !team) return failed(`cannot read the installed bundle (version '${oldVer}', id '${bundleId}', team '${team}')`);
-
-  let rels: GhRelease[];
-  try {
-    rels = await env.releases(b.repo);
-  } catch (e) {
-    return failed(`cannot list releases (${e instanceof Error ? e.message : "error"})`);
-  }
-  const rel = latestStable(rels);
-  if (!rel) return failed("no stable release found");
-  const newVer = rel.tag_name.replace(/^v/, "");
-
-  // A check gives one of three answers: it passes, it says no, or it was not made (killed, timed out, not started, not spawned, over its output bound, or
-  // oupdate is stopping). Only "says no" ever touches a staged copy. Without stageOnly nothing of this applies: the checks read as they always did.
-  type Check = { kind: "ok" } | { kind: "bad"; why: string } | { kind: "unchecked"; why: string };
-  const detect = !!b.stageOnly;
-  const check = async (path: string): Promise<Check> => {
-    let unmade: string | undefined;
-    const ex: Exec = async (argv, opts) => {
-      const r = await env.exec(argv, detect ? { ...opts, soft: true } : opts);
-      if (detect && (r.rc >= 125 || r.timedOut || r.err.includes(STOPPING_NOT_STARTED))) unmade ??= `${basename(argv[0] ?? "")} ${r.timedOut ? "timed out" : `ended ${r.rc}`}`;
-      return r;
-    };
-    const e2: AppEnv = { ...env, exec: ex };
-    const notMade = (): Check | undefined => (detect && (unmade || o.isStopping?.()) ? { kind: "unchecked", why: `the check was not made (${unmade ?? "oupdate is stopping"})` } : undefined);
-    const newId = await plistValue(e2, path, "CFBundleIdentifier");
-    const newVerPlist = await plistValue(e2, path, "CFBundleShortVersionString");
-    const newTeam = await teamOf(e2, path);
-    let c = notMade();
-    if (c) return c;
-    if (newId !== bundleId) return { kind: "bad", why: `bundle id changed ${bundleId} → ${newId}` };
-    if (newTeam !== team) return { kind: "bad", why: `signer Team ID changed ${team} → ${newTeam || "unsigned"}` };
-    if (newVerPlist !== newVer) return { kind: "bad", why: `bundle says version ${newVerPlist}, the release is ${newVer}` };
-    const cs = await ex(["/usr/bin/codesign", "--verify", "--deep", "--strict", path]);
-    c = notMade();
-    if (c) return c;
-    if (cs.rc !== 0) return { kind: "bad", why: "codesign --verify --deep --strict fails on the new bundle" };
-    const ok = await realGates(ex).notarized(path, team);
-    c = notMade();
-    if (c) return c;
-    if (!ok) return { kind: "bad", why: `Gatekeeper does not accept the new bundle as notarized Developer ID code of ${team}` };
-    return { kind: "ok" };
-  };
-
   // Names beside the app are built once, from the folder and the file name (so a configured "/Applications//X.app" gives the same path the listing does).
   const pathOf = (suffix: string) => join(dirname(b.app), `${basename(b.app)}${suffix}`);
-  const stagePath = pathOf(`.staged-oupdate-${newVer}`);
   const tmpGone = pathOf(".removing-oupdate");
-  const noticePath = join(o.stateDir, "appbundle", b.name, "noticed");
   const keep = (why: string): false => {
     say(why);
     return false;
@@ -349,6 +402,76 @@ export async function appBundleUpgrade(env: AppEnv, r: Reviewer, b: AppBundle, o
       return false;
     }
   };
+  // An entry with a release block finishes an open release first, before the network and before the installed bundle is read.
+  const rl = b.release ? new Release(releaseDeps(env, b as AppBundle & { release: AppRelease }, o, { say, tell, removeCopy, log })) : undefined;
+  // An entry whose block was taken out of the config (stageOnly or not) while a release is open: the old bundle still goes back. With no record it changes nothing.
+  if (!rl) {
+    const gone = await new Release(releaseDeps(env, { ...b, release: { restart: [], command: [], timeoutSec: 1 } }, o, { say, tell, removeCopy, log })).openGone();
+    if (gone.kind === "result") return fin({ status: gone.status, note: gone.note, log });
+  }
+  const ended = (x: RelOut): AppResult | undefined => (x.kind === "result" ? fin({ status: x.status, note: x.note, log }) : undefined);
+  if (rl) {
+    let open: RelOut;
+    try {
+      open = await rl.open();
+    } catch (e) {
+      return failed(`the release record could not be handled (${e instanceof Error ? e.message : "error"}), see the log of this run for what was moved`);
+    }
+    const done = ended(open);
+    if (done) return done;
+  }
+  const oldVer = await plistValue(env, b.app, "CFBundleShortVersionString");
+  const bundleId = await plistValue(env, b.app, "CFBundleIdentifier");
+  const team = await teamOf(env, b.app);
+  if (!oldVer || !bundleId || !team) {
+    const lying = b.release ? ((await backupsBeside(env, b.app).catch(() => undefined)) ?? []).map((x) => x.path) : [];
+    return failed(`cannot read the installed bundle (version '${oldVer}', id '${bundleId}', team '${team}')${lying.length ? `, a backup of this app lies at ${lying.join(" and ")}` : ""}`);
+  }
+
+  let rels: GhRelease[];
+  try {
+    rels = await env.releases(b.repo);
+  } catch (e) {
+    return failed(`cannot list releases (${e instanceof Error ? e.message : "error"})`);
+  }
+  const rel = latestStable(rels);
+  if (!rel) return failed("no stable release found");
+  const newVer = rel.tag_name.replace(/^v/, "");
+
+  // A check gives one of three answers: it passes, it says no, or it was not made (killed, timed out, not started, not spawned, over its output bound, or
+  // oupdate is stopping). Only "says no" ever touches a staged copy. Without stageOnly nothing of this applies: the checks read as they always did.
+  type Check = { kind: "ok" } | { kind: "bad"; why: string } | { kind: "unchecked"; why: string };
+  const detect = !!b.stageOnly;
+  const check = async (path: string): Promise<Check> => {
+    let unmade: string | undefined;
+    const ex: Exec = async (argv, opts) => {
+      const r = await env.exec(argv, detect ? { ...opts, soft: true } : opts);
+      if (detect && (r.rc >= 125 || r.timedOut || r.err.includes(STOPPING_NOT_STARTED))) unmade ??= `${basename(argv[0] ?? "")} ${r.timedOut ? "timed out" : `ended ${r.rc}`}`;
+      return r;
+    };
+    const e2: AppEnv = { ...env, exec: ex };
+    const notMade = (): Check | undefined => (detect && (unmade || o.isStopping?.()) ? { kind: "unchecked", why: `the check was not made (${unmade ?? "oupdate is stopping"})` } : undefined);
+    const newId = await plistValue(e2, path, "CFBundleIdentifier");
+    const newVerPlist = await plistValue(e2, path, "CFBundleShortVersionString");
+    const newTeam = await teamOf(e2, path);
+    let c = notMade();
+    if (c) return c;
+    if (newId !== bundleId) return { kind: "bad", why: `bundle id changed ${bundleId} → ${newId}` };
+    if (newTeam !== team) return { kind: "bad", why: `signer Team ID changed ${team} → ${newTeam || "unsigned"}` };
+    if (newVerPlist !== newVer) return { kind: "bad", why: `bundle says version ${newVerPlist}, the release is ${newVer}` };
+    const cs = await ex(["/usr/bin/codesign", "--verify", "--deep", "--strict", path]);
+    c = notMade();
+    if (c) return c;
+    if (cs.rc !== 0) return { kind: "bad", why: "codesign --verify --deep --strict fails on the new bundle" };
+    const ok = await realGates(ex).notarized(path, team);
+    c = notMade();
+    if (c) return c;
+    if (!ok) return { kind: "bad", why: `Gatekeeper does not accept the new bundle as notarized Developer ID code of ${team}` };
+    return { kind: "ok" };
+  };
+
+  const stagePath = pathOf(`.staged-oupdate-${newVer}`);
+  const noticePath = join(o.stateDir, "appbundle", b.name, "noticed");
   /** A staged copy whose check said no loses the ready name at once: renamed to <app>.failed-oupdate-<version>, said in the summary and in one notice. false: it could not be moved and is still at the ready name. */
   const failCopy = async (c: Copy, why: string): Promise<boolean> => {
     const to = pathOf(`.failed-oupdate-${c.ver}`);
@@ -443,12 +566,23 @@ export async function appBundleUpgrade(env: AppEnv, r: Reviewer, b: AppBundle, o
     return fin({ status: "staged", note: `${b.name} staged: ${newVer} is ready at ${path}, ${how}`, log });
   };
   const unchecked = (): AppResult => fin({ status: "unchecked", note: "", log });
+  /** The verified copy is released by oUpdate itself (the release block): the sequence of appbundle-release.ts. The notice and the "a person swaps it" note are not sent. */
+  const releaseNow = async (path: string): Promise<AppResult> => {
+    // A dry run does not get here from a staged copy it has not made; it says what the sequence would do.
+    const out = await rl!.start(oldVer, newVer, path);
+    return ended(out) ?? unchecked();
+  };
 
   if (!newer(rel.tag_name, oldVer)) {
     say(`current (${oldVer}; latest stable ${newVer})`);
     return fin({ status: "current", note: "", log });
   }
   say(`${oldVer} → ${newVer}`);
+  if (rl) {
+    const gated = await rl.gate(newVer);
+    const done = gated && ended(gated);
+    if (done) return done;
+  }
 
   // Something at the staged path that this lane cannot read as its own copy is no place to stage: one line before any review or download (a hold; with the listing
   // not made and a directory there it is "not checked", nothing touched).
@@ -466,6 +600,7 @@ export async function appBundleUpgrade(env: AppEnv, r: Reviewer, b: AppBundle, o
     if (ours) {
       const c = await check(ours.path);
       if (c.kind === "ok") {
+        if (rl) return releaseNow(ours.path);
         await afterReady(ours.path);
         return stagedResult(ours.path);
       }
@@ -577,7 +712,7 @@ Artifact: the project's own signed, notarized app bundle from its GitHub release
   say(`release surface APPROVEd (${g.surface.files.length} surface files)`);
 
   if (o.dryRun) {
-    say(b.stageOnly ? `dry-run: would stage ${asset.name} as ${stagePath} (the live app is not touched)` : `dry-run: would install ${asset.name}`);
+    say(b.release ? `dry-run: would stage ${asset.name} as ${stagePath}, then release it: ${b.release.before ? "before, " : ""}swap, restart, command${b.release.after ? ", after" : ""}` : b.stageOnly ? `dry-run: would stage ${asset.name} as ${stagePath} (the live app is not touched)` : `dry-run: would install ${asset.name}`);
     return fin({ status: "dry-run", note: "", log });
   }
 
@@ -644,6 +779,7 @@ Artifact: the project's own signed, notarized app bundle from its GitHub release
       // mv onto an existing directory would move the copy INTO it: a path that is there is never a target.
       if ((await env.lstat(stagePath)) !== "none") return await failed(`${stagePath} already exists — not overwriting it`);
       if ((await env.exec(["/bin/mv", staged, stagePath])).rc !== 0) return await failed(`cannot move the verified copy to ${stagePath}`);
+      if (rl) return await releaseNow(stagePath);
       await afterReady(stagePath);
       return stagedResult(stagePath);
     }

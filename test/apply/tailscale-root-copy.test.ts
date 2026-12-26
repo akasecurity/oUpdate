@@ -122,6 +122,13 @@ describe("config: tailscaleRootCopy", () => {
     // The real shape of a running job still passes this check.
     expect(await notReady({ job: {} })).toBe("");
   });
+  test("every argv of an app bundle's release block is checked too: a command that names the job is refused (OUP-744)", () => {
+    const kick = ["/bin/launchctl", "kickstart", "-k", `system/${LABEL}`];
+    const ok = { restart: ["/opt/x.test/restart"], command: ["/opt/x.test/check"] };
+    for (const k of ["before", "restart", "command", "after"]) {
+      expect(bad({ appBundles: [{ name: "x", app: "/Applications/X.app", repo: "own/x", asset: "x", stageOnly: true, release: { ...ok, [k]: kick } }], tailscaleRootCopy: RC })).toThrow(`apply.appBundles[0].release.${k} names ${LABEL}`);
+    }
+  });
   test("a command that names the job is refused wherever it is written: a runningApps argv, a runtime restart, an app bundle's restart, a staleOwners restart argv (OUP-711)", () => {
     // Fails on: config.ts rootCopyArgvs / the `argvs` refusal removed: each of these loaded and could kickstart the copy outside the root step.
     const kick = ["/bin/launchctl", "kickstart", "-k", `system/${LABEL}`];
