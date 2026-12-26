@@ -36,6 +36,7 @@
   "test/export-public.test.ts",
   "test/fw-allow-script.test.ts",
   "test/os-update-script.test.ts",
+  "test/gate-stuck.test.ts",
   "test/gate.test.ts",
   "test/host-npm-line.test.ts",
   "test/http-timeout.test.ts",
@@ -245,6 +246,7 @@
   "test/vendor-claude-code.test.ts",
   "test/advisory-page-token.test.ts",
   "test/review-named-files.test.ts",
+  "test/review-over-cap.test.ts",
   "test/waiver.test.ts",
   "test/install-closure-blank-lines-cost.test.ts",
   "test/install-closure-run-unread.test.ts"

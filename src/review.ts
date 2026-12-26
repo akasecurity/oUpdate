@@ -3,6 +3,7 @@
 // the update. Later layers still run after an earlier stop, so a replay shows
 // what each layer would have done on its own.
 
+import { ArtifactCapError } from "./artifact.ts";
 import { mayAskAgain } from "./apply/ground.ts";
 import { isRegistrySignal, publisherSignals } from "./publisher-signals.ts";
 import { findWaiver, sha256Hex, type Waiver } from "./waiver.ts";
@@ -23,6 +24,10 @@ export interface LayerVerdict {
   layer: LayerName;
   verdict: "pass" | "stop" | "error" | "skipped";
   detail: string;
+  /** On a reviewer error: the kind of the attempt that decided, and the part it was for ("3/9"). */
+  failure?: { kind: ReviewerFailure; part: string };
+  /** A reviewer's FLAG: it quotes the release, not this machine. */
+  finding?: true;
 }
 
 /** What a review call may be told: `timeoutMs` caps how long this call may take, all its tries included. */
@@ -37,9 +42,12 @@ export interface ReviewCallOptions {
  * redirect, a header mismatch, a bad or skipped base. A 2xx body cut by the caller's cap is capped, the caller's budget
  * stop.
  */
+/** Why a review call gave no answer, as the adapter that made it knows it. "too-large": the server refuses the request as it is. */
+export type ReviewerFailure = "outage" | "timeout" | "empty" | "cut-off" | "too-large" | "other";
+
 export class ReviewerError extends Error {
   /** `capped`: the call ran out of the time the caller gave it (ReviewCallOptions.timeoutMs); always transient. */
-  constructor(message: string, readonly transient = false, readonly capped = false) {
+  constructor(message: string, readonly transient = false, readonly capped = false, readonly kind: ReviewerFailure = "other") {
     super(message);
   }
 }
@@ -2798,13 +2806,14 @@ async function reviewPart(reviewer: Reviewer, prompt: string, i: number, n: numb
     return left !== undefined && left <= 0;
   };
   const transient = (e: unknown) => e instanceof ReviewerError && e.transient;
+  const failed = (message: string, e: unknown) => Object.assign(new Error(message), { failure: { kind: e instanceof ReviewerError ? e.kind : "other", part: `${i + 1}/${n}` } });
   try {
     return await reviewer.review(prompt, cap());
   } catch (e) {
     // A failure that came once the budget was spent (a 401 after a stalled fallback) is the budget stop, with the failure named, not a plain reviewer failure.
     if (!transient(e)) {
       if (spent()) return { spent: `part ${i + 1}/${n}: ${msg(e)}` };
-      throw new Error(`part ${i + 1}/${n} failed: ${msg(e)}`);
+      throw failed(`part ${i + 1}/${n} failed: ${msg(e)}`, e);
     }
     if (spent() || (e as ReviewerError).capped) return { spent: `part ${i + 1}/${n}: ${msg(e)}` };
     first = e;
@@ -2813,7 +2822,7 @@ async function reviewPart(reviewer: Reviewer, prompt: string, i: number, n: numb
     return await reviewer.review(prompt, cap());
   } catch (e) {
     if (transient(e) && (spent() || (e as ReviewerError).capped)) return { spent: `part ${i + 1}/${n}: ${msg(e)}` };
-    throw new Error(`part ${i + 1}/${n} failed twice: ${msg(e)}${msg(first) === msg(e) ? "" : ` (first try: ${msg(first)})`}`);
+    throw failed(`part ${i + 1}/${n} failed twice: ${msg(e)}${msg(first) === msg(e) ? "" : ` (first try: ${msg(first)})`}`, e);
   }
 }
 
@@ -2880,6 +2889,8 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
   const scanHits = new Set<string>();
   const needArtifacts = on("prepass") || on("reviewer") || (on("scan") && !!input.scanner);
   let artifactError: string | undefined;
+  // Over a size cap the release reads the same way on every run: a person decides, and nothing tries it again.
+  let overCap: string | undefined;
   if (needArtifacts) {
     try {
       artifacts = await input.loadArtifacts();
@@ -2887,6 +2898,7 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
       result.prepass = pre;
     } catch (e) {
       artifactError = `artifacts unavailable: ${String(e)}`;
+      if (e instanceof ArtifactCapError && on("reviewer")) overCap = e.message;
     }
   }
 
@@ -2901,7 +2913,8 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
   }
 
   if (on("prepass")) {
-    if (!pre) layers.push({ layer: "prepass", verdict: "error", detail: artifactError ?? "no artifacts" });
+    if (overCap) layers.push({ layer: "prepass", verdict: "skipped", detail: "not run: the artifact is over a size cap" });
+    else if (!pre) layers.push({ layer: "prepass", verdict: "error", detail: artifactError ?? "no artifacts" });
     else
       layers.push(
         pre.hard.length
@@ -2912,7 +2925,8 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
 
   // New scanner findings are soft signals: they go to the reviewer and into its priority files.
   if (on("scan") && input.scanner) {
-    if (!artifacts || !pre) layers.push({ layer: "scan", verdict: "error", detail: artifactError ?? "no artifacts" });
+    if (overCap) layers.push({ layer: "scan", verdict: "skipped", detail: "not run: the artifact is over a size cap" });
+    else if (!artifacts || !pre) layers.push({ layer: "scan", verdict: "error", detail: artifactError ?? "no artifacts" });
     else
       try {
         const ch = changedFiles(artifacts.old, artifacts.new);
@@ -2931,7 +2945,8 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
   } else layers.push({ layer: "scan", verdict: "skipped", detail: input.scanner ? "not selected" : "no scanner given" });
 
   if (on("reviewer")) {
-    if (!input.reviewer) layers.push({ layer: "reviewer", verdict: "error", detail: "no reviewer configured" });
+    if (overCap) layers.push({ layer: "reviewer", verdict: "stop", detail: `too large for model review: ${overCap}` });
+    else if (!input.reviewer) layers.push({ layer: "reviewer", verdict: "error", detail: "no reviewer configured" });
     else if (!artifacts || !pre) layers.push({ layer: "reviewer", verdict: "error", detail: artifactError ?? "no artifacts" });
     else {
       const cap = input.chunkChars ?? DEFAULT_CHUNK_CHARS;
@@ -3077,14 +3092,14 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
         } else if (scope === "ranked")
           layers.push(
             flagged.length
-              ? { layer: "reviewer", verdict: "stop", detail: `${input.reviewer.name} FLAG on ranked part(s) ${parts} of ${texts.length} reviewed; ${note}${unverifiedNote(unverified, flagAt)}` }
+              ? { layer: "reviewer", verdict: "stop", finding: true, detail: `${input.reviewer.name} FLAG on ranked part(s) ${parts} of ${texts.length} reviewed; ${note}${unverifiedNote(unverified, flagAt)}` }
               : { layer: "reviewer", verdict: "stop", detail: `${overPriority}; ${input.reviewer.name} APPROVE on the top ${chunks.length} ranked part(s); ${note}; needs a human` },
           );
         else if (scope === "signal")
           // A narrowed review never lands an update: an APPROVE leaves the unread files for a human.
           layers.push(
             flagged.length
-              ? { layer: "reviewer", verdict: "stop", detail: `${input.reviewer.name} FLAG on signal part(s) ${parts} of ${chunks.length}${readNote}; ${note}${unverifiedNote(unverified, flagAt)}` }
+              ? { layer: "reviewer", verdict: "stop", finding: true, detail: `${input.reviewer.name} FLAG on signal part(s) ${parts} of ${chunks.length}${readNote}; ${note}${unverifiedNote(unverified, flagAt)}` }
               : { layer: "reviewer", verdict: "stop", detail: `${overPriority}; ${input.reviewer.name} APPROVE on the signal files (${chunks.length} part(s)), ${note}; needs a human` },
           );
         else if (scope === "priority" && overFull && !flagged.length)
@@ -3106,13 +3121,14 @@ export async function reviewUpdate(input: ReviewInput): Promise<ReviewResult> {
         else
           layers.push(
             flagged.length
-              ? { layer: "reviewer", verdict: "stop", detail: `${input.reviewer.name} FLAG on part(s) ${parts} of ${chunks.length}${readNote}${note}${flagReason(texts[flagAt]!)}${unverifiedNote(unverified, flagAt)}` }
+              ? { layer: "reviewer", verdict: "stop", finding: true, detail: `${input.reviewer.name} FLAG on part(s) ${parts} of ${chunks.length}${readNote}${note}${flagReason(texts[flagAt]!)}${unverifiedNote(unverified, flagAt)}` }
               : { layer: "reviewer", verdict: "pass", detail: `${input.reviewer.name} APPROVE on ${chunks.length} part(s)${note}` },
           );
         // At the end: readers match the start of the detail.
         if (reasked.length) layers[layers.length - 1]!.detail += `; part(s) ${reasked.join(", ")} re-asked: line 1 was neither APPROVE nor FLAG`;
       } catch (e) {
-        layers.push({ layer: "reviewer", verdict: "error", detail: String(e) });
+        const failure = (e as { failure?: LayerVerdict["failure"] }).failure;
+        layers.push({ layer: "reviewer", verdict: "error", detail: String(e), ...(failure ? { failure } : {}) });
       }
     }
   } else layers.push({ layer: "reviewer", verdict: "skipped", detail: "not selected" });

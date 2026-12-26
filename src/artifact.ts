@@ -339,6 +339,8 @@ export function markUnstored(notes: readonly TarNote[], unstored: ReadonlySet<st
 
 /** A size limit of readArtifact (entries, declared bytes, unpacked bytes) or of a caller's own download: tell it from any other error by type, never by its text, which can carry a member name the package's author chose. */
 export class ArtifactCapError extends Error {}
+/** The artifact's name for a cap message, never the folder it is in: the message reaches a PR comment. */
+const fileName = (path: string) => path.slice(path.lastIndexOf("/") + 1).replace(/[\x00-\x1f\x7f]+/g, " ");
 
 export async function readArtifact(path: string, opts: { passphrase?: string; maxBytes?: number; maxEntries?: number; maxListBytes?: number } = {}): Promise<FileMap> {
   const maxBytes = opts.maxBytes ?? MAX_TOTAL_BYTES;
@@ -359,14 +361,14 @@ export async function readArtifact(path: string, opts: { passphrase?: string; ma
   // Only a file, a directory, a symlink and a hard link may appear (type letters -, d, l, h). A FIFO, device, socket, door, whiteout
   // or an unknown type is refused: bsdtar sniffs the format from the bytes, so a ".tgz" can really be a zip with a socket mode.
   if (listing.some((l) => !"-dlh".includes(l[0] ?? "?"))) throw new Error(`special file in ${path}`);
-  if (listing.length > maxEntries) throw new ArtifactCapError(`artifact has ${listing.length} entries, over the ${maxEntries} cap: ${path}`);
+  if (listing.length > maxEntries) throw new ArtifactCapError(`artifact has ${listing.length} entries, over the ${maxEntries} cap by ${listing.length - maxEntries}: ${fileName(path)}`);
   let declared = 0;
   for (const l of listing) {
     const m = /^\S+\s+\d+\s+\d+\s+\d+\s+(\d+)\s/.exec(l);
     if (!m) throw new Error(`unreadable entry size in ${path}: ${l.slice(0, 200)}`);
     declared += Number(m[1]);
   }
-  if (declared > maxBytes) throw new ArtifactCapError(`artifact declares ${declared} bytes, over the ${maxBytes} cap: ${path}`);
+  if (declared > maxBytes) throw new ArtifactCapError(`artifact declares ${declared} bytes, over the ${maxBytes} cap by ${declared - maxBytes}: ${fileName(path)}`);
   const dir = mkdtempSync(join(tmpdir(), "oupdate-unpack-"));
   try {
     run(["-xf", path, "-C", dir, "--no-same-owner", "--no-same-permissions", ...(opts.passphrase ? ["--passphrase", opts.passphrase] : [])]);
@@ -379,13 +381,13 @@ export async function readArtifact(path: string, opts: { passphrase?: string; ma
         if (st.isDirectory()) walk(r);
         else if (st.isFile()) {
           total += st.size;
-          if (total > maxBytes) throw new ArtifactCapError(`artifact over ${maxBytes} bytes unpacked: ${path}`);
+          if (total > maxBytes) throw new ArtifactCapError(`artifact over ${maxBytes} bytes unpacked: ${fileName(path)}`);
           out.set(r, new Uint8Array(readFileSync(join(dir, r))));
         } else if (st.isSymbolicLink()) {
           // Not followed: the entry is its target, which is what pip writes for a wheel's symlink entry.
           const bytes = markLink(new Uint8Array(readlinkSync(join(dir, r), { encoding: "buffer" })));
           total += bytes.length;
-          if (total > maxBytes) throw new ArtifactCapError(`artifact over ${maxBytes} bytes unpacked: ${path}`);
+          if (total > maxBytes) throw new ArtifactCapError(`artifact over ${maxBytes} bytes unpacked: ${fileName(path)}`);
           out.set(r, bytes);
         } else throw new Error(`special file in ${path}: ${r}`);
       }
