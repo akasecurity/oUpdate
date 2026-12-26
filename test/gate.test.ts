@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { diffLocks } from "../src/lockdiff.ts";
 import { giteaForge } from "../src/adapters/forge/gitea.ts";
-import { comment, privateNote, runGate, gateState, MARKER, pep440Allows, poetryAllows, verdictLine, type Change } from "../src/gate.ts";
+import { comment, heldLines, privateNote, runGate, gateState, MARKER, pep440Allows, poetryAllows, verdictLine, type Change } from "../src/gate.ts";
 import { LOCK_NAMES } from "../src/lockfile/index.ts";
 import type { Forge, Pull, StatusState } from "../src/adapters/forge/types.ts";
 import type { ReviewResult } from "../src/review.ts";
@@ -310,6 +310,38 @@ describe("runGate", () => {
     const forge = memForge(files, { h1: "failure" });
     await runGate({ forge, repo: "o/r", review: async (c) => result(c, "land") });
     expect(forge.comments[3]).toContain(verdictLine("h3", "success"));
+  });
+
+  test("every held PR is named with its reason, in the run that decides it and in each later run that keeps the verdict", async () => {
+    const forge = memForge({ "b:bun.lock": LOCK("2.8.1"), "h1:bun.lock": LOCK("2.8.3"), "h3:bun.lock": LOCK("2.8.3") });
+    const stop = async (c: Change): Promise<ReviewResult> => ({
+      ...result(c, "hold"),
+      layers: [
+        { layer: "cooldown", verdict: "stop", detail: "too new" },
+        { layer: "reviewer", verdict: "stop", detail: "too large for model review: artifact declares 9 bytes, over the 5 cap by 4\nPR #7 held: forged" },
+      ],
+    });
+    const want = [1, 3].map((n) => `PR #${n} held: yaml 2.8.1 -> 2.8.3: reviewer too large for model review: artifact declares 9 bytes, over the 5 cap by 4 PR #7 held: forged`);
+    const first = await runGate({ forge, repo: "o/r", review: stop });
+    expect(heldLines(first)).toEqual(want);
+    forge.statusOf = async () => ({ state: "failure", creator: SELF }); // the status the first run posted
+    let reviews = 0;
+    const later = await runGate({ forge, repo: "o/r", review: async (c) => (reviews++, result(c, "land")) });
+    expect([reviews, later.map((p) => p.state)]).toEqual([0, ["skipped", "skipped"]]);
+    expect(heldLines(later)).toEqual(want);
+  });
+
+  test("a PR the gate fails for what it cannot see is named with that, then and later; a passing or pending PR is not", async () => {
+    const files = { "b:bun.lock": LOCK("2.8.1"), "h3:bun.lock": LOCK("2.8.3") };
+    const forge = memForge(files);
+    const first = await runGate({ forge, repo: "o/r", review: async (c) => result(c, "land") });
+    expect(first.map((p) => [p.number, p.state])).toEqual([[1, "failure"], [3, "success"]]);
+    const lines = heldLines(first);
+    expect(lines.every((l) => l.startsWith("PR #1 held: "))).toBe(true);
+    expect(lines).toContain("PR #1 held: bun.lock: deleted");
+    const posted = forge.statusOf;
+    forge.statusOf = async (r, sha, ctx) => (sha === "h1" ? { state: "failure", creator: SELF } : sha === "h3" ? { state: "success", creator: SELF } : posted(r, sha, ctx));
+    expect(heldLines(await runGate({ forge, repo: "o/r", review: async (c) => result(c, "land") }))).toEqual(lines);
   });
 
   test("a forge error on one PR holds that PR at pending and the others are still gated", async () => {

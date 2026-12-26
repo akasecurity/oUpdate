@@ -126,6 +126,8 @@ The advisory layer splits OSV entries in two:
 
 Heads that already have a success or failure this gate's token posted, and whose comment from the same token names that head and that verdict, are skipped. A status with the `oupdate/review` context posted by anyone else, or one from the gate's login without that comment (another workflow sharing the Actions `GITHUB_TOKEN` can post as `github-actions[bot]`), is not trusted, and the PR is reviewed again. A PR whose changes all read clean also gets the comment, so its verdict can be kept. With a `--state-dir`, a verdict is also kept only while the waivers recorded for the packages that PR changes are the ones it was reached under (its comment names a fingerprint of them); adding or removing such a waiver reviews that PR again, and a waiver for any other package leaves it alone. While the store holds any waiver, keeping a verdict reads the PR's lockfiles (base and head of each lockfile name the gate looks for: 12 reads per PR per run with the default list, two per `--lock` path otherwise) to learn which packages it changes; with no waiver in the store nothing is read. GitHub, Gitea and API-compatible forges (Forgejo) are supported.
 
+For each PR that fails, the run prints one `PR #<number> held: <reason>` line per reason, on the run that decides it and on each later run that skips that head, so the run's output alone lists what waits for a person.
+
 ### On GitHub
 
 The gate reports with a commit status, not a check run, so it works with the Actions `GITHUB_TOKEN` and with a personal access token alike, and branch protection can require `oupdate/review` like any other check. Lockfiles are read raw, so a `package-lock.json` over 1 MB is read in full.
