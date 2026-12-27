@@ -122,3 +122,34 @@ export function hardlinkTar(file: string, links: [string, string][]): string {
   writeFileSync(file, Buffer.concat([...blocks, Buffer.alloc(1024)]));
   return file;
 }
+
+/**
+ * Runs `fn` with bsdtar's reader folding AppleDouble members, as it does by default on macOS: elsewhere it is off, so a test of the `!mac-ext` option could
+ * never fail there. `TAR_READER_OPTIONS` is read by every bsdtar the code spawns, and the `--options` of the code come after it and win.
+ */
+export async function withFolding<T>(fn: () => Promise<T>): Promise<T> {
+  const was = process.env.TAR_READER_OPTIONS;
+  process.env.TAR_READER_OPTIONS = "mac-ext";
+  try {
+    return await fn();
+  } finally {
+    if (was === undefined) delete process.env.TAR_READER_OPTIONS;
+    else process.env.TAR_READER_OPTIONS = was;
+  }
+}
+
+/**
+ * A layer that holds an AppleDouble member (`._name`, which macOS bsdtar folds into the metadata of `name` and leaves out of a listing and a stream
+ * unless told not to) beside an ordinary file, written without folding it so that the tar really holds it. The tar's own bytes are checked.
+ */
+export function appleDoubleTar(dir: string, tag: string, doubled: string): string {
+  const root = join(dir, `${tag}.apple`);
+  mkdirSync(join(root, "z"), { recursive: true });
+  writeFileSync(join(root, doubled), "appledouble bytes");
+  writeFileSync(join(root, "z/last"), "last");
+  const tar = join(dir, `${tag}.apple.tar`);
+  const r = Bun.spawnSync(["bsdtar", "--no-mac-metadata", "--uid", "0", "--gid", "0", "--numeric-owner", "-cf", tar, "-C", root, doubled, "z/last"], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+  if (r.exitCode !== 0) throw new Error(`bsdtar ${tar}: ${r.stderr.toString()}`);
+  if (!readFileSync(tar).includes(doubled)) throw new Error(`${tar} does not hold ${doubled}`);
+  return tar;
+}

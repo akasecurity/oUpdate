@@ -3,7 +3,9 @@ import { describe, expect, test } from "bun:test";
 import { detailLines, diffIndexes, dirChange, EXACT_MANDATORY, holderDirs, LAYER_BUDGET, linkAliases, reviewLayers, type LayerBudget } from "../src/image-layers.ts";
 import { LayerStore, LIMITS, MergedIndex, parseListing, type FsNode, type LayerListing } from "../src/oci-fs.ts";
 import type { ImageEvidence } from "../src/targets/broker/answer.ts";
-import { bareTar, fakeLayers, hardlinkTar, noDetail, specLayers, withTmp, type LayerSpec } from "./oci-helpers.ts";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { appleDoubleTar, bareTar, fakeLayers, hardlinkTar, noDetail, specLayers, withFolding, withTmp, type LayerSpec } from "./oci-helpers.ts";
 import { ROW_TIMEOUT_MS } from "./machine-speed.ts";
 
 const EV: ImageEvidence = { entrypoint: '["/app/server"]', cmd: "null", history: [] };
@@ -63,6 +65,68 @@ describe("same-size files that cannot be compared are held, never the same (OUP-
     await withTmp(async (dir) => {
       const store = new LayerStore(dir, { ...LIMITS, maxCompared: 100 });
       await expect(reviewLayers({ old: specLayers(dir, "o", [big]), new: specLayers(dir, "n", [{ ...big, "etc/note": "a" }]), newEvidence: EV, store })).rejects.toThrow(/content compared passes the 100 byte cap/);
+    });
+  });
+});
+
+describe("an AppleDouble member in a layer (OUP-850)", () => {
+  test("a ._name file a new layer adds is in the review, named, not folded away", async () => {
+    // Fails on: the bsdtar calls of oci-fs.ts without `--options !mac-ext`: macOS bsdtar left ._payload out of the listing, so the review of the layer said nothing of it.
+    const r = await withFolding(() => withTmp(async (dir) => {
+      const store = new LayerStore(dir, LIMITS);
+      const res = await reviewLayers({ old: specLayers(dir, "o", [{ "etc/keep": "k" }]), new: specLayers(dir, "n", [{ "etc/keep": "k" }, { tar: appleDoubleTar(dir, "n", "._payload") }]), newEvidence: EV, store });
+      return [...res.extra, ...res.parts, ...res.hits].join("\n");
+    }));
+    expect(r).toContain("._payload");
+  });
+});
+
+/** The layer of two entries for one name, of different sizes: the second is the last, so the listing says its size and the stream holds both. */
+function twiceTar(dir: string, tag: string, first: string, last: string): string {
+  const tar = join(dir, `${tag}.twice.tar`);
+  for (const [i, text] of [first, last].entries()) {
+    const root = join(dir, `${tag}.twice${i}`);
+    mkdirSync(join(root, "opt"), { recursive: true });
+    writeFileSync(join(root, "opt/tool"), text);
+    const r = Bun.spawnSync(["bsdtar", i ? "-rf" : "-cf", tar, "--uid", "0", "--gid", "0", "--numeric-owner", "-C", root, "opt/tool"]);
+    if (r.exitCode !== 0) throw new Error(`bsdtar ${tar}: ${r.stderr.toString()}`);
+  }
+  return tar;
+}
+
+describe("how the review compares same-size files (OUP-851)", () => {
+  test("the files of a layer are hashed in one pass over it, not one bsdtar call each", async () => {
+    // Fails on: diffIndexes (image-layers.ts) without its two hashAll calls: every same-size file then costs its own bsdtar call and the pair of a large image runs for twenty minutes.
+    const files = Object.fromEntries(["a", "b", "c", "d", "e", "f"].map((n) => [`opt/tool/${n}`, `${n}`.repeat(40)]));
+    await withTmp(async (dir) => {
+      const log = join(dir, "calls.log");
+      const shim = join(dir, "shim");
+      mkdirSync(shim);
+      const real = Bun.which("bsdtar")!;
+      writeFileSync(join(shim, "bsdtar"), `#!/bin/sh\necho "$*" >> '${log}'\nexec '${real}' "$@"\n`);
+      chmodSync(join(shim, "bsdtar"), 0o755);
+      const was = process.env.PATH;
+      process.env.PATH = `${shim}:${was}`;
+      try {
+        const store = new LayerStore(dir, LIMITS);
+        const r = await reviewLayers({ old: specLayers(dir, "o", [files]), new: specLayers(dir, "n", [{ ...files, "etc/new-note": "a" }]), newEvidence: EV, store });
+        expect([...r.extra, ...r.parts].join("\n")).not.toContain("opt/tool");
+      } finally {
+        process.env.PATH = was;
+      }
+      const reads = readFileSync(log, "utf8").split("\n").filter((l) => l.includes("-xOf") && !l.includes(" -- "));
+      // One pass over the old layer and one over the new one, however many files it holds.
+      expect(reads.length).toBe(2);
+      expect(readFileSync(log, "utf8").split("\n").filter((l) => l.includes("opt/tool"))).toEqual([]);
+    });
+  });
+
+  test("a file whose hash fails is never the same file: the review is refused, not told nothing changed", async () => {
+    // Fails on: sameEntry (image-layers.ts) taking a failed hash as equal: both layers name opt/tool twice (so they are not cut in one pass), the hash of its last entry fails, and the file passed as unchanged.
+    await withTmp(async (dir) => {
+      const o = specLayers(dir, "o", [{ tar: twiceTar(dir, "o", "ab", "cdef") }]);
+      const n = specLayers(dir, "n", [{ tar: twiceTar(dir, "n", "gh", "ijkl") }]);
+      await expect(reviewLayers({ old: o, new: n, newEvidence: EV, store: new LayerStore(dir, LIMITS) })).rejects.toThrow(/header declares/);
     });
   });
 });

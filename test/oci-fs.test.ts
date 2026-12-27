@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { ImageTree, LayerError, LayerStore, LIMITS, MergedIndex, parseListing, sharedPrefix, type LayerListing } from "../src/oci-fs.ts";
-import { fakeLayers, specLayers, withTmp } from "./oci-helpers.ts";
+import { appleDoubleTar, fakeLayers, specLayers, withFolding, withTmp } from "./oci-helpers.ts";
 
 const tree = (dir: string, names: string[], limits = LIMITS, opts: Parameters<typeof fakeLayers>[1] = {}) => {
   const img = fakeLayers(names, opts);
@@ -213,6 +213,27 @@ describe("ImageTree", () => {
       await t.hashAll([n]);
       await expect(t.hash(n)).rejects.toThrow(/header declares/);
     });
+  });
+  test("an AppleDouble member (._name) is listed and read like any other, not folded away by the reader (OUP-850)", async () => {
+    // Fails on: the bsdtar calls of oci-fs.ts without `--options !mac-ext`: macOS bsdtar left ._zz out of the listing and out of the stream, so the review never saw it.
+    const sha = new Bun.CryptoHasher("sha256").update("appledouble bytes").digest("hex");
+    await withFolding(() =>
+      withTmp(async (dir) => {
+        const img = specLayers(dir, "ad", [{ tar: appleDoubleTar(dir, "ad", "._zz") }]);
+        // One tree for each call that reads the layer, so that none is answered from what another kept: the listing, the file's bytes, its first bytes,
+        // the hash of the file by itself, and the pass that hashes a layer's files together.
+        const fresh = () => new ImageTree(new LayerStore(dir, LIMITS), img.layers, img.fetchLayer);
+        const n = await fresh().resolve("._zz");
+        expect(n?.type).toBe("file");
+        expect(text(await fresh().read(n!))).toBe("appledouble bytes");
+        expect(text(await fresh().head(n!, 4))).toBe("appl");
+        expect(await fresh().hash(n!)).toBe(sha);
+        const batch = fresh();
+        await batch.hashAll([n!]);
+        expect(await batch.hash(n!)).toBe(sha);
+        expect(text(await fresh().read((await fresh().resolve("z/last"))!))).toBe("last");
+      }),
+    );
   });
   test("a file's hash is streamed against its own cap, not the content cap", async () => {
     // Fails on: pullHash counting its bytes (oci-fs.ts) against maxContent, or not counting them at all.

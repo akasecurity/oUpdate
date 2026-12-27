@@ -1,9 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, symlinkSync, linkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, symlinkSync, linkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ArtifactCapError, readArtifact, normalizePaths, mergeArtifactPair } from "../src/artifact.ts";
 import { prepass, markLink, type FileMap } from "../src/prepass.ts";
+import { withFolding } from "./oci-helpers.ts";
 
 const root = mkdtempSync(join(tmpdir(), "oupdate-artifact-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -27,6 +28,22 @@ describe("readArtifact", () => {
     const m = await readArtifact(f);
     expect([...m.keys()].sort()).toEqual(["package/index.js", "package/package.json"]);
     expect(new TextDecoder().decode(m.get("package/index.js"))).toBe("x");
+  });
+
+  test("an AppleDouble member (._name) of a package tarball is read like any other, not folded away by the reader (OUP-850)", async () => {
+    // Fails on: the bsdtar calls of artifact.ts without `--options !mac-ext`: macOS bsdtar left package/._payload out of the listing and did not write it out, so the review never saw it.
+    const src = join(root, "ad-src");
+    mkdirSync(join(src, "package"), { recursive: true });
+    writeFileSync(join(src, "package/package.json"), "{}");
+    writeFileSync(join(src, "package/._payload"), "appledouble bytes");
+    const out = join(root, "ad.tgz");
+    const p = Bun.spawnSync(["bsdtar", "--no-mac-metadata", "-czf", out, "-C", src, "package/._payload", "package/package.json"], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+    if (p.exitCode !== 0) throw new Error(new TextDecoder().decode(p.stderr));
+    // The tar's own bytes hold the member (a plain reader sees it): the archive is not what is wrong.
+    expect(Buffer.from(Bun.gunzipSync(readFileSync(out))).includes("package/._payload")).toBe(true);
+    const m = await withFolding(() => readArtifact(out));
+    expect([...m.keys()].sort()).toEqual(["package/._payload", "package/package.json"]);
+    expect(new TextDecoder().decode(m.get("package/._payload"))).toBe("appledouble bytes");
   });
 
   test("reads a wheel (zip)", async () => {

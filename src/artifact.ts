@@ -41,9 +41,16 @@ export function bsdtarEnv(): Record<string, string | undefined> {
   return { ...process.env, LC_ALL: bsdtarLocale() ?? "C.UTF-8" };
 }
 
+/**
+ * Every read of an archive by bsdtar. macOS bsdtar folds an AppleDouble member (`._name`) into the metadata of the member after it and leaves it
+ * out of the listing and out of what it extracts, with exit 0, so a package could carry a file the review never saw; `!mac-ext` turns that folding
+ * off (the tar and zip readers both honor it). A bsdtar that does not know the option exits non-zero, which run() throws as a failed read.
+ */
+const MAC_OPTS = ["--options", "!mac-ext"];
+
 // `localeLost`: bsdtar ran under the C locale, so the names it printed are octal escapes, not the member names.
 function run(args: string[], maxOutBytes?: number): { text: string; localeLost: boolean } {
-  const p = Bun.spawnSync(["bsdtar", ...args], { stdout: "pipe", stderr: "pipe", env: bsdtarEnv(), ...(maxOutBytes !== undefined ? { maxBuffer: maxOutBytes } : {}) });
+  const p = Bun.spawnSync(["bsdtar", ...MAC_OPTS, ...args], { stdout: "pipe", stderr: "pipe", env: bsdtarEnv(), ...(maxOutBytes !== undefined ? { maxBuffer: maxOutBytes } : {}) });
   // A listing of millions of entries (a small gzip of empty headers) is stopped at the cap, not held whole. A plain error, never a
   // size error: the names were not read, so an unsafe member behind the cap cannot be ruled out, and the archive always holds.
   if (maxOutBytes !== undefined && p.exitedDueToMaxBuffer) throw new Error(`bsdtar ${args[0]} listing is over the ${maxOutBytes} byte cap`);

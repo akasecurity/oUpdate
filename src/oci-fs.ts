@@ -168,6 +168,13 @@ export function parseListing(digest: string, file: string, text: string, maxEntr
   return out;
 }
 
+/**
+ * Every read of a layer by bsdtar. macOS bsdtar folds an AppleDouble member (`._name`) into the metadata of `name` and leaves it out of both the
+ * listing and the stream, with exit 0, so a layer could carry a file the review never saw; `!mac-ext` turns that folding off. A bsdtar that does not
+ * know the option fails (no output, a non-zero exit), and every read here treats a failed bsdtar as a layer that cannot be read.
+ */
+const READ_OPTS = ["--options", "!mac-ext"];
+
 const globSafe = (member: string): string => member.replace(/[\\*?[\]]/g, "\\$&");
 
 /**
@@ -175,7 +182,7 @@ const globSafe = (member: string): string => member.replace(/[\\*?[\]]/g, "\\$&"
  * reading, and bsdtar is stopped the moment either passes, so a hostile layer cannot make the listing grow without limit.
  */
 async function streamListing(digest: string, file: string, maxEntries: number, timeoutMs: number, verbose = "-tv"): Promise<string> {
-  const p = Bun.spawn(["bsdtar", verbose, "--numeric-owner", "-f", file], { stdout: "pipe", stderr: "pipe", env: bsdtarEnv() });
+  const p = Bun.spawn(["bsdtar", ...READ_OPTS, verbose, "--numeric-owner", "-f", file], { stdout: "pipe", stderr: "pipe", env: bsdtarEnv() });
   const timer = deadline(p, timeoutMs);
   const errText = new Response(p.stderr).text();
   const dec = new TextDecoder();
@@ -329,7 +336,7 @@ export class LayerStore {
     if (this.compared > max) throw new LayerError(first.layer, `content compared passes the ${max} byte cap at ${first.path}`);
     const members = new Set([...wanted.values()].map((n) => n.member));
     const sums = new Map<string, string>();
-    const p = Bun.spawn(["bsdtar", "-xOf", listing.file], { stdout: "pipe", stderr: "pipe", env: bsdtarEnv() });
+    const p = Bun.spawn(["bsdtar", ...READ_OPTS, "-xOf", listing.file], { stdout: "pipe", stderr: "pipe", env: bsdtarEnv() });
     const ms = this.limits.timeoutMs ?? LIMITS.timeoutMs!;
     const timer = deadline(p, ms);
     const errText = new Response(p.stderr).text();
@@ -403,7 +410,7 @@ export class LayerStore {
     this.compared += node.size;
     const max = this.limits.maxCompared ?? LIMITS.maxCompared!;
     if (this.compared > max) throw new LayerError(node.layer, `content compared passes the ${max} byte cap at ${node.path}`);
-    const p = Bun.spawn(["bsdtar", "-xOf", listing.file, "--", globSafe(node.member)], { stdout: "pipe", stderr: "pipe", env: bsdtarEnv() });
+    const p = Bun.spawn(["bsdtar", ...READ_OPTS, "-xOf", listing.file, "--", globSafe(node.member)], { stdout: "pipe", stderr: "pipe", env: bsdtarEnv() });
     const ms = this.limits.timeoutMs ?? LIMITS.timeoutMs!;
     const timer = deadline(p, ms);
     const errText = new Response(p.stderr).text();
@@ -451,7 +458,7 @@ export class LayerStore {
     this.contentRead += want;
     if (this.contentRead > this.limits.maxContent) throw new LayerError(node.layer, `content read passes the ${this.limits.maxContent} byte cap at ${node.path}`);
     // Streamed: the bytes are counted as they arrive, and the pull stops at the size the header declares.
-    const p = Bun.spawn(["bsdtar", "-xOf", listing.file, "--", globSafe(node.member)], { stdout: "pipe", stderr: "pipe", env: bsdtarEnv() });
+    const p = Bun.spawn(["bsdtar", ...READ_OPTS, "-xOf", listing.file, "--", globSafe(node.member)], { stdout: "pipe", stderr: "pipe", env: bsdtarEnv() });
     const ms = this.limits.timeoutMs ?? LIMITS.timeoutMs!;
     const timer = deadline(p, ms);
     const errText = new Response(p.stderr).text();
@@ -556,7 +563,11 @@ export class ImageTree {
   /** Hashes the given files, grouped by layer, one pass over each layer (see LayerStore.hashBatch). */
   async hashAll(nodes: FsNode[]): Promise<void> {
     const byLayer = new Map<string, FsNode[]>();
-    for (const n of nodes) byLayer.set(n.layer, [...(byLayer.get(n.layer) ?? []), n]);
+    for (const n of nodes) {
+      const g = byLayer.get(n.layer);
+      if (g) g.push(n);
+      else byLayer.set(n.layer, [n]);
+    }
     for (const [digest, group] of byLayer) {
       const i = this.layers.findIndex((l) => l.digest === digest);
       await this.store.hashBatch(group, await this.list(i));
