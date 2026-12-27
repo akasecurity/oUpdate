@@ -288,14 +288,17 @@ export function specAdapter(spec: ExtensionSpec, o: SpecOptions, env: SpecEnv): 
       const texts: [string, string][] = [];
       for (const f of spec.carry) {
         const t = await env.readText(join(stage, f)).catch(() => undefined);
-        if (t === undefined) return `could not carry the reviewed ${f} to the ${basename(dst)} dir`;
+        if (t === undefined) return { why: `could not carry the reviewed ${f} to the ${basename(dst)} dir`, wrote: [] };
         texts.push([f, t]);
       }
+      const wrote: string[] = [];
       for (const [f, t] of texts) {
         try {
           await env.writeText(join(dst, f), t);
+          wrote.push(join(dst, f));
         } catch {
-          return `could not write the reviewed ${f} to the ${basename(dst)} dir`;
+          // A write that failed left the old file whole (the file is written whole or not at all): only the finished writes are named.
+          return { why: `could not write the reviewed ${f} to the ${basename(dst)} dir`, wrote };
         }
       }
       return undefined;
