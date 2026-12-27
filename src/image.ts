@@ -115,7 +115,8 @@ export async function checkImage(a: ImageCheckArgs, deps: { source: OciImageSour
   const all = layerDiffs([{ ref: a.new.text, diff }]);
   const hits = [...structuralHits(all), ...layerHits];
   const two = deps.reviewers.second !== undefined;
-  const prompts = [composePrompt(stamp(a.now).slice(0, 10), [a.new.text], all, deps.baseline), ...parts.map((p, i) => composePrompt(stamp(a.now).slice(0, 10), [a.new.text], layerDiffs([{ ref: `${a.new.text} (layer files, part ${i + 1} of ${parts.length})`, diff: p }]), deps.baseline))];
+  // Every file part is judged with the whole of them: a later slice of one long line names no file and no readable text.
+  const prompts = [composePrompt(stamp(a.now).slice(0, 10), [a.new.text], all, deps.baseline), ...parts.map((p, i) => composePrompt(stamp(a.now).slice(0, 10), [a.new.text], layerDiffs([{ ref: `${a.new.text} (layer files, part ${i + 1} of ${parts.length})`, diff: p }]), deps.baseline, parts.join("\n")))];
   let first: Opinion = "APPROVE";
   let second: Opinion = two ? "APPROVE" : "not asked";
   let approved = true;

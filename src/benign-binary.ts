@@ -1,6 +1,6 @@
 // The formats a DELETED binary may have and not hold a tap release: a file that is gone cannot run.
-// An added or changed binary always holds, whatever it starts with (a shell runs a script that opens
-// with an image's signature).
+// A signature never exempts an added or changed one (a shell runs a script that opens with an image's
+// signature): it holds, or the reviewer gets its readable text (binary-text.ts).
 
 const bytesAre = (b: Uint8Array, at: number, sig: (number | string)[]) => {
   const want = sig.flatMap((x) => (typeof x === "string" ? [...x].map((c) => c.charCodeAt(0)) : [x]));
