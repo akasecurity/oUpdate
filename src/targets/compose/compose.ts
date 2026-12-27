@@ -84,17 +84,34 @@ export async function composeLeg(leg: ComposeLeg, ctx: LegContext, reach: OpenBr
     const why = hits.length ? `pre-gate: ${hits.length} hit${hits.length === 1 ? "" : "s"}` : v.first !== "APPROVE" ? `review: first ${v.first}` : `review: second ${v.second}`;
     return { lines, summary: `blocked (${refs.length} changed — ${why})${held}`, trouble: true, parity };
   }
-  if (!leg.apply || ctx.dryRun) return { lines, summary: `would update ${refs.length} (${refs.join(", ")})${held}`, trouble: heldTrouble, parity };
+  if (!leg.apply) return { lines, summary: `would update ${refs.length} (${refs.join(", ")})${held}`, trouble: heldTrouble, parity };
 
   const apply = changed.filter((x) => !drift.includes(x.service) && !noBaseline.includes(x.service));
-  if (!apply.length) return { lines, summary: `blocked (${refs.length} changed, every one held)${held}`, trouble: true, parity };
-  const { verdict, hold } = composeRequest(
+  // The one place the request is built: the real run sends it, and a dry run prints exactly it.
+  const request = () => composeRequest(
     state.value.services.map((x) => x.service),
     state.value.build,
     new Set(apply.map((x) => x.service)),
     verdictReviewers({ first: reviewers.first!.name, second: reviewers.second!.name }, reach.broker.reviewerKeys),
     reach.session,
   );
+  if (ctx.dryRun) {
+    if (!apply.length) lines.push("compose.apply would not be asked: every changed service is held");
+    else {
+      const { verdict, hold } = request();
+      lines.push(
+        "compose.apply request (dry run, not sent): " + JSON.stringify({ verb: "compose.apply", run_id: reach.session.runId, verdict, hold }),
+        ...Object.entries(verdict.items).map(([service, d]) => `  ${service}: ${d}`),
+        `  reviewers: ${reviewers.first!.name}, ${reviewers.second!.name}`,
+        `  evidence sha256: ${verdict.evidence_sha256}`,
+        ...[...new Set(apply.map((x) => x.ref))].flatMap((ref) =>
+          [...new Set(apply.filter((x) => x.ref === ref).map((x) => x.runningId))].map((id) => `  ${ref}: running ${id ?? "none"} -> candidate ${candidates.get(ref)?.digest ?? "none"}`)),
+      );
+    }
+    return { lines, summary: `would update ${refs.length} (${refs.join(", ")})${held}`, trouble: heldTrouble, parity };
+  }
+  if (!apply.length) return { lines, summary: `blocked (${refs.length} changed, every one held)${held}`, trouble: true, parity };
+  const { verdict, hold } = request();
   const w = await brokerWrite(reach.broker, reach.exec, reach.session, "compose.apply", verdict, hold);
   lines.push(writeLine(w));
   if (w.outcome !== "ok") return { lines, summary: `${writeSummary(w)}${held}`, trouble: true, parity };

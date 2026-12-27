@@ -138,6 +138,40 @@ describe("docker-compose leg", () => {
     expect(writes(requests)).toHaveLength(0);
   });
 
+  const REQUEST_LINE = "compose.apply request (dry run, not sent): ";
+  const printedRequest = (lines: string[]) => lines.filter((l) => l.startsWith(REQUEST_LINE)).map((l) => JSON.parse(l.slice(REQUEST_LINE.length)));
+
+  test("apply on a dry run prints the compose.apply request the real run sends, and sends nothing (OUP-750)", async () => {
+    // Fails on: the dry-run branch of composeLeg (compose.ts): it printed only would update N (refs), not the request.
+    const dry = openBroker(scene());
+    const dryRes = await composeLeg(leg({ apply: true }), ctx(dry.target, true), dry.target, reviewers().reviewers);
+    const real = openBroker(scene());
+    await composeLeg(leg({ apply: true }), ctx(real.target), real.target, reviewers().reviewers);
+    const sent = writes(real.requests).map((q) => (q as { params: unknown }).params)[0];
+    expect(sent).toMatchObject({ verb: "compose.apply" });
+    expect(printedRequest(dryRes.lines)).toEqual([sent]);
+    expect(writes(dry.requests)).toHaveLength(0);
+    expect(dry.requests.map((q) => q.params.verb)).toEqual(real.requests.map((q) => q.params.verb).slice(0, dry.requests.length));
+    // The words around it name each service's decision, both reviewers, the evidence sha and each ref's running and candidate digests.
+    const text = dryRes.lines.join("\n");
+    expect(text).toContain("  app: APPROVE");
+    expect(text).toContain("  db: HOLD");
+    expect(text).toContain("  reviewers: first-model, second-model");
+    expect(text).toContain(`  evidence sha256: ${(sent as { verdict: { evidence_sha256: string } }).verdict.evidence_sha256}`);
+    expect(text).toContain(`  ${APP}: running ${A("a")} -> candidate ${A("d")}`);
+    expect(dryRes.summary).toBe(`would update 1 (${APP})`);
+  });
+
+  test("a dry run without apply prints no request, and a dry run whose every changed service is held says nothing would be sent", async () => {
+    // Fails on: the leg.apply guard of the request lines (compose.ts): a review-only target showed a request it never sends.
+    const off = openBroker(scene());
+    expect(printedRequest((await composeLeg(leg(), ctx(off.target, true), off.target, reviewers().reviewers)).lines)).toEqual([]);
+    const drift = openBroker(scene({ state: state({ local: A("a"), running: A("b") }), extra: { answers: { "image.evidence": (p) => (p.id === A("b") ? RUN_APP : ans([], 3)) } } }));
+    const res = await composeLeg(leg({ apply: true }), ctx(drift.target, true), drift.target, reviewers().reviewers);
+    expect(printedRequest(res.lines)).toEqual([]);
+    expect(res.lines).toContain("compose.apply would not be asked: every changed service is held");
+  });
+
   test.each([
     [6, "FAILED — compose.apply: rc 6 (failed after a change, rolled back); the broker suspends the standing entry until it is approved again"],
     [null, "FAILED — compose.apply: no rc came back; the broker suspends the standing entry until it is approved again"],
