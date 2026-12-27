@@ -13,14 +13,15 @@ const old = (s: string) => (OLD_FETCH.test(s) ? FETCH : OLD_DECODE.test(s) ? DEC
 
 describe("npmHardHit takes time linear in the value", () => {
   // One call takes microseconds, too little to compare: each sample is as many calls as fill 20 ms on the small text, and as many on the large one.
-  // Linear work gives a ratio near 4 for 4x the text, quadratic work near 16: the pin is 8.
+  // Linear work gives a ratio near 8 for 8x the text, quadratic work near 64: the pin is linearLimit(8), about 22.6. (With 4x the text and a pin of 8, a linear scan
+  // read up to 8.05 in a loaded full run.)
   test.each([
     ["curl", "curl "],
     ["wget", "wget "],
     ["curl lines", "curl http://x.y/z\n"],
     ["base64 -d", "base64 -d "],
     ["base64 --decode", "base64 --decode "],
-  ])("%s repeated, no pipe: 4x the text is under 8x the time", (_n, unit) => {
+  ])("%s repeated, no pipe: 8x the text takes about 8x the time, not 64x", (_n, unit) => {
     const mk = (n: number) => unit.repeat(Math.ceil(n / unit.length));
     const small = mk(32 * 1024);
     npmHardHit(small);
@@ -31,7 +32,7 @@ describe("npmHardHit takes time linear in the value", () => {
     const sample = (s: string) => {
       for (let i = 0; i < calls; i++) npmHardHit(s);
     };
-    expect(growthOn(sample, small, mk(128 * 1024), { confirm: linearLimit(4) })).toBeLessThan(linearLimit(4));
+    expect(growthOn(sample, small, mk(256 * 1024), { confirm: linearLimit(8) })).toBeLessThan(linearLimit(8));
   }, HANG_GUARD_MS);
 });
 

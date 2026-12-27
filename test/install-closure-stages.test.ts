@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { growthOn, HANG_GUARD_MS } from "./machine-speed.ts";
 import { prepass, type FileMap } from "../src/prepass.ts";
 
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -545,16 +546,16 @@ test("a pipeline of unknown stages holds the same files as before the widen was 
   for (const hook of ["c0 | c1 | c2 | c3", "cat a | c1 | node -e 1 | c3", "c0 | c1 > o", "(c0 | c1)"]) expect(detail(hook), hook).toEqual(["file lib/x.js", "file pkgs/p/i.js"]);
 });
 test("stages that each name several different words stay linear in the stage count (OUP-335)", () => {
-  const cost = (s: number) => {
+  const input = (s: number) => {
     const hook = Array.from({ length: s }, (_, i) => `c${i} ` + [0, 1, 2, 3, 4].map((k) => `n${i}_${k}`).join(" ")).join(" | ");
     const mk = (v: string) => files({ "package.json": JSON.stringify({ name: "p", version: "1.0." + v, scripts: { postinstall: hook } }), ...Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`docs/f${i}.md`, "x" + v])) });
-    return bestOf3(() => holds(mk("0"), mk("1")));
+    return [mk("0"), mk("1")] as const;
   };
-  const small = cost(1000);
-  const big = cost(8000);
-  // linear: 8x the stages costs about 8x (a walk over the names at every widen 64x)
-  expect(big / Math.max(small, 50), `S=1000 ${small.toFixed(0)} ms -> S=8000 ${big.toFixed(0)} ms`).toBeLessThan(14);
-}, 60_000);
+  // Linear: 8x the stages costs about 8x, a walk over the names at every widen 64x. CPU time, the sizes in turns (growthOn): timed by the wall clock, all of
+  // one size before the other, a loaded full run read 18x.
+  const g = growthOn(([a, b]: ReturnType<typeof input>) => holds(a, b), input(1000), input(8000), { rounds: 3, floorMs: 50, confirm: 14 });
+  expect(g, `${g.toFixed(1)}x the CPU time for 8x the stages`).toBeLessThan(14);
+}, HANG_GUARD_MS);
 // A `cd` moves the run: the files of the folder it moves to are not inert, and a widen after it must add them.
 test("a widen after a cd adds the inert files of the folder it moved to (OUP-335)", () => {
   const rel = (hook: string, v: string) => files({ "package.json": JSON.stringify({ name: "p", version: "1.0." + v, scripts: { postinstall: hook } }), "docs/a.md": "a", "docs/b.md": "b", "tests/t.js": v, ".github/workflows/ci.yml": v, "lib/ok.js": "1" });

@@ -35,17 +35,22 @@ const never = serve(() => new Promise<Response>(() => {}));
 /** Sends the headers and half a body, then nothing. */
 const stall = serve(() => new Response(new ReadableStream({ start(c) { c.enqueue(enc.encode('{"dist-tags":')); } }), { headers: { "content-type": "application/json" } }));
 const packument = JSON.stringify({ "dist-tags": { latest: "2.8.3" }, time: {}, versions: {}, pad: "x".repeat(200) });
-const slowButSteady = serve(() => trickle(packument, 16, 50, { "content-type": "application/json" })); // about 800 ms in total, never 300 ms quiet
+// The limit of the rows that read a slow, steady answer: wider than MS, since a loaded host has left more than 300 ms between two pieces.
+const STEADY_MS = 3000;
+const slowButSteady = serve(() => trickle(packument, 16, 250, { "content-type": "application/json" })); // about 4 s in total, never quiet for STEADY_MS
 
 const refusal = async (p: Promise<unknown>) => p.then(() => { throw new Error("resolved"); }, (e: Error) => e.message);
 const quiet = new RegExp(`^timed out after ${MS} ms without data: `);
+// The limit of the rows that ask again after a planned stall: the second request must answer within it, and a loaded host has taken over MS.
+const RETRY_MS = 3000;
+const quietRetry = new RegExp(`^timed out after ${RETRY_MS} ms without data: `);
 
 describe("the limit is for silence, not for the whole request", () => {
   test("an answer that keeps arriving is read in full though it takes longer than the limit", async () => {
     const t = Date.now();
-    expect(await npmRegistry({ base: slowButSteady, timeoutMs: MS }).latest("yaml")).toBe("2.8.3");
-    expect(Date.now() - t).toBeGreaterThan(MS);
-  });
+    expect(await npmRegistry({ base: slowButSteady, timeoutMs: STEADY_MS }).latest("yaml")).toBe("2.8.3");
+    expect(Date.now() - t).toBeGreaterThan(STEADY_MS);
+  }, ROW_TIMEOUT_MS);
 
   test("an answer that stops arriving fails after the limit, and one that never starts fails too", async () => {
     expect(await refusal(npmRegistry({ base: stall, timeoutMs: MS }).latest("yaml"))).toMatch(quiet);
@@ -83,10 +88,12 @@ describe("forge requests do not hang", () => {
     const stalled = giteaForge({ endpoint: `${stall}/api/v1`, token: "t", login: "bot", timeoutMs: MS });
     expect(await refusal(stalled.openPulls("o/r"))).toMatch(quiet);
     const pulls = JSON.stringify(Array.from({ length: 3 }, () => ({ number: 1, user: { login: "x" }, head: { ref: "r", sha: "h", repo: { full_name: "o/r" } }, base: { sha: "b", repo: { full_name: "o/r" } } })));
-    const steady = serve(() => trickle(pulls, 16, 50, { "content-type": "application/json" }));
-    const ok = giteaForge({ endpoint: `${steady}/api/v1`, token: "t", login: "bot", timeoutMs: MS });
+    const steady = serve(() => trickle(pulls, 16, 250, { "content-type": "application/json" }));
+    const ok = giteaForge({ endpoint: `${steady}/api/v1`, token: "t", login: "bot", timeoutMs: STEADY_MS });
+    const t = Date.now();
     expect((await ok.openPulls("o/r")).length).toBe(3);
-  });
+    expect(Date.now() - t).toBeGreaterThan(STEADY_MS);
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("image registry requests do not hang", () => {
@@ -103,12 +110,14 @@ describe("image registry requests do not hang", () => {
 describe("a download has its own, longer limit", () => {
   const tar = "t".repeat(400);
   test("a download that keeps arriving is read in full though it takes longer than the limit", async () => {
-    const steady = serve(() => trickle(tar, 16, 50));
+    // A wider limit than MS: a loaded host has left more than 300 ms between two pieces. 16 pieces 250 ms apart take about 4 s.
+    const limit = 3000;
+    const steady = serve(() => trickle(tar, 16, 250));
     const t = Date.now();
-    const bytes = await fetchVerified(fetch, steady, undefined, MS);
+    const bytes = await fetchVerified(fetch, steady, undefined, limit);
     expect(new TextDecoder().decode(bytes)).toBe(tar);
-    expect(Date.now() - t).toBeGreaterThan(MS);
-  });
+    expect(Date.now() - t).toBeGreaterThan(limit);
+  }, ROW_TIMEOUT_MS);
   test("a download that stalls fails with the stall message, and a bad status cancels the body", async () => {
     expect(await refusal(fetchVerified(fetch, never, undefined, MS))).toMatch(quiet);
     expect(await refusal(fetchVerified(fetch, stall, undefined, MS))).toMatch(quiet);
@@ -123,13 +132,13 @@ describe("a failed lookup is not kept for the rest of the sweep", () => {
   test("a packument that timed out once is fetched again", async () => {
     let n = 0;
     const base = serve(() => (++n === 1 ? new Promise<Response>(() => {}) : Response.json({ "dist-tags": { latest: "2.8.3" }, time: {}, versions: {} })));
-    const reg = npmRegistry({ base, timeoutMs: MS });
-    expect(await refusal(reg.latest("yaml"))).toMatch(quiet);
+    const reg = npmRegistry({ base, timeoutMs: RETRY_MS });
+    expect(await refusal(reg.latest("yaml"))).toMatch(quietRetry);
     expect(await reg.latest("yaml")).toBe("2.8.3");
     expect(n).toBe(2);
     expect(await reg.latest("yaml")).toBe("2.8.3"); // a good answer is kept
     expect(n).toBe(2);
-  });
+  }, ROW_TIMEOUT_MS);
 
   test("a vulnerability detail that failed once is fetched again", async () => {
     let detail = 0;
@@ -137,14 +146,14 @@ describe("a failed lookup is not kept for the rest of the sweep", () => {
       if (new URL(req.url).pathname === "/querybatch") return Response.json({ results: [{ vulns: [{ id: "GHSA-x" }] }] });
       return ++detail === 1 ? new Response("no", { status: 500 }) : Response.json({ id: "GHSA-x", summary: "s", affected: [] });
     });
-    const feed = osvFeed({ base, timeoutMs: MS });
+    const feed = osvFeed({ base, timeoutMs: 30_000 }); // no request here is meant to stall, and a loaded host has taken over 300 ms to answer one
     const pkg = [{ ecosystem: "npm", name: "yaml", version: "1.0.0" }];
     expect(await refusal(feed.query(pkg))).toMatch(/^osv 500 for vuln GHSA-x/);
     expect((await feed.query(pkg)).map((a) => a.id)).toEqual(["GHSA-x"]);
     expect(detail).toBe(2);
     await feed.query(pkg);
     expect(detail).toBe(2); // a good answer is kept
-  });
+  }, ROW_TIMEOUT_MS);
 
   test("a forge login that failed once is asked for again", async () => {
     let users = 0;
@@ -153,13 +162,13 @@ describe("a failed lookup is not kept for the rest of the sweep", () => {
       if (path.endsWith("/user")) return ++users === 1 ? new Promise<Response>(() => {}) : Response.json({ login: "bot" });
       return Response.json([]);
     });
-    for (const forge of [giteaForge({ endpoint: `${base}/api/v1`, token: "t", timeoutMs: MS }), githubForge({ endpoint: base, token: "t", timeoutMs: MS })]) {
+    for (const forge of [giteaForge({ endpoint: `${base}/api/v1`, token: "t", timeoutMs: RETRY_MS }), githubForge({ endpoint: base, token: "t", timeoutMs: RETRY_MS })]) {
       users = 0;
-      expect(await refusal(forge.ownComment("o/r", 1, "m"))).toMatch(quiet);
+      expect(await refusal(forge.ownComment("o/r", 1, "m"))).toMatch(quietRetry);
       expect(await forge.ownComment("o/r", 1, "m")).toBeUndefined();
       expect(users).toBe(2);
     }
-  });
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("a dropped response does not hold the process", () => {
@@ -346,12 +355,12 @@ describe("a call has a limit in total, however steadily data arrives", () => {
     const { setTimeout: set, clearTimeout: clear } = globalThis;
     globalThis.setTimeout = ((fn: () => void, ms?: number, ...a: unknown[]) => {
       const h = set(fn, ms, ...a);
-      if (ms === 5000 || ms === 3000) live.add(h);
+      if (ms === 5000 || ms === 30_000) live.add(h);
       return h;
     }) as typeof setTimeout;
     globalThis.clearTimeout = ((h?: Parameters<typeof clear>[0]) => { live.delete(h); return clear(h); }) as typeof clearTimeout;
     try {
-      const r = await fetchIdle(fetch, slowButSteady, {}, 5000, 3000);
+      const r = await fetchIdle(fetch, slowButSteady, {}, 5000, 30_000);
       expect(JSON.parse(await r.text()).pad.length).toBe(200);
       expect(live.size).toBe(0);
     } finally {
@@ -359,7 +368,7 @@ describe("a call has a limit in total, however steadily data arrives", () => {
       globalThis.clearTimeout = clear;
       for (const h of live) clear(h as Parameters<typeof clear>[0]);
     }
-  });
+  }, ROW_TIMEOUT_MS);
 
   test("the totals are read from the environment, and a bad value falls back to the default", () => {
     expect(httpTotalMs({})).toBe(HTTP_TOTAL_MS);
