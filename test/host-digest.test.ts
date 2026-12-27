@@ -14,6 +14,13 @@ const digest = (log: string) => renderDigest({ host: "studio", date: "2026-11-03
 const section = (text: string, title: string) => text.split(`## ${title}\n`)[1]?.split("\n\n")[0]?.trimEnd() ?? "";
 const fixture = (n: string) => readFileSync(new URL(`./fixtures/digest/${n}`, import.meta.url), "utf8");
 
+describe("renderDigest: Claude Code after a failed check (OUP-776)", () => {
+  test("a version rolled back waits for a person", () => {
+    const text = digest("=== studio summary ===\n  brew: nothing to update\n  npm:  nothing to update; claude-code: ROLLED BACK to 2.1.0 (check failed on 2.2.0)\n");
+    expect(section(text, "Waiting on you")).toContain("claude-code: the check failed on 2.2.0, so it is back on 2.1.0; the next run tries the update again");
+  });
+});
+
 describe("renderDigest: a staged app bundle", () => {
   test("stands under Waiting on you, never under updated or failed", () => {
     // Fails on: the `staged:` part in digest.ts PARTS (the note fell out of the digest or was read as an update).

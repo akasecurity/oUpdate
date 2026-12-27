@@ -40,8 +40,8 @@ export function npmParts(line: string): string[] {
 const KNOWN_PART = [
   /^upgraded:(?: [^\s;]+)+$/,
   /^FAILED — [^\s;]+$/,
-  // src/apply/run-steps.ts claudeCodeStep: the version is one field; a failure is "(rc=<n>|timeout, on <version>)".
-  /^claude-code: (?:not configured|not completed|dry-run|not run \([^;]*\)|FAILED \((?:rc=\d+|timeout), on [^\s;]+\)|[^\s;]+)$/,
+  // src/apply/run-steps.ts claudeCodeStep: the version is one field; a failure is "(rc=<n>|timeout|check, on <version>)".
+  /^claude-code: (?:not configured|not completed|dry-run|not run \([^;]*\)|FAILED \((?:rc=\d+|timeout|check), on [^\s;]+\)|ROLLED BACK to [^\s;]+ \(check failed on [^\s;]+\)|[^\s;]+)$/,
   /^(?:nothing to update|nothing approved for upgrade|not run|dry-run OK|not managed here [^;]*)$/,
   /^not completed(?: — still pending: [^;]+)?$/,
   // src/apply/npm.ts: the npm path inside the first form is configured text and can hold ";".

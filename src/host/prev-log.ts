@@ -47,8 +47,10 @@ function parseNpm(line: string): PrevSummary["npm"] {
     if (failed) n.failed!.push(failed[1]!);
     const cc = p.match(/^claude-code: (\S+)$/);
     if (cc) n.claudeCode = cc[1];
-    // The previous updater's "FAILED (rc=<rc>, on <ver>)" and oupdate's "FAILED (timeout, on <ver>)".
-    const ccf = p.match(/^claude-code: FAILED \((?:rc=\d+|timeout), on (\S+)\)$/);
+    const back = p.match(/^claude-code: ROLLED BACK to (\S+) \(check failed on \S+\)$/);
+    if (back) n.claudeCode = back[1];
+    // The previous updater's "FAILED (rc=<rc>, on <ver>)" and oupdate's "FAILED (timeout|check, on <ver>)".
+    const ccf = p.match(/^claude-code: FAILED \((?:rc=\d+|timeout|check), on (\S+)\)$/);
     if (ccf) {
       n.claudeCodeFailed = true;
       if (ccf[1] !== "unknown") n.claudeCode = ccf[1];

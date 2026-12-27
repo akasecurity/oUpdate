@@ -4,6 +4,11 @@
 // stuck state, the restart list and the phase order. New here: timeouts, the dry run's no-write
 // promise and the summary read back by the host shadow parser.
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { realFs } from "../../src/apply/fs.ts";
+import { renderDigest } from "../../src/host/digest.ts";
 import type { AppNet } from "../../src/apply/appbundle.ts";
 import type { ApplyConfig } from "../../src/apply/config.ts";
 import { KILL_GRACE_MS, STOPPING_NOT_STARTED, isStopping, killLive, realExec, resetStopping, runStopTasks, type Exec } from "../../src/apply/exec.ts";
@@ -38,11 +43,11 @@ const LSOF_NONE = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nlaunchd 1 roo
 const LSOF_HEADER = "COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\n";
 
 type HostExec = ReturnType<typeof fakeHost>["exec"];
-async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string; health?: NonNullable<Reviewer["health"]>; binEnv?: BinEnv; wrapExec?: (e: HostExec) => HostExec; sleeps?: number[]; ownerLock?: { take(path: string): Promise<boolean>; release(path: string): Promise<void>; held?(path: string): Promise<boolean> } } = {}) {
+async function run(script: HostScript, o: { cfg?: Parameters<typeof testConfig>[0]; dryRun?: boolean; tb?: ReturnType<typeof fakeTypeB>; gk?: GkOps; appNet?: AppNet; bunExec?: string; health?: NonNullable<Reviewer["health"]>; binEnv?: BinEnv; wrapExec?: (e: HostExec) => HostExec; sleeps?: number[]; ownerLock?: { take(path: string): Promise<boolean>; release(path: string): Promise<void>; held?(path: string): Promise<boolean> }; isStopping?: () => boolean } = {}) {
   const h = fakeHost(script);
   const tb = o.tb ?? fakeTypeB(0);
   const lines: string[] = [];
-  const res = await applyHost(testConfig(o.cfg), o.wrapExec ? o.wrapExec(h.exec) : h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, ...(o.binEnv ? { binEnv: o.binEnv } : {}), ownerLock: o.ownerLock ?? { take: async () => true, release: async () => {} }, ...(o.sleeps ? { ownerClock: { now: () => Date.now(), sleep: async (ms: number) => void o.sleeps!.push(ms), httpStatus: async () => 200 } } : {}), reloadOsUpdate: async () => testConfig(o.cfg).osUpdate, localHost: "hosta", onLine: (l) => void lines.push(l), now: new Date(2026, 9, 22, 7, 0) });
+  const res = await applyHost(testConfig(o.cfg), o.wrapExec ? o.wrapExec(h.exec) : h.exec, h.fs, { dryRun: o.dryRun ?? false, reviewer: { ...scripted([], "APPROVE\nno attack indicators found").r, ...(o.health ? { health: o.health } : {}) }, typeB: tb.typeB, gk: o.gk, appNet: o.appNet, bunExec: o.bunExec, ...(o.binEnv ? { binEnv: o.binEnv } : {}), ownerLock: o.ownerLock ?? { take: async () => true, release: async () => {} }, ...(o.sleeps ? { ownerClock: { now: () => Date.now(), sleep: async (ms: number) => void o.sleeps!.push(ms), httpStatus: async () => 200 } } : {}), reloadOsUpdate: async () => testConfig(o.cfg).osUpdate, localHost: "hosta", onLine: (l) => void lines.push(l), now: new Date(2026, 9, 22, 7, 0), ...(o.isStopping ? { isStopping: o.isStopping } : {}) });
   const text = [...res.log, ...res.summary].join("\n");
   return { ...res, ...h, tb, text, lines, brew: brewLine(res.summary), npm: npmLine(res.summary) };
 }
@@ -155,6 +160,340 @@ describe("post-upgrade check (issue 2)", () => {
   test("a native Claude Code that stops answering after the update is checked", async () => {
     const r = await native("2.1.0", null);
     expect(r.calls).toContain(`${CC} doctor`);
+  });
+});
+
+describe("native Claude Code: back to the old version after a failed check (OUP-776)", () => {
+  const BIN = "/home.test/.local/bin/claude";
+  const OLD = "/home.test/.local/share/claude/versions/2.1.0";
+  const NEW = "/home.test/.local/share/claude/versions/2.2.0";
+  const CHECK = [BIN, "doctor"];
+  const NO_MARK = { rc: 1, out: "", err: "xattr: No such xattr: com.apple.quarantine" };
+  /** The link moves to 2.2.0 on `claude update`; --version and the check answer for whatever the link points at. */
+  const native = (o: { bad?: string[]; links?: Record<string, string>; gone?: boolean; stuck?: boolean; mute?: boolean; muteAfter?: boolean; cutAfter?: "stop" | "timeout"; updateRc?: number; cfg?: Parameters<typeof testConfig>[0]; files?: Record<string, string> } = {}) => {
+    const links = o.links ?? { [BIN]: OLD };
+    let updated = false;
+    let stop = false;
+    const now = () => (!o.stuck && links[BIN] === OLD ? "2.1.0" : updated || (!o.stuck && links[BIN] === NEW) ? "2.2.0" : "2.1.0");
+    const script: HostScript = { executables: [BIN, NEW, ...(o.gone ? [] : [OLD])], links, files: o.files, answers: { [`xattr -p com.apple.quarantine ${BIN}`]: NO_MARK, [CHECK.join(" ")]: { rc: 0, out: "" } } };
+    return run(script, {
+      cfg: { claudeCode: BIN, postUpgradeCheck: { "claude-code": CHECK }, notify: ["send-notice"], ...o.cfg },
+      isStopping: () => stop,
+      wrapExec: (inner) => async (argv, opts) => {
+        const res = await inner(argv, opts);
+        const line = argv.join(" ");
+        if (line === `${BIN} update`) {
+          updated = true;
+          if (links[BIN] === OLD) links[BIN] = NEW;
+          return { ...res, rc: o.updateRc ?? 0 };
+        }
+        if (line === `${BIN} --version` && updated && links[BIN] === OLD && o.cutAfter) {
+          stop = o.cutAfter === "stop";
+          return { ...res, rc: stop ? 143 : 124, out: "", ...(stop ? {} : { timedOut: true }) };
+        }
+        if (line === `${BIN} --version`) return (o.mute || (o.muteAfter && updated)) && now() === "2.1.0" ? { ...res, rc: 1, out: "" } : { ...res, rc: 0, out: `${now()} (Claude Code)\n` };
+        if (line === CHECK.join(" ")) return { ...res, rc: (o.bad ?? ["2.2.0"]).includes(now()) ? 1 : 0 };
+        return res;
+      },
+    }).then((r) => ({ ...r, link: links[BIN] }));
+  };
+  const relinks = (r: { writes: string[] }) => r.writes.filter((w) => w.startsWith("relink "));
+
+  test("the link is put back, the check runs again, and the run is not failed", async () => {
+    const r = await native();
+    expect(r.link).toBe(OLD);
+    expect(r.calls.filter((c) => c === CHECK.join(" "))).toHaveLength(2);
+    expect(r.npm).toContain("claude-code: ROLLED BACK to 2.1.0 (check failed on 2.2.0)");
+    expect(r.brew).not.toContain("check:claude-code");
+    expect(r.rc).toBe(0);
+    expect(r.log).toContain("post-upgrade check: claude-code rolled back to 2.1.0, check ok");
+    expect(r.calls.some((c) => c.startsWith("send-notice") && c.includes("rolled back to 2.1.0"))).toBe(true);
+  });
+
+  test("a check that fails on the old version too: put back all the same, and FAILED", async () => {
+    const r = await native({ bad: ["2.1.0", "2.2.0"] });
+    expect(r.link).toBe(OLD);
+    expect(r.npm).toContain("claude-code: FAILED (check, on 2.1.0)");
+    expect(r.brew).toContain("check:claude-code");
+    expect(r.rc).toBe(1);
+  });
+
+  test("an update that failed and left a bad version stays FAILED, and says what runs after going back", async () => {
+    const r = await native({ updateRc: 1 });
+    expect(r.link).toBe(OLD);
+    expect(r.npm).toContain("claude-code: FAILED (rc=1, on 2.1.0)");
+    expect(r.rc).toBe(1);
+  });
+
+  test("an update a run ended on before its check is checked by the next run, and gone back from", async () => {
+    const path = "/state.test/claude-check-pending.json";
+    const r = await native({ links: { [BIN]: NEW }, files: { [path]: JSON.stringify({ link: OLD, version: "2.1.0" }) } });
+    expect(r.link).toBe(OLD);
+    expect(r.npm).toContain("claude-code: ROLLED BACK to 2.1.0 (check failed on 2.2.0)");
+    expect(r.files.has(path)).toBe(false);
+  });
+
+  test("a passing check leaves the link alone", async () => {
+    const r = await native({ bad: [] });
+    expect(r.link).toBe(NEW);
+    expect(relinks(r)).toEqual([]);
+  });
+
+  for (const [what, o, why] of [
+    ["a claude that is no link", { links: {} }, "is not a link"],
+    ["an old version that is gone", { gone: true }, "the old version is gone"],
+  ] as const) {
+    test(`${what}: FAILED, nothing moved, and the log says there is no way back`, async () => {
+      const r = await native({ ...o });
+      expect(relinks(r)).toEqual([]);
+      expect(r.brew).toContain("check:claude-code");
+      expect(r.npm).toContain("claude-code: 2.2.0");
+      expect(r.log.join("\n")).toContain(`claude-code no way back: `);
+      expect(r.log.join("\n")).toContain(why);
+    });
+  }
+
+  test("a link put back that does not bring the old version back is not called ROLLED BACK", async () => {
+    const r = await native({ stuck: true });
+    expect(r.npm).not.toContain("ROLLED BACK");
+    expect(r.brew).toContain("check:claude-code");
+    expect(r.log.join("\n")).toContain("claude-code no way back: the old version answers 2.2.0, so the link is on 2.2.0 again");
+    expect(r.rc).toBe(1);
+  });
+
+  test("an old version that no longer answers after the relink: the link goes back to the new one, and the npm line is true", async () => {
+    const r = await native({ muteAfter: true });
+    expect(r.link).toBe(NEW);
+    expect(r.npm).toContain("claude-code: 2.2.0");
+    expect(r.rc).toBe(1);
+  });
+
+  for (const cut of ["stop", "timeout"] as const) {
+    test(`a ${cut} while the old version is asked for its version: the link stays on it, and the check is still owed`, async () => {
+      const r = await native({ cutAfter: cut });
+      expect(r.link).toBe(OLD);
+      expect(JSON.parse(r.files.get("/state.test/claude-check-pending.json")!)).toEqual({ link: OLD, version: "2.1.0" });
+    });
+  }
+
+  test("an old version that did not answer --version is not gone back to: nothing could confirm it", async () => {
+    const r = await native({ mute: true });
+    expect(relinks(r)).toEqual([]);
+    expect(r.npm).not.toContain("ROLLED BACK");
+    expect(r.log.join("\n")).toContain("claude-code no way back: the old version did not answer --version");
+  });
+
+  test("the version gone back to is not reported as new", async () => {
+    const path = "/state.test/new-versions-reported.json";
+    const r = await native({ cfg: { newVersionsCommand: ["report-new"] }, files: { [path]: JSON.stringify({ entries: [], claudeCode: "2.1.0" }) } });
+    expect(JSON.parse(r.files.get(path)!).claudeCode).toBe("2.1.0");
+    expect(r.calls.some((c) => c.startsWith("report-new") && c.includes("2.2.0"))).toBe(false);
+  });
+
+  test("both lines are read back by the host summary parser", () => {
+    for (const [part, version] of [["claude-code: ROLLED BACK to 2.1.0 (check failed on 2.2.0)", "2.1.0"], ["claude-code: FAILED (check, on 2.1.0)", "2.1.0"]] as const) {
+      const s = parsePrevSummary(`=== hosta summary ===\n  brew: nothing to update\n  npm:  nothing to update; ${part}\n`, "hosta", "shadow")!;
+      expect([s.npm.claudeCode, s.npm.unrecognized]).toEqual([version, []]);
+    }
+  });
+
+  test("the real fs reads a link and repoints it, and says a plain file is no link", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "relink-"));
+    try {
+      writeFileSync(join(dir, "a"), "a");
+      writeFileSync(join(dir, "b"), "b");
+      symlinkSync("b", join(dir, "claude"));
+      expect([await realFs.readLink!(join(dir, "claude")), await realFs.readLink!(join(dir, "a"))]).toEqual(["b", undefined]);
+      await realFs.relink!(join(dir, "claude"), "a");
+      expect([readlinkSync(join(dir, "claude")), readFileSync(join(dir, "claude"), "utf8"), readdirSync(dir).sort()]).toEqual(["a", "a", ["a", "b", "claude"]]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("a cask put back after a failed check (OUP-776)", () => {
+  const ROOM = "/brew/Caskroom/tfapp";
+  const LINK = "/brew/bin/tfapp";
+  const CHECK = ["/opt/x/bin/tfapp", "--version"];
+  const MARKS = "/state.test/cask-rolled-back.json";
+  /** brew upgrade moves the Caskroom to 1.6; the move of the kept folder brings 1.5 back. The check answers for the version there. */
+  const cask = async (o: { bad?: string[]; files?: Record<string, string>; app?: boolean; completions?: boolean; dryRun?: boolean; upgradeFails?: boolean; marked?: boolean; unsettled?: boolean; markedAfter?: boolean; name?: string; stuckAfter?: number; stopOnOld?: boolean; unlocked?: boolean} = {}) => {
+    const listings: Record<string, string[]> = { [ROOM]: [".metadata", o.unsettled ? "1.6" : "1.5"], "/brew/bin": ["tfapp"], ...(o.unsettled ? { "/state.test/cask-keep": ["tfapp"] } : {}) };
+    const links = { [LINK]: `${ROOM}/${o.unsettled ? "1.6" : "1.5"}/tfapp` };
+    let checked = false;
+    let stop = false;
+    const script: HostScript = {
+      ...BREW, caskTaps: { tfapp: "homebrew/cask" }, lsof: [LSOF_NONE], listings, links,
+      dirs: ["/state.test/cask-keep/tfapp/version", ROOM, `${ROOM}/.metadata`], executables: [],
+      files: {
+        [`${ROOM}/.metadata/INSTALL_RECEIPT.json`]: JSON.stringify({ uninstall_artifacts: [{ binary: ["tfapp"] }] }),
+        // A record an earlier run left: 1.5 was kept over the upgrade to 1.6, and the run ended there.
+        ...(o.unsettled ? { "/state.test/cask-keep/tfapp/record.json": JSON.stringify({ old: "1.5", links: [[LINK, "tfapp"]], completions: false, to: "1.6", name: o.name }) } : {}),
+        ...(o.unsettled ? { [LINK]: "" } : {}),
+        ...o.files,
+      },
+      ...(o.upgradeFails ? { upgradeRc: { "--cask --greedy tfapp": 124 } } : {}),
+      caskArtifacts: { tfapp: o.app ? [{ app: ["X.app"] }] : [{ binary: ["tfapp"], target: LINK }, ...(o.completions ? [{ generate_completions_from_executable: ["tfapp"] }] : [])] },
+      answers: { "find /brew/Caskroom/tfapp -name *.app -prune -o -type f -xattrname com.apple.quarantine -print0": o.marked ? { rc: 1, out: "", err: "find: no" } : { rc: 0, out: "" },
+        "/usr/bin/diff -rq /state.test/cask-keep/tfapp/version /brew/Caskroom/tfapp/1.5": { rc: o.upgradeFails || o.unsettled ? 1 : 0, out: "" }, "xattr -p com.apple.quarantine /opt/x/bin/tfapp": { rc: 1, out: "", err: "xattr: No such xattr: com.apple.quarantine" } },
+    };
+    return run(script, {
+      ownerLock: { take: async (path) => !(o.unlocked && path.endsWith("cask-keep.lock")), release: async () => {} },
+      isStopping: () => stop,
+      dryRun: o.dryRun,
+      cfg: { postUpgradeCheck: { tfapp: CHECK }, notify: ["send-notice"], ...(o.stuckAfter ? { stuckAfter: o.stuckAfter } : {}) },
+      wrapExec: (inner) => async (argv, opts) => {
+        const res = await inner(argv, opts);
+        const line = argv.join(" ");
+        if (line === "brew upgrade --cask --greedy tfapp") {
+          listings[ROOM] = [".metadata", "1.6"];
+          links[LINK] = `${ROOM}/1.6/tfapp`;
+        }
+        if (line === "brew upgrade --cask --greedy tfapp" && o.upgradeFails) listings[ROOM] = [".metadata"];
+        // The first-start marks cannot be read once the first check has run.
+        if (o.markedAfter && checked && line.startsWith("find /brew/Caskroom/tfapp ")) return { ...res, rc: 1 };
+        if (o.stopOnOld && checked && line === CHECK.join(" ")) {
+          stop = true;
+          return { ...res, rc: 143 };
+        }
+        if (line === CHECK.join(" ")) checked = true;
+        if (line === CHECK.join(" ")) return { ...res, rc: (o.bad ?? ["1.6"]).some((v) => links[LINK]!.includes(`/${v}/`)) ? 1 : 0 };
+        if (line === "/bin/rm -rf /state.test/cask-keep/tfapp") delete listings["/state.test/cask-keep" as keyof typeof listings];
+        return res;
+      },
+    });
+  };
+  const upgrades = (r: { calls: string[] }) => r.calls.filter((c) => c.startsWith("brew upgrade --cask"));
+
+  test("a failing check: put back, checked again, said as rolled back, not failed, and the version marked", async () => {
+    const r = await cask();
+    expect(r.calls.filter((c) => c === CHECK.join(" "))).toHaveLength(2);
+    expect(r.writes).toContain(`relink ${LINK} ${ROOM}/1.5/tfapp`);
+    expect(r.brew).toContain("casks ROLLED BACK: tfapp");
+    expect(r.brew).not.toContain("casks upgraded");
+    expect(r.brew).not.toContain("check:tfapp");
+    expect(r.rc).toBe(0);
+    expect(r.log).toContain("post-upgrade check: tfapp rolled back from 1.6 to 1.5, check ok");
+    expect(JSON.parse(r.files.get(MARKS)!)).toEqual({ tfapp: "1.6" });
+  });
+
+  test("with generated completions: rolled back, and the log says which version they stay from", async () => {
+    const r = await cask({ completions: true });
+    expect(r.brew).toContain("casks ROLLED BACK: tfapp");
+    expect(r.log).toContain("post-upgrade check: tfapp rolled back from 1.6 to 1.5, check ok; its shell completion files stay from 1.6");
+    expect((await cask()).log).not.toContain("completion files");
+  });
+
+  test("a brew upgrade that was stopped with the old version gone: it is put back before the kept copy is removed", async () => {
+    const r = await cask({ upgradeFails: true });
+    const at = (start: string) => r.calls.findIndex((c) => c.startsWith(start));
+    expect(at(`/bin/cp ${process.platform === "darwin" ? "-Rc" : "-Rp"} /state.test/cask-keep/tfapp/version `)).toBeGreaterThan(at("brew upgrade --cask"));
+    expect(r.log).toContain("  tfapp: 1.5 is put back");
+  });
+
+  test("a check that never started rolls nothing back and holds nothing", async () => {
+    const r = await cask({ marked: true });
+    expect(r.calls.filter((c) => c === CHECK.join(" "))).toEqual([]);
+    expect(r.brew).not.toContain("ROLLED BACK");
+    expect(r.files.get(MARKS)).toBeUndefined();
+    expect(r.log).toContain("post-upgrade check: tfapp not rolled back and not held: the check never started");
+  });
+
+  test("a cask an earlier run left unsettled, its new version failing the check: put back and held", async () => {
+    const r = await cask({ unsettled: true });
+    expect(r.log).toContain("cask tfapp: left unsettled by an earlier run; 1.5 is put back");
+    expect(JSON.parse(r.files.get(MARKS)!)).toEqual({ tfapp: "1.6" });
+    expect(upgrades(r)).toEqual([]);
+  });
+
+  test("a cask an earlier run left unsettled, its new version passing: kept as it is", async () => {
+    const r = await cask({ unsettled: true, bad: [] });
+    expect(r.log).toContain("cask tfapp: left unsettled by an earlier run; the installed version is kept, it passes its check");
+    expect(r.calls).toContain("/bin/rm -rf /state.test/cask-keep/tfapp");
+    expect(r.calls.some((c) => /^\/bin\/cp -R\w \/state\.test\/cask-keep/.test(c))).toBe(false);
+  });
+
+  test("a tap-qualified cask put back by the next run is held under the name the run upgrades it by", async () => {
+    const r = await cask({ unsettled: true, name: "example/tf/tfapp" });
+    // This fixture offers it as bare tfapp, so the same run takes it again; only the recovery's own mark is under test.
+    expect(JSON.parse(r.files.get(MARKS)!)).toHaveProperty(["example/tf/tfapp"], "1.6");
+  });
+
+  test("a cask whose rollback is not finished is not upgraded, and the summary says so", async () => {
+    const r = await cask({ unsettled: true, marked: true });
+    expect(upgrades(r)).toEqual([]);
+    expect(r.brew).toContain("casks held (rollback not finished): tfapp");
+    const d = renderDigest({ host: "studio", date: "2026-11-03", log: `=== studio summary ===\n  brew: casks held (rollback not finished): tfapp\n  npm:  nothing to update\n` });
+    expect(d).toContain("tfapp: putting back its old version did not finish; read the run log");
+    expect(d).not.toContain("unrecognized");
+  });
+
+  test("a check that never starts on the old version is not said to fail there", async () => {
+    const r = await cask({ markedAfter: true });
+    expect(r.brew).toContain("casks ROLLED BACK: tfapp");
+    expect(r.brew).not.toContain("check:tfapp");
+    expect(r.calls.some((c) => c.startsWith("send-notice") && c.includes("whose check did not start"))).toBe(true);
+    expect(r.files.get(MARKS)).toBeUndefined();
+  });
+
+  test("a stop during the check of the put-back cask says nothing about it, and the record stays", async () => {
+    const r = await cask({ stopOnOld: true });
+    expect(r.log).not.toContain("still FAILED");
+    expect(r.brew).not.toContain("check:tfapp");
+    expect(JSON.parse(r.files.get("/state.test/cask-keep/tfapp/record.json")!)).toMatchObject({ old: "1.5", failedCheck: true });
+  });
+
+  test("a run without the lock over the kept copies leaves the held versions as they are", async () => {
+    const r = await cask({ unlocked: true, bad: [], files: { [MARKS]: JSON.stringify({ tfapp: "1.5.9" }) } });
+    expect(JSON.parse(r.files.get(MARKS)!)).toEqual({ tfapp: "1.5.9" });
+  });
+
+  test("a held cask is not counted toward stuck", async () => {
+    const r = await cask({ files: { [MARKS]: JSON.stringify({ tfapp: "1.6" }) }, stuckAfter: 1 });
+    expect(r.files.get("/state.test/pending-state.tsv") ?? "").not.toContain("tfapp");
+    expect(r.brew).not.toMatch(/STUCK:[^;]*tfapp/);
+  });
+
+  test("a check that fails on the old version too: put back and FAILED", async () => {
+    const r = await cask({ bad: ["1.5", "1.6"] });
+    expect(r.files.get(MARKS)).toBeUndefined();
+    expect(r.brew).toContain("casks ROLLED BACK: tfapp");
+    expect(r.brew).toContain("check:tfapp");
+    expect(r.rc).toBe(1);
+  });
+
+  test("the marked version is not upgraded to again", async () => {
+    const r = await cask({ files: { [MARKS]: JSON.stringify({ tfapp: "1.6" }) } });
+    expect(upgrades(r)).toEqual([]);
+    expect(r.brew).toContain("casks held (failed its check): tfapp");
+    expect(r.rc).toBe(0);
+  });
+
+  test("a dry run names the marked version as held, not as one it would upgrade", async () => {
+    const r = await cask({ dryRun: true, files: { [MARKS]: JSON.stringify({ tfapp: "1.6" }) } });
+    expect(r.brew).toContain("would hold: tfapp (failed its check)");
+  });
+
+  test("a newer version than the marked one is taken, and the mark is gone", async () => {
+    const r = await cask({ bad: [], files: { [MARKS]: JSON.stringify({ tfapp: "1.5.9", other: "2" }) } });
+    expect(upgrades(r)).toHaveLength(1);
+    expect(r.brew).toContain("casks upgraded: tfapp");
+    expect(JSON.parse(r.files.get(MARKS)!)).toEqual({ other: "2" });
+  });
+
+  test("a cask that is not only binaries: upgraded as before, FAILED on its check, and the log says there is no way back", async () => {
+    const r = await cask({ app: true });
+    expect(r.brew).toContain("check:tfapp");
+    expect(r.brew).toContain("casks upgraded: tfapp");
+    expect(r.log).toContain("post-upgrade check: tfapp no way back: it has app, and only a cask of linked binaries can be put back");
+  });
+
+  test("the digest says who has to look, and the held one as held", () => {
+    const d = renderDigest({ host: "studio", date: "2026-11-03", log: "=== studio summary ===\n  brew: casks ROLLED BACK: tfapp; casks held (failed its check): other\n  npm:  nothing to update\n" });
+    expect(d).toContain("tfapp: its check failed after the upgrade, so the old version is back");
+    expect(d).toContain("other: the newer version failed its check here; held until a later one");
+    expect(d).not.toContain("unrecognized");
   });
 });
 

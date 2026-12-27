@@ -1,7 +1,7 @@
 // The small file-system surface of the host apply, so a run can be scripted in tests.
 
 import { execFile } from "node:child_process";
-import { accessSync, appendFileSync, closeSync, constants, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, closeSync, constants, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { homedir } from "node:os";
 import { readPinFiles, type PinFile } from "./pins.ts";
@@ -42,6 +42,10 @@ export interface ApplyFs {
   kind?(path: string): Promise<"dir" | "file" | "link" | undefined>;
   /** Whether the path itself is a symlink (lstat); false when it is missing. */
   isSymlink?(path: string): Promise<boolean>;
+  /** What a symlink says, unresolved; undefined when the path is no link. */
+  readLink?(path: string): Promise<string | undefined>;
+  /** Points the link at `path` to `target`: a new link renamed over the old one, so there is never no link. */
+  relink?(path: string, target: string): Promise<void>;
   /**
    * A property list read by the OS's own parser (/usr/bin/plutil, the reader launchd's files are written for), as the
    * parsed top-level object. undefined for anything else: not a regular file, over 256 KiB, no plutil, a non-zero exit,
@@ -175,6 +179,19 @@ export const realFs: ApplyFs = {
     } catch {
       return false;
     }
+  },
+  readLink: async (p) => {
+    try {
+      return readlinkSync(p);
+    } catch {
+      return undefined;
+    }
+  },
+  relink: async (p, target) => {
+    const tmp = `${p}.new.${process.pid}`;
+    rmSync(tmp, { force: true });
+    symlinkSync(target, tmp);
+    renameSync(tmp, p);
   },
   realPath: async (p) => {
     try {
