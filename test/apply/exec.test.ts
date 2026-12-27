@@ -333,9 +333,11 @@ describe("fifo: a command's stdout is a real FIFO (OUP-648)", () => {
     expect(r.out).not.toContain("BASH_FUNC_");
     expect(r.out).toContain("KEEP_ME=1");
   });
-  test("a SIGTERM to the group up to 12 ms into the start (mkfifo, the forks) ends the group at once and leaves no temp directory", async () => {
+  test("a SIGTERM to the group up to 12 ms after the temp directory is made (mkfifo, the forks) ends the group at once and leaves no temp directory", async () => {
     // Fails on: the foreground command of FIFO_SCRIPT (exec.ts): a pending TERM waited for the command, which forked after the signal and blocked on
     // the FIFO, so the group lived until the SIGKILL and left oup-fifo.* (6 of 100 under each shell).
+    // The signals start once the temp directory exists, so the wrapper's trap is set (OUP-837): bash 3.2 loses a TERM that lands inside that first
+    // `trap` itself (FIFO_SCRIPT, exec.ts), which a loaded Mac's slow start put inside a sweep timed from the spawn.
     const d = tmp();
     const s = join(d, "slow.sh");
     writeFileSync(s, "#!/bin/sh\nsleep 30\n");
@@ -349,18 +351,16 @@ describe("fifo: a command's stdout is a real FIFO (OUP-648)", () => {
     const shells = ["/bin/sh", ...(existsSync("/bin/dash") ? ["/bin/dash"] : [])];
     for (const shell of shells) {
       let hung = 0;
+      let unstarted = 0;
       for (let i = 0; i < 50; i++) {
         const argv = fifoArgv([s]);
         argv[0] = shell;
+        const before = new Set(readdirSync(own));
         const p = Bun.spawn(argv, { env: { ...process.env, TMPDIR: own }, stdout: "pipe", stderr: "pipe", detached: true } as never);
-        for (let w = 0; w < 1000; w++) {
-          try {
-            process.kill(-p.pid, 0);
-            break;
-          } catch {
-            await Bun.sleep(1);
-          }
-        }
+        const made = () => readdirSync(own).some((n) => !before.has(n));
+        const limit = performance.now() + 5000;
+        while (!made() && performance.now() < limit);
+        if (!made()) unstarted++;
         busy((i % 25) * 0.5);
         try {
           process.kill(-p.pid, "SIGTERM");
@@ -375,6 +375,7 @@ describe("fifo: a command's stdout is a real FIFO (OUP-648)", () => {
         }
       }
       await Bun.sleep(50);
+      expect(unstarted, shell).toBe(0);
       expect(hung, shell).toBe(0);
       expect(readdirSync(own), shell).toEqual([]);
     }
