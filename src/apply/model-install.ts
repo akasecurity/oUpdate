@@ -7,7 +7,7 @@
 // One run per model at a time: a kernel lock on a file beside the staging folder, which stays, holds from the first staged byte to the rename.
 
 import { createHash } from "node:crypto";
-import { closeSync, createReadStream, lstatSync, mkdirSync, openSync, readdirSync, renameSync, rmdirSync, statfsSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, createReadStream, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, rmdirSync, statfsSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { HUB, REPO_ID } from "./model-notices.ts";
 import { realReleaseLock, realTakeLock } from "./owner-waiter.ts";
@@ -19,6 +19,10 @@ export interface InstallDeps {
   freeBytes?: (dir: string) => number;
   ownerName?: (uid: number) => string;
   now?: () => number;
+  /** How long a request, or a download between two pieces, may give nothing. */
+  idleMs?: number;
+  /** fsync of one open file or folder. */
+  fsync?: (fd: number) => void;
   out: (line: string) => void;
 }
 export interface InstallArgs {
@@ -33,7 +37,6 @@ const RECORDS = ".cache/huggingface/download";
 const MAX_FILES = 10_000;
 const MAX_PAGES = 100;
 const MAX_REDIRECTS = 5;
-/** How long a request, or a download between two pieces, may give nothing. */
 const IDLE_MS = 120_000;
 
 interface Listed {
@@ -85,7 +88,7 @@ async function request(d: InstallDeps, url: string, token: string | undefined, h
 }
 
 async function json(d: InstallDeps, url: string, token: string | undefined): Promise<{ body: unknown; link: string | null }> {
-  const r = await request(d, url, token, { accept: "application/json" }, AbortSignal.timeout(IDLE_MS));
+  const r = await request(d, url, token, { accept: "application/json" }, AbortSignal.timeout(d.idleMs ?? IDLE_MS));
   if (r.status !== 200) throw new Refusal(`the hub answered ${r.status}${r.status === 401 || r.status === 403 ? " (no access: a private or gated repo needs a token)" : ""}`);
   return { body: await r.json(), link: r.headers.get("link") };
 }
@@ -156,7 +159,7 @@ function have(path: string, f: Listed): number {
   const st = at(path);
   if (!st) return 0;
   if (st.isFile() && st.size <= f.size) return st.size;
-  if (st.isDirectory()) throw new Refusal(`${path} is a folder where a file goes`);
+  if (st.isDirectory()) throw new Refusal(`${shown(f.path)} is a folder where a file goes`);
   unlinkSync(path);
   return 0;
 }
@@ -169,22 +172,22 @@ async function fetchFile(d: InstallDeps, a: InstallArgs, commit: string, f: List
     const fetched = from < f.size || !at(path);
     if (fetched) {
       const stop = new AbortController();
-      let idle = setTimeout(() => stop.abort(new Error("no data")), IDLE_MS);
+      let idle = setTimeout(() => stop.abort(new Error("no data")), d.idleMs ?? IDLE_MS);
       let fd: number | undefined;
       try {
         const url = `${HUB}/${a.repo}/resolve/${commit}/${f.path.split("/").map(encodeURIComponent).join("/")}`;
         const r = await request(d, url, a.token, from ? { range: `bytes=${from}-` } : {}, stop.signal);
         if (r.status === 200) from = 0;
-        else if (!(r.status === 206 && from && r.headers.get("content-range")?.startsWith(`bytes ${from}-`))) throw new Refusal(`${f.path}: the download was answered ${r.status}`);
+        else if (!(r.status === 206 && from && r.headers.get("content-range")?.startsWith(`bytes ${from}-`))) throw new Refusal(`${shown(f.path)}: the download was answered ${r.status}`);
         fd = openSync(path, from ? "a" : "w");
         let size = from;
         for await (const chunk of r.body ?? []) {
           clearTimeout(idle);
-          idle = setTimeout(() => stop.abort(new Error("no data")), IDLE_MS);
+          idle = setTimeout(() => stop.abort(new Error("no data")), d.idleMs ?? IDLE_MS);
           size += chunk.length;
           if (size > f.size) {
             unlinkSync(path);
-            throw new Refusal(`${f.path}: the download is longer than the listed ${f.size} bytes`);
+            throw new Refusal(`${shown(f.path)}: the download is longer than the listed ${f.size} bytes`);
           }
           for (let off = 0; off < chunk.length; ) off += writeSync(fd, chunk, off);
         }
@@ -194,10 +197,10 @@ async function fetchFile(d: InstallDeps, a: InstallArgs, commit: string, f: List
       }
     }
     const size = statSync(path).size;
-    if (size !== f.size) throw new Refusal(`${f.path}: ${size} of ${f.size} bytes; run again to resume`);
+    if (size !== f.size) throw new Refusal(`${shown(f.path)}: ${size} of ${f.size} bytes; run again to resume`);
     if ((await hashOf(path, f)) === f.hash) return;
     unlinkSync(path);
-    if (attempt || (fetched && !from)) throw new Refusal(`${f.path}: the content does not match the hash the hub lists`);
+    if (attempt || (fetched && !from)) throw new Refusal(`${shown(f.path)}: the content does not match the hash the hub lists`);
   }
 }
 
@@ -225,6 +228,24 @@ function names(root: string, rel = ""): string[] {
     const r = rel ? `${rel}/${name}` : name;
     return lstatSync(join(root, r)).isDirectory() ? names(root, r) : [r.normalize("NFC")];
   });
+}
+
+/**
+ * Every file under a folder, every folder, and the folder itself, put to disk with fsync before the rename. fsync is not F_FULLFSYNC on macOS: this does not claim
+ * to survive a power cut (as apply/fs.ts). A folder that cannot be synced (a file system without it) is no failure; a file that cannot is one.
+ */
+function flushTree(path: string, fsync: (fd: number) => void): void {
+  const folder = lstatSync(path).isDirectory();
+  if (folder) for (const name of readdirSync(path)) flushTree(join(path, name), fsync);
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, "r");
+    fsync(fd);
+  } catch (e) {
+    if (!folder) throw e;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 export async function installModel(a: InstallArgs, d: InstallDeps): Promise<number> {
@@ -290,6 +311,7 @@ export async function installModel(a: InstallArgs, d: InstallDeps): Promise<numb
       mkdirSync(dirname(rec), { recursive: true });
       writeFileSync(rec, `${commit}\n${f.hash}\n${time}\n`);
     }
+    flushTree(staged, d.fsync ?? fsyncSync);
     // Asked again: the download may have taken hours.
     plainFolders(root, org);
     if (at(live)) throw new Refusal(`${live} appeared during the download; the new copy is left in ${staged}`);
@@ -298,7 +320,9 @@ export async function installModel(a: InstallArgs, d: InstallDeps): Promise<numb
     d.out(`installed ${a.repo} at ${commit} in ${live}`);
     return 0;
   } catch (e) {
-    d.out(`not installed: ${e instanceof Error ? e.message : String(e)}`);
+    // A file system error names the whole path, listed name and all.
+    const why = e instanceof Error ? e.message : String(e);
+    d.out(`not installed: ${e instanceof Refusal ? why : why.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, "?")}`);
     return 1;
   } finally {
     if (lock) await realReleaseLock(lock);
