@@ -113,7 +113,8 @@ export const freshInput = <T>(t: T, k: number): T => {
  * gives about `factor` and a quadratic one `factor` squared: the limit is `linearLimit(factor)`, between the two. Choose `small` so that its read takes at
  * least tens of milliseconds on an idle host: the ratio then rests on work, and no host's speed or load enters it. Every read gets a new copy of its input (freshInput:
  * the same text with a different number of spaces at its end), so no read finds the cache an earlier one filled for that text (strings and bytes).
- * `confirm` (optional) is the limit the caller judges by: a ratio at or over it is measured again, up to twice, and the least of the measurements is returned.
+ * A ratio at or over `confirm` is measured again, up to twice, and the least of the measurements is returned. It defaults to linearLimit(4), the limit of a read of 4 times
+ * the input; a caller that judges by a lower limit gives its own.
  */
 export const growthOn = <T>(read: (t: T) => unknown, small: T, large: T, o: { rounds?: number; floorMs?: number; confirm?: number } = {}): number => {
   let k = 0;
@@ -133,10 +134,11 @@ export const growthOn = <T>(read: (t: T) => unknown, small: T, large: T, o: { ro
     }
     return l / Math.max(s, o.floorMs ?? 5);
   };
-  // confirm: the limit the caller judges by. A ratio at or over it is measured up to twice more and the least is kept: a stall that hits one measurement (a
+  // confirm: the limit the caller judges by (default: linearLimit(4)). A ratio at or over it is measured up to twice more and the least is kept: a stall that hits one measurement (a
   // collection, a neighbor's burst) does not repeat in the next one, and a quadratic read is over the limit in every one.
   let g = measure();
-  for (let r = 0; r < 2 && o.confirm !== undefined && g >= o.confirm; r++) g = Math.min(g, measure());
+  const confirm = o.confirm ?? linearLimit(4);
+  for (let r = 0; r < 2 && g >= confirm; r++) g = Math.min(g, measure());
   return g;
 };
 /** The ratio a read may show when its input is `factor` times larger: the geometric mean of a linear read (`factor`) and a quadratic one (`factor` squared). */
