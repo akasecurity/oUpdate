@@ -2,6 +2,7 @@
 // option and result types, the run's context and brew bookkeeping, and the small name helpers.
 
 import type { RunRecord } from "./run-record.ts";
+import type { CaskKept } from "./cask-back.ts";
 import type { FreshCollector } from "./freshness.ts";
 import type { KegOpened } from "./keg-modes.ts";
 import { realpathSync } from "node:fs";
@@ -295,6 +296,12 @@ export function newBrewState(dryRun: boolean) {
     prefixed: new Map<string, PrefixedCask>(),
     caskTried: new Set<string>(),
     casksUp: [] as string[],
+    /** What was kept of each cask with a check before its upgrade (cask-back.ts), and the version offered; a string: why there is no way back. */
+    caskKept: new Map<string, { kept: CaskKept | string; to: string | undefined }>(),
+    /** Put back after a failed check this run; not upgraded because that version failed here before. */
+    casksBack: [] as string[],
+    casksMarked: [] as string[],
+    casksUnfinished: [] as string[],
     casksFailed: [] as string[],
     casksSudo: [] as string[],
     casksRunning: [] as string[],
@@ -408,6 +415,12 @@ export interface RunCtx {
   claudeVersion?: string;
   /** The native update changed what `claude --version` says, a version that stopped answering included; read only when a "claude-code" post-upgrade check is configured. */
   claudeChanged?: boolean;
+  /** What a failed "claude-code" check goes back to: the link as it was before `claude update`, the version it answered then and the one after. */
+  claudeBefore?: { link: string | undefined; version: string; after: string };
+  /** This live run holds the lock over the kept cask copies (cask-back.ts). */
+  caskLock?: boolean;
+  /** Set when the link was put back and the old version answers again; `ok` when the check then passed. */
+  claudeBack?: { to: string; from: string; ok: boolean };
   tb: NonNullable<ApplyOptions["typeB"]>;
   log: string[];
   stamp: string;
