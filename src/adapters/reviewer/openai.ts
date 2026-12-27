@@ -23,7 +23,7 @@ export interface OpenAIReviewerConfig {
   headers?: Record<string, string>;
   /** Response headers a 2xx answer must carry. Names are compared case-insensitively, values exactly. */
   expectHeaders?: Record<string, string>;
-  /** Waits before each retry of a 503 or a refused connection (a local model cold-loading); default about 21 s in all. */
+  /** Waits before each retry of a 503 or a refused connection (a local model cold-loading); default about 21 s in all; a 503's Retry-After can lengthen a wait (never shorten it) and earns one more try. */
   retryDelaysMs?: number[];
   /** The response header that names who served an answer (a router in front of several models). Absent: served-by is not read and stays unknown. */
   servedByHeader?: string;
@@ -35,6 +35,52 @@ export const DEFAULT_MAX_TOKENS = 4096;
 export const DEFAULT_TEMPERATURE = 0;
 
 const COLD_LOAD_DELAYS_MS = [1000, 2000, 4000, 6000, 8000];
+/** The longest a server's Retry-After is waited out: a larger one is waited 60 s, not longer, and the call is retried after it; the base's own time limit still ends any wait. */
+export const RETRY_AFTER_CAP_MS = 60_000;
+
+/** A Retry-After value (seconds, or an HTTP date) in milliseconds, capped; a date already passed is 0; undefined when the value is absent or not understood. */
+export function retryAfterMs(value: string | null | undefined, nowMs = Date.now()): number | undefined {
+  if (value === null || value === undefined) return undefined;
+  const v = value.trim();
+  let ms: number;
+  if (/^[0-9]{1,9}$/.test(v)) ms = Number(v) * 1000;
+  else {
+    // Only the HTTP date a server writes (Wed, 21 Oct 2026 07:28:00 GMT): Date.parse alone also takes things like "1.5" for a date.
+    if (!/^[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT$/.test(v)) return undefined;
+    const at = Date.parse(v);
+    if (!Number.isFinite(at)) return undefined;
+    ms = Math.max(0, at - nowMs);
+  }
+  return Math.min(ms, RETRY_AFTER_CAP_MS);
+}
+
+/** The waits between tries, and whether the one extra try a Retry-After earns after the last fixed wait has been used. */
+const backoff = (cfg: OpenAIReviewerConfig) => ({ plan: [...(cfg.retryDelaysMs ?? COLD_LOAD_DELAYS_MS), undefined] as (number | undefined)[], extended: false });
+
+/** A wait that ends at once when the signal is already aborted (its abort event has passed and would never fire again), else when it fires or the wait is over. */
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((res, rej) => {
+    if (signal.aborted) return rej(signal.reason);
+    const t = setTimeout(res, ms);
+    signal.addEventListener("abort", () => (clearTimeout(t), rej(signal.reason)), { once: true });
+  });
+}
+
+/**
+ * The wait before try k+1 after try k answered 503 with this Retry-After (null: no 503, or no header): the server's own time instead of the fixed wait, and, when the
+ * fixed waits are used up, one more try after it. undefined: the call fails now.
+ */
+function nextWait(b: ReturnType<typeof backoff>, k: number, retryAfter: string | null): number | undefined {
+  const ra = retryAfterMs(retryAfter);
+  if (ra === undefined) return b.plan[k];
+  if (b.plan[k] === undefined) {
+    if (b.extended) return undefined;
+    b.extended = true;
+    b.plan.push(undefined);
+  }
+  // The header only lengthens a wait: a server that says 0 or 1 while it loads must not make the call give up sooner than the fixed waits.
+  return Math.max(ra, b.plan[k] ?? 0);
+}
 
 /** The most of a 422 answer that is read, and the longest the read waits: the body only has to say whether the output limit was reached while thinking. */
 const ERROR_BODY_MAX_BYTES = 64 * 1024;
@@ -137,7 +183,9 @@ async function probeOutage(cfg: OpenAIReviewerConfig): Promise<string | undefine
     }
     const signal = AbortSignal.timeout(Math.min(cfg.timeoutMs ?? 900_000, 120_000));
     let down: string | undefined;
-    for (const wait of [...(cfg.retryDelaysMs ?? COLD_LOAD_DELAYS_MS), undefined]) {
+    const back = backoff(cfg);
+    for (let k = 0; k < back.plan.length; k++) {
+      let ra: string | null = null;
       try {
         const r = await fetch(url, {
           method: "POST",
@@ -151,18 +199,17 @@ async function probeOutage(cfg: OpenAIReviewerConfig): Promise<string | undefine
         if (![502, 503, 504].includes(r.status)) return undefined;
         down = String(r.status);
         if (r.status !== 503) break;
+        ra = r.headers.get("retry-after");
       } catch (e) {
         const timedOut = e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
         if (!refused(e) && !timedOut) return undefined;
         down = e instanceof Error ? e.message : String(e);
         if (!refused(e)) break;
       }
+      const wait = nextWait(back, k, ra);
       if (wait === undefined) break;
       try {
-        await new Promise<void>((res, rej) => {
-          const t = setTimeout(res, wait);
-          signal.addEventListener("abort", () => (clearTimeout(t), rej(signal.reason)), { once: true });
-        });
+        await sleep(wait, signal);
       } catch {
         break;
       }
@@ -193,8 +240,10 @@ export async function probeHealth(cfg: OpenAIReviewerConfig): Promise<{ model: s
       }
       const headers = new Headers({ "content-type": "application/json", ...cfg.headers, ...(key ? { authorization: `Bearer ${key}` } : {}) });
       const signal = AbortSignal.timeout(Math.min(cfg.timeoutMs ?? 900_000, 120_000));
-      for (const wait of [...(cfg.retryDelaysMs ?? COLD_LOAD_DELAYS_MS), undefined]) {
+      const back = backoff(cfg);
+      for (let k = 0; k < back.plan.length; k++) {
         let retry = false;
+        let ra: string | null = null;
         try {
           const r = await fetch(url, {
             method: "POST",
@@ -211,15 +260,14 @@ export async function probeHealth(cfg: OpenAIReviewerConfig): Promise<{ model: s
           const text = (await r.text().catch(() => "")).slice(0, 2000);
           status = /no worker eligible/i.test(text) ? "no worker eligible" : String(r.status);
           retry = r.status === 503 && !/no worker eligible/i.test(text);
+          if (retry) ra = r.headers.get("retry-after");
         } catch (e) {
           status = "unreachable";
           retry = refused(e);
         }
-        if (!retry || wait === undefined) break;
-        await new Promise<void>((res, rej) => {
-          const t = setTimeout(res, wait);
-          signal.addEventListener("abort", () => (clearTimeout(t), rej(signal.reason)), { once: true });
-        }).catch(() => undefined);
+        const wait = retry ? nextWait(back, k, ra) : undefined;
+        if (wait === undefined) break;
+        await sleep(wait, signal).catch(() => undefined);
         if (signal.aborted) break;
       }
     } catch {
@@ -391,23 +439,24 @@ export function openaiReviewer(cfg: OpenAIReviewerConfig, deps: { lookup?: HostL
             // configured headers, on to wherever it points. Never followed, keyed or not.
             redirect: "manual",
           } as RequestInit);
-          for (const wait of [...(cfg.retryDelaysMs ?? COLD_LOAD_DELAYS_MS), undefined]) {
+          const back = backoff(cfg);
+          for (let k = 0; k < back.plan.length; k++) {
+            let wait: number | undefined;
             try {
               r = await send();
               down = r.status === 503;
               if (!down) break;
+              wait = nextWait(back, k, r.headers.get("retry-after"));
               if (wait !== undefined) await r.body?.cancel().catch(() => {});
             } catch (e) {
+              wait = nextWait(back, k, null);
               if (!refused(e) || wait === undefined) throw e;
               down = true;
             }
             if (wait === undefined) break;
             // A deadline that fired while the 503's body was being canceled ends the base now, not after the backoff.
             if (signal.aborted) throw signal.reason;
-            await new Promise<void>((res, rej) => {
-              const t = setTimeout(res, wait);
-              signal.addEventListener("abort", () => (clearTimeout(t), rej(signal.reason)), { once: true });
-            });
+            await sleep(wait, signal);
           }
           if (!r) throw new Error("no response");
           // The body of a 422 is read, a little (it may name the output limit, as its error code); any other error answer's body is dropped.
