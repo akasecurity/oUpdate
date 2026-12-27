@@ -5,7 +5,7 @@
 //
 // Records: each host writes its own <stateDir>/tailscale-sweep/<version>.json when its verify decides (tailscale-verify.ts). The other hosts' records are read
 // through the `tailscaleSweepRead` command (argv; the target version is appended; it prints one line per host record, `<host> <version>` for a verified host
-// and `<host> <version> failed` for a failed one, `<host> <version> unanswered` for a host that did not answer at all). A line counts only when its version is the target version: a line for another version (a stale record) is
+// and `<host> <version> failed` for a failed one, `<host> <version> unanswered` or `unanswered:<why>` for a host that did not answer at all). A line counts only when its version is the target version: a line for another version (a stale record) is
 // ignored, never taken for this one. With no reader only the first host of the order may upgrade. A reader that fails, times out or prints garbage is "not
 // our turn": the formula is held, the run goes on.
 //
@@ -25,8 +25,9 @@ const READ_TIMEOUT_MS = 60_000;
 const READ_MAX_BYTES = 64 * 1024;
 
 export type SweepStatus = "verified" | "failed";
-/** What the reader says of a host: its record's status, or `unanswered` for a host the reader could not reach (ssh failed, timed out or could not run), which is no record. */
-export type SweepRead = SweepStatus | "unanswered";
+/** What the reader says of a host: its record's status, or `unanswered`, with a short word for why, for a host the reader could not reach, which is no record. */
+export type SweepRead = SweepStatus | "unanswered" | `unanswered:${string}`;
+const UNANSWERED = /^unanswered(?::[a-z][a-z-]{0,31})?$/;
 export interface SweepRecord {
   host: string;
   version: string;
@@ -85,10 +86,15 @@ export function parseSweepList(out: string, version: string): Map<string, SweepR
     if (!t) continue;
     const parts = t.split(/\s+/);
     const [host, v, status = "verified"] = parts;
-    if (parts.length < 2 || parts.length > 3 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(host!) || (status !== "verified" && status !== "failed" && status !== "unanswered")) return undefined;
+    if (parts.length < 2 || parts.length > 3 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(host!) || (status !== "verified" && status !== "failed" && !UNANSWERED.test(status))) return undefined;
     if (v !== version) continue;
+    if (UNANSWERED.test(status)) {
+      // A record that was read says more than a line that says it was not.
+      if (!m.has(host!)) m.set(host!, status as SweepRead);
+      continue;
+    }
     // A host named twice: failed wins (a failure is never hidden by a later line).
-    if (m.get(host!) !== "failed") m.set(host!, status);
+    if (m.get(host!) !== "failed") m.set(host!, status as SweepRead);
   }
   return m;
 }
@@ -97,6 +103,8 @@ export interface Turn {
   go: boolean;
   /** Why not (when !go), in the words of the log line. */
   why?: string;
+  /** Set when the turn is held because an earlier host could not be read: the run result names it, as it will not pass by waiting. */
+  unreadable?: boolean;
 }
 
 /**
@@ -112,8 +120,13 @@ export function turnFor(host: string, order: readonly string[], records: Readonl
   if (!readerSet) return { go: false, why: `waiting for ${before.at(-1)}: tailscaleSweepRead not set` };
   if (!records) return { go: false, why: `waiting for ${before.at(-1)}: tailscaleSweepRead gave no answer` };
   for (const h of before) if (records.get(h) === "failed") return { go: false, why: `the sweep stopped at ${h}: its verify failed` };
+  const unread = before.flatMap((h) => {
+    const s = records.get(h);
+    return s?.startsWith("unanswered") ? [`${h} (${s.slice("unanswered:".length) || "no answer"})`] : [];
+  });
+  if (unread.length) return { go: false, why: `cannot read ${unread.join(" and ")}`, unreadable: true };
   const missing = before.find((h) => records.get(h) !== "verified");
-  if (missing) return { go: false, why: records.get(missing) === "unanswered" ? `waiting for ${missing}: it gave no answer to the reader (ssh failed or timed out)` : `waiting for ${missing}` };
+  if (missing) return { go: false, why: `waiting for ${missing}` };
   return { go: true };
 }
 

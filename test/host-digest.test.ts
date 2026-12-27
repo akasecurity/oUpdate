@@ -1116,6 +1116,12 @@ describe("the root-copy tailscale daemon part (OUP-701)", () => {
     expect(text).not.toContain("unrecognized");
     expect(section(text, "Waiting on you")).toBe("- tailscale: held at this host's turn, every later host waits (the root copy is on 1.80.2, the same release as the keg 1.80.2_1, a revision of the keg is not shown in the daemon's version, so whether the root step is due is not known); the way out is in docs/tailscale-upgrades.md\n- tailscale: a check of 1.80.2 from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)");
   });
+  test("an earlier host that cannot be read waits on you by name and reason, beside another note (OUP-767)", () => {
+    const hold = "tailscale: cannot read host-a (login-failed) and host-b (timeout) (later hosts wait, see docs/tailscale-upgrades.md)";
+    const text = digest(`=== studio summary ===\n  brew: upgraded: other; release check: other waits: before says not now, ${hold}\n`);
+    expect(section(text, "Waiting on you")).toBe("- tailscale: cannot read host-a (login-failed) and host-b (timeout), so this host and every later one hold it; fix the login or the connection (docs/tailscale-upgrades.md)");
+    expect(text).not.toContain("unrecognized");
+  });
   test("a host WITHOUT the root-copy key whose turn is held waits on you, also when another package upgraded in the same run (OUP-711)", () => {
     // Fails on: no digest pattern for the hold of this host's turn: the one-fragment note was filed under Notes, and every later host waited with nothing under "Waiting on you".
     const hold = "tailscale held at this host's turn: system/sh.brew.tailscale is not running (later hosts wait, see docs/tailscale-upgrades.md)";

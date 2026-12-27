@@ -1270,6 +1270,8 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
       sweepGated.set(last(n), version!);
       continue;
     }
+    // Waiting does not fix a host that cannot be read: the run result says so.
+    if (turn.unreadable) b.rcNotes.push(`tailscale: ${turn.why} (later hosts wait, see docs/tailscale-upgrades.md)`);
     log.push(`  holding ${last(n)} (tailscale sweep: ${turn.why})`);
     holdOf(b, "formula", n, `tailscale sweep: ${turn.why}`);
   }
