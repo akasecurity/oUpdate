@@ -1,8 +1,8 @@
 // The Tailscale sweep's reader (tailscaleSweepRead): prints one line per earlier host whose record for a version it can read, `<host> <version>` for a verified host and
 // `<host> <version> failed` for a failed one, which is what readSweep (tailscale-sweep.ts) parses. Each host writes its own record (<state>/tailscale-sweep/<version>.json);
 // this reads the others' over ssh, one `cat` of that one file each. Read-only: it writes nothing, and runs nothing on a host but that `cat`. A host it cannot read (no
-// record, a bad one, a record of another host or another version) gets no line, so the turn check says "waiting for <host>", never "verified". A host that does not answer at all (ssh
-// fails with its own status 255, times out, or could not be started: realExec answers rc 127 with spawnFailed and does not throw) gets `<host> <version> unanswered`, with `:<why>` when ssh itself ran (login-failed, host-key, unreachable or timeout), so the run result names it: "cannot read <host> (<why>)".
+// record, a bad one, a record of another host or another version) gets no line, so the turn check says "waiting for <host>", never "verified". A host the reader could not read over ssh (ssh
+// fails with its own status 255, which is also a refused login or a host key that is unknown or changed, times out, or could not be started: realExec answers rc 127 with spawnFailed and does not throw) gets `<host> <version> unanswered`, with `:<why>` when ssh itself ran (login-failed, host-key, unreachable or timeout), so the run result names it: "cannot read <host> (<why>)".
 //
 // The ssh keeps its defaults for the host key (an unknown host key is not accepted on its own; the host must already be known) and never asks for a password (BatchMode).
 // Every piece of the argv is checked first: a host name is a plain DNS name, the state folder an absolute path of plain characters, the version plain characters.

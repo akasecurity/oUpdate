@@ -5,7 +5,7 @@
 //
 // Records: each host writes its own <stateDir>/tailscale-sweep/<version>.json when its verify decides (tailscale-verify.ts). The other hosts' records are read
 // through the `tailscaleSweepRead` command (argv; the target version is appended; it prints one line per host record, `<host> <version>` for a verified host
-// and `<host> <version> failed` for a failed one, `<host> <version> unanswered` or `unanswered:<why>` for a host that did not answer at all). A line counts only when its version is the target version: a line for another version (a stale record) is
+// and `<host> <version> failed` for a failed one, `<host> <version> unanswered` or `unanswered:<why>` for a host the reader could not read over ssh: it did not answer, refused the login, showed an unknown or changed host key, or ssh could not be started). A line counts only when its version is the target version: a line for another version (a stale record) is
 // ignored, never taken for this one. With no reader only the first host of the order may upgrade. A reader that fails, times out or prints garbage is "not
 // our turn": the formula is held, the run goes on.
 //
@@ -25,7 +25,7 @@ const READ_TIMEOUT_MS = 60_000;
 const READ_MAX_BYTES = 64 * 1024;
 
 export type SweepStatus = "verified" | "failed";
-/** What the reader says of a host: its record's status, or `unanswered`, with a short word for why, for a host the reader could not reach, which is no record. */
+/** What the reader says of a host: its record's status, or `unanswered`, with a short word for why, for a host the reader could not read over ssh, which is no record. */
 export type SweepRead = SweepStatus | "unanswered" | `unanswered:${string}`;
 const UNANSWERED = /^unanswered(?::[a-z][a-z-]{0,31})?$/;
 export interface SweepRecord {
@@ -76,7 +76,7 @@ export function verifyPeers(order: readonly string[], host: string, n = 2): stri
 }
 
 /**
- * A reader's output as a map host -> status for `version`, or undefined when any line is not `<host> <version>` or `<host> <version> failed` (garbage, and a
+ * A reader's output as a map host -> status for `version`, or undefined when any line is not `<host> <version>`, `<host> <version> failed`, `<host> <version> unanswered` or `<host> <version> unanswered:<why>` (garbage, and a
  * line without a version, is no answer). A line for another version is skipped: it says nothing about this one.
  */
 export function parseSweepList(out: string, version: string): Map<string, SweepRead> | undefined {
