@@ -1,0 +1,33 @@
+name: release
+
+# Attaches the source archive and its checksum to each published release.
+"on":
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  attach:
+    if: startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
+          persist-credentials: false
+      # The tag name is passed through the environment, never expanded into the script text.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          name="oupdate-${TAG#v}.tar.gz"
+          git archive --format=tar.gz --prefix="oupdate-${TAG#v}/" -o "$RUNNER_TEMP/$name" HEAD
+          cd "$RUNNER_TEMP"
+          sha256sum "$name" > "$name.sha256"
+          gh release upload "$TAG" "$name" "$name.sha256" --repo "$GITHUB_REPOSITORY" --clobber
