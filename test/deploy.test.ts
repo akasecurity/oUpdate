@@ -234,7 +234,8 @@ describe("realSsh", () => {
 // The remote scripts themselves, run with a real sh under a throwaway HOME and fake `git`/`bun`: success is the marker line, so a failed step must never print it.
 describe("the remote scripts", () => {
   const A = args();
-  const env = (home: string, fail: string) => ({ HOME: home, PATH: `${home}/fakes:/usr/bin:/bin`, FAIL: fail });
+  // TESTER is this test process: the fake `pgrep` looks only at its children, so an apply run of another oUpdate on the same machine is not seen. The scripts themselves name the real, host-wide check.
+  const env = (home: string, fail: string) => ({ HOME: home, PATH: `${home}/fakes:/usr/bin:/bin`, FAIL: fail, TESTER: String(process.pid) });
   const mk = () => {
     const home = mkdtempSync(`${tmpdir()}/oup-deploy-home-`);
     mkdirSync(`${home}/fakes`);
@@ -246,6 +247,8 @@ describe("the remote scripts", () => {
     };
     tool("git");
     tool("bun");
+    writeFileSync(`${home}/fakes/pgrep`, '#!/bin/sh\nexec /usr/bin/pgrep -P "$TESTER" "$@"\n');
+    chmodSync(`${home}/fakes/pgrep`, 0o755);
     return home;
   };
   const sh = async (home: string, cmd: string, fail = "", stdin?: string) => {
@@ -392,6 +395,24 @@ describe("the remote scripts", () => {
         client.kill();
       }
     });
+  });
+  test("a `host --apply` run of something else on this machine does not decide what these scripts do", async () => {
+    // Fails on: the scripts under test seeing every process of the machine: another oUpdate's apply (the Mac's own nightly one, a gate run) turned the idle cases red.
+    await withHome(async (home) => {
+      // Started by a shell that exits at once, so its parent is not this test (it is adopted by init), as another run's process would be.
+      const started = Bun.spawnSync(["/bin/sh", "-c", "(/bin/sh -c 'sleep 20; :' x/src/cli.ts host --apply >/dev/null 2>&1 & echo $!)"]);
+      const pid = Number(started.stdout.toString().trim());
+      await Bun.sleep(300);
+      try {
+        expect(await sh(home, preflightCmd(A))).toContain("PRE apply=idle");
+        expect(marked(await sh(home, rollCmd(A)))).toBe(true);
+      } finally {
+        process.kill(pid);
+      }
+    });
+  });
+  test("the production check stays host-wide: the scripts name pgrep with no parent filter", () => {
+    for (const cmd of [preflightCmd(A), rollCmd(A)]) expect(cmd).toContain("pgrep -f 'cli.ts host [-]-apply'");
   });
   test("the preflight sees a live `host --apply` and does not mistake its own shell for one", async () => {
     // Fails on: the pgrep in preflightCmd being dropped or its pattern not matching `cli.ts host --apply`. (It cannot fail on a pattern that matches the preflight's own shell: macOS pgrep skips its own ancestors, so the `[-]-apply` spelling is only a guard for hosts where it does not.)
