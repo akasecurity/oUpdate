@@ -23,7 +23,7 @@ import type { Forge } from "./adapters/forge/types.ts";
 import { BOT_LOGINS, PRIVATE_REGISTRY_DEFAULT, PRIVATE_REGISTRY_POLICIES, gateExitCode, gatePendingLine, heldLines, runGate, type PrivateRegistryPolicy } from "./gate.ts";
 import { lockKind } from "./lockfile/index.ts";
 import type { LockedFile } from "./lockfile/types.ts";
-import { parseHostCommand, hostMain, applyMain, ownerWaiterMain, readinessMain, sweepReadMain, pluginInventoryMain, skillsInventoryMain, cruftMain, outcomeMain, firewallGrantMain, osUpdateGrantMain, modelsMain } from "./host/cli.ts";
+import { parseHostCommand, hostMain, applyMain, ownerWaiterMain, readinessMain, sweepReadMain, pluginInventoryMain, skillsInventoryMain, cruftMain, outcomeMain, firewallGrantMain, osUpdateGrantMain, modelsMain, localLines, ConfigReadError } from "./host/cli.ts";
 import { launchdPlist } from "./host/launchd.ts";
 import { killLive, realExec } from "./apply/exec.ts";
 import { SIGHUP_IGNORED_AT_START, stopSignalsToHandle } from "./sighup.ts";
@@ -680,8 +680,15 @@ if (import.meta.main) {
       const compat = (await loadRegistry()).compat;
       const named = compat.previousUpdater ? { previousUpdater: compat.previousUpdater } : {};
       if (hc.mode !== "report") {
-        const { rc } = await applyMain(hc, { exec: realExec, fs: realFs, proc: process, ...named, ...(compat.jobRunners ? { jobRunners: compat.jobRunners } : {}) });
-        process.exit(rc);
+        try {
+          const { rc } = await applyMain(hc, { exec: realExec, fs: realFs, proc: process, ...named, ...(compat.jobRunners ? { jobRunners: compat.jobRunners } : {}) });
+          process.exit(rc);
+        } catch (e) {
+          // The run's log line is scrubbed, and so is this one: a thrown error names files of this machine.
+          const text = e instanceof Error ? e.message : String(e);
+          console.error(`oupdate: ${e instanceof ConfigReadError ? text : localLines(text).join("\n")}`);
+          process.exit(2);
+        }
       }
       const { text } = await hostMain(hc.args, { run: spawnRunner, feed: osvFeed(), now: new Date(), ...named });
       console.log(text);

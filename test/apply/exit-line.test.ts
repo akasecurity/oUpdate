@@ -261,4 +261,44 @@ describe("the program watches its own process", () => {
     expect(await p.exited).toBe(1);
     expect(out).toContain("oupdate: exit 1: an error nothing caught: Error: thrown late");
   }, 30_000);
+
+  // The state folder lies under a file, so the run throws before it starts anything.
+  test("a host apply that throws prints no folder of this machine on stderr either", async () => {
+    const dir = join(root, "throws", "alice");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "blocker"), "");
+    const c = config({ stateDir: join(dir, "blocker", "state"), brew: join(dir, "no-brew"), notify: [] });
+    const cli = join(import.meta.dir, "..", "..", "src", "cli.ts");
+    const p = Bun.spawn([process.execPath, cli, "host", "--apply", "--config", c.path, "--host", "hosta"], { env: { ...process.env, HOME: dir }, stdout: "pipe", stderr: "pipe" });
+    const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+    expect(await p.exited).toBe(2);
+    expect(out).toContain("=== ABORTED: ");
+    expect(err).toStartWith("oupdate: ");
+    expect(err).toContain("…/state");
+    expect(err).not.toMatch(/alice|blocker/);
+  }, 30_000);
+
+  // The user set these paths and needs them to mend the run, so they are not cut.
+  const applyStderr = async (dir: string, path: string) => {
+    const cli = join(import.meta.dir, "..", "..", "src", "cli.ts");
+    const p = Bun.spawn([process.execPath, cli, "host", "--apply", "--config", path, "--host", "hosta"], { env: { ...process.env, HOME: dir }, stdout: "pipe", stderr: "pipe" });
+    const err = await new Response(p.stderr).text();
+    expect(await p.exited).toBe(2);
+    return err;
+  };
+
+  test("a config that cannot be read is named with its full path", async () => {
+    const dir = join(root, "noconfig");
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, "missing.json");
+    expect(await applyStderr(dir, path)).toBe(`oupdate: cannot read config ${path}\n`);
+  }, 30_000);
+
+  test("a policy file that cannot be read is named with its full path", async () => {
+    const dir = join(root, "nopolicy");
+    mkdirSync(dir, { recursive: true });
+    const policyFile = join(dir, "missing-policy.json");
+    const c = config({ policyFile, brew: join(dir, "no-brew"), notify: [] });
+    expect(await applyStderr(dir, c.path)).toBe(`oupdate: cannot read policy file ${policyFile}\n`);
+  }, 30_000);
 });
