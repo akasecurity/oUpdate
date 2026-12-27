@@ -143,18 +143,26 @@ export interface ComposeStepResult {
 
 class Skip extends Error {}
 
-const PLATFORM = /^[a-z0-9]+\/[a-z0-9_]+(\/[a-z0-9]+)?$/i;
+const PLATFORM = /^[a-z0-9]+(\/[a-z0-9_]+(\/[a-z0-9]+)?)?$/i;
 
-// DOCKER_DEFAULT_PLATFORM from the project's .env, which compose reads; undefined when the file or the variable is missing or the value is no platform.
+// DOCKER_DEFAULT_PLATFORM from the project's .env, read as compose reads it: the last entry wins, a quoted value ends at its closing quote, an unquoted one at a
+// whitespace-led #; and a value in the process environment wins over the file (docker reads that one itself, so none is passed here). undefined when there is none or it is no platform.
 function projectPlatform(dir: string): string | undefined {
+  if (process.env.DOCKER_DEFAULT_PLATFORM !== undefined) return undefined;
   let text: string;
   try {
     text = readFileSync(join(dir, ".env"), "utf8");
   } catch {
     return undefined;
   }
-  const m = /^\s*(?:export\s+)?DOCKER_DEFAULT_PLATFORM\s*=\s*(.*?)\s*$/m.exec(text);
-  const v = m?.[1]?.replace(/^(["'])(.*)\1$/, "$2");
+  let raw: string | undefined;
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\s*(?:export\s+)?DOCKER_DEFAULT_PLATFORM\s*=(.*)$/.exec(line);
+    if (m) raw = m[1]!.trim();
+  }
+  if (raw === undefined) return undefined;
+  const q = /^(["'])(.*?)\1/.exec(raw);
+  const v = q ? q[2]! : raw.replace(/(^|\s)#.*$/, "").trim();
   return v && PLATFORM.test(v) ? v : undefined;
 }
 
