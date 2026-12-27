@@ -143,7 +143,7 @@ export interface ExtensionAdapter<I extends ExtItem, C = undefined> {
   /** A reason to hold a candidate before any review (an install script, say); the waiver for its hash clears it. */
   screenCandidate?(old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): string | undefined;
   /** Before the update runs on a reviewed candidate: carry the staged files the tool's own install must see. A reason when it could not. */
-  prepareUpdate?(root: string, i: I, stage: string): Promise<string | undefined>;
+  prepareUpdate?(root: string, i: I, stage: string): Promise<{ why: string; wrote: string[] } | undefined>;
   /** After a rollback, keep the candidate that landed differently from its review as a FLAG verdict, so the same candidate is held, not tried again. */
   rememberMismatch?: boolean;
   /** For an adapter with no installed tree to diff against (a pin): the tree the review's old side is, rebuilt in `stage`, or why not. */
@@ -659,10 +659,11 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
         }
       }
       if (reviewed && stage && adapter.prepareUpdate) {
-        const why = await adapter.prepareUpdate(dir, p, stage);
-        if (why) {
-          const back = await rollBack(dir, p, prevText!, undefined, oldHash, snapshot, alsoPrev, alsoAbsent);
-          fail(p.id, `${p.id} FAILED (${why}, ${back})`);
+        const failed = await adapter.prepareUpdate(dir, p, stage);
+        if (failed) {
+          // The update never ran: the installed tree and the record are as they were. Only what the preparation wrote is put back, and nothing is uninstalled: a full disk can fail the preparation and the record write alike.
+          const back = await putBackPrepared(p, alsoPrev, alsoAbsent, new Set(failed.wrote));
+          fail(p.id, `${p.id} FAILED (${failed.why}, ${back})`);
           return undefined;
         }
       }
@@ -726,9 +727,12 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
   }
 
   /** The files the update's preparation wrote, put back as they were (or removed, when they did not exist); the words for the FAILED part. */
-  async function putBackPrepared(p: I, alsoPrev: Map<string, string>, alsoAbsent: string[]): Promise<string> {
+  async function putBackPrepared(p: I, alsoPrev: Map<string, string>, alsoAbsent: string[], wrote?: Set<string>): Promise<string> {
+    // With a set, only the files the preparation finished writing are touched: a file it did not write may have changed since (the user's own edit) and is left as it is.
+    if (wrote && !wrote.size) return "nothing of it was written, so nothing is put back";
     const left: string[] = [];
     for (const [f, text] of alsoPrev) {
+      if (wrote && !wrote.has(f)) continue;
       try {
         await env.writeText(f, text);
       } catch (e) {
@@ -737,6 +741,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
       }
     }
     for (const f of alsoAbsent) {
+      if (wrote && !wrote.has(f)) continue;
       const r = await run(["rm", "-f", "--", f]);
       if (r.rc !== 0) {
         log(`${p.id}: ${f} could not be removed (rm ${rcText(r.rc)})`);

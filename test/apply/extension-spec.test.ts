@@ -246,6 +246,61 @@ describe("apply", () => {
     await w.go();
     expect(JSON.parse(w.files.get(SETTINGS)!).theme).toBe("mine");
   });
+  test("a preparation that fails on a full disk puts back only what it wrote and never uninstalls the working extension", async () => {
+    // Fails on: the rollBack call in the prepareUpdate failure branch of the lane (lane.ts): its record write failed too and it ended in uninstall (pi remove).
+    const w = world({});
+    const write = w.env.writeText;
+    w.env.writeText = async (p, text) => {
+      if (p.startsWith(`${ROOT}/`)) throw new Error("ENOSPC: no space left on device");
+      return write(p, text);
+    };
+    const r = await w.go();
+    expect(r.failed).toEqual(["pi-package:agent:example-pi-ext"]);
+    expect(w.calls.filter((c) => c.startsWith("pi remove"))).toEqual([]);
+    expect(w.calls.filter((c) => c.startsWith("pi "))).toEqual([]);
+    // Nothing was written, so nothing is put back and nothing is said to need a hand.
+    expect(r.rows[0]).toContain("example-pi-ext FAILED (could not write the reviewed package.json to the npm dir, nothing of it was written, so nothing is put back)");
+    expect(r.rows[0]).not.toMatch(/uninstalled|written back|by hand/);
+  });
+  test("a preparation that wrote nothing leaves a manifest and a lockfile that changed meanwhile as they are", async () => {
+    // Fails on: putBackPrepared taking every kept file as written (lane.ts): the manifest was reverted and a lockfile made after the copies were kept was deleted although the preparation wrote neither.
+    const w = world({});
+    const orig = w.env.readText;
+    w.env.readText = async (p) => {
+      if (p === `${STAGE}/package-lock.json`) {
+        w.files.set(`${ROOT}/npm/package.json`, '{"dependencies":{"changed":"meanwhile"}}');
+        w.files.set(`${ROOT}/npm/package-lock.json`, "made meanwhile");
+        return undefined;
+      }
+      return orig(p);
+    };
+    const r = await w.go();
+    expect(r.rows[0]).toContain("example-pi-ext FAILED (could not carry the reviewed package-lock.json to the npm dir, nothing of it was written, so nothing is put back)");
+    expect(w.files.get(`${ROOT}/npm/package.json`)).toBe('{"dependencies":{"changed":"meanwhile"}}');
+    expect(w.files.get(`${ROOT}/npm/package-lock.json`)).toBe("made meanwhile");
+    expect(w.calls.filter((c) => c.startsWith("rm "))).not.toContain(`rm -f -- ${ROOT}/npm/package-lock.json`);
+  });
+  test("a preparation that fails after it wrote a file puts that file back and leaves settings.json alone", async () => {
+    // Fails on: the same call: the record file settings.json was written over a change the user made meanwhile.
+    const w = world({});
+    const oldManifest = w.files.get(`${ROOT}/npm/package.json`);
+    const write = w.env.writeText;
+    let n = 0;
+    w.env.writeText = async (p, text) => {
+      if (p === `${ROOT}/npm/package-lock.json` && ++n === 1) {
+        w.files.set(SETTINGS, JSON.stringify({ theme: "mine", packages: ["npm:example-pi-ext@0.48.0"] }));
+        throw new Error("EIO");
+      }
+      return write(p, text);
+    };
+    const r = await w.go();
+    expect(r.rows[0]).toContain("could not write the reviewed package-lock.json");
+    expect(r.rows[0]).toContain("the files prepared for the update are put back");
+    expect(w.files.get(`${ROOT}/npm/package.json`)).toBe(oldManifest);
+    // The lockfile was never written, so it is not removed either.
+    expect(w.calls).not.toContain(`rm -f -- ${ROOT}/npm/package-lock.json`);
+    expect(JSON.parse(w.files.get(SETTINGS)!).theme).toBe("mine");
+  });
   test("a lockfile that cannot be carried over is a FAILED part and pi is never run", async () => {
     // Fails on: the prepareUpdate failure branch in the lane: pi run without the reviewed lockfile.
     const w = world({});
