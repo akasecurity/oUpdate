@@ -16,7 +16,7 @@ import { parsePrevSummary } from "../../src/host/prev-log.ts";
 import { applyHost, fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
 import { LOG_STREAM_BYTES } from "../../src/apply/exec.ts";
-import { checkRecordedRemoved } from "../../src/apply/removed-casks.ts";
+import { checkRecordedRemoved, checkRemovedAfterReinstall } from "../../src/apply/removed-casks.ts";
 import type { BinEnv } from "../../src/apply/releasebin.ts";
 import { ROW_TIMEOUT_MS, lapTimer } from "../machine-speed.ts";
 
@@ -3213,6 +3213,35 @@ describe("an auto-updating cask with a prefixed bundle version brew will not upg
     expect(log).toEqual(["  FAILED: could not read /state.test/removed-casks.json (EACCES: permission denied); removed casks not checked, the record is left as it is"]);
     expect(b).toEqual({ failed: ["removed-casks-read"], flagged: true });
     expect(wrote).toEqual([]);
+  });
+  const writeFails = (listRc: number, listOut: string, listErr: string, record?: string) => {
+    const log: string[] = [];
+    const b = { failed: [] as string[], flagged: false };
+    const notes: string[] = [];
+    const fs = {
+      readFile: async () => undefined,
+      readState: async () => record,
+      writeFile: async () => { throw new Error("ENOSPC: no space left on device"); },
+    };
+    const x = async () => ({ rc: listRc, out: listOut, err: listErr });
+    const rt = { cfg: { stateDir: "/state.test", brew: "brew" }, fs, log, b, dryRun: false, host: "h", x, notify: async (m: string) => void notes.push(m) } as unknown as Parameters<typeof checkRecordedRemoved>[0];
+    return { rt, log, b };
+  };
+  test("a record that cannot be written after a failed reinstall is FAILED removed-casks-write: a full disk fails the reinstall and the write together", async () => {
+    // Fails on: the catch of writeRemoved (removed-casks.ts): the failure only logged a WARNING and added nothing to b.failed, so the next run read a missing record as empty.
+    const { rt, log, b } = writeFails(1, "", "Error: Cask 'browser-x' is not installed.");
+    await checkRemovedAfterReinstall(rt, "browser-x");
+    expect(b.failed).toContain("removed-casks-write");
+    expect(b.failed).toContain("cask-removed:browser-x");
+    expect(b.flagged).toBe(true);
+    expect(log.join("\n")).toContain("FAILED: could not write /state.test/removed-casks.json (ENOSPC: no space left on device)");
+  });
+  test("a record that cannot be written when a cask is dropped from it is FAILED removed-casks-write, once", async () => {
+    // Fails on: the same catch of writeRemoved (removed-casks.ts), for the write that drops a cask listed again.
+    const { rt, b } = writeFails(0, "browser-x 1.0\n", "", JSON.stringify({ casks: ["browser-x"] }));
+    await checkRecordedRemoved(rt);
+    expect(b.failed).toEqual(["removed-casks-write"]);
+    expect(b.flagged).toBe(true);
   });
   test("a dry run clears no record, even for a cask listed again", async () => {
     // Fails on: the `!rt.dryRun` guard in checkRecordedRemoved (removed-casks.ts): a dry run rewrote the record.
