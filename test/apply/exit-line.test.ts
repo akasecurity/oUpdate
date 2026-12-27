@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { realExec, type Exec } from "../../src/apply/exec.ts";
 import { applyMain, type ApplyDeps } from "../../src/host/cli.ts";
 import { fakeHost } from "./host-fixture.ts";
+import { failureTail, maskSecrets } from "../../src/apply/failure-tail.ts";
+import { renderDigest } from "../../src/host/digest.ts";
 
 const root = mkdtempSync(join(tmpdir(), "oupdate-exit-line-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -23,13 +25,13 @@ function proc() {
   const exits: number[] = [];
   return { on: (e: string, f: (x: never) => void) => void on.set(e, f as (x: unknown) => void), exit: (c: number) => void exits.push(c), fire: (e: string, x: unknown) => on.get(e)!(x), exits };
 }
-async function run(c: ReturnType<typeof config>, o: { exec?: Exec; mode?: boolean } = {}) {
+async function run(c: ReturnType<typeof config>, o: { exec?: Exec; mode?: boolean; host?: string; previousUpdater?: string; fs?: Partial<ApplyDeps["fs"]>; renderDigest?: Parameters<typeof applyMain>[1]["renderDigest"] } = {}) {
   const h = fakeHost();
   const p = proc();
   const out: string[] = [];
   const errs: string[] = [];
-  const deps: ApplyDeps = { exec: o.exec ?? h.exec, fs: h.fs, out: (l) => void out.push(l), err: (l) => void errs.push(l), proc: p, now: new Date(2026, 9, 22, 7, 0) };
-  const r = await applyMain({ mode: "apply", config: c.path, dryRun: o.mode ?? false, host: "hosta" }, deps);
+  const deps: ApplyDeps = { exec: o.exec ?? h.exec, fs: { ...h.fs, ...o.fs }, ...(o.renderDigest ? { renderDigest: o.renderDigest } : {}), ...(o.previousUpdater ? { previousUpdater: o.previousUpdater } : {}), out: (l) => void out.push(l), err: (l) => void errs.push(l), proc: p, now: new Date(2026, 9, 22, 7, 0) };
+  const r = await applyMain({ mode: "apply", config: c.path, dryRun: o.mode ?? false, host: o.host ?? "hosta" }, deps);
   const exitLines = () => out.filter((l) => l.startsWith("oupdate: exit "));
   return { r, p, out, errs, exitLines };
 }
@@ -82,6 +84,148 @@ describe("the last line of a run that ends non-zero", () => {
       expect(readFileSync(c.log, "utf8")).toContain("an error nothing caught");
     });
   }
+});
+
+// A warning that carries an error's text names the folders of this machine and may quote a credential (OUP-856): cut and masked as an uncaught error is.
+describe("the WARNING lines of a host run", () => {
+  const SECRET = ["token", "hunter2hunter2"].join("=");
+  // The warning lines of this kind only: the run's own lines name the log file by its name, which is not what is under test.
+  const clean = (lines: string[]) => {
+    const text = lines.filter((l) => /^WARNING: (cannot create the log|could not (append|write the digest|build the digest)|config backup)/.test(l)).join("\n");
+    expect(text).not.toContain("hunter2");
+    return text;
+  };
+
+  test("a config backup cleanup that throws", async () => {
+    // Fails on: the WARNING of the backup cleanup in applyMain (host/cli.ts).
+    const c = config();
+    const got = await run(c, { fs: { mtimeMs: async () => 1, listDir: async (p) => { if (p === c.dir) throw new Error(`cannot list ${p} ${SECRET}`); return []; } } });
+    expect(clean(got.out)).toContain("WARNING: config backup: cleanup skipped (");
+  });
+
+  test("a line any step of the run prints is masked in one place: the log, the digest and the screen", async () => {
+    // Fails on: emit() in applyMain (host/cli.ts) writing a line as it was given: the WARNING lines of the last-run file, the freshness record, the run record and the config backups quote the error as it came.
+    const c = config();
+    const got = await run(c, { fs: { writeFile: async (p) => { throw new Error(`cannot write ${p} ${SECRET}`); } } });
+    const text = got.out.join("\n");
+    expect(text).not.toContain("hunter2");
+    expect(text).toContain("WARNING: could not write");
+    expect(JSON.stringify(got)).not.toContain("hunter2");
+    const c2 = config();
+    const b = await run(c2, {
+      fs: {
+        mtimeMs: async (p) => (p.endsWith("config.json") ? 10 : 1),
+        listDir: async () => ["config.json.bak-1"],
+        remove: async () => { throw new Error(`cannot remove ${SECRET}`); },
+      },
+    });
+    expect(b.out.join("\n")).not.toContain("hunter2");
+    expect(b.out.join("\n")).toContain("config backup: could not delete");
+  });
+
+  test("a line of oUpdate's own that names a package ending in a secret word comes out whole", async () => {
+    // Fails on: emit() (host/cli.ts) masking an own line like a command's text: "libsecret: FAILED" became "libsecret: …", "cookie: held" lost the rest of the line.
+    const c = config();
+    const name = "libsecret: FAILED — continuing";
+    const path = join(c.dir, `${name}.json`);
+    writeFileSync(path, readFileSync(c.path, "utf8"));
+    const got = await run({ ...c, path });
+    expect(got.out.join("\n")).toContain(`--config is ${name}.json, not config.json`);
+    for (const [own, said] of [
+      ["libsecret: not upgraded — the processes could not be read", "libsecret: not upgraded — the processes could not be read"],
+      ["cookie: held, retried next run", "cookie: held, retried next run"],
+      ["  upgrade libsecret: 0 s", "  upgrade libsecret: 0 s"],
+      ["a Visual Basic runtime 1.0", "a Visual Basic runtime 1.0"],
+    ] as const) expect(maskSecrets(own, true)).toBe(said);
+    // A credential of an own line is still masked: key=value, a quoted pair, a header with a value, a flag.
+    expect(maskSecrets("run --token=abcdef123456 now", true)).not.toContain("abcdef");
+    expect(maskSecrets('{"password": "abcdef123456"}', true)).not.toContain("abcdef");
+    expect(maskSecrets("cookie: sid=abcdef123456", true)).not.toContain("abcdef");
+    expect(maskSecrets("--api-key abcdef123456", true)).not.toContain("abcdef");
+  });
+
+  test("an own line with a package=version pair stays whole, and an error's text is masked in every form in a line of the run", async () => {
+    // Fails on: emit() (host/cli.ts) masking an own line as text: "STUCK [brew]: libsecret=9.9(2 runs" lost its version and runs (the digest entry then was not recognized); and
+    // masking an error's text so narrowly that "error: password: <v>", "Authorization: token <v>" or a lowercase "bearer <v>" from a write error printed in clear.
+    const c = config();
+    const name = "STUCK [brew]: libsecret=9.9(2 runs, 3 days)";
+    const path = join(c.dir, `${name}.json`);
+    writeFileSync(path, readFileSync(c.path, "utf8"));
+    const got = await run({ ...c, path });
+    expect(got.out.join("\n")).toContain(`--config is ${name}.json, not config.json`);
+    expect(maskSecrets("STUCK [brew]: libsecret=9.9(2 runs, 3 days)", true)).toBe("STUCK [brew]: libsecret=9.9(2 runs, 3 days)");
+    const words = "error: password: hunter2hunter2 then bearer hunter2hunter2abcd and Authorization: token hunter2hunter2";
+    const w = await run(config(), { fs: { writeFile: async () => { throw new Error(words); } } });
+    const text = w.out.join("\n");
+    expect(text).toContain("WARNING: could not write");
+    expect(text).not.toContain("hunter2");
+    expect(maskSecrets(words, true)).not.toContain("hunter2");
+    expect(maskSecrets(words)).not.toContain("hunter2");
+    expect(maskSecrets('{"apiToken": "hunter2hunter2"}', true)).not.toContain("hunter2");
+  });
+
+  test("a name that ends in a secret word after a hyphen stays whole in an own line unless its value is not a plain word", async () => {
+    // Fails on: maskLine (failure-tail.ts) taking "git-secret", "wifi-password" and "beid-token" before a colon or an equals sign as keys: "git-secret: FAILED" became "git-secret: …", and a STUCK entry "beid-token=1(4 runs, since …)" was not recognized by the digest.
+    for (const own of ["git-secret: FAILED — continuing", "beid-token: not upgraded — the processes could not be read", "  upgrade wifi-password: 0 s", "STUCK: git-secret=1(4 runs, since 2026-10-01)", "STUCK [brew]: wifi-password=9.9(2 runs, 3 days)", "openssh-sk-provider: not upgraded — retried next run", "  beid-token: REMOVED, the cask is gone", "Type A (first-party): pdfsam-basic visual-studio-code", "brew: casks upgraded: font-gentium-basic visual-studio-code; x", "  visual-studio-code: the upgrade failed", "cookie: /Applications/Cookie.app kept quarantined — the bundle path is a symbolic link; the app will wait for a click at its first start"]) expect(maskSecrets(own, true)).toBe(own);
+    expect(maskSecrets("x-api-key: abc123", true)).toBe("x-api-key: …");
+    expect(maskSecrets("x-auth-token=abc123def", true)).toBe("x-auth-token=…");
+    expect(maskSecrets("my-secret: 123456", true)).toBe("my-secret: …");
+    // A word before the colon with no hyphen in front of the word is still a key in error text, and the same lines are masked as they were in an error's text.
+    expect(maskSecrets("git-secret: FAILED — continuing")).toBe("git-secret: … — continuing");
+    // Through a real run, and through the digest's STUCK entry.
+    const c = config();
+    const name = "STUCK: beid-token=1(4 runs, since 2026-10-01)";
+    const path = join(c.dir, `${name}.json`);
+    writeFileSync(path, readFileSync(c.path, "utf8"));
+    const got = await run({ ...c, path });
+    expect(got.out.join("\n")).toContain(`--config is ${name}.json, not config.json`);
+    const digest = renderDigest({ host: "studio", date: "2026-10-22", log: `=== studio summary ===\n  brew: ${maskSecrets("nothing to update; STUCK: beid-token=1(4 runs, since 2026-10-01)", true)}\n` });
+    expect(digest).toContain("beid-token");
+    expect(digest).not.toContain("beid-token=…");
+  });
+
+  test("an own line keeps a plain link whole and drops its user:password", async () => {
+    // Fails on: maskLine (failure-tail.ts) taking the query and fragment off every URL of an own line (scrub).
+    const link = "see https://example.test/policy?id=7#reason), later words";
+    expect(maskSecrets(link, true)).toBe(link);
+    expect(maskSecrets("fetch https://user:pw1234@example.test/a?id=7 now", true)).toBe("fetch https://example.test/a?id=7 now");
+    expect(maskSecrets("fetch https://example.test/a?token=abc123def&id=7", true)).not.toContain("abc123def");
+    expect(maskSecrets("fetch https://example.test/a?signature=abc123def", true)).not.toContain("abc123def");
+  });
+
+  test("a line of the run that is not a WARNING is written as it is: a hold reason with Authorization:, a URL and auth-token", async () => {
+    // Fails on: emit() (host/cli.ts) masking every line: an "Authorization:" cut the rest of the line, a URL lost its query, "@octokit/auth-token: npm's" lost a word.
+    const reason = "Authorization: held, see https://h.test?k=a@b#frag and @octokit/auth-token: npm's notes — later FAILED";
+    const got = await run(config(), { previousUpdater: reason });
+    expect(got.out.some((l) => l.startsWith(`=== oupdate-${reason} hosta `))).toBe(true);
+  });
+
+  test("failureTail keeps the text after a quoted JSON secret, as before this change", async () => {
+    // Fails on: maskLine (failure-tail.ts) running the quoted-key step for failureTail callers too: it took the comma after the masked value and joined the next key to it, so a failed cask upgrade lost its reason.
+    expect(failureTail('{"token": "abc", "reason": "x"}')).toEqual(['{"token": …, "reason": "x"}']);
+    expect(failureTail('error: {"apiToken": "abc", "reason": "disk full"}')).toEqual(['error: {"apiToken": …, "reason": "disk full"}']);
+  });
+
+  test("a WARNING line is masked in the log file too, and with the own-line mask: a package name stays whole", async () => {
+    // Fails on: emit() (host/cli.ts) writing the raw line to the log file, and emit() masking a WARNING line without own mode ("libsecret: FAILED" became "libsecret: …").
+    const logFile = join(config().dir, "own-mode.log");
+    const c = config({ logFile });
+    const got = await run(c, { fs: { mtimeMs: async () => 1, listDir: async (p) => { if (p === c.dir) throw new Error(`libsecret: FAILED, then ${SECRET}`); return []; } } });
+    const line = got.out.find((l) => l.startsWith("WARNING: config backup: cleanup skipped (")) ?? "";
+    expect(line).toContain("libsecret: FAILED");
+    expect(line).not.toContain("hunter2");
+    const file = readFileSync(logFile, "utf8");
+    expect(file).toContain("WARNING: config backup: cleanup skipped (");
+    expect(file).toContain("libsecret: FAILED");
+    expect(file).not.toContain("hunter2");
+  });
+
+  test("a header or a secret word masks its own line, not the next one", async () => {
+    // Fails on: maskSecrets masking the text as one piece: a Cookie header with a line after it printed in clear, and a secret word at the end of a line took the first word of the next.
+    expect(maskSecrets("--Cookie: sid=abcdef123456\nx")).not.toContain("abcdef");
+    expect(maskSecrets("bad token:\n  next line words")).toBe("bad token:\n  next line words");
+  });
+
 });
 
 describe("what an error nothing caught leaves behind", () => {
@@ -351,6 +495,67 @@ describe("the program watches its own process", () => {
     expect(err).toContain("unknown key extraHeaderValues (valid keys: ");
     expect(err).toEndWith("servedByHeader)\n");
     expect(err.length).toBeGreaterThan(220);
+  }, 30_000);
+
+  // The same rule for the policy half: a mistake in a policy file is masked and printed whole (OUP-856).
+  test("a mistake in a policy file longer than a log line is printed whole, and a credential in it is masked", async () => {
+    // Fails on: the mistake() wrapper around parsePolicy (host/cli.ts): the error reached the outer catch as an ordinary error and was cut to a log line.
+    const dir = join(root, "longpolicy");
+    mkdirSync(dir, { recursive: true });
+    const policyFile = join(dir, "policy.json");
+    const long = "k".repeat(260);
+    writeFileSync(policyFile, JSON.stringify({ [long]: 1 }));
+    const c = config({ policyFile, brew: join(dir, "no-brew"), notify: [] });
+    const err = await applyStderr(dir, c.path);
+    expect(err).toContain(long);
+    const secretFile = join(dir, "secret-policy.json");
+    writeFileSync(secretFile, JSON.stringify({ "token=hunter2hunter2": 1 }));
+    const c2 = config({ policyFile: secretFile, brew: join(dir, "no-brew"), notify: [] });
+    const err2 = await applyStderr(dir, c2.path);
+    expect(err2).toContain("unknown key");
+    expect(err2).not.toContain("hunter2");
+  }, 30_000);
+
+  test("a long error of a host mode is printed whole, with its indentation", async () => {
+    // Fails on: the outer catch of cli.ts cutting the line (failureTail's 200 characters, or 2000 with no width) or trimming it.
+    const dir = join(root, "longmode");
+    mkdirSync(dir, { recursive: true });
+    const cli = join(import.meta.dir, "..", "..", "src", "cli.ts");
+    const flag = "--" + "f".repeat(400);
+    const p = Bun.spawn([process.execPath, cli, "host", flag], { env: { ...process.env, HOME: dir }, stdout: "pipe", stderr: "pipe" });
+    const err = await new Response(p.stderr).text();
+    expect(await p.exited).toBe(2);
+    expect(err).toContain(flag);
+  }, 30_000);
+
+  test("the outcome count masks the host name it refuses", async () => {
+    // Fails on: the host-name refusal of --outcome-count (host/cli.ts) printing the text they were given.
+    const dir = join(root, "twomodes");
+    mkdirSync(dir, { recursive: true });
+    const cli = join(import.meta.dir, "..", "..", "src", "cli.ts");
+    const secret = ["token", "hunter2hunter2"].join("=");
+    const spawn = async (...args: string[]) => {
+      const p = Bun.spawn([process.execPath, cli, "host", ...args], { env: { ...process.env, HOME: dir }, stdout: "pipe", stderr: "pipe" });
+      const err = await new Response(p.stderr).text();
+      expect(await p.exited).toBe(2);
+      return err;
+    };
+    const c = config();
+    const b = await spawn("--outcome-count", "--config", c.path, "--host", secret);
+    expect(b).not.toContain("hunter2");
+    expect(b).toContain("--outcome-count");
+  }, 30_000);
+
+  test("an error of another host mode is masked on stderr", async () => {
+    // Fails on: the outer catch of cli.ts printing the message as it is.
+    const dir = join(root, "othermode");
+    mkdirSync(dir, { recursive: true });
+    const cli = join(import.meta.dir, "..", "..", "src", "cli.ts");
+    const p = Bun.spawn([process.execPath, cli, "host", "--bogus-token=hunter2hunter2"], { env: { ...process.env, HOME: dir }, stdout: "pipe", stderr: "pipe" });
+    const err = await new Response(p.stderr).text();
+    expect(await p.exited).toBe(2);
+    expect(err).toContain("unknown flag");
+    expect(err).not.toContain("hunter2");
   }, 30_000);
 
   test("a policy file that is not valid JSON is named with its full path", async () => {

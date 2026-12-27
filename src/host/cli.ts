@@ -35,7 +35,7 @@ import { appRoot, parseLaunchdArgs, stableKegPath, type LaunchdArgs } from "./la
 import { parseScheduleArgs, type ScheduleArgs } from "./schedule.ts";
 import { HOST_OK, outcomeLines, type Read } from "./outcome.ts";
 import { readLockInventory, readRegularFile } from "./lock-inventory.ts";
-import { failureTail } from "../apply/failure-tail.ts";
+import { failureTail, maskSecrets } from "../apply/failure-tail.ts";
 import { sweepReadLines } from "../apply/tailscale-sweep-read.ts";
 import { installModel, type InstallDeps } from "../apply/model-install.ts";
 import { readApiKey } from "../adapters/reviewer/key.ts";
@@ -324,7 +324,7 @@ export async function outcomeMain(c: Extract<HostCommand, { mode: "outcome" }>, 
   const cfg = loadConfig(c);
   // The sweep splits the line on spaces: a host name that breaks that is refused before anything prints.
   if (!HOST_OK.test(cfg.host)) {
-    console.error(`--outcome-count: the host name ${JSON.stringify(cfg.host.slice(0, 64))} must be 1 to 64 letters, digits, "_", "." or "-" (pass --host NAME)`);
+    console.error(maskSecrets(`--outcome-count: the host name ${JSON.stringify(cfg.host.slice(0, 64))} must be 1 to 64 letters, digits, "_", "." or "-" (pass --host NAME)`));
     return 2;
   }
   let previous: Read | undefined;
@@ -680,8 +680,10 @@ export async function applyMain(c: Extract<HostCommand, { mode: "apply" | "gatek
   // Set by a signal: after the stop line nothing more is logged, and the signal's exit code wins.
   let stopCode: number | undefined;
   let stopDone: Promise<void> | undefined;
-  const emit = (l: string, force = false) => {
+  // Every line of the run goes through here, to the log file, to the digest and to the screen. A WARNING line carries an error's text, so it is masked here; any other line of the run is composed from package data and is written as it is (OUP-856).
+  const emit = (raw: string, force = false) => {
     if (stopCode !== undefined && !force) return;
+    const l = /^\s*WARNING\b/.test(raw) ? maskSecrets(raw, true) : raw;
     lines.push(l);
     if (cfg.logFile && !logBroken) {
       try {

@@ -23,7 +23,7 @@ import type { Forge } from "./adapters/forge/types.ts";
 import { BOT_LOGINS, PRIVATE_REGISTRY_DEFAULT, PRIVATE_REGISTRY_POLICIES, gateExitCode, gatePendingLine, heldLines, runGate, type PrivateRegistryPolicy } from "./gate.ts";
 import { lockKind } from "./lockfile/index.ts";
 import type { LockedFile } from "./lockfile/types.ts";
-import { failureTail } from "./apply/failure-tail.ts";
+import { failureTail, maskSecrets } from "./apply/failure-tail.ts";
 import { parseHostCommand, hostMain, applyMain, ownerWaiterMain, readinessMain, sweepReadMain, pluginInventoryMain, skillsInventoryMain, cruftMain, outcomeMain, firewallGrantMain, osUpdateGrantMain, modelsMain, localLines, ConfigReadError, ConfigMistake } from "./host/cli.ts";
 import { launchdPlist } from "./host/launchd.ts";
 import { killLive, realExec } from "./apply/exec.ts";
@@ -702,7 +702,9 @@ if (import.meta.main) {
     console.log(render(r));
     process.exit(r.decision === "land" ? 0 : 1);
   } catch (e) {
-    console.error(`oupdate: ${e instanceof Error ? e.message : String(e)}`);
+    const text = e instanceof Error ? e.message : String(e);
+    // A host mode's error may quote a credential (a flag, a config key): masked, not cut or trimmed, so a usage text stays whole (OUP-856).
+    console.error(`oupdate: ${cmd === "host" ? maskSecrets(text) : text}`);
     process.exit(2);
   }
 }
