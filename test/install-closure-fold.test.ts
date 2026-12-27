@@ -176,8 +176,9 @@ const bindings = (kind: "plain" | "template", size: number) => {
 test("one name with many plain bindings is read in time that grows with the file, 0.25 to 4 MB", () => {
   const [p025, p1, p4] = [0.25, 1, 4].map((mb) => pair(bindings("plain", mb)));
   // Fails on: a rescan of the text for each binding of one name (the fold of a computed require in classifyJs, install-closure.ts)
-  expect(growthOn(read, p025!, p1!, { rounds: 3 })).toBeLessThan(linearLimit(4));
-  expect(growthOn(read, p1!, p4!, { rounds: 3 })).toBeLessThan(linearLimit(4));
+  // One round: the reads are long (the 4 MB one seconds), and growthOn measures a ratio at or over the limit twice more.
+  expect(growthOn(read, p025!, p1!, { rounds: 1 })).toBeLessThan(linearLimit(4));
+  expect(growthOn(read, p1!, p4!, { rounds: 1 })).toBeLessThan(linearLimit(4));
 }, HANG_GUARD_MS);
 test("one name with many template bindings is read in time that grows with the file, 0.02 to 0.05 MB", () => {
   // Fails on: a rescan of the text for each template binding of one name (the fold of a computed require in classifyJs, install-closure.ts)

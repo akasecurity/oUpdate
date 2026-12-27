@@ -86,7 +86,8 @@ const time = (src: string, run: (s: string) => unknown): number => {
 // 128 KiB by the 1 s row below, which runs classifyJs only. Every text is built before the clock starts, and growthOn gives each read a text of its own
 // (freshInput: the same text with k spaces at the end; the shape does not change), so a text read twice would not be found warm in bracketCache (the last
 // four texts' bracket indexes). `pad` spaces at the end keep the provablyStatic row from reusing the texts of the classifyJs row.
-const ROUNDS = 3;
+// One round: the reads are long, and growthOn measures a ratio at or over linearLimit(4) twice more.
+const ROUNDS = 1;
 const growthOf = (make: (n: number) => string, run: (s: string) => unknown, pad: number): number =>
   growthOn(run, make(2 * 1024 * 1024) + " ".repeat(pad), make(8 * 1024 * 1024) + " ".repeat(pad), { rounds: ROUNDS });
 for (const [name, make] of SHAPES) {
