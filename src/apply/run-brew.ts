@@ -24,6 +24,7 @@ import { readUnjudged, UNJUDGED_WAIT_MS, adoptInstalled, candidateRecordHold, st
 import { pinFilter } from "./pins.ts";
 import { loadApprovedTaps, outdatedVersions, tapIn } from "./taps.ts";
 import { reviewedVersion, typeAReview, versionMismatch } from "./typea.ts";
+import { afterFailedUpgrade, hasRecord, keepCask, markRolledBack, rolledBack } from "./cask-back.ts";
 import type { TypeBRun } from "./typeb.ts";
 import { handoff } from "./waiter.ts";
 import { parsePrint } from "./owner-waiter.ts";
@@ -108,6 +109,9 @@ export function assembleBrew(rt: RunCtx): string {
   if (b.dryUpdateFailed) parts.push(`brew update failed (rc ${b.dryUpdateFailed}): the list is against the index as it is`);
   parts.push(...b.firewall);
   if (b.casksUp.length) parts.push(`casks upgraded: ${b.casksUp.join(" ")}`);
+  if (b.casksBack.length) parts.push(`casks ROLLED BACK: ${b.casksBack.join(" ")}`);
+  if (b.casksMarked.length) parts.push(`casks held (failed its check): ${b.casksMarked.join(" ")}`);
+  if (b.casksUnfinished.length) parts.push(`casks held (rollback not finished): ${b.casksUnfinished.join(" ")}`);
   if (b.casksSudo.length) parts.push(`casks need sudo: ${b.casksSudo.join(" ")}`);
   if (b.casksRunning.length) parts.push(`casks held (running): ${b.casksRunning.join(" ")}`);
   if (b.casksIdleWait.length) parts.push(`casks waiting for idle: ${b.casksIdleWait.join(" ")}`);
@@ -708,6 +712,11 @@ export async function brewSection(rt: RunCtx) {
       for (const k of keptCasks) {
         if (sharedTimedOut) {
           caskHeld.set(k, { short: "check timed out", log: "a check shared by every cask (brew --caskroom or the process scan) timed out earlier in this dry run and was not asked again" });
+          continue;
+        }
+        const marked = hasCheck(rt, k) ? (await rolledBack(rt))[k] : undefined;
+        if (marked !== undefined && marked === reviewedVersion(k, b.verbose, "!=")) {
+          caskHeld.set(k, { short: "failed its check", log: `${marked} failed its check here and was rolled back` });
           continue;
         }
         const c = await readCask(rt, k, true);
@@ -1454,6 +1463,9 @@ export async function appListCheck(rt: RunCtx) {
   }
 }
 
+/** Whether a post-upgrade check is configured for this cask (a tap-qualified name matches on its last segment). */
+const hasCheck = (rt: RunCtx, cask: string) => Object.keys(rt.cfg.postUpgradeCheck ?? {}).some((n) => n === cask || n === last(cask));
+
 export async function casksSection(rt: RunCtx) {
   const { opts, dryRun, host, log, b, x, notify, brewFailed, installEnv, cfg, exec } = rt;
   if (!b.deferredCasks.length) return;
@@ -1481,6 +1493,22 @@ export async function casksSection(rt: RunCtx) {
     // One at a time: a batch upgrade fails whole when any one cask fails.
     for (const cask of b.deferredCasks) {
       b.caskTried.add(cask);
+      const offered = reviewedVersion(cask, b.verbose, "!=");
+      if (hasCheck(rt, cask)) {
+        const marked = (await rolledBack(rt))[cask];
+        if (marked !== undefined && marked === offered) {
+          log.push(`  ${cask}: not upgraded — ${marked} failed its check here and was rolled back; a newer version is taken`);
+          b.casksMarked.push(cask);
+          continue;
+        }
+        if (marked !== undefined && offered !== undefined && rt.caskLock) await markRolledBack(rt, cask, undefined);
+      }
+      // A record of it is open (cask-back.ts): upgrading over it would leave nothing to go back to.
+      if (await hasRecord(rt, cask)) {
+        log.push(`  ${cask}: not upgraded — an earlier rollback of it is not finished`);
+        b.casksUnfinished.push(cask);
+        continue;
+      }
       if (breakerOpen(rt)) {
         b.breakerSkipped.push(cask);
         continue;
@@ -1723,6 +1751,16 @@ export async function casksSection(rt: RunCtx) {
             continue;
           }
         }
+        // A cask with a check is kept as it is, so that a failed check can put it back.
+        if (hasCheck(rt, cask)) {
+          let kept: Awaited<ReturnType<typeof keepCask>>;
+          try {
+            kept = prefixed ? "it is reinstalled, not upgraded" : rt.caskLock ? await keepCask(rt, cask, offered) : "another run holds the kept copies";
+          } catch (e) {
+            kept = `the old version could not be kept (${e instanceof Error ? e.message : String(e)})`;
+          }
+          b.caskKept.set(cask, { kept, to: offered });
+        }
         log.push(`  ${prefixed ? "reinstalling" : "upgrading"} ${cask}...`);
         // The snapshot is taken before the upgrade replaces what it reads.
         const prior = await gk.snapshot(cask);
@@ -1801,6 +1839,9 @@ export async function casksSection(rt: RunCtx) {
         } else {
           log.push(`  ${cask}: upgrade FAILED`, ...failureTail(up.err).map((l) => `    brew: ${l}`));
           b.casksFailed.push(cask);
+          // brew may have been stopped with the old version already gone: the kept copy is then the only one.
+          const kept = b.caskKept.get(cask)?.kept;
+          if (typeof kept === "object") log.push(`  ${cask}: ${await afterFailedUpgrade(rt, kept)}`);
           await brewFailed(cask);
           // brew reinstall --cask uninstalls before it installs and has no rollback: a failure may leave no app at all.
           if (prefixed) await checkRemovedAfterReinstall(rt, cask);

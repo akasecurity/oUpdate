@@ -1,7 +1,7 @@
 // The tail of the host apply run (run.ts drives it): the stale-keg check, the npm phase, the Claude Code native
 // update, the post-upgrade checks and the closing summary and notice.
 
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { userInfo } from "node:os";
 import { groupAlive, isStopping as execStopping, LOG_ONLY } from "./exec.ts";
 import { containersLane } from "./containers.ts";
@@ -28,6 +28,7 @@ import { findCheck, loadPending, ownerPendingOf, pendingText, savePending } from
 import { handoffResult } from "./waiter.ts";
 import { assembleBrew, gkEnv } from "./run-brew.ts";
 import { PhaseTimeout, last, uniq, type ApplyResult, type RunCtx } from "./run-ctx.ts";
+import { dropKept, markFailedCheck, markRolledBack, putCaskBack, readRecord, recordedCasks, settleCask, type Settled } from "./cask-back.ts";
 import { leavesTailscaleAlone } from "./tailscale-root-copy.ts";
 import { gkPending, gkState } from "./gatekeeper.ts";
 
@@ -237,6 +238,40 @@ export async function bunStep(rt: RunCtx, bunRun: NpmRun): Promise<string | unde
 }
 
 /**
+ * The native Claude Code's link and version before an update whose check has not been run yet, on disk so that a run that ends before the check leaves
+ * it to the next one. Set with a value, removed with undefined; returns what is there when called with nothing to write.
+ */
+const claudePendingPath = (rt: RunCtx) => `${rt.cfg.stateDir}/claude-check-pending.json`;
+async function claudePending(rt: RunCtx, value: { link: string; version: string } | undefined): Promise<void> {
+  try {
+    if (value) await rt.fs.writeFile(claudePendingPath(rt), `${JSON.stringify(value)}\n`);
+    else await rt.fs.remove(claudePendingPath(rt));
+  } catch (e) {
+    rt.log.push(`  WARNING: could not write ${claudePendingPath(rt)} (${e instanceof Error ? e.message : String(e)})`);
+  }
+}
+async function claudeUnchecked(rt: RunCtx): Promise<{ link: string; version: string } | undefined> {
+  try {
+    const p = JSON.parse((await rt.fs.readFile(claudePendingPath(rt))) ?? "null") as { link?: unknown; version?: unknown } | null;
+    return typeof p?.link === "string" && typeof p.version === "string" ? { link: p.link, version: p.version } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The first word of `<claude> --version`, "unknown" when it does not answer. */
+async function claudeVersionOf(x: RunCtx["x"], bin: string): Promise<string> {
+  try {
+    const v = await x([bin, "--version"]);
+    // A failed --version is "unknown" even when it printed something (the bash took its first field).
+    if (v.rc === 0) return v.out.trim().split(/\s+/)[0] || "unknown";
+  } catch (e) {
+    if (!(e instanceof PhaseTimeout)) throw e;
+  }
+  return "unknown";
+}
+
+/**
  * The native build updates itself in place; with its background updater off, this
  * explicit call is the only update path. Not executable: skipped with no word, as the bash did.
  * Returns the claude-code part of the npm line.
@@ -258,17 +293,12 @@ export async function claudeCodeStep(rt: RunCtx): Promise<string | undefined> {
         ccPart = "claude-code: not run (oupdate is stopping)";
       } else {
         await step("npm", "claude code", async () => {
-          const version = async () => {
-            try {
-              const v = await x([ccBin, "--version"]);
-              // A failed --version is "unknown" even when it printed something (the bash took its first field).
-              if (v.rc === 0) return v.out.trim().split(/\s+/)[0] || "unknown";
-            } catch (e) {
-              if (!(e instanceof PhaseTimeout)) throw e;
-            }
-            return "unknown";
-          };
-          const before = cfg.postUpgradeCheck?.["claude-code"] ? await version() : undefined;
+          const version = () => claudeVersionOf(x, ccBin);
+          const checked = cfg.postUpgradeCheck?.["claude-code"] !== undefined;
+          const unchecked = checked ? await claudeUnchecked(rt) : undefined;
+          const before = checked ? (unchecked?.version ?? (await version())) : undefined;
+          const link = before === undefined ? undefined : (unchecked?.link ?? (await fs.readLink?.(ccBin)));
+          if (!unchecked && link !== undefined && before !== undefined && before !== "unknown") await claudePending(rt, { link, version: before });
           let rc: number | "timeout";
           try {
             const u = await x([ccBin, "update"], { ...LOG_ONLY });
@@ -283,6 +313,8 @@ export async function claudeCodeStep(rt: RunCtx): Promise<string | undefined> {
           if (!stopping()) {
             ver = await version();
             rt.claudeChanged = before !== undefined && ver !== before;
+            if (rt.claudeChanged) rt.claudeBefore = { link, version: before!, after: ver };
+            else if (checked) await claudePending(rt, undefined);
           }
           if (rc === 0 && ver !== "unknown") rt.claudeVersion = ver;
           ccPart = rc === 0 ? `claude-code: ${ver}` : `claude-code: FAILED (${rc === "timeout" ? "timeout" : `rc=${rc}`}, on ${ver})`;
@@ -449,13 +481,79 @@ const POST_CHECK_MS = 60_000;
 /**
  * Why an upgraded cask's check must not start, or undefined. The program named may be a wrapper script that starts the marked binary, so the whole cask folder is looked at.
  */
-async function caskHeld(rt: RunCtx, name: string): Promise<string | undefined> {
-  const cask = rt.b.casksUp.find((u) => u === name || u.split("/").at(-1) === name)?.split("/").at(-1);
+async function caskHeld(rt: RunCtx, cask: string | undefined): Promise<string | undefined> {
   if (!cask) return undefined;
   const env = await gkEnv(rt.cfg, rt.x);
   const pending = env && (await gkPending(env, `${env.caskroom}/${cask}`));
   if (!pending) return `the first-start marks of cask ${cask} could not be read`;
   return pending.length ? `${pending[0]} still carries the first-start mark` : undefined;
+}
+
+/**
+ * One post-upgrade check: "" when it passes, "not started: ..." when it was never run, else how it failed. `own` are the paths the checked package
+ * itself puts down: a check program that is missing and is none of them says nothing about the package.
+ */
+async function runCheck(rt: RunCtx, argv: string[], cask: string | undefined, own: string[]): Promise<string> {
+  const { x, fs } = rt;
+  try {
+    // Starting a program that still carries the first-start mark leaves macOS holding its path on a question nobody answers.
+    const program = argv[0]!;
+    const marked = program.startsWith("/") && (await gkState({ exec: x }, program)) === "pending";
+    const held = marked ? `${program} still carries the first-start mark` : await caskHeld(rt, cask);
+    if (held) return `not started: ${held}`;
+    const c = await x(argv, { ...LOG_ONLY, timeoutMs: POST_CHECK_MS });
+    if (c.rc === 127 && !own.some((p) => p === program || basename(p) === program) && !(await fs.exists(program))) return `not started: ${program} is not there`;
+    return c.rc !== 0 ? `rc=${c.rc}` : "";
+  } catch (e) {
+    if (!(e instanceof PhaseTimeout)) throw e;
+    return "timeout";
+  }
+}
+const notStarted = (why: string) => why.startsWith("not started");
+
+/** What the next run does with each record an earlier run left (cask-back.ts): stopped, killed, a put-back that failed, a check that never ran. */
+export async function recoverCasks(rt: RunCtx): Promise<void> {
+  const { opts, dryRun, host, log, b, notify, cfg } = rt;
+  if (dryRun || !rt.caskLock) return;
+  const stopping = () => !!opts.isStopping?.() || execStopping();
+  const failed = (cask: string) => {
+    b.failed.push(`cask-restore:${cask}`);
+    b.flagged = true;
+  };
+  for (const cask of await recordedCasks(rt)) {
+    if (stopping()) return;
+    const at = `cask ${cask}: left unsettled by an earlier run`;
+    try {
+      const k = await readRecord(rt, cask);
+      if (!k) {
+        log.push(`${at}; its record cannot be read, so it is not upgraded until ${cfg.stateDir}/cask-keep/${cask} is removed`);
+        failed(cask);
+        continue;
+      }
+      const argv = Object.entries(cfg.postUpgradeCheck ?? {}).find(([n]) => n === k.cask || last(n) === k.cask)?.[1];
+      const own = k.links.map(([p]) => p);
+      const r: Settled = await settleCask(rt, k, async () => (argv ? runCheck(rt, argv, k.cask, own) : ""), stopping);
+      if ("waiting" in r) log.push(`${at}; ${r.waiting}, so it stays as it is and ${k.old} stays kept`);
+      else if ("stuck" in r) {
+        log.push(`${at} and not put back: ${r.stuck}`);
+        failed(cask);
+        await notify(`⚠️ <b>${host} ${cask} not put back</b>\n${r.stuck}\nLog: ${cfg.logFile ?? "-"}`);
+      } else if ("back" in r) {
+        const said = `${at}; ${k.old} is put back${!r.why ? "" : notStarted(r.why) ? `, check ${r.why}` : `, check FAILED (${r.why})`}`;
+        log.push(said);
+        if (r.why && !notStarted(r.why)) b.failed.push(`check:${cask}`);
+        if (r.failedCheck) {
+          b.casksBack.push(k.name ?? cask);
+          if (argv && !r.why && k.to !== undefined && k.to !== "latest") await markRolledBack(rt, k.name ?? cask, k.to);
+        }
+        await notify(`⚠️ <b>${host} ${said}</b>\nLog: ${cfg.logFile ?? "-"}`);
+      } else if (r.done === "kept") log.push(`${at}; the installed version is kept${argv ? ", it passes its check" : ""}`);
+      else if (r.done !== "intact") log.push(`${at}; it was uninstalled or changed since, so the kept copy is dropped`);
+    } catch (e) {
+      log.push(`${at}, and that failed: ${e instanceof Error ? e.message : String(e)}`);
+      failed(cask);
+    }
+  }
 }
 
 /**
@@ -476,31 +574,118 @@ export async function postUpgradeChecks(rt: RunCtx, npmRun: NpmRun): Promise<voi
             log.push("  not run: oupdate is stopping");
             return;
           }
-          let why = "";
-          try {
-            // Starting a program that still carries the first-start mark leaves macOS holding its path on a question nobody answers.
-            const program = argv[0]!;
-            const marked = program.startsWith("/") && (await gkState({ exec: x }, program)) === "pending";
-            const held = marked ? `${program} still carries the first-start mark` : await caskHeld(rt, name);
-            if (held) why = `not started: ${held}`;
-            else {
-              const c = await x(argv, { ...LOG_ONLY, timeoutMs: POST_CHECK_MS });
-              if (c.rc !== 0) why = `rc=${c.rc}`;
-            }
-          } catch (e) {
-            if (!(e instanceof PhaseTimeout)) throw e;
-            why = "timeout";
-          }
-          if (!why) log.push(`post-upgrade check: ${name} ok`);
-          else {
-            b.failed.push(`check:${name}`);
+          const cask = b.casksUp.find((u) => u === name || u.split("/").at(-1) === name);
+          const kept = cask === undefined ? undefined : b.caskKept.get(cask)?.kept;
+          const own = typeof kept === "object" ? kept.links.map(([p]) => p) : name === "claude-code" && cfg.claudeCode ? [cfg.claudeCode] : [];
+          const check = () => runCheck(rt, argv, cask?.split("/").at(-1), own);
+          const why = await check();
+          // Claude Code's check stays owed until it has passed or going back has ended.
+          let owed = false;
+          if (!why) {
+            log.push(`post-upgrade check: ${name} ok`);
+            if (typeof kept === "object") await dropKept(rt, kept);
+          } else {
             log.push(`post-upgrade check: ${name} FAILED (${why}): ${argv.join(" ")}`);
-            await notify(`⚠️ <b>${host} post-upgrade check FAILED: ${name}</b>\n${argv.join(" ")} (${why})\nLog: ${cfg.logFile ?? "-"}`);
+            let back = "";
+            let passes = false;
+            const native = name === "claude-code" && rt.claudeBefore !== undefined;
+            if (notStarted(why)) {
+              // A check that never ran says nothing about the version: nothing goes back and nothing is held.
+              log.push(`post-upgrade check: ${name} not rolled back and not held: the check never started`);
+            } else if ((native || kept !== undefined) && !opts.isStopping?.() && !execStopping()) {
+              let went: string | { old: string; ok: boolean; unchecked?: boolean };
+              if (native) {
+                const r = await goBack(rt, check);
+                owed = typeof r === "object";
+                went = typeof r === "object" ? r.open : (r ?? { old: rt.claudeBack!.to, ok: rt.claudeBack!.ok });
+              } else went = await goBackCask(rt, cask!, check);
+              if (typeof went === "string") log.push(`post-upgrade check: ${name} no way back: ${went}`);
+              passes = typeof went !== "string" && (went.ok || went.unchecked === true);
+              back = typeof went === "string" ? `\nNo way back: ${went}` : `\nIt is rolled back to ${went.old}${went.ok ? ", which passes the check" : went.unchecked ? ", whose check did not start" : ", which fails the check too"}`;
+            }
+            if (!passes) b.failed.push(`check:${name}`);
+            await notify(`⚠️ <b>${host} post-upgrade check FAILED: ${name}</b>\n${argv.join(" ")} (${why})${back}\nLog: ${cfg.logFile ?? "-"}`);
           }
+          if (name === "claude-code" && !owed && !notStarted(why) && !opts.isStopping?.() && !execStopping()) await claudePending(rt, undefined);
         }
       });
     }
   }
+}
+
+/**
+ * The native Claude Code after a failed check: its link is pointed back at what it named before the update, and the old version has to answer again.
+ * Returns why there is no way back, or undefined with rt.claudeBack set (ok: `check` passes on the old version). `open`: the link is on the old version,
+ * which a stop or a timeout kept from answering, so the next run has to look again.
+ */
+async function goBack(rt: RunCtx, check: () => Promise<string>): Promise<string | { open: string } | undefined> {
+  const { cfg, fs, x, log } = rt;
+  const bin = cfg.claudeCode!;
+  const { link, version, after } = rt.claudeBefore!;
+  if (version === "unknown") return "the old version did not answer --version";
+  if (link === undefined || !fs.relink) return `${bin} is not a link`;
+  if (!(await fs.isExecutable(resolve(dirname(bin), link)))) return `the old version is gone (${link})`;
+  const newer = await fs.readLink?.(bin);
+  try {
+    await fs.relink(bin, link);
+  } catch (e) {
+    return `the link could not be put back (${e instanceof Error ? e.message : String(e)})`;
+  }
+  let now: string | undefined;
+  try {
+    const v = await x([bin, "--version"]);
+    now = v.rc === 0 ? v.out.trim().split(/\s+/)[0] || "unknown" : "unknown";
+  } catch (e) {
+    if (!(e instanceof PhaseTimeout)) throw e;
+  }
+  if (now !== version && (now === undefined || rt.opts.isStopping?.() || execStopping())) {
+    rt.claudeBack = { to: version, from: after, ok: false };
+    rt.claudeVersion = version;
+    return { open: `the old version was not heard from (${now === undefined ? "timeout" : "oupdate is stopping"}), so the link stays on ${version} and the next run checks again` };
+  }
+  if (now !== version) {
+    // The new version did answer --version: the link goes back to it.
+    if (newer !== undefined) await fs.relink(bin, newer).catch(() => {});
+    return `the old version answers ${now}, so the link is on ${after} again`;
+  }
+  const why = await check();
+  rt.claudeBack = { to: version, from: after, ok: !why || notStarted(why) };
+  rt.claudeVersion = version;
+  log.push(`post-upgrade check: claude-code rolled back to ${version}, check ${why ? `still FAILED (${why})` : "ok"}`);
+  return undefined;
+}
+
+/**
+ * A cask after a failed check: the kept version is put back and checked. Returns why there is no way back, or the two versions and whether the old one passes.
+ */
+async function goBackCask(rt: RunCtx, cask: string, check: () => Promise<string>): Promise<string | { old: string; ok: boolean; unchecked: boolean }> {
+  const { b, log } = rt;
+  const { kept, to } = b.caskKept.get(cask)!;
+  if (typeof kept === "string") return kept;
+  const r = await putCaskBack(rt, await markFailedCheck(rt, kept));
+  if (typeof r === "string") return r;
+  const why = await check();
+  // A check that was cut by the stop says nothing: the record stays and the next run checks what is in place.
+  const cut = why !== "" && (!!rt.opts.isStopping?.() || execStopping());
+  if (cut) {
+    log.push(`post-upgrade check: ${cask} rolled back from ${r.from} to ${kept.old}, not checked: oupdate is stopping`);
+    b.casksUp.splice(b.casksUp.indexOf(cask), 1);
+    b.casksBack.push(cask);
+    return { old: kept.old, ok: false, unchecked: true };
+  }
+  log.push(`post-upgrade check: ${cask} rolled back from ${r.from} to ${kept.old}, check ${!why ? "ok" : notStarted(why) ? why : `still FAILED (${why})`}${kept.completions ? `; its shell completion files stay from ${r.from}` : ""}`);
+  b.casksUp.splice(b.casksUp.indexOf(cask), 1);
+  b.casksBack.push(cask);
+  // Held only when the old version passes: a check that fails on both says nothing about the new one. "latest" names every release: marked, it would never be taken again.
+  if (!why && to !== undefined && to !== "latest") await markRolledBack(rt, cask, to);
+  await dropKept(rt, kept);
+  return { old: kept.old, ok: !why, unchecked: notStarted(why) };
+}
+
+/** The claude-code part of the npm line once the old version is back; a failed update stays said as one. */
+function partAfterBack(part: string | undefined, back: NonNullable<RunCtx["claudeBack"]>): string {
+  if (part?.startsWith("claude-code: FAILED")) return part.replace(/on \S+\)$/, () => `on ${back.to})`);
+  return back.ok ? `claude-code: ROLLED BACK to ${back.to} (check failed on ${back.from})` : `claude-code: FAILED (check, on ${back.to})`;
 }
 
 /**
@@ -549,7 +734,8 @@ async function freshnessOf(rt: RunCtx, today: string, upgraded: { kind: FreshKin
 /** The summary block, the done notice and the result. */
 export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: string; ccPart: string | undefined; prevName: string; plugins?: PluginLaneResult; pi?: PluginLaneResult; models?: string[]; installers?: string[]; bun?: { run: NpmRun; status: string | undefined } }): Promise<ApplyResult> {
   const { opts, dryRun, host, log, b, notify, npmFailed, cfg, now } = rt;
-  const { npmRun, npmStatus, ccPart, prevName, plugins, pi, models, installers } = a;
+  const { npmRun, npmStatus, prevName, plugins, pi, models, installers } = a;
+  const ccPart = rt.claudeBack ? partAfterBack(a.ccPart, rt.claudeBack) : a.ccPart;
   const bunRun = a.bun?.run;
   const bunStatus = a.bun?.status;
   const sink = opts.onLine;
@@ -625,7 +811,7 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   // (every timeout token as the program only: a configured argument is never written), "npm" when the npm lane errored, and claude-code.
   const npmTokens = [...npmFailed.map((t, i) => b.timeoutAt.npm.get(i) ?? `npm:${t}`), ...npmRun.failed.map((n) => `npm:${n}`), ...(npmRun.errored ? ["npm"] : []), ...(bunRun?.failed ?? []).map((n) => `bun:${n}`), ...(bunRun?.errored ? ["bun"] : [])];
   // Brew names are bare (a tap prefix stripped); an npm name stays whole (@a/tool and @b/tool are two packages).
-  const heldNames = [...[...b.pinned.map((p) => p.replace(/\([\s\S]*$/, "")), ...[...b.plan.typeAHeld].map((k) => k.slice(k.indexOf(":") + 1)), ...b.selfBun, ...b.rcHeldNames, ...b.casksRunning, ...b.casksIdleWait, ...b.unreadable].map(last), ...b.appHeld, ...npmRun.held, ...(bunRun?.held ?? [])];
+  const heldNames = [...[...b.pinned.map((p) => p.replace(/\([\s\S]*$/, "")), ...[...b.plan.typeAHeld].map((k) => k.slice(k.indexOf(":") + 1)), ...b.selfBun, ...b.rcHeldNames, ...b.casksRunning, ...b.casksIdleWait, ...b.casksBack, ...b.casksMarked, ...b.casksUnfinished, ...b.unreadable].map(last), ...b.appHeld, ...npmRun.held, ...(bunRun?.held ?? [])];
   const failed = uniq([...b.failed.map((t, i) => b.timeoutAt.brew.get(i) ?? t), ...npmTokens, ...(ccFailed ? ["claude-code"] : []), ...composeFailed.map((n) => (n === STATE_TOKEN ? n : `compose:${n}`)), ...(plugins?.failed ?? []), ...(pi?.failed ?? [])]);
   await writeLastRun({
     fs: rt.fs, stateDir: rt.cfg.stateDir, dryRun, log,

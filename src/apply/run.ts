@@ -32,6 +32,7 @@
 // The Claude Code native update (the previous updater's Claude step) runs in the npm phase after npm,
 // when apply.claudeCode names an executable binary.
 
+import { caskLockPath } from "./cask-back.ts";
 import { DEFAULT_COMPAT } from "../targets/compat.ts";
 import { basename, dirname, join } from "node:path";
 import { isStopping as execStopping, onStop } from "./exec.ts";
@@ -68,7 +69,7 @@ import { appListCheck, brewSection, casksSection, appBundlesSection, releaseBina
 import { recordVersionInUse, releaseChecksSection } from "./run-release.ts";
 import { sweepLockPath } from "./tailscale-sweep.ts";
 import { installersStep } from "./installers.ts";
-import { bunStep, claudeCodeStep, finishRun, npmStep, piPackagesStep, modelsStep, pluginsStep, postUpgradeChecks, staleKegStep } from "./run-steps.ts";
+import { bunStep, claudeCodeStep, finishRun, npmStep, piPackagesStep, modelsStep, pluginsStep, postUpgradeChecks, recoverCasks, staleKegStep } from "./run-steps.ts";
 import { isOwnerArgvKey, loadHelperSeeds, saveHelperSeeds, type SeedWithheld } from "./helper-seeds.ts";
 import { PhaseTimeout, last, liveRestartPid, makeNotify, ownerArgvs, newBrewState, brewMarkerPath, BREW_MARKER_TRIES, BREW_MARKER_WAIT_MS, PKG_NAME, helperStartTime, seedHelpers, type ApplyOptions, type ApplyResult, type RunCtx, type RunState } from "./run-ctx.ts";
 export { runsUnderBrewBun, holdRunningBun, named, makeNotify } from "./run-ctx.ts";
@@ -161,9 +162,11 @@ export async function applyHost(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts:
       sweepLock.why = `the sweep lock could not be taken (${e instanceof Error ? e.message : String(e)})`;
     }
   }
+  const caskLock = { path: caskLockPath(cfg.stateDir), held: false };
   try {
-    return await osUpdateAfter(cfg, exec, fs, opts, await runApply(cfg, exec, fs, opts, sweepLock, brewMarker));
+    return await osUpdateAfter(cfg, exec, fs, opts, await runApply(cfg, exec, fs, opts, sweepLock, brewMarker, caskLock));
   } finally {
+    if (caskLock.held) await ownerLock.release(caskLock.path).catch(() => undefined);
     if (brewMarker.held) await ownerLock.release(brewMarker.path).catch(() => undefined);
     if (sweepLock.held) await ownerLock.release(sweepLock.path).catch(() => undefined);
   }
@@ -197,7 +200,7 @@ async function osUpdateAfter(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: Ap
   return { ...res, log: [...res.log, ...lines], rc: os.failed.length ? 1 : res.rc, failed: [...res.failed, ...os.failed] };
 }
 
-async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOptions, sweepLock: { path: string; held: boolean | undefined; why: string }, brewMarker: { path: string; held: boolean }): Promise<ApplyResult> {
+async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOptions, sweepLock: { path: string; held: boolean | undefined; why: string }, brewMarker: { path: string; held: boolean }, caskLock: { path: string; held: boolean }): Promise<ApplyResult> {
   const { dryRun } = opts;
   const now = opts.now ?? new Date();
   const today = day(now);
@@ -589,6 +592,18 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
       log.push(`brew marker: not recorded (${e instanceof Error ? e.message : String(e)}); a dry run beside this run may run its own brew update`);
     }
   }
+  // Before anything upgrades: a cask an earlier run left half way gets a working copy again, even in a run whose brew update fails.
+  await step("brew", "cask recovery", async () => {
+    // Only where there is something to keep or to finish.
+    if (dryRun || !(cfg.postUpgradeCheck || (await fs.listDir(`${cfg.stateDir}/cask-keep`)).length)) return;
+    try {
+      rt.caskLock = caskLock.held = await ownerLock.take(caskLock.path);
+      if (!caskLock.held) log.push("kept cask copies: another run holds them, so nothing is kept or put back in this one");
+    } catch (e) {
+      log.push(`kept cask copies: their lock could not be taken (${e instanceof Error ? e.message : String(e)}), so nothing is kept or put back in this run`);
+    }
+    await recoverCasks(rt);
+  });
   await step("brew", "brew", async () => {
     try {
       await brewSection(rt);
@@ -717,7 +732,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     // ends), a formula the review cannot read. Reported in the summary and logged here; never counted as stuck. An exact match
     // on the name brew prints, and a cask only against the running casks, a formula only against the unreadable formulas.
     const waitingFormula = (item: string) => b.unreadable.includes(nameOf(item));
-    const waitingCask = (item: string) => b.casksRunning.includes(nameOf(item)) || b.casksIdleWait.includes(nameOf(item));
+    const waitingCask = (item: string) => [...b.casksRunning, ...b.casksIdleWait, ...b.casksMarked, ...b.casksBack].includes(nameOf(item));
     const waiting = [...formulae.filter((i) => !byDesign(i) && waitingFormula(i)), ...casks.filter((i) => !byDesign(i) && waitingCask(i))];
     if (waiting.length) log.push(`  waiting, not stuck (a process is running from it, or the reviewer cannot read the formula): ${waiting.join(" ")}`);
     // Held because the host is busy (config tailscaleBusyCheck): waiting on the host, not failing.

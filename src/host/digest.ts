@@ -156,6 +156,7 @@ const TAP_ITEM = /^(\(unresolved tap\)|\(untapped \S+\)|\S+) \((\S+) /;
 const PARTS: Part[] = [
   { re: /^(?:casks )?upgraded:(.*)$/, on: (m, o, lane) => void (o.up[lane] ??= []).push(...each(m[1]!, (n) => n)) },
   { re: /^claude-code: FAILED \((.*)\)$/, on: (m, o) => void o.waiting.push(`claude-code: its update failed (${one(m[1]!)}); read the run log`) },
+  { re: /^claude-code: ROLLED BACK to (\S+) \(check failed on (\S+)\)$/, on: (m, o) => void o.waiting.push(`claude-code: the check failed on ${one(m[2]!)}, so it is back on ${one(m[1]!)}; the next run tries the update again`) },
   { re: /^claude-code: (?:not configured|dry-run)$/, on: () => {} },
   { re: /^claude-code: (not completed|not run .*)$/, on: (m, o) => void o.notes.push(`claude-code: ${one(m[1]!)}`) },
   // The keg-modes step's one note (keg-modes.ts openedNote): for information, with or without a failure count, never waiting.
@@ -197,6 +198,9 @@ const PARTS: Part[] = [
   { re: /^firewall-allow: (\S+) NOT confirmed allowed after the add$/, on: (m, o) => void o.waiting.push(`${one(m[1]!)}: the firewall add was not confirmed by the check after it; read the run log`) },
   { re: /^firewall-allow: skipped, no helper installed at (\S+) \(run `oupdate firewall-grant` for the files to install\)$/, on: (m, o) => void o.waiting.push(`firewall: no helper at ${one(m[1]!)}; run \`oupdate firewall-grant\` and install what it prints`) },
   { re: /^casks need sudo:(.*)$/, on: (m, o) => void o.waiting.push(...words(m[1]!).map((n) => (SAFE_NAME.test(n) ? `${n}: run \`brew upgrade --cask ${n}\` in a terminal where sudo works` : `${one(n)}: it needs sudo; ${BY_HAND}`))) },
+  { re: /^casks ROLLED BACK:(.*)$/, on: (m, o) => void o.waiting.push(...each(m[1]!, (n) => `${n}: its check failed after the upgrade, so the old version is back`)) },
+  { re: /^casks held \(failed its check\):(.*)$/, on: (m, o) => void o.held.push(...each(m[1]!, (n) => `${n}: the newer version failed its check here; held until a later one`)) },
+  { re: /^casks held \(rollback not finished\):(.*)$/, on: (m, o) => void o.waiting.push(...each(m[1]!, (n) => `${n}: putting back its old version did not finish; read the run log`)) },
   { re: /^casks held \(running\):(.*)$/, on: (m, o) => void o.held.push(...each(m[1]!, (n) => `${n}: it is running; the next run tries again`)) },
   { re: /^upgrades stopped by the time box, waiting for the next run:(.*)$/, on: (m, o) => void o.held.push(...each(m[1]!, (n) => `${n}: not tried, an earlier upgrade hit the time limit; the next run tries again`)) },
   // Listed by readDigest after the Type B flags, so a formula the flag notice already names is shown once.

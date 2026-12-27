@@ -83,6 +83,10 @@ export interface HostScript {
   pinFiles?: PinFile[];
   /** Paths the fs reports executable (the native Claude Code binary). */
   executables?: string[];
+  /** What the fs lists in a directory, by path. */
+  listings?: Record<string, string[]>;
+  /** Symlinks by path, read and repointed through the fs; a test's scripted update moves them. */
+  links?: Record<string, string>;
   /** The native claude binary: `update` output and `--version` output (null: --version fails with rc 1, a line on stdout). */
   claudeUpdateOut?: string;
   claudeVersion?: string | null;
@@ -208,10 +212,15 @@ export function fakeHost(s: HostScript = {}) {
     isDir: async (p) => dirs.has(p),
     realPath: async (p) => p,
     isSymlink: async () => false,
+    readLink: async (p) => s.links?.[p],
+    relink: async (p, target) => {
+      writes.push(`relink ${p} ${target}`);
+      s.links![p] = target;
+    },
     kind: async (p) => ((s.failStat ?? []).includes(p) ? undefined : dirs.has(p) ? "dir" : "file"),
     isExecutable: async (p) => (s.executables ?? []).includes(p),
     // The pending-restarts record directory lists the files written under it (the other directories list nothing, as before).
-    listDir: async (p) => (p.endsWith("/pending-restarts") ? [...files.keys()].filter((k) => k.startsWith(`${p}/`)).map((k) => k.slice(p.length + 1)) : []),
+    listDir: async (p) => s.listings?.[p] ?? (p.endsWith("/pending-restarts") ? [...files.keys()].filter((k) => k.startsWith(`${p}/`)).map((k) => k.slice(p.length + 1)) : []),
     readFile: async (p) => {
       if ((s.failRead ?? []).includes(p)) throw new Error("EISDIR: illegal operation on a directory");
       return files.get(p);
