@@ -17,6 +17,8 @@ export interface Limits {
   maxEntries: number;
   /** Bytes of file content read out of layers. */
   maxContent: number;
+  /** Bytes of file content streamed through a hash to tell whether two files are the same; not held, so not part of maxContent. */
+  maxCompared?: number;
   /** Largest file shown to a reviewer; a bigger one is only named. */
   maxShown: number;
   /** Bytes of layers kept unpacked on disk, across every layer; a layer past it is read compressed. */
@@ -25,7 +27,7 @@ export interface Limits {
   timeoutMs?: number;
 }
 
-export const LIMITS: Limits = { maxCompressed: 2_000_000_000, maxEntries: 500_000, maxContent: 300_000_000, maxShown: 1_000_000, timeoutMs: 300_000, maxUnpacked: 4_000_000_000 };
+export const LIMITS: Limits = { maxCompressed: 2_000_000_000, maxEntries: 500_000, maxContent: 300_000_000, maxCompared: 4_000_000_000, maxShown: 1_000_000, timeoutMs: 300_000, maxUnpacked: 4_000_000_000 };
 
 /** Stops `p` after `ms`; `timedOut()` says whether it was this that stopped it. */
 function deadline(p: { kill(): void }, ms: number): { timedOut: () => boolean; clear: () => void } {
@@ -214,6 +216,9 @@ export class LayerStore {
   private contents = new Map<string, Promise<Uint8Array>>();
   entries = 0;
   contentRead = 0;
+  /** Bytes streamed through a hash (see hash). */
+  compared = 0;
+  private hashes = new Map<string, Promise<string>>();
   private unpacked = 0;
   /** How each compression is undone for the unpacked copy. */
   decoders = { gzip: createGunzip as () => Transform, zstd: createZstdDecompress as () => Transform };
@@ -295,6 +300,137 @@ export class LayerStore {
       this.contents.set(key, p);
     }
     return p;
+  }
+
+  /**
+   * The sha256 of many files of one layer in a single pass over it, so that comparing thousands of files costs one read of the layer, not one
+   * bsdtar scan each. The layer is streamed whole (`bsdtar -xOf`: the bytes of every regular file, one after the other, in archive order) and
+   * cut at the sizes its listing gave; the bytes of the files wanted go through a hash and nothing is held. Fail closed: the whole stream must be
+   * exactly the sizes of the listed files, and a layer that names a path twice, or lists a file its stream does not hold, is not cut at all (the
+   * files are then hashed one by one, as hash() does). The bytes of the wanted files count against the compare budget before the pass starts.
+   */
+  async hashBatch(node: FsNode[], listing: LayerListing): Promise<void> {
+    const wanted = new Map<string, FsNode>();
+    for (const n of node) {
+      const key = `${n.layer}\0${n.member}\0hash`;
+      if (n.type === "file" && !this.hashes.has(key)) wanted.set(key, n);
+    }
+    if (!wanted.size) return;
+    if (listing.repeated?.size) return;
+    const data = [...listing.entries.values()].filter((n) => n.type === "file" && n.hard === undefined);
+    const present = new Set(data.map((n) => n.member));
+    for (const [key, n] of wanted) if (!present.has(n.member)) wanted.delete(key);
+    if (!wanted.size) return;
+    let want = 0;
+    for (const n of wanted.values()) want += n.size;
+    this.compared += want;
+    const max = this.limits.maxCompared ?? LIMITS.maxCompared!;
+    const first = wanted.values().next().value!;
+    if (this.compared > max) throw new LayerError(first.layer, `content compared passes the ${max} byte cap at ${first.path}`);
+    const members = new Set([...wanted.values()].map((n) => n.member));
+    const sums = new Map<string, string>();
+    const p = Bun.spawn(["bsdtar", "-xOf", listing.file], { stdout: "pipe", stderr: "pipe", env: bsdtarEnv() });
+    const ms = this.limits.timeoutMs ?? LIMITS.timeoutMs!;
+    const timer = deadline(p, ms);
+    const errText = new Response(p.stderr).text();
+    let at = 0; // the file being cut
+    let left = data.length ? data[0]!.size : 0;
+    let h: InstanceType<typeof Bun.CryptoHasher> | undefined = data.length && members.has(data[0]!.member) ? new Bun.CryptoHasher("sha256") : undefined;
+    let extra = 0;
+    const finish = () => {
+      // Files of no size have no bytes in the stream: each is closed as soon as it is reached.
+      while (at < data.length && left === 0) {
+        if (h) sums.set(data[at]!.member, h.digest("hex"));
+        at++;
+        left = at < data.length ? data[at]!.size : 0;
+        h = at < data.length && members.has(data[at]!.member) ? new Bun.CryptoHasher("sha256") : undefined;
+      }
+    };
+    let rc: number;
+    try {
+      finish();
+      const reader = p.stdout.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        let off = 0;
+        while (off < value.length) {
+          if (at >= data.length) {
+            extra += value.length - off;
+            break;
+          }
+          const take = Math.min(left, value.length - off);
+          h?.update(value.subarray(off, off + take));
+          off += take;
+          left -= take;
+          finish();
+        }
+        if (extra) {
+          p.kill();
+          break;
+        }
+      }
+      rc = await p.exited;
+    } finally {
+      timer.clear();
+    }
+    const layer = first.layer;
+    if (timer.timedOut()) throw new LayerError(layer, `bsdtar did not read the layer within ${ms} ms`);
+    if (LOCALE_FAILED.test(await errText)) throw new LayerError(layer, "bsdtar has no UTF-8 locale, so the files were not matched by their names");
+    if (extra) throw new LayerError(layer, "the layer holds more file bytes than its listing says");
+    if (rc !== 0) throw new LayerError(layer, `bsdtar could not read the layer: ${(await errText).trim().split("\n")[0]}`);
+    if (at < data.length) throw new LayerError(layer, "the layer holds fewer file bytes than its listing says");
+    for (const [key, n] of wanted) {
+      const s = sums.get(n.member);
+      if (s === undefined) throw new LayerError(layer, `no hash for ${n.path}`);
+      this.hashes.set(key, Promise.resolve(s));
+    }
+  }
+
+  /** The sha256 of a regular file, streamed: its bytes are counted against the compare budget (maxCompared), never held, and cached. */
+  hash(node: FsNode, listing: LayerListing): Promise<string> {
+    const key = `${node.layer}\0${node.member}\0hash`;
+    let p = this.hashes.get(key);
+    if (!p) {
+      p = this.pullHash(node, listing);
+      this.hashes.set(key, p);
+    }
+    return p;
+  }
+
+  private async pullHash(node: FsNode, listing: LayerListing): Promise<string> {
+    if (node.type !== "file") throw new LayerError(node.layer, `not a regular file: ${node.path}`);
+    this.compared += node.size;
+    const max = this.limits.maxCompared ?? LIMITS.maxCompared!;
+    if (this.compared > max) throw new LayerError(node.layer, `content compared passes the ${max} byte cap at ${node.path}`);
+    const p = Bun.spawn(["bsdtar", "-xOf", listing.file, "--", globSafe(node.member)], { stdout: "pipe", stderr: "pipe", env: bsdtarEnv() });
+    const ms = this.limits.timeoutMs ?? LIMITS.timeoutMs!;
+    const timer = deadline(p, ms);
+    const errText = new Response(p.stderr).text();
+    const h = new Bun.CryptoHasher("sha256");
+    let total = 0;
+    let rc: number;
+    try {
+      const reader = p.stdout.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.length;
+        if (total > node.size) {
+          p.kill();
+          throw new LayerError(node.layer, `${node.path} is longer than the ${node.size} bytes its header declares`);
+        }
+        h.update(value);
+      }
+      rc = await p.exited;
+    } finally {
+      timer.clear();
+    }
+    if (timer.timedOut()) throw new LayerError(node.layer, `bsdtar did not read ${node.path} within ${ms} ms`);
+    if (LOCALE_FAILED.test(await errText)) throw new LayerError(node.layer, `bsdtar has no UTF-8 locale, so ${node.path} was not matched by its name`);
+    if (rc !== 0) throw new LayerError(node.layer, `bsdtar could not read ${node.path}: ${(await errText).trim().split("\n")[0]}`);
+    if (total !== node.size) throw new LayerError(node.layer, `${node.path} is ${total} bytes, its header declares ${node.size}`);
+    return h.digest("hex");
   }
 
   /** The first `n` bytes of a regular file (all of it when it is no longer), counted against the content budget. */
@@ -415,6 +551,22 @@ export class ImageTree {
   async read(node: FsNode): Promise<Uint8Array> {
     const i = this.layers.findIndex((l) => l.digest === node.layer);
     return this.store.read(node, await this.list(i));
+  }
+
+  /** Hashes the given files, grouped by layer, one pass over each layer (see LayerStore.hashBatch). */
+  async hashAll(nodes: FsNode[]): Promise<void> {
+    const byLayer = new Map<string, FsNode[]>();
+    for (const n of nodes) byLayer.set(n.layer, [...(byLayer.get(n.layer) ?? []), n]);
+    for (const [digest, group] of byLayer) {
+      const i = this.layers.findIndex((l) => l.digest === digest);
+      await this.store.hashBatch(group, await this.list(i));
+    }
+  }
+
+  /** The sha256 of a file, streamed (see LayerStore.hash). */
+  async hash(node: FsNode): Promise<string> {
+    const i = this.layers.findIndex((l) => l.digest === node.layer);
+    return this.store.hash(node, await this.list(i));
   }
 
   /** The first `n` bytes of a file. */

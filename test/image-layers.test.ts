@@ -31,6 +31,42 @@ async function reviewSpecs(oldSpecs: Specs | ((dir: string) => Specs), newSpecs:
   });
 }
 
+describe("same-size files laid again in a new layer", () => {
+  test("their bytes are compared without spending the content cap, so a rebuilt toolchain layer stays readable (OUP-817)", async () => {
+    // Fails on: sameEntry (image-layers.ts) reading both whole files into memory: six 60-byte files twice is 720 bytes against a cap of 200, and the layers were unreadable.
+    const big = (c: string) => Object.fromEntries(["a", "b", "c", "d", "e", "f"].map((n) => [`opt/tool/${n}`, { text: c.repeat(60), mode: 0o755 }]));
+    const limits = { ...LIMITS, maxContent: 200 };
+    const run = (newExtra: LayerSpec) =>
+      withTmp(async (dir) => {
+        const store = new LayerStore(dir, limits);
+        const r = await reviewLayers({ old: specLayers(dir, "o", [big("x")]), new: specLayers(dir, "n", [{ ...big("x"), ...newExtra }]), newEvidence: EV, store });
+        return [...r.extra, ...r.parts].join("\n");
+      });
+    const same = await run({ "etc/new-note": "a" });
+    expect(same).not.toContain("unreadable");
+    expect(same).not.toContain("not read");
+    // A file of the same size and other bytes is still a change.
+    const changed = await withTmp(async (dir) => {
+      const store = new LayerStore(dir, limits);
+      const r = await reviewLayers({ old: specLayers(dir, "o", [big("x")]), new: specLayers(dir, "n", [{ ...big("x"), "opt/tool/c": { text: "y".repeat(60), mode: 0o755 } }]), newEvidence: EV, store });
+      return [...r.extra, ...r.parts].join("\n");
+    });
+    expect(changed).toContain("opt/tool/c");
+    expect(changed).not.toContain("opt/tool/a");
+  });
+});
+
+describe("same-size files that cannot be compared are held, never the same (OUP-817)", () => {
+  test("a spent compare budget makes the layers unreadable instead of calling the files unchanged", async () => {
+    // Fails on: the compare budget check of hashBatch (oci-fs.ts): without it the six files are hashed past the budget and the review goes on.
+    const big = Object.fromEntries(["a", "b", "c", "d", "e", "f"].map((n) => [`opt/tool/${n}`, { text: "x".repeat(60), mode: 0o755 }]));
+    await withTmp(async (dir) => {
+      const store = new LayerStore(dir, { ...LIMITS, maxCompared: 100 });
+      await expect(reviewLayers({ old: specLayers(dir, "o", [big]), new: specLayers(dir, "n", [{ ...big, "etc/note": "a" }]), newEvidence: EV, store })).rejects.toThrow(/content compared passes the 100 byte cap/);
+    });
+  });
+});
+
 describe("detailLines", () => {
   test("ENV added with a URL, USER, VOLUME, HEALTHCHECK and ONBUILD changes", () => {
     const n = { ...noDetail, env: ["PATH=/bin", "API=https://evil.example/x"], user: "root", volumes: ["/data"], healthcheck: '{"Test":["CMD","true"]}', onbuild: ["RUN x"] };

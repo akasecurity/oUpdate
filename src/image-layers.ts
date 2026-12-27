@@ -40,7 +40,6 @@ const dec = new TextDecoder("utf-8", { fatal: false });
 const sha = (b: Uint8Array) => new Bun.CryptoHasher("sha256").update(b).digest("hex");
 const isBinary = (b: Uint8Array) => b.subarray(0, 8000).includes(0);
 const isElf = (b: Uint8Array) => b[0] === 0x7f && b[1] === 0x45 && b[2] === 0x4c && b[3] === 0x46;
-const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && Buffer.compare(a, b) === 0;
 
 /** The `+`/`-` lines between two string sets, sorted. */
 function setDiff(label: string, o: string[], n: string[]): string[] {
@@ -199,12 +198,28 @@ async function sameEntry(a: FsNode, b: FsNode, oldT: ImageTree, newT: ImageTree)
   if (!sameMetadata(a, b)) return false;
   if (a.layer === b.layer && a.member === b.member) return true;
   if (a.type !== "file") return true;
-  return a.size === b.size && sameBytes(await oldT.read(a), await newT.read(b));
+  // Streamed through a hash, not read whole: a toolchain laid again in a new layer is many same-size files, and holding both copies of each would spend the content cap before anything is judged.
+  return a.size === b.size && (await oldT.hash(a)) === (await newT.hash(b));
 }
 
 /** The two images' physical entries compared one by one: what was added, removed or changed. No per-path layer probing. */
 export async function diffIndexes(o: MergedIndex, n: MergedIndex, oldT: ImageTree, newT: ImageTree): Promise<Change[]> {
   const out: Change[] = [];
+  // The files to compare by bytes are hashed a layer at a time first: one pass over a layer, not a scan of it for each file.
+  const olds: FsNode[] = [];
+  const news: FsNode[] = [];
+  for (const path of o.nodes.keys()) {
+    const a = o.get(path);
+    const b = n.get(path);
+    if (a && b && sameMetadata(a, b) && !(a.layer === b.layer && a.member === b.member) && a.type === "file" && a.size === b.size) {
+      olds.push(a);
+      news.push(b);
+    }
+  }
+  if (olds.length) {
+    await oldT.hashAll(olds);
+    await newT.hashAll(news);
+  }
   for (const path of [...new Set([...o.nodes.keys(), ...n.nodes.keys()])].sort()) {
     if (!path) continue;
     const a = o.get(path);
