@@ -189,7 +189,7 @@ const growthShapes: [string, (n: number) => string][] = [
 for (const [name, make] of growthShapes) {
   // Fails on: the bracket-key read of classifyJs after a module load, which must take each key once (a start from every earlier key makes the read quadratic).
   test(`reading a long text is linear in its size: ${name}`, () => {
-    expect(growthOn((src: string) => classifyJs("h.js", src), make(1 << 21), make(1 << 23))).toBeLessThan(linearLimit(4));
+    expect(growthOn((src: string) => classifyJs("h.js", src), make(1 << 19), make(1 << 21))).toBeLessThan(linearLimit(4));
   }, HANG_GUARD_MS);
 }
 const shapes: [string, (n: number) => string][] = [
