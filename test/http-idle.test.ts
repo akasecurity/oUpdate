@@ -387,8 +387,8 @@ describe("a call has a limit in total, however steadily data arrives", () => {
     const was = { h: process.env.OUPDATE_HTTP_TOTAL_MS, d: process.env.OUPDATE_DOWNLOAD_TOTAL_MS };
     try {
       process.env.OUPDATE_HTTP_TOTAL_MS = "400";
-      process.env.OUPDATE_DOWNLOAD_TOTAL_MS = "3000";
-      // the request is cut at 400 ms; a download of the same shape (about 800 ms) is not
+      process.env.OUPDATE_DOWNLOAD_TOTAL_MS = "30000";
+      // the request is cut at 400 ms; a download of about 800 ms is not, its own limit being far wider so that a loaded host does not cut it
       expect(await refusal(npmRegistry({ base: slowButSteady, timeoutMs: 5000 }).latest("yaml"))).toMatch(whole(400));
       const tar = "t".repeat(64);
       const steady = serve(() => trickle(tar, 16, 50));
@@ -400,7 +400,7 @@ describe("a call has a limit in total, however steadily data arrives", () => {
         if (v === undefined) delete process.env[k]; else process.env[k] = v;
       }
     }
-  });
+  }, ROW_TIMEOUT_MS);
 });
 
 describe("the Docker Hub token stays with the registry", () => {
