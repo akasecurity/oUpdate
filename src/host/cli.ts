@@ -440,8 +440,18 @@ export async function osUpdateGrantMain(argv: string[], deps: { helperPath?: str
   return 0;
 }
 
-/** A config or policy file that cannot be read: its path is one the user set and needs, so it is printed whole. */
+/** A config or policy file that cannot be read or parsed: its path is one the user set and needs, so it is printed whole. */
 export class ConfigReadError extends Error {}
+
+/** A mistake in what a config or policy file says: the printed line is all the user gets, so it is masked but not cut. */
+export class ConfigMistake extends Error {}
+const mistake = <T>(read: () => T): T => {
+  try {
+    return read();
+  } catch (e) {
+    throw new ConfigMistake(e instanceof Error ? e.message : String(e));
+  }
+};
 
 function loadConfig(c: { config: string; host?: string }, usePolicy = false): ApplyConfig {
   let text: string;
@@ -450,7 +460,7 @@ function loadConfig(c: { config: string; host?: string }, usePolicy = false): Ap
   } catch {
     throw new ConfigReadError(`cannot read config ${c.config}`);
   }
-  const parsed = parseApplyConfig(text, c.host ?? hostname().split(".")[0]!);
+  const parsed = mistake(() => parseApplyConfig(text, c.host ?? hostname().split(".")[0]!));
   // Only the apply run reads the policy: a broken one must not stop readiness, the gatekeeper or the stale-owner waiter.
   if (!usePolicy) return c.host ? { ...parsed, host: c.host } : parsed;
   // The policy file: a named one must read; the default beside the config is optional (none: every plain value is ownerless).
@@ -461,7 +471,9 @@ function loadConfig(c: { config: string; host?: string }, usePolicy = false): Ap
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT" || parsed.policyFile) throw new ConfigReadError(`cannot read policy file ${policyPath}`);
   }
-  const { cfg, notes } = applyPolicy(parsed, policyText === undefined ? undefined : parsePolicy(policyText, policyPath), basename(policyPath));
+  // A file that is not JSON is one to mend, so its path is printed whole too.
+  if (policyText !== undefined) try { JSON.parse(policyText); } catch { throw new ConfigReadError(`${policyPath} is not valid JSON`); }
+  const { cfg, notes } = mistake(() => applyPolicy(parsed, policyText === undefined ? undefined : parsePolicy(policyText, policyPath), basename(policyPath)));
   return { ...cfg, ...(c.host ? { host: c.host } : {}), policyNotes: notes };
 }
 
@@ -804,7 +816,7 @@ export async function applyMain(c: Extract<HostCommand, { mode: "apply" | "gatek
     return { text: lines.join("\n"), rc: given };
   } catch (e) {
     if (stopCode !== undefined) return { text: lines.join("\n"), rc: await settle(2) };
-    stopped(`exited 2 (${noLocalLine(e instanceof Error ? e.message : String(e))})`);
+    stopped(`exited 2 (${failureTail(noLocalLine(e instanceof Error ? e.message : String(e))).join(" ")})`);
     said = 2; // the line above is the last one: the caller ends with 2
     throw e;
   } finally {

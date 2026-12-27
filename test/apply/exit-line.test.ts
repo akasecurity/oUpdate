@@ -1,6 +1,6 @@
 // A run that ends non-zero always says why (OUP-778): from its own result, and from whatever ends the process after it.
 import { afterAll, describe, expect, test } from "bun:test";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { realExec, type Exec } from "../../src/apply/exec.ts";
@@ -278,6 +278,46 @@ describe("the program watches its own process", () => {
     expect(err).not.toMatch(/alice|blocker/);
   }, 30_000);
 
+  // The run throws at mkdir: the state folder lies under a file. Returns what the program printed and what it logged.
+  const throwingRun = async (name: string, state: string, mode: string[] = ["--apply"]) => {
+    const dir = join(root, name, "alice");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "blocker"), "");
+    const c = config({ stateDir: join(dir, "blocker", state), brew: join(dir, "no-brew"), notify: [] });
+    const cli = join(import.meta.dir, "..", "..", "src", "cli.ts");
+    const p = Bun.spawn([process.execPath, cli, "host", ...mode, "--config", c.path, "--host", "hosta"], { env: { ...process.env, HOME: dir }, stdout: "pipe", stderr: "pipe" });
+    const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+    expect(await p.exited).toBe(2);
+    return { out, err, log: existsSync(c.log) ? readFileSync(c.log, "utf8") : "" };
+  };
+
+  test("a thrown error's lines stay lines, with no folder and no terminal code", async () => {
+    expect((await throwingRun("throwslines", "\x1b[31mstate\nmore")).err).toBe("oupdate: ENOTDIR: not a directory, mkdir '…/state\nmore'\n");
+  }, 30_000);
+
+  test("a thrown error is masked like one nothing caught", async () => {
+    const got = await throwingRun("throwssecret", "password=hunter2");
+    // stderr, and the run's ABORTED line on stdout and in the log, which is the copy that lasts.
+    for (const [where, text] of Object.entries(got)) {
+      expect(text, where).toContain("…/password=…");
+      expect(text, where).not.toContain("hunter2");
+    }
+    expect(got.log).toContain("=== ABORTED: ");
+  }, 30_000);
+
+  test("a thrown error's line is cut to the width of a log line", async () => {
+    const { out, err, log } = await throwingRun("throwslong", "x".repeat(230));
+    expect(err).toStartWith("oupdate: ENOTDIR");
+    expect(err.trimEnd().length).toBe("oupdate: ".length + 200);
+    for (const text of [out, log]) expect(/exited 2 \((.*)\) — this run/.exec(text)![1]!.length).toBe(200);
+  }, 30_000);
+
+  test("a Gatekeeper one-off that throws prints no folder of this machine either", async () => {
+    const { err } = await throwingRun("throwsgate", "state", ["--gatekeeper-approve", "example"]);
+    expect(err).toContain("…/state");
+    expect(err).not.toMatch(/alice|blocker/);
+  }, 30_000);
+
   // The user set these paths and needs them to mend the run, so they are not cut.
   const applyStderr = async (dir: string, path: string) => {
     const cli = join(import.meta.dir, "..", "..", "src", "cli.ts");
@@ -300,5 +340,25 @@ describe("the program watches its own process", () => {
     const policyFile = join(dir, "missing-policy.json");
     const c = config({ policyFile, brew: join(dir, "no-brew"), notify: [] });
     expect(await applyStderr(dir, c.path)).toBe(`oupdate: cannot read policy file ${policyFile}\n`);
+  }, 30_000);
+
+  // The line is all the user gets for a mistake in the config, so it is not cut to a log line's width.
+  test("a config mistake longer than a log line is printed whole", async () => {
+    const dir = join(root, "longmistake");
+    mkdirSync(dir, { recursive: true });
+    const c = config({ reviewer: { type: "openai", name: "r", baseUrls: ["https://model.example/v1"], model: "m", extraHeaderValues: 1 }, brew: join(dir, "no-brew"), notify: [] });
+    const err = await applyStderr(dir, c.path);
+    expect(err).toContain("unknown key extraHeaderValues (valid keys: ");
+    expect(err).toEndWith("servedByHeader)\n");
+    expect(err.length).toBeGreaterThan(220);
+  }, 30_000);
+
+  test("a policy file that is not valid JSON is named with its full path", async () => {
+    const dir = join(root, "badpolicy");
+    mkdirSync(dir, { recursive: true });
+    const policyFile = join(dir, "policy.json");
+    writeFileSync(policyFile, "{");
+    const c = config({ policyFile, brew: join(dir, "no-brew"), notify: [] });
+    expect(await applyStderr(dir, c.path)).toBe(`oupdate: ${policyFile} is not valid JSON\n`);
   }, 30_000);
 });

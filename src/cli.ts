@@ -23,7 +23,8 @@ import type { Forge } from "./adapters/forge/types.ts";
 import { BOT_LOGINS, PRIVATE_REGISTRY_DEFAULT, PRIVATE_REGISTRY_POLICIES, gateExitCode, gatePendingLine, heldLines, runGate, type PrivateRegistryPolicy } from "./gate.ts";
 import { lockKind } from "./lockfile/index.ts";
 import type { LockedFile } from "./lockfile/types.ts";
-import { parseHostCommand, hostMain, applyMain, ownerWaiterMain, readinessMain, sweepReadMain, pluginInventoryMain, skillsInventoryMain, cruftMain, outcomeMain, firewallGrantMain, osUpdateGrantMain, modelsMain, localLines, ConfigReadError } from "./host/cli.ts";
+import { failureTail } from "./apply/failure-tail.ts";
+import { parseHostCommand, hostMain, applyMain, ownerWaiterMain, readinessMain, sweepReadMain, pluginInventoryMain, skillsInventoryMain, cruftMain, outcomeMain, firewallGrantMain, osUpdateGrantMain, modelsMain, localLines, ConfigReadError, ConfigMistake } from "./host/cli.ts";
 import { launchdPlist } from "./host/launchd.ts";
 import { killLive, realExec } from "./apply/exec.ts";
 import { SIGHUP_IGNORED_AT_START, stopSignalsToHandle } from "./sighup.ts";
@@ -684,9 +685,9 @@ if (import.meta.main) {
           const { rc } = await applyMain(hc, { exec: realExec, fs: realFs, proc: process, ...named, ...(compat.jobRunners ? { jobRunners: compat.jobRunners } : {}) });
           process.exit(rc);
         } catch (e) {
-          // The run's log line is scrubbed, and so is this one: a thrown error names files of this machine.
+          // Cut as an error nothing caught is: a thrown error names files of this machine and may quote a credential or a long text.
           const text = e instanceof Error ? e.message : String(e);
-          console.error(`oupdate: ${e instanceof ConfigReadError ? text : localLines(text).join("\n")}`);
+          console.error(`oupdate: ${e instanceof ConfigReadError ? text : localLines(text).flatMap((l) => failureTail(l, e instanceof ConfigMistake ? Infinity : undefined)).join("\n")}`);
           process.exit(2);
         }
       }
