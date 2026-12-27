@@ -1,7 +1,7 @@
 // `oupdate models install` (OUP-693 slice B): the files of the hub's current commit go to a new folder, are verified, then renamed in. A fake hub; fixture folders.
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, fstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { installModel, type InstallDeps } from "../../src/apply/model-install.ts";
@@ -357,11 +357,135 @@ describe("oupdate models install", () => {
     expect(await second).toBe(1);
     expect(other.out.join("\n")).toContain("another run");
     expect(read(join(root, REPO, "config.json"))).toEqual(CONFIG);
-    // The lock is let go: the next run is told the model is there.
+    // The lock is let go: with the model taken away again, the next run gets as far as installing it.
+    rmSync(join(root, REPO), { recursive: true });
     const next = deps(hub());
-    expect(await installModel({ repo: REPO, dir: root }, next.d)).toBe(1);
-    expect(next.out.join("\n")).toContain("already there");
+    // Fails on: the release of the lock at the end of installModel (model-install.ts): the next run of this process was told another run is installing.
+    expect([await installModel({ repo: REPO, dir: root }, next.d), next.out.at(-1)!.startsWith("installed ")]).toEqual([0, true]);
   });
+
+  // A download that gives the pieces of `file` with `gap` ms before each, then ends, or says nothing more (`stall`). It ends with the request's own error when aborted, as fetch does.
+  const slow = (h: ReturnType<typeof hub>, file: string, pieces: Uint8Array[], gap: number, stall = false): InstallDeps["fetch"] => async (u, i) => {
+    if (u !== `https://cdn.example/${file}`) return h.fetch(u, i);
+    const signal = i!.signal!;
+    let n = 0;
+    return new Response(new ReadableStream({
+      async pull(c) {
+        if (n === pieces.length) {
+          if (!stall) return c.close();
+          await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+          return c.error(signal.reason);
+        }
+        await Bun.sleep(gap);
+        if (signal.aborted) return c.error(signal.reason);
+        c.enqueue(new Uint8Array(pieces[n++]!));
+      },
+    }));
+  };
+
+  test("a download that gives nothing for the idle time is given up, and what came stays to be resumed", async () => {
+    const root = models();
+    const h = hub();
+    const { d, out } = deps(h, { idleMs: 200, fetch: slow(h, "model.safetensors", [WEIGHTS.subarray(0, 3)], 0, true) });
+    // Fails on: the idle timer of fetchFile (model-install.ts): without it the run waits for as long as the server holds the connection.
+    expect(await installModel({ repo: REPO, dir: root }, d)).toBe(1);
+    expect(out.at(-1)).toBe("not installed: no data");
+    expect(read(join(staged(root), "model.safetensors"))).toEqual(WEIGHTS.subarray(0, 3));
+  }, 20_000);
+
+  for (const [what, answers] of [["never answers", false], ["answers and sends no piece", true]] as const) {
+    test(`a server that ${what} is given up after the idle time`, async () => {
+      const root = models();
+      const h = hub();
+      const silent = slow(h, "model.safetensors", [], 0, true);
+      const mute: InstallDeps["fetch"] = async (u, i) => {
+        if (answers || u !== "https://cdn.example/model.safetensors") return silent(u, i);
+        return new Promise<Response>((_, no) => i!.signal!.addEventListener("abort", () => no(i!.signal!.reason), { once: true }));
+      };
+      const { d, out } = deps(h, { idleMs: 200, fetch: mute });
+      // Fails on: the timer fetchFile sets before the request (model-install.ts): the one set again at each piece is never reached.
+      expect(await installModel({ repo: REPO, dir: root }, d)).toBe(1);
+      expect(out.at(-1)).toBe("not installed: no data");
+    }, 5_000);
+  }
+
+  test("a download whose pieces keep coming is not given up, however long it takes in all", async () => {
+    const root = models();
+    const h = hub();
+    const pieces = [0, 1, 2, 3, 4].map((n) => WEIGHTS.subarray(n * 800, (n + 1) * 800));
+    const { d } = deps(h, { idleMs: 1000, fetch: slow(h, "model.safetensors", pieces, 300) });
+    // Fails on: the restart of the idle timer at each piece (model-install.ts): one timer for the whole file ends this 1.5 s download at 1 s.
+    expect(await installModel({ repo: REPO, dir: root }, d)).toBe(0);
+  }, 20_000);
+
+  for (const name of ["model~lock", "model~lock.info"]) {
+    test(`a link where ${name} goes is refused, and nothing is written through it`, async () => {
+      const root = models();
+      const outside = models();
+      writeFileSync(join(outside, "keep"), "mine");
+      mkdirSync(dirname(staged(root)), { recursive: true });
+      symlinkSync(join(outside, "keep"), join(dirname(staged(root)), name));
+      const { d, out } = deps(hub());
+      // Fails on: the check of the lock file and its .info before the lock is taken (model-install.ts): the lock opens, and writes, through the link.
+      expect(await installModel({ repo: REPO, dir: root }, d)).toBe(1);
+      expect(out.at(-1)).toContain(`${name} is not a file`);
+      expect(readFileSync(join(outside, "keep"), "utf8")).toBe("mine");
+    });
+  }
+
+  test("every file, record and folder of the model is flushed to disk before the rename", async () => {
+    const root = models();
+    // A file an earlier run left whole is not fetched again, and is flushed all the same.
+    put(join(staged(root), "model.safetensors"), WEIGHTS);
+    const flushed: [number, boolean][] = [];
+    const { d } = deps(hub(), { fsync: (fd) => flushed.push([fstatSync(fd).ino, existsSync(join(root, REPO))]) });
+    expect(await installModel({ repo: REPO, dir: root }, d)).toBe(0);
+    // Fails on: the flush pass before renameSync (model-install.ts): the folder would be in place with files that were never flushed. A rename keeps each inode.
+    const all = ["", ...(readdirSync(join(root, REPO), { recursive: true }) as string[])].map((p) => statSync(join(root, REPO, p)).ino);
+    expect(flushed.map(([ino]) => ino).sort()).toEqual(all.sort());
+    expect(flushed.filter(([, live]) => live)).toEqual([]);
+  });
+
+  test("a file that cannot be flushed puts nothing in place", async () => {
+    const root = models();
+    const { d, out } = deps(hub(), { fsync: (fd) => { if (fstatSync(fd).isFile()) throw new Error("EIO: i/o error, fsync"); } });
+    // Fails on: the catch of flushTree (model-install.ts) swallowing the error of a file, or a flush after the rename.
+    expect(await installModel({ repo: REPO, dir: root }, d)).toBe(1);
+    expect(out.at(-1)).toContain("fsync");
+    expect(existsSync(join(root, REPO))).toBe(false);
+  });
+
+  test("a file system that refuses fsync on a folder does not fail the install", async () => {
+    const root = models();
+    const { d } = deps(hub(), { fsync: (fd) => { if (fstatSync(fd).isDirectory()) throw Object.assign(new Error("EINVAL: invalid argument, fsync"), { code: "EINVAL" }); } });
+    // Fails on: the catch of flushTree (model-install.ts) letting a folder's error through: every run would fail after the whole download.
+    expect(await installModel({ repo: REPO, dir: root }, d)).toBe(0);
+    expect(read(join(root, REPO, "config.json"))).toEqual(CONFIG);
+  });
+
+  // A listed name may hold C1 control characters (a terminal reads U+009B as the start of a command): no line prints one.
+  const BAD = "a\u009b31mb";
+  const entry = (path: string, size: number) => ({ type: "file", path, size, oid: blobId(enc("x")) });
+  const listed: [string, HubOpts, string][] = [
+    ["is not served", { entries: [entry(BAD, 1)], files: {} }, "the download was answered 404"],
+    ["is served longer than listed", { entries: [entry(BAD, 1)], files: { [BAD]: enc("xx") } }, "longer than the listed"],
+    ["is served short", { entries: [entry(BAD, 2)], files: { [BAD]: enc("x") } }, "run again to resume"],
+    ["is served with other content", { entries: [entry(BAD, 1)], files: { [BAD]: enc("y") } }, "does not match the hash"],
+    ["is listed both as a folder and as a file", { entries: [entry(`${BAD}/x`, 1), entry(BAD, 1)], files: { [`${BAD}/x`]: enc("x") } }, "is a folder where a file goes"],
+    ["is too long for the volume", { entries: [entry(BAD + "n".repeat(300), 1)], files: {} }, "ENAMETOOLONG"],
+  ];
+  for (const [what, o, said] of listed) {
+    test(`a listed name with a control character that ${what}: the line holds no control character`, async () => {
+      const root = models();
+      const { d, out } = deps(hub(o));
+      expect(await installModel({ repo: REPO, dir: root }, d)).toBe(1);
+      expect(out.at(-1)).toContain(said);
+      // Fails on: that error line of fetchFile or have(), or the catch of installModel for a file system error (model-install.ts), printing the name as listed.
+      expect(out.at(-1)).not.toMatch(/[\u0080-\u009f]/);
+      // fetchFile and have() quote the name as shown() does; an error of the file system names a whole path.
+      expect(out.at(-1)).toContain(said === "ENAMETOOLONG" ? "a?31mb" : '"a?31mb');
+    });
+  }
 
   test("a model folder that appears during the download is left as it is, an empty one too", async () => {
     const root = models();

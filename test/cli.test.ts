@@ -322,6 +322,14 @@ describe("render", () => {
   });
 });
 
+describe("the general usage", () => {
+  test("names models install", () => {
+    // Fails on: the usage text of cli.ts main for an unknown command, which listed the other commands and left out models install.
+    const r = Bun.spawnSync(["bun", join(import.meta.dir, "..", "src", "cli.ts"), "nonsense"], { stdout: "pipe", stderr: "pipe" });
+    expect(r.stderr.toString()).toContain("oupdate models install <org>/<model> [--config FILE] [--dir DIR] [--dry-run]");
+  });
+});
+
 describe("oupdate --version", () => {
   const want = (JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")) as { version: string }).version;
   const run = (args: string[]) => Bun.spawnSync(["bun", join(import.meta.dir, "..", "src", "cli.ts"), ...args], { stdout: "pipe", stderr: "pipe" });
