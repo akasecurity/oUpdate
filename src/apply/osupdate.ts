@@ -5,6 +5,7 @@
 // refused before anything is drained, and one exact install sudoers row per label is what the helper's install is allowed through.
 
 import { join } from "node:path";
+import { EARLIER_RESULT } from "./osupdate-lines.ts";
 import { isStopping, onStop, STOPPING_NOT_STARTED, type Exec } from "./exec.ts";
 
 export interface OsUpdateConfig {
@@ -411,7 +412,7 @@ async function osUpdateRun(x: Exec, host: string, cfg: OsUpdateConfig, o: OsUpda
   if (io && stateDir && !o.dryRun) {
     prior = await afterRestart(x, host, cfg, { io, stateDir, now: now() });
     if (prior) for (const l of prior.log) log.push(l);
-    if (prior) note(`os update: ${prior.line}`);
+    if (prior) note(`os update: ${EARLIER_RESULT}${prior.line}`);
   }
   // An install that may still be running as root: this run drains, installs, overwrites and undrains nothing.
   if (prior?.busy) return done(prior.line, { flagged: true });

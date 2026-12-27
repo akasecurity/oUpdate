@@ -8,6 +8,7 @@
 // before it when that part can hold one; anything else is shown as unrecognized, never dropped.
 
 import { HELD_STATE_WORDS, STUCK_SINCE, STUCK_TAIL_SINCE, type HeldState } from "../apply/stuck.ts";
+import { EARLIER_RESULT } from "../apply/osupdate-lines.ts";
 import { stripTerminal } from "../review.ts";
 import { npmParts, OFF_VERSION } from "./npm-line.ts";
 import { readRunBlock } from "./prev-log.ts";
@@ -691,6 +692,16 @@ export function renderDigest(a: DigestInput): string {
   for (const b of run.backups) (b.startsWith("WARNING: ") ? o.waiting : o.notes).push(one(b.replace(/^WARNING: /, "")));
   // The new-versions command's own failure lines (apply/new-versions.ts): the run is unharmed and the entries come again, so a note.
   for (const t of run.newVersions) o.notes.push(one(t));
+  // The OS-update step (apply/run.ts): nothing pending is nothing; an install that took is an update; a warning, or any result that is not one of those, waits on the reader
+  // (every one of them says a person has to act or look); the step's other log lines are notes.
+  // What an earlier run left (the first os update line, "earlier result: ...") is judged as a result of its own, whatever this run's own result says; the same text twice is said once.
+  const results = [...run.osNotes.filter((t) => t.startsWith(EARLIER_RESULT)).map((t) => t.slice(EARLIER_RESULT.length)), ...run.os].filter((t) => t !== "none pending");
+  for (const t of run.osNotes) if (!t.startsWith(EARLIER_RESULT)) (t.startsWith("WARNING") ? o.waiting : o.notes).push(`os update: ${one(t)}`);
+  for (const t of new Set(results)) {
+    // "installed (version" is the success line; "not installed (a stop came ...)" and the other failures that contain the word are not.
+    if (/ installed \(/.test(t) && !/\bnot installed\b|not applied|missing after|could not be read|FAILED|not been restarted|did not (?:apply|happen)/.test(t)) o.updated.push(`os update: ${one(t)}`);
+    else o.waiting.push(`os update: ${one(t)}`);
+  }
   // A line of the block that is no lane line (a hold text that broke across lines): shown, never dropped.
   for (const l of run.other) o.waiting.push(`unrecognized: ${one(l)}`);
 
