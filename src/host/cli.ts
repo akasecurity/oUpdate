@@ -440,12 +440,15 @@ export async function osUpdateGrantMain(argv: string[], deps: { helperPath?: str
   return 0;
 }
 
+/** A config or policy file that cannot be read: its path is one the user set and needs, so it is printed whole. */
+export class ConfigReadError extends Error {}
+
 function loadConfig(c: { config: string; host?: string }, usePolicy = false): ApplyConfig {
   let text: string;
   try {
     text = readFileSync(c.config, "utf8");
   } catch {
-    throw new Error(`cannot read config ${c.config}`);
+    throw new ConfigReadError(`cannot read config ${c.config}`);
   }
   const parsed = parseApplyConfig(text, c.host ?? hostname().split(".")[0]!);
   // Only the apply run reads the policy: a broken one must not stop readiness, the gatekeeper or the stale-owner waiter.
@@ -456,7 +459,7 @@ function loadConfig(c: { config: string; host?: string }, usePolicy = false): Ap
   try {
     policyText = readFileSync(policyPath, "utf8");
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT" || parsed.policyFile) throw new Error(`cannot read policy file ${policyPath}`);
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT" || parsed.policyFile) throw new ConfigReadError(`cannot read policy file ${policyPath}`);
   }
   const { cfg, notes } = applyPolicy(parsed, policyText === undefined ? undefined : parsePolicy(policyText, policyPath), basename(policyPath));
   return { ...cfg, ...(c.host ? { host: c.host } : {}), policyNotes: notes };
@@ -591,7 +594,7 @@ const CODES = /(?:\x1b\[|\x9b)[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b
  * A text as lines with the folders of this machine cut. A line break inside a path is taken out first (a folder name can hold one): a line that
  * ends inside a path and one that goes on with more of it are one. Each line is scrubbed, its codes and control characters removed, and scrubbed again.
  */
-function localLines(text: string): string[] {
+export function localLines(text: string): string[] {
   const joined: string[] = [];
   for (const l of text.split(/(?:\r?\n|[\u2028\u2029])+/)) {
     const last = joined.at(-1);
