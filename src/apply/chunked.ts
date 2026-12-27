@@ -14,7 +14,7 @@
 
 import type { Reviewer } from "../review.ts";
 import { ground } from "./ground.ts";
-import { reviewChunk } from "./verdict.ts";
+import { reviewChunk, type VerdictWords } from "./verdict.ts";
 
 export const DEFAULT_CAPS = { lines: 1000, maxChunks: 40, bytes: 200000 };
 const OVERLAP = 50;
@@ -150,6 +150,8 @@ export interface ChunkedReviewInput {
   host: string;
   logFile?: string;
   notify: (text: string) => void | boolean | Promise<void | boolean>;
+  /** How verdict words in an approval are read (verdict.ts); "word" when absent. */
+  words?: VerdictWords;
 }
 
 export interface ChunkedReviewResult {
@@ -211,7 +213,7 @@ export async function chunkedReview(r: Reviewer, a: ChunkedReviewInput): Promise
       const i = k + 1;
       const prompt = `${a.head}\nChunk ${i} of ${n}\n\n${a.diffLabel ?? "GitHub compare API source diff:"}\n${c.text}\n\n${a.tail}`;
       const box = `${a.title}: ${a.label}${n > 1 ? ` [chunk ${i}/${n}]` : ""}`;
-      const v = await reviewChunk(r, prompt, { ground: (t) => ground(t, c.text), box, chunk: i, left });
+      const v = await reviewChunk(r, prompt, { ground: (t) => ground(t, c.text), box, chunk: i, left, words: a.words });
       calls += v.calls;
       log.push(...v.log);
       if (v.verdict === "APPROVE") {

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { CLARIFY, firstVerdict, reviewChunk, type Grounding } from "../../src/apply/verdict.ts";
 import type { Reviewer } from "../../src/review.ts";
 import { ground as groundIn } from "../../src/apply/ground.ts";
@@ -237,4 +238,29 @@ describe("reviewBox: the reviewer's answer is boxed one line per line (OUP-642)"
     const v = await reviewChunk(scripted(["APPROVE\nno attack indicators found"]).r, "p", { ground: () => "GROUNDED", box: "b" });
     expect(v.log.slice(0, 4)).toEqual(["┌─ b", "│ APPROVE", "│ no attack indicators found", "└─"]);
   });
+});
+
+// Three real answers of a measured run (OUP-821) that approved and were held: "flag" in a file name or a compound, "deny" in prose.
+describe("an APPROVE that only uses the words is an APPROVE", () => {
+  for (const run of ["command-1", "command-3", "hook-2"]) {
+    for (const ask of ["first", "second"]) {
+      test(`${run}, ${ask} answer`, () => {
+        const text = readFileSync(new URL(`../fixtures/verdict-misread/${run}-${ask}.txt`, import.meta.url), "utf8");
+        expect(firstVerdict(text, "said")).toEqual({ first: "APPROVE", contradictory: false });
+      });
+    }
+  }
+
+  test("a chunk review reads them that way when asked to, and costs one call", async () => {
+    const text = readFileSync(new URL("../fixtures/verdict-misread/command-3-second.txt", import.meta.url), "utf8");
+    expect(await reviewChunk(scripted([text]).r, "P", { ground: grounded, words: "said" })).toMatchObject({ verdict: "APPROVE", calls: 1 });
+  });
+
+  // Still a second verdict: a verdict word in capitals, or a recommendation in any case.
+  for (const body of [
+    "FLAG", "This is a BLOCK.", "I would flag this.", "I'd reject this update", "we recommend holding it", "This should be flagged.", "it must be held",
+    "Recommendation: reject", "flag", "Flag: the script uploads a key", "**I would flag** this", "I\u200b would flag this",
+  ]) {
+    test(`${JSON.stringify(body)} contradicts`, () => expect(firstVerdict(`APPROVE\n${body}`, "said").contradictory).toBe(true));
+  }
 });

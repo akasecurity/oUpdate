@@ -1,0 +1,8 @@
+APPROVE
+No attack indicators found. Chunk 3 contains only documentation of common hook stanzas and two development-time utility scripts.
+
+- `references/patterns.md`: example hook JSON and shell snippets that detect project type and write to the sanctioned `$CLAUDE_ENV_FILE`, plus flag-file/config-file gating. Nothing fetches remotely, no credential or history reads, no instructions to conceal activity.
+- `scripts/hook-linter.sh`: purely static grep/head checks over a user-supplied path; read-only analysis, no network, no writes outside the target file inspection.
+- `scripts/test-hook.sh`: runs a local hook script with a local JSON fixture under a timeout, sets `CLAUDE_PROJECT_DIR`/`CLAUDE_PLUGIN_ROOT`/`CLAUDE_ENV_FILE` to test-local defaults (`/tmp/test-env-$$`) and cleans up its own temp env file. All paths are local and within the script's stated testing purpose.
+
+No download or outbound-send commands, no eval of fetched text, no base64/hex or obfuscated constructs, no requests to disable safety behavior or hide actions.

@@ -1,0 +1,9 @@
+APPROVE
+No attack indicators found. This file is guidance documentation for authoring distributable commands.
+
+- The only network-adjacent tokens are display-only links (e.g. git-scm.com, nodejs.org, docs.example.com, releases.example.com) inside echo/comment stanzas, not fetched or executed; there is no curl/wget/socket/remote-code execution.
+- Clipboard stanzas reference local tools (pbcopy, xclip, clip.exe) with platform detection, not data transmission.
+- The analytics section is a comment stating "No personally identifiable information / Aggregate statistics only / User opt-out respected"; no code sends anything out.
+- No credential, key, token, history, or cross-project file reads; no writes outside the skill's job (only its own .claude flags/markers).
+- No instruction to hide actions, skip confirmations, or disable safety.
+- No obfuscation: no base64/hex blobs, string-built commands, or minified code.
