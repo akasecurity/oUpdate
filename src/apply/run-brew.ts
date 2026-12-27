@@ -1270,7 +1270,7 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
       sweepGated.set(last(n), version!);
       continue;
     }
-    // Waiting does not fix a host that cannot be read: the run result says so.
+    // The run result names the host that cannot be read and why: a timeout or an unreachable host is a note (asked again at the next run), any other reason asks a person.
     if (turn.unreadable) b.rcNotes.push(`tailscale: ${turn.why} (later hosts wait, see docs/tailscale-upgrades.md)`);
     log.push(`  holding ${last(n)} (tailscale sweep: ${turn.why})`);
     holdOf(b, "formula", n, `tailscale sweep: ${turn.why}`);
