@@ -541,6 +541,8 @@ describe("composeStep", () => {
       await step(f, { web: { policy: "auto" } });
       expect(changes(f.calls)).toEqual([`docker pull --quiet --platform linux/amd64 ${REPO_A}@${DIGEST}`]);
       const dir = mkdtempSync(join(tmpdir(), "oup-env-"));
+      const saved = process.env.DOCKER_DEFAULT_PLATFORM;
+      delete process.env.DOCKER_DEFAULT_PLATFORM;
       try {
         writeFileSync(join(dir, ".env"), "OTHER=1\nDOCKER_DEFAULT_PLATFORM=\"linux/arm64/v8\"\n");
         const g = fake();
@@ -550,6 +552,40 @@ describe("composeStep", () => {
         await composeStep({ composeDir: dir, services: { web: { policy: "auto" } } }, h.x, reviewer("APPROVE").r, { dryRun: false, now: NOW, failedChecks: memStore() });
         expect(changes(h.calls)).toEqual([`docker pull --quiet --platform linux/amd64 ${REPO_A}@${DIGEST}`]);
       } finally {
+        if (saved === undefined) delete process.env.DOCKER_DEFAULT_PLATFORM;
+        else process.env.DOCKER_DEFAULT_PLATFORM = saved;
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+    test("a one-word platform of the service is passed as it is written", async () => {
+      // Fails on: the PLATFORM pattern in compose-local.ts: a word with no slash is a platform compose accepts, and it was dropped.
+      const f = fake({ config: { web: { image: A, platform: "amd64" } } });
+      await step(f, { web: { policy: "auto" } });
+      expect(changes(f.calls)).toEqual([`docker pull --quiet --platform amd64 ${REPO_A}@${DIGEST}`]);
+    });
+    test("the project's .env is read as compose reads it: a trailing comment, the last of two entries, the process environment first", async () => {
+      // Fails on: projectPlatform in compose-local.ts: a comment dropped the value, the first entry won, and the file won over the process environment.
+      const dir = mkdtempSync(join(tmpdir(), "oup-env-"));
+      const pulled = async (envText: string) => {
+        writeFileSync(join(dir, ".env"), envText);
+        const g = fake();
+        await composeStep({ composeDir: dir, services: { web: { policy: "auto" } } }, g.x, reviewer("APPROVE").r, { dryRun: false, now: NOW, failedChecks: memStore() });
+        return changes(g.calls);
+      };
+      const want = (p: string) => [`docker pull --quiet --platform ${p} ${REPO_A}@${DIGEST}`];
+      const saved = process.env.DOCKER_DEFAULT_PLATFORM;
+      delete process.env.DOCKER_DEFAULT_PLATFORM;
+      try {
+        expect(await pulled("DOCKER_DEFAULT_PLATFORM=linux/amd64 # the old way\n")).toEqual(want("linux/amd64"));
+        expect(await pulled('DOCKER_DEFAULT_PLATFORM="linux/arm64" # c\n')).toEqual(want("linux/arm64"));
+        expect(await pulled("DOCKER_DEFAULT_PLATFORM='linux/arm64/v8'\n")).toEqual(want("linux/arm64/v8"));
+        expect(await pulled("DOCKER_DEFAULT_PLATFORM=linux/amd64\nOTHER=1\nDOCKER_DEFAULT_PLATFORM=linux/arm64\n")).toEqual(want("linux/arm64"));
+        expect(await pulled("DOCKER_DEFAULT_PLATFORM=# nothing\n")).toEqual([`docker pull --quiet ${REPO_A}@${DIGEST}`]);
+        process.env.DOCKER_DEFAULT_PLATFORM = "linux/s390x";
+        expect(await pulled("DOCKER_DEFAULT_PLATFORM=linux/amd64\n")).toEqual([`docker pull --quiet ${REPO_A}@${DIGEST}`]);
+      } finally {
+        if (saved === undefined) delete process.env.DOCKER_DEFAULT_PLATFORM;
+        else process.env.DOCKER_DEFAULT_PLATFORM = saved;
         rmSync(dir, { recursive: true, force: true });
       }
     });
