@@ -17,3 +17,4 @@ email	scripts/release.ts
 email	eval/limits/stamp.test.ts
 secret-assignment	eval/limits/stamp.test.ts
 email	test/fixtures/publisher/packument.json
+acl-tag	test/apply/tailscale-sweep.test.ts

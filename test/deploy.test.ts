@@ -412,7 +412,7 @@ describe("the remote scripts", () => {
     });
   });
   test("the production check stays host-wide: the scripts name pgrep with no parent filter", () => {
-    for (const cmd of [preflightCmd(A), rollCmd(A)]) expect(cmd).toContain("pgrep -f 'cli.ts host [-]-apply'");
+    for (const cmd of [preflightCmd(A), rollCmd(A), configCmd(A)]) expect(cmd).toContain("pgrep -f 'cli.ts host [-]-apply'");
   });
   test("the preflight sees a live `host --apply` and does not mistake its own shell for one", async () => {
     // Fails on: the pgrep in preflightCmd being dropped or its pattern not matching `cli.ts host --apply`. (It cannot fail on a pattern that matches the preflight's own shell: macOS pgrep skips its own ancestors, so the `[-]-apply` spelling is only a guard for hosts where it does not.)
