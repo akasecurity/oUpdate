@@ -85,3 +85,6 @@ export function approvedAnswer(text: string): boolean {
   }
   return approved && !bad;
 }
+
+/** The one sentence said wherever an image is held for a person: the review is a list of changes, and a list can miss one. */
+export const NOT_UNATTENDED = "A person decides whether to take this image: the list of changes it was checked against can miss changes.";

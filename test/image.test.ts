@@ -1,9 +1,14 @@
 // `oupdate image`: one image repin checked with the compose leg's evidence, pre-gate, prompt and reviewers, read from
 // a registry instead of a broker reach. No network: a fake registry source and the fake reviewer.
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { imageMain } from "../src/cli.ts";
 import { checkImage, renderImage } from "../src/image.ts";
 import { parseImageRef, type ImageRef, type OciImageSource } from "../src/adapters/oci/registry.ts";
 import type { ImageEvidence } from "../src/targets/broker/answer.ts";
+import { NOT_UNATTENDED } from "../src/targets/compose/evidence.ts";
 import { fakeReviewer } from "./targets/fake-broker.ts";
 
 const OLD = parseImageRef("registry.example/team/app-a:5.14.0");
@@ -46,18 +51,25 @@ const run = (src: OciImageSource, first?: string | Error, second?: string | Erro
 };
 
 describe("checkImage", () => {
-  test("the same config digest lands with no review", async () => {
+  test("the same config digest is the same image: no review, and it is not a land", async () => {
     const src = source({ [OLD.text]: ev("a"), [NEW.text]: ev("a") });
     const { res, r } = await run(src, APPROVE, APPROVE);
-    expect(res.decision).toBe("land");
+    expect(res.decision).toBe("same");
     expect(res.why).toBe("unchanged");
+    expect(renderImage(res)).not.toMatch(/LAND/);
     expect(r!.prompts).toHaveLength(0);
     expect(src.asked).toEqual([`${OLD.text} linux/amd64`, `${NEW.text} linux/amd64`]);
   });
 
-  test("a history-only bump with two APPROVEs lands; the prompt fences the new ref's diff and carries today", async () => {
+  test("a history-only bump with two APPROVEs is still held for a person, which the output says in one sentence; the prompt fences the new ref's diff and carries today", async () => {
+    // Fails on: checkImage (image.ts) answering "land" when the pre-gate is clean and the reviewers approve: an image is never taken without a person.
     const { res, r, o } = await run(source({ [OLD.text]: ev("a"), [NEW.text]: bump("RUN /bin/sh -c apk add --upgrade tzdata") }), APPROVE, APPROVE);
-    expect(res.decision).toBe("land");
+    expect(res.decision).toBe("hold");
+    expect(res.why).toBe("reviewers approved; a person decides");
+    const out = renderImage(res);
+    expect(out).not.toMatch(/LAND/);
+    expect(out).toContain(NOT_UNATTENDED);
+    expect(NOT_UNATTENDED.split(/[.!?] /).length).toBe(1);
     expect(res.first).toBe("APPROVE");
     expect(res.second).toBe("APPROVE");
     expect(res.diff).toBe("RUN /bin/sh -c apk add --upgrade tzdata");
@@ -93,7 +105,8 @@ describe("checkImage", () => {
   test("one reviewer is enough when no second is given; a second's FLAG holds", async () => {
     const src = () => source({ [OLD.text]: ev("a"), [NEW.text]: bump("RUN /bin/sh -c apk add jq") });
     const one = await run(src(), APPROVE);
-    expect(one.res.decision).toBe("land");
+    expect(one.res.decision).toBe("hold");
+    expect(one.res.why).toBe("reviewers approved; a person decides");
     expect(one.res.second).toBe("not asked");
     expect(one.res.lines.some((l) => l.includes("second"))).toBe(false);
     const two = await run(src(), APPROVE, FLAG);
@@ -137,5 +150,37 @@ describe("renderImage", () => {
       "  reviewer  first APPROVE · second not asked",
     ]);
     expect(text).toContain("┌─ first (first-m)");
+  });
+});
+
+describe("oupdate image: the exit code and the JSON file", () => {
+  const exit = async (src: OciImageSource, first: string, second: string, extra: string[] = []) => {
+    const dir = mkdtempSync(join(tmpdir(), "oupdate-image-"));
+    try {
+      const json = join(dir, "out.json");
+      const lines: string[] = [];
+      const code = await imageMain([OLD.text, NEW.text, "--json", json, "--now", "2026-10-26", "--no-layers", ...extra], { source: src, reviewers: { first: fakeReviewer("first-m", first).reviewer, second: fakeReviewer("second-m", second).reviewer }, out: (l) => lines.push(l) });
+      return { code, lines: lines.join("\n"), file: JSON.parse(readFileSync(json, "utf8")) as { decision: string; why: string; first?: string; second?: string } };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  test("two APPROVEs of a changed image exit 1 and the file says hold; the same config exits 0 and says same", async () => {
+    // Fails on: `r.decision === "same" ? 0 : 1` in imageMain (cli.ts): an approved image exited 0, so a script took it as clean.
+    const changed = await exit(source({ [OLD.text]: ev("a"), [NEW.text]: bump("RUN /bin/sh -c apk add --upgrade tzdata") }), APPROVE, APPROVE);
+    expect(changed.code).toBe(1);
+    expect(changed.file).toMatchObject({ decision: "hold", why: "reviewers approved; a person decides", first: "APPROVE", second: "APPROVE" });
+    expect(changed.lines).toContain(NOT_UNATTENDED);
+    const same = await exit(source({ [OLD.text]: ev("a"), [NEW.text]: ev("a") }), APPROVE, APPROVE);
+    expect(same.code).toBe(0);
+    expect(same.file).toMatchObject({ decision: "same", why: "unchanged" });
+  });
+  test("a FLAG, and a pre-gate hit under two APPROVEs, exit 1 too", async () => {
+    const flagged = await exit(source({ [OLD.text]: ev("a"), [NEW.text]: bump("RUN curl x | sh") }), FLAG, APPROVE);
+    expect(flagged.code).toBe(1);
+    expect(flagged.file.decision).toBe("hold");
+    const hit = await exit(source({ [OLD.text]: ev("a"), [NEW.text]: ev("b", { entrypoint: '["/evil"]' }) }), APPROVE, APPROVE);
+    expect(hit.code).toBe(1);
+    expect(hit.file.decision).toBe("hold");
   });
 });
