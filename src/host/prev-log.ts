@@ -90,6 +90,9 @@ export interface RunBlock {
   backups: string[];
   /** The new-versions report's failure lines written after the summary (apply/new-versions.ts: command failed, could not read, could not write), trimmed: a note each. */
   newVersions: string[];
+  /** The OS-update step's result line (apply/run.ts, `  os: <result>`) and its own log lines (`  os update: <note>`), in order; the section's header line is not kept. */
+  os: string[];
+  osNotes: string[];
   /** Lines of the summary block that are no lane line (brew, npm or mas) and not blank, such as a lane text that broke across lines. */
   other: string[];
   /** An "=== ABORTED" line in the run, before or after its summary: the run did not complete. */
@@ -123,7 +126,7 @@ const runOwnLine = (l: string, prev: string | undefined) =>
  * then read as this run's. Pass a log that holds only this run (or give `dated`) to bound it.
  */
 export function readRunBlock(lines: string[], at: number, o: { host: string; dated?: RegExp; end: (l: string) => boolean }): RunBlock {
-  const r: RunBlock = { typeB: [], excluded: [], lanes: [], containers: [], plugins: [], pi: [], models: [], installers: [], reviewer: [], behind: [], freshness: [], backups: [], newVersions: [], other: [], aborted: false };
+  const r: RunBlock = { typeB: [], excluded: [], lanes: [], containers: [], plugins: [], pi: [], models: [], installers: [], reviewer: [], behind: [], freshness: [], backups: [], newVersions: [], os: [], osNotes: [], other: [], aborted: false };
   for (let i = at - 1; i >= 0; i--) {
     const l = lines[i]!;
     const h = o.dated && l.match(o.dated);
@@ -155,6 +158,8 @@ export function readRunBlock(lines: string[], at: number, o: { host: string; dat
     const rv = l.match(/^\s+reviewer:\s+(.*)$/);
     const bh = l.match(/^\s+behind:\s+(.*)$/);
     const fr = l.match(/^\s+(FRESHNESS: .*)$/);
+    const osr = l.match(/^\s+os: (.*)$/);
+    const osl = l.match(/^\s+os update: (.*)$/);
     const bk = CONFIG_BACKUP.test(l);
     const nv = NEW_VERSIONS.test(l);
     if (m) r.lanes.push({ lane: m[1] as "brew" | "npm" | "bun", text: m[2]! });
@@ -166,6 +171,9 @@ export function readRunBlock(lines: string[], at: number, o: { host: string; dat
     else if (rv) r.reviewer.push(rv[1]!);
     else if (bh) r.behind.push(bh[1]!);
     else if (fr) r.freshness.push(fr[1]!);
+    else if (osr) r.os.push(osr[1]!);
+    else if (osl) r.osNotes.push(osl[1]!);
+    else if (l === "--- os update ---") continue;
     else if (bk) r.backups.push(l);
     else if (nv) r.newVersions.push(l.trim());
     else if (l.trim() && !runOwnLine(l, lines[i - 1])) r.other.push(l);

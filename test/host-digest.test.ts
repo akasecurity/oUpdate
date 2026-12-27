@@ -1201,3 +1201,87 @@ describe("the stuck tail is read in the brew lane only (OUP-642)", () => {
     expect(section(text, "Held")).toContain("fake(3 runs, since yesterday)");
   });
 });
+
+// The OS-update step's lines (apply/run.ts adds them after the summary block: a header, the step's own log lines, and `  os: <result>`).
+describe("the OS update step in the digest", () => {
+  const os = (...lines: string[]) => digest(`${QUIET}\n--- os update ---\n${lines.join("\n")}\n`);
+  test("a run with nothing pending says nothing about it: neither the header nor the result line is unrecognized", () => {
+    // Fails on: readRunBlock (prev-log.ts) having no place for `--- os update ---` and `  os: ...`: both went to `other` and were shown as unrecognized lines under Waiting on you.
+    const d = os("  os: none pending");
+    expect(d).not.toContain("unrecognized");
+    expect(section(d, "Waiting on you")).toBe("Nothing waits on you.");
+    expect(d).not.toContain("## Notes");
+  });
+  test("a result that needs a person waits on you, in the step's own words", () => {
+    const d = os("  os: macOS 15.2 pending, no authrestart user configured (osUpdate.authrestartUser)");
+    expect(d).not.toContain("unrecognized");
+    expect(section(d, "Waiting on you")).toBe("- os update: macOS 15.2 pending, no authrestart user configured (osUpdate.authrestartUser)");
+  });
+  test("a failed step waits on you too", () => {
+    const d = os("  os update: softwareupdate -l exited 1", "  os: could not list updates (rc 1)");
+    expect(section(d, "Waiting on you")).toBe("- os update: could not list updates (rc 1)");
+    expect(section(d, "Notes")).toBe("- os update: softwareupdate -l exited 1");
+  });
+  test("an install that took is an update, with its version", () => {
+    const d = os("  os: macOS 15.2 installed (15.2, build 24C101)");
+    expect(d).not.toContain("unrecognized");
+    expect(section(d, "Updated")).toBe("- os update: macOS 15.2 installed (15.2, build 24C101)");
+    expect(section(d, "Waiting on you")).toBe("Nothing waits on you.");
+  });
+  test("an install that did not apply, or lost services, is not an update", () => {
+    const d = os("  os: macOS 15.2 not applied: the host reads 15.1 (build 24B83), expected 15.2");
+    expect(section(d, "Updated")).toBe("Nothing updated.");
+    expect(section(d, "Waiting on you")).toContain("os update: macOS 15.2 not applied");
+  });
+  test("the step's warnings wait on you and its other lines are notes", () => {
+    const d = os("  os update: macOS 15.2 drained for reasons", "  os update: WARNING undrain m1 exited 1", "  os: none pending");
+    expect(section(d, "Waiting on you")).toBe("- os update: WARNING undrain m1 exited 1");
+    expect(section(d, "Notes")).toBe("- os update: macOS 15.2 drained for reasons");
+  });
+  test("a stray line in the block is still shown as unrecognized", () => {
+    expect(os("  os: none pending", "something else")).toContain("unrecognized: something else");
+  });
+});
+
+// What an earlier run left is the step's first line (`  os update: earlier result: <result>`); this run's own `  os:` line may say something else.
+describe("the OS update step: an earlier run's result is judged like a result", () => {
+  const os = (...lines: string[]) => digest(`${QUIET}\n--- os update ---\n${lines.join("\n")}\n`);
+  test("a failed update stays in Waiting on you when this run's own line is another pending update", () => {
+    // Fails on: the earlier result being filed under Notes whenever this run's `os:` line was not "none pending".
+    const d = os("  os update: earlier result: macOS 27.1 not applied: the host reads 27.2 (build 24Z1), expected 27.1", "  os: macOS 27.3 pending, its go-ahead (g-1) was already used for it: a new go-ahead is needed to try again; nothing drained");
+    expect(section(d, "Waiting on you")).toBe(
+      "- os update: macOS 27.1 not applied: the host reads 27.2 (build 24Z1), expected 27.1\n- os update: macOS 27.3 pending, its go-ahead (g-1) was already used for it: a new go-ahead is needed to try again; nothing drained",
+    );
+    expect(d).not.toContain("## Notes");
+  });
+  test.each([
+    ["services missing after the restart", "macOS 27.1 installed (27.1), services missing after the restart: a.b"],
+    ["restart did not happen", "macOS 27.1: restart did not happen (the host has not restarted since the install); the update is installed, the restart is owed: restart the host"],
+    ["restart owed", "macOS 27.1 installed, restart owed: restart the host (an authenticated restart may still be armed)"],
+    ["install did not apply", "macOS 27.1: install did not apply (the host has not restarted and still reads 27.0); an authenticated restart may still be armed"],
+  ])("an earlier result '%s' waits on you beside a new pending update", (_n, prior) => {
+    const d = os(`  os update: earlier result: ${prior}`, "  os: macOS 27.3 pending, host busy: not installed");
+    expect(section(d, "Waiting on you")).toContain(`- os update: ${prior}`);
+    expect(section(d, "Updated")).toBe("Nothing updated.");
+    expect(d).not.toContain("## Notes");
+  });
+  test("an earlier install that took is under Updated although a newer update is listed", () => {
+    const d = os("  os update: earlier result: macOS 27.1 installed (27.1, build 24Z1)", "  os: macOS 27.3 pending, host busy: not installed");
+    expect(section(d, "Updated")).toBe("- os update: macOS 27.1 installed (27.1, build 24Z1)");
+  });
+  test("the same result in both lines is said once", () => {
+    const line = "macOS 27.1 not applied: the host reads 27.2, expected 27.1";
+    const d = os(`  os update: earlier result: ${line}`, `  os: ${line}`);
+    expect(section(d, "Waiting on you")).toBe(`- os update: ${line}`);
+  });
+  test("an install that was not started because of a stop is not an update", () => {
+    // Fails on: the success pattern matching "not installed (...)" as " installed (".
+    const d = os("  os: macOS 27.3 not installed (a stop came before the install call)");
+    expect(section(d, "Updated")).toBe("Nothing updated.");
+    expect(section(d, "Waiting on you")).toBe("- os update: macOS 27.3 not installed (a stop came before the install call)");
+  });
+  test("the step's other log lines are still notes", () => {
+    const d = os("  os update: macOS 27.3 drained for reasons", "  os: none pending");
+    expect(section(d, "Notes")).toBe("- os update: macOS 27.3 drained for reasons");
+  });
+});

@@ -891,6 +891,11 @@ describe("osUpdateStep: the next run after a restart", () => {
     expect(r.res?.flagged).toBe(true);
     expect(r.io.files.size).toBe(0);
   });
+  test("what an earlier run left is a log line of its own, marked as an earlier result, for the digest", async () => {
+    // Fails on: the result being logged as a bare "os update: <result>" line, which the digest cannot tell from the step's other notes.
+    const r = await after({}, {}, { [RESULT]: JSON.stringify({ install: { rc: 0, tail: "Done" } }) });
+    expect(r.res?.log.join("\n")).toContain("os update: earlier result: " + r.res?.line);
+  });
   test("a version that cannot be read is not applied too", async () => {
     // Fails on: the empty-version case in afterRestart (osupdate.ts): an unreadable version read as installed.
     const r = await after({ "/usr/bin/sw_vers": { rc: 1 } });
