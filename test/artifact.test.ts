@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ArtifactCapError, readArtifact, normalizePaths, mergeArtifactPair } from "../src/artifact.ts";
-import { prepass, markLink, type FileMap } from "../src/prepass.ts";
+import { prepass, markLink, tarNoteEntries, type FileMap } from "../src/prepass.ts";
 import { withFolding } from "./oci-helpers.ts";
 
 const root = mkdtempSync(join(tmpdir(), "oupdate-artifact-"));
@@ -44,6 +44,28 @@ describe("readArtifact", () => {
     const m = await withFolding(() => readArtifact(out));
     expect([...m.keys()].sort()).toEqual(["package/._payload", "package/package.json"]);
     expect(new TextDecoder().decode(m.get("package/._payload"))).toBe("appledouble bytes");
+  });
+
+  // Only macOS bsdtar merges such a member into its data file when it extracts, so elsewhere there is nothing to hold.
+  test.skipIf(process.platform !== "darwin")("a ._ member that comes after its data file is listed, not read, and holds (OUP-862)", async () => {
+    const run = (cmd: string[]) => {
+      const r = Bun.spawnSync(cmd, { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+      if (r.exitCode !== 0) throw new Error(new TextDecoder().decode(r.stderr));
+      return r.stdout;
+    };
+    const src = join(root, "after-src");
+    mkdirSync(join(src, "package"), { recursive: true });
+    writeFileSync(join(src, "package/payload"), "data");
+    // A real AppleDouble file, made by bsdtar itself from an extended attribute: only a valid one is merged.
+    run(["xattr", "-w", "user.probe", "v", join(src, "package/payload")]);
+    const gen = join(root, "after-gen.tar");
+    run(["bsdtar", "--mac-metadata", "-cf", gen, "-C", src, "package/payload"]);
+    writeFileSync(join(src, "package/._payload"), run(["bsdtar", "-xOf", gen, "--options", "!mac-ext", "package/._payload"]));
+    const out = join(root, "after.tgz");
+    run(["bsdtar", "--no-mac-metadata", "-czf", out, "-C", src, "package/payload", "package/._payload"]);
+    const m = await readArtifact(out);
+    expect([...m.keys()]).toEqual(["package/payload"]);
+    expect(tarNoteEntries(m).map((n) => [n.note, n.collided])).toEqual([["not stored under its own name package/._payload", true]]);
   });
 
   test("reads a wheel (zip)", async () => {
