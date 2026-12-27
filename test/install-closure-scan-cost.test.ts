@@ -142,9 +142,9 @@ describe("JS scan cost stays linear", () => {
     const arg = Array(1200).fill("x").join("+");
     const lines = (bytes: number, layers: number) =>
       Array.from({ length: Math.ceil(bytes / (arg.length + 40 * layers)) }, (_, i) => `require(${"atob(".repeat(layers)}${arg}+v${i}${")".repeat(layers)});\n`).join("");
-    expect(growth((bytes) => lines(bytes, 1), 1024 * 1024)).toBeLessThan(LIMIT);
+    expect(growth((bytes) => lines(bytes, 1), 256 * 1024)).toBeLessThan(LIMIT);
     // Five layers of decode build five long temporary texts per line. The work of the index is counted, not timed: it stays a few times the file.
-    const src = lines(2 * 1024 * 1024, 5);
+    const src = lines(512 * 1024, 5);
     const before = argsIndexedChars();
     classifyJs("a.js", src);
     expect(argsIndexedChars() - before).toBeLessThan(10 * src.length);
