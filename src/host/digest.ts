@@ -356,7 +356,16 @@ const PARTS: Part[] = [
         else if (daemonOff) o.waiting.push(`tailscale: the keg is back on ${daemonOff[2]} and the daemon runs ${daemonOff[1]}: the root step has to restore the copy; the way out is in docs/tailscale-upgrades.md`);
         else if (backRead) o.waiting.push(`tailscale: the keg is back on ${backRead[1]}${backRead[2]}${oneKeepingCheckJob(backRead[3]!)}${/root restore needed$/.test(backRead[3]!) ? "; the root step has to restore the copy" : /check the job$/.test(backRead[3]!) ? "" : "; check the job and the daemon"}; the way out is in docs/tailscale-upgrades.md`);
         else if (gone) o.waiting.push("tailscale: a root-copy check is open but apply.tailscaleRootCopy is no longer set or its mark cannot be read; set it again or finish by hand (docs/tailscale-upgrades.md)");
-        else if (cannot) o.waiting.push(`tailscale: cannot read ${one(cannot[1]!)}, so this host and every later one hold it; fix the login or the connection (docs/tailscale-upgrades.md)`);
+        else if (cannot) {
+          // "host (why)" items, read from the whole text (one() would cut the list at 200 characters and drop a host past the cut). Only a host that timed out or was unreachable is quiet: it may be asleep or off,
+          // and is asked again at the next run. Any other reason, a missing one and a word a custom reader writes included, still asks: nothing says that no one has to act.
+          const hosts = [...cannot[1]!.matchAll(/(\S+) \(([^)]*)\)/g)].map((x) => ({ host: one(x[1]!), why: one(x[2]!) }));
+          const quiet = hosts.filter((h) => h.why === "timeout" || h.why === "unreachable");
+          const ask = hosts.filter((h) => !quiet.includes(h));
+          if (!hosts.length) o.waiting.push(`tailscale: cannot read ${one(cannot[1]!)}, so this host and every later one hold it; fix the login or the connection (docs/tailscale-upgrades.md)`);
+          if (ask.length) o.waiting.push(`tailscale: cannot read ${ask.map((h) => `${h.host} (${h.why})`).join(" and ")}, so this host and every later one hold it; fix the login or the connection (docs/tailscale-upgrades.md)`);
+          for (const h of quiet) o.notes.push(`tailscale: ${h.host} did not answer (${h.why}) and is asked again at the next run; this host and every later one hold it (docs/tailscale-upgrades.md)`);
+        }
         else if (held) o.waiting.push(`tailscale: held at this host's turn, every later host waits (${one(held[1]!)}); the way out is in docs/tailscale-upgrades.md`);
         else if (open) o.waiting.push(`tailscale: a check of ${open[1]} from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)`);
         // A not-now note carries the operator's own text, which may say "failed": it is a note, never a wait on you.

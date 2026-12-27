@@ -1116,11 +1116,51 @@ describe("the root-copy tailscale daemon part (OUP-701)", () => {
     expect(text).not.toContain("unrecognized");
     expect(section(text, "Waiting on you")).toBe("- tailscale: held at this host's turn, every later host waits (the root copy is on 1.80.2, the same release as the keg 1.80.2_1, a revision of the keg is not shown in the daemon's version, so whether the root step is due is not known); the way out is in docs/tailscale-upgrades.md\n- tailscale: a check of 1.80.2 from before the root copy is open and is kept as it is; decide it or clear it by hand before removing tailscaleRootCopy (docs/tailscale-upgrades.md)");
   });
-  test("an earlier host that cannot be read waits on you by name and reason, beside another note (OUP-767)", () => {
+  test("an earlier host that cannot be read waits on you by name and reason when it is a login or host key, beside another note (OUP-767)", () => {
     const hold = "tailscale: cannot read host-a (login-failed) and host-b (timeout) (later hosts wait, see docs/tailscale-upgrades.md)";
     const text = digest(`=== studio summary ===\n  brew: upgraded: other; release check: other waits: before says not now, ${hold}\n`);
-    expect(section(text, "Waiting on you")).toBe("- tailscale: cannot read host-a (login-failed) and host-b (timeout), so this host and every later one hold it; fix the login or the connection (docs/tailscale-upgrades.md)");
+    expect(section(text, "Waiting on you")).toBe("- tailscale: cannot read host-a (login-failed), so this host and every later one hold it; fix the login or the connection (docs/tailscale-upgrades.md)");
+    expect(section(text, "Notes")).toContain("- tailscale: host-b did not answer (timeout) and is asked again at the next run; this host and every later one hold it (docs/tailscale-upgrades.md)");
     expect(text).not.toContain("unrecognized");
+  });
+  test.each([
+    ["timeout", true],
+    ["unreachable", true],
+    ["login-failed", false],
+    ["host-key", false],
+  ] as [string, boolean][])("an earlier host that cannot be read for %p is %p a note, not an ask (OUP-838)", (why, asleep) => {
+    // Fails on: the cannot-read branch of digest.ts: every reason, a Mac that is asleep or off included, stood under Waiting on you with fix the login or the connection.
+    const hold = `tailscale: cannot read host-a (${why}) (later hosts wait, see docs/tailscale-upgrades.md)`;
+    const text = digest(`=== studio summary ===\n  brew: upgraded: other; release check: other waits: before says not now, ${hold}\n`);
+    expect(text).not.toContain("unrecognized");
+    if (asleep) {
+      expect(section(text, "Waiting on you")).toBe("Nothing waits on you.");
+      expect(section(text, "Notes")).toContain("- tailscale: host-a did not answer (" + why + ") and is asked again at the next run; this host and every later one hold it (docs/tailscale-upgrades.md)");
+    } else {
+      expect(section(text, "Waiting on you")).toBe(`- tailscale: cannot read host-a (${why}), so this host and every later one hold it; fix the login or the connection (docs/tailscale-upgrades.md)`);
+    }
+  });
+  const cannotText = (items: string) => digest(`=== studio summary ===\n  brew: upgraded: other; release check: other waits: before says not now, tailscale: cannot read ${items} (later hosts wait, see docs/tailscale-upgrades.md)\n`);
+  test("a login or host key that failed past 200 characters of hosts still asks, and every host that asks is named (OUP-838)", () => {
+    // Fails on: the digest parsing the host list after one() cut it at 200 characters: an asking host past the cut dropped out and nothing waited on you.
+    const quiet = Array.from({ length: 8 }, (_, i) => `host-${i + 1} (unreachable)`).join(" and ");
+    const text = cannotText(`${quiet} and host-9 (login-failed)`);
+    expect(section(text, "Waiting on you")).toBe("- tailscale: cannot read host-9 (login-failed), so this host and every later one hold it; fix the login or the connection (docs/tailscale-upgrades.md)");
+    expect(section(text, "Notes")).toContain("- tailscale: host-8 did not answer (unreachable)");
+    const long = cannotText(["alpha.example.test", "bravo.example.test", "charlie.example.test", "delta.example.test"].map((h, i) => `${h.repeat(2)} (${i === 3 ? "host-key" : "unreachable"})`).join(" and "));
+    expect(section(long, "Waiting on you")).toContain("delta.example.testdelta.example.test (host-key)");
+  });
+  test("a missing reason and a reason word no reader of ours writes still ask: only timeout and unreachable are quiet (OUP-838)", () => {
+    // Fails on: the quiet filter treating every reason but the two exact words as a note: a reader that could not start ssh, or a custom reader's own word, went quiet.
+    expect(section(cannotText("host-a (no answer)"), "Waiting on you")).toBe("- tailscale: cannot read host-a (no answer), so this host and every later one hold it; fix the login or the connection (docs/tailscale-upgrades.md)");
+    expect(section(cannotText("host-a (auth-denied)"), "Waiting on you")).toBe("- tailscale: cannot read host-a (auth-denied), so this host and every later one hold it; fix the login or the connection (docs/tailscale-upgrades.md)");
+    expect(section(cannotText("host-a (auth-denied)"), "Notes")).not.toContain("did not answer");
+  });
+  test("one host that did not answer and one that cannot be logged in to: the first is a note, the second still asks (OUP-838)", () => {
+    // Fails on: the same branch: both stood under Waiting on you.
+    const text = digest("=== studio summary ===\n  brew: upgraded: other; release check: other waits: before says not now, tailscale: cannot read host-a (timeout) and host-b (host-key) (later hosts wait, see docs/tailscale-upgrades.md)\n");
+    expect(section(text, "Waiting on you")).toBe("- tailscale: cannot read host-b (host-key), so this host and every later one hold it; fix the login or the connection (docs/tailscale-upgrades.md)");
+    expect(section(text, "Notes")).toContain("- tailscale: host-a did not answer (timeout) and is asked again at the next run; this host and every later one hold it (docs/tailscale-upgrades.md)");
   });
   test("a host WITHOUT the root-copy key whose turn is held waits on you, also when another package upgraded in the same run (OUP-711)", () => {
     // Fails on: no digest pattern for the hold of this host's turn: the one-fragment note was filed under Notes, and every later host waited with nothing under "Waiting on you".

@@ -103,7 +103,7 @@ export interface Turn {
   go: boolean;
   /** Why not (when !go), in the words of the log line. */
   why?: string;
-  /** Set when the turn is held because an earlier host could not be read: the run result names it, as it will not pass by waiting. */
+  /** Set when the turn is held because an earlier host could not be read: the run result names it: a host that timed out or was unreachable is a note (it is asked again at the next run), any other reason asks a person. */
   unreadable?: boolean;
 }
 
