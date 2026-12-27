@@ -143,27 +143,38 @@ export interface ComposeStepResult {
 
 class Skip extends Error {}
 
-const PLATFORM = /^[a-z0-9]+(\/[a-z0-9_]+(\/[a-z0-9]+)?)?$/i;
+// os[/arch[/variant]], each part starting with a letter or digit: amd64, linux/amd64, x86_64, x86-64, linux/arm64/v8.
+const PLATFORM = /^[a-z0-9][a-z0-9_.-]*(\/[a-z0-9][a-z0-9_.-]*(\/[a-z0-9][a-z0-9_.-]*)?)?$/i;
 
-// DOCKER_DEFAULT_PLATFORM from the project's .env, read as compose reads it: the last entry wins, a quoted value ends at its closing quote, an unquoted one at a
-// whitespace-led #; and a value in the process environment wins over the file (docker reads that one itself, so none is passed here). undefined when there is none or it is no platform.
-function projectPlatform(dir: string): string | undefined {
-  if (process.env.DOCKER_DEFAULT_PLATFORM !== undefined) return undefined;
+type PlatformChoice = { platform?: string } | { bad: true };
+
+// The service's own platform, as compose config gives it; none when it is absent or empty, and bad when it is present and no platform this step reads.
+function servicePlatform(v: unknown): PlatformChoice | undefined {
+  if (v === undefined || v === null || v === "") return undefined;
+  return typeof v === "string" && PLATFORM.test(v) ? { platform: v } : { bad: true };
+}
+
+// DOCKER_DEFAULT_PLATFORM from the project's .env, read as compose reads it: KEY=value or KEY: value, the last entry wins, a quoted value ends at its closing quote, an
+// unquoted one at a whitespace-led #; and a value in the process environment wins over the file (docker reads that one itself, so none is passed here). A value that is
+// there and no platform this step reads (an interpolation, say) is bad, so the service is held and never compared against the native image by mistake.
+function projectPlatform(dir: string): PlatformChoice {
+  if (process.env.DOCKER_DEFAULT_PLATFORM !== undefined) return {};
   let text: string;
   try {
     text = readFileSync(join(dir, ".env"), "utf8");
   } catch {
-    return undefined;
+    return {};
   }
   let raw: string | undefined;
   for (const line of text.split(/\r?\n/)) {
-    const m = /^\s*(?:export\s+)?DOCKER_DEFAULT_PLATFORM\s*=(.*)$/.exec(line);
+    const m = /^\s*(?:export\s+)?DOCKER_DEFAULT_PLATFORM\s*[=:](.*)$/.exec(line);
     if (m) raw = m[1]!.trim();
   }
-  if (raw === undefined) return undefined;
+  if (raw === undefined) return {};
   const q = /^(["'])(.*?)\1/.exec(raw);
   const v = q ? q[2]! : raw.replace(/(^|\s)#.*$/, "").trim();
-  return v && PLATFORM.test(v) ? v : undefined;
+  if (!v) return {};
+  return PLATFORM.test(v) ? { platform: v } : { bad: true };
 }
 
 export async function composeStep(
@@ -365,6 +376,16 @@ export async function composeStep(
       // The new image is read and pulled by its digest, never under the service's reference: a pull of the tag moves it for every compose project, profile and spelling of that
       // reference on the host, and a plain `docker compose up -d` would start it. `docker pull <repo>@<digest>` leaves every tag where it is. The digest comes from the registry
       // (`docker buildx imagetools inspect`, with the host's own docker credentials), nothing is pulled to find it.
+      // The platform compose would pull: the service's own, else the project's DOCKER_DEFAULT_PLATFORM (its .env; the process environment is read by docker itself).
+      // One that is there and not understood holds the service before anything is read or pulled: the native image is never compared in its place.
+      const own = servicePlatform(svc.platform);
+      const chosen = own ?? projectPlatform(c.composeDir);
+      if ("bad" in chosen) {
+        // The value is not printed: it is the project's own text, and a part is one line a digest splits at the next semicolon.
+        flags.push(`flag: HELD service ${name}, ${own ? "its platform" : "DOCKER_DEFAULT_PLATFORM in .env"} is not understood, nothing read or pulled`);
+        continue;
+      }
+      const platform = chosen.platform;
       const repo = ref.replace(/(?<=[^/]):[^/:@]+$/, "");
       const dig = await x(["docker", "buildx", "imagetools", "inspect", "--format", "{{.Manifest.Digest}}", ref]);
       const digest = dig.out.trim();
@@ -376,8 +397,6 @@ export async function composeStep(
         continue;
       }
       const byDigest = `${repo}@${digest}`;
-      // The platform compose would pull: the service's own, else the project's DOCKER_DEFAULT_PLATFORM (its .env; the process environment is read by docker itself).
-      const platform = typeof svc.platform === "string" && PLATFORM.test(svc.platform) ? svc.platform : projectPlatform(c.composeDir);
       const pull = await x(["docker", "pull", "--quiet", ...(platform ? ["--platform", platform] : []), byDigest], PULL_TIMEOUT_MS);
       if (pull.rc !== 0) {
         flags.push(`flag: HELD service ${name}, pull failed`);

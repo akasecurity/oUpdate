@@ -589,6 +589,58 @@ describe("composeStep", () => {
         rmSync(dir, { recursive: true, force: true });
       }
     });
+    test("the spellings of amd64 that compose accepts are passed as they are written", async () => {
+      // Fails on: the PLATFORM pattern in compose-local.ts: x86_64 and x86-64 were dropped and the native image was compared.
+      for (const p of ["x86_64", "x86-64", "linux/x86-64", "linux/x86_64", "linux/arm64/v8", "windows/amd64"]) {
+        const f = fake({ config: { web: { image: A, platform: p } } });
+        await step(f, { web: { policy: "auto" } });
+        expect(changes(f.calls)).toEqual([`docker pull --quiet --platform ${p} ${REPO_A}@${DIGEST}`]);
+      }
+    });
+    test("a platform that is present but not understood holds the service, with nothing read or pulled", async () => {
+      // Fails on: the check before the digest read in composeStep (compose-local.ts): an unparsed platform fell back to the native image without a word.
+      for (const p of ["linux/amd64 --all-tags", "-a/b", "${P:-linux/amd64}", "linux/", 5, ["linux/amd64"]]) {
+        const f = fake({ config: { web: { image: A, platform: p } } });
+        const { res } = await step(f, { web: { policy: "auto" } });
+        expect(res?.parts).toEqual(["flag: HELD service web, its platform is not understood, nothing read or pulled"]);
+        expect(JSON.stringify([res?.parts, res?.lines])).not.toContain("amd64");
+        expect(f.calls.filter((c) => /^docker (buildx imagetools|pull)/.test(c))).toEqual([]);
+      }
+      const none = fake({ config: { web: { image: A, platform: "" } } });
+      await step(none, { web: { policy: "auto" } });
+      expect(changes(none.calls)).toEqual([`docker pull --quiet ${REPO_A}@${DIGEST}`]);
+    });
+    test("the project's .env: the colon form is read, the last entry of either form wins, and a value not understood holds the service", async () => {
+      // Fails on: projectPlatform in compose-local.ts: the colon form was ignored, and a value with ${...} fell back to the native image.
+      const dir = mkdtempSync(join(tmpdir(), "oup-env-"));
+      const saved = process.env.DOCKER_DEFAULT_PLATFORM;
+      delete process.env.DOCKER_DEFAULT_PLATFORM;
+      const run = async (envText: string) => {
+        writeFileSync(join(dir, ".env"), envText);
+        const g = fake();
+        const res = await composeStep({ composeDir: dir, services: { web: { policy: "auto" } } }, g.x, reviewer("APPROVE").r, { dryRun: false, now: NOW, failedChecks: memStore() });
+        return { pulls: changes(g.calls), parts: res?.parts, reads: g.calls.filter((c) => c.startsWith("docker buildx imagetools")) };
+      };
+      const want = (p: string) => [`docker pull --quiet --platform ${p} ${REPO_A}@${DIGEST}`];
+      try {
+        expect((await run("DOCKER_DEFAULT_PLATFORM: linux/amd64\n")).pulls).toEqual(want("linux/amd64"));
+        expect((await run("export DOCKER_DEFAULT_PLATFORM: 'x86_64' # c\n")).pulls).toEqual(want("x86_64"));
+        expect((await run("DOCKER_DEFAULT_PLATFORM=linux/arm64\nDOCKER_DEFAULT_PLATFORM: linux/amd64\n")).pulls).toEqual(want("linux/amd64"));
+        expect((await run("DOCKER_DEFAULT_PLATFORM: linux/arm64\nDOCKER_DEFAULT_PLATFORM=linux/amd64\n")).pulls).toEqual(want("linux/amd64"));
+        for (const bad of ["${P:-linux/amd64}", "$P", "linux/amd64 extra", "linux/"]) {
+          const r = await run(`DOCKER_DEFAULT_PLATFORM=${bad}\n`);
+          expect(r.parts).toEqual(["flag: HELD service web, DOCKER_DEFAULT_PLATFORM in .env is not understood, nothing read or pulled"]);
+          expect([r.pulls, r.reads]).toEqual([[], []]);
+        }
+        expect((await run("DOCKER_DEFAULT_PLATFORM=\n")).pulls).toEqual([`docker pull --quiet ${REPO_A}@${DIGEST}`]);
+        process.env.DOCKER_DEFAULT_PLATFORM = "linux/s390x";
+        expect((await run("DOCKER_DEFAULT_PLATFORM=${P:-linux/amd64}\n")).pulls).toEqual([`docker pull --quiet ${REPO_A}@${DIGEST}`]);
+      } finally {
+        if (saved === undefined) delete process.env.DOCKER_DEFAULT_PLATFORM;
+        else process.env.DOCKER_DEFAULT_PLATFORM = saved;
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
     test("a host without buildx holds the service and the part says buildx is missing", async () => {
       // Fails on: the buildx check after a failed digest read in composeStep (compose-local.ts): the part named the registry, not the missing tool.
       const f = fake({ noBuildx: true });
