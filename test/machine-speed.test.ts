@@ -14,7 +14,7 @@ describe("growthOn with no confirm given", () => {
     const g = growthOn((n: number) => spin(n === 4 && larges++ < 2 ? 200 : n * 10), 1, 4, { rounds: 2 });
     expect(g).toBeLessThan(linearLimit(4));
   }, ROW_TIMEOUT_MS);
-  // Fails on: a re-measure that keeps anything but the least of real measurements (or a cap on the ratio): a quadratic read stays over in each of them.
+  // Fails on: a cap on the ratio, or a result lower than what was measured: every measurement of this quadratic read is over the limit.
   test("a quadratic read stays over linearLimit(4)", () => {
     const g = growthOn((n: number) => spin(n * n * 10), 1, 4, { rounds: 2 });
     expect(g).toBeGreaterThan(linearLimit(4));
