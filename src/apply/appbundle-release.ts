@@ -854,8 +854,19 @@ export class Release {
             break;
           }
           if (cur !== rec.to || k.backup !== "dir") return this.mismatch(rec, k);
-          if (rec.turnBack) {
-            // A stop gave the turn back at this step: before is asked again, ahead of any restart.
+          // before is asked again, ahead of the restart, when a stop gave the turn back at this step, and when this run only resumed the record: a run that was killed after the swap
+          // asked before in a process that is gone, and the gap since (a kill sets no turnBack) is as long as the host was down, so that answer says nothing now. A record that carries a
+          // count (attempts) or the mark (served) is not asked again here: its restart was counted or marked after before said go (a kill between that count or go and the restart itself is not asked again).
+          const resumedAsk = !rec.turnBack && resumed && !!this.rel.before && rec.attempts === 0 && !rec.served;
+          if (rec.turnBack || resumedAsk) {
+            // The run that was killed may have left the app started again on the new version (by the host, a login item): until before says go, the process may run it, so the record
+            // carries the debt first. A refusal or a not now then puts the old bundle back as a stop does, and the old version is restarted in that same run without its command; if that restart fails the debt stays and the next run restarts and proves it.
+            if (resumedAsk) {
+              // turnBack in the same write: a kill during before leaves a record that the next run reads as a turn still to be asked, not as a restart already asked.
+              rec = { ...rec, served: true, turnBack: true };
+              await this.save(rec);
+              this.rec = rec;
+            }
             if (this.rel.before) {
               const out = await runHookArgv({ exec: d.exec, log: d.log, notify: async () => {}, host: d.host, ...(d.logFile ? { logFile: d.logFile } : {}) }, `app bundle ${this.name}`, this.name, "before", this.rel.before, this.env(rec), this.rel.timeoutSec, { quiet: true });
               if (d.isStopping()) return { kind: "result", status: "unchecked", note: "" };
@@ -864,7 +875,7 @@ export class Release {
                 d.say(`before says not now${why ? `: ${why}` : ""}; the record is kept and the next run asks again`);
                 return { kind: "result", status: "unchecked", note: `${this.name} waits: before says not now${why ? `: ${why}` : ""}` };
               }
-              if (out === "failed") return this.hold(`turn-${at}`, `before refused the turn that a stop had given back, after was not called`);
+              if (out === "failed") return this.hold(`turn-${at}`, `before refused the turn to restart ${rec.to}, after was not called`);
             }
             rec = { ...rec, turnBack: false };
             await this.save(rec);

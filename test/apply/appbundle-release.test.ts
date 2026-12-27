@@ -1727,6 +1727,84 @@ describe("the turn given back is on the record before after runs, and a rename i
     const order = w.w.calls.map((c) => c.which);
     expect(order.slice(0, 2)).toEqual(["before", "restart"]);
   });
+  test("a record at step run after a kill, with no turn given back, asks before again, ahead of the restart (OUP-831)", async () => {
+    // Fails on: the `rec.turnBack` condition of step run (appbundle-release.ts) alone: a kill after the swap never sets turnBack, so the run that resumed it restarted the app on an answer of a process that was gone.
+    const mk = (beforeRc: number) =>
+      world({ beforeRc }, (n) => {
+        n.delete(STAGED);
+        n.set(BAK, { kind: "dir", ver: "1.0.0" });
+        n.set(APP, { kind: "dir", ver: "1.1.0" });
+        put(n, recOf({ step: "run", attempts: 0 }));
+      });
+    const go = mk(0);
+    await new Release(go.deps()).open();
+    expect(go.w.calls.map((c) => c.which).slice(0, 2)).toEqual(["before", "restart"]);
+    // Not now: the new version is not restarted; refused: held, after not called.
+    const wait = mk(75);
+    expect(await wait.cycle()).toMatchObject({ status: "unchecked" });
+    expect(wait.nodes.has(REC)).toBe(true);
+    expect(calls(wait, "restart").filter((c) => c.env.GATE_VERSION === "1.1.0")).toHaveLength(0);
+    const refuse = mk(1);
+    expect(await refuse.cycle()).toMatchObject({ status: "held" });
+    expect(calls(refuse, "after")).toHaveLength(0);
+  });
+  test("a kill after the swap, the app started again on the new version, and before saying not now or refusing: the old version is restarted in that run without its command", async () => {
+    // Fails on: step run asking before after a kill without marking the process as possibly running the new version: the old bundle then went back under the running 1.1.0 with no debt and no notice (the world's end check: "does not say that 1.1.0 may still run").
+    for (const beforeRc of [75, 1]) {
+      const w = world({ beforeRc }, (n) => {
+        n.delete(STAGED);
+        n.set(BAK, { kind: "dir", ver: "1.0.0" });
+        n.set(APP, { kind: "dir", ver: "1.1.0" });
+        put(n, recOf({ step: "run", attempts: 0 }));
+      });
+      w.w.serving = "1.1.0";
+      await w.cycle().catch(() => undefined);
+      expect(calls(w, "before")).toHaveLength(1);
+      expect(calls(w, "restart").map((c) => c.env.GATE_VERSION)).toContain("1.0.0");
+      expect(calls(w, "command")).toHaveLength(0);
+      expect(calls(w, "after").map((c) => c.env.GATE_RESULT)).not.toContain("pass");
+    }
+  });
+  test("the mark is on disk while before runs, and a kill during before makes the next run ask again before any restart", async () => {
+    // Fails on: the resumed ask marking served without turnBack: a kill during before left a record that the next run read as already asked, and it restarted 1.1.0 unasked.
+    const w = world({}, (n) => {
+      n.delete(STAGED);
+      n.set(BAK, { kind: "dir", ver: "1.0.0" });
+      n.set(APP, { kind: "dir", ver: "1.1.0" });
+      put(n, recOf({ step: "run", attempts: 0 }));
+    });
+    w.w.serving = "1.1.0";
+    w.w.cutOnCall = { which: "before", n: 1 };
+    await new Release(w.deps()).open().catch(() => undefined);
+    const rec = JSON.parse((w.nodes.get(REC) as { text: string }).text);
+    expect({ served: rec.served, turnBack: rec.turnBack, attempts: rec.attempts, step: rec.step }).toEqual({ served: true, turnBack: true, attempts: 0, step: "run" });
+    expect(calls(w, "restart")).toHaveLength(0);
+    w.w.cutOnCall = undefined;
+    await w.cycle().catch(() => undefined);
+    const order = w.w.calls.map((c) => c.which);
+    expect(order.filter((x) => x === "before").length).toBe(2);
+    expect(order.indexOf("restart")).toBeGreaterThan(order.lastIndexOf("before"));
+  });
+  test("a record whose restart was counted or marked is not asked before again on a resume", async () => {
+    // Fails on: the `attempts === 0` and `!served` parts of the condition at step run (appbundle-release.ts): a record that counted an attempt, or carries the mark, was asked before that restart.
+    for (const over of [{ attempts: 1 }, { served: true }]) {
+      const w = world({}, (n) => {
+        n.delete(STAGED);
+        n.set(BAK, { kind: "dir", ver: "1.0.0" });
+        n.set(APP, { kind: "dir", ver: "1.1.0" });
+        put(n, recOf({ step: "run", attempts: 0, ...over }));
+      });
+      w.w.serving = "1.1.0";
+      await new Release(w.deps()).open();
+      expect(calls(w, "before")).toHaveLength(0);
+    }
+  });
+  test("a release that runs from its start in one process asks before once", async () => {
+    // Fails on: step run asking again in the process that asked at its own start: the condition must be the resume, not the step.
+    const w = world({});
+    await w.cycle();
+    expect(calls(w, "before")).toHaveLength(1);
+  });
   test("the second rename ended by a signal after it was made is not read as failed", async () => {
     const w = world({ mvLate: (f, t) => f === STAGED && t === APP });
     const r = await w.cycle();
@@ -2605,7 +2683,7 @@ describe("notices say what is so, and a new release is told on its own", () => {
     });
     await w.cycle();
     const text = w.w.notices.join("\n");
-    expect(text).toContain("before refused the turn that a stop had given back");
+    expect(text).toContain("before refused the turn");
     expect(text).not.toContain("is in place and not proven");
     const w75 = world({ beforeRc: 75 }, (n) => {
       n.set(APP, { kind: "dir", ver: "1.1.0" });
