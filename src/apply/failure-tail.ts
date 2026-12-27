@@ -30,7 +30,7 @@ function cleanFrame(f: string): string {
  * header to the end of the line, `--token <value>` flags, JSON or key=value secrets (quoted values may hold an escaped quote)
  * and token-looking values.
  */
-export function failureTail(text: string): string[] {
+export function failureTail(text: string, width = TAIL_WIDTH): string[] {
   return text
     .split("\n")
     .map((l) => {
@@ -52,7 +52,7 @@ export function failureTail(text: string): string[] {
         .replace(new RegExp(`\\b(${NAME_LEAD}${SECRET_NAME}["']?\\s*[:=]\\s*)(?:${QUOTED}|\\S+)`, "gi"), "$1…")
         .replace(new RegExp(`\\b(${NAME_LEAD}signature=)[^&\\s]+`, "gi"), "$1…")
         .replace(/\b(?:gh[pousr]_|github_pat_|sk-|xox[abprs]-|glpat-|AKIA|ASIA)[A-Za-z0-9_-]{8,}/g, "…");
-      return [...masked].slice(0, TAIL_WIDTH).join("");
+      return [...masked].slice(0, width).join("");
     })
     .filter(Boolean)
     .slice(-TAIL_LINES);
