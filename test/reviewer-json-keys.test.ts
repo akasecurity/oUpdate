@@ -18,9 +18,11 @@ describe("hasDuplicateKey", () => {
     growthOn((s: string) => expect(hasDuplicateKey(s)).toBe(false), mk(small), mk(large), { rounds: 7, confirm: linearLimit(4) });
   // Fails on: the one pass of hasDuplicateKey over the text, a rescan per key or per level (quadratic: 16x the CPU time for 4x the text).
   test("linear on a large answer", () => {
+    // Long keys, few of them: the text to scan grows with the key length, while 200,000 short keys made the Set outgrow the cache and read a linear scan as 4.5x to 7.6x.
+    // The one long string value is 2 and 8 million characters: the long keys add linear work, and with a shorter value that work hides a scan quadratic in a value's length.
     const mk = (n: number) =>
-      JSON.stringify({ choices: [{ message: { content: "x".repeat(20 * n) } }], keys: Object.fromEntries(Array.from({ length: n }, (_, i) => [`k${i}`, i])) });
-    const g = growthOfScan(mk, 50_000, 200_000);
+      JSON.stringify({ choices: [{ message: { content: "x".repeat(400 * n) } }], keys:Object.fromEntries(Array.from({ length: n }, (_, i) => [`k${i}`.padEnd(1000, "k"), i])) });
+    const g = growthOfScan(mk, 5_000, 20_000);
     expect(g, `${g.toFixed(1)}x the CPU time for 4x the text`).toBeLessThan(linearLimit(4));
   }, HANG_GUARD_MS);
   // A scan that went quadratic (a rescan per key or per level) would take about 64x the CPU time on 8x the input; linear takes about 8x.

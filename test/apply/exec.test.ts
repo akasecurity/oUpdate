@@ -427,7 +427,9 @@ describe("fifo: a command's stdout is a real FIFO (OUP-648)", () => {
     mkdirSync(own);
     const shells = ["/bin/sh", ...(existsSync("/bin/dash") ? ["/bin/dash"] : [])];
     for (const shell of shells) {
+      let killed = 0;
       for (let i = 0; i < 40; i++) {
+        const before = new Set(readdirSync(own));
         const argv = fifoArgv([s]);
         argv[0] = shell;
         const p = Bun.spawn(argv, { env: { ...process.env, TMPDIR: own }, stdout: "pipe", stderr: "pipe", detached: true } as never);
@@ -452,9 +454,17 @@ describe("fifo: a command's stdout is a real FIFO (OUP-648)", () => {
         } catch {
           // already gone
         }
+        await p.exited;
+        // Now and then the wrapper loses the TERM (exec.ts, OUP-721; 1 of 3000 /bin/sh starts on a loaded Mac): only the SIGKILL ends it, no trap runs, and
+        // its directory is the caller's to remove (the next row). Such a start is counted and cleared here; every other start must leave nothing.
+        if (p.signalCode === "SIGKILL") {
+          killed++;
+          for (const n of readdirSync(own)) if (!before.has(n)) rmSync(join(own, n), { recursive: true, force: true });
+        }
       }
       await Bun.sleep(50);
       expect(readdirSync(own), shell).toEqual([]);
+      expect(killed, shell).toBeLessThanOrEqual(1); // a wrapper that loses the TERM often is a fault
     }
   }, ROW_TIMEOUT_MS);
   test("a wrapper that is killed outright (SIGKILL: no trap runs) leaves no temp directory: the caller removes it, on a timeout and on a normal end", async () => {

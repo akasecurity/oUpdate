@@ -409,6 +409,38 @@ describe("oupdate models install", () => {
     }, 5_000);
   }
 
+  for (const [what, stuck] of [["the commit request", `${HUB}/api/models/${REPO}`], ["a later page of the file list", `${HUB}/api/models/${REPO}/tree/${SHA}?recursive=true&cursor=2`]] as const) {
+    test(`${what} that is never answered is given up after the idle time, and nothing is written`, async () => {
+      const root = models();
+      const h = hub();
+      const mute: InstallDeps["fetch"] = async (u, i) => {
+        if (u !== stuck) return h.fetch(u, i);
+        return new Promise<Response>((_, no) => i!.signal!.addEventListener("abort", () => no(i!.signal!.reason), { once: true }));
+      };
+      const { d, out } = deps(h, { idleMs: 200, fetch: mute });
+      // Fails on: the signal json() hands to request (model-install.ts): without its time limit the run waits for as long as the hub holds the connection.
+      expect(await installModel({ repo: REPO, dir: root }, d)).toBe(1);
+      expect(out.at(-1)).toMatch(/^not installed: .*timed out/);
+      expect(readdirSync(root)).toEqual([]);
+    }, 5_000);
+  }
+
+  test("a commit request answered with no body is given up after the idle time, and nothing is written", async () => {
+    const root = models();
+    const h = hub();
+    // The body ends with the request's own error when aborted, as fetch does.
+    const stall: InstallDeps["fetch"] = async (u, i) => {
+      if (u !== `${HUB}/api/models/${REPO}`) return h.fetch(u, i);
+      const signal = i!.signal!;
+      return new Response(new ReadableStream({ start: (c) => signal.addEventListener("abort", () => c.error(signal.reason), { once: true }) }));
+    };
+    const { d, out } = deps(h, { idleMs: 200, fetch: stall });
+    // Fails on: the signal json() hands to request (model-install.ts): a limit that stops at the headers leaves the run waiting for the body.
+    expect(await installModel({ repo: REPO, dir: root }, d)).toBe(1);
+    expect(out.at(-1)).toMatch(/^not installed: .*timed out/);
+    expect(readdirSync(root)).toEqual([]);
+  }, 5_000);
+
   test("a download whose pieces keep coming is not given up, however long it takes in all", async () => {
     const root = models();
     const h = hub();

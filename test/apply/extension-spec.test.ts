@@ -301,6 +301,23 @@ describe("apply", () => {
     expect(w.calls).not.toContain(`rm -f -- ${ROOT}/npm/package-lock.json`);
     expect(JSON.parse(w.files.get(SETTINGS)!).theme).toBe("mine");
   });
+  test("an existing lockfile whose own write fails is not written back, so nothing is said to need a hand", async () => {
+    // Fails on: putBackPrepared writing back a kept file the preparation did not write (lane.ts): the failing lockfile was written again and named for the user to restore.
+    const w = world({});
+    w.files.set(`${ROOT}/npm/package-lock.json`, "the lockfile before");
+    const oldManifest = w.files.get(`${ROOT}/npm/package.json`);
+    const write = w.env.writeText;
+    w.env.writeText = async (p, text) => {
+      if (p === `${ROOT}/npm/package-lock.json`) throw new Error("EIO");
+      return write(p, text);
+    };
+    const r = await w.go();
+    expect(r.rows[0]).toContain("could not write the reviewed package-lock.json");
+    expect(r.rows[0]).toContain("the files prepared for the update are put back");
+    expect(r.rows[0]).not.toMatch(/written back|by hand/);
+    expect(w.files.get(`${ROOT}/npm/package.json`)).toBe(oldManifest);
+    expect(w.files.get(`${ROOT}/npm/package-lock.json`)).toBe("the lockfile before");
+  });
   test("a lockfile that cannot be carried over is a FAILED part and pi is never run", async () => {
     // Fails on: the prepareUpdate failure branch in the lane: pi run without the reviewed lockfile.
     const w = world({});
