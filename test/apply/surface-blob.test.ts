@@ -228,14 +228,15 @@ describe("blobBytes on a --filter=blob:none clone", () => {
     const got = await blobBytes(src, "v2", "logo.png");
     expect([...got!.subarray(0, 8)]).toEqual([...PNGHEAD]);
   });
-  test("gatherSurface on the clone: a modified PNG with NUL bytes is a binary finding, image signature or not", async () => {
+  test("gatherSurface on the clone: a modified PNG is read whole for its readable text, its blobs fetched", async () => {
     const src = partial();
     const git = async (dir: string, args: string[]) => {
       const r = Bun.spawnSync(["git", "-C", dir, ...args]);
       return { rc: r.exitCode ?? 1, out: r.stdout.toString() };
     };
     const ok = await gatherSurface(git, src, "v1", "v2");
-    expect(ok.ok && ok.surface.findings).toEqual(["logo.png: binary file added or changed"]);
+    expect(ok.ok && ok.surface.findings).toEqual([]);
+    expect(ok.ok && ok.surface.files.find((f) => f.path === "logo.png")?.diff).toContain("Binary file, 308 bytes sha256 ");
   });
   test("a fetch that stalls costs the deadline, and the fetch process is gone after", async () => {
     const src = partial();

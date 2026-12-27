@@ -5,6 +5,7 @@
 // so decoded newlines in a HIST entry cannot forge a heading, a method step, a verdict or the end of the fence. The
 // known-normal baseline is the host's own: DEFAULT_BASELINE, or the one a target plugin gives (registry.ts).
 
+import { binaryRule } from "../../binary-text.ts";
 import { untrusted } from "../../review.ts";
 
 export { untrusted };
@@ -22,7 +23,7 @@ export const DEFAULT_BASELINE = `- Package manager installs and upgrades in buil
  * The previous updater's script interpolates $(…) results, which drop trailing newlines; that is kept. Its printf %b (backslash escapes in
  * image text expanded) is not ported, so the model sees the history text as the registry has it.
  */
-export function composePrompt(date: string, refs: string[], layerDiffs: string, baseline: string = DEFAULT_BASELINE): string {
+export function composePrompt(date: string, refs: string[], layerDiffs: string, baseline: string = DEFAULT_BASELINE, whole?: string): string {
   const images = refs.join("\n");
   const diffs = layerDiffs.replace(/\n+$/, "");
   return `Review Docker image updates for supply chain risk.
@@ -35,7 +36,7 @@ ${DATA_NOTE}
 Updated images:
 ${untrusted("updated images", images)}
 
-Layer changes (docker history diff, new layers only):
+${binaryRule(whole ?? diffs)}Layer changes (docker history diff, new layers only):
 ${untrusted("layer changes", diffs)}
 
 KNOWN-NORMAL BASELINE for this host. These are how these images are always built.

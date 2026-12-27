@@ -7,7 +7,7 @@ import { parseImageRef, type ImageLayers, type ImageRef, type OciImageSource } f
 import type { ImageEvidence } from "../src/targets/broker/answer.ts";
 import { reviewDiff } from "../src/targets/compose/evidence.ts";
 import { fakeReviewer } from "./targets/fake-broker.ts";
-import { fakeLayers } from "./oci-helpers.ts";
+import { fakeLayers, specLayers, withTmp } from "./oci-helpers.ts";
 
 const OLD = parseImageRef("registry.example/team/app-a:5.14.0");
 const NEW = parseImageRef("registry.example/team/app-a:5.15.0");
@@ -210,5 +210,20 @@ describe("checkImage with layers", () => {
     const lines = renderImage(res).split("\n");
     expect(lines[3]).toBe("  reviewer  first APPROVE · second not asked");
     expect(lines[4]).toMatch(/^  layers    layers: 3 read/);
+  });
+});
+
+describe("a long line inside a changed file", () => {
+  test("every file part carries the added-code instruction, not only the first slice", async () => {
+    // Fails on: binaryRule decided per part in composePrompt (targets/compose/prompt.ts).
+    const gif = (word: string) => `GIF89a=1\n${word.repeat(300)}\n\u0000`;
+    await withTmp(async (dir) => {
+      const src = source(specLayers(dir, "o", [{ "usr/share/app/logo.gif": gif("one ") }]), specLayers(dir, "n", [{ "usr/share/app/logo.gif": gif("one ") }, { "usr/share/app/logo.gif": gif("two ") }]));
+      const r = fakeReviewer("first-m", APPROVE);
+      await checkImage({ old: OLD, new: NEW, platform: "linux/amd64", now: NOW, layers: true, layerBudget: { chunkChars: 400, maxParts: 100 } }, { source: src, reviewers: { first: r.reviewer } });
+      const parts = r.prompts.slice(1);
+      expect(parts.length).toBeGreaterThan(2);
+      expect(parts.filter((p) => !p.includes("judge each `+` line"))).toEqual([]);
+    });
   });
 });

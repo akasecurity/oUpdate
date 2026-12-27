@@ -106,6 +106,7 @@
     "test/review-skipped-layer.test.ts",
     "test/review-staged.test.ts",
     "test/review.test.ts",
+    "test/binary-text.test.ts",
     "test/reviewer-health.test.ts",
     "test/reviewer-json-keys.test.ts",
     "test/scorecard.test.ts",

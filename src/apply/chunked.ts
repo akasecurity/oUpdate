@@ -12,6 +12,7 @@
 // does not fit beside its own continuation header, fails closed: it cannot be split without
 // cutting code.
 
+import { binaryRule } from "../binary-text.ts";
 import type { Reviewer } from "../review.ts";
 import { ground } from "./ground.ts";
 import { reviewChunk, type VerdictWords } from "./verdict.ts";
@@ -211,7 +212,7 @@ export async function chunkedReview(r: Reviewer, a: ChunkedReviewInput): Promise
     const left = deadline === undefined ? undefined : () => deadline - performance.now();
     for (const [k, c] of split.chunks.entries()) {
       const i = k + 1;
-      const prompt = `${a.head}\nChunk ${i} of ${n}\n\n${a.diffLabel ?? "GitHub compare API source diff:"}\n${c.text}\n\n${a.tail}`;
+      const prompt = `${a.head}\n${binaryRule(a.diff)}Chunk ${i} of ${n}\n\n${a.diffLabel ?? "GitHub compare API source diff:"}\n${c.text}\n\n${a.tail}`;
       const box = `${a.title}: ${a.label}${n > 1 ? ` [chunk ${i}/${n}]` : ""}`;
       const v = await reviewChunk(r, prompt, { ground: (t) => ground(t, c.text), box, chunk: i, left, words: a.words });
       calls += v.calls;

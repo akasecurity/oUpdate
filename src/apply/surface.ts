@@ -5,6 +5,7 @@
 // not read. Deterministic findings on the surface FLAG before any reviewer call.
 
 import { benignBinary } from "../benign-binary.ts";
+import { binaryText, scanLines } from "../binary-text.ts";
 import type { Exec } from "./exec.ts";
 import { logText } from "./log-text.ts";
 
@@ -113,6 +114,8 @@ export type SurfaceResult = { ok: true; surface: Surface } | { ok: false; why: s
 // past git's own death) costs the deadline and leaves no process.
 const BLOB_HEAD_BYTES = 64;
 export const BLOB_READ_MS = 30_000;
+/** The largest binary read whole for its readable text; a larger one holds. */
+const BINARY_TEXT_MAX_BYTES = 8 * 1024 * 1024;
 type Kill = (pid: number, sig: NodeJS.Signals) => void;
 type GitProc = Bun.Subprocess<"ignore", "pipe", "ignore">;
 
@@ -205,10 +208,11 @@ export async function blobSha256(dir: string, rev: string, path: string, o: { gi
   }
   return out;
 }
-export async function blobBytes(dir: string, rev: string, path: string, o: { git?: string; ms?: number; kill?: Kill } = {}): Promise<Uint8Array | undefined> {
+export async function blobBytes(dir: string, rev: string, path: string, o: { git?: string; ms?: number; kill?: Kill; max?: number } = {}): Promise<Uint8Array | undefined> {
   const p = spawnBlob(dir, rev, path, o.git);
   if (!p) return undefined;
-  const head = new Uint8Array(BLOB_HEAD_BYTES);
+  const max = o.max ?? BLOB_HEAD_BYTES;
+  let head = new Uint8Array(BLOB_HEAD_BYTES);
   let got = 0;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -219,18 +223,23 @@ export async function blobBytes(dir: string, rev: string, path: string, o: { git
       timer = setTimeout(() => res("late"), o.ms ?? BLOB_READ_MS);
     });
     out = await (async () => {
-      while (got < BLOB_HEAD_BYTES) {
+      while (got < max) {
         const r = await Promise.race([reader!.read(), late]);
         if (r === "late") return undefined;
         if (r.done) break;
-        const take = Math.min(r.value.length, BLOB_HEAD_BYTES - got);
+        const take = Math.min(r.value.length, max - got);
+        if (got + take > head.length) {
+          const more = new Uint8Array(Math.min(max, Math.max(head.length * 2, got + take)));
+          more.set(head.subarray(0, got));
+          head = more;
+        }
         head.set(r.value.subarray(0, take), got);
         got += take;
       }
       // A blob shorter than the head ends by itself: only a clean exit counts. One cut at the head size is stopped below, on purpose: the exit
       // status of a git we stop is not read (a git that prints 64 bytes and then fails passes once the magic is in; real git does that only
       // on a corrupt local object).
-      if (got < BLOB_HEAD_BYTES) {
+      if (got < max) {
         const code = await Promise.race([p.exited, late]);
         if (code !== 0) return undefined;
       }
@@ -291,20 +300,30 @@ export async function gatherSurface(git: Git, dir: string, oldRev: string, head:
   const found: { path: string; rev: string; text: string; why: string }[] = [];
   const read: string[] = [];
   let otherCount = 0;
+  const files: { path: string; diff: string }[] = [];
+  const scanned: { path: string; diff: string }[] = [];
   for (const [path, m] of modes) {
     const execNew = m.to === "100755" && m.from !== "100755";
     const link = m.to === "120000" && m.from !== "120000";
     if (binary.has(path)) {
-      // A deleted image or font is judged by its old bytes: it cannot run. An added or changed binary always holds.
+      // A deleted image or font is judged by its old bytes: it cannot run. An added or changed one passes the scan only when
+      // its readable text is shown to the reviewer and scanned like any added line.
+      const whole = (rev: string) => blobBytes(dir, rev, path, { max: BINARY_TEXT_MAX_BYTES + 1 });
       const deleted = m.status.startsWith("D");
       const rev = deleted ? oldRev : head;
-      if (!deleted || !benignBinary(path, await blobBytes(dir, rev, path))) found.push({ path, rev, text: logText(`${path}: binary file added or changed`), why: "binary file added or changed" });
+      const now = deleted ? undefined : await whole(head);
+      // Equal bytes mean a changed mode alone: a file newly made executable stays a finding.
+      const was = now && !m.status.startsWith("A") ? await whole(oldRev) : undefined;
+      const same = !!now && !!was && Buffer.from(was).equals(Buffer.from(now));
+      const inside = now && !same && now.length <= BINARY_TEXT_MAX_BYTES ? binaryText(path, now) : undefined;
+      if (now && inside !== undefined) {
+        files.push({ path, diff: `Binary file, ${now.length} bytes sha256 ${new Bun.CryptoHasher("sha256").update(now).digest("hex")}\n${inside}` });
+        scanned.push({ path, diff: scanLines(inside) });
+      } else if (!deleted || !benignBinary(path, await blobBytes(dir, rev, path))) found.push({ path, rev, text: logText(`${path}: binary file added or changed`), why: "binary file added or changed" });
     }
     if (isSurfaceFile(path) || execNew || link) read.push(path);
     else otherCount++;
   }
-  const files: { path: string; diff: string }[] = [];
-  const scanned: { path: string; diff: string }[] = [];
   for (const path of read.sort()) {
     const d = await git(dir, [...base, "-U0", range, "--", path]);
     if (gitFailed(d)) return { ok: false, why: `git could not read the diff of ${logText(path)}${gitTooOld(d.rc)}` };
@@ -312,7 +331,7 @@ export async function gatherSurface(git: Git, dir: string, oldRev: string, head:
     if (d.out === "") return { ok: false, why: `git printed no diff for ${logText(path)}` };
     // The reviewers get the text from its first hunk, mode line or binary note on; the scan gets it without any header.
     const lines = d.out.split("\n");
-    const at = lines.findIndex((l) => /^(@@|Binary files|new file|deleted file)/.test(l));
+    const at = lines.findIndex((l) => /^(old mode|@@|Binary files|new file|deleted file)/.test(l));
     files.push({ path, diff: at > 0 ? lines.slice(at).join("\n") : d.out });
     scanned.push({ path, diff: withoutHeaders(d.out) });
   }

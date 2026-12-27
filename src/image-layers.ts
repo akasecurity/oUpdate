@@ -5,6 +5,7 @@
 // new CA certificates, other changes) and cut into the same prompt-sized parts and scope tiers as a package review.
 
 import type { ImageDetail, ImageLayers } from "./adapters/oci/registry.ts";
+import { binaryText, scanLines } from "./binary-text.ts";
 import { scanSurface } from "./apply/surface.ts";
 import { diffSeq, renderLineDiff } from "./linediff.ts";
 import { ImageTree, LayerError, LIMITS, MergedIndex, type FsNode, type LayerStore } from "./oci-fs.ts";
@@ -663,6 +664,8 @@ export async function reviewLayers(a: { old: ImageLayers; new: ImageLayers; newE
   const ranks = new Map<string, number>();
   const texts: { path: string; before?: string; after: string }[] = [];
   const binaries: string[] = [];
+  /** The text inside an image, font or PDF with a NUL on either side: the pre-gate reads it too. */
+  const insides: { path: string; diff: string }[] = [];
   for (const s of shown) {
     const bytes = async (t: ImageTree, n: FsNode | undefined) => (!n ? undefined : n.type === "symlink" ? linkText(n) : n.type === "file" ? await t.read(n) : undefined);
     const nb = await bytes(newT, s.n);
@@ -679,22 +682,29 @@ export async function reviewLayers(a: { old: ImageLayers; new: ImageLayers; newE
     if (exec && !s.own && !s.entry && (isElf(nb) || isBinary(nb))) hits.push(`unpackaged binary ${kind}: ${s.path} (sha256 ${sha(nb)})`);
     // As in a package review: a binary reaches the reviewers only as a hash, so their APPROVE does not cover it. Any
     // added or changed binary holds, executable or not, packaged or not (the image vouches for its own packages), a start
-    // target included; an image or font signature exempts nothing.
-    // An upgraded package's file with a NUL on either side holds too, also where the text of it is shown.
+    // target included; an image or font passes only when its readable text is shown (binaryText), never a start target.
+    // An upgraded package's file with a NUL on either side holds too, also where the text of it is shown; an image, font or
+    // PDF whose readable text is shown is the exception, since such a file nearly always has a NUL.
     const ownedNul = !!s.own && pk.changed.has(s.own) && (nb.includes(0) || !!ob?.includes(0));
-    if (s.n.type === "file" && (ownedNul || hashedBinary(s.path, ob, nb))) binaries.push(s.path);
+    // Equal bytes under a changed mode are no exception: a file newly made executable holds.
+    const inside = !s.entry && !(ob && Buffer.from(ob).equals(Buffer.from(nb))) ? binaryText(s.path, nb) : undefined;
+    if (s.n.type === "file" && inside === undefined && (ownedNul || hashedBinary(s.path, ob, nb))) binaries.push(s.path);
     newF.set(s.path, nb);
     if (ob) oldF.set(s.path, ob);
     ranks.set(s.path, s.rank);
     if (!isBinary(nb) && !(ob && isBinary(ob))) texts.push({ path: s.path, before: ob && dec.decode(ob), after: dec.decode(nb) });
+    // The shown text too, for a NUL on either side: `texts` leaves such a file out, or reads its NULs as they are.
+    if (inside !== undefined && (nb.includes(0) || (ob && isBinary(ob)))) insides.push({ path: s.path, diff: scanLines(inside) });
   }
   if (binaries.length) hits.push(`not model-reviewable: binary file(s) ${binaries.join(", ")}; needs a human`);
-  for (const t of texts) {
-    const diff = renderLineDiff(t.before, t.after);
-    hits.push(...scanSurface([{ path: t.path, diff }]));
+  // One scan per path, so a file in both lists is one finding.
+  const scans = new Map(texts.map((t) => [t.path, renderLineDiff(t.before, t.after)]));
+  for (const { path, diff } of insides) scans.set(path, `${scans.get(path) ?? ""}\n${diff}`);
+  for (const [path, diff] of scans) {
+    hits.push(...scanSurface([{ path, diff }]));
     const added = diff.split("\n").filter((l) => l.startsWith("+"));
     const soft = SOFT_PATTERNS.find((p) => added.some((l) => p.re.test(l)));
-    if (soft) hits.push(`${t.path}: ${soft.kind}`);
+    if (soft) hits.push(`${path}: ${soft.kind}`);
   }
 
   if (pk.lines.length) extra.push(`PACKAGE CHANGES (${newPk?.kind ?? oldPk?.kind}):`, ...pk.lines);

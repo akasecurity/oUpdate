@@ -219,6 +219,18 @@ function blockOf(name: string, total: number): string {
 }
 const chunkBytes = (t: string) => Buffer.byteLength(t) + 1;
 
+describe("the added-code instruction for text inside a file", () => {
+  test("every chunk carries it, one that holds no line of that text included", async () => {
+    // Fails on: binaryRule decided per chunk in chunkedReview (chunked.ts).
+    const { r, prompts } = scripted([], "APPROVE\nno attack indicators found");
+    const diff = `=== logo.gif (status: modified) ===\nreadable text inside it\n+@0 echo made-up\n=== run.sh (status: modified) ===\n${"+echo plain\n".repeat(150)}`;
+    await review(r, diff, { ...MECH, lines: 100 });
+    expect(prompts.length).toBeGreaterThan(1);
+    expect(prompts.at(-1)).not.toContain("+@0 echo made-up");
+    expect(prompts.filter((p) => !p.includes("judge each `+` line"))).toEqual([]);
+  });
+});
+
 describe("splitDiff caps are exact", () => {
   test("whole blocks that fill the line cap exactly pack into one chunk; one line more opens a second", () => {
     expect((splitDiff([genFile("a", 2000), genFile("b", 2000)].join("\n"), 4000, 200000) as { chunks: unknown[] }).chunks).toHaveLength(1);
