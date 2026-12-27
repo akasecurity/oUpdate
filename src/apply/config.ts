@@ -186,8 +186,8 @@ export interface ApplyConfig {
   labelRestart?: LabelRestart;
   /**
    * The containers lane of the summary (containers.ts): a compose project whose images older than staleImageDays are named STALE. Report-only.
-   * `services` gives a service a policy (compose-local.ts): auto (pulled, reviewed, started), pinned (never moves), report (the default).
-   * An auto service may have a `check` run after its update, and `rollback` (on by default with a check) to the image it ran before when the check fails.
+   * `services` gives a service a policy (compose-local.ts): auto (pulled and reviewed, then held for a person: never started), pinned (never moves), report (the default).
+   * `check` applies only to a failed check an earlier version of the step kept: it is checked again until it passes. `rollback` is accepted and does nothing.
    * An unknown key is an error. Absent: no lane.
    */
   containers?: ContainersConfig;

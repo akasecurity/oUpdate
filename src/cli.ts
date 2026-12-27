@@ -39,7 +39,8 @@ import { fetchVerified, realNpmSource } from "./targets/pins/npm.ts";
 import { realDockerSource } from "./targets/pins/docker.ts";
 import { realGithubSource } from "./targets/pins/github.ts";
 import { realSnapshotSource } from "./targets/pins/oci.ts";
-import { dockerHubSource, parseImageRef, registrySource, type ImageRef } from "./adapters/oci/registry.ts";
+import { dockerHubSource, parseImageRef, registrySource, type ImageRef, type OciImageSource } from "./adapters/oci/registry.ts";
+import type { ReviewerPair } from "./review-pair.ts";
 import { listWaivers, stateDirOutsideRepo, type Waiver } from "./waiver.ts";
 import { parseWaiveArgs, waiveMain } from "./waive-cli.ts";
 import { checkImage, renderImage } from "./image.ts";
@@ -507,7 +508,7 @@ export interface ImageArgs {
   json?: string;
 }
 
-const IMAGE_USAGE = "usage: oupdate image <old-ref> <new-ref> [--platform linux/amd64] [--no-layers] [--reviewer JSON] [--second-reviewer JSON] [--now ISO] [--json FILE]";
+const IMAGE_USAGE = "usage: oupdate image <old-ref> <new-ref> [--platform linux/amd64] [--no-layers] [--reviewer JSON] [--second-reviewer JSON] [--now ISO] [--json FILE]\n  shows what changed and never answers LAND: a person decides whether to take the image; the list of changes it reads can miss changes";
 const IMAGE_FLAGS = new Set(["--platform", "--reviewer", "--second-reviewer", "--now", "--json"]);
 
 export function parseImageArgs(argv: string[]): ImageArgs {
@@ -537,16 +538,17 @@ export function parseImageArgs(argv: string[]): ImageArgs {
   return out;
 }
 
-async function imageMain(argv: string[]): Promise<number> {
+/** The exit code is 0 only for `same` (the two configs are identical): a `hold` is 1, whatever the reviewers said. `deps` is for a test: the registry and the reviewers. */
+export async function imageMain(argv: string[], deps: { source?: OciImageSource; reviewers?: ReviewerPair; out?: (line: string) => void } = {}): Promise<number> {
   const a = parseImageArgs(argv);
   const r = await checkImage(a, {
-    source: registrySource(),
+    source: deps.source ?? registrySource(),
     baseline: (await loadRegistry()).containerBaseline,
-    reviewers: { first: a.reviewer ? makeReviewer(a.reviewer) : undefined, second: a.secondReviewer ? makeReviewer(a.secondReviewer) : undefined },
+    reviewers: deps.reviewers ?? { first: a.reviewer ? makeReviewer(a.reviewer) : undefined, second: a.secondReviewer ? makeReviewer(a.secondReviewer) : undefined },
   });
   if (a.json) writeFileSync(a.json, JSON.stringify(r, null, 2) + "\n");
-  console.log(renderImage(r));
-  return r.decision === "land" ? 0 : 1;
+  (deps.out ?? console.log)(renderImage(r));
+  return r.decision === "same" ? 0 : 1;
 }
 
 export interface KeysArgs {

@@ -14,7 +14,7 @@ import type { ImageRef, OciImageSource } from "./adapters/oci/registry.ts";
 import { reviewLayers, type LayerBudget, type LayerReview } from "./image-layers.ts";
 import { LayerError, LayerStore, LIMITS, type Limits } from "./oci-fs.ts";
 import type { ImageEvidence } from "./targets/broker/answer.ts";
-import { layerDiffs, approvedAnswer, reviewDiff, structuralHits } from "./targets/compose/evidence.ts";
+import { layerDiffs, approvedAnswer, NOT_UNATTENDED, reviewDiff, structuralHits } from "./targets/compose/evidence.ts";
 import { composePrompt } from "./targets/compose/prompt.ts";
 import { reviewTwice, type ReviewerPair, type Opinion } from "./review-pair.ts";
 import { stamp } from "./targets/summary.ts";
@@ -44,7 +44,8 @@ export interface ImageCheckResult {
   /** The platform manifest digests read, when read. */
   oldDigest?: string;
   newDigest?: string;
-  decision: "land" | "hold";
+  /** "same": the two refs are one image. Anything else is "hold": an image is never taken without a person, whatever the reviewers say. */
+  decision: "same" | "hold";
   why: string;
   diff: string;
   hits: string[];
@@ -90,7 +91,7 @@ export async function checkImage(a: ImageCheckArgs, deps: { source: OciImageSour
   const newE = await read("new", a.new);
   const base = { repository: `${a.new.registry}/${a.new.repository}`, old: a.old.text, new: a.new.text, from: a.old.reference, to: a.new.reference, platform: a.platform, oldDigest: oldE?.digest, newDigest: newE?.digest };
   if (oldE?.config && oldE.config === newE?.config) {
-    return { ...base, decision: "land", why: "unchanged", diff: "", hits: [], first: "not asked", second: "not asked", lines };
+    return { ...base, decision: "same", why: "unchanged", diff: "", hits: [], first: "not asked", second: "not asked", lines };
   }
 
   let diff = reviewDiff(oldE, newE);
@@ -129,8 +130,8 @@ export async function checkImage(a: ImageCheckArgs, deps: { source: OciImageSour
     approved = false;
     break;
   }
-  const why = hits.length ? `pre-gate: ${plural(hits.length, "hit")}` : first !== "APPROVE" ? `review: first ${first}` : !approved ? `review: second ${second}` : narrowed ? narrowed : "approved";
-  return { ...base, decision: !hits.length && approved && !narrowed ? "land" : "hold", why, diff, hits, first, second, lines, ...(layers ? { layers } : {}) };
+  const why = hits.length ? `pre-gate: ${plural(hits.length, "hit")}` : first !== "APPROVE" ? `review: first ${first}` : !approved ? `review: second ${second}` : narrowed ? narrowed : "reviewers approved; a person decides";
+  return { ...base, decision: "hold", why, diff, hits, first, second, lines, ...(layers ? { layers } : {}) };
 }
 
 export function renderImage(r: ImageCheckResult): string {
@@ -143,5 +144,6 @@ export function renderImage(r: ImageCheckResult): string {
     `  reviewer  first ${r.first} · second ${r.second}`,
     ...(r.layers ? [`  layers    ${r.layers}`] : []),
     ...r.lines,
+    ...(r.decision === "hold" ? [NOT_UNATTENDED] : []),
   ].join("\n");
 }

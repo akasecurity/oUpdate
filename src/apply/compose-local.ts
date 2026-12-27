@@ -1,37 +1,32 @@
 // The compose step of the host flow: the compose leg over a local reach. Each service listed in `containers.services` has a
 // policy. report (the default, also for any service not listed): nothing is pulled or started; the containers lane reports
 // its age. pinned: never pulled or started; said in the lane with "flag" first so the digest shows it, and with `pin` the
-// running image is checked against that digest. auto: `docker compose pull <service>`; when the pulled image differs from the
-// running one, its layer diff goes through the same pre-gate and review prompt as the broker's compose leg, and only an
-// APPROVE with no pre-gate hit runs `docker compose up -d --no-deps --pull never <service>` (never a second pull: a
-// `pull_policy: always` in the compose file would otherwise fetch a tag pushed after the review). Anything short of that
-// holds the service (pulled, not started), as does a run that is stopping by the time of the up. A dry run pulls and starts
-// nothing. With no check, a failure (rc 1) is a failed `up -d` after a pull, or a service whose containers after the up do not all
-// run the reviewed image: the service may be down or unreviewed, so the lane names the image it ran and the one pulled. With a
-// check, either is a failed check (below): ROLLED BACK at rc 0 when the rollback's re-check passes, else a failure.
+// running image is checked against that digest. auto: the registry's digest for the service's reference is read
+// (`docker buildx imagetools inspect`) and `docker pull <repo>@<digest>` fetches it, so no tag on the host moves (a pull of the tag would move it for every
+// project, profile and spelling of that reference, and a plain `docker compose up -d` would start it); when the pulled image differs from the
+// running one, its layer diff goes through the same pre-gate and review prompt as the broker's compose leg, and the service is held
+// for a person whatever the review says: an image is never started by this step, since the list of changes the review reads can
+// miss changes. A dry run pulls nothing. To take a held image, a person runs `docker compose pull <service>` and then `docker compose up -d`: the
+// reference still points at the running image after this step, so an up alone starts nothing new.
+// A compose file with `pull_policy: always` pulls by itself on any up; that is the compose file's doing, not this step's.
 //
-// An auto service may have a check (`check`), run after its update: an http status, an argv run in the service
-// (`docker compose exec -T`), or every container (stopped ones too, at least as many as ran before) running and healthy.
-// It is tried every 2 s until it passes or its timeout (a monotonic deadline that also bounds each probe) is spent, or the
-// run is stopping; a probe that cannot run counts as failed. A stopping run ends the check with no rollback. On a failed check, with `rollback` (on by default with a check), the image id
-// the service ran before the pull is tagged back onto its image reference and the service is started again with no pull,
-// then checked again: back on the old image with a passing check is a ROLLED BACK flag; anything short of that (rollback
-// off, a re-tag or up that fails, a container on another image, a failed re-check) is a failure. Each checked update is
-// recorded with both image ids and the check's result (`checks`, written to last-run.json). A service left on an image that
-// failed its check (the new one, or the old one whose re-check failed) is kept in the failed-check state (`failedChecks`,
-// <stateDir>/compose-checks.json) with the replica count it had: before anything else, each run checks it again while it
-// still runs that image, and stays FAILED until it passes; one that now runs no container or mixed images stays FAILED too, pinned
-// or not. With rollback off, the image the service is seen running after the update is the one kept. A passing rollback keeps a
-// marker in the same state (rollback: passed, the pulled image, the old one): a later run that pulls that same image while only
-// the old one runs re-tags the reference to the old image and holds the service (HELD, nothing deployed), a newer pulled image is
-// tried as usual, and the marker is dropped when another image runs or the service has no check. The marker is never a failure.
-// A new container that is not running after the up is a failed check. A state that cannot be read or written is a FAILED
+// A check (`check`) is kept from an earlier version of this step, which started updates itself: a service left on
+// an image that failed its check is kept in the failed-check state (`failedChecks`, <stateDir>/compose-checks.json) with the replica
+// count it had: before anything else, each run checks it again while it still runs that image, and stays FAILED until it passes; one that
+// now runs no container or mixed images stays FAILED too, pinned or not. The check is an http status, an argv run in the service
+// (`docker compose exec -T`), or every container (stopped ones too, at least as many as ran before) running and healthy, tried every
+// 2 s until it passes or its timeout (a monotonic deadline that also bounds each probe) is spent, or the run is stopping; a probe that
+// cannot run counts as failed. A marker of an earlier rollback that passed (rollback: passed, the pulled image, the old one) makes a pull
+// that gives that same image hold the service with no review (HELD, nothing deployed); it is dropped
+// when another image runs or the service has no check, and it is never a failure. A state that cannot be read or written is a FAILED
 // part (stateFailed), and an unread state is never written over. No check: no change.
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { STOPPING_NOT_STARTED, type Exec } from "./exec.ts";
 import type { ApplyFs } from "./fs.ts";
 import type { ImageEvidence } from "../targets/broker/answer.ts";
-import { approvedAnswer, layerDiffs, reviewDiff, structuralHits } from "../targets/compose/evidence.ts";
+import { approvedAnswer, layerDiffs, NOT_UNATTENDED, reviewDiff, structuralHits } from "../targets/compose/evidence.ts";
 import { composePrompt } from "../targets/compose/prompt.ts";
 import { ReviewerError, type Reviewer } from "../review.ts";
 
@@ -46,7 +41,7 @@ export interface ServiceConfig {
   pin?: string;
   /** auto only: the check run after an update. */
   check?: ServiceCheck;
-  /** With a check: put the previous image back when it fails (the config default is true). */
+  /** Accepted so an older config still loads; it does nothing now: this step starts no image, so there is nothing to roll back. */
   rollback?: boolean;
 }
 export const DEFAULT_CHECK_TIMEOUT_MS = 60_000;
@@ -74,7 +69,7 @@ export interface FailedCheckStore {
   save(m: Record<string, FailedCheck>): Promise<void>;
 }
 
-/** One checked update: the image ids before and after the pull, the check ("passed" or "failed: <why>") and, after a failed check, the rollback ("off", or the re-check's result, or "failed: <step>"). Names and ids only, nothing from the config. */
+/** One checked update: the image ids before and after the pull, the check ("passed" or "failed: <why>") and, after a failed check, the rollback an earlier version of the step made ("off", or the re-check's result, or "failed: <step>"). Names and ids only, nothing from the config. */
 export interface ComposeCheck {
   service: string;
   was: string;
@@ -136,7 +131,7 @@ const UP_TIMEOUT_MS = 5 * 60_000;
 export interface ComposeStepResult {
   /** The lane's parts, flags and failures first. */
   parts: string[];
-  /** Services that failed: an unchecked update whose `up -d` failed or that does not run the reviewed image after it, a failed check not rolled back to a passing re-check, or a service kept as failed. */
+  /** Services that failed: a service kept as failed (its check, run again, does not pass). */
   failed: string[];
   /** The step's log lines. */
   lines: string[];
@@ -147,6 +142,21 @@ export interface ComposeStepResult {
 }
 
 class Skip extends Error {}
+
+const PLATFORM = /^[a-z0-9]+\/[a-z0-9_]+(\/[a-z0-9]+)?$/i;
+
+// DOCKER_DEFAULT_PLATFORM from the project's .env, which compose reads; undefined when the file or the variable is missing or the value is no platform.
+function projectPlatform(dir: string): string | undefined {
+  let text: string;
+  try {
+    text = readFileSync(join(dir, ".env"), "utf8");
+  } catch {
+    return undefined;
+  }
+  const m = /^\s*(?:export\s+)?DOCKER_DEFAULT_PLATFORM\s*=\s*(.*?)\s*$/m.exec(text);
+  const v = m?.[1]?.replace(/^(["'])(.*)\1$/, "$2");
+  return v && PLATFORM.test(v) ? v : undefined;
+}
 
 export async function composeStep(
   c: { composeDir: string; services?: Record<string, ServiceConfig> },
@@ -243,7 +253,7 @@ export async function composeStep(
   try {
     if ((await x(["docker", "compose", "version"])).rc !== 0) throw new Skip("no compose");
     const cfgOut = await read(["docker", "compose", "config", "--format", "json"], "compose config");
-    let project: { services?: Record<string, { image?: unknown; build?: unknown }> };
+    let project: { services?: Record<string, { image?: unknown; build?: unknown; platform?: unknown }> };
     try {
       project = JSON.parse(cfgOut);
     } catch {
@@ -332,7 +342,7 @@ export async function composeStep(
       }
       // A digest reference names one image, so a pull changes nothing, and it cannot be a docker tag target: a failed check could never roll back.
       if (ref.includes("@")) {
-        flags.push(`flag: HELD service ${name}, image reference is a digest (nothing to pull, no rollback possible)`);
+        flags.push(`flag: HELD service ${name}, image reference is a digest (nothing to pull)`);
         continue;
       }
       if (running.size !== 1) {
@@ -344,27 +354,37 @@ export async function composeStep(
         notes.push(rolled ? `dry run: service ${name} is held, pulled ${rolled.pulled} failed its check and was rolled back; it is pulled only to compare` : `dry run: would pull service ${name}`);
         continue;
       }
-      const pull = await x(["docker", "compose", "pull", "--quiet", name], PULL_TIMEOUT_MS);
+      // The new image is read and pulled by its digest, never under the service's reference: a pull of the tag moves it for every compose project, profile and spelling of that
+      // reference on the host, and a plain `docker compose up -d` would start it. `docker pull <repo>@<digest>` leaves every tag where it is. The digest comes from the registry
+      // (`docker buildx imagetools inspect`, with the host's own docker credentials), nothing is pulled to find it.
+      const repo = ref.replace(/(?<=[^/]):[^/:@]+$/, "");
+      const dig = await x(["docker", "buildx", "imagetools", "inspect", "--format", "{{.Manifest.Digest}}", ref]);
+      const digest = dig.out.trim();
+      if (dig.rc !== 0 || !IMAGE_DIGEST.test(digest)) {
+        // A host with docker and compose but no buildx fails here with an unknown-flag error that names no cause.
+        if (dig.rc !== 0 && (await x(["docker", "buildx", "version"])).rc !== 0) flags.push(`flag: HELD service ${name}, docker buildx is not installed (it reads the registry's digest)`);
+        else flags.push(`flag: HELD service ${name}, the registry's digest for ${ref} could not be read`);
+        lines.push(`compose: digest of ${ref} rc ${dig.rc}: ${(dig.rc !== 0 ? dig.err : "not a digest").trim().split("\n")[0] ?? ""}`);
+        continue;
+      }
+      const byDigest = `${repo}@${digest}`;
+      // The platform compose would pull: the service's own, else the project's DOCKER_DEFAULT_PLATFORM (its .env; the process environment is read by docker itself).
+      const platform = typeof svc.platform === "string" && PLATFORM.test(svc.platform) ? svc.platform : projectPlatform(c.composeDir);
+      const pull = await x(["docker", "pull", "--quiet", ...(platform ? ["--platform", platform] : []), byDigest], PULL_TIMEOUT_MS);
       if (pull.rc !== 0) {
         flags.push(`flag: HELD service ${name}, pull failed`);
         lines.push(`compose: pull ${name} rc ${pull.rc}: ${pull.err.trim().split("\n")[0] ?? ""}`);
         continue;
       }
-      const pulled = (await read(["docker", "image", "inspect", "--format", "{{.Id}}", ref], `pulled image of ${name}`)).trim();
+      const pulled = (await read(["docker", "image", "inspect", "--format", "{{.Id}}", byDigest], `pulled image of ${name}`)).trim();
       if (!IMAGE_DIGEST.test(pulled)) throw new Skip(`service ${name} gave an unexpected image id`);
       if (pulled === old) {
         notes.push(`service ${name} up to date`);
         continue;
       }
-      if (rolled) {
-        if (rolled.pulled === pulled) {
-          // The pull moved the reference to the image that failed: put it back on the one that runs, so an outside `up -d` does not deploy the bad one.
-          const back = await exec(["docker", "tag", old!, ref], { cwd: c.composeDir, soft: true, timeoutMs: READ_TIMEOUT_MS });
-          if (back.rc !== 0 || back.timedOut) lines.push(`compose: ${name} re-tag of ${old} onto ${ref} ${back.timedOut ? "timed out" : `failed (rc ${back.rc})`}`);
-          flags.push(`flag: HELD service ${name}, pulled ${pulled} failed its check and was rolled back; not deployed again until a newer image is pulled; ${clearHow(name)}`);
-          continue;
-        }
-        await keep(name, undefined);
+      if (rolled?.pulled === pulled) {
+        flags.push(`flag: HELD service ${name}, pulled ${pulled} failed its check and was rolled back; not deployed again until a newer image is pulled; ${clearHow(name)}`);
+        continue;
       }
       const [was, now] = [await evidence(read, old!, name), await evidence(read, pulled, name)];
       const diff = reviewDiff(was, now);
@@ -395,109 +415,10 @@ export async function composeStep(
         flags.push(`flag: HELD service ${name}, ${hits.length ? `pre-gate: ${hits.length} hit${hits.length === 1 ? "" : "s"}` : answer ? "review did not approve" : "review unavailable"}, pulled, not started`);
         continue;
       }
-      const started = await up(name);
-      if (started.rc === 143 && !started.timedOut && started.err === STOPPING_NOT_STARTED) {
-        // The run is stopping: exec started nothing, so the service still runs its old image.
-        flags.push(`flag: HELD service ${name}, approved, not started (stopping)`);
-        continue;
-      }
-      const upFailed = started.rc !== 0 || started.timedOut;
-      if (upFailed) lines.push(`compose: up ${name} ${started.timedOut ? "timed out" : `rc ${started.rc}`}: ${started.err.trim().split("\n")[0] ?? ""}`);
-      if (upFailed && !s.check) {
-        failed.push(name);
-        // No " — " and no parentheses: the fleet digest's short line drops both, and a person needs the two ids to re-point it.
-        failures.push(`FAILED: service ${name} up -d after pull, was ${old}, pulled ${pulled}`);
-        continue;
-      }
-      // What runs now must be the reviewed image; anything else (or an unreadable answer) is not a reviewed update.
-      const after = upFailed ? { imgs: [] } : await imagesOf(name);
-      const wrong = !!after.err || !after.imgs.length || after.imgs.some((img) => img !== pulled);
-      if (wrong) lines.push(`compose: ${name} after up does not run the reviewed image`);
-      if (!s.check) {
-        if (wrong) {
-          failed.push(name);
-          failures.push(`FAILED: service ${name} after up -d runs ${shown(after)}, not the reviewed ${pulled}, was ${old}`);
-        } else notes.push(`updated service ${name} (${ref})`);
-        continue;
-      }
-      // With a check, the pulled image may be running whenever up -d has run: a failed up, an unread answer, no running container or
-      // another image is a failed check, kept and rolled back like one.
-      const pre = upFailed
-        ? `failed: up -d ${started.timedOut ? "timed out" : `rc ${started.rc}`}`
-        : after.err
-          ? `failed: after up -d, ${after.err}`
-          : !after.imgs.length
-            ? "failed: not running after up -d"
-            : wrong
-              ? `failed: after up -d, runs ${after.imgs.join(", ")}`
-              : undefined;
-      const result = pre ?? (await check(name, s.check, ps.length, pulled));
-      const rec: ComposeCheck = { service: name, was: old!, pulled, check: result };
-      checks.push(rec);
-      lines.push(`compose: ${name} check ${result}`);
-      if (result === "passed") {
-        notes.push(`updated service ${name} (${ref}), check passed`);
-        continue;
-      }
-      const why = result.slice("failed: ".length);
-      if (result === STOPPED) {
-        await keep(name, { was: old!, pulled, image: pulled, replicas: ps.length, check: result });
-        failed.push(name);
-        failures.push(`FAILED: service ${name} check not finished, run stopping, runs ${pulled}, was ${old}`);
-        continue;
-      }
-      // What runs now is kept, so the next run checks it again instead of taking it as up to date. An answer that names no one
-      // image keeps the image the service ran before: with the pulled one, both images a failed update can leave are checked.
-      const keepRuns = async (check: string, seen?: { imgs: string[]; err?: string }) => {
-        const now = seen ?? (await imagesOf(name));
-        const runs = !now.err && new Set(now.imgs).size === 1 && IMAGE_DIGEST.test(now.imgs[0]!) ? now.imgs[0]! : old!;
-        await keep(name, { was: old!, pulled, image: runs, replicas: ps.length, check });
-        return now;
-      };
-      if (s.rollback === false) {
-        // up -d may have failed before it replaced anything, or started another image: what runs is read, never assumed.
-        const now = await keepRuns(result, upFailed || after.err ? undefined : after);
-        rec.rollback = "off";
-        failed.push(name);
-        // "after up -d, runs X" already names the image: it is not said twice.
-        failures.push(`FAILED: service ${name} check failed: ${why},${why.startsWith("after up -d, runs ") ? "" : ` runs ${shown(now)},`} was ${old}, rollback off`);
-        continue;
-      }
-      // Rollback: the old image id back under the reference, started with no pull, then checked again.
-      const fail = async (step: string, seen?: { imgs: string[]; err?: string }) => {
-        await keepRuns(result, seen);
-        rec.rollback = `failed: ${step}`;
-        failed.push(name);
-        failures.push(`FAILED: service ${name} check failed: ${why}, rollback ${step}, was ${old}, pulled ${pulled}`);
-        lines.push(`compose: ${name} rollback ${step}`);
-      };
-      const tag = await exec(["docker", "tag", old!, ref], { cwd: c.composeDir, soft: true, timeoutMs: READ_TIMEOUT_MS });
-      if (tag.rc !== 0 || tag.timedOut) {
-        await fail(`re-tag ${tag.timedOut ? "timed out" : `rc ${tag.rc}`}`);
-        continue;
-      }
-      const again = await up(name);
-      if (again.rc !== 0 || again.timedOut) {
-        await fail(`up -d ${again.timedOut ? "timed out" : `rc ${again.rc}`}`);
-        continue;
-      }
-      const back = await imagesOf(name);
-      if (back.err || !back.imgs.length || back.imgs.some((img) => img !== old)) {
-        await fail(`runs ${shown(back)}`, back.err ? undefined : back);
-        continue;
-      }
-      rec.rollback = await check(name, s.check, ps.length, old!);
-      lines.push(`compose: ${name} check after rollback ${rec.rollback}`);
-      if (rec.rollback === "passed") {
-        flags.push(`flag: ROLLED BACK service ${name}, check failed: ${why}, runs ${old} again, pulled ${pulled}`);
-        // Remembered, so the next run does not pull the same image and redeploy it again (an outage each run): see the rollback marker.
-        await keep(name, { was: old!, pulled, image: old!, replicas: ps.length, check: result, rollback: "passed" });
-      } else {
-        // Back on the old image, and it fails too: kept, so the next run checks it again instead of reading up to date.
-        await keep(name, { was: old!, pulled, image: old!, replicas: ps.length, check: rec.rollback });
-        failed.push(name);
-        failures.push(`FAILED: service ${name} check failed: ${why}, rolled back to ${old}, check after rollback ${rec.rollback}, pulled ${pulled}`);
-      }
+      // An image is never taken without a person: the review is a list of changes, and a list can miss one. It was pulled to be compared, and the service keeps running the old one.
+      lines.push(`compose: ${name} ${NOT_UNATTENDED}`);
+      flags.push(`flag: HELD service ${name}, reviewers approved, pulled, not started: a person decides`);
+      continue;
     }
     await save();
     return done();

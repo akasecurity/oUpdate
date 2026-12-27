@@ -1362,6 +1362,8 @@ describe("slice 7 review", () => {
     expect(r.log.some((l) => /phase (brew|npm) FAILED/.test(l))).toBe(false);
     expect(r.brew).not.toContain("FAILED");
   });
+  const DIG = `sha256:${"d".repeat(64)}`;
+  const PULL = `docker pull --quiet registry.example/team/app-a@${DIG}`;
   const composeAnswers = (up: number) => {
     const ref = "registry.example/team/app-a:1.4.0";
     const [was, now] = [`sha256:${"a".repeat(64)}`, `sha256:${"b".repeat(64)}`];
@@ -1377,8 +1379,9 @@ describe("slice 7 review", () => {
         get "docker inspect --format {{.Image}} 0123456789ab"() {
           return { rc: 0, out: `${started ? now : was}\n` };
         },
-        "docker compose pull --quiet web": { rc: 0, out: "" },
-        [`docker image inspect --format {{.Id}} ${ref}`]: { rc: 0, out: `${now}\n` },
+        [`docker buildx imagetools inspect --format {{.Manifest.Digest}} ${ref}`]: { rc: 0, out: `${DIG}\n` },
+        [`docker pull --quiet registry.example/team/app-a@${DIG}`]: { rc: 0, out: "" },
+        [`docker image inspect --format {{.Id}} registry.example/team/app-a@${DIG}`]: { rc: 0, out: `${now}\n` },
         [`docker image inspect --format {{json .Config.Entrypoint}} ${was}`]: { rc: 0, out: "null\n" },
         [`docker image inspect --format {{json .Config.Cmd}} ${was}`]: { rc: 0, out: "null\n" },
         [`docker image inspect --format {{json .Config.Entrypoint}} ${now}`]: { rc: 0, out: "null\n" },
@@ -1393,12 +1396,12 @@ describe("slice 7 review", () => {
     };
   };
   const composeCfg = { containers: { composeDir: "/srv.test/compose", staleImageDays: 0, services: { web: { policy: "auto" as const } } } };
-  test("compose step: an auto service with a new approved image is pulled and started alone; rc stays 0 (moved control)", async () => {
-    // Fails on: the compose step in finishRun (run-steps.ts): on main the host flow ran no compose leg, so nothing was pulled or started.
+  test("compose step: an auto service with a new approved image is pulled by its digest and held, never started and no tag moved; rc stays 0", async () => {
+    // Fails on: the compose step in finishRun (run-steps.ts): an approved image was started, or pulled under the service's tag.
     const { answers } = composeAnswers(0);
     const r = await run({ answers }, { cfg: composeCfg });
-    expect(r.summary.at(-1)).toBe("  containers: updated service web (registry.example/team/app-a:1.4.0)");
-    expect(r.calls.filter((c) => /^docker compose (pull|up)\b/.test(c))).toEqual(["docker compose pull --quiet web", "docker compose up -d --no-deps --pull never web"]);
+    expect(r.summary.at(-1)).toBe("  containers: flag: HELD service web, reviewers approved, pulled, not started: a person decides");
+    expect(r.calls.filter((c) => /^docker (compose (pull|up)|pull|tag)\b/.test(c))).toEqual([PULL]);
     expect(r.rc).toBe(0);
   });
   test("compose step: a run that cannot take the compose lock skips the step: nothing pulled or started, rc 0, the other run's state left alone", async () => {
@@ -1455,7 +1458,7 @@ describe("slice 7 review", () => {
     const ownerLock = { take: async (p: string) => (events.push(`take ${p}`), true), release: async (p: string) => void events.push(`release ${p}`) };
     const { answers } = composeAnswers(0);
     const r = await run({ answers }, { cfg: composeCfg, ownerLock });
-    expect(r.calls).toContain("docker compose pull --quiet web");
+    expect(r.calls).toContain(PULL);
     expect(events.filter((e) => !e.includes("brew-live"))).toEqual(["take /state.test/compose.lock", "release /state.test/compose.lock"]);
     events.length = 0;
     await run({ answers: composeAnswers(0).answers }, { cfg: composeCfg, dryRun: true, ownerLock });
@@ -1471,42 +1474,19 @@ describe("slice 7 review", () => {
     await expect(applyHost(testConfig(composeCfg), exec, h.fs, { dryRun: false, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB, ownerLock, now: new Date(2026, 9, 22, 7, 0) })).rejects.toThrow("exec exploded");
     expect(events.filter((e) => !e.includes("brew-live"))).toEqual(["take /state.test/compose.lock", "release /state.test/compose.lock"]);
   });
-  test("compose step: a failed up -d after a pull is rc 1 and a compose:<service> failed token, naming both image ids", async () => {
-    // Fails on: composeFailed in the rc of finishRun (run-steps.ts): a service left down by a failed start kept rc 0.
-    const { answers, was, now } = composeAnswers(1);
-    const r = await run({ answers }, { cfg: composeCfg });
-    expect(r.summary.at(-1)).toBe(`  containers: FAILED: service web up -d after pull, was ${was}, pulled ${now}`);
-    expect(r.rc).toBe(1);
-    expect(JSON.parse(r.files.get("/state.test/last-run.json")!).failed).toEqual(["compose:web"]);
-  });
-  test("compose step: a checked update is in last-run.json with both image ids and the check's result", async () => {
-    // Fails on: the compose field of the writeLastRun call in finishRun (run-steps.ts): a check's result was only in the log.
-    const { answers, was, now } = composeAnswers(0);
-    const cfg = { containers: { ...composeCfg.containers, services: { web: { policy: "auto" as const, check: { kind: "exec" as const, argv: ["/bin/app", "selftest"], timeoutMs: 1000 }, rollback: true } } } };
-    // Added in place: a spread would read the getters once and freeze the started state.
-    answers["docker compose exec -T web /bin/app selftest"] = { rc: 0, out: "" };
-    const r = await run({ answers }, { cfg });
-    expect(r.summary.at(-1)).toBe("  containers: updated service web (registry.example/team/app-a:1.4.0), check passed");
-    expect(JSON.parse(r.files.get("/state.test/last-run.json")!).compose).toEqual([{ service: "web", was, pulled: now, check: "passed" }]);
-    expect(r.rc).toBe(0);
-  });
-  test("compose step: a failed check is kept in <stateDir>/compose-checks.json, and a later run on that image stays FAILED with no pull", async () => {
+  test("compose step: a failed check kept from an earlier run stays FAILED while the service runs that image, with no pull; rc 1", async () => {
     // Fails on: the failedChecks store passed to composeStep in finishRun (run-steps.ts): without it the failure was gone next run.
     const svc = { policy: "auto" as const, check: { kind: "exec" as const, argv: ["/bin/app", "selftest"], timeoutMs: 1000 }, rollback: false };
     const cfg = { containers: { ...composeCfg.containers, services: { web: svc } } };
     const { answers, was, now } = composeAnswers(0);
     answers["docker compose exec -T web /bin/app selftest"] = { rc: 1, out: "" };
-    const r = await run({ answers }, { cfg });
+    const before = JSON.stringify({ web: { was: now, pulled: was, image: was, replicas: 1, check: "failed: exit 1" } });
+    const r = await run({ answers, files: { "/state.test/compose-checks.json": before } }, { cfg });
+    expect(r.summary.at(-1)).toBe(`  containers: FAILED: service web still runs ${was}, which failed its check: exit 1`);
+    expect(r.calls.filter((c) => /^docker (compose (pull|up)|pull)\b/.test(c))).toEqual([]);
+    expect(JSON.parse(r.files.get("/state.test/compose-checks.json")!).web.check).toBe("failed: exit 1");
+    expect(JSON.parse(r.files.get("/state.test/last-run.json")!).failed).toEqual(["compose:web"]);
     expect(r.rc).toBe(1);
-    expect(JSON.parse(r.files.get("/state.test/compose-checks.json")!)).toEqual({ web: { was, pulled: now, image: now, replicas: 1, check: "failed: exit 1" } });
-    // The next run: the service runs the image that failed (here `was`, as composeAnswers starts there).
-    const next = composeAnswers(0);
-    next.answers["docker compose exec -T web /bin/app selftest"] = { rc: 1, out: "" };
-    const before = JSON.stringify({ web: { was: now, pulled: next.was, image: next.was, replicas: 1, check: "failed: exit 1" } });
-    const r2 = await run({ answers: next.answers, files: { "/state.test/compose-checks.json": before } }, { cfg });
-    expect(r2.summary.at(-1)).toBe(`  containers: FAILED: service web still runs ${next.was}, which failed its check: exit 1`);
-    expect(r2.calls.filter((c) => /^docker compose (pull|up)\b/.test(c))).toEqual([]);
-    expect(r2.rc).toBe(1);
   });
   test("compose step: a corrupt compose-checks.json is rc 1 and a compose-state failed token, and is left as it was", async () => {
     // Fails on: stateFailed in the rc and failed tokens of finishRun (run-steps.ts): an unread state read as none, rc 0.

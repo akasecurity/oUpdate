@@ -2,16 +2,16 @@
 // reads only through named verbs: the compose state, each ref's candidate from the registry (no pull, one read per ref),
 // and each changed image's running evidence. It builds the diff per changed image the way that updater did, runs the grep
 // pre-gate, and sends the ported prompt to the first model and, when that approves, to the second model. Any pre-gate
-// hit or anything short of two APPROVEs holds every service. A service whose local image differs from its running one
-// (drift) is reviewed like any other, but always held, and so is one with no running container. Only with `apply: true` on a real run does the leg ask
-// compose.apply, where the broker binds every id and digest itself, and then image.prune (only the run id).
+// hit or anything short of two APPROVEs holds every service, and so do two APPROVEs: an image is never taken without a person, so the leg
+// writes nothing (`apply` and `prune` in the target's file are read and have no effect on images). A service whose local image differs from its running one
+// (drift) is reviewed like any other, and so is one with no running container.
 
 import type { ComposeLeg, LegResult, ParityFacts } from "../model.ts";
 import type { LegContext } from "../run.ts";
 import { stamp } from "../summary.ts";
 import { decodeComposeState, decodeEvidence, type ComposeService, type ImageEvidence } from "../broker/answer.ts";
-import { brokerRead, brokerWrite, composeRequest, verdictReviewers, writeSummary, writeLine, type OpenBroker } from "../broker/broker.ts";
-import { layerDiffs, approvedAnswer, reviewDiff, structuralHits } from "./evidence.ts";
+import { brokerRead, type OpenBroker } from "../broker/broker.ts";
+import { layerDiffs, approvedAnswer, NOT_UNATTENDED, reviewDiff, structuralHits } from "./evidence.ts";
 import { composePrompt } from "./prompt.ts";
 import { reviewTwice, type ReviewerPair } from "../../review-pair.ts";
 
@@ -78,47 +78,12 @@ export async function composeLeg(leg: ComposeLeg, ctx: LegContext, reach: OpenBr
   if (hits.length) lines.push("STRUCTURAL PRE-GATE: layer lines matched high-signal patterns —", ...hits.map((h) => `    ${h}`));
   const parity: ParityFacts = { changed: [...refs].sort(), pregate: [...hits].sort(), verdict: { first: v.first, second: v.second } };
   const held = (drift.length ? ` · held (local image differs from running: ${drift.join(", ")})` : "") + (noBaseline.length ? ` · held (no running container: ${noBaseline.join(", ")})` : "");
-  const heldTrouble = drift.length + noBaseline.length > 0 && leg.apply;
 
   if (hits.length || !v.approved) {
     const why = hits.length ? `pre-gate: ${hits.length} hit${hits.length === 1 ? "" : "s"}` : v.first !== "APPROVE" ? `review: first ${v.first}` : `review: second ${v.second}`;
     return { lines, summary: `blocked (${refs.length} changed — ${why})${held}`, trouble: true, parity };
   }
-  if (!leg.apply) return { lines, summary: `would update ${refs.length} (${refs.join(", ")})${held}`, trouble: heldTrouble, parity };
-
-  const apply = changed.filter((x) => !drift.includes(x.service) && !noBaseline.includes(x.service));
-  // The one place the request is built: the real run sends it, and a dry run prints exactly it.
-  const request = () => composeRequest(
-    state.value.services.map((x) => x.service),
-    state.value.build,
-    new Set(apply.map((x) => x.service)),
-    verdictReviewers({ first: reviewers.first!.name, second: reviewers.second!.name }, reach.broker.reviewerKeys),
-    reach.session,
-  );
-  if (ctx.dryRun) {
-    if (!apply.length) lines.push("compose.apply would not be asked: every changed service is held");
-    else {
-      const { verdict, hold } = request();
-      lines.push(
-        "compose.apply request (dry run, not sent): " + JSON.stringify({ verb: "compose.apply", run_id: reach.session.runId, verdict, hold }),
-        ...Object.entries(verdict.items).map(([service, d]) => `  ${service}: ${d}`),
-        `  reviewers: ${reviewers.first!.name}, ${reviewers.second!.name}`,
-        `  evidence sha256: ${verdict.evidence_sha256}`,
-        ...[...new Set(apply.map((x) => x.ref))].flatMap((ref) =>
-          [...new Set(apply.filter((x) => x.ref === ref).map((x) => x.runningId))].map((id) => `  ${ref}: running ${id ?? "none"} -> candidate ${candidates.get(ref)?.digest ?? "none"}`)),
-      );
-    }
-    return { lines, summary: `would update ${refs.length} (${refs.join(", ")})${held}`, trouble: heldTrouble, parity };
-  }
-  if (!apply.length) return { lines, summary: `blocked (${refs.length} changed, every one held)${held}`, trouble: true, parity };
-  const { verdict, hold } = request();
-  const w = await brokerWrite(reach.broker, reach.exec, reach.session, "compose.apply", verdict, hold);
-  lines.push(writeLine(w));
-  if (w.outcome !== "ok") return { lines, summary: `${writeSummary(w)}${held}`, trouble: true, parity };
-  const updated = `updated (${[...new Set(apply.map((x) => x.ref))].join(", ")})`;
-  if (!leg.prune) return { lines, summary: `${updated}${held}`, trouble: heldTrouble, parity };
-  const p = await brokerWrite(reach.broker, reach.exec, reach.session, "image.prune");
-  lines.push(writeLine(p));
-  if (p.outcome !== "ok") return { lines, summary: `${updated} · prune ${writeSummary(p)}${held}`, trouble: true, parity };
-  return { lines, summary: `${updated}${held}`, trouble: heldTrouble, parity };
+  // An image is never taken without a person: the review is a list of changes, and a list can miss one. Two APPROVEs end here too.
+  lines.push(NOT_UNATTENDED);
+  return { lines, summary: `blocked (${refs.length} changed — held for a person)${held}`, trouble: true, parity };
 }

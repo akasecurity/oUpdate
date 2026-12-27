@@ -59,10 +59,10 @@ async function run(newNames: string[], opts: { first?: string; second?: string; 
 }
 
 describe("checkImage with layers", () => {
-  test("part 1 starts with today's diff byte for byte; the changed file is a second part; both approved lands", async () => {
+  test("part 1 starts with today's diff byte for byte; the changed file is a second part; both approved, the image is still held for a person", async () => {
     const { res, r } = await run([...OLD_LAYERS, "new-run.tar.gz"]);
-    expect(res.decision).toBe("land");
-    expect(res.why).toBe("approved");
+    expect(res.decision).toBe("hold");
+    expect(res.why).toBe("reviewers approved; a person decides");
     expect(res.diff.startsWith(reviewDiff(OLD_EV, NEW_EV))).toBe(true);
     expect(res.diff.split("\n")[0]).toBe("RUN /bin/sh -c apk add --upgrade tzdata");
     expect(r.prompts).toHaveLength(2);
@@ -123,7 +123,8 @@ describe("checkImage with layers", () => {
 
   test("a start target that resolves to nothing holds", async () => {
     const { res } = await run([...OLD_LAYERS, "new-run.tar.gz"], { second: APPROVE });
-    expect(res.decision).toBe("land");
+    expect(res.decision).toBe("hold");
+    expect(res.why).toBe("reviewers approved; a person decides");
     const src = source(fakeLayers(OLD_LAYERS), fakeLayers([...OLD_LAYERS, "new-run.tar.gz"]));
     src.imageEvidence = async (ref) => (ref.text === OLD.text ? OLD_EV : { ...NEW_EV, entrypoint: '["/missing/bin"]' });
     const held = await checkImage({ old: OLD, new: NEW, platform: "linux/amd64", now: NOW, layers: true }, { source: src, reviewers: { first: fakeReviewer("r", APPROVE).reviewer } });
@@ -131,9 +132,10 @@ describe("checkImage with layers", () => {
     expect(held.hits).toContain("start target unresolved: /missing/bin");
   });
 
-  test("an apk upgrade lands on package lines alone, the files it replaced counted", async () => {
+  test("an apk upgrade is held for a person on package lines alone, the files it replaced counted", async () => {
     const { res, r } = await run([...OLD_LAYERS, "new-apk.tar"]);
-    expect(res.decision).toBe("land");
+    expect(res.decision).toBe("hold");
+    expect(res.why).toBe("reviewers approved; a person decides");
     expect(r.prompts).toHaveLength(1);
     expect(r.prompts[0]).toContain("| +tzdata 2024b-r0");
     expect(r.prompts[0]).not.toContain("TZ-2024b");
@@ -172,11 +174,11 @@ describe("checkImage with layers", () => {
     expect(res.hits.length).toBeGreaterThan(0);
   });
 
-  test("a diff over one stage is read in full under the staged budget, one prompt per part, and lands", async () => {
+  test("a diff over one stage is read in full under the staged budget, one prompt per part, and is held for a person", async () => {
     const { res, r } = await run([...OLD_LAYERS, "new-cacert.tar", "new-run.tar.gz"], { budget: { chunkChars: 40, maxParts: 2 }, second: APPROVE });
     expect(r.prompts.length).toBeGreaterThan(3);
-    expect(res.why).toBe("approved");
-    expect(res.decision).toBe("land");
+    expect(res.decision).toBe("hold");
+    expect(res.why).toBe("reviewers approved; a person decides");
   });
 
   test("an over-budget diff with no hits holds with the budget as the reason", async () => {
@@ -189,12 +191,13 @@ describe("checkImage with layers", () => {
     const { res, src, r } = await run([...OLD_LAYERS, "new-run.tar.gz"], { layers: false });
     expect(src.layerCalls).toBe(0);
     expect(res.layers).toBe("layer contents not read");
-    expect(res.decision).toBe("land");
+    expect(res.decision).toBe("hold");
+    expect(res.why).toBe("reviewers approved; a person decides");
     expect(r.prompts).toHaveLength(1);
     expect(renderImage(res)).toContain("  layers    layer contents not read");
   });
 
-  test("the same config digest lands without reading layers", async () => {
+  test("the same config digest is the same image, without reading layers", async () => {
     const src = source(fakeLayers(OLD_LAYERS), fakeLayers(OLD_LAYERS));
     src.imageEvidence = async () => OLD_EV;
     const res = await checkImage({ old: OLD, new: NEW, platform: "linux/amd64", now: NOW, layers: true }, { source: src, reviewers: {} });

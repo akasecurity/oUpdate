@@ -31,7 +31,7 @@ export type Reach = BuiltinReach | PluginReach;
 export const UNBUILT_LEGS = ["brew", "npm", "claude-code", "app-bundle"] as const;
 export type UnbuiltLegKind = (typeof UNBUILT_LEGS)[number];
 
-/** Docker Compose images, over a reach that opens a broker session. Review only unless `apply` is true. */
+/** Docker Compose images, over a reach that opens a broker session. Review only: an image is held for a person whatever `apply` says (`apply` and `prune` are read and have no effect). */
 export type ComposeLeg = { kind: "docker-compose"; apply: boolean; prune: boolean };
 
 /**
