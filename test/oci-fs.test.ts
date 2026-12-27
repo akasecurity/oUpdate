@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { ImageTree, LayerError, LayerStore, LIMITS, MergedIndex, parseListing, sharedPrefix, type LayerListing } from "../src/oci-fs.ts";
-import { fakeLayers, withTmp } from "./oci-helpers.ts";
+import { fakeLayers, specLayers, withTmp } from "./oci-helpers.ts";
 
 const tree = (dir: string, names: string[], limits = LIMITS, opts: Parameters<typeof fakeLayers>[1] = {}) => {
   const img = fakeLayers(names, opts);
@@ -166,6 +166,62 @@ describe("ImageTree", () => {
       await expect(a.t.resolve("etc/passwd")).rejects.toThrow(/cap/);
       const b = tree(dir, ["base.tar"], { ...LIMITS, maxContent: 3 });
       await expect(b.t.read((await b.t.resolve("etc/passwd"))!)).rejects.toThrow(/byte cap/);
+    });
+  });
+
+  test("a file whose extracted bytes are not the size its header declares has no hash", async () => {
+    // Fails on: the size check of pullHash (oci-fs.ts): the hash of a short or long member came back as if it were the file's.
+    await withTmp(async (dir) => {
+      const { t } = tree(dir, ["new-dup.tar"]);
+      await expect(t.hash((await t.resolve("etc/dupfile"))!)).rejects.toThrow(/header declares/);
+    });
+  });
+  test("many files of a layer are hashed in one pass and each hash is the file's own, empty files and links included", async () => {
+    // Fails on: the cutting of hashBatch (oci-fs.ts): a size taken off by one gives every later file the bytes of its neighbor.
+    await withTmp(async (dir) => {
+      const img = specLayers(dir, "h", [{ "a/one": "1111", "a/empty": "", "b/two": "22", "c/three": "333333", "c/empty2": "" }]);
+      const t = new ImageTree(new LayerStore(dir, LIMITS), img.layers, img.fetchLayer);
+      const nodes = [];
+      for (const p of ["a/one", "a/empty", "b/two", "c/three", "c/empty2"]) nodes.push((await t.resolve(p))!);
+      await t.hashAll(nodes);
+      for (const n of nodes) expect(await t.hash(n)).toBe(new Bun.CryptoHasher("sha256").update(await t.read(n)).digest("hex"));
+      // The pass is the only one that read the layer for the hashes: asking again is answered from what it kept.
+      expect(t.store.compared).toBe(12);
+    });
+  });
+  test("a layer whose bytes are not what its listing says is not cut: the batch is refused", async () => {
+    // Fails on: the length checks after the stream in hashBatch: a layer longer or shorter than its listing gave hashes of the wrong bytes.
+    await withTmp(async (dir) => {
+      const img = specLayers(dir, "g", [{ "a/one": "1111", "b/two": "22" }]);
+      const s = new LayerStore(dir, LIMITS);
+      const t = new ImageTree(s, img.layers, img.fetchLayer);
+      const one = (await t.resolve("a/one"))!;
+      const listing = await s.listing(img.layers[0]!, img.fetchLayer);
+      for (const [name, grow] of [["more", -1], ["fewer", 1]] as const) {
+        const entries = new Map(listing.entries);
+        entries.set("a/one", { ...one, size: one.size + grow });
+        const store = new LayerStore(dir, LIMITS);
+        await expect(store.hashBatch([{ ...one, size: one.size + grow }], { ...listing, entries })).rejects.toThrow(new RegExp(`${name} file bytes`));
+      }
+    });
+  });
+  test("a layer that names a path twice is not cut; its files are still hashed one by one", async () => {
+    // Fails on: the repeated check of hashBatch: the entries of a repeated path are not all in the listing, so the cut would be off.
+    await withTmp(async (dir) => {
+      const { t } = tree(dir, ["new-dup.tar"]);
+      const n = (await t.resolve("etc/dupfile"))!;
+      await t.hashAll([n]);
+      await expect(t.hash(n)).rejects.toThrow(/header declares/);
+    });
+  });
+  test("a file's hash is streamed against its own cap, not the content cap", async () => {
+    // Fails on: pullHash counting its bytes (oci-fs.ts) against maxContent, or not counting them at all.
+    await withTmp(async (dir) => {
+      const a = tree(dir, ["base.tar"], { ...LIMITS, maxContent: 3 });
+      const n = (await a.t.resolve("etc/passwd"))!;
+      expect(await a.t.hash(n)).toBe(new Bun.CryptoHasher("sha256").update(await tree(dir, ["base.tar"]).t.read(n)).digest("hex"));
+      const b = tree(dir, ["base.tar"], { ...LIMITS, maxCompared: 3 });
+      await expect(b.t.hash((await b.t.resolve("etc/passwd"))!)).rejects.toThrow(/compared passes the 3 byte cap/);
     });
   });
 
