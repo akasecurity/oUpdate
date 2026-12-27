@@ -285,7 +285,7 @@ for (const [name, post] of [["a pipe", "node . | cat"]] as const) {
 // Whitespace around a `Reflect.apply(` call is read in time linear in its length: the callable is read from a non-space on, and the optional `(` of the
 // receiver and the spaces after it are one group. A quadratic read grows 64 times from 8,000 to 64,000 characters, a linear one 8 times. The ratio is
 // growthOn's (machine-speed.ts) on the CPU time of one read of texts built before the clock starts: the best of interleaved rounds, so a loaded host does not
-// read as growth, with no retry; linearLimit(8) lies between 8 and 64.
+// read as growth, and a ratio of 8 or more is measured again; linearLimit(8) lies between 8 and 64.
 for (const [name, tail] of [
   ["spaces before a parenthesized callable", (n: number) => `Reflect.apply(${" ".repeat(n)}(Array.prototype.push), args, [1]);\n`],
   ["spaces before a receiver in brackets", (n: number) => `Reflect.apply(Array.prototype.push,${" ".repeat(n)}[args], [1]);\n`],
