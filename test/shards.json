@@ -283,6 +283,7 @@
     "test/apply/outcome.test.ts",
     "test/apply/pins-warnings.test.ts",
     "test/apply/plugin-inventory.test.ts",
+    "test/apply/plugin-add.test.ts",
     "test/apply/readiness.test.ts",
     "test/apply/releasebin-config.test.ts",
     "test/apply/run.test.ts",

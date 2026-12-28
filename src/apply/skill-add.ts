@@ -12,7 +12,7 @@ import { fetchCommit, treeDiff, treeHash, unreadHold } from "./extensions/lane.t
 import { hiddenIn, hiddenText, skillCount } from "./hidden-text.ts";
 import type { CheckArgs } from "./skill-check.ts";
 import { head, TAIL } from "./skill-prompt.ts";
-import { flagFor } from "./skill-check.ts";
+import { flagFor, keep } from "./skill-check.ts";
 import { readTreeAt, type TreeEntry } from "./tree.ts";
 
 export interface AddArgs {
@@ -53,8 +53,8 @@ const READ_MS = 600_000;
 /** Git transports that only read: `ext::` and the like run a command. */
 const TRANSPORTS = "file:git:http:https:ssh";
 
-class Refusal extends Error {}
-const line = (s: string) => stripTerminal(s.replace(/\s+/g, " ")).slice(0, 300);
+export class Refusal extends Error {}
+export const line = (s: string) => stripTerminal(s.replace(/\s+/g, " ")).slice(0, 300);
 
 /** The signed-in Claude Code reading a prompt as data: no tools, no settings, no MCP servers, an empty folder. Print mode opens an @path in its
  *  prompt and sends the file, whatever those flags say; CLAUDE_CODE_DISABLE_ATTACHMENTS stops that (seen on 2.1.358). */
@@ -120,10 +120,10 @@ const withoutSecret = (address: string) =>
   address.replace(/^(https?:\/\/)[^/?#]*@/i, "$1").replace(/^([a-z][\w+.-]*:\/\/[^/?#@:]*):[^/?#]*@/i, "$1@");
 
 /** The folder `path` names below `root`, every step of it a plain folder. */
-function below(root: string, path: string | undefined): string {
+export function below(root: string, path: string | undefined, what = "--path"): string {
   if (path === undefined) return root;
   const steps = path.replace(/\/+$/, "").split("/");
-  if (path.startsWith("/") || steps.some((s) => s === "" || s === "." || s === ".." || s === ".git")) throw new Refusal(`--path is not a folder inside the source: ${line(path)}`);
+  if (path.startsWith("/") || steps.some((s) => s === "" || s === "." || s === ".." || s === ".git")) throw new Refusal(`${what} is not a folder inside the source: ${line(path)}`);
   let p = root;
   for (const s of steps) {
     p = join(p, s);
@@ -133,7 +133,7 @@ function below(root: string, path: string | undefined): string {
 }
 
 /** A git source at one commit, checked out under `stage`. */
-async function fetchGit(d: AddDeps, a: AddArgs, stage: string): Promise<{ root: string; commit: string }> {
+export async function fetchGit(d: AddDeps, a: AddArgs, stage: string, noun = "the skill's folder"): Promise<{ root: string; commit: string }> {
   const run = async (argv: string[], o: { env?: Record<string, string> } = {}) => {
     const r = await d.exec(argv, { ...o, env: { ...o.env, GIT_ALLOW_PROTOCOL: TRANSPORTS, GIT_TERMINAL_PROMPT: "0" }, soft: true });
     return { rc: r.timedOut ? ("timeout" as const) : r.rc, out: r.out, err: r.err };
@@ -155,7 +155,7 @@ async function fetchGit(d: AddDeps, a: AddArgs, stage: string): Promise<{ root: 
   if (listed.rc !== 0) throw new Refusal("git could not list the commit");
   // On a filesystem that ignores case the folder is found under another spelling, and git then lists nothing of it, submodules included.
   if (!listed.out) throw new Refusal(`the commit has no folder spelled ${line(a.path ?? ".")}`);
-  if (listed.out.split("\0").some((e) => e.startsWith("160000 "))) throw new Refusal("the skill's folder holds a submodule");
+  if (listed.out.split("\0").some((e) => e.startsWith("160000 "))) throw new Refusal(`${noun} holds a submodule`);
   return { root: repo, commit };
 }
 
@@ -191,7 +191,7 @@ const unescaped = (s: string) =>
   });
 
 /** Every string in a decoded value, keys included; each object once, as anchors can point back. */
-function strings(v: unknown, seen = new Set<object>()): string[] {
+export function strings(v: unknown, seen = new Set<object>()): string[] {
   if (typeof v === "string") return [v];
   if (!v || typeof v !== "object" || seen.has(v)) return [];
   seen.add(v);
@@ -218,9 +218,14 @@ export function refused(files: Map<string, TreeEntry>, folder: string): string |
   if (unread) return unread.detail;
   const hidden = hiddenText(files, folder);
   if (hidden) return `hidden text in ${line(hidden.path)} line ${hidden.line} (${hidden.points}): characters you do not see and an agent reads`;
+  return frontmatterHidden(files, folder, skillMds(files));
+}
+
+/** Hidden text in the frontmatter of these markdown files as an agent decodes it, or "unreadable" frontmatter, as a reason; undefined when none. */
+export function frontmatterHidden(files: Map<string, TreeEntry>, folder: string, mds: { path: string; text: string }[]): string | undefined {
   // An escape in the frontmatter is plain text in the file and the character itself to the agent.
   const count = skillCount(files, folder);
-  for (const md of skillMds(files)) {
+  for (const md of mds) {
     const front = frontmatter(md.text);
     if (front.kind === "unreadable") return `the frontmatter of ${line(md.path)} cannot be read the way an agent reads it`;
     if (front.kind === "none") continue;
@@ -380,6 +385,13 @@ export async function addSkill(a: AddArgs, d: AddDeps): Promise<number> {
     if (read.verdict === "none") throw new Refusal(`no reader gave a verdict, so it was not read${read.why ? `: ${read.why}` : ""}`);
     if (read.verdict === "flag") {
       for (const l of read.said) d.out(`  ${l}`);
+      // Kept for the tree, as `skills check` keeps it: asking again does not turn a FLAG into an approval. The reader's own reason: its first line that is not the verdict word.
+      const why = read.said.find((l) => l.trim() && !/^\W*FLAG\W*$/.test(l))?.trim().slice(0, 300) ?? read.why;
+      try {
+        keep(a.stateDir, { folder: name, tree: hash, verdict: "flag", why, at: (d.now?.() ?? new Date()).toISOString(), reader: d.reader.name });
+      } catch (e) {
+        d.out(`the FLAG could not be kept (${line(e instanceof Error ? e.message : String(e))}): a later run reads it again`);
+      }
       throw new Refusal(`held by the reader: ${read.why}`);
     }
 

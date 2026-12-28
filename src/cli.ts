@@ -651,6 +651,16 @@ if (import.meta.main) {
       if ("verb" in args) process.exit(await checkSkills(args, { reader: claudeReader(realExec), out }));
       process.exit(await addSkill(args, { exec: realExec, reader: claudeReader(realExec), out }));
     }
+    if (cmd === "plugins") {
+      const { addPlugin, parsePluginsArgs, PLUGINS_USAGE } = await import("./apply/plugin-add.ts");
+      const { claudeReader } = await import("./apply/skill-add.ts");
+      const args = parsePluginsArgs(rest, process.env, homedir());
+      if (!args) {
+        console.log(PLUGINS_USAGE);
+        process.exit(2);
+      }
+      process.exit(await addPlugin(args, { exec: realExec, reader: claudeReader(realExec), out: (l: string) => console.log(l) }));
+    }
     if (cmd === "firewall-grant") process.exit(await firewallGrantMain(rest, { exec: realExec }));
     if (cmd === "os-update-grant") process.exit(await osUpdateGrantMain(rest, {}));
     if (cmd === "host") {
@@ -697,7 +707,7 @@ if (import.meta.main) {
       console.log(text);
       process.exit(0);
     }
-    if (cmd !== "review") throw new Error(`${REVIEW_USAGE}\n       oupdate verdicts --verdict-dir DIR [--forget <key>|<eco>:<name>@<from>><to>]\n       oupdate waive add|list|remove --state-dir DIR ...\n       oupdate image <old-ref> <new-ref> [--platform linux/amd64] [--reviewer JSON] [--second-reviewer JSON] [--now ISO] [--json FILE]\n       oupdate vendor claude-code <version> [--cooldown-days N] [--json FILE]\n       oupdate targets --apply [--dry-run] --config FILE [--target ID]...\n       oupdate targets parity --record FILE --script-log FILE --date YYYY-MM-DD --ledger FILE [--target ID]\n       oupdate skills add <folder|git address> [--path DIR] [--ref REF] [--name NAME] [--into DIR] [--state-dir DIR]\n       oupdate skills check [--dir DIR]... [--state-dir DIR]\n       oupdate models install <org>/<model> [--config FILE] [--dir DIR] [--dry-run]\n       oupdate firewall-grant [--config FILE] [--user NAME]\n       oupdate os-update-grant [--config FILE] [--user NAME]\n       oupdate setup [--provider ID] [--model NAME] [--key keychain|file:PATH|env|none] [--dry-run] [--list]\n       oupdate deploy --hosts a,b,c --ref vX.Y.Z [--config FILE] [--dir DIR] [--repo URL] [--dry-run]`);
+    if (cmd !== "review") throw new Error(`${REVIEW_USAGE}\n       oupdate verdicts --verdict-dir DIR [--forget <key>|<eco>:<name>@<from>><to>]\n       oupdate waive add|list|remove --state-dir DIR ...\n       oupdate image <old-ref> <new-ref> [--platform linux/amd64] [--reviewer JSON] [--second-reviewer JSON] [--now ISO] [--json FILE]\n       oupdate vendor claude-code <version> [--cooldown-days N] [--json FILE]\n       oupdate targets --apply [--dry-run] --config FILE [--target ID]...\n       oupdate targets parity --record FILE --script-log FILE --date YYYY-MM-DD --ledger FILE [--target ID]\n       oupdate skills add <folder|git address> [--path DIR] [--ref REF] [--name NAME] [--into DIR] [--state-dir DIR]\n       oupdate skills check [--dir DIR]... [--state-dir DIR]\n       oupdate plugins add <plugin>@<marketplace> [--into-config DIR] [--state-dir DIR]\n       oupdate models install <org>/<model> [--config FILE] [--dir DIR] [--dry-run]\n       oupdate firewall-grant [--config FILE] [--user NAME]\n       oupdate os-update-grant [--config FILE] [--user NAME]\n       oupdate setup [--provider ID] [--model NAME] [--key keychain|file:PATH|env|none] [--dry-run] [--list]\n       oupdate deploy --hosts a,b,c --ref vX.Y.Z [--config FILE] [--dir DIR] [--repo URL] [--dry-run]`);
     const args = parseReviewArgs(rest);
     const r = await runReview(args);
     if (args.json) writeFileSync(args.json, JSON.stringify(r, null, 2) + "\n");
