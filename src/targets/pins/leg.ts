@@ -151,6 +151,8 @@ export function pinBumpRunner(deps: PinLegDeps): LegRunner<PinBumpLeg> {
     }
 
     const nc = Object.keys(leg.notChecked).length;
+    /** A review that could not run or gave no verdict: the leg's result must say so. */
+    let notReviewed = false;
     const done = (head: string, trouble = false): LegResult => {
       const parts = [head];
       if (held.length) parts.push(`held: ${held.join(", ")}`);
@@ -159,7 +161,7 @@ export function pinBumpRunner(deps: PinLegDeps): LegRunner<PinBumpLeg> {
       if (errors.length) parts.push(`error: ${errors.join(", ")}`);
       if (unknown.length) parts.push(`not checked: unknown pins ${unknown.join(" ")}`);
       if (nc) parts.push(`not checked: ${nc} pin${nc === 1 ? "" : "s"} (see log)`);
-      return { lines, summary: parts.join("; "), trouble: trouble || flagged.length > 0 || errors.length > 0 || unknown.length > 0 };
+      return { lines, summary: parts.join("; "), trouble: trouble || flagged.length > 0 || errors.length > 0 || unknown.length > 0, ...(notReviewed ? { notReviewed } : {}) };
     };
 
     const proposal = () => {
@@ -223,6 +225,7 @@ export function pinBumpRunner(deps: PinLegDeps): LegRunner<PinBumpLeg> {
           crash = msg(e);
         }
         if (!rv) {
+          notReviewed = true;
           errors.push(`${name} (artifact review of ${what}: ${crash})`);
           lines.push(`${name}: artifact review of ${what} failed: ${crash}`);
           ok = false;
@@ -230,6 +233,7 @@ export function pinBumpRunner(deps: PinLegDeps): LegRunner<PinBumpLeg> {
         }
         if (rv.decision !== "land") {
           const bad = rv.layers.filter((l) => l.verdict === "stop" || l.verdict === "error");
+          if (bad.some((l) => l.layer === "reviewer" && l.verdict === "error")) notReviewed = true;
           (bad.some((l) => l.verdict === "stop") ? flagged : errors).push(`${name} ${a.change.to}`);
           lines.push(`${name}: artifact review of ${what} held it: ${bad.map((l) => `${l.layer} ${l.verdict}: ${stripTerminal(l.detail)}`).join("; ") || "held"}`);
           ok = false;
@@ -250,6 +254,7 @@ export function pinBumpRunner(deps: PinLegDeps): LegRunner<PinBumpLeg> {
     const v = await reviewPins(deps.reviewer, { pinsPath: leg.pinsPath, changes, diff: pinsDiff(file, next) });
     lines.push(`pins review: ${v.verdict} (${stripTerminal(v.detail)})`, ...(v.text ? v.text.split("\n").map((l) => `│ ${stripTerminal(l)}`) : []));
     if (v.verdict === "FLAG") return done(`pins FLAGGED by ${stripTerminal(v.detail)} (${list})`, true);
+    if (v.verdict === "error") notReviewed = true;
     if (v.verdict === "error") return done(`pins review error: ${stripTerminal(v.detail)} (${list})`, true);
     if (ctx.dryRun) return done(`pins would propose ${branch} (${list})`);
 

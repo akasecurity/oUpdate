@@ -37,6 +37,7 @@ export interface GceLegDeps {
 interface VmResult {
   summary: string;
   trouble: boolean;
+  notReviewed?: boolean;
 }
 
 /** The patch is not sent this close to the end of the run's 2 h binding (the request itself takes seconds to arrive). */
@@ -144,7 +145,8 @@ async function oneVm(vm: string, leg: OsPackagesLeg, ctx: LegContext, g: OpenGce
   lines.push(...v.lines);
   if (!v.approved) {
     const who = v.first !== "APPROVE" ? `first ${v.first}` : `second ${v.second}`;
-    return { summary: `blocked (review: ${who}) · held ${inv.candidates.length}`, trouble: true };
+    const notReviewed = v.first === "unavailable" || v.second === "unavailable";
+    return { summary: `blocked (review: ${who}) · held ${inv.candidates.length}`, trouble: true, notReviewed };
   }
   const names = new Set(rules.eligible.map((c) => c.name));
   if (!leg.apply || ctx.dryRun) return { summary: `would patch ${names.size}${heldTail(nHeld)}`, trouble: false };
@@ -168,6 +170,7 @@ export async function osPackagesLeg(leg: OsPackagesLeg, ctx: LegContext, deps: G
   const lines: string[] = [];
   const parts: string[] = [];
   let trouble = false;
+  let notReviewed = false;
   const sr = await readSeen(deps.fs, leg.seenTo);
   const latch = deps.latch;
   if (!sr.ok) {
@@ -192,6 +195,7 @@ export async function osPackagesLeg(leg: OsPackagesLeg, ctx: LegContext, deps: G
     lines.push(`--- vm ${vm} ---`, ...vmLines, `${vm}: ${r.summary}`);
     parts.push(`${vm}: ${r.summary}`);
     trouble ||= r.trouble;
+    notReviewed ||= !!r.notReviewed;
   }
   if (seen && !ctx.dryRun) {
     const err = await writeSeen(deps.fs, leg.seenTo, seen);
@@ -201,5 +205,5 @@ export async function osPackagesLeg(leg: OsPackagesLeg, ctx: LegContext, deps: G
       latch.stopped ??= ctx.target.id;
     }
   }
-  return { lines, summary: parts.join(" · "), trouble };
+  return { lines, summary: parts.join(" · "), trouble, ...(notReviewed ? { notReviewed } : {}) };
 }

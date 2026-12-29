@@ -153,6 +153,7 @@ async function runTarget(t: Target, deps: TargetDeps, opts: RunOptions, latch: P
       } catch (e) {
         result = { lines: [], summary: `error: ${msg(e)}`, trouble: true };
       }
+      if (result.notReviewed && !result.summary.startsWith("not reviewed")) result = { ...result, summary: `not reviewed — ${result.summary}` };
       lines.push(`--- ${leg.kind} ---`, ...result.lines, `${leg.kind}: ${result.summary}`);
       legs.push({ kind: leg.kind, result });
     }

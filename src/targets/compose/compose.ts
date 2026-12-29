@@ -82,7 +82,7 @@ export async function composeLeg(leg: ComposeLeg, ctx: LegContext, reach: OpenBr
   if (hits.length || !v.approved) {
     const why = hits.length ? `pre-gate: ${hits.length} hit${hits.length === 1 ? "" : "s"}` : v.first !== "APPROVE" ? `review: first ${v.first}` : `review: second ${v.second}`;
     const notReviewed = v.first === "unavailable" || v.second === "unavailable";
-    return { lines, summary: `${notReviewed ? "not reviewed — " : ""}blocked (${refs.length} changed — ${why})${held}`, trouble: true, parity, notReviewed };
+    return { lines, summary: `blocked (${refs.length} changed — ${why})${held}`, trouble: true, parity, notReviewed };
   }
   // An image is never taken without a person: the review is a list of changes, and a list can miss one. Two APPROVEs end here too.
   lines.push(NOT_UNATTENDED);

@@ -161,6 +161,15 @@ describe("runTargets", () => {
     expect(JSON.parse(files.get("/parity/host-a.jsonl")!.trim()).notReviewed).toEqual(["docker-compose"]);
   });
 
+  test("an APPROVE the reviewer could not verify is not counted, also in the numbered answer form", async () => {
+    const first = { ...fakeReviewer("first-model", "1. none\n2. Verdict: APPROVE").reviewer, lastUnverified: () => true };
+    const moved = { ...ANSWERS, "compose.state": ans([["CONFIG", X("c")], ["SVC", "app-a", "registry.example/team/app-a:1", A("b"), A("b")]]) };
+    const { fs, files } = memFs();
+    const { results } = await runTargets(cfg(BROKER_BOX), { exec: targetExec({ answers: moved }).exec, fs, rev: "r", pinBump: pinOk, reviewers: { first, second: reviewers().second }, registry: REG }, { dryRun: false, now: NOW });
+    expect(results[0]!.summary).toStartWith("not reviewed — blocked (1 changed — ");
+    expect(JSON.parse(files.get("/parity/host-a.jsonl")!.trim())).toMatchObject({ verdict: { first: "unavailable", second: "not asked" }, notReviewed: ["docker-compose"] });
+  });
+
   test("a dry run does not ask the reviewers, and one run asks each pair once", async () => {
     let asked = 0;
     const counting = { ...fakeReviewer("second-model", "APPROVE").reviewer, ready: async () => (asked++, undefined) };

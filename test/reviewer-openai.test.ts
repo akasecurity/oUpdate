@@ -273,6 +273,12 @@ describe("openaiReviewer expectHeaders", () => {
     }
   });
 
+  test("a value ending in * refuses a header sent twice", async () => {
+    const { base } = serve("family-q5, other-model", "APPROVE\ntwo answers");
+    const r = openaiReviewer({ name: "local", baseUrls: [base], model: "m", retryDelaysMs: [1, 1], expectHeaders: { "x-served-by": "family-*" } });
+    await expect(r.review("x")).rejects.toThrow("x-served-by");
+  });
+
   test("with a value ending in *, a FLAG from any other model or with no header still stands", async () => {
     for (const served of ["other-family-q5", undefined]) {
       const { base } = serve(served, "FLAG\nreads credentials");

@@ -367,6 +367,14 @@ describe("pin-bump leg", () => {
     expect(r.summary).toStartWith("pins review error: no reviewer configured (cli 1.2.3→1.2.4)");
     expect(s.verbs()).toEqual(["show", "show-ref"]);
   });
+  test("a review that could not run marks the leg not reviewed, for the pins and for a release artifact", async () => {
+    const s = setup({ npmLatest: "1.2.4", answers: [] });
+    s.dropReviewer();
+    expect((await s.run()).notReviewed).toBe(true);
+    expect((await setup({ npmLatest: "1.2.4", npmReview: new Error("router: 503") }).run()).notReviewed).toBe(true);
+    expect((await setup({ npmLatest: "1.2.4" }).run()).notReviewed).toBeUndefined();
+  });
+
   // Final review: a repeat proposal must not hide a missing proposal or an unpushed branch.
   test("already proposed with no proposal on disk is trouble", async () => {
     const s = setup({ npmLatest: "1.2.4", exists: true });

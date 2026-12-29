@@ -11,6 +11,7 @@ import { approvedAnswer } from "./compose/evidence.ts";
 export const PARITY_NIGHTS = 7;
 
 export interface NightFacts {
+  notReviewed?: true;
   changed: string[] | "unknown";
   plugins: string[] | "unknown";
   os: string;
@@ -34,6 +35,7 @@ const uniqSorted = (xs: string[]) => [...new Set(xs)].sort();
 export function recordFacts(r: OupRecord | undefined): NightFacts {
   if (!r || !r.checked) return { changed: "unknown", plugins: "unknown", os: "not checked", pregate: [], verdict: "not asked/not asked" };
   return {
+    ...(r.notReviewed?.length ? { notReviewed: true as const } : {}),
     changed: r.changed ? uniqSorted(r.changed) : "unknown",
     plugins: r.plugins ? uniqSorted(r.plugins) : "unknown",
     os: r.os ?? "not checked",
@@ -164,7 +166,9 @@ export interface NightCompare {
 
 export function compareNight(date: string, oup: NightFacts, script: NightFacts): NightCompare {
   const fields = Object.fromEntries(FIELDS.map((f) => [f, same(oup[f], script[f])])) as Record<Field, boolean>;
-  return { date, fields, match: FIELDS.every((f) => fields[f]), verdictOupdate: oup.verdict, verdictScript: script.verdict };
+  // A night whose reviewer was not reached never counts toward the streak, whatever the facts say.
+  const missed = !!oup.notReviewed;
+  return { date, fields, match: !missed && FIELDS.every((f) => fields[f]), verdictOupdate: missed ? "not reviewed" : oup.verdict, verdictScript: script.verdict };
 }
 
 export const LEDGER_HEAD = "date\tchanged\tplugins\tos\tpregate\tmatch\tstreak\tverdict-oupdate\tverdict-script\tadjudication";
@@ -229,7 +233,7 @@ export function addNight(rows: LedgerRow[], n: NightCompare): LedgerRow {
     streak: n.match ? (last && nextDay(last.date, n.date) ? last.streak : 0) + 1 : 0,
     verdictOupdate: n.verdictOupdate,
     verdictScript: n.verdictScript,
-    adjudication: n.verdictOupdate === n.verdictScript ? "" : "open",
+    adjudication: n.verdictOupdate === n.verdictScript || n.verdictOupdate === "not reviewed" ? "" : "open",
   };
 }
 

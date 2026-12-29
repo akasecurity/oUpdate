@@ -21,7 +21,7 @@ export interface OpenAIReviewerConfig {
   timeoutMs?: number;
   extraBody?: Record<string, unknown>;
   headers?: Record<string, string>;
-  /** Response headers a 2xx answer must carry. Names are compared case-insensitively, values exactly. */
+  /** Response headers a 2xx answer must carry. Names are compared case-insensitively, values exactly; a value ending in * accepts one value that starts with what precedes it. */
   expectHeaders?: Record<string, string>;
   /** Waits before each retry of a 503 or a refused connection (a local model cold-loading); default about 21 s in all; a 503's Retry-After can lengthen a wait (never shorten it) and earns one more try. */
   retryDelaysMs?: number[];
@@ -131,7 +131,7 @@ function unexpectedHeader(headers: Headers, expect: Record<string, string> | und
     const got = headers.get(name);
     // Only the header's name: an expected value can be config (a route URL with a credential), a received one is the server's.
     // A trailing * asks for a start: one of a family of names, whatever follows.
-    const ok = want.endsWith("*") ? got !== null && got.startsWith(want.slice(0, -1)) : got === want;
+    const ok = want.endsWith("*") ? got !== null && got.startsWith(want.slice(0, -1)) && !got.slice(want.length - 1).includes(",") : got === want;
     if (!ok) return got === null ? `answer header ${name} missing` : `answer header ${name} did not match the expected value`;
   }
   return;

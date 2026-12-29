@@ -23,6 +23,7 @@ export interface LegKind {
   parse(v: unknown, where: string): PluginLeg;
   /** Why the leg cannot run on this target's reach and OS (config error text), or undefined. */
   check?(l: PluginLeg, r: Reach, os: string, reg: Registry): string | undefined;
+  /** Set `notReviewed` on the result when a reviewer gave no usable answer; the run then says so in the summary and the parity line. */
   run(l: PluginLeg, ctx: LegContext, deps: { reviewers: ReviewerPair }): Promise<LegResult>;
 }
 

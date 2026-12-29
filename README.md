@@ -650,7 +650,7 @@ The leg reads the compose state, each ref's candidate from the registry (no pull
 
 `apply` and `prune` in the target's file are read and have no effect on images: the leg reviews, reports what it found and holds every service for a person. The review prompt fences all image text as untrusted data.
 
-`parityTo` appends one JSON line per real run: the changed images, plugin updates, OS line, pre-gate hits and the two reviewers' opinions. `oupdate targets parity --record FILE --script-log FILE --date YYYY-MM-DD --ledger FILE` compares that night with the previous updater's log for the same night and appends a row to the ledger tsv. Any difference in the deterministic fields resets the count of matching nights, and a night with no row restarts it: the count is of consecutive calendar nights. A verdict difference stays "open" until someone writes who was right into the row's last column.
+`parityTo` appends one JSON line per real run: the changed images, plugin updates, OS line, pre-gate hits and the two reviewers' opinions, and `notReviewed` with the legs whose reviewer gave no usable answer. `oupdate targets parity --record FILE --script-log FILE --date YYYY-MM-DD --ledger FILE` compares that night with the previous updater's log for the same night and appends a row to the ledger tsv. Any difference in the deterministic fields resets the count of matching nights, and a night with no row restarts it: the count is of consecutive calendar nights. A night with `notReviewed` never counts. A verdict difference stays "open" until someone writes who was right into the row's last column.
 
 ### Target plugins
 
