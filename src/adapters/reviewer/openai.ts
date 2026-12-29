@@ -130,7 +130,9 @@ function unexpectedHeader(headers: Headers, expect: Record<string, string> | und
   for (const [name, want] of Object.entries(expect)) {
     const got = headers.get(name);
     // Only the header's name: an expected value can be config (a route URL with a credential), a received one is the server's.
-    if (got !== want) return got === null ? `answer header ${name} missing` : `answer header ${name} did not match the expected value`;
+    // A trailing * asks for a start: one of a family of names, whatever follows.
+    const ok = want.endsWith("*") ? got !== null && got.startsWith(want.slice(0, -1)) : got === want;
+    if (!ok) return got === null ? `answer header ${name} missing` : `answer header ${name} did not match the expected value`;
   }
   return;
 }

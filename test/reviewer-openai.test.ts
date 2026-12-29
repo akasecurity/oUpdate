@@ -259,6 +259,20 @@ describe("openaiReviewer expectHeaders", () => {
     return { hits, base: `http://127.0.0.1:${s.port}` };
   }
 
+  test("a value ending in * accepts any answer header that starts with what is before it", async () => {
+    const { base } = serve("family-small-q5", "APPROVE\nsame family");
+    const r = openaiReviewer({ name: "local", baseUrls: [base], model: "m", retryDelaysMs: [1, 1], expectHeaders: { "x-served-by": "family-*" } });
+    expect(await r.review("x")).toBe("APPROVE\nsame family");
+  });
+
+  test("a value ending in * still refuses another start and a missing header", async () => {
+    for (const served of ["other-family-q5", undefined]) {
+      const { base } = serve(served, "APPROVE\nsomeone else");
+      const r = openaiReviewer({ name: "local", baseUrls: [base], model: "m", retryDelaysMs: [1, 1], expectHeaders: { "x-served-by": "family-*" } });
+      await expect(r.review("x")).rejects.toThrow("x-served-by");
+    }
+  });
+
   test("a matching response header passes", async () => {
     const { hits, base } = serve("local", "APPROVE\nserved locally");
     const r = openaiReviewer({ name: "local", baseUrls: [base], model: "m", retryDelaysMs: [1, 1], expectHeaders: { "x-served-by": "local" } });
