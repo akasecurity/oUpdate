@@ -26,7 +26,7 @@ import type { LockedFile } from "./lockfile/types.ts";
 import { failureTail, maskSecrets } from "./apply/failure-tail.ts";
 import { parseHostCommand, hostMain, applyMain, ownerWaiterMain, readinessMain, sweepReadMain, pluginInventoryMain, skillsInventoryMain, cruftMain, outcomeMain, firewallGrantMain, osUpdateGrantMain, modelsMain, localLines, ConfigReadError, ConfigMistake } from "./host/cli.ts";
 import { launchdPlist } from "./host/launchd.ts";
-import { killLive, realExec } from "./apply/exec.ts";
+import { killLive, killNow, realExec } from "./apply/exec.ts";
 import { SIGHUP_IGNORED_AT_START, stopSignalsToHandle } from "./sighup.ts";
 import { realFs } from "./apply/fs.ts";
 import { spawnRunner } from "./host/probe.ts";
@@ -648,6 +648,8 @@ if (import.meta.main) {
         process.exit(2);
       }
       const out = (l: string) => console.log(l);
+      // The reader runs in its own process group, so a terminal's Ctrl-C does not reach it.
+      for (const sig of stopSignalsToHandle(Object.keys(SIGNAL_RC) as (keyof typeof SIGNAL_RC)[], SIGHUP_IGNORED_AT_START)) process.on(sig, () => (killNow(), process.exit(SIGNAL_RC[sig])));
       if ("verb" in args) process.exit(await checkSkills(args, { reader: claudeReader(realExec), out }));
       process.exit(await addSkill(args, { exec: realExec, reader: claudeReader(realExec), out }));
     }

@@ -63,6 +63,9 @@ export function claudeReader(exec: Exec): Reviewer {
     name: "claude",
     async review(prompt) {
       const cwd = mkdtempSync(join(tmpdir(), "oupdate-read-"));
+      // A stop by signal exits without reaching the finally.
+      const drop = () => rmSync(cwd, { recursive: true, force: true });
+      process.once("exit", drop);
       try {
         const argv = ["claude", "-p", "--safe-mode", "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence",
           "--system-prompt", "You review text you are given. You have no tools.", "--output-format", "text"];
@@ -71,7 +74,8 @@ export function claudeReader(exec: Exec): Reviewer {
         if (r.rc !== 0) throw new Error(`claude exit ${r.rc}: ${line(r.err.trim() || r.out.trim())}`);
         return r.out;
       } finally {
-        rmSync(cwd, { recursive: true, force: true });
+        process.off("exit", drop);
+        drop();
       }
     },
   };
@@ -358,6 +362,8 @@ export async function readSkill(name: string, files: Map<string, TreeEntry>, ask
 
 export async function addSkill(a: AddArgs, d: AddDeps): Promise<number> {
   const stage = mkdtempSync(join(tmpdir(), "oupdate-skill-"));
+  const dropStage = () => rmSync(stage, { recursive: true, force: true });
+  process.once("exit", dropStage);
   try {
     const git = isGit(a.source);
     const name = a.name ?? basename((a.path ?? (git ? a.source : resolve(a.source))).replace(/\/+$/, "")).replace(/\.git$/, "");
@@ -379,7 +385,7 @@ export async function addSkill(a: AddArgs, d: AddDeps): Promise<number> {
     if (why) throw new Refusal(why);
     const hash = treeHash(tree.files);
     const flagged = flagFor(a.stateDir, hash);
-    if (flagged !== undefined) throw new Refusal(`held by an earlier check: ${flagged}`);
+    if (flagged !== undefined) throw new Refusal(`held by an earlier check: ${flagged} (kept in ${join(a.stateDir, "skill-checks.json")}; to have it read again, remove that entry)`);
 
     const read = await readSkill(name, tree.files, d.reader, (own, count) => d.out(`reading ${own}: ${count} file(s), with ${d.reader.name}`));
     if (read.verdict === "none") throw new Refusal(`no reader gave a verdict, so it was not read${read.why ? `: ${read.why}` : ""}`);
@@ -409,7 +415,8 @@ export async function addSkill(a: AddArgs, d: AddDeps): Promise<number> {
     d.out(`not installed: ${e instanceof Error ? e.message : String(e)}`);
     return 1;
   } finally {
-    rmSync(stage, { recursive: true, force: true });
+    process.off("exit", dropStage);
+    dropStage();
   }
 }
 
