@@ -57,6 +57,8 @@ export interface RelRecord {
   oldTries?: number;
   /** A stop at step run gave the turn back (after with none): the next run asks before again, ahead of any restart. */
   turnBack?: boolean;
+  /** A stop called after with none and it ran: the host is in service until before is asked again. */
+  turnGiven?: boolean;
 }
 
 export interface RelDeps {
@@ -171,6 +173,7 @@ export class Release {
 
   /** What a failed proof of the old version means for the host: out of service only when a before took it out. */
   private hostWords(): string {
+    if ((this.rec ?? this.closedRec)?.turnGiven) return "the host was given back at a stop (after with none), so it is in service; a person checks the old version";
     return this.d.b.release?.before ? "the host stays out until a person acts" : "oUpdate did not take the host out of service (no before is configured)";
   }
   private mayRun(rec: RelRecord | undefined = this.rec): boolean {
@@ -212,6 +215,8 @@ export class Release {
   private loaded = false;
   /** The record of an entry that ended (its facts are still the ones a notice of this run speaks of). */
   private closedRec?: RelRecord;
+  /** The restart and command of the new version were started in this run and gave no verdict. */
+  private provingNew = false;
   /** The entry ended in a hold: the person acts, the record is not worked on. */
   private heldNow = false;
   /** The release block is gone from the config: no hook is run. */
@@ -361,8 +366,8 @@ export class Release {
       if (!r0) return;
       // Owed before any command of the stop work runs (nothing is sent at a stop).
       if (this.mayRun(r0)) await this.reason(`the run was stopped at step ${r0.step}`).catch(() => {});
-      // A proof stopped every time would be tried without end: the third stop is a not-judged verdict, counted as one try like a cut-off attempt.
-      if (r0.step === "run" && r0.served && !r0.turnBack && r0.verdict === undefined) await this.countStop(r0).catch(() => {});
+      // A proof stopped every time would be tried without end: the stops are counted, and the next run makes one not-judged try of the third.
+      if (this.provingNew) await this.countStop(r0.to).catch(() => {});
       try {
         const said = await this.settleRenames(r0, true);
         if (said) lg(`  ${this.name}: stopped — ${said}`);
@@ -397,6 +402,7 @@ export class Release {
         return;
       }
       const ok = await this.callAfter(this.rec ?? r, "none", true);
+      if (ok === true) await this.save({ ...(this.rec ?? r), turnGiven: true }).catch(() => {});
       lg(`  ${this.name}: stopped — after (none) ${ok === true ? "ran" : "FAILED, owed by the next run"}`);
       return;
     }
@@ -671,37 +677,43 @@ export class Release {
     return { kind: "result", status: "held", note: `${this.name} held: ${oneNote(why)}` };
   }
 
-  private async countStop(rec: RelRecord): Promise<void> {
-    const u = await this.unjudgedState(rec.to);
-    const stops = u.stops + 1;
-    await this.writeUnjudged(rec.to, { ...u, stops });
-    if (stops >= UNJUDGED_TRIES) await this.save({ ...(this.rec ?? rec), verdict: "unjudged", why: "the proof was stopped three times", result: "unjudged" });
+  private async countStop(to: string): Promise<void> {
+    const u = await this.unjudgedState(to);
+    await this.writeUnjudged(to, { ...u, stops: u.stops + 1 });
   }
 
-  /** A swap that failed is one try of this version that reached no verdict: the third holds the version. It adds no wait, the next run tries again as before. */
+  /** A swap that failed, counted apart from the not-judged tries: the third holds the version. It adds no wait, the next run tries again as before. */
   private async countSwapFailure(rec: RelRecord): Promise<void> {
+    // A rename that our own stop ended says nothing about the swap.
+    if (this.d.isStopping()) return;
     const u = await this.unjudgedState(rec.to);
-    const tries = u.tries + 1;
-    await this.writeUnjudged(rec.to, { ...u, tries });
-    if (tries < UNJUDGED_TRIES) return;
+    const swaps = u.swaps + 1;
+    await this.writeUnjudged(rec.to, { ...u, swaps });
+    if (swaps < UNJUDGED_TRIES) return;
     await this.writeHold({ ...rec, verdict: "unjudged" }, "the swap failed every time");
-    await this.reason(`${rec.to} is held on this host: its swap failed ${tries} times. It is not that the version is bad.`, "swap failed");
+    await this.reason(`${rec.to} is held on this host: its swap failed ${swaps} times. It is not that the version is bad.`, "swap failed");
   }
 
-  private async writeUnjudged(to: string, state: { tries: number; last: number; stops?: number }): Promise<void> {
+  /** An open record must not swap this version in: it is held, or its proof was stopped so often that the gate counts it first. */
+  private async blocked(to: string): Promise<boolean> {
+    const h = await readHold({ read: this.d.read, stateDir: this.d.stateDir, b: this.d.b });
+    return h?.version === to || (await this.unjudgedState(to)).stops >= UNJUDGED_TRIES;
+  }
+
+  private async writeUnjudged(to: string, state: { tries: number; last: number; stops?: number; swaps?: number }): Promise<void> {
     await this.d.mkdir(releaseDir(this.d.stateDir, this.name));
     await this.d.write(unjudgedFile(this.d.stateDir, this.name), `${JSON.stringify({ version: to, ...state })}\n`);
   }
 
-  private async unjudgedState(to: string): Promise<{ tries: number; last: number; stops: number }> {
+  private async unjudgedState(to: string): Promise<{ tries: number; last: number; stops: number; swaps: number }> {
     const text = await this.d.read(unjudgedFile(this.d.stateDir, this.name)).catch(() => undefined);
     try {
-      const j = JSON.parse(text ?? "null") as { version?: unknown; tries?: unknown; last?: unknown; stops?: unknown } | null;
-      if (j && j.version === to && typeof j.tries === "number" && typeof j.last === "number") return { tries: j.tries, last: j.last, stops: typeof j.stops === "number" ? j.stops : 0 };
+      const j = JSON.parse(text ?? "null") as { version?: unknown; tries?: unknown; last?: unknown; stops?: unknown; swaps?: unknown } | null;
+      if (j && j.version === to && typeof j.tries === "number" && typeof j.last === "number") return { tries: j.tries, last: j.last, stops: typeof j.stops === "number" ? j.stops : 0, swaps: typeof j.swaps === "number" ? j.swaps : 0 };
     } catch {
       /* a record that cannot be read counts as none */
     }
-    return { tries: 0, last: 0, stops: 0 };
+    return { tries: 0, last: 0, stops: 0, swaps: 0 };
   }
 
   /** Before a release is started: a version held on this host is not tried again, and a version that was not judged waits its 20 hours. undefined: go on. */
@@ -717,7 +729,16 @@ export class Release {
       d.say(`${to} is held on this host (${h.why}); not tried, staged or downloaded again`);
       return { kind: "result", status: "unchecked", note: `${this.name}: ${to} is held on this host` };
     }
-    const u = await this.unjudgedState(to);
+    let u = await this.unjudgedState(to);
+    if (u.stops >= UNJUDGED_TRIES && !d.dryRun) {
+      u = { ...u, tries: u.tries + 1, last: d.now(), stops: 0 };
+      await this.writeUnjudged(to, u);
+      if (u.tries >= UNJUDGED_TRIES) {
+        await this.writeHold({ to, verdict: "unjudged" }, "never judged");
+        await this.reason(`${to} was never judged: ${u.tries} tries ended without a verdict, the last by stops. ${to} is held on this host, it is not that the version is bad.`, `${to} was never judged`);
+        return { kind: "result", status: "held", note: `${this.name} held: ${to} was never judged (${u.tries} tries)` };
+      }
+    }
     if (u.last > 0 && d.now() - u.last < UNJUDGED_WAIT_MS) {
       d.say(`${to} was not judged ${u.tries} time${u.tries === 1 ? "" : "s"}; it is asked again after 20 hours`);
       return { kind: "result", status: "unchecked", note: `${this.name}: ${to} not judged, tried again later` };
@@ -859,7 +880,7 @@ export class Release {
           } else if (cur === rec.from && k.backup === "none" && k.staged === "dir" && k.app === "dir") {
             // A resumed record at swap with the old bundle in place: the turn may have been given back since (a stop) or never kept. With a before, it is given back
             // and the release starts over, so before is asked again.
-            if (resumed && this.rel.before) {
+            if (resumed && (this.rel.before || (await this.blocked(rec.to)))) {
               const stopped = await this.giveTurnBack(rec);
               if (stopped) return stopped;
               await this.close();
@@ -910,7 +931,7 @@ export class Release {
               }
               if (out === "failed") return this.hold(`turn-${at}`, `before refused the turn to restart ${rec.to}, after was not called`);
             }
-            rec = { ...rec, turnBack: false };
+            rec = { ...rec, turnBack: false, turnGiven: undefined };
             await this.save(rec);
           }
           if (rec.attempts >= 3) {
@@ -926,7 +947,9 @@ export class Release {
           // A new attempt starts: the memory of what was told is emptied (with a before or without), what happens now is told by the state it leaves.
           await this.forgetTold();
           await this.save(rec);
+          this.provingNew = true;
           const res = await this.attempt(rec, rec.to, false);
+          if (res !== "stopped") this.provingNew = false;
           if (res === "stopped") {
             // A child killed by our own stop is no verdict and no counted attempt.
             await this.save({ ...(this.rec ?? rec), attempts: Math.max(0, rec.attempts - 1) }).catch(() => {});
@@ -995,7 +1018,7 @@ export class Release {
             if (tries >= UNJUDGED_TRIES) {
               await this.writeHold(rec, "never judged");
               // The notice goes before the record is closed: a cut in between sends it again, never not at all.
-              await this.reason(`${rec.to} was never judged: it could not be judged ${tries} times (the command's exit ${NOT_NOW_RC}, an error, or an attempt that was cut off), ${rec.from} was proven again. ${rec.to} is held on this host, it is not that the version is bad.`, `${rec.to} was never judged`);
+              await this.reason(`${rec.to} was never judged: it could not be judged ${tries} times (the command's exit ${NOT_NOW_RC}, an error, or an attempt that was cut off or stopped), ${rec.from} was proven again. ${rec.to} is held on this host, it is not that the version is bad.`, `${rec.to} was never judged`);
               await this.close();
               d.say(`${rec.to} was never judged (${tries} tries); held`);
               return { kind: "result", status: "held", note: `${this.name} held: ${rec.to} was never judged (${tries} tries)` };
@@ -1055,11 +1078,11 @@ export class Release {
     this.rec = rec;
     const tail = failureTail(this.lastOut).join(" | ");
     const where = rec.verdict === undefined ? `${rec.to} was not judged (a stop or an error), ` : `${rec.to} ${rec.verdict === "unjudged" ? "was not judged" : "failed its proof"} and was moved aside to ${rec.verdict === "unjudged" ? rec.staged : rec.failed}, `;
-    await this.reason(`${where}the proof of ${rec.from} did not pass (${why}); after was not called${tail ? `. Last lines: ${tail}` : ""}`, "OLD VERSION BACK BUT NOT PROVEN");
+    await this.reason(`${where}the proof of ${rec.from} did not pass (${why}); ${rec.turnGiven ? "after (none) had been called at a stop" : "after was not called"}${tail ? `. Last lines: ${tail}` : ""}`, "OLD VERSION BACK BUT NOT PROVEN");
     // The person is told first; then the hold of a version not judged (it is the bad path: held, with no count to wait on).
     if (rec.verdict === "unjudged") await this.writeHold(rec, "the old version could not be proven");
     await this.save(rec);
-    d.say(`${rec.to} ${rec.verdict === "bad" ? "failed" : "was not judged"}; ${rec.from} is back but NOT proven (${why}); after not called, ${this.hostWords()}`);
+    d.say(`${rec.to} ${rec.verdict === "bad" ? "failed" : "was not judged"}; ${rec.from} is back but NOT proven (${why}); ${rec.turnGiven ? "" : "after not called, "}${this.hostWords()}`);
     this.stopOff?.();
     this.stopOff = undefined;
     return { kind: "result", status: "failed", note: `${this.name} FAILED: ${rec.to} ${rec.verdict === "bad" ? "failed" : "was not judged"}, ${rec.from} is back but not proven, ${this.hostWords()}` };
@@ -1087,7 +1110,7 @@ export class Release {
     return { kind: "bad", why: r.timedOut ? "the command timed out" : `the command exited ${r.rc}` };
   }
 
-  private async writeHold(rec: RelRecord, why?: string) {
+  private async writeHold(rec: Pick<RelRecord, "to" | "verdict" | "why">, why?: string) {
     await this.d.mkdir(releaseDir(this.d.stateDir, this.name));
     const tmp = `${holdFile(this.d.stateDir, this.name)}.new`;
     await this.d.write(tmp, `${JSON.stringify({ version: rec.to, why: why ?? rec.why ?? "", kind: rec.verdict === "unjudged" ? "unjudged" : "bad" })}\n`);
@@ -1175,8 +1198,10 @@ export async function orphanRecords(d: { exec: Exec; read(p: string): Promise<st
   // One folder that cannot be read ends find with a nonzero code, but what it listed is still scanned.
   if (!r || (r.rc !== 0 && !r.out)) return [];
   const said: string[] = [];
-  for (const p of r.out.split("\0")) {
-    if (!p) continue;
+  for (const listed of r.out.split("\0")) {
+    if (!listed) continue;
+    // find on macOS 14 to 15.3 prints a doubled slash after an operand that ends in one.
+    const p = posix.normalize(listed);
     const dir = p.slice(0, p.lastIndexOf("/"));
     // A name may hold a slash: the folder under the root is the name, as releaseDir writes it.
     const name = dir.slice(root.length + 1);
