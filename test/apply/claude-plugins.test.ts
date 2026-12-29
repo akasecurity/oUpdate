@@ -835,6 +835,78 @@ describe("apply", () => {
     expect(w.reviews.length).toBe(1);
   });
 
+  describe("a candidate that Claude Code would add node_modules to is held before anything is installed (OUP-877)", () => {
+    const REASON = "held (the candidate has a package.json with dependencies and a bun.lock, package-lock.json or npm-shrinkwrap.json, so Claude Code would add unreviewed node_modules)";
+    const withFiles = (extra: Record<string, string>, drop: string[] = []) => {
+      const cand = tree({ "a.md": "two\n", ".claude-plugin/plugin.json": '{"version":"1.1.0"}\n', "package.json": '{"dependencies":{"left-pad":"1.3.0"}}\n', ...extra });
+      for (const d of drop) cand.delete(d);
+      return cand;
+    };
+    const world = (cand: Map<string, TreeEntry>, extra: Partial<Parameters<typeof thirdWorld>[0]> = {}) => thirdWorld({ trees: { [`${MK}/third-mkt/t`]: cand, [cache("t@third-mkt", "1.0.0")]: OLD }, landed: cand, ...extra });
+    // Seen with claude 2.1.358: a real claude plugin install adds node_modules for these three only.
+    test.each([["bun.lock"], ["package-lock.json"], ["npm-shrinkwrap.json"], ["Package-Lock.json"]])("%s with a package.json that names dependencies: held with the reason, no review, no update, no rollback", async (name) => {
+      // Fails on: the holdAlways of the claude adapter: the update ran, Claude Code added node_modules, and the lane rolled it back.
+      const w = world(withFiles({ [name]: "{}\n" }));
+      const r = await w.go();
+      expect(r.rows[0]).toContain(REASON);
+      expect(r.rows[0]).not.toContain("FAILED");
+      expect(r.rows[0]).not.toContain("waive");
+      expect(r.updated).toEqual([]);
+      expect(w.reviews).toEqual([]);
+      expect(w.calls.some((c) => c.startsWith("claude plugin update"))).toBe(false);
+      expect(w.calls.some((c) => c.includes("rm -rf") && c.includes(cache("t@third-mkt", "1.1.0")))).toBe(false);
+    });
+    test.each([["dependencies"], ["devDependencies"], ["optionalDependencies"], ["peerDependencies"]])("a package.json that names %s is enough", async (k) => {
+      // Fails on: reading only one of the four keys: seen with a real claude that each of them is installed.
+      const w = world(withFiles({ "package.json": JSON.stringify({ [k]: { "left-pad": "1.3.0" } }), "bun.lock": "{}\n" }));
+      expect((await w.go()).rows[0]).toContain(REASON);
+    });
+    test.each([["yarn.lock"], ["pnpm-lock.yaml"], ["bun.lockb"]])("%s is no lockfile Claude Code installs from: reviewed and updated as before", async (name) => {
+      // Fails on: a lockfile list wider than what a real claude installs from: these three add no node_modules (its debug log says so).
+      const w = world(withFiles({ [name]: "x\n" }));
+      const r = await w.go();
+      expect(r.updated.length).toBe(1);
+      expect(w.reviews.length).toBe(1);
+    });
+    test.each([['{"name":"t"}'], ['{"dependencies":{}}'], ['{"dependencies":{},"devDependencies":{}}'], ["not json"]])("a package.json that names no dependencies (%s) with a lockfile adds nothing: reviewed and updated as before", async (pj) => {
+      // Fails on: holding on the two files alone: a real claude installs nothing for a package.json with no dependencies.
+      const w = world(withFiles({ "package.json": pj, "bun.lock": "{}\n" }));
+      expect((await w.go()).updated.length).toBe(1);
+    });
+    test("a waiver for the candidate's hash does not clear it, and the row offers no waiver", async () => {
+      // Fails on: the waiver check running before the hold: the update ran with the waiver and was only rolled back.
+      const cand = withFiles({ "bun.lock": "{}\n" });
+      const waiver = { eco: "claude-plugin", name: "t@third-mkt", version: "1.1.0", sha256: treeHash(cand), reason: "read it", who: "someone", at: "2026-12-09T00:00:00Z" };
+      const w = world(cand, { files: { [`${STATE}/waivers.json`]: JSON.stringify([waiver]) } });
+      const r = await w.go();
+      expect(r.rows[0]).toContain("held (the candidate has a package.json");
+      expect(r.rows[0]).not.toContain("waive");
+      expect(w.log.join("\n")).not.toContain("oupdate waive add");
+      expect(r.updated).toEqual([]);
+      expect(w.calls.some((c) => c.startsWith("claude plugin update"))).toBe(false);
+    });
+    test("a package.json with no lockfile is reviewed and updated as before", async () => {
+      // Fails on: a hold widened to any package.json: Claude Code runs no package install for it.
+      const w = world(withFiles({}));
+      const r = await w.go();
+      expect(r.updated.length).toBe(1);
+      expect(w.reviews.length).toBe(1);
+    });
+    test("a lockfile that is only in a folder below is not one Claude Code installs from", async () => {
+      // Fails on: the top-level check: a nested package.json and lockfile held a plugin Claude Code does not touch.
+      const w = world(withFiles({ "docs/package.json": '{"dependencies":{"x":"1"}}', "docs/bun.lock": "{}\n" }, ["package.json"]));
+      expect((await w.go()).updated.length).toBe(1);
+    });
+    test("the installed-equals-reviewed check is as it was: a candidate with no lockfile that lands with node_modules is still rolled back", async () => {
+      // Fails on: any loosening of `got !== reviewed` in applyOne.
+      const cand = tree({ "a.md": "two\n", ".claude-plugin/plugin.json": '{"version":"1.1.0"}\n' });
+      const landed = new Map(cand);
+      landed.set("node_modules/x/index.js", file("1\n"));
+      const w = thirdWorld({ trees: { [`${MK}/third-mkt/t`]: cand, [cache("t@third-mkt", "1.0.0")]: OLD }, landed });
+      expect((await w.go()).rows[0]).toContain("FAILED (installed files differ from the reviewed candidate");
+    });
+  });
+
   test("installed files that differ from the reviewed candidate are FAILED and notified", async () => {
     // Fails on: `got !== reviewed` in applyOne: a different tree than the one reviewed landed silently.
     const w = thirdWorld({ landed: tree({ "a.md": "three\n" }) });
@@ -888,18 +960,6 @@ describe("apply", () => {
     await w.go();
     expect(w.calls).toContain(`git -C ${stage} fetch --quiet --depth 1 --no-tags -- https://github.com/stranger/plugin.git ${SHA_NEW}`);
     expect(w.reviews.length).toBe(1);
-  });
-
-  test("SIDE FINDING (OUP-822): an update of a plugin that ships a lockfile lands with node_modules added by the install and is rolled back", async () => {
-    // Fails on: `got !== reviewed` in applyOne (lane.ts): the tree hash covers node_modules, which Claude Code adds after the copy when package.json and a lockfile are there.
-    const cand = tree({ "a.md": "two\n", ".claude-plugin/plugin.json": '{"version":"1.1.0"}\n', "package.json": '{"dependencies":{"left-pad":"1.3.0"}}\n', "bun.lock": "{}\n" });
-    const landed = new Map(cand);
-    landed.set("node_modules", { kind: "dir", mode: 0o755 });
-    landed.set("node_modules/left-pad/index.js", file("module.exports = 1\n"));
-    const w = thirdWorld({ trees: { [`${MK}/third-mkt/t`]: cand, [cache("t@third-mkt", "1.0.0")]: OLD }, landed });
-    const r = await w.go();
-    expect(r.rows[0]).toContain("t@third-mkt FAILED (installed files differ from the reviewed candidate");
-    expect(r.updated).toEqual([]);
   });
 
   test("a candidate that changed between the review and the install is rolled back: the old install is restored and the part FAILED", async () => {

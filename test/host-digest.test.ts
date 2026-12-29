@@ -799,6 +799,14 @@ describe("renderDigest: summary parts", () => {
     );
     expect(section(d, "Notes")).toBe("- plugins (profile-a): three@example-mkt unknown (npm source not handled)\n- plugins (profile-a): restart Claude Code sessions to load the updated plugins");
   });
+  test("a plugin held with no waiver offered is a Held item and a Waiting item that says no waiver clears it (OUP-877)", () => {
+    // Fails on: the held-without-waiver branch in pluginRow (digest.ts): the row was one raw Waiting line and not a Held item.
+    const why = "the candidate has a package.json with dependencies and a bun.lock, package-lock.json or npm-shrinkwrap.json, so Claude Code would add unreviewed node_modules";
+    const d = digest(`[notify] x\n${QUIET}  mas:  not checked — the App Store phase is not in oupdate\n  plugins: profile-a: 1 current; one@example-mkt 1.0.0 -> 1.1.0 held (${why})\n`);
+    expect(d).not.toContain("unrecognized");
+    expect(section(d, "Held")).toBe(`- one@example-mkt (profile-a, Claude Code plugin): ${why}`);
+    expect(section(d, "Waiting on you")).toBe("- one@example-mkt (profile-a): no waiver clears this hold; the plugin is not updated by oupdate until the candidate has no lockfile, or update it by hand");
+  });
   test("a pi-packages failure whose reason carries '; ' is one Waiting item, and a damaged shared verdicts file seen by both pi lanes is shown once", () => {
     // Fails on: laneRow (digest.ts) splitting a FAILED (...) part on the "; " inside its parentheses (lane.ts refuse() prints "<why>; fix it or remove it by hand; nothing was checked or written"), and pushing the settings lane's row and the pin lane's identical row twice.
     const reason = "FAILED (pi-package-verdicts.json is not a verdict list; fix it or remove it by hand; nothing was checked or written)";
