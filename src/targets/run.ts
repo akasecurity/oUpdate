@@ -102,7 +102,7 @@ async function reviewersHeld(pair: ReviewerPair, ctx: LegContext, latch: PatchLa
   }
   return p;
 }
-const held = (why: string): LegResult => ({ lines: [why], summary: `held — ${why}; the review runs when the reviewer is up`, trouble: false });
+const held = (why: string): LegResult => ({ lines: [why], summary: `not reviewed — held: ${why}; the review runs when the reviewer is up`, trouble: false, notReviewed: true });
 
 async function runLeg(leg: Leg, ctx: LegContext, deps: TargetDeps, latch: PatchLatch): Promise<LegResult> {
   const reg = deps.registry ?? EMPTY_REGISTRY;
@@ -160,6 +160,8 @@ async function runTarget(t: Target, deps: TargetDeps, opts: RunOptions, latch: P
   const res: TargetResult = { id: t.id, summary, trouble, lines };
   if (t.parityTo && !opts.dryRun) {
     const facts: ParityFacts = Object.assign({}, ...legs.map((l) => l.result.parity ?? {}));
+    const missed = legs.filter((l) => l.result.notReviewed).map((l) => l.kind);
+    if (missed.length) facts.notReviewed = missed;
     const record = { date: stamp(opts.now).slice(0, 10), target: t.id, rev: deps.rev, checked: h.ok, ...facts };
     try {
       await deps.fs.appendFile(t.parityTo, `${JSON.stringify(record)}\n`);

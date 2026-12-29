@@ -141,8 +141,24 @@ describe("runTargets", () => {
     const down = { ...fakeReviewer("second-model", "APPROVE").reviewer, ready: async () => "reviewer second-model not ready: http://router: 503" };
     const { results, rc } = await runTargets(cfg(BROKER_BOX), { exec, fs, rev: "r", pinBump: pinOk, reviewers: { first: reviewers().first, second: down }, registry: REG }, { dryRun: false, now: NOW });
     expect(rc).toBe(0);
-    expect(results[0]).toMatchObject({ trouble: false, summary: "held — reviewer second-model not ready: http://router: 503; the review runs when the reviewer is up" });
+    expect(results[0]).toMatchObject({ trouble: false, summary: "not reviewed — held: reviewer second-model not ready: http://router: 503; the review runs when the reviewer is up" });
     expect(requests.map((q) => q.params.verb)).toEqual(["self"]);
+  });
+
+  test("a night whose reviewer was not reached is recorded as not reviewed, never as a clean night", async () => {
+    const down = { ...reviewers().second, ready: async () => "reviewer second-model not ready: http://router: 503" };
+    const { fs, files } = memFs();
+    await runTargets(cfg(BROKER_BOX), { exec: targetExec({ answers: ANSWERS }).exec, fs, rev: "r", pinBump: pinOk, reviewers: { first: reviewers().first, second: down }, registry: REG }, { dryRun: false, now: NOW });
+    expect(JSON.parse(files.get("/parity/host-a.jsonl")!.trim())).toEqual({ date: "2026-10-25", target: "host-a", rev: "r", checked: true, notReviewed: ["docker-compose"] });
+  });
+
+  test("a reviewer that fails during the review leaves the leg marked not reviewed", async () => {
+    const first = { ...reviewers().first, review: async () => { throw new Error("router: 503"); } };
+    const moved = { ...ANSWERS, "compose.state": ans([["CONFIG", X("c")], ["SVC", "app-a", "registry.example/team/app-a:1", A("b"), A("b")]]) };
+    const { fs, files } = memFs();
+    const { results } = await runTargets(cfg(BROKER_BOX), { exec: targetExec({ answers: moved }).exec, fs, rev: "r", pinBump: pinOk, reviewers: { first, second: reviewers().second }, registry: REG }, { dryRun: false, now: NOW });
+    expect(results[0]!.summary).toStartWith("not reviewed — blocked (1 changed — ");
+    expect(JSON.parse(files.get("/parity/host-a.jsonl")!.trim()).notReviewed).toEqual(["docker-compose"]);
   });
 
   test("a dry run does not ask the reviewers, and one run asks each pair once", async () => {
