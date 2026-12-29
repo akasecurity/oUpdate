@@ -1,8 +1,9 @@
 // The release sequence of an app bundle (apply.appBundles[].release): the swap, restart and proof oUpdate does itself, on a file system that really moves names.
-import { afterEach, describe, expect, test } from "bun:test";
-import { backupsBeside, appBundleUpgrade, releaseDeps, type AppBundle, type AppEnv, type AppOptions } from "../../src/apply/appbundle.ts";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { backupsBeside, appBundleUpgrade, realAppNet, releaseDeps, type AppBundle, type AppEnv, type AppOptions } from "../../src/apply/appbundle.ts";
 import { holdFile, orphanRecords, parseRecord, recordPath, Release, UNJUDGED_TRIES, UNJUDGED_WAIT_MS, type RelDeps, type RelOut } from "../../src/apply/appbundle-release.ts";
 import { isStopping, killLive, onStop, realExec, resetStopping, runStopTasks, STOPPING_NOT_STARTED, type Exec } from "../../src/apply/exec.ts";
+import * as fs from "node:fs";
 import { mkdtempSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -110,6 +111,8 @@ function world(sc: Sc = {}, init?: (nodes: Map<string, Node>) => void) {
     /** Cut right after the n-th call of this command (instead of by operation count). */
     cutOnCall: undefined as undefined | { which: Which; n: number },
     _stopping: false,
+    /** A stop comes during every command of this version. */
+    stopOnCommand: undefined as undefined | string,
     get stopping() {
       return this._stopping;
     },
@@ -260,7 +263,7 @@ function world(sc: Sc = {}, init?: (nodes: Map<string, Node>) => void) {
     if (cmd === "/usr/sbin/spctl") return { rc: 0, out: "", err: `${a.at(-1)}: accepted\nsource=Notarized Developer ID\norigin=Developer ID Application: X (TEAMAAAAA1)\n` };
     if (cmd === "/usr/bin/find" && a.includes("release.json")) {
       const root = a[0]!.replace(/\/$/, "");
-      return { rc: 0, out: [...nodes].filter(([p, n]) => n.kind === "file" && p.startsWith(`${root}/`) && p.endsWith("/release.json") && p.split("/").length === root.split("/").length + 2).map(([p]) => p).join("\0"), err: "" };
+      return { rc: 0, out: [...nodes].filter(([p, n]) => n.kind === "file" && p.startsWith(`${root}/`) && p.endsWith("/release.json") && (!a.includes("-maxdepth") || p.split("/").length === root.split("/").length + 2)).map(([p]) => `${a[0]}/${p.slice(root.length + 1)}`).join("\0"), err: "" };
     }
     if (cmd === "/usr/bin/find") {
       // The listing as find prints it: the directories under the operand whose name matches one of the -name globs.
@@ -286,6 +289,7 @@ function world(sc: Sc = {}, init?: (nodes: Map<string, Node>) => void) {
       w.dead = true;
       throw new Cut();
     }
+    if (which === "command" && w.stopOnCommand === call.env.GATE_VERSION) w.stopping = true;
     tick();
     // A call that ended while the stop was under way is no answer to the release: the entry does not act on it.
     call.endedStopping = w.stopping;
@@ -2855,5 +2859,210 @@ describe("holds and notices that say only what is so", () => {
     const entry = (name: string, app: string) => ({ name, app, repo: "owner/example", asset: "x", stageOnly: true, release: rel });
     const parse = (...e: unknown[]) => parseApplyConfig(JSON.stringify({ apply: { appBundles: e, stateDir: "/s" } }), "h");
     expect(() => parse(entry("a", "/Applications/X.app"), entry("b", "/Applications//X.app"))).toThrow("is used by another entry");
+  });
+});
+
+describe("tries that never end (OUP-765)", () => {
+  const again = async (w: ReturnType<typeof world>) => {
+    // A stopped run ends its process, which the fake world says by Cut.
+    await w.cycle().catch((e) => {
+      if (!(e instanceof Cut)) throw e;
+    });
+    w.w.stopTasks.length = 0;
+    w.w.stopping = false;
+    w.w.clock += UNJUDGED_WAIT_MS + 1;
+  };
+
+  // Fails on: the count of a failed swap (countSwapFailure).
+  test("a swap that always fails holds the version after the third try", async () => {
+    const w = world({ mvFail: (from, to) => from === APP && to === BAK });
+    for (let i = 0; i < UNJUDGED_TRIES + 1; i++) await again(w);
+    expect(calls(w, "before")).toHaveLength(UNJUDGED_TRIES);
+    expect(w.snap().hold).toMatchObject({ version: "1.1.0" });
+    expect(w.w.notices.at(-1)).toContain("1.1.0 is held on this host");
+  });
+
+  // Fails on: the limit of oldTries before the old version's proof.
+  test.each([
+    ["the debt of a cut run", { step: "run", attempts: 1, served: true }, {}],
+    ["the going back", { step: "proof", attempts: 1, served: true, verdict: "bad", result: "fail" }, { [FAILED]: "1.1.0" }],
+  ] as [string, Record<string, unknown>, Record<string, string>][])("the old version's proof cut off three times ends as not proven: %s", async (_name, rec, extra) => {
+    const w = world({}, (n) => {
+      for (const [p, ver] of Object.entries(extra)) n.set(p, { kind: "dir", ver });
+      if (extra[FAILED]) n.delete(STAGED);
+      put(n, recOf(rec));
+    });
+    for (let i = 1; i <= 3; i++) {
+      w.w.cutOnCall = { which: "command", n: i };
+      await expect(w.cycle()).rejects.toBeInstanceOf(Cut);
+      w.w.stopTasks.length = 0;
+    }
+    w.w.cutOnCall = undefined;
+    const r = await w.cycle();
+    expect(r).toMatchObject({ status: "failed" });
+    expect(calls(w, "command")).toHaveLength(3);
+    expect(JSON.parse((w.nodes.get(REC) as { text: string }).text)).toMatchObject({ step: "unproven" });
+    expect(calls(w, "after")).toHaveLength(0);
+  });
+
+  // Fails on: the count of stopped proofs in stopWork.
+  test.each([false, true])("a proof stopped every time is not judged after the third stop (no before: %p)", async (noBefore) => {
+    const w = world({ noBefore });
+    w.w.stopOnCommand = "1.1.0";
+    for (let i = 0; i < UNJUDGED_TRIES + 1; i++) await again(w);
+    expect(calls(w, "restart").filter((c) => c.env.GATE_VERSION === "1.1.0")).toHaveLength(UNJUDGED_TRIES);
+    expect(w.snap()).toMatchObject({ dirs: D(`${APP}=1.0.0`, `${STAGED}=1.1.0`), unjudged: { version: "1.1.0", tries: 1 }, record: false });
+  });
+});
+
+describe("the record on disk (OUP-765)", () => {
+  // Fails on: the fsync in realAppNet.write.
+  test("a written file is flushed before the write returns, so the rename after it cannot leave it empty", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rel-sync-"));
+    const flushed: number[] = [];
+    const spy = spyOn(fs, "fsyncSync").mockImplementation((fd) => void flushed.push(fs.fstatSync(fd).size));
+    try {
+      await realAppNet.write!(join(dir, "release.json.new"), "12345\n");
+      expect(flushed).toEqual([6]);
+    } finally {
+      spy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("entries and records that nearly match (OUP-765)", () => {
+  const rel = { restart: ["/b/restart"], command: ["/b/command"] };
+  const entry = (name: string, app: string) => ({ name, app, repo: "owner/example", asset: "x", stageOnly: true, release: rel });
+  const parse = (...appBundles: unknown[]) => parseApplyConfig(JSON.stringify({ apply: { stateDir: "/s", appBundles } }), "h");
+
+  // Fails on: the folded name and app in uniqueApps.
+  test.each([
+    ["example", "Example"],
+    ["example", "example/"],
+    ["a/example", "a//example"],
+  ])("the names %s and %s are one", (a, b) => {
+    expect(() => parse(entry(a, "/A/a.app"), entry(b, "/A/b.app"))).toThrow("is used by another entry");
+  });
+  test("two app paths that differ by case are one", () => {
+    expect(() => parse(entry("a", "/A/a.app"), entry("b", "/A/A.app"))).toThrow("is used by another entry");
+  });
+
+  const scan = async (names: string[], files: Record<string, string>) => {
+    const w = world({}, (n) => {
+      for (const [p, text] of Object.entries(files)) n.set(p, { kind: "file", text });
+    });
+    const sent: string[] = [];
+    const said = await orphanRecords({ exec: w.exec, read: async (p) => w.env.read!(p), write: async (p, x) => void (await w.env.write!(p, x)), remove: async (p) => w.env.remove(p), stateDir: STATE, host: "host-a", names, notify: async (x) => (sent.push(x), true), lstat: async (p) => w.env.lstat!(p), version: async () => "1.0.0" });
+    return { w, sent, said };
+  };
+  const text = JSON.stringify(recOf());
+
+  // Fails on: the folded name in orphanRecords.
+  test("a record of an entry whose name is written with a slash at the end is that entry's", async () => {
+    expect((await scan(["example/"], { [REC]: text })).said).toEqual([]);
+  });
+  test("a record of a name with a slash in it is still scanned", async () => {
+    expect((await scan([], { [recordPath(STATE, "a/example")]: text })).said).toEqual(["a/example: record at /srv/apps/Example.app, 1.0.0 → 1.1.0"]);
+  });
+  // A file system that does not tell the case apart reads the same record under both names; one that does has no record under the other name.
+  test("a name that differs by case is the entry's only where its record is that very file", async () => {
+    expect((await scan(["Example"], { [REC]: text, [recordPath(STATE, "Example")]: text })).said).toEqual([]);
+    expect((await scan(["Example"], { [REC]: text })).said).toHaveLength(1);
+  });
+  // Fails on: the owed reasons added to the scan's notice.
+  test("what an earlier run still owed is told by the scan, not dropped", async () => {
+    const owed = `${STATE}/appbundle/example/release-owed.json`;
+    const s = await scan([], { [REC]: text, [owed]: JSON.stringify([{ text: "after (none) FAILED: it did not exit 0" }]) });
+    expect(s.sent).toHaveLength(1);
+    expect(s.sent[0]).toContain("after (none) FAILED: it did not exit 0");
+    expect(s.w.nodes.has(owed)).toBe(false);
+  });
+});
+
+describe("what the independent read found (OUP-765)", () => {
+  const next = async (w: ReturnType<typeof world>) => {
+    await w.cycle().catch((e) => {
+      if (!(e instanceof Cut)) throw e;
+    });
+    w.w.stopTasks.length = 0;
+    w.w.stopping = false;
+    w.w.clock += UNJUDGED_WAIT_MS + 1;
+  };
+
+  // Fails on: the normalize of a listed path in orphanRecords.
+  test("a listing with a doubled slash still knows the entry and keeps what it owes", async () => {
+    const owed = `${STATE}/appbundle/example/release-owed.json`;
+    const w = world({}, (n) => {
+      put(n, recOf());
+      n.set(owed, { kind: "file", text: "[]" });
+    });
+    const said = await orphanRecords({ exec: w.exec, read: async (p) => w.env.read!(p), write: async (p, x) => void (await w.env.write!(p, x)), remove: async (p) => w.env.remove(p), stateDir: STATE, host: "host-a", names: ["example"], notify: async () => true, lstat: async (p) => w.env.lstat!(p), version: async () => "1.0.0" });
+    expect(said).toEqual([]);
+    expect(w.nodes.has(owed)).toBe(true);
+  });
+
+  // Fails on: the words of a host that a stop had given back (turnGiven).
+  test("after three stops in the old proof the notice does not say the host is out when a stop had given it back", async () => {
+    const w = world({}, (n) => put(n, recOf({ attempts: 1, served: true })));
+    w.w.stopOnCommand = "1.0.0";
+    for (let i = 0; i < 3; i++) await next(w);
+    expect(afterOf(w)).toContain("none");
+    w.w.stopOnCommand = undefined;
+    await next(w);
+    const told = w.w.notices.at(-1)!;
+    expect(told).toContain("the host was given back at a stop");
+    expect(told).not.toContain("the host stays out");
+    expect(told).not.toContain("after was not called");
+  });
+
+  // Fails on: the count of failed swaps kept apart from the not-judged tries.
+  test.each([
+    ["two failed swaps and one exit 75", [true, true, false]],
+    ["two exit 75 and one failed swap", [false, false, true]],
+  ] as [string, boolean[]][])("%s hold nothing", async (_name, swapFails) => {
+    let fail = false;
+    const w = world({ newRc: 75, mvFail: (from, to) => fail && from === APP && to === BAK });
+    for (const x of swapFails) {
+      fail = x;
+      await next(w);
+    }
+    expect(w.snap().hold).toBeUndefined();
+  });
+
+  // Fails on: the held check before the rename of a resumed swap.
+  test("a held version is not swapped by an open record, and is told once", async () => {
+    const w = world({ noBefore: true, afterRcs: Array<number>(20).fill(1), mvFail: (from, to) => from === APP && to === BAK });
+    for (let i = 0; i < 4; i++) await next(w);
+    const told = w.w.notices.length;
+    for (let i = 0; i < 3; i++) await next(w);
+    expect(w.w.fired).toBe(UNJUDGED_TRIES);
+    expect(w.w.notices).toHaveLength(told);
+  });
+
+  // Fails on: the stop work that counts the third stop and writes no verdict.
+  test.each([false, true])("the third stop of the new proof still gives the turn back (no before: %p)", async (noBefore) => {
+    const w = world({ noBefore });
+    w.w.stopOnCommand = "1.1.0";
+    for (let i = 0; i < 3; i++) await next(w);
+    const last = (which: Which) => w.w.calls.map((c) => c.which).lastIndexOf(which);
+    expect(last("after")).toBeGreaterThan(last("restart"));
+    expect(afterOf(w).at(-1)).toBe("none");
+  });
+
+  // Fails on: the stop check in countSwapFailure.
+  test("a stop that ends the first rename is no failed swap", async () => {
+    const w = world({ mvStop: (from, to) => (from === APP && to === BAK ? "unmade" : undefined) });
+    for (let i = 0; i < UNJUDGED_TRIES; i++) await next(w);
+    expect(w.snap().hold).toBeUndefined();
+  });
+
+  // Fails on: the count of a stop only while the new version is being proven.
+  test("a stopped dry run counts no stop", async () => {
+    const w = world({}, (n) => put(n, recOf({ attempts: 1, served: true })));
+    w.w.dryRun = true;
+    w.w.stopping = true;
+    await w.cycle().catch(() => {});
+    expect(w.nodes.has(UNJ)).toBe(false);
   });
 });

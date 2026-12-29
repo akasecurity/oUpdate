@@ -9,7 +9,7 @@
 //                                                          └ not proven → unproven (after is NOT called; the host stays out, a person acts)
 //
 // The names beside the app: <app>.bak-oupdate-<from> (the old bundle), <app>.staged-oupdate-<to> (the new one), <app>.failed-oupdate-<to> (the new one after a bad proof).
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import type { AppBundle, AppRelease } from "./appbundle.ts";
 import { STOPPING_NOT_STARTED, type Exec } from "./exec.ts";
 import { failureTail, oneNote, SAID_MAX } from "./failure-tail.ts";
@@ -53,8 +53,12 @@ export interface RelRecord {
   result?: Result;
   /** Not-judged tries of this version before this release (so a cut-off rerun counts once). */
   base?: number;
+  /** The proofs of the old version that were started and have not passed (counted before each, a stop gives none back). */
+  oldTries?: number;
   /** A stop at step run gave the turn back (after with none): the next run asks before again, ahead of any restart. */
   turnBack?: boolean;
+  /** A stop called after with none and it ran: the host is in service until before is asked again. */
+  turnGiven?: boolean;
 }
 
 export interface RelDeps {
@@ -88,10 +92,13 @@ export interface RelDeps {
 /** The longest an unjudged version waits before it is asked again, and how many tries it gets. */
 export const UNJUDGED_WAIT_MS = 20 * 3600_000;
 export const UNJUDGED_TRIES = 3;
+const OLD_CUT = "the proof was cut off or stopped three times";
 
 export type RelOut = { kind: "continue" } | { kind: "result"; status: "upgraded" | "failed" | "held" | "unchecked" | "current"; note: string };
 
 export const releaseDir = (stateDir: string, name: string) => join(stateDir, "appbundle", name);
+/** A name as the folder it writes: no doubled and no trailing slash. */
+export const entryKey = (name: string) => posix.normalize(name).replace(/\/+$/, "");
 export const recordPath = (stateDir: string, name: string) => join(releaseDir(stateDir, name), "release.json");
 export const holdFile = (stateDir: string, name: string) => join(releaseDir(stateDir, name), "release-hold.json");
 const unjudgedFile = (stateDir: string, name: string) => join(releaseDir(stateDir, name), "release-unjudged.json");
@@ -133,6 +140,7 @@ export function parseRecord(text: string): RelRecord | undefined {
   if (typeof r.step !== "string" || !STEPS.includes(r.step as RelStep)) return undefined;
   if (typeof r.attempts !== "number" || !Number.isInteger(r.attempts) || r.attempts < 0) return undefined;
   if (typeof r.afterOwed !== "boolean") return undefined;
+  if (r.oldTries !== undefined && !(typeof r.oldTries === "number" && Number.isInteger(r.oldTries) && r.oldTries >= 0)) return undefined;
   if (r.verdict !== undefined && !["pass", "bad", "unjudged"].includes(r.verdict as string)) return undefined;
   if (r.oldProof !== undefined && r.oldProof !== "owed") return undefined;
   if (r.restored !== undefined && !["pass", "notproven"].includes(r.restored as string)) return undefined;
@@ -165,6 +173,7 @@ export class Release {
 
   /** What a failed proof of the old version means for the host: out of service only when a before took it out. */
   private hostWords(): string {
+    if ((this.rec ?? this.closedRec)?.turnGiven) return "the host was given back at a stop (after with none), so it is in service; a person checks the old version";
     return this.d.b.release?.before ? "the host stays out until a person acts" : "oUpdate did not take the host out of service (no before is configured)";
   }
   private mayRun(rec: RelRecord | undefined = this.rec): boolean {
@@ -206,6 +215,8 @@ export class Release {
   private loaded = false;
   /** The record of an entry that ended (its facts are still the ones a notice of this run speaks of). */
   private closedRec?: RelRecord;
+  /** The restart and command of the new version were started in this run and gave no verdict. */
+  private provingNew = false;
   /** The entry ended in a hold: the person acts, the record is not worked on. */
   private heldNow = false;
   /** The release block is gone from the config: no hook is run. */
@@ -355,6 +366,8 @@ export class Release {
       if (!r0) return;
       // Owed before any command of the stop work runs (nothing is sent at a stop).
       if (this.mayRun(r0)) await this.reason(`the run was stopped at step ${r0.step}`).catch(() => {});
+      // A proof stopped every time would be tried without end: the stops are counted, and the next run makes one not-judged try of the third.
+      if (this.provingNew) await this.countStop(r0.to).catch(() => {});
       try {
         const said = await this.settleRenames(r0, true);
         if (said) lg(`  ${this.name}: stopped — ${said}`);
@@ -389,6 +402,7 @@ export class Release {
         return;
       }
       const ok = await this.callAfter(this.rec ?? r, "none", true);
+      if (ok === true) await this.save({ ...(this.rec ?? r), turnGiven: true }).catch(() => {});
       lg(`  ${this.name}: stopped — after (none) ${ok === true ? "ran" : "FAILED, owed by the next run"}`);
       return;
     }
@@ -663,15 +677,43 @@ export class Release {
     return { kind: "result", status: "held", note: `${this.name} held: ${oneNote(why)}` };
   }
 
-  private async unjudgedState(to: string): Promise<{ tries: number; last: number }> {
+  private async countStop(to: string): Promise<void> {
+    const u = await this.unjudgedState(to);
+    await this.writeUnjudged(to, { ...u, stops: u.stops + 1 });
+  }
+
+  /** A swap that failed, counted apart from the not-judged tries: the third holds the version. It adds no wait, the next run tries again as before. */
+  private async countSwapFailure(rec: RelRecord): Promise<void> {
+    // A rename that our own stop ended says nothing about the swap.
+    if (this.d.isStopping()) return;
+    const u = await this.unjudgedState(rec.to);
+    const swaps = u.swaps + 1;
+    await this.writeUnjudged(rec.to, { ...u, swaps });
+    if (swaps < UNJUDGED_TRIES) return;
+    await this.writeHold({ ...rec, verdict: "unjudged" }, "the swap failed every time");
+    await this.reason(`${rec.to} is held on this host: its swap failed ${swaps} times. It is not that the version is bad.`, "swap failed");
+  }
+
+  /** An open record must not swap this version in: it is held, or its proof was stopped so often that the gate counts it first. */
+  private async blocked(to: string): Promise<boolean> {
+    const h = await readHold({ read: this.d.read, stateDir: this.d.stateDir, b: this.d.b });
+    return h?.version === to || (await this.unjudgedState(to)).stops >= UNJUDGED_TRIES;
+  }
+
+  private async writeUnjudged(to: string, state: { tries: number; last: number; stops?: number; swaps?: number }): Promise<void> {
+    await this.d.mkdir(releaseDir(this.d.stateDir, this.name));
+    await this.d.write(unjudgedFile(this.d.stateDir, this.name), `${JSON.stringify({ version: to, ...state })}\n`);
+  }
+
+  private async unjudgedState(to: string): Promise<{ tries: number; last: number; stops: number; swaps: number }> {
     const text = await this.d.read(unjudgedFile(this.d.stateDir, this.name)).catch(() => undefined);
     try {
-      const j = JSON.parse(text ?? "null") as { version?: unknown; tries?: unknown; last?: unknown } | null;
-      if (j && j.version === to && typeof j.tries === "number" && typeof j.last === "number") return { tries: j.tries, last: j.last };
+      const j = JSON.parse(text ?? "null") as { version?: unknown; tries?: unknown; last?: unknown; stops?: unknown; swaps?: unknown } | null;
+      if (j && j.version === to && typeof j.tries === "number" && typeof j.last === "number") return { tries: j.tries, last: j.last, stops: typeof j.stops === "number" ? j.stops : 0, swaps: typeof j.swaps === "number" ? j.swaps : 0 };
     } catch {
       /* a record that cannot be read counts as none */
     }
-    return { tries: 0, last: 0 };
+    return { tries: 0, last: 0, stops: 0, swaps: 0 };
   }
 
   /** Before a release is started: a version held on this host is not tried again, and a version that was not judged waits its 20 hours. undefined: go on. */
@@ -687,8 +729,17 @@ export class Release {
       d.say(`${to} is held on this host (${h.why}); not tried, staged or downloaded again`);
       return { kind: "result", status: "unchecked", note: `${this.name}: ${to} is held on this host` };
     }
-    const u = await this.unjudgedState(to);
-    if (u.tries > 0 && d.now() - u.last < UNJUDGED_WAIT_MS) {
+    let u = await this.unjudgedState(to);
+    if (u.stops >= UNJUDGED_TRIES && !d.dryRun) {
+      u = { ...u, tries: u.tries + 1, last: d.now(), stops: 0 };
+      await this.writeUnjudged(to, u);
+      if (u.tries >= UNJUDGED_TRIES) {
+        await this.writeHold({ to, verdict: "unjudged" }, "never judged");
+        await this.reason(`${to} was never judged: ${u.tries} tries ended without a verdict, the last by stops. ${to} is held on this host, it is not that the version is bad.`, `${to} was never judged`);
+        return { kind: "result", status: "held", note: `${this.name} held: ${to} was never judged (${u.tries} tries)` };
+      }
+    }
+    if (u.last > 0 && d.now() - u.last < UNJUDGED_WAIT_MS) {
       d.say(`${to} was not judged ${u.tries} time${u.tries === 1 ? "" : "s"}; it is asked again after 20 hours`);
       return { kind: "result", status: "unchecked", note: `${this.name}: ${to} not judged, tried again later` };
     }
@@ -762,12 +813,14 @@ export class Release {
       const withdrawn = early && cur === rec.from && rec.verdict === undefined && !owes && (await this.disk(rec)).staged === "none" && (await this.disk(rec)).backup === "none";
       if (cur === rec.from && early && (owes || withdrawn)) {
         if (owes) {
+          if ((rec.oldTries ?? 0) >= UNJUDGED_TRIES) return this.oldNotProven(rec, OLD_CUT);
+          rec = await this.countOld(rec);
           const res = await this.attempt(rec, rec.from, true);
           rec = this.synced(rec);
           if (res === "stopped") return { kind: "result", status: "unchecked", note: "" };
           if (res.kind !== "pass") return this.oldNotProven(rec, res.why);
         }
-        rec = { ...rec, served: false, oldProof: undefined };
+        rec = { ...rec, served: false, oldProof: undefined, oldTries: undefined };
         await this.save(rec);
         // The release was withdrawn meanwhile (no staged copy, no backup): nothing is left to swap, so the turn is given back and the record closed.
         const left = await this.disk(rec);
@@ -827,7 +880,7 @@ export class Release {
           } else if (cur === rec.from && k.backup === "none" && k.staged === "dir" && k.app === "dir") {
             // A resumed record at swap with the old bundle in place: the turn may have been given back since (a stop) or never kept. With a before, it is given back
             // and the release starts over, so before is asked again.
-            if (resumed && this.rel.before) {
+            if (resumed && (this.rel.before || (await this.blocked(rec.to)))) {
               const stopped = await this.giveTurnBack(rec);
               if (stopped) return stopped;
               await this.close();
@@ -838,6 +891,7 @@ export class Release {
             if (!(await this.mv(rec.staged, d.b.app, true))) {
               if (await this.mv(rec.backup, d.b.app, true)) return this.undone(rec, "cannot move the staged copy into place, the old bundle is restored");
               // Neither the second rename nor its undo worked: the record stays at swap, after is not called, and the next run puts the old bundle back first.
+              await this.countSwapFailure(rec).catch(() => {});
               return this.stuck(rec, "cannot move the staged copy into place and cannot put the old bundle back");
             }
           } else return this.mismatch(rec, k);
@@ -877,7 +931,7 @@ export class Release {
               }
               if (out === "failed") return this.hold(`turn-${at}`, `before refused the turn to restart ${rec.to}, after was not called`);
             }
-            rec = { ...rec, turnBack: false };
+            rec = { ...rec, turnBack: false, turnGiven: undefined };
             await this.save(rec);
           }
           if (rec.attempts >= 3) {
@@ -893,7 +947,9 @@ export class Release {
           // A new attempt starts: the memory of what was told is emptied (with a before or without), what happens now is told by the state it leaves.
           await this.forgetTold();
           await this.save(rec);
+          this.provingNew = true;
           const res = await this.attempt(rec, rec.to, false);
+          if (res !== "stopped") this.provingNew = false;
           if (res === "stopped") {
             // A child killed by our own stop is no verdict and no counted attempt.
             await this.save({ ...(this.rec ?? rec), attempts: Math.max(0, rec.attempts - 1) }).catch(() => {});
@@ -929,13 +985,15 @@ export class Release {
           break;
         }
         case "proof": {
+          if ((rec.oldTries ?? 0) >= UNJUDGED_TRIES) return this.oldNotProven(rec, OLD_CUT);
+          rec = await this.countOld(rec);
           const res = await this.attempt(rec, rec.from, true);
           rec = this.synced(rec);
           if (res === "stopped") return { kind: "result", status: "unchecked", note: "" };
           rec = { ...rec, restored: res.kind === "pass" ? "pass" : "notproven" };
           if (res.kind !== "pass") return this.oldNotProven(rec, res.why);
           // The restart of the old version worked: the process runs it.
-          rec = { ...rec, step: "after", served: false };
+          rec = { ...rec, step: "after", served: false, oldTries: undefined };
           await this.save(rec);
           break;
         }
@@ -956,12 +1014,11 @@ export class Release {
           if (rec.verdict === "unjudged") {
             // The count and the time are written before the record is closed, from the count the release began with: a rerun of this step counts once.
             const tries = (rec.base ?? 0) + 1;
-            await d.mkdir(releaseDir(d.stateDir, this.name));
-            await d.write(unjudgedFile(d.stateDir, this.name), `${JSON.stringify({ version: rec.to, tries, last: d.now() })}\n`);
+            await this.writeUnjudged(rec.to, { tries, last: d.now() });
             if (tries >= UNJUDGED_TRIES) {
               await this.writeHold(rec, "never judged");
               // The notice goes before the record is closed: a cut in between sends it again, never not at all.
-              await this.reason(`${rec.to} was never judged: it could not be judged ${tries} times (the command's exit ${NOT_NOW_RC}, an error, or an attempt that was cut off), ${rec.from} was proven again. ${rec.to} is held on this host, it is not that the version is bad.`, `${rec.to} was never judged`);
+              await this.reason(`${rec.to} was never judged: it could not be judged ${tries} times (the command's exit ${NOT_NOW_RC}, an error, or an attempt that was cut off or stopped), ${rec.from} was proven again. ${rec.to} is held on this host, it is not that the version is bad.`, `${rec.to} was never judged`);
               await this.close();
               d.say(`${rec.to} was never judged (${tries} tries); held`);
               return { kind: "result", status: "held", note: `${this.name} held: ${rec.to} was never judged (${tries} tries)` };
@@ -1004,6 +1061,14 @@ export class Release {
     return this.rec && !this.rec.served && rec.served ? { ...rec, served: false } : rec;
   }
 
+  /** One more proof of the old version, on the record before it starts. A write that fails does not keep the old version from being proven. */
+  private async countOld(rec: RelRecord): Promise<RelRecord> {
+    const next = { ...rec, oldTries: (rec.oldTries ?? 0) + 1 };
+    this.rec = next;
+    await this.save(next).catch(() => {});
+    return next;
+  }
+
   /** The old version is back on the disk and its own proof did not pass: after is not called, the host stays out until a person acts. */
   private async oldNotProven(rec0: RelRecord, why: string): Promise<RelOut> {
     const d = this.d;
@@ -1013,11 +1078,11 @@ export class Release {
     this.rec = rec;
     const tail = failureTail(this.lastOut).join(" | ");
     const where = rec.verdict === undefined ? `${rec.to} was not judged (a stop or an error), ` : `${rec.to} ${rec.verdict === "unjudged" ? "was not judged" : "failed its proof"} and was moved aside to ${rec.verdict === "unjudged" ? rec.staged : rec.failed}, `;
-    await this.reason(`${where}the proof of ${rec.from} did not pass (${why}); after was not called${tail ? `. Last lines: ${tail}` : ""}`, "OLD VERSION BACK BUT NOT PROVEN");
+    await this.reason(`${where}the proof of ${rec.from} did not pass (${why}); ${rec.turnGiven ? "after (none) had been called at a stop" : "after was not called"}${tail ? `. Last lines: ${tail}` : ""}`, "OLD VERSION BACK BUT NOT PROVEN");
     // The person is told first; then the hold of a version not judged (it is the bad path: held, with no count to wait on).
     if (rec.verdict === "unjudged") await this.writeHold(rec, "the old version could not be proven");
     await this.save(rec);
-    d.say(`${rec.to} ${rec.verdict === "bad" ? "failed" : "was not judged"}; ${rec.from} is back but NOT proven (${why}); after not called, ${this.hostWords()}`);
+    d.say(`${rec.to} ${rec.verdict === "bad" ? "failed" : "was not judged"}; ${rec.from} is back but NOT proven (${why}); ${rec.turnGiven ? "" : "after not called, "}${this.hostWords()}`);
     this.stopOff?.();
     this.stopOff = undefined;
     return { kind: "result", status: "failed", note: `${this.name} FAILED: ${rec.to} ${rec.verdict === "bad" ? "failed" : "was not judged"}, ${rec.from} is back but not proven, ${this.hostWords()}` };
@@ -1045,7 +1110,7 @@ export class Release {
     return { kind: "bad", why: r.timedOut ? "the command timed out" : `the command exited ${r.rc}` };
   }
 
-  private async writeHold(rec: RelRecord, why?: string) {
+  private async writeHold(rec: Pick<RelRecord, "to" | "verdict" | "why">, why?: string) {
     await this.d.mkdir(releaseDir(this.d.stateDir, this.name));
     const tmp = `${holdFile(this.d.stateDir, this.name)}.new`;
     await this.d.write(tmp, `${JSON.stringify({ version: rec.to, why: why ?? rec.why ?? "", kind: rec.verdict === "unjudged" ? "unjudged" : "bad" })}\n`);
@@ -1062,6 +1127,7 @@ export class Release {
   }
   /** The swap could not be made and the first rename is undone: after with none (the record stays until it ran), one notice, the record closed. */
   private async undone(rec: RelRecord, why: string): Promise<RelOut> {
+    await this.countSwapFailure(rec).catch(() => {});
     const stopped = await this.giveTurnBack(rec);
     if (stopped) return stopped;
     await this.reason(`swap failed: ${why}, nothing is changed`, "swap failed");
@@ -1101,30 +1167,56 @@ export async function recordState(rec: RelRecord, look: { lstat(p: string): Prom
   return `${parts.join("; ")} (the record is at step ${rec.step}, ${rec.from} → ${rec.to})`;
 }
 
+function owedReasons(text: string | undefined): string[] {
+  try {
+    const list = JSON.parse(text ?? "[]") as unknown;
+    return Array.isArray(list) ? (list as { text?: unknown }[]).flatMap((x) => (typeof x?.text === "string" ? [x.text] : [])) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** A configured entry's record: its name writes this folder, or differs by case only and the file system reads this very record under it. */
+async function ownsRecord(d: { read(p: string): Promise<string | undefined>; stateDir: string; names: string[] }, name: string, record: string): Promise<boolean> {
+  for (const n of d.names) {
+    const written = entryKey(n);
+    if (written === name) return true;
+    if (written.toLowerCase() !== name.toLowerCase()) continue;
+    const [a, b] = await Promise.all([d.read(recordPath(d.stateDir, n)).catch(() => undefined), d.read(record).catch(() => undefined)]);
+    if (a !== undefined && a === b) return true;
+  }
+  return false;
+}
+
 /**
  * The records under <stateDir>/appbundle/<name>/release.json that belong to no configured entry (the entry was taken out of the config or renamed while a release was
  * open). Nothing is moved: one notice per record names both paths and says what is not proven, sent once (the owed file keeps one that could not be sent).
  */
 export async function orphanRecords(d: { exec: Exec; read(p: string): Promise<string | undefined>; write(p: string, t: string): Promise<void>; remove(p: string): Promise<void>; stateDir: string; host: string; logFile?: string; names: string[]; notify(t: string): Promise<boolean>; lstat(p: string): Promise<string>; version(p: string): Promise<string> }): Promise<string[]> {
   const root = join(d.stateDir, "appbundle");
-  const r = await d.exec(["/usr/bin/find", `${root}/`, "-mindepth", "2", "-maxdepth", "2", "-type", "f", "-name", "release.json", "-print0"], { soft: true }).catch(() => undefined);
+  const r = await d.exec(["/usr/bin/find", `${root}/`, "-mindepth", "2", "-type", "f", "-name", "release.json", "-print0"], { soft: true }).catch(() => undefined);
   // One folder that cannot be read ends find with a nonzero code, but what it listed is still scanned.
   if (!r || (r.rc !== 0 && !r.out)) return [];
   const said: string[] = [];
-  for (const p of r.out.split("\0")) {
-    if (!p) continue;
+  for (const listed of r.out.split("\0")) {
+    if (!listed) continue;
+    // find on macOS 14 to 15.3 prints a doubled slash after an operand that ends in one.
+    const p = posix.normalize(listed);
     const dir = p.slice(0, p.lastIndexOf("/"));
-    const name = dir.slice(dir.lastIndexOf("/") + 1);
-    if (d.names.includes(name)) continue;
+    // A name may hold a slash: the folder under the root is the name, as releaseDir writes it.
+    const name = dir.slice(root.length + 1);
+    if (await ownsRecord(d, name, p)) continue;
     const rec = parseRecord((await d.read(p).catch(() => undefined)) ?? "");
     // A record that cannot be read or parsed is told as well: the old bundle may lie beside the app.
     const key = rec ? `orphan-${rec.app}-${rec.from}-${rec.to}` : `orphan-unreadable-${name}`;
     const noticed = join(dir, "release-noticed.txt");
     if ((await d.read(noticed).catch(() => undefined))?.trim() === key) continue;
-    const text = !rec
-      ? `⚠️ <b>${d.host} app bundle release — ${name}: no entry of this name in the config</b>\nthe release record ${p} cannot be read or parsed and no configured app bundle is named ${name}; the old bundle may lie beside the app as <app>.bak-oupdate-<version>. This scan moved nothing and called nothing; put the entry back, or fix or remove the record.\nLog: ${d.logFile ?? "-"}`
-      : `⚠️ <b>${d.host} app bundle release — ${name}: no entry of this name in the config</b>\nthe release record ${p} is open and no configured app bundle is named ${name}; ${await recordState(rec, d)}. This scan moved nothing and called nothing; put the entry back, or remove the record when it is dealt with.\nLog: ${d.logFile ?? "-"}`;
+    // What an earlier run could not send goes out with this notice: the entry that owed it is not there to send it.
     const owed = join(dir, "release-owed.json");
+    const reasons = owedReasons(await d.read(owed).catch(() => undefined)).map((x) => `\nIn an earlier run: ${x}`).join("");
+    const text = !rec
+      ? `⚠️ <b>${d.host} app bundle release — ${name}: no entry of this name in the config</b>\nthe release record ${p} cannot be read or parsed and no configured app bundle is named ${name}; the old bundle may lie beside the app as <app>.bak-oupdate-<version>. This scan moved nothing and called nothing; put the entry back, or fix or remove the record.${reasons}\nLog: ${d.logFile ?? "-"}`
+      : `⚠️ <b>${d.host} app bundle release — ${name}: no entry of this name in the config</b>\nthe release record ${p} is open and no configured app bundle is named ${name}; ${await recordState(rec, d)}. This scan moved nothing and called nothing; put the entry back, or remove the record when it is dealt with.${reasons}\nLog: ${d.logFile ?? "-"}`;
     // A notice that could not be sent is made again by the next run (the noticed key is not written): no finished text is kept in the owed file, which is read back as a reason.
     if (await d.notify(text)) {
       await d.write(noticed, `${key}\n`).catch(() => {});

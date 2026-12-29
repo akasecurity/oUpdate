@@ -21,7 +21,7 @@
 // version is the staged one or newer, a copy of this lane that is left is removed. Only a real directory whose name is exactly that pattern is ever removed.
 
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, createReadStream, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { untrusted, type Reviewer } from "../review.ts";
 import { chunkedReview, type Caps } from "./chunked.ts";
@@ -903,7 +903,16 @@ export const realAppNet: AppNet = {
       return undefined;
     }
   },
-  write: async (p, text) => void writeFileSync(p, text),
+  // Flushed before it returns: the record is written to a temp name and renamed, and an unflushed file can be empty after a power loss. (fsync is not F_FULLFSYNC on macOS.)
+  write: async (p, text) => {
+    const fd = openSync(p, "w");
+    try {
+      writeFileSync(fd, text);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  },
   readStore: async (p) => {
     try {
       return readFileSync(p, "utf8");
