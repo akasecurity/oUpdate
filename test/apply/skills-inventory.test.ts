@@ -178,6 +178,8 @@ describe("the real reader (the CLI against a temp tree)", () => {
   const { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync } = require("node:fs") as typeof import("node:fs");
   const { tmpdir } = require("node:os") as typeof import("node:os");
   const run = (dir: string, ...extra: string[]) => Bun.spawnSync([process.execPath, `${import.meta.dir}/../../src/cli.ts`, "host", "--skills-inventory", "--host", "h", "--dir", dir, ...extra], { timeout: 15000, stdout: "pipe", stderr: "pipe" });
+  /** What the program did, for a failed expectation on its output: stdout alone cannot say why it is empty. */
+  const why = (p: ReturnType<typeof run>) => `exit=${p.exitCode} signal=${p.signalCode ?? "-"} stderr=${p.stderr.toString()}`;
   const withTree = (fn: (dir: string) => void) => {
     const root = mkdtempSync(`${tmpdir()}/oup-skills-`);
     try {
@@ -234,15 +236,16 @@ describe("the real reader (the CLI against a temp tree)", () => {
       writeFileSync(`${root}/locked/SKILL.md`, "x");
       chmodSync(`${root}/locked`, 0o000);
       try {
-        const out = run(root).stdout.toString();
-        expect(out).toMatch(/unreadable locked/);
+        const p = run(root);
+        expect(p.stdout.toString(), why(p)).toMatch(/unreadable locked/);
       } finally {
         chmodSync(`${root}/locked`, 0o755);
       }
       mkdirSync(`${root}/p/skills`, { recursive: true });
       chmodSync(`${root}/p`, 0o000);
       try {
-        expect(run(`${root}/p/skills`).stdout.toString()).toContain("unreadable cannot be read");
+        const p = run(`${root}/p/skills`);
+        expect(p.stdout.toString(), why(p)).toContain("unreadable cannot be read");
       } finally {
         chmodSync(`${root}/p`, 0o755);
       }
