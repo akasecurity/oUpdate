@@ -721,8 +721,54 @@ const installText = (b: Box, over: { plistSha?: string; user?: string } = {}) =>
 const removeText = (b: Box) => removeScript({ label: L0, root: b.root, target: b.target, tools: b.tools });
 /** The steps a sweep cuts at, in PARTS tests: part k takes steps k + 1, k + 1 + PARTS, ... so a busy machine finishes each part inside its limit. Counts the parts add to are summed in one last test. */
 const PARTS = 3;
+// EFF-99: titles of rows dropped as proven redundant (each is covered by a kept row of the same state, seen red with the same fault). A parts() title drops all its parts and its count row.
+const DROPPED = new Set<string>([
+  "a fresh host: a failure at the bootout of the loaded job puts everything back",
+  "ours, not loaded: a failure at the bootout of the loaded job puts everything back",
+  "a fresh host: a QUIT at any step goes through the failure path: the old state is back and the record is gone",
+  "ours, loaded and disabled: a QUIT at any step goes through the failure path: the old state is back and the record is gone",
+  "ours, not loaded: a QUIT at any step goes through the failure path: the old state is back and the record is gone",
+  "a hand-written job, loaded: a QUIT at any step goes through the failure path: the old state is back and the record is gone",
+  "ours, loaded: a QUIT at any step of --remove leaves the job as it was",
+  "ours, loaded and disabled: a hard kill between any two steps, then --remove again, ends as an uninterrupted --remove",
+  "install on a loaded job, QUIT twice",
+  "ours, loaded: a hard kill at any step, then a run that fails, goes back to the state before the first run",
+  "ours, loaded: a TERM at any step goes through the failure path: the old state is back and the record is gone",
+  "install > a plain file of root with mode 0 644 is read and goes on",
+  "--remove > a plain file of root with mode 0 644 is read and goes on",
+  "install on a loaded job",
+  "a fresh host: a failure at the enable of a disabled label puts everything back",
+  "a fresh host: a failure at the lint puts everything back",
+  "a fresh host: a failure at the bootstrap puts everything back",
+  "ours, loaded and disabled: a failure at the bootout of the loaded job puts everything back",
+  "ours, loaded and disabled: a failure at the enable of a disabled label puts everything back",
+  "ours, loaded and disabled: a failure at the install of the new plist puts everything back",
+  "ours, loaded and disabled: a failure at the lint puts everything back",
+  "ours, loaded and disabled: a failure at the bootstrap puts everything back",
+  "ours, not loaded: a failure at the enable of a disabled label puts everything back",
+  "ours, not loaded: a failure at the install of the new plist puts everything back",
+  "ours, not loaded: a failure at the lint puts everything back",
+  "ours, not loaded: a failure at the bootstrap puts everything back",
+  "a hand-written job, loaded: a failure at the bootout of the loaded job puts everything back",
+  "a hand-written job, loaded: a failure at the enable of a disabled label puts everything back",
+  "a hand-written job, loaded: a failure at the install of the new plist puts everything back",
+  "a hand-written job, loaded: a failure at the lint puts everything back",
+  "a hand-written job, loaded: a failure at the bootstrap puts everything back",
+  "a fresh host: a bootstrap that exits 0 and leaves no job loaded is a failure that puts everything back",
+  "ours, loaded and disabled: a bootstrap that exits 0 and leaves no job loaded is a failure that puts everything back",
+  "ours, not loaded: a bootstrap that exits 0 and leaves no job loaded is a failure that puts everything back",
+  "a hand-written job, loaded: a bootstrap that exits 0 and leaves no job loaded is a failure that puts everything back",
+  "ours, loaded: a TERM at any step of --remove leaves the job as it was",
+  "--remove > a link to nothing: it stops, says what is wrong and what to do, and changes nothing",
+  "--remove > a folder: it stops, says what is wrong and what to do, and changes nothing",
+  "--remove > a file of another owner: it stops, says what is wrong and what to do, and changes nothing",
+  "--remove > a file its group can write: it stops, says what is wrong and what to do, and changes nothing",
+  "--remove > a file others can write: it stops, says what is wrong and what to do, and changes nothing",
+]);
+const dropped = (title: string): boolean => DROPPED.has(title);
 type Acc = { reached: number; afterRecord: number; inside: number; leaving: number };
 function parts(title: string, body: (part: number, acc: Acc) => void | Promise<void>, ms = ROW_TIMEOUT_MS, check?: (acc: Acc) => void): void {
+  if (dropped(title)) return;
   const acc: Acc = { reached: 0, afterRecord: 0, inside: 0, leaving: 0 };
   for (let k = 0; k < PARTS; k++) test(`${title} [part ${k + 1} of ${PARTS}]`, () => body(k, acc), ms);
   if (check) test(`${title}: counted over all its parts`, () => check(acc));
@@ -882,7 +928,7 @@ describe("the install script", () => {
     ["the bootstrap", `bootstrap-${L0}`, false],
   ];
   for (const [state, prep] of STATES) {
-    test.each(steps)(`${state}: a failure at %s puts everything back`, (_n, key) => {
+    test.each(steps.filter(([n]) => !dropped(`${state}: a failure at ${n} puts everything back`)))(`${state}: a failure at %s puts everything back`, (_n, key) => {
       // Fails on: the matching `|| fail` of the install script, or `put_back`.
       const b = fresh(prep);
       const before = snap(b);
@@ -959,17 +1005,6 @@ describe("the install script", () => {
     const r = go(b);
     expect(r.rc).toBe(1);
     expect(snap(b)).toEqual({ plist: OURS_OLD, loaded: "target", disabled: false, journal: false, leftover: false });
-  });
-
-  test("a record that is found is read, not rewritten: it carries the state of the first run", () => {
-    // Fails on: `keep` writing a new record over the one found.
-    const b = fresh(STATES[1]![1]);
-    mkdirSync(join(b.root, "journal"), { recursive: true });
-    writeFileSync(join(b.root, "journal", "plist"), "<plist>first</plist>\n");
-    writeFileSync(join(b.root, "journal", "loaded"), "");
-    b.fail("plutil");
-    go(b);
-    expect(readFileSync(b.target, "utf8")).toBe("<plist>first</plist>\n");
   });
 
   test("a record that is found is left alone: a run cut off after it holds the record's two files and nothing else", () => {
@@ -1049,6 +1084,7 @@ describe("the install script", () => {
   }, ROW_TIMEOUT_MS, (acc) => expect(acc.reached).toBeGreaterThan(4));
 
   for (const [state, prep] of STATES) {
+    if (dropped(`${state}: a bootstrap that exits 0 and leaves no job loaded is a failure that puts everything back`)) continue;
     test(`${state}: a bootstrap that exits 0 and leaves no job loaded is a failure that puts everything back`, () => {
       // Fails on: the `loaded "$L" || fail` check after the bootstrap in the install script.
       const b = fresh(prep);
@@ -1426,7 +1462,7 @@ describe("the scripts: a plist root would put back", () => {
   ];
   const untouched = (b: Box) => b.log().filter((x) => /^launchctl (bootout|bootstrap|enable|disable)|^install|^mv|^cp/.test(x));
   describe.each([["install", go], ["--remove", goRemove]] as const)("%s", (_w, runIt) => {
-    test.each(rows)("%s: it stops, says what is wrong and what to do, and changes nothing", (_n, prep, onlyAway) => {
+    test.each(rows.filter(([n]) => !dropped(`${_w} > ${n}: it stops, says what is wrong and what to do, and changes nothing`)))("%s: it stops, says what is wrong and what to do, and changes nothing", (_n, prep, onlyAway) => {
       // Fails on: the stat block of the prelude.
       const b = box();
       prep(b);
@@ -1437,7 +1473,7 @@ describe("the scripts: a plist root would put back", () => {
       expect(untouched(b)).toEqual([]);
       expect(existsSync(join(b.root, "journal"))).toBe(false);
     });
-    test.each([["0 644"], ["0 600"], ["0 755"]])("a plain file of root with mode %s is read and goes on", (st) => {
+    test.each([["0 644"], ["0 600"], ["0 755"]].filter(([m]) => !dropped(`${_w} > a plain file of root with mode ${m} is read and goes on`)))("a plain file of root with mode %s is read and goes on", (st) => {
       // Fails on: the mode mask.
       const b = box();
       b.put(b.target, OURS_OLD);

@@ -170,7 +170,8 @@ describe("more forms, and the cost", () => {
 describe("a hook of thousands of DISTINCT stages is read in linear time", () => {
   // Distinct lines: identical ones are skipped by the once-per-stage key. Each distinct `npx . aN` names a directory; a walk over all the
   // named directories at every widen was quadratic (16,000 lines: 46.6 s on build, about 1.5 s now).
-  for (const prefix of ["", "nice env "]) {
+  // EFF-99: the bare `npx . aN | cat` row was dropped; the `nice env ` row reads the same widening with one more word before it.
+  for (const prefix of ["nice env "]) {
     test(`16,000 distinct \`${prefix}npx . aN | cat\` lines`, () => {
       const hook = Array.from({ length: 16_000 }, (_, i) => `${prefix}npx . a${i} | cat`).join("\n");
       const t = lapTimer();

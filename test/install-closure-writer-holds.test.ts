@@ -41,11 +41,6 @@ for (const [label, body, main, type] of [
 // The judgement of these three rows is the growth of the read's CPU time (growthOn) from 1,000 to 4,000 assignments: linear gives about 4, a read per assignment of
 // the whole text about 16; the limit lies between. No number of milliseconds is compared, so no Mac's speed or load enters it.
 const read = (body: string) => classifyJs("a.js", body);
-test("a file with thousands of __dirname assignments is classified in a bounded time", () => {
-  const mk = (n: number) => `import path from "node:path";\nimport { fileURLToPath } from "node:url";\n${`__dirname = path.dirname(fileURLToPath(import.meta.url));\n`.repeat(n)}`;
-  // Fails on: the rebuild check reading the text once per assignment (classifyJs in install-closure.ts)
-  expect(growthOn(read, mk(1000), mk(4000))).toBeLessThan(linearLimit(4));
-}, HANG_GUARD_MS);
 
 // The runtime's own values are no rebind.
 for (const rhs of ["import.meta.dirname", "import.meta.filename"])

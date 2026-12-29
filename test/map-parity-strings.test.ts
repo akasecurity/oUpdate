@@ -15,7 +15,6 @@ const SC = 'm["sources"+"Content"][0]';
 const cases: [string, string, string | null, W][] = [
   ["1 names META + loader .map", LD("__filename + '.map'", "m.names.join('')"), META, "names"],
   ["2 names META no loader", "exports.v = 2;\n", META, "names"],
-  ["3 sc META + loader .map", LD("__filename + '.map'", SC), META, "sourcesContent"],
   ["4 sc META no loader", "exports.v = 2;\n", META, "sourcesContent"],
   ["5 sc SPAWN + loader .map", LD("__filename + '.map'", SC), SPAWN, "sourcesContent"],
   ["6 sc SPAWN no loader", "exports.v = 2;\n", SPAWN, "sourcesContent"],

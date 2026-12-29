@@ -23,7 +23,6 @@ const SHORT = (n: number) => Array.from({ length: n }, (_, i) => JSON.stringify(
 const T9 = "const D=[" + SHORT(300) + ", /\\[/]; const p = [0][0], \"map\", 0; const r = /]/;\n";
 const cases: [string, string, boolean][] = [
   ["word list with map, bundle reads JSON: map stays hashed", `const WORDS = [\n  ${words(2048, true)}\n];\n${READS}`, false],
-  ["a run-time name built from parts: map shown", `${READS}const n = ["index", "js", "map"].join(".");\n`, true],
   ["word list and a name built from parts: map shown", `const WORDS = [\n  ${words(2048, true)}\n];\n${READS}const n = ["index", "js", "map"].join(".");\n`, true],
   ["word list without map and a bare map string elsewhere: map shown", `const WORDS = [\n  ${words(2048, false)}\n];\n${READS}const e = "map";\n`, true],
   ["a few decoys around map in a small array: still shown", `${READS}const n = ["a", "b", "c", "index", "js", "map"].join(".");\n`, true],

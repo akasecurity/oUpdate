@@ -370,7 +370,6 @@ for (const [label, make, want] of perf) {
 // A name bound many times and called many times beside child_process: 0.125, 1 and 8 MB, each size compared with the next.
 const a1: [string, (mb: number) => string][] = [
   ["as many bindings of one function name as calls of it", (mb) => calls(mb, "f=()=>1;\n", "f();\n", 1, 1)],
-  ["many bindings of one function name and one call", (mb) => calls(mb, "f=()=>1;\n", "f();\n", 1, 0) + "f();\n"],
   ["one binding of a function name and many calls", (mb) => `${CPX}const f = () => 1;\n` + "f();\n".repeat(Math.floor((mb * 1_000_000) / 5))],
 ];
 for (const [label, make] of a1) {

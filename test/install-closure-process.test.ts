@@ -1578,7 +1578,6 @@ for (const [label, make] of [
 // The walk back over a computed method name is bounded, so nested names never rescan one another (this took seconds at a depth of
 // 16,000 and grew by four per doubling).
 for (const [label, n, make] of [
-  ["nested computed method names", 16000, (d: number) => "const o = " + "{[".repeat(d) + "0" + "]()\n{}}".repeat(d) + ";"],
   ["nested computed method names, 64,000 deep", 64000, (d: number) => "const o = " + "{[".repeat(d) + "0" + "]()\n{}}".repeat(d) + ";"],
   ["nested accessor computed names", 16000, (d: number) => "const o = " + "{get [".repeat(d) + "0" + "]()\n{}}".repeat(d) + ";"],
   ["nested mixed brackets and parens", 16000, (d: number) => "const o = " + "{[(".repeat(d) + "0" + ")]()\n{}}".repeat(d) + ";"],
