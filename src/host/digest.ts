@@ -565,6 +565,8 @@ const PI_ROW: RowKind = { row: "pi-packages", eco: "pi-package", kind: "Pi packa
 
 const PLUGIN_UPDATED = /^(\S+) (\S+) -> (\S+) updated$/;
 const PLUGIN_HELD = /^(\S+) (\S+) -> (\S+) held \((.*)\) waive sha256 ([0-9a-f]{64})$/;
+/** A hold with no waiver offered (a candidate the update could only roll back). */
+const PLUGIN_HELD_NO_WAIVER = /^(\S+) (\S+) -> (\S+) held \((.*)\)$/;
 /**
  * The pieces a reason carries after a raw "; " (pin.ts "; move <dir> away and run again", lane.ts "; fix it or remove it by hand; nothing was checked or written)" and
  * the rollback's "<file> could not be removed (rm rc=1): remove it by hand"). A closed set: any other fragment is a part of its own, so a producer's new part can only
@@ -597,6 +599,7 @@ function laneRow(row: string, o: Out, k: RowKind) {
     const t = part.trim();
     const up = t.match(PLUGIN_UPDATED);
     const held = t.match(PLUGIN_HELD);
+    const heldFor = held ? undefined : t.match(PLUGIN_HELD_NO_WAIVER);
     if (up) o.updated.push(`${k.row} (${label}): ${one(up[1]!)} ${one(up[2]!)} -> ${one(up[3]!)}`);
     else if (held) {
       const [, id, , to, why, hash] = held;
@@ -608,6 +611,10 @@ function laneRow(row: string, o: Out, k: RowKind) {
           ? `${one(id!)} (${label}): ${read} in the run log; to take it, \`oupdate waive add --state-dir <apply.stateDir> --eco ${k.eco} --name ${id} --version ${to} --sha256 ${hash} --reason <why> --who <you>\`, and the next run updates it`
           : `${one(id!)} (${label}): ${read} in the run log; its name has unusual characters, see the run log for the waiver`,
       );
+    } else if (heldFor) {
+      const [, id, , , why] = heldFor;
+      o.held.push(`${one(id!)} (${label}, ${k.kind}): ${one(why!)}`);
+      o.waiting.push(`${one(id!)} (${label}): no waiver clears this hold; the ${k.word} is not updated by oupdate until the candidate has no lockfile, or update it by hand`);
     } else if (/^\d+ current$|^\S+ \S+ -> \S+ behind\b/.test(t)) continue; // the Behind block lists what is behind
     else if (/^\S+ unknown \(|^\d+ project-scope not checked$|^no plugins\/installed_plugins\.json$/.test(t)) o.notes.push(`${k.row} (${label}): ${one(t)}`);
     else if (Object.hasOwn(k.restart, t)) o.notes.push(`${k.row} (${label}): ${k.restart[t]}`);

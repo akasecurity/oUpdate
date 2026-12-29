@@ -73,6 +73,7 @@ export type PluginLaneResult = LaneResult;
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const SHA = /^[0-9a-f]{40}$/;
+const LOCKFILES = ["bun.lock", "package-lock.json", "npm-shrinkwrap.json"];
 /** A version directory name under the plugin cache: one plain name, never "." or "..". */
 const CACHE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 const REF = /^(?!-)[A-Za-z0-9._/-]{1,200}$/;
@@ -530,6 +531,21 @@ async function claudeAdapter(cfg: ClaudePluginsConfig, env: PluginEnv): Promise<
     uninstallArgv: (dir, p): Cmd => ({ argv: [env.claude, "plugin", "uninstall", p.id, "--scope", "user"], env: cdEnv(dir) }),
     recordFile: installedFile,
     own: (text, p) => parseInstalled(text)?.find((x) => x.id === p.id && x.scope === "user"),
+    // A waiver does not clear it. Seen with claude 2.1.358 (a real plugin install and update, in a throwaway home): when the top of the plugin has a package.json that
+    // names dependencies (dependencies, devDependencies, optionalDependencies or peerDependencies) and a bun.lock, package-lock.json or npm-shrinkwrap.json, Claude Code
+    // adds a node_modules folder to the cached copy after the copy, so the installed folder is never the reviewed one and the update would only be rolled back.
+    // A yarn.lock, pnpm-lock.yaml or bun.lockb makes it skip the install, and so does a package.json with no dependencies (workspaces were not tried).
+    holdAlways: (_old, now) => {
+      const top = new Map([...now].filter(([p, e]) => e.kind === "file").map(([p, e]) => [p.toLowerCase(), e] as const));
+      const pkg = top.get("package.json");
+      if (!pkg || pkg.kind !== "file" || !LOCKFILES.some((f) => top.has(f))) return undefined;
+      let named = false;
+      try {
+        const j = JSON.parse(new TextDecoder().decode(pkg.bytes));
+        named = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"].some((k) => j && typeof j === "object" && j[k] && typeof j[k] === "object" && Object.keys(j[k]).length > 0);
+      } catch {}
+      return named ? "the candidate has a package.json with dependencies and a bun.lock, package-lock.json or npm-shrinkwrap.json, so Claude Code would add unreviewed node_modules" : undefined;
+    },
     removable: (dir, p, path) => cacheVersionDir(dir, p.id, path),
     reviewText: (id, label, upgrade) => ({ head: REVIEW_HEAD(id, label, upgrade), tail: REVIEW_TAIL }),
   };

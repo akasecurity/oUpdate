@@ -142,6 +142,8 @@ export interface ExtensionAdapter<I extends ExtItem, C = undefined> {
   alsoRecord?(root: string): string[];
   /** A reason to hold a candidate before any review (an install script, say); the waiver for its hash clears it. */
   screenCandidate?(old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): string | undefined;
+  /** A reason to hold a candidate that no waiver clears and that is said with no waiver offered: one the update could only end in a roll-back for. */
+  holdAlways?(old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): string | undefined;
   /** Before the update runs on a reviewed candidate: carry the staged files the tool's own install must see. A reason when it could not. */
   prepareUpdate?(root: string, i: I, stage: string): Promise<{ why: string; wrote: string[] } | undefined>;
   /** After a rollback, keep the candidate that landed differently from its review as a FLAG verdict, so the same candidate is held, not tried again. */
@@ -608,6 +610,11 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
         if (!ok.approved) {
           res.held.push(`${label}:${p.id}`);
           const why = partText(ok.reason ?? "review FLAG");
+          if (ok.noWaiver) {
+            log(`${label}: ${p.id} held: ${why}`);
+            tail.push(`${p.id} ${upgrade} held (${why})`);
+            return undefined;
+          }
           log(`${label}: ${p.id} held: ${ok.detail ? pathText(ok.detail) : why}; to take it: oupdate waive add --state-dir ${env.stateDir} --eco ${adapter.eco} --name ${p.id} --version ${verText(latest.version)} --sha256 ${hash} --reason <why> --who <you>`);
           tail.push(`${p.id} ${upgrade} held (${why}) waive sha256 ${hash}`);
           return undefined;
@@ -795,7 +802,10 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
   }
 
   /** The verdict for this candidate: a waiver, a stored verdict for the same plugin and tree hash, else a review (stored). */
-  async function decide(label: string, p: I, to: string, upgrade: string, hash: string, old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): Promise<{ approved: boolean; reason?: string; detail?: string }> {
+  async function decide(label: string, p: I, to: string, upgrade: string, hash: string, old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): Promise<{ approved: boolean; reason?: string; detail?: string; noWaiver?: true }> {
+    // Before any waiver: the update of such a candidate would only be installed and rolled back.
+    const always = adapter.holdAlways?.(old, now);
+    if (always) return { approved: false, reason: always, noWaiver: true };
     const w = findWaiver(waivers, { eco: adapter.eco, name: p.id, version: to, sha256: hash });
     if (w) {
       log(`${label}: ${p.id} ${verText(to)}: waived by ${partText(w.who)} (${partText(w.reason)})`);
