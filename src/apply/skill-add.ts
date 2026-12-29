@@ -93,7 +93,7 @@ export function parseSkillsArgs(argv: string[], env: Record<string, string | und
     let stateDir = join(home, ".oupdate");
     for (let i = 1; i < argv.length; i += 2) {
       const [flag, value] = [argv[i]!, argv[i + 1]];
-      if ((flag !== "--dir" && flag !== "--state-dir") || value === undefined || value.startsWith("--")) return undefined;
+      if ((flag !== "--dir" && flag !== "--state-dir") || !value || value.startsWith("--")) return undefined;
       if (flag === "--dir") dirs.push(resolve(value));
       else stateDir = value;
     }
@@ -104,7 +104,7 @@ export function parseSkillsArgs(argv: string[], env: Record<string, string | und
   const flags: Record<string, string> = {};
   for (let i = 0; i < rest.length; i += 2) {
     const [flag, value] = [rest[i]!, rest[i + 1]];
-    if (!(USAGE_FLAGS as readonly string[]).includes(flag) || value === undefined || value.startsWith("--")) return undefined;
+    if (!(USAGE_FLAGS as readonly string[]).includes(flag) || !value || value.startsWith("--")) return undefined;
     flags[flag] = value;
   }
   return {
