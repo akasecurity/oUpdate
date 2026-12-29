@@ -188,6 +188,13 @@ function oddCoding(text: string): boolean {
   return text.split(/\r\n|[\n\r]/).slice(0, 2).some(oddCodingLine) || text.split("\n").slice(0, 2).some(oddCodingLine);
 }
 
+const LATIN_CODING_RE = /^(latin-?1|iso-?8859-?1|l1)$/i;
+/** A cookie in the first two lines names latin-1: python then reads other characters in the high bytes than utf-8 gives. */
+function latinCoded(text: string): boolean {
+  const lines = [...text.split(/\r\n|[\n\r]/).slice(0, 2), ...text.split("\n").slice(0, 2)];
+  return lines.some((l) => /^\s*#/.test(l) && [...l.matchAll(/coding[:=][ \t]*([-\w.]+)/g)].some((m) => LATIN_CODING_RE.test(m[1]!.replace(/_/g, "-"))));
+}
+
 // True when a symlink at `path` with this target resolves above the package root (or is absolute).
 function linkEscapes(path: string, target: string): boolean {
   if (target.startsWith("/") || /^[A-Za-z]:/.test(target)) return true;
@@ -306,9 +313,24 @@ function longLine(lines: string[], had: Set<string>, skip: RegExp): string | und
   const l = lines.find((x) => x.length > LONG_TEXT_MAX && !had.has(x) && !skip.test(x));
   return l === undefined ? undefined : `a line of ${l.length} characters, over the ${LONG_TEXT_MAX} that can be judged`;
 }
+/** What can make python run part of a line that looks like text: a triple quote (ends a string an earlier line left open) or a replacement field's `{`. */
+const OPENS_RE = /'''|"""|\{(?!\})/;
+/** sourceLines without the NFKC step, so a line can be compared with the old file as written before it is read as python reads it. */
+function rawLines(text: string): string[] {
+  const lines = (x: string) => x.split(SOURCE_BREAK).map((l) => l.trimEnd());
+  return [...lines(text), ...lines(text.replace(/\\(?:\r\n|[\n\r])/g, ""))];
+}
 function setupExecLines(oldText: string | undefined, newText: string): string[] {
-  const had = new Set(sourceLines(oldText ?? ""));
-  return sourceLines(joinSplitVersionReads(newText)).filter((l) => !had.has(l) && !/^[ \t\f]*#/.test(l) && EXEC_CALL_RE.test(l) && !VERSION_READ_RE.test(l));
+  const had = new Set(rawLines(oldText ?? ""));
+  // The version read is released (on one line, or split and joined back) only in a file that reads as written: no codec that rewrites it and
+  // nothing NFKC changes anywhere (a fullwidth quote is no quote to python). Its line, and a `#` line, must also hold nothing that opens.
+  const asWritten = !oddCoding(newText) && newText.normalize("NFKC") === newText;
+  const released = (l: string) => asWritten && !OPENS_RE.test(l) && VERSION_READ_RE.test(l);
+  const comment = (l: string) => /^[ \t\f]*#/.test(l) && !OPENS_RE.test(l);
+  return rawLines(asWritten ? joinSplitVersionReads(newText) : newText)
+    .filter((l) => !had.has(l))
+    .map((l) => l.normalize("NFKC").trimEnd())
+    .filter((l) => !comment(l) && EXEC_CALL_RE.test(l) && !released(l));
 }
 
 const HOOK_BINS = new Set(["node", "nodejs", "npm", "npx", "echo", "sh", "bash", "run", "run-s", "run-p", "run-script", "npm-run-all", "yarn", "pnpm", "bun"]);
@@ -1501,12 +1523,23 @@ export function prepass(eco: Ecosystem, oldFiles: FileMap, newFiles: FileMap): P
       if (basename(p).toLowerCase() !== "setup.py" || p.split("/").length > 2) continue;
       const before = oldFiles.has(p) ? dec.decode(oldFiles.get(p)!) : undefined;
       const text = dec.decode(newFiles.get(p)!);
+      // utf-8 and, where a cookie says so, latin-1: python takes the first of two cookies, so both readings are judged
+      const read = (bytes: Uint8Array) => {
+        const utf8 = dec.decode(bytes);
+        return latinCoded(utf8) ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("latin1") : utf8;
+      };
       const gained = setupExecLines(before, text);
+      const old = oldFiles.get(p);
+      if (!gained.length && latinCoded(text)) gained.push(...setupExecLines(old && read(old), read(newFiles.get(p)!)));
       const long = longLine(sourceLines(joinSplitVersionReads(text)), new Set(sourceLines(before ?? "")), /^[ \t\f]*#/);
       if (long) hard.push({ kind: "setup-exec", path: p, detail: `setup.py gained ${long}` });
       if (gained.length) hard.push({ kind: "setup-exec", path: p, detail: `setup.py gained an exec or eval call: ${gained[0]!.trim().slice(0, 200)}` });
       // another source encoding can turn a comment into code
-      if (oddCoding(text) && !(before !== undefined && oddCoding(before))) hard.push({ kind: "setup-coding", path: p, detail: "setup.py declares a source encoding other than utf-8, ascii or latin-1, which can turn a comment into code" });
+      const why = "setup.py declares a source encoding other than utf-8, ascii or latin-1, which can turn a comment into code";
+      // Under a codec the old release already declared, what python reads cannot be told from the lines: a line ending joins two or not (hz,
+      // unicode_escape), and a removed cookie changes the codec. So any change of the bytes holds; this file is here because they changed.
+      if (before !== undefined && oddCoding(before)) hard.push({ kind: "setup-coding", path: p, detail: `${why}; the old release declared one and the file changed` });
+      else if (oddCoding(text)) hard.push({ kind: "setup-coding", path: p, detail: why });
     }
     for (const p of [...added, ...changed]) {
       const b = basename(p);
