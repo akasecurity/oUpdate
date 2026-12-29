@@ -273,6 +273,14 @@ describe("openaiReviewer expectHeaders", () => {
     }
   });
 
+  test("with a value ending in *, a FLAG from any other model or with no header still stands", async () => {
+    for (const served of ["other-family-q5", undefined]) {
+      const { base } = serve(served, "FLAG\nreads credentials");
+      const r = openaiReviewer({ name: "local", baseUrls: [base], model: "m", retryDelaysMs: [1, 1], expectHeaders: { "x-served-by": "family-*" } });
+      expect(await r.review("x")).toBe("FLAG\nreads credentials");
+    }
+  });
+
   test("a matching response header passes", async () => {
     const { hits, base } = serve("local", "APPROVE\nserved locally");
     const r = openaiReviewer({ name: "local", baseUrls: [base], model: "m", retryDelaysMs: [1, 1], expectHeaders: { "x-served-by": "local" } });
