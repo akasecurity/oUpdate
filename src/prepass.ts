@@ -195,6 +195,26 @@ function latinCoded(text: string): boolean {
   return lines.some((l) => /^\s*#/.test(l) && [...l.matchAll(/coding[:=][ \t]*([-\w.]+)/g)].some((m) => LATIN_CODING_RE.test(m[1]!.replace(/_/g, "-"))));
 }
 
+// tested once per file by the callers: a test per line makes the scan quadratic
+const TRIPLE_FORMAT_OPEN_RE = /(?<![\p{L}\p{N}_])(?:[rR][fFtT]|[fFtT][rR]?)(?:'''|""")/u;
+/**
+ * Whether a line that starts with `#` can be more than a comment: inside a string that is already open it is string text, and it can end that string and go on as code.
+ * It can when it holds a triple quote, when it holds a brace that may be a replacement field and the file opens a triple-quoted f- or t-string or the line before ends
+ * in a backslash, or when the line before ends in a backslash and this one holds a quote. No line is tokenized, so a real comment of these shapes holds too.
+ */
+function commentMayRun(line: string, before: string | undefined, formatted: boolean): boolean {
+  if (/'''|"""/.test(line)) return true;
+  const continued = !!before?.endsWith("\\");
+  if (/\{(?!\})/.test(line) && (continued || formatted)) return true;
+  return continued && /['"]/.test(line);
+}
+/** The lines of python code, split as given, that the old file did not have and that are not plain comments. */
+function gainedCodeLines(split: (t: string) => string[], before: string, text: string): string[] {
+  const had = new Set(split(before));
+  const formatted = TRIPLE_FORMAT_OPEN_RE.test(text);
+  return split(text).filter((l, i, all) => !had.has(l) && l.trim() !== "" && (!l.trimStart().startsWith("#") || commentMayRun(l, all[i - 1], formatted)));
+}
+
 // True when a symlink at `path` with this target resolves above the package root (or is absolute).
 function linkEscapes(path: string, target: string): boolean {
   if (target.startsWith("/") || /^[A-Za-z]:/.test(target)) return true;
@@ -1377,10 +1397,12 @@ function initLines(text: string): string[] {
 function initImportTimeLines(oldText: string | undefined, newText: string): { kind: string; line: string }[] {
   const had = new Set(initLines(oldText ?? ""));
   const out: { kind: string; line: string }[] = [];
-  for (const l of initLines(newText)) {
+  const all = initLines(newText);
+  const formatted = TRIPLE_FORMAT_OPEN_RE.test(newText);
+  for (const [i, l] of all.entries()) {
     if (had.has(l)) continue;
     const c = l.replace(/^\f+/, "");
-    if (c === "" || c[0] === " " || c[0] === "\t" || c[0] === "#") continue;
+    if (c === "" || c[0] === " " || c[0] === "\t" || (c[0] === "#" && !commentMayRun(c, all[i - 1], formatted))) continue;
     if (STOCK_NAMESPACE_LINES.some((re) => re.test(c))) continue;
     const hit = INIT_CALLS.find(([, re]) => re.test(l));
     if (hit) out.push({ kind: hit[0], line: l });
@@ -1494,10 +1516,13 @@ export function prepass(eco: Ecosystem, oldFiles: FileMap, newFiles: FileMap): P
       if (!isPythonStartupHook(p)) continue;
       const before = oldFiles.has(p) ? dec.decode(oldFiles.get(p)!) : undefined;
       const text = dec.decode(newFiles.get(p)!);
-      // site runs a .pth line that starts with "import" plus a space or tab; sitecustomize and usercustomize are code, so a gained line that is not a comment runs at startup.
-      // Lines end at every break python reads (a lone CR, form feed, the Unicode separators), and a line compares without its trailing white space.
+      // site runs a .pth line that starts with "import" plus a space or tab; sitecustomize and usercustomize are code, so a gained line runs at startup unless it is a comment that cannot end an open string.
+      // Lines end at every break site reads (a lone CR, form feed, the Unicode separators), and a line compares without its trailing white space. Code is read a second time split at CR and LF only,
+      // where python's compiler ends a line: inside a string the other breaks end nothing, so a piece that starts with # can belong to the line before it.
       const had = new Set(startupLines(before ?? ""));
-      const gained = startupLines(text).filter((l) => !had.has(l) && (basename(p).endsWith(".pth") ? /^import[ \t]/.test(l) : l.trim() !== "" && !l.trimStart().startsWith("#")));
+      const gained = basename(p).endsWith(".pth")
+        ? startupLines(text).filter((l) => !had.has(l) && /^import[ \t]/.test(l))
+        : [startupLines, (t: string) => t.split(SOURCE_BREAK).map((l) => l.trimEnd())].flatMap((split) => gainedCodeLines(split, before ?? "", text));
       if (gained.length) hard.push({ kind: "startup-hook-exec-added", path: p, detail: `existing startup hook gained a line that runs at startup: ${gained[0]!.trim().slice(0, 200)}` });
       else if (!basename(p).endsWith(".pth") && oddCoding(text)) hard.push({ kind: "startup-hook-coding", path: p, detail: "changed startup code declares a source encoding other than utf-8, ascii or latin-1, which can turn a comment into code" });
       else soft.push({ kind: "startup-hook-changed", path: p, detail: "existing startup hook changed" });
@@ -1509,7 +1534,9 @@ export function prepass(eco: Ecosystem, oldFiles: FileMap, newFiles: FileMap): P
       const text = dec.decode(newFiles.get(p)!);
       const gained = initImportTimeLines(before, text);
       // the same lines initImportTimeLines searches: column 0, not a comment
-      const long = longLine(initLines(text), new Set(initLines(before ?? "")), /^\f*(?:[ \t#]|$)/);
+      const formatted = TRIPLE_FORMAT_OPEN_RE.test(text);
+      const judged = initLines(text).filter((l, i, all) => !/^\f*#/.test(l) || commentMayRun(l, all[i - 1], formatted));
+      const long = longLine(judged, new Set(initLines(before ?? "")), /^\f*(?:[ \t]|$)/);
       if (long) hard.push({ kind: "init-import-time", path: p, detail: `__init__.py gained ${long}` });
       if (gained.length) hard.push({ kind: "init-import-time", path: p, detail: `__init__.py gained a column-0 line that runs at import (${gained[0]!.kind}): ${gained[0]!.line.trim().slice(0, 200)}` });
     }
