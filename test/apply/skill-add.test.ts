@@ -442,6 +442,10 @@ describe("the arguments", () => {
   test("anything else is no command", () => {
     for (const argv of [[], ["add"], ["update", "d"], ["add", "d", "e"], ["add", "d", "--force"], ["add", "d", "--name"]]) expect(parseSkillsArgs(argv, {}, "/h")).toBeUndefined();
   });
+  test("an empty flag value is no command, so it never means the working folder", () => {
+    // Fails on: the value checks of both verbs letting "" through: resolve("") is the folder the command runs in.
+    for (const argv of [["add", "d", "--into", ""], ["add", "d", "--state-dir", ""], ["check", "--dir", ""], ["check", "--state-dir", ""]]) expect(parseSkillsArgs(argv, {}, "/h")).toBeUndefined();
+  });
 });
 
 describe("skills add, the low findings of the OUP-878 read (OUP-889)", () => {
