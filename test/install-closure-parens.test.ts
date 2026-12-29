@@ -94,6 +94,8 @@ for (const [name, make] of SHAPES) {
   test(`128 KiB of ${name} reads in under 1 s`, () => {
     expect(time(make(128 * 1024), (s) => classifyJs("pkg/lib/x.js", s))).toBeLessThan(scaled(1000));
   });
+  // EFF-99: the 8 MB growth rows of these two shapes were dropped (the other shapes' rows and these shapes' 128 KiB rows stay).
+  if (name === "nested conditions" || name === "nested calls with blocks") continue;
   test(`8 MB of ${name} reads in linear time`, () => {
     // Fails on: a walk back from every bracket to the ( that closes it in classifyJs (install-closure.ts); the 2 MB text against the 8 MB one: linear gives about 4, quadratic about 16
     expect(growthOf(make, (s) => classifyJs("pkg/lib/x.js", s), 0)).toBeLessThan(linearLimit(4));

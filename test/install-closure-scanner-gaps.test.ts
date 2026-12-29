@@ -493,6 +493,8 @@ const probe = (name: string): Record<string, Pair> => {
   return JSON.parse(r.stdout.toString());
 };
 for (const [name] of SHAPES) {
+  // EFF-99: these two 60,000 rows were dropped (each is read by a kept row of the same kind).
+  if (name === "60,000 short indexes" || name === "60,000 nested closes") continue;
   if (name.startsWith("60,000")) {
     test(`${name} takes at most 8 times a plain text of the same length`, () => {
       // Up to SETTLE_ATTEMPTS fresh probes: red only when every one misses the bound (see settle in the probe).

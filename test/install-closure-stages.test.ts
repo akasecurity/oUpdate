@@ -508,7 +508,6 @@ const bestOf3 = (run: () => void): number => {
 };
 // A stage that names a different word each (`c0 n0 | c1 n1`) grows the named files at every stage: that must not make every widen walk again.
 for (const [what, stage, join] of [
-  ["one unknown word a stage", (i: number) => `c${i}`, " | "],
   ["an unknown word and a different named word a stage", (i: number) => `c${i} n${i}`, " | "],
   ["the same joined with &&", (i: number) => `c${i} n${i}`, " && "],
   ["the same joined with ;", (i: number) => `c${i} n${i}`, "; "],

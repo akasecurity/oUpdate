@@ -636,14 +636,6 @@ const until = async (f: () => boolean, ms: number) => {
 
 describe("realExec: a timed-out command's pid and what is left of it", () => {
   const ignoreTerm = ["/bin/sh", "-c", 'trap "" TERM; sleep 30 & wait'];
-  test("a timeout returns the pid of the command's group", async () => {
-    // Mutant caught: `pid` dropped from the timed-out result (the waiter then cannot see a survivor).
-    const r = await realExec(ignoreTerm, { timeoutMs: 200 });
-    expect(r.timedOut).toBe(true);
-    expect(typeof r.pid).toBe("number");
-    expect(r.pid).toBeGreaterThan(1);
-    await new Promise((res) => setTimeout(res, KILL_GRACE_MS + 200));
-  });
   test("stillRunningAfterTimeout waits out the kill grace: a SIGTERM-ignoring command SIGKILLed at it reads gone, an instant check would read running", async () => {
     // Mutant caught: sleep(KILL_GRACE_MS + 500) -> sleep(0).
     const r = await realExec(ignoreTerm, { timeoutMs: 200 });

@@ -440,8 +440,11 @@ describe("guard: every line reader stays linear on a megabyte of repeated input"
     cargo: { path: "Cargo.toml", wrap: (b) => [`[package\n${b}\n`, `[package]\nbuild = ${b}\n[x\n`, `[package\nx = 1${b}\rx\n`] },
     workflow: { path: ".github/workflows/x.yml", wrap: (b) => [`${b}\nbroken: [\n`, `permissions: ${b}\nbroken: [\n`, `on: [${b}\nbroken: [\n`, `jobs:\n  a:\n    permissions:\n      ${b}\nbroken: [\n`, `x: y${b}\rx\nbroken: [\n`, `- a:${b}\rx\nbroken: [\n`] },
   };
+  // EFF-99: workflow fillers proven redundant (each is read by a kept one of the same shape, seen red with the same fault); the go and cargo rows stay.
+  const WORKFLOW_DROPPED = new Set(["//a\\r\\n", '_ "C"\\r', "`\\r", "//`\\r", "/*\\r", "\\r\\n", "\\r", "\\t#\\r", "import ("]);
   for (const [entry, { path, wrap }] of Object.entries(ENTRIES)) {
     for (const [name, pattern] of Object.entries(PATTERNS)) {
+      if (entry === "workflow" && WORKFLOW_DROPPED.has(name)) continue;
       test(`${entry}: ${name}`, () => {
         // Fails on: the line reader of the entry's kind in ecosystemSignals (a Go, Cargo.toml or workflow reader), which must read the filler once, not once per repeat (quadratic: 64x for 8x).
         for (let i = 0; i < wrap("").length; i++) {

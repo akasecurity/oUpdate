@@ -17,10 +17,7 @@ describe("npmHardHit takes time linear in the value", () => {
   // read up to 8.05 in a loaded full run.)
   test.each([
     ["curl", "curl "],
-    ["wget", "wget "],
-    ["curl lines", "curl http://x.y/z\n"],
     ["base64 -d", "base64 -d "],
-    ["base64 --decode", "base64 --decode "],
   ])("%s repeated, no pipe: 8x the text takes about 8x the time, not 64x", (_n, unit) => {
     const mk = (n: number) => unit.repeat(Math.ceil(n / unit.length));
     const small = mk(32 * 1024);

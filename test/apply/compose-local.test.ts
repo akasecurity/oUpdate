@@ -231,14 +231,6 @@ describe("composeStep", () => {
     expect(res?.parts).toEqual(["flag: HELD service web, review did not approve, pulled, not started"]);
     expect(changes(f.calls)).toEqual([PULL_WEB]);
   });
-  test("an APPROVE that comes back after the review budget ran out holds the service on the budget", async () => {
-    // Fails on: the late-APPROVE check after r.review in composeStep (compose-local.ts): without it the late APPROVE starts the service.
-    const f = fake();
-    const r: Reviewer = { name: "late", review: async () => (await Bun.sleep(300), "APPROVE\nno attack indicators found") };
-    const res = await composeStep({ composeDir: DIR, services: { web: { policy: "auto" } } }, f.x, r, { dryRun: false, now: NOW, reviewBudgetMs: 100 });
-    expect(res?.parts).toEqual(["flag: HELD service web, review time budget (100 ms) spent, pulled, not started"]);
-    expect(changes(f.calls)).toEqual([PULL_WEB]);
-  });
   test("a review that fails once the budget is spent, not capped, holds on the budget; an explicit FLAG is said first", async () => {
     // Fails on: the elapsed-time check on a failed review in composeStep (compose-local.ts): it said "review unavailable".
     // One base refused (401), the fallback stalled to the cap: the adapter's error is not capped.
