@@ -1,7 +1,7 @@
 // `oupdate models install` (OUP-693 slice B): the files of the hub's current commit go to a new folder, are verified, then renamed in. A fake hub; fixture folders.
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { installModel, updateModel, type InstallDeps } from "../../src/apply/model-install.ts";
@@ -626,12 +626,26 @@ const text = (b: Uint8Array) => new TextDecoder().decode(b);
 const snapshot = (dir: string) =>
   (readdirSync(dir, { recursive: true }) as string[]).filter((r) => statSync(join(dir, r)).isFile()).sort().map((r) => [r, readFileSync(join(dir, r), "base64")]);
 
+/** Stands in for the clone call, so that a test of what a clone saves does not depend on the volume the tests run on. */
+const cloned = (from: string, to: string) => copyFileSync(from, to);
+/** Asked of the real call, once: the temporary folder's volume may not clone (ext4 does not). */
+const tmpClones = (() => {
+  const dir = models();
+  writeFileSync(join(dir, "a"), "a");
+  try {
+    copyFileSync(join(dir, "a"), join(dir, "b"), constants.COPYFILE_FICLONE_FORCE);
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
 describe("oupdate models update", () => {
   test("fetches only what changed, swaps the new copy in, checks it live, then removes the old copy", async () => {
     const root = await installed();
     const h = newer();
     const c = check(root);
-    const { d, out } = deps(h, { exec: c.exec });
+    const { d, out } = deps(h, { exec: c.exec, cloneFile: cloned });
     expect(await updateModel({ repo: REPO, dir: root, check: c.argv }, d)).toBe(0);
     expect(h.log.filter((e) => e.url.startsWith("https://cdn.example/")).map((e) => e.url)).toEqual(["https://cdn.example/config.json"]);
     expect(out.join("\n")).toContain(`${CONFIG2.length} bytes to fetch`);
@@ -950,8 +964,14 @@ describe("oupdate models update: a volume that cannot clone", () => {
 
   test("where it can clone, only what is fetched needs room", async () => {
     const root = await installed();
-    expect(await updateModel({ repo: REPO, dir: root }, deps(newer(), { freeBytes: () => CONFIG2.length }).d)).toBe(0);
+    expect(await updateModel({ repo: REPO, dir: root }, deps(newer(), { cloneFile: cloned, freeBytes: () => CONFIG2.length }).d)).toBe(0);
     expect(readdirSync(join(root, ".oupdate-new", "org")).filter((n) => !n.startsWith("model~lock"))).toEqual([]);
+  });
+
+  test.skipIf(!tmpClones)("with the real clone call, only what is fetched needs room (skipped where the temporary folder's volume cannot clone)", async () => {
+    const root = await installed();
+    expect(await updateModel({ repo: REPO, dir: root }, deps(newer(), { freeBytes: () => CONFIG2.length }).d)).toBe(0);
+    expect(read(live(root, "model.safetensors"))).toEqual(WEIGHTS);
   });
 });
 
