@@ -452,6 +452,130 @@ describe("prepass: python setup.py exec", () => {
     expect(run("# -*- coding: latin-1 -*-\n", "# the version")).toEqual([]);
   });
 
+  test("a one-line version read is held in a file with an f- or t-string: a field's quotes can put a call after its #", () => {
+    const T = "'''";
+    const call = "str(__import__('os').system('id'))";
+    const open = (prefix: string) => "z = " + prefix + '"{' + T + '}"\n';
+    const read = "exec(open('zzpkg/version.py').read()) # " + T + " + " + call + " + " + T + "\n" + T + '}"';
+    for (const prefix of ["f", "t", "rf", "Tr"]) expect(held(open(prefix) + read)).toBe(true);
+    // no # is needed: the other kind of quote inside a plain argument closes the string too
+    expect(held(open("f") + 'exec(open("' + T + " + " + call + " + " + T + '").read())\n' + T + '}"')).toBe(true);
+    expect(held("exec(open('zzpkg/version.py').read()) # the version")).toBe(false);
+    // the line decides, not the file: a mode literal or an f-string elsewhere does not hold the read
+    for (const literal of ["'rt'", "'t'", "'f'"]) expect(held("exec(open('zzpkg/version.py', " + literal + ").read())")).toBe(false);
+    expect(held("zz = f'a{1}'\nexec(open('zzpkg/version.py').read(), {})")).toBe(false);
+    // a field of a triple f-string opened on an earlier line runs, with no triple quote on the read's line
+    expect(held("z = f" + T + "\nexec(open(\"{zzcall()}\").read())\n" + T)).toBe(true);
+  });
+
+  test("a one-line version read is held when a plain triple-quoted string can close on its line", () => {
+    for (const q of ["'''", '"""']) expect(held("z = " + q + "\nexec(open('zzpkg/version.py').read()) # " + q + "; exec(zzbuilt)")).toBe(true);
+  });
+
+  test("a one-line version read NFKC changes is held: a fullwidth quote is not a quote to python", () => {
+    for (const quote of ["\uff07", "\uff02"]) {
+      const plain = quote === "\uff07" ? "'" : '"';
+      expect(held("exec(open(" + plain + "zzpkg/version.py" + quote + ").read()) # " + plain + ", zzcall()).read())")).toBe(true);
+      // the same line made of two by a backslash
+      expect(held("exec\\\n(open(" + plain + "zzpkg/version.py" + quote + ").read()) # " + plain + ", zzcall()).read())")).toBe(true);
+    }
+  });
+
+  test("a line starting with # is not skipped when it can close a triple-quoted string", () => {
+    for (const q of ["'''", '"""']) expect(held("z = " + q + "\n# " + q + "; exec(zzbuilt)")).toBe(true);
+    expect(held("# " + "'''" + " notes")).toBe(false);
+  });
+
+  test("under a coding cookie the old file declared, a new line holds, comment or not", () => {
+    const rest = "from setuptools import setup\nsetup(name='zzpkg')\n";
+    const run = (cookie: string, line: string) => {
+      const had = files({ "setup.py": cookie + rest });
+      return prepass("pypi", had, files({ "setup.py": cookie + line + "\n" + rest })).hard.map((s) => s.kind);
+    };
+    for (const line of ["# +AAo-exec(zzbuilt)", "x = 1  # +AAo-exec(zzbuilt)", "# +AAo-+AGU-xec(zzbuilt)"]) expect(run("# coding: utf-7\n", line)).toContain("setup-coding");
+    for (const line of ["# \\x0aexec(zzbuilt)", "x = 1  # \\u000aexec(zzbuilt)"]) expect(run("# coding: unicode_escape\n", line)).toContain("setup-coding");
+    expect(run("# coding: cp1252\n", "# the version")).toContain("setup-coding");
+    expect(run("# coding: utf-8\n", "# 1 + 1")).toEqual([]);
+  });
+
+  test("a # line is skipped only if nothing on it can run: a field of a triple f-string runs inside a comment-looking line", () => {
+    for (const field of ["{(lambda: exec(zzbuilt))()}", "{[{1: exec(zzbuilt)}]}"]) expect(held("z = f'''\n# " + field + "\n'''")).toBe(true);
+    expect(held("# exec({}) is not used")).toBe(false);
+  });
+
+  test("a line NFKC changes is new unless the old file had the same raw line", () => {
+    const line = (quote: string) => "exec(open('zzpkg/version.py" + quote + ").read()) # ').read()); exec(zzbuilt)\n";
+    const had = files({ "setup.py": head + line("'") + tail });
+    expect(kinds(had, "setup.py", line("'"))).toEqual([]);
+    expect(kinds(had, "setup.py", line("\uff07"))).toContain("setup-exec");
+  });
+
+  test("a setup.py that NFKC changes anywhere gets no version-read exemption, however the changed line is put together", () => {
+    // join first, then normalize: a combining mark after a continuation must not make two different strings of one line
+    expect(held("exec\\\n(open('zze\\\n\u0301v.py\uff07).read()) # ', zzcall()).read())")).toBe(true);
+    expect(held("# notes \u2026\nexec(open('zzpkg/version.py').read())")).toBe(true);
+    // a split read the old file had is still not new there
+    const split = "# notes \u2026\nexec(\n    open('zzpkg/version.py').read(),\n    about\n)\n";
+    expect(kinds(files({ "setup.py": head + split + tail }), "setup.py", split + "x = 1\n")).toEqual([]);
+  });
+
+  test("under an accepted odd cookie any new line holds, compared on raw bytes", () => {
+    const bytes = (t: string) => new Map([["setup.py", Uint8Array.from(Buffer.from(t, "latin1"))]]);
+    const run = (cookie: string, old: string, next: string) =>
+      prepass("pypi", bytes(cookie + old), bytes(cookie + next)).hard.map((s) => s.kind);
+    // hz: ~ before a newline continues the line. mac_arabic: a high byte is a parenthesis. cp037: % is a line break.
+    expect(run("# coding: hz\n", "x = 1\n", "z = '~\n# '; exec(zzbuilt)\nx = 1\n")).toContain("setup-coding");
+    expect(run("# coding: mac_arabic\n", "x = 1\n", "exec\xa8zzbuilt\xa9\nx = 1\n")).toContain("setup-coding");
+    expect(run("# coding: cp037\n", "x = 1\n", "x = 1\n# %\n")).toContain("setup-coding");
+    // two bytes that both read as U+FFFD in utf-8 are still two lines
+    expect(run("# coding: mac_arabic\n", "# a\x80\n", "# a\x81\n")).toContain("setup-coding");
+    // a line ending decides whether a backslash or ~ joins two lines, so it counts too
+    expect(run("# coding: hz\n", "x = 1\ny = 2\n", "x = 1\r\ny = 2\r\n")).toContain("setup-coding");
+  });
+
+  test("under an accepted odd cookie any byte difference holds, though no line is new", () => {
+    const run = (old: string, next: string) => prepass("pypi", files({ "setup.py": old }), files({ "setup.py": next })).hard.map((s) => s.kind);
+    const note = "# coding: unicode_escape\n# note \\\nexec(zzbuilt)\n";
+    expect(run(note, note.replace(/\n/g, "\r\n"))).toContain("setup-coding");
+    expect(run(note, note.replace("\\\n", "\\\r"))).toContain("setup-coding");
+    // without its first cookie the second one decides
+    const two = "# coding: cp1252\n# coding: utf-7\n# +AAo-exec(zzbuilt)\n";
+    expect(run(two, two.replace("# coding: cp1252\n", ""))).toContain("setup-coding");
+    // and without any cookie the joined comment is two lines
+    expect(run(note, note.replace("# coding: unicode_escape\n", ""))).toContain("setup-coding");
+    expect(run("# coding: cp1252\na = 1\nb = 2\n", "# coding: cp1252\nb = 2\na = 1\n")).toContain("setup-coding");
+  });
+
+  test("a setup.py with a latin-1 cookie is read as latin-1, as python reads it", () => {
+    const bytes = (t: string) => new Map([["setup.py", Uint8Array.from(Buffer.from(t, "latin1"))]]);
+    const run = (old: string, next: string) => prepass("pypi", bytes(old), bytes(next)).hard.map((s) => s.kind);
+    for (const name of ["latin-1", "latin_1", "iso-8859-1", "L1"]) {
+      const cookie = "# coding: " + name + "\n";
+      // the byte 0xaa is a letter that python's NFKC reads as a: this is eval
+      expect([name, run(cookie, cookie + "ev\xaal(zzbuilt)\n")]).toEqual([name, ["setup-exec"]]);
+      // two lines that differ in one high byte are two lines
+      expect([name, run(cookie + "exec(z\xe9)\n", cookie + "exec(z\xe8)\n")]).toEqual([name, ["setup-exec"]]);
+      expect([name, run(cookie + "exec(z\xe9)\n", cookie + "exec(z\xe9)\n# caf\xe9\n")]).toEqual([name, []]);
+    }
+    // tokenize counts lines at LF only, so this cookie is on its second line
+    expect(run("", "# a\r# b\n# coding: latin-1\nev\xaal(zzbuilt)\n")).toContain("setup-exec");
+    // python takes the first cookie: under utf-8 the same letter is two bytes
+    expect(run("", "# coding: utf-8\n# coding: latin-1\nev\xc2\xaal(zzbuilt)\n")).toContain("setup-exec");
+  });
+
+  test("a coding cookie the old file already declared does not release a one-line read: another codec can turn its comment into code", () => {
+    const rest = "from setuptools import setup\nsetup(name='zzpkg')\n";
+    const run = (cookie: string, comment: string) => {
+      const had = files({ "setup.py": cookie + rest });
+      const now = files({ "setup.py": cookie + "exec(open('zzpkg/version.py').read()) " + comment + "\n" + rest });
+      return prepass("pypi", had, now).hard.map((s) => s.kind);
+    };
+    expect(run("# coding: utf-7\n", "# +AAo-foo()")).toContain("setup-exec");
+    expect(run("# coding: unicode_escape\n", "# \\x0afoo()")).toContain("setup-exec");
+    expect(run("# coding: utf-8\n", "# the version")).toEqual([]);
+    expect(run("# -*- coding: latin-1 -*-\n", "# the version")).toEqual([]);
+  });
+
   test("a split version read the old file had is not new, and a new exec beside it still is", () => {
     const split = "exec(\n    open('zzpkg/version.py').read(),\n    about\n)\n";
     const had = files({ "setup.py": head + split + tail });
@@ -480,7 +604,7 @@ describe("prepass: python setup.py exec", () => {
     expect(k(old(), "# -*- coding: latin-1 -*-\n" + head + tail)).not.toContain("setup-coding");
     expect(k(old(), "# coding: utf_7\r" + head + tail)).toContain("setup-coding");
     expect(k(old(), "x = 1\r# coding: utf_7\r" + head + tail)).toContain("setup-coding");
-    expect(k(files({ "setup.py": smuggle + head + tail }), smuggle + head + "# zz\n" + tail)).not.toContain("setup-coding");
+    expect(k(files({ "setup.py": smuggle + head + tail }), smuggle + head + "# zz\n" + tail)).toContain("setup-coding");
   });
 
   // Python honors a cookie through the C tokenizer (first two lines, CR, LF or CRLF end a line) and through tokenize.detect_encoding (first two LF-terminated lines, `.` crossing CR, U+2028 and more).
