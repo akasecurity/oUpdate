@@ -551,10 +551,28 @@ The Gatekeeper one-offs exit 1 when nothing was released or restored. They log t
 
 - **Only the owner of the models folder** installs into it; any other user is told who that is.
 - **A new folder, verified, then renamed in.** Files go to `<dir>/.oupdate-new/<org>/<model>` first. Each is checked for size and hash (sha256 for a large file, the git blob id for the rest) and gets the hub client's record, so the model notices know its source. The folder moves into place only when every file passed.
-- **A run that stops** (a short download, a lost connection) puts nothing in place; run it again and it goes on from the staged files. A second run of a model that is being installed is refused; its lock leaves two small files in `<dir>/.oupdate-new/<org>`.
-- **It refuses** when there is less free space than the bytes to fetch, when the model is already there (updating one is not built), and when the listing holds a path that would leave the model's folder.
+- **A run that stops** (a short download, a lost connection) puts nothing in place; run it again and it goes on from the staged files. A second run of a model that is being installed or updated is refused; its lock leaves two small files in `<dir>/.oupdate-new/<org>`.
+- **It refuses** when there is less free space than the bytes to fetch, when the model is already there (`models update` updates it) or an update of it left its old copy behind, and when the listing holds a path that would leave the model's folder.
 
 Exit 0 installed, 1 not installed, 2 the command or the config does not say what to do.
+
+### Model update
+
+`oupdate models update <org>/<model>` brings a model that is there to the hub's current commit, under the same rules as install, and is also run by hand only. A file that did not change is taken from the model on disk, not fetched again: cloned where the volume can (APFS), else copied, and then counted in the space the update needs; and `--dry-run` lists what would be fetched.
+
+- **The old copy is moved aside** to `<dir>/.oupdate-old/<org>/<model>` and the new one renamed in. Then `apply.models.check` runs, with the model id (not the folder: with `--dir` or several `dirs`, make sure the check loads this copy) as its last argument, for example one that loads the model and generates a few tokens:
+
+```json
+{ "apply": { "models": { "dirs": ["/srv/models"], "check": ["/usr/local/bin/check-model"] } } }
+```
+
+- **The check passes** (exit 0): the old copy is removed. **It fails**, cannot be started, runs past 10 minutes or the run is stopped (Ctrl-C, a closed terminal): the old copy is put back and the new one stays in `.oupdate-new`, so the next run does not fetch it again. A new copy in which files were added or edited meanwhile is set aside whole, as `<model>~kept-<time>`, and is yours to delete.
+- **A run killed during the check** (SIGKILL, a power cut) leaves the new copy live and unchecked; the next update says so and changes nothing until you move the old copy back or remove it.
+- **An old copy that cannot be removed** after a passed check does not undo the update: what is left is renamed to `<model>~removing-<time>` and named for you to delete.
+- **The old copy is kept** when no check is configured, and when it holds a file that the new copy does not have as it is and that is not as its download record says: one you added or edited, or a changed one with no record. The hub client's own records and leftovers under `.cache/huggingface` (`.metadata`, `.lock` and `.incomplete` files in `download`, its `.gitignore` and `CACHEDIR.TAG`) do not count. The run names the folder and the files. While it is there, the next update of that model changes nothing until you remove it or move it back.
+- **A run cut off** between moving the old copy and renaming the new one leaves no model at its place; the next update puts the old copy back first.
+
+Exit 0 updated or already current, 1 not updated, 2 the command or the config does not say what to do.
 
 ### Firewall allow (macOS)
 

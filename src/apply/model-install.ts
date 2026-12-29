@@ -2,13 +2,20 @@
 //
 // Every file is fetched into <dir>/.oupdate-new/<org>/<model> (a name model loaders and the model notices skip), checked there for size and hash (sha256 for a
 // large file, the git blob id for the rest), given the hub client's record (.cache/huggingface/download/<file>.metadata), and only then is the folder renamed
-// into place. A run that stops early leaves the staging folder, and the next one goes on from it. A model already there is left alone: updating one is not done here.
+// into place. A run that stops early leaves the staging folder, and the next one goes on from it. Install leaves a model that is already there alone.
+//
+// `oupdate models update <org>/<model>` builds the new copy the same way (a file that did not change is cloned from the live one), moves the live folder to
+// <dir>/.oupdate-old/<org>/<model>, renames the new one in and runs apply.models.check on it. A pass removes the old copy; a failure puts it back. The old copy
+// is kept where there is no check, or where it holds a file that is not the hub's as downloaded. An old copy left without a live folder is put back first.
+//
 // Only the owner of the models folder installs into it. No link is written through, and no path the hub lists may leave the model's folder.
-// One run per model at a time: a kernel lock on a file beside the staging folder, which stays, holds from the first staged byte to the rename.
+// One run per model at a time, install or update: a kernel lock on a file beside the staging folder, which stays, holds from the first write to the end,
+// an update's check included.
 
 import { createHash } from "node:crypto";
-import { closeSync, createReadStream, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, rmdirSync, statfsSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, copyFileSync, createReadStream, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statfsSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { killLive, realExec, type Exec } from "./exec.ts";
 import { HUB, REPO_ID } from "./model-notices.ts";
 import { realReleaseLock, realTakeLock } from "./owner-waiter.ts";
 
@@ -24,6 +31,12 @@ export interface InstallDeps {
   /** fsync of one open file or folder. */
   fsync?: (fd: number) => void;
   out: (line: string) => void;
+  /** Runs the check of an update. */
+  exec?: Exec;
+  /** Clones one file, or throws where the volume cannot: asked before an update counts the space it needs. */
+  cloneFile?: (from: string, to: string) => void;
+  /** The renames that swap an update in, or back. */
+  rename?: (from: string, to: string) => void;
 }
 export interface InstallArgs {
   repo: string;
@@ -33,7 +46,15 @@ export interface InstallArgs {
 }
 
 const STAGING = ".oupdate-new";
+const OLD = ".oupdate-old";
+/** A check that hangs would leave the new copy live and unchecked; loading a large model takes minutes. */
+const CHECK_MS = 600_000;
+/** Beside an old copy while its successor is live and not yet checked. */
+const UNCHECKED = "~unchecked";
+const STOPS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 const RECORDS = ".cache/huggingface/download";
+/** What the hub client itself writes under .cache/huggingface. Anything else there is somebody's. */
+const CLIENT = /^\.cache\/huggingface\/(download\/(.*\/)?[^/]+\.(metadata|lock|incomplete)|\.gitignore(\.lock)?|CACHEDIR\.TAG)$/;
 const MAX_FILES = 10_000;
 const MAX_PAGES = 100;
 const MAX_REDIRECTS = 5;
@@ -151,7 +172,31 @@ function stagedBytes(root: string, f: Listed): number {
     p = join(p, step);
   }
   const st = at(p);
-  return st?.isFile() && st.size <= f.size ? st.size : 0;
+  return st?.isFile() && st.size <= f.size && !stale(root, f) ? st.size : 0;
+}
+
+/**
+ * Whether the record beside a staged file names other content than the listed one. Such a file may be a clone left by an update that did not end: it shares the
+ * live model's blocks, so fetching over it takes the whole file's room and removing it frees none.
+ */
+function stale(root: string, f: Listed): boolean {
+  try {
+    const r = record(root, f.path);
+    return r !== undefined && r.hash !== f.hash;
+  } catch {
+    return false;
+  }
+}
+
+/** What may stay in a staging folder, by NFC name and largest size: the listed files and their records, but neither of a stale one. */
+function toKeep(root: string, files: Listed[]): Map<string, number> {
+  return new Map(files.filter((f) => !stale(root, f)).flatMap((f): [string, number][] => [[f.path.normalize("NFC"), f.size], [`${RECORDS}/${f.path}.metadata`.normalize("NFC"), Infinity]]));
+}
+
+function writeRecord(model: string, path: string, commit: string, hash: string, time: number): void {
+  const rec = join(model, RECORDS, `${path}.metadata`);
+  mkdirSync(dirname(rec), { recursive: true });
+  writeFileSync(rec, `${commit}\n${hash}\n${time}\n`);
 }
 
 /** The bytes of a staged file to go on from: a plain file no longer than the listed one, else none (and it is removed). */
@@ -248,27 +293,89 @@ function flushTree(path: string, fsync: (fd: number) => void): void {
   }
 }
 
+function mustOwn(d: InstallDeps, root: string): void {
+  const st = statSync(root, { throwIfNoEntry: false });
+  if (!st?.isDirectory()) throw new Refusal(`${root} is not a folder`);
+  if (st.uid !== d.uid) {
+    const name = d.ownerName ?? ((uid: number) => Bun.spawnSync(["/usr/bin/id", "-nu", String(uid)]).stdout.toString().trim() || `uid ${uid}`);
+    throw new Refusal(`${root} is owned by ${name(st.uid)}: run this as that user (nothing is written by another)`);
+  }
+}
+
+const freeAt = (d: InstallDeps, root: string) => (d.freeBytes ?? ((p: string) => { const s = statfsSync(p); return s.bavail * s.bsize; }))(root);
+
+/** The staging folder made whole: every listed file fetched or checked, nothing else, each with its record. */
+async function stage(d: InstallDeps, a: InstallArgs, commit: string, files: Listed[], staged: string): Promise<void> {
+  for (const f of files) {
+    const path = join(staged, f.path);
+    mkdirSync(dirname(path), { recursive: true });
+    await fetchFile(d, a, commit, f, path);
+  }
+  // Two listed names the volume takes for one leave one of them: what goes live is every listed file under its own name.
+  const there = new Set(names(staged));
+  const lost = files.find((f) => !there.has(f.path.normalize("NFC")));
+  if (lost) throw new Refusal(`the volume holds no file under that name beside the other listed ones: ${shown(lost.path)}`);
+  const time = (d.now ?? Date.now)() / 1000;
+  for (const f of files) writeRecord(staged, f.path, commit, f.hash, time);
+  flushTree(staged, d.fsync ?? fsyncSync);
+}
+
+/** The model's lock, taken; "~" is in no repo id, so this name is no model's staging folder. */
+async function lockModel(root: string, repo: string): Promise<string> {
+  const path = `${join(root, STAGING, repo)}~lock`;
+  for (const p of [path, `${path}.info`]) if (at(p) && !at(p)!.isFile()) throw new Refusal(`${p} is not a file`);
+  if (!(await realTakeLock(path))) throw new Refusal(`another run is installing or updating ${repo} in ${root}`);
+  return path;
+}
+
+/** Whether the volume under the staging folder clones: asked of one unchanged file, which costs nothing where it cannot. */
+function canClone(d: InstallDeps, from: string, probe: string): boolean {
+  mkdirSync(dirname(probe), { recursive: true });
+  if (at(probe)) unlinkSync(probe);
+  try {
+    (d.cloneFile ?? ((f: string, t: string) => copyFileSync(f, t, constants.COPYFILE_FICLONE_FORCE)))(from, probe);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (at(probe)) unlinkSync(probe);
+  }
+}
+
+/** An error as one safe line: a file system error names the whole path, listed name and all. */
+function said(e: unknown): string {
+  const why = e instanceof Error ? e.message : String(e);
+  return why.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, "?");
+}
+
+/** Removes the staging or old-copy folders that are empty; one that holds another model's stays. */
+function dropEmpty(root: string, top: string, org: string): void {
+  for (const p of [join(root, top, org), join(root, top)]) {
+    try {
+      rmdirSync(p);
+    } catch {}
+  }
+}
+
 export async function installModel(a: InstallArgs, d: InstallDeps): Promise<number> {
   let lock: string | undefined;
   try {
     if (!REPO_ID.test(a.repo)) throw new Refusal(`not a hub repo id "<org>/<model>": ${shown(a.repo)}`);
     const root = a.dir;
-    const st = statSync(root, { throwIfNoEntry: false });
-    if (!st?.isDirectory()) throw new Refusal(`${root} is not a folder`);
-    if (st.uid !== d.uid) {
-      const name = d.ownerName ?? ((uid: number) => Bun.spawnSync(["/usr/bin/id", "-nu", String(uid)]).stdout.toString().trim() || `uid ${uid}`);
-      throw new Refusal(`${root} is owned by ${name(st.uid)}: run this as that user (nothing is written by another)`);
-    }
+    mustOwn(d, root);
     const [org] = a.repo.split("/") as [string, string];
     const live = join(root, a.repo);
     const staged = join(root, STAGING, a.repo);
     plainFolders(root, org);
     plainFolders(root, `${STAGING}/${a.repo}`);
-    if (at(live)) throw new Refusal(`${live} is already there; updating a model is not done by this command`);
+    if (at(live)) throw new Refusal(`${live} is already there; "oupdate models update" updates it`);
+    const old = join(root, OLD, a.repo);
+    plainFolders(root, `${OLD}/${a.repo}`);
+    if (at(old)) throw new Refusal(`an update of ${a.repo} did not end, its old copy is at ${old}: "oupdate models update" puts it back`);
 
     const { commit, files } = await listing(d, a.repo, a.token);
     const missing = () => files.reduce((n, f) => n + f.size - stagedBytes(staged, f), 0);
-    const freeNow = () => (d.freeBytes ?? ((p: string) => { const s = statfsSync(p); return s.bavail * s.bsize; }))(root);
+    const freeNow = () => freeAt(d, root);
     let need = missing();
     let free = freeNow();
     d.out(`${a.repo} at ${commit}: ${files.length} files, ${need} bytes to fetch, ${free} free; target ${live}`);
@@ -282,47 +389,222 @@ export async function installModel(a: InstallArgs, d: InstallDeps): Promise<numb
     // With something staged, pruning may free space: asked after it. With nothing, a refusal here writes nothing at all.
     if (!at(staged)) space();
 
-    // "~" is in no repo id, so this name is no model's staging folder.
-    const path = `${staged}~lock`;
-    for (const p of [path, `${path}.info`]) if (at(p) && !at(p)!.isFile()) throw new Refusal(`${p} is not a file`);
-    if (!(await realTakeLock(path))) throw new Refusal(`another run is installing ${a.repo} into ${root}`);
-    lock = path;
+    lock = await lockModel(root, a.repo);
     // Asked under the lock: a run that just ended may have put the model there.
-    if (at(live)) throw new Refusal(`${live} is already there; updating a model is not done by this command`);
+    if (at(live)) throw new Refusal(`${live} is already there; "oupdate models update" updates it`);
     // Before anything is counted as here: only what can count toward a listed file stays in the staging folder.
-    const keep = new Map(files.map((f) => [f.path.normalize("NFC"), f.size]));
-    if (at(staged)) prune(staged, keep);
+    if (at(staged)) prune(staged, toKeep(staged, files));
     need = missing();
     free = freeNow();
     space();
 
-    for (const f of files) {
-      const path = join(staged, f.path);
-      mkdirSync(dirname(path), { recursive: true });
-      await fetchFile(d, a, commit, f, path);
-    }
-    // Two listed names the volume takes for one leave one of them: what goes live is every listed file under its own name.
-    const there = new Set(names(staged));
-    const lost = files.find((f) => !there.has(f.path.normalize("NFC")));
-    if (lost) throw new Refusal(`the volume holds no file under that name beside the other listed ones: ${shown(lost.path)}`);
-    const time = (d.now ?? Date.now)() / 1000;
-    for (const f of files) {
-      const rec = join(staged, RECORDS, `${f.path}.metadata`);
-      mkdirSync(dirname(rec), { recursive: true });
-      writeFileSync(rec, `${commit}\n${f.hash}\n${time}\n`);
-    }
-    flushTree(staged, d.fsync ?? fsyncSync);
+    await stage(d, a, commit, files, staged);
     // Asked again: the download may have taken hours.
     plainFolders(root, org);
     if (at(live)) throw new Refusal(`${live} appeared during the download; the new copy is left in ${staged}`);
     mkdirSync(join(root, org), { recursive: true });
     renameSync(staged, live);
+    dropEmpty(root, STAGING, org);
     d.out(`installed ${a.repo} at ${commit} in ${live}`);
     return 0;
   } catch (e) {
-    // A file system error names the whole path, listed name and all.
-    const why = e instanceof Error ? e.message : String(e);
-    d.out(`not installed: ${e instanceof Refusal ? why : why.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, "?")}`);
+    d.out(`not installed: ${said(e)}`);
+    return 1;
+  } finally {
+    if (lock) await realReleaseLock(lock);
+  }
+}
+
+/** The commit and hash a file's record names, undefined without a readable record. */
+function record(model: string, rel: string): { commit: string; hash: string } | undefined {
+  const path = join(model, RECORDS, `${rel}.metadata`);
+  plainFolders(model, dirname(`${RECORDS}/${rel}`));
+  if (!at(path)?.isFile()) return undefined;
+  const [commit = "", hash = ""] = readFileSync(path, "utf8").split("\n");
+  return { commit, hash };
+}
+
+/** The files of a model folder that removing it would lose: not the ones the new copy holds, not the ones still as their record says they were downloaded. */
+async function ownFiles(model: string, kept: Set<string>, rel = ""): Promise<string[]> {
+  const own: string[] = [];
+  for (const name of readdirSync(join(model, rel)).sort()) {
+    const r = rel ? `${rel}/${name}` : name;
+    const st = lstatSync(join(model, r));
+    if (st.isFile() && CLIENT.test(r)) continue;
+    if (st.isDirectory()) own.push(...(await ownFiles(model, kept, r)));
+    else if (!kept.has(r)) {
+      const hash = st.isFile() ? record(model, r)?.hash : undefined;
+      if (!hash || (await hashOf(join(model, r), { path: r, size: st.size, hash, lfs: hash.length === 64 })) !== hash) own.push(r);
+    }
+  }
+  return own;
+}
+
+export async function updateModel(a: InstallArgs & { check?: string[] }, d: InstallDeps): Promise<number> {
+  let lock: string | undefined;
+  try {
+    if (!REPO_ID.test(a.repo)) throw new Refusal(`not a hub repo id "<org>/<model>": ${shown(a.repo)}`);
+    const root = a.dir;
+    mustOwn(d, root);
+    const [org] = a.repo.split("/") as [string, string];
+    const live = join(root, a.repo);
+    const staged = join(root, STAGING, a.repo);
+    const old = join(root, OLD, a.repo);
+    for (const rel of [a.repo, `${STAGING}/${a.repo}`, `${OLD}/${a.repo}`]) plainFolders(root, rel);
+    // Before the lock, so that a mistyped id leaves nothing behind; everything that decides what to move is asked under it.
+    if (!at(live) && !at(old)) throw new Refusal(`no model at ${live}; "oupdate models install" installs one`);
+    if (!a.dryRun) lock = await lockModel(root, a.repo);
+    if (at(live) && at(old) && at(`${old}${UNCHECKED}`)) throw new Refusal(`the check of the new copy at ${live} never finished, so it is unchecked: move the old copy at ${old} back in its place, or remove the old copy once the new one works`);
+    if (at(live) && at(old)) throw new Refusal(`an earlier update's old copy is at ${old}: remove it once ${live} works, or move it back in place of it`);
+    // A run cut off between the two renames.
+    let base = live;
+    if (!at(live)) {
+      if (a.dryRun) {
+        d.out(`${live} is missing: a run would first have it put back from ${old}`);
+        base = old;
+      } else {
+        mkdirSync(join(root, org), { recursive: true });
+        renameSync(old, live);
+        dropEmpty(root, OLD, org);
+        d.out(`${live} was missing: the old copy is put back`);
+      }
+    }
+
+    // A marker with no old copy beside it says nothing any more.
+    if (!a.dryRun && !at(old) && at(`${old}${UNCHECKED}`)) unlinkSync(`${old}${UNCHECKED}`);
+
+    const { commit, files } = await listing(d, a.repo, a.token);
+    // Each unchanged file with its time of change when it was read: one touched since is looked at again before the old copy goes.
+    const unchanged = new Map<string, number>();
+    let recorded = true;
+    for (const f of files) {
+      plainFolders(base, dirname(f.path));
+      const st = at(join(base, f.path));
+      if (st?.isFile() && st.size === f.size && (await hashOf(join(base, f.path), f)) === f.hash) unchanged.set(f.path, st.mtimeMs);
+      recorded &&= record(base, f.path)?.commit === commit;
+    }
+    if (recorded && unchanged.size === files.length) {
+      d.out(`${a.repo} is already current at ${commit}`);
+      return 0;
+    }
+
+    // As install does: only what can count toward a listed file stays in the staging folder, before space is asked for and before anything is written into it.
+    if (!a.dryRun && at(staged)) prune(staged, toKeep(staged, files));
+    // Where the volume cannot clone, an unchanged file is a full copy and needs its room like a fetched one.
+    const [first] = unchanged.keys();
+    const clones = a.dryRun || first === undefined || canClone(d, join(base, first), `${staged}~clone`);
+    const need = files.reduce((n, f) => n + (unchanged.has(f.path) && clones ? 0 : f.size - stagedBytes(staged, f)), 0);
+    const free = freeAt(d, root);
+    d.out(`${a.repo} to ${commit}: ${files.length} files, ${unchanged.size} unchanged, ${need} bytes ${clones ? "to fetch" : "to fetch or copy (the volume cannot clone)"}, ${free} free; target ${live}`);
+    if (a.dryRun) {
+      for (const f of files) if (!unchanged.has(f.path)) d.out(`  ${shown(f.path)} ${f.size}`);
+      return 0;
+    }
+    if (need > free) throw new Refusal(`not enough free space: ${need} bytes to ${clones ? "fetch" : "fetch or copy"}, ${free} free`);
+    // A folder that cannot be read for this is refused here, before anything is fetched or moved.
+    await ownFiles(live, new Set(unchanged.keys()));
+
+    for (const f of files) {
+      if (!unchanged.has(f.path)) continue;
+      const to = join(staged, f.path);
+      mkdirSync(dirname(to), { recursive: true });
+      // Removed first: a copy onto a link would write through it.
+      if (at(to)) unlinkSync(to);
+      // The record first: a run cut off from here on leaves a copy the next one can tell from a download.
+      writeRecord(staged, f.path, commit, f.hash, (d.now ?? Date.now)() / 1000);
+      copyFileSync(join(live, f.path), to, constants.COPYFILE_FICLONE);
+    }
+    await stage(d, a, commit, files, staged);
+
+    // Asked again: the download may have taken hours.
+    for (const rel of [a.repo, `${OLD}/${a.repo}`]) plainFolders(root, rel);
+    if (at(old)) throw new Refusal(`${old} appeared during the download; the new copy is left in ${staged}`);
+    const rename = d.rename ?? renameSync;
+    const marker = `${old}${UNCHECKED}`;
+    mkdirSync(join(root, OLD, org), { recursive: true });
+    // A stop signal (Ctrl-C, a closed terminal) stops the check and puts the old copy back. The marker is for what cannot be caught.
+    let stoppedBy: string | undefined;
+    let killing: Promise<void> | undefined;
+    const stop = (signal: string) => {
+      stoppedBy ??= signal;
+      killing ??= killLive();
+    };
+    if (a.check) {
+      writeFileSync(marker, "");
+      for (const s of STOPS) process.on(s, stop);
+    }
+    try {
+      rename(live, old);
+      try {
+        rename(staged, live);
+      } catch (e) {
+        rename(old, live);
+        if (at(marker)) unlinkSync(marker);
+        throw e;
+      }
+      dropEmpty(root, STAGING, org);
+
+      if (!a.check) {
+        d.out(`updated ${a.repo} to ${commit}; no check is configured (apply.models.check), so the old copy is kept at ${old}: remove it once the model works`);
+        return 0;
+      }
+      d.out(`the new copy is live and not yet checked, the old copy is at ${old}; running the check (at most ${CHECK_MS / 60_000} minutes)`);
+      let failed: string | undefined;
+      try {
+        // soft: a check that ignores SIGTERM is waited out to its SIGKILL, not left running when this command ends.
+        const r = await (d.exec ?? realExec)([...a.check, a.repo], { timeoutMs: CHECK_MS, soft: true });
+        failed = r.timedOut ? "ran out of time" : r.rc === 0 ? undefined : `exit ${r.rc}`;
+      } catch (e) {
+        failed = said(e);
+      }
+      await killing;
+      if (stoppedBy) failed = `stopped by ${stoppedBy}`;
+      if (failed !== undefined) {
+        try {
+          // What was added or edited in the new copy while the check ran must outlive the next run's pruning: that copy is then set aside whole.
+          const mine = await ownFiles(live, new Set()).catch(() => ["(not readable)"]);
+          const aside = mine.length ? `${staged}~kept-${(d.now ?? Date.now)()}` : staged;
+          mkdirSync(join(root, STAGING, org), { recursive: true });
+          rename(live, aside);
+          rename(old, live);
+          unlinkSync(marker);
+          dropEmpty(root, OLD, org);
+          d.out(`not updated: the check failed (${failed}); the old copy is put back, the new one is in ${aside}${mine.length ? `, kept because of files changed in it: ${mine.map(shown).join(", ")}` : ""}`);
+        } catch (e) {
+          d.out(`not updated: the check failed (${failed}) and the old copy could not be put back (${said(e)}): ${live} may hold the new copy that failed, the old one is at ${old}`);
+        }
+        return 1;
+      }
+      // From here the update is done and checked: what goes wrong with the old copy does not change that.
+      try {
+        unlinkSync(marker);
+        // Read again from the old copy: a file may have been added or edited while the new one was fetched and checked.
+        const own = await ownFiles(old, new Set([...unchanged].filter(([path, time]) => at(join(old, path))?.mtimeMs === time).map(([path]) => path)));
+        if (own.length) {
+          d.out(`updated ${a.repo} to ${commit}; the old copy is kept at ${old}, it holds files that are not the hub's as downloaded: ${own.map(shown).join(", ")}`);
+          return 0;
+        }
+        // Under another name first: a removal that stops half way must never be offered for restore.
+        const doomed = `${old}~removing-${(d.now ?? Date.now)()}`;
+        rename(old, doomed);
+        try {
+          rmSync(doomed, { recursive: true });
+        } catch (e) {
+          d.out(`updated ${a.repo} to ${commit}; the old copy could not be removed (${said(e)}): what is left of it is in ${doomed}, delete it by hand`);
+          return 0;
+        }
+        dropEmpty(root, OLD, org);
+      } catch (e) {
+        d.out(`updated ${a.repo} to ${commit}; the old copy at ${old} could not be removed (${said(e)})`);
+        return 0;
+      }
+      d.out(`updated ${a.repo} to ${commit} in ${live}`);
+      return 0;
+    } finally {
+      for (const s of STOPS) process.off(s, stop);
+    }
+  } catch (e) {
+    d.out(`not updated: ${said(e)}`);
     return 1;
   } finally {
     if (lock) await realReleaseLock(lock);

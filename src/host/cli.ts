@@ -37,7 +37,7 @@ import { HOST_OK, outcomeLines, type Read } from "./outcome.ts";
 import { readLockInventory, readRegularFile } from "./lock-inventory.ts";
 import { failureTail, maskSecrets } from "../apply/failure-tail.ts";
 import { sweepReadLines } from "../apply/tailscale-sweep-read.ts";
-import { installModel, type InstallDeps } from "../apply/model-install.ts";
+import { installModel, updateModel, type InstallDeps } from "../apply/model-install.ts";
 import { readApiKey } from "../adapters/reviewer/key.ts";
 import { leavesQueuedTailscaleAlone, queuedLeftAloneText } from "../apply/tailscale-root-copy.ts";
 import { inventoryLines, pluginDrift, type InvFs } from "../apply/plugin-inventory.ts";
@@ -353,14 +353,14 @@ export async function cruftMain(c: Extract<HostCommand, { mode: "cruft" }>, deps
   return 0;
 }
 
-const MODELS_USAGE = "usage: oupdate models install <org>/<model> [--config FILE] [--dir DIR] [--dry-run]";
+const MODELS_USAGE = "usage: oupdate models install|update <org>/<model> [--config FILE] [--dir DIR] [--dry-run]";
 
-/** `oupdate models install`: one model from the hub into a models folder (apply/model-install.ts). 0 installed (or listed, with --dry-run), 1 not installed, 2 the command or the config does not say what to do. */
+/** `oupdate models install` and `update`: one model from the hub into a models folder (apply/model-install.ts). 0 done (or listed, with --dry-run), 1 not done, 2 the command or the config does not say what to do. */
 export async function modelsMain(argv: string[], d: InstallDeps, env: Record<string, string | undefined> = process.env): Promise<number> {
   const [verb, repo, ...rest] = argv;
   const flags = new Map<string, string>();
   let dryRun = false;
-  let bad = verb !== "install" || !repo || repo.startsWith("--");
+  let bad = (verb !== "install" && verb !== "update") || !repo || repo.startsWith("--");
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i]!;
     const v = rest[i + 1];
@@ -375,9 +375,11 @@ export async function modelsMain(argv: string[], d: InstallDeps, env: Record<str
   const config = flags.get("--config") ?? defaultConfigPath();
   let dir = flags.get("--dir");
   let token: string | undefined;
+  let check: string[] | undefined;
   // --dir alone is enough where there is no config: a config that was named, or is there, is still read for the token.
   if (flags.has("--config") || !dir || existsSync(config)) {
     const models = loadConfig({ config }).models;
+    check = models?.check;
     if (!dir) {
       if (models?.dirs.length !== 1) {
         d.out(`${config} names ${models?.dirs.length ?? 0} models folders (apply.models.dirs): say which with --dir`);
@@ -391,7 +393,8 @@ export async function modelsMain(argv: string[], d: InstallDeps, env: Record<str
       token = key.key;
     }
   }
-  return installModel({ repo: repo!, dir: resolve(dir), dryRun, ...(token ? { token } : {}) }, d);
+  const args = { repo: repo!, dir: resolve(dir), dryRun, ...(token ? { token } : {}) };
+  return verb === "install" ? installModel(args, d) : updateModel({ ...args, ...(check ? { check } : {}) }, d);
 }
 
 /** `oupdate firewall-grant [--config FILE] [--user NAME]` arguments. */

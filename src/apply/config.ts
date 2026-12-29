@@ -30,6 +30,8 @@ import { validateReviewerSpec, type ReviewerSpec } from "../adapters/reviewer/sp
 export interface ModelsSettings extends KeyConfig {
   dirs: string[];
   sources: Record<string, string>;
+  /** The check of `oupdate models update`: a command, run with the model id as its last argument. */
+  check?: string[];
 }
 
 export interface RestartHelper {
@@ -1065,7 +1067,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     const mw = `${w}.models`;
     const m = a.models;
     if (!isObj(m)) throw new Error(`${mw} must be an object`);
-    for (const k of Object.keys(m)) if (!["dirs", "sources", "apiKeyEnv", "apiKeyKeychain", "apiKeyFile"].includes(k)) throw new Error(`${mw}: unknown key ${k}`);
+    for (const k of Object.keys(m)) if (!["dirs", "sources", "check", "apiKeyEnv", "apiKeyKeychain", "apiKeyFile"].includes(k)) throw new Error(`${mw}: unknown key ${k}`);
     const dirs = list(m, "dirs", mw) ?? [];
     dirs.forEach((p, i) => {
       if (!isAbsolute(p) && !p.startsWith("~/")) throw new Error(`${mw}.dirs[${i}] must be an absolute path or start with ~/`);
@@ -1084,8 +1086,11 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     const kc = m.apiKeyKeychain;
     if (kc !== undefined && !(isObj(kc) && Object.keys(kc).sort().join() === "account,service" && [kc.service, kc.account].every((v) => typeof v === "string" && v.length > 0 && v.length <= 200))) throw new Error(`${mw}.apiKeyKeychain must be {service, account}`);
     if (m.apiKeyFile !== undefined && (typeof m.apiKeyFile !== "string" || !isAbsolute(m.apiKeyFile))) throw new Error(`${mw}.apiKeyFile must be an absolute path`);
+    const check = m.check;
+    if (check !== undefined && !(Array.isArray(check) && check.length > 0 && check.every((s) => typeof s === "string" && s.length > 0))) throw new Error(`${mw}.check must be a command as a non-empty array of strings`);
     models = {
       dirs, sources,
+      ...(check !== undefined ? { check: check as string[] } : {}),
       ...(m.apiKeyEnv !== undefined ? { apiKeyEnv: m.apiKeyEnv as string } : {}),
       ...(kc !== undefined ? { apiKeyKeychain: kc as { service: string; account: string } } : {}),
       ...(m.apiKeyFile !== undefined ? { apiKeyFile: m.apiKeyFile as string } : {}),

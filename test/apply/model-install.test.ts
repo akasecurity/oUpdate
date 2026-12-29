@@ -1,10 +1,11 @@
 // `oupdate models install` (OUP-693 slice B): the files of the hub's current commit go to a new folder, are verified, then renamed in. A fake hub; fixture folders.
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, fstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { installModel, type InstallDeps } from "../../src/apply/model-install.ts";
+import { installModel, updateModel, type InstallDeps } from "../../src/apply/model-install.ts";
+import { realExec, resetStopping } from "../../src/apply/exec.ts";
 import { modelsMain } from "../../src/host/cli.ts";
 
 const HUB = "https://huggingface.co";
@@ -35,6 +36,8 @@ interface HubOpts {
   /** Ignore Range and answer 200 with the whole file. */
   noRange?: boolean;
   entries?: unknown[];
+  /** The commit the hub names as current. */
+  sha?: string;
 }
 function hub(o: HubOpts = {}) {
   const files = o.files ?? { "config.json": CONFIG, "model.safetensors": WEIGHTS, "sub/note.txt": NOTE };
@@ -43,16 +46,17 @@ function hub(o: HubOpts = {}) {
     { type: "directory", oid: "d".repeat(40), size: 0, path: "sub" },
     ...Object.entries(files).map(([path, b]) => ({ type: "file", path, size: b.length, oid: blobId(b), ...(lfs.includes(path) ? { oid: "e".repeat(40), lfs: { oid: sha256(b), size: b.length, pointerSize: 134 } } : {}) })),
   ];
+  const sha = o.sha ?? SHA;
   const log: { url: string; auth: string | null; range: string | null }[] = [];
   const fetchFn: InstallDeps["fetch"] = async (url, init) => {
     const h = new Headers(init?.headers);
     log.push({ url, auth: h.get("authorization"), range: h.get("range") });
-    if (url === `${HUB}/api/models/${REPO}`) return Response.json({ sha: SHA });
-    const tree = `${HUB}/api/models/${REPO}/tree/${SHA}?recursive=true`;
+    if (url === `${HUB}/api/models/${REPO}`) return Response.json({ sha });
+    const tree = `${HUB}/api/models/${REPO}/tree/${sha}?recursive=true`;
     // Two pages, as the hub does for a long listing.
     if (url === tree) return Response.json(entries.slice(0, 2), { headers: { link: `<${tree}&cursor=2>; rel="next"` } });
     if (url === `${tree}&cursor=2`) return Response.json(entries.slice(2));
-    const res = `${HUB}/${REPO}/resolve/${SHA}/`;
+    const res = `${HUB}/${REPO}/resolve/${sha}/`;
     if (url.startsWith(res)) return new Response(null, { status: 302, headers: { location: `https://cdn.example/${url.slice(res.length)}` } });
     if (url.startsWith("https://cdn.example/")) {
       const path = decodeURIComponent(url.slice("https://cdn.example/".length));
@@ -591,10 +595,518 @@ describe("oupdate models install: the command", () => {
   });
 
   test("bad words are exit 2 with the usage", async () => {
-    for (const argv of [[], ["update", REPO], ["install"], ["install", REPO, "extra"], ["install", REPO, "--force"], ["install", REPO, "--dir"]]) {
+    for (const argv of [[], ["upgrade", REPO], ["install"], ["install", REPO, "extra"], ["install", REPO, "--force"], ["install", REPO, "--dir"]]) {
       const got = await run(argv);
       expect([argv, got.rc, got.h.log]).toEqual([argv, 2, []]);
       expect(got.out).toContain("oupdate models install");
     }
+  });
+});
+
+const SHA2 = "b".repeat(40);
+const CONFIG2 = enc('{"model_type":"x","v":2}\n');
+
+/** A model installed at the old commit, and a hub that now has a new config: the weights and the note are unchanged. */
+async function installed() {
+  const root = models();
+  expect(await installModel({ repo: REPO, dir: root }, deps(hub()).d)).toBe(0);
+  return root;
+}
+const newer = () => hub({ sha: SHA2, files: { "config.json": CONFIG2, "model.safetensors": WEIGHTS, "sub/note.txt": NOTE } });
+const live = (root: string, p = "config.json") => join(root, REPO, p);
+const old = (root: string, p = "config.json") => join(root, ".oupdate-old", REPO, p);
+/** A check that records what it was run with and what was live then. */
+function check(root: string, rc = 0, timedOut = false) {
+  const ran: { argv: string[]; live: string }[] = [];
+  const exec: NonNullable<InstallDeps["exec"]> = async (argv) => (ran.push({ argv, live: readFileSync(live(root), "utf8") }), { rc, out: "", err: "", timedOut });
+  return { exec, ran, argv: ["/usr/local/bin/model-check", "--quick"] };
+}
+const text = (b: Uint8Array) => new TextDecoder().decode(b);
+/** Every file below a folder with its content. */
+const snapshot = (dir: string) =>
+  (readdirSync(dir, { recursive: true }) as string[]).filter((r) => statSync(join(dir, r)).isFile()).sort().map((r) => [r, readFileSync(join(dir, r), "base64")]);
+
+/** Stands in for the clone call, so that a test of what a clone saves does not depend on the volume the tests run on. */
+const cloned = (from: string, to: string) => copyFileSync(from, to);
+/** Asked of the real call, once: the temporary folder's volume may not clone (ext4 does not). */
+const tmpClones = (() => {
+  const dir = models();
+  writeFileSync(join(dir, "a"), "a");
+  try {
+    copyFileSync(join(dir, "a"), join(dir, "b"), constants.COPYFILE_FICLONE_FORCE);
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+describe("oupdate models update", () => {
+  test("fetches only what changed, swaps the new copy in, checks it live, then removes the old copy", async () => {
+    const root = await installed();
+    const h = newer();
+    const c = check(root);
+    const { d, out } = deps(h, { exec: c.exec, cloneFile: cloned });
+    expect(await updateModel({ repo: REPO, dir: root, check: c.argv }, d)).toBe(0);
+    expect(h.log.filter((e) => e.url.startsWith("https://cdn.example/")).map((e) => e.url)).toEqual(["https://cdn.example/config.json"]);
+    expect(out.join("\n")).toContain(`${CONFIG2.length} bytes to fetch`);
+    expect(c.ran).toEqual([{ argv: [...c.argv, REPO], live: text(CONFIG2) }]);
+    expect(read(live(root, "model.safetensors"))).toEqual(WEIGHTS);
+    expect(readFileSync(live(root, ".cache/huggingface/download/model.safetensors.metadata"), "utf8").split("\n")[0]).toBe(SHA2);
+    expect(existsSync(join(root, ".oupdate-old"))).toBe(false);
+    // Only the lock files stay, as after an install.
+    expect(readdirSync(join(root, ".oupdate-new", "org")).filter((n) => !n.startsWith("model~lock"))).toEqual([]);
+  });
+
+  for (const [what, rc, timedOut] of [["fails", 1, false], ["runs out of time", 143, true]] as const) {
+    test(`a check that ${what}: the old copy is back byte for byte, the new one stays in the staging folder`, async () => {
+      const root = await installed();
+      const before = snapshot(join(root, REPO));
+      const c = check(root, rc, timedOut);
+      const { d, out } = deps(newer(), { exec: c.exec });
+      expect(await updateModel({ repo: REPO, dir: root, check: c.argv }, d)).toBe(1);
+      expect(snapshot(join(root, REPO))).toEqual(before);
+      expect(read(join(staged(root), "config.json"))).toEqual(CONFIG2);
+      expect(existsSync(join(root, ".oupdate-old"))).toBe(false);
+      expect(out.join("\n")).toContain("put back");
+    });
+  }
+
+  test("a check that cannot be started counts as a failure", async () => {
+    const root = await installed();
+    const { d } = deps(newer(), { exec: async () => { throw new Error("no such program"); } });
+    expect(await updateModel({ repo: REPO, dir: root, check: ["/nowhere"] }, d)).toBe(1);
+    expect(read(live(root))).toEqual(CONFIG);
+  });
+
+  test("no check configured: updated, says so, and keeps the old copy", async () => {
+    const root = await installed();
+    const { d, out } = deps(newer());
+    expect(await updateModel({ repo: REPO, dir: root }, d)).toBe(0);
+    expect(read(live(root))).toEqual(CONFIG2);
+    expect(read(old(root))).toEqual(CONFIG);
+    expect(out.join("\n")).toContain("no check");
+  });
+
+  test("a file of your own in the model's folder: it is named and the old copy is kept", async () => {
+    const root = await installed();
+    put(live(root, "my_template.jinja"), "mine");
+    const c = check(root);
+    const { d, out } = deps(newer(), { exec: c.exec });
+    expect(await updateModel({ repo: REPO, dir: root, check: c.argv }, d)).toBe(0);
+    expect(readFileSync(old(root, "my_template.jinja"), "utf8")).toBe("mine");
+    expect(out.join("\n")).toContain("my_template.jinja");
+  });
+
+  test("a file of the hub's that you edited is yours too: the old copy is kept", async () => {
+    const root = await installed();
+    put(live(root), "edited by hand");
+    const c = check(root);
+    const { d, out } = deps(newer(), { exec: c.exec });
+    expect(await updateModel({ repo: REPO, dir: root, check: c.argv }, d)).toBe(0);
+    expect(readFileSync(old(root), "utf8")).toBe("edited by hand");
+    expect(out.join("\n")).toContain("config.json");
+  });
+
+  test("already at the hub's commit: nothing is fetched, checked or written", async () => {
+    const root = await installed();
+    const before = snapshot(root);
+    const h = hub();
+    const c = check(root);
+    const { d, out } = deps(h, { exec: c.exec });
+    expect(await updateModel({ repo: REPO, dir: root, check: c.argv }, d)).toBe(0);
+    expect(out.join("\n")).toContain("already current");
+    expect([snapshot(root), c.ran, h.log.filter((e) => e.url.includes("/resolve/"))]).toEqual([before, [], []]);
+  });
+
+  test("a dry run says what would be fetched and writes nothing", async () => {
+    const root = await installed();
+    const before = snapshot(root);
+    const folders = readdirSync(root);
+    const { d, out } = deps(newer());
+    expect(await updateModel({ repo: REPO, dir: root, dryRun: true }, d)).toBe(0);
+    expect(out.join("\n")).toContain(`${CONFIG2.length} bytes to fetch`);
+    expect(snapshot(root)).toEqual(before);
+    expect(readdirSync(root)).toEqual(folders);
+  });
+
+  test("too little space for the changed files: refused, the model untouched", async () => {
+    const root = await installed();
+    const before = snapshot(root);
+    const { d, out } = deps(newer(), { freeBytes: () => 1 });
+    expect(await updateModel({ repo: REPO, dir: root }, d)).toBe(1);
+    expect(out.join("\n")).toContain("not enough free space");
+    expect(snapshot(root)).toEqual(before);
+  });
+
+  test("cut between the two renames: the next run puts the old copy back first, then updates", async () => {
+    const root = await installed();
+    mkdirSync(join(root, ".oupdate-old", "org"), { recursive: true });
+    renameSync(join(root, REPO), join(root, ".oupdate-old", REPO));
+    const c = check(root);
+    const { d, out } = deps(newer(), { exec: c.exec });
+    expect(await updateModel({ repo: REPO, dir: root, check: c.argv }, d)).toBe(0);
+    expect(out.join("\n")).toContain("put back");
+    expect(read(live(root))).toEqual(CONFIG2);
+  });
+
+  test("an old copy beside a live one is never overwritten or removed", async () => {
+    const root = await installed();
+    put(old(root), "kept from before");
+    const before = snapshot(root);
+    const h = newer();
+    const { d, out } = deps(h);
+    expect(await updateModel({ repo: REPO, dir: root }, d)).toBe(1);
+    expect(out.join("\n")).toContain(join(root, ".oupdate-old", REPO));
+    expect([snapshot(root), h.log]).toEqual([before, []]);
+  });
+
+  test("no model there, or a link where it should be: refused, nothing written through", async () => {
+    const empty = models();
+    expect(await updateModel({ repo: REPO, dir: empty }, deps(newer()).d)).toBe(1);
+    expect(readdirSync(empty)).toEqual([]);
+    for (const link of [REPO, ".oupdate-old"]) {
+      const root = link === REPO ? models() : await installed();
+      const outside = models();
+      put(join(outside, "config.json"), "theirs");
+      mkdirSync(dirname(join(root, link)), { recursive: true });
+      symlinkSync(outside, join(root, link));
+      expect(await updateModel({ repo: REPO, dir: root }, deps(newer()).d)).toBe(1);
+      expect(readdirSync(outside)).toEqual(["config.json"]);
+    }
+  });
+
+  test("not the owner of the models folder: refused before anything is moved or asked", async () => {
+    const root = await installed();
+    const h = newer();
+    const { d, out } = deps(h, { uid: process.getuid!() + 1, ownerName: () => "modeluser" });
+    expect(await updateModel({ repo: REPO, dir: root }, d)).toBe(1);
+    expect(out.join("\n")).toContain("owned by modeluser");
+    expect(h.log).toEqual([]);
+  });
+
+  test("the command runs the check the config names", async () => {
+    const root = await installed();
+    const cfg = join(models(), "config.json");
+    writeFileSync(cfg, JSON.stringify({ apply: { stateDir: join(dirname(cfg), "state"), notify: [], models: { dirs: [root], check: ["/usr/local/bin/model-check"] } } }));
+    const c = check(root);
+    const { d } = deps(newer(), { exec: c.exec });
+    expect(await modelsMain(["update", REPO, "--config", cfg], d, {})).toBe(0);
+    expect(c.ran.map((r) => r.argv)).toEqual([["/usr/local/bin/model-check", REPO]]);
+    for (const bad of [[], "model-check", [1]]) {
+      writeFileSync(cfg, JSON.stringify({ apply: { stateDir: "/tmp/s", notify: [], models: { dirs: [root], check: bad } } }));
+      await expect(modelsMain(["update", REPO, "--config", cfg], d, {})).rejects.toThrow("check");
+    }
+  });
+});
+
+// What install already does (slice B's read fixes, OUP-842) held for update too.
+describe("oupdate models update: the rules of install", () => {
+  test("a second update while one is downloading is refused and touches nothing", async () => {
+    const root = await installed();
+    const h = newer();
+    const other = deps(newer());
+    let second: number | undefined;
+    const first = deps(h, {
+      fetch: async (u, i) => {
+        if (u === "https://cdn.example/config.json" && second === undefined) second = await updateModel({ repo: REPO, dir: root }, other.d);
+        return h.fetch(u, i);
+      },
+    });
+    expect(await updateModel({ repo: REPO, dir: root }, first.d)).toBe(0);
+    expect(second).toBe(1);
+    expect(other.out.join("\n")).toContain("another run");
+  });
+
+  test("a second update while the check runs says another run, not to remove the old copy", async () => {
+    const root = await installed();
+    const other = deps(newer());
+    let second: number | undefined;
+    const { d } = deps(newer(), { exec: async () => ((second = await updateModel({ repo: REPO, dir: root }, other.d)), { rc: 0, out: "", err: "" }) });
+    expect(await updateModel({ repo: REPO, dir: root, check: ["/c"] }, d)).toBe(0);
+    expect(second).toBe(1);
+    expect(other.out.join("\n")).toContain("another run");
+    expect(other.out.join("\n")).not.toContain("remove it");
+    expect(read(live(root))).toEqual(CONFIG2);
+  });
+
+  test("a link where a folder of the staging copy goes is never written through", async () => {
+    const root = await installed();
+    const outside = models();
+    mkdirSync(staged(root), { recursive: true });
+    symlinkSync(outside, join(staged(root), "sub"));
+    await updateModel({ repo: REPO, dir: root }, deps(newer()).d);
+    expect(readdirSync(outside)).toEqual([]);
+  });
+
+  test("a stray file left in staging does not go live", async () => {
+    const root = await installed();
+    put(join(staged(root), "stray.bin"), "junk");
+    expect(await updateModel({ repo: REPO, dir: root }, deps(newer()).d)).toBe(0);
+    expect(existsSync(live(root, "stray.bin"))).toBe(false);
+  });
+
+  test("space that strays in staging take up is freed before the update is refused for space", async () => {
+    const root = await installed();
+    put(join(staged(root), "stray.bin"), "junk");
+    const { d } = deps(newer(), { freeBytes: () => (existsSync(join(staged(root), "stray.bin")) ? 0 : 1e12) });
+    expect(await updateModel({ repo: REPO, dir: root }, d)).toBe(0);
+  });
+
+  test("install does not put a new model beside the old copy of a cut-off update", async () => {
+    const root = await installed();
+    mkdirSync(join(root, ".oupdate-old", "org"), { recursive: true });
+    renameSync(join(root, REPO), join(root, ".oupdate-old", REPO));
+    const h = newer();
+    const { d, out } = deps(h);
+    expect(await installModel({ repo: REPO, dir: root }, d)).toBe(1);
+    expect(out.join("\n")).toContain("models update");
+    expect(h.log).toEqual([]);
+    expect(existsSync(join(root, REPO))).toBe(false);
+  });
+
+  test("a file that cannot be flushed changes nothing, and its error holds no control character", async () => {
+    const root = await installed();
+    const before = snapshot(join(root, REPO));
+    const { d, out } = deps(newer(), { fsync: () => { throw new Error("bad\u001b[2Jdisk"); } });
+    expect(await updateModel({ repo: REPO, dir: root }, d)).toBe(1);
+    expect(snapshot(join(root, REPO))).toEqual(before);
+    expect(out.join("\n")).not.toContain("\u001b");
+    expect(out.join("\n")).toContain("disk");
+  });
+});
+
+describe("oupdate models update: what changes in the model while it downloads", () => {
+  test("a file added or edited meanwhile keeps the old copy, and is named", async () => {
+    const root = await installed();
+    const h = newer();
+    const { d, out } = deps(h, {
+      exec: check(root).exec,
+      fetch: async (u, i) => {
+        if (u === "https://cdn.example/config.json") {
+          put(live(root, "mine.txt"), "my notes");
+          put(live(root, "sub/note.txt"), "A NOTE\n");
+        }
+        return h.fetch(u, i);
+      },
+    });
+    expect(await updateModel({ repo: REPO, dir: root, check: ["/c"] }, d)).toBe(0);
+    expect(readFileSync(old(root, "mine.txt"), "utf8")).toBe("my notes");
+    expect(readFileSync(old(root, "sub/note.txt"), "utf8")).toBe("A NOTE\n");
+    expect(out.join("\n")).toContain('"mine.txt"');
+    expect(out.join("\n")).toContain('"sub/note.txt"');
+  });
+});
+
+describe("oupdate models update: a check that is stopped or never finishes", () => {
+  afterEach(() => resetStopping());
+  for (const signal of ["SIGINT", "SIGHUP", "SIGTERM"] as const) {
+    test(`${signal} during the check stops it and puts the old copy back`, async () => {
+      const root = await installed();
+      const before = snapshot(join(root, REPO));
+      const script = join(models(), "check");
+      writeFileSync(script, "#!/bin/sh\nexec sleep 30\n", { mode: 0o755 });
+      const { d, out } = deps(newer(), {
+        exec: async (argv, o) => {
+          setTimeout(() => process.emit(signal, signal), 200);
+          return realExec(argv, { ...o, timeoutMs: 8_000 });
+        },
+      });
+      const t0 = Date.now();
+      expect(await updateModel({ repo: REPO, dir: root, check: [script] }, d)).toBe(1);
+      expect(Date.now() - t0).toBeLessThan(5_000);
+      expect(snapshot(join(root, REPO))).toEqual(before);
+      expect(out.join("\n")).toContain("stopped");
+      expect(process.listenerCount(signal)).toBe(0);
+    }, 20_000);
+  }
+
+  test("before the check a line says that the new copy is live and unchecked", async () => {
+    const root = await installed();
+    let said = "";
+    const { d, out } = deps(newer(), { exec: async () => ((said = out.join("\n")), { rc: 0, out: "", err: "" }) });
+    await updateModel({ repo: REPO, dir: root, check: ["/c"] }, d);
+    expect(said).toContain("not yet checked");
+  });
+
+  test("a run that died during the check is told apart: the next one says the live copy is unchecked", async () => {
+    const root = await installed();
+    let marked: string[] = [];
+    const { d } = deps(newer(), { exec: async () => ((marked = readdirSync(join(root, ".oupdate-old", "org")).sort()), { rc: 0, out: "", err: "" }) });
+    await updateModel({ repo: REPO, dir: root, check: ["/c"] }, d);
+    expect(marked).toEqual(["model", "model~unchecked"]);
+    expect(existsSync(join(root, ".oupdate-old"))).toBe(false);
+    // What a SIGKILL during the check leaves.
+    mkdirSync(join(root, ".oupdate-old", REPO), { recursive: true });
+    writeFileSync(join(root, ".oupdate-old", "org", "model~unchecked"), "");
+    const next = deps(newer());
+    expect(await updateModel({ repo: REPO, dir: root }, next.d)).toBe(1);
+    expect(next.out.join("\n")).toContain("never finished");
+  });
+});
+
+describe("oupdate models update: a volume that cannot clone", () => {
+  const noClone = () => { throw Object.assign(new Error("not supported"), { code: "ENOTSUP" }); };
+
+  test("unchanged files are counted in the space needed, and nothing is copied when it is short", async () => {
+    const root = await installed();
+    const { d, out } = deps(newer(), { cloneFile: noClone, freeBytes: () => CONFIG2.length + 10 });
+    expect(await updateModel({ repo: REPO, dir: root }, d)).toBe(1);
+    expect(out.join("\n")).toContain("not enough free space");
+    expect(out.join("\n")).toContain(`${CONFIG2.length + WEIGHTS.length + NOTE.length} bytes`);
+    expect(existsSync(join(staged(root), "model.safetensors"))).toBe(false);
+  });
+
+  test("with room for the copies it updates", async () => {
+    const root = await installed();
+    expect(await updateModel({ repo: REPO, dir: root }, deps(newer(), { cloneFile: noClone }).d)).toBe(0);
+    expect(read(live(root, "model.safetensors"))).toEqual(WEIGHTS);
+  });
+
+  test("where it can clone, only what is fetched needs room", async () => {
+    const root = await installed();
+    expect(await updateModel({ repo: REPO, dir: root }, deps(newer(), { cloneFile: cloned, freeBytes: () => CONFIG2.length }).d)).toBe(0);
+    expect(readdirSync(join(root, ".oupdate-new", "org")).filter((n) => !n.startsWith("model~lock"))).toEqual([]);
+  });
+
+  test.skipIf(!tmpClones)("with the real clone call, only what is fetched needs room (skipped where the temporary folder's volume cannot clone)", async () => {
+    const root = await installed();
+    expect(await updateModel({ repo: REPO, dir: root }, deps(newer(), { freeBytes: () => CONFIG2.length }).d)).toBe(0);
+    expect(read(live(root, "model.safetensors"))).toEqual(WEIGHTS);
+  });
+});
+
+describe("oupdate models update: what is never lost or misreported", () => {
+  test("an old copy that cannot be removed: updated, said so, and not offered for restore", async () => {
+    const root = await installed();
+    const { d, out } = deps(newer(), { exec: async () => (chmodSync(old(root, "sub"), 0o500), { rc: 0, out: "", err: "" }) });
+    const rc = await updateModel({ repo: REPO, dir: root, check: ["/c"] }, d);
+    const left = readdirSync(join(root, ".oupdate-old", "org"));
+    for (const n of left) chmodSync(join(root, ".oupdate-old", "org", n, "sub"), 0o700);
+    expect(rc).toBe(0);
+    expect(out.join("\n")).toContain("could not be removed");
+    expect(out.join("\n")).not.toContain("not updated");
+    expect(existsSync(join(root, ".oupdate-old", REPO))).toBe(false);
+    expect(left.length).toBe(1);
+    const next = deps(newer());
+    expect(await updateModel({ repo: REPO, dir: root }, next.d)).toBe(0);
+    expect(next.out.join("\n")).toContain("already current");
+  });
+
+  test("a file of yours under .cache keeps the old copy", async () => {
+    const root = await installed();
+    put(live(root, ".cache/mine.txt"), "mine");
+    const { d, out } = deps(newer(), { exec: check(root).exec });
+    expect(await updateModel({ repo: REPO, dir: root, check: ["/c"] }, d)).toBe(0);
+    expect(readFileSync(old(root, ".cache/mine.txt"), "utf8")).toBe("mine");
+    expect(out.join("\n")).toContain('".cache/mine.txt"');
+  });
+
+  // The hub client's folder holds its own records and can hold somebody's file too.
+  for (const mine of [".cache/huggingface/mine.txt", ".cache/huggingface/download/notes.md"]) {
+    test(`a file of yours at ${mine} keeps the old copy, and is named`, async () => {
+      const root = await installed();
+      put(live(root, mine), "mine");
+      const { d, out } = deps(newer(), { exec: check(root).exec });
+      expect(await updateModel({ repo: REPO, dir: root, check: ["/c"] }, d)).toBe(0);
+      expect(readFileSync(old(root, mine), "utf8")).toBe("mine");
+      expect(out.join("\n")).toContain(`"${mine}"`);
+    });
+
+    test(`a file added at ${mine} while a check that fails runs sets the new copy aside, past the next run too`, async () => {
+      const root = await installed();
+      const { d, out } = deps(newer(), { exec: async () => (put(live(root, mine), "mine"), { rc: 1, out: "", err: "" }) });
+      expect(await updateModel({ repo: REPO, dir: root, check: ["/c"] }, d)).toBe(1);
+      expect(out.join("\n")).toContain(`"${mine}"`);
+      await updateModel({ repo: REPO, dir: root }, deps(newer()).d);
+      const found = (readdirSync(join(root, ".oupdate-new"), { recursive: true }) as string[]).filter((n) => n.endsWith(mine));
+      expect(found.length).toBe(1);
+    });
+  }
+
+  test("the hub client's own records and leftovers do not keep the old copy", async () => {
+    const root = await installed();
+    for (const p of ["download/model.safetensors.lock", "download/sub/x1.abc123.incomplete", "download/gone.bin.metadata", ".gitignore", ".gitignore.lock", "CACHEDIR.TAG"]) put(live(root, `.cache/huggingface/${p}`), "client");
+    const { d } = deps(newer(), { exec: check(root).exec });
+    expect(await updateModel({ repo: REPO, dir: root, check: ["/c"] }, d)).toBe(0);
+    expect(existsSync(join(root, ".oupdate-old"))).toBe(false);
+  });
+
+  // A copy left in staging by an update that did not end shares the live model's blocks: fetching over it needs the whole file's room.
+  const bigger = enc("WEIGHTS-".repeat(600));
+  const same = enc("WEIGHTS-".repeat(500));
+  for (const [how, leave] of [
+    ["a check that failed", async (root: string) => updateModel({ repo: REPO, dir: root, check: ["/c"] }, deps(newer(), { exec: check(root, 1).exec }).d)],
+    ["a download that was cut off", async (root: string) => updateModel({ repo: REPO, dir: root }, deps(hub({ sha: SHA2, files: { "config.json": CONFIG2, "model.safetensors": WEIGHTS, "sub/note.txt": NOTE }, serve: { "config.json": enc("x".repeat(100)) } })).d)],
+  ] as const) {
+    for (const [size, weights] of [["the same size", same], ["a larger size", bigger]] as const) {
+      test(`after ${how}, new weights of ${size} are counted whole`, async () => {
+        const root = await installed();
+        expect(await leave(root)).toBe(1);
+        expect(read(join(staged(root), "model.safetensors"))).toEqual(WEIGHTS);
+        const third = () => hub({ sha: "c".repeat(40), files: { "config.json": CONFIG2, "model.safetensors": weights, "sub/note.txt": NOTE } });
+        const need = CONFIG2.length + weights.length;
+        const dry = deps(third());
+        expect(await updateModel({ repo: REPO, dir: root, dryRun: true }, dry.d)).toBe(0);
+        // A dry run prunes nothing, so the config counts as here when an earlier run staged the same one.
+        expect(dry.out[0]).toContain(`${how === "a check that failed" ? weights.length : need} bytes to fetch`);
+        const short = deps(third(), { freeBytes: () => weights.length - 1 });
+        expect(await updateModel({ repo: REPO, dir: root }, short.d)).toBe(1);
+        expect(short.out.at(-1)).toContain("not enough free space");
+        // The stale copy is gone, not only left out of the count.
+        expect(existsSync(join(staged(root), "model.safetensors"))).toBe(false);
+        expect(read(live(root, "model.safetensors"))).toEqual(WEIGHTS);
+        expect(await updateModel({ repo: REPO, dir: root }, deps(third()).d)).toBe(0);
+        expect(read(live(root, "model.safetensors"))).toEqual(weights);
+      });
+    }
+  }
+
+  test("a run refused for space leaves what the next one needs to tell a stale copy", async () => {
+    const root = await installed();
+    expect(await updateModel({ repo: REPO, dir: root, check: ["/c"] }, deps(newer(), { exec: check(root, 1).exec }).d)).toBe(1);
+    const config = enc('{"model_type":"x","v":3}\n');
+    const again = hub({ sha: "c".repeat(40), files: { "config.json": config, "model.safetensors": WEIGHTS, "sub/note.txt": NOTE } });
+    expect(await updateModel({ repo: REPO, dir: root }, deps(again, { freeBytes: () => 1 }).d)).toBe(1);
+    const fourth = hub({ sha: "d".repeat(40), files: { "config.json": config, "model.safetensors": enc("WEIGHTS-".repeat(500)), "sub/note.txt": NOTE } });
+    const { d, out } = deps(fourth, { freeBytes: () => 1 });
+    expect(await updateModel({ repo: REPO, dir: root }, d)).toBe(1);
+    expect(out.join("\n")).toContain(`${config.length + 4000} bytes to fetch`);
+  });
+
+  test("a file added to the new copy while a check that fails runs is kept, past the next run too", async () => {
+    const root = await installed();
+    const { d, out } = deps(newer(), { exec: async () => (put(live(root, "mine.txt"), "mine"), { rc: 1, out: "", err: "" }) });
+    expect(await updateModel({ repo: REPO, dir: root, check: ["/c"] }, d)).toBe(1);
+    await updateModel({ repo: REPO, dir: root }, deps(newer()).d);
+    const found = (readdirSync(join(root, ".oupdate-new"), { recursive: true }) as string[]).filter((n) => n.endsWith("mine.txt"));
+    expect(found.length).toBe(1);
+    expect(out.join("\n")).toContain("mine.txt");
+  });
+
+  test("a listed folder that is a file in the model: the refusal holds no control character", async () => {
+    const root = await installed();
+    put(live(root, "x\u009by"), "a file");
+    const h = hub({ sha: SHA2, files: { "config.json": CONFIG2, "x\u009by/z.bin": NOTE } });
+    const { d, out } = deps(h);
+    expect(await updateModel({ repo: REPO, dir: root }, d)).toBe(1);
+    expect(out.at(-1)).toContain("x?y is not a folder");
+    expect(out.join("\n")).not.toContain("\u009b");
+  });
+
+  test("a new copy that cannot be renamed in leaves the old model live", async () => {
+    const root = await installed();
+    const before = snapshot(join(root, REPO));
+    const { d, out } = deps(newer(), { rename: (from, to) => { if (from === staged(root)) throw new Error("no rename"); renameSync(from, to); } });
+    expect(await updateModel({ repo: REPO, dir: root }, d)).toBe(1);
+    expect(snapshot(join(root, REPO))).toEqual(before);
+    expect(out.join("\n")).toContain("no rename");
+  });
+
+  test("an old copy that cannot be put back: the line says what is live and where the old one is", async () => {
+    const root = await installed();
+    const { d, out } = deps(newer(), { exec: async () => (put(join(staged(root), "in-the-way"), "x"), { rc: 1, out: "", err: "" }) });
+    expect(await updateModel({ repo: REPO, dir: root, check: ["/c"] }, d)).toBe(1);
+    expect(out.join("\n")).toContain("could not be put back");
+    expect(out.join("\n")).toContain(join(root, ".oupdate-old", REPO));
   });
 });
