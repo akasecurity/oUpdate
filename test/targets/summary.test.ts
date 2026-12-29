@@ -41,6 +41,10 @@ describe("summary", () => {
     expect(stamp(new Date(2026, 9, 5, 7, 3))).toBe("2026-10-05 07:03");
   });
 
+  test("a leg that was not reviewed reads as trouble to a status reader", () => {
+    expect(TROUBLE_WORDS.test("not reviewed — held: reviewer second-model not ready")).toBe(true);
+  });
+
   test("TROUBLE_WORDS holds the trouble words", () => {
     for (const s of ["FLAGGED", "error", "FAILED", "aborted", "CVE-1", "STUCK", "stale", "blocked", "no status", "divergent"]) expect(TROUBLE_WORDS.test(s)).toBe(true);
     for (const s of ["pins current", "held: cli 1.2.4 (2.0 h old, cooldown 7 d)", "not checked: 3 pins (see log)", "pins proposed oupdate/pins-0a1b2c3d4e5f"]) expect(TROUBLE_WORDS.test(s)).toBe(false);

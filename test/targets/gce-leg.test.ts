@@ -93,6 +93,11 @@ describe("os-packages leg", () => {
     expect(t.patches()).toHaveLength(0);
   });
 
+  test("a reviewer that fails marks the leg not reviewed", async () => {
+    const t = setup({ vms: { [VM_A]: vmScene(VM_A) } }, [VM_A], OLD_SEEN, { first: fakeReviewer("first-model", new Error("router: 503")).reviewer, second: fakeReviewer("second-model", "APPROVE").reviewer });
+    expect(await t.run(leg(true))).toMatchObject({ summary: "vm-a: blocked (review: first unavailable) · held 3", notReviewed: true });
+  });
+
   test("a model FLAG holds the VM with trouble and sends nothing", async () => {
     const t = setup({ vms: { [VM_A]: vmScene(VM_A) } }, [VM_A], OLD_SEEN, { first: fakeReviewer("first-model", "FLAG\n1. openssl").reviewer, second: fakeReviewer("second-model", "APPROVE").reviewer });
     expect(await t.run(leg(true))).toMatchObject({ summary: "vm-a: blocked (review: first FLAG) · held 3", trouble: true });

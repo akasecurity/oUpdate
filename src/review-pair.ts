@@ -36,7 +36,14 @@ export async function reviewTwice(r: ReviewerPair, prompt: string, accept: (text
       return "unavailable";
     }
     lines.push(`┌─ ${who} (${rev.name})`, ...text.split("\n").map((l) => `│ ${l}`), "└─");
-    return accept(text) ? "APPROVE" : "FLAG";
+    if (!accept(text)) return "FLAG";
+    // An approval from an answer that failed the expected headers is nobody's: the adapter lets through any text it does
+    // not itself read as a bare APPROVE, and a caller's answer form may approve further down.
+    if (rev.lastUnverified?.()) {
+      lines.push(`${who} (${rev.name}): approval not counted, the answer lacked the expected header`);
+      return "unavailable";
+    }
+    return "APPROVE";
   };
   const first = await ask("first", r.first);
   const second: Opinion = first === "APPROVE" ? await ask("second", r.second) : "not asked";

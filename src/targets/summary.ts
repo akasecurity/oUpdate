@@ -4,7 +4,7 @@
 import type { LegResult } from "./model.ts";
 
 /** The trouble words a status reader looks for, case-insensitive. */
-export const TROUBLE_WORDS = /flag|block|cve|error|fail|abort|no status|stuck|stale|divergent/i;
+export const TROUBLE_WORDS = /flag|block|cve|error|fail|abort|no status|stuck|stale|divergent|not reviewed/i;
 
 /** Tabs and line breaks would split a tsv row: each run becomes one space. */
 export function oneLine(s: string): string {

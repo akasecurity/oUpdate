@@ -67,6 +67,8 @@ export interface ParityFacts {
   verdict?: { first: string; second: string };
   plugins?: string[];
   os?: string;
+  /** Leg kinds whose reviewer was not reached: a night without this key was not short of a reviewer. */
+  notReviewed?: string[];
 }
 
 /** What one leg reports: its log lines, one summary fragment, and whether anything needs a person. */
@@ -75,6 +77,8 @@ export interface LegResult {
   summary: string;
   trouble: boolean;
   parity?: ParityFacts;
+  /** A reviewer was not reached, so this leg's changes, if any, were not read. */
+  notReviewed?: boolean;
 }
 
 export interface TargetResult {

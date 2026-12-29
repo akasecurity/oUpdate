@@ -42,6 +42,12 @@ describe("compareNight", () => {
     expect(compareNight("2026-10-26", recordFacts(r), parseScriptLog(fixture("planted.log"))).match).toBe(true);
   });
 
+  test("a night whose reviewer was not reached does not count, even when the facts agree", () => {
+    const c = compareNight("2026-10-25", recordFacts(rec({ notReviewed: ["docker-compose"] })), parseScriptLog(fixture("night.log")));
+    expect(c).toMatchObject({ match: false, verdictOupdate: "not reviewed" });
+    expect(addNight([], c)).toMatchObject({ streak: 0, adjudication: "" });
+  });
+
   test("a differing plugin list, an unchecked night or a missing record does not match", () => {
     const script = parseScriptLog(fixture("night.log"));
     expect(compareNight("2026-10-25", recordFacts(rec({ plugins: [] })), script).fields.plugins).toBe(false);
