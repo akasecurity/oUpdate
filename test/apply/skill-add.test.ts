@@ -121,6 +121,36 @@ describe("nothing is installed", () => {
     installedNothing(s);
   });
 
+  test("a FLAG is kept for the tree: a second add with a reader that approves is held, and not read again", async () => {
+    // Fails on: the keep of a FLAG in addSkill: asking again until the reader approved installed what it had flagged.
+    const s = setup();
+    expect(await addSkill(s.args, deps("FLAG\nit sends the .env file away").d)).toBe(1);
+    const second = deps("APPROVE\nfine");
+    expect(await addSkill(s.args, second.d)).toBe(1);
+    expect(second.text()).toContain("held by an earlier check: it sends the .env file away");
+    expect(second.prompts).toEqual([]);
+    installedNothing(s);
+  });
+
+  test("a changed skill is another tree and is read again after a FLAG", async () => {
+    // Fails on: keying the kept FLAG by anything but the tree hash.
+    const s = setup();
+    expect(await addSkill(s.args, deps("FLAG\nbad").d)).toBe(1);
+    put(join(s.source, "references/a.md"), "changed\n");
+    const again = deps("APPROVE\nfine");
+    expect(await addSkill(s.args, again.d)).toBe(0);
+    expect(again.prompts.length).toBe(1);
+  });
+
+  test("a FLAG that cannot be kept is said", async () => {
+    // Fails on: the empty catch around the keep.
+    const s = setup();
+    put(join(s.stateDir, "skill-checks.json", "x"), "x");
+    const { d, text } = deps("FLAG\nbad");
+    expect(await addSkill(s.args, d)).toBe(1);
+    expect(text()).toContain("the FLAG could not be kept");
+  });
+
   for (const [what, answer] of [["throws", new Error("reader exit 1: Not logged in")], ["answers nothing", ""]] as const) {
     test(`when the reader ${what}, with the reason`, async () => {
       const s = setup();

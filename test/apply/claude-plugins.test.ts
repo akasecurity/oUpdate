@@ -890,6 +890,18 @@ describe("apply", () => {
     expect(w.reviews.length).toBe(1);
   });
 
+  test("SIDE FINDING (OUP-822): an update of a plugin that ships a lockfile lands with node_modules added by the install and is rolled back", async () => {
+    // Fails on: `got !== reviewed` in applyOne (lane.ts): the tree hash covers node_modules, which Claude Code adds after the copy when package.json and a lockfile are there.
+    const cand = tree({ "a.md": "two\n", ".claude-plugin/plugin.json": '{"version":"1.1.0"}\n', "package.json": '{"dependencies":{"left-pad":"1.3.0"}}\n', "bun.lock": "{}\n" });
+    const landed = new Map(cand);
+    landed.set("node_modules", { kind: "dir", mode: 0o755 });
+    landed.set("node_modules/left-pad/index.js", file("module.exports = 1\n"));
+    const w = thirdWorld({ trees: { [`${MK}/third-mkt/t`]: cand, [cache("t@third-mkt", "1.0.0")]: OLD }, landed });
+    const r = await w.go();
+    expect(r.rows[0]).toContain("t@third-mkt FAILED (installed files differ from the reviewed candidate");
+    expect(r.updated).toEqual([]);
+  });
+
   test("a candidate that changed between the review and the install is rolled back: the old install is restored and the part FAILED", async () => {
     // Fails on: the `got !== reviewed` branch in applyOne: the unreviewed tree stayed installed and active.
     const w = thirdWorld({ landed: tree({ "a.md": "three\n" }) });

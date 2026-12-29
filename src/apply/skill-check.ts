@@ -21,7 +21,7 @@ export interface CheckDeps {
   now?: () => Date;
 }
 /** A reader's verdict on one tree under one folder name, so each is read once. "Not read" is never kept. */
-interface Verdict {
+export interface Verdict {
   folder: string;
   tree: string;
   verdict: "approve" | "flag";
@@ -48,7 +48,7 @@ function verdicts(stateDir: string): Verdict[] {
 /** Why a check flagged this tree, under whatever folder name; `skills add` holds it too. */
 export const flagFor = (stateDir: string, tree: string) => verdicts(stateDir).find((v) => v.tree === tree && v.verdict === "flag")?.why;
 
-function keep(stateDir: string, v: Verdict): void {
+export function keep(stateDir: string, v: Verdict): void {
   mkdirSync(stateDir, { recursive: true });
   const path = join(stateDir, CHECKS);
   const next = `${path}.new-${process.pid}`;
