@@ -649,7 +649,11 @@ describe("a pin that could not be written is removed or named (read 3, finding 4
   test("a write that fails part way leaves nothing: the pin is this run's from the moment it is made", async () => {
     // Fails on: `pinned` set after writePin: the partly written folder was neither removed nor named, and the next add was refused because of it.
     const s = setup(undefined, { ".claude-plugin/plugin.json": PLUGIN_JSON, [`hooks/${"x".repeat(200)}`]: "echo\n" });
-    const deep = join(s.home, ...["a", "b", "c", "d"].map((x) => x.repeat(200)));
+    // Just short of the platform's path limit (1024 on macOS, 4096 on Linux): the pin folder can be made, the long file in it cannot.
+    const length = (process.platform === "darwin" ? 1024 : 4096) - 140;
+    let deep = s.home;
+    while (length - deep.length > 201) deep = join(deep, "a".repeat(200));
+    deep = join(deep, "b".repeat(length - deep.length - 1));
     mkdirSync(deep, { recursive: true });
     const c = fakeClaude(s.config);
     const { d, text } = deps(c.exec);
