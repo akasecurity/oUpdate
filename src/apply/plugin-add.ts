@@ -9,7 +9,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { chunkedReview } from "./chunked.ts";
-import type { Exec } from "./exec.ts";
+import { killNow } from "./exec.ts";
 import { gitSource } from "./extensions/claude.ts";
 import { treeDiff, treeHash, unreadHold } from "./extensions/lane.ts";
 import { hiddenIn, hiddenText } from "./hidden-text.ts";
@@ -87,13 +87,13 @@ export function parsePluginsArgs(argv: string[], env: Record<string, string | un
   const flags: Record<string, string> = {};
   for (let i = 0; i < rest.length; i += 2) {
     const [flag, value] = [rest[i]!, rest[i + 1]];
-    if ((flag !== "--into-config" && flag !== "--state-dir") || value === undefined || value.startsWith("--")) return undefined;
+    if ((flag !== "--into-config" && flag !== "--state-dir") || !value || value.startsWith("--")) return undefined;
     flags[flag] = value;
   }
   return {
     plugin: id.slice(0, at),
     marketplace: id.slice(at + 1),
-    config: resolve(flags["--into-config"] ?? env.CLAUDE_CONFIG_DIR ?? join(home, ".claude")),
+    config: resolve(flags["--into-config"] ?? (env.CLAUDE_CONFIG_DIR || join(home, ".claude"))),
     stateDir: resolve(flags["--state-dir"] ?? join(home, ".oupdate")),
   };
 }
@@ -130,10 +130,13 @@ interface Flag {
   at: string;
   reader: string;
 }
-/** The FLAGs readers gave, by tree: a second run cannot turn one into an approval by asking again. An unreadable store reads as empty, as for skills. */
+/** The FLAGs readers gave, by tree: a second run cannot turn one into an approval by asking again. A damaged store is an error, never "none": it would be written over. */
 function flags(stateDir: string): Flag[] {
-  const list = obj(readJson(join(stateDir, FLAGS))).flags;
-  return Array.isArray(list) ? (list as Flag[]) : [];
+  const path = join(stateDir, FLAGS);
+  if (!statSync(path, { throwIfNoEntry: false })?.isFile()) return [];
+  const list = obj(readJson(path)).flags;
+  if (Array.isArray(list)) return list as Flag[];
+  throw new Refusal(`${path} cannot be read; fix it or remove it by hand`);
 }
 function keepFlag(stateDir: string, f: Flag): void {
   mkdirSync(stateDir, { recursive: true });
@@ -323,6 +326,8 @@ export async function addPlugin(a: PluginAddArgs, d: PluginAddDeps): Promise<num
   const stopSignal = (d.onSignal ?? realOnSignal)((name) => {
     // A terminal that goes away makes a shell pass on a second SIGHUP, and a service manager sends SIGTERM again: only a second SIGINT, a person's key, stops at once.
     if (name === "SIGINT" && interrupted > 0) {
+      // Before the pin is made only the fetch or the reader runs, in its own process group: the terminal's Ctrl-C never reached it, and a reader left running is billed.
+      if (!pinned) killNow();
       // The temporary folder holds only a copy of what was read, and nothing reads it once the pin is made.
       rmSync(scratch, { recursive: true, force: true });
       if (!pinned) {
@@ -404,7 +409,7 @@ export async function addPlugin(a: PluginAddArgs, d: PluginAddDeps): Promise<num
     const hash = treeHash(files);
 
     const earlier = flags(a.stateDir).find((f) => f.tree === hash);
-    if (earlier) throw new Refusal(`held by an earlier reading: ${earlier.why}`);
+    if (earlier) throw new Refusal(`held by an earlier reading: ${earlier.why} (kept in ${join(a.stateDir, FLAGS)}; to have it read again, remove that entry)`);
     const res = await read(id, files, d);
     if (res.verdict === "none") throw new Refusal(`no reader gave a verdict, so it was not read${res.why ? `: ${res.why}` : ""}`);
     if (res.verdict === "flag") {
@@ -432,6 +437,7 @@ export async function addPlugin(a: PluginAddArgs, d: PluginAddDeps): Promise<num
     if (!pinTree.ok || treeHash(pinTree.files) !== hash) throw new Refusal("the pinned copy does not match what was read");
     const added = await claude(["marketplace", "add", pinDirOf, "--scope", "user"]);
     if (added.rc !== 0) throw new Refusal(`claude could not add the pinned copy: ${line(added.err.trim() || added.out.trim())}`);
+    if (interrupted) throw new Refusal("interrupted");
     installed = true;
     const inst = await claude(["install", `${a.plugin}@${pin}`, "--scope", "user"]);
     if (interrupted) throw new Refusal("interrupted");
@@ -440,6 +446,9 @@ export async function addPlugin(a: PluginAddArgs, d: PluginAddDeps): Promise<num
     const at = Array.isArray(rec) ? obj(rec.find((e) => obj(e).scope === "user")).installPath : undefined;
     const tree = typeof at === "string" ? readTreeAt(at, "installed") : undefined;
     if (!tree?.ok || treeHash(tree.files) !== hash) throw new Refusal(`the installed folder does not match what was read; files nobody read may be left in ${join(a.config, "plugins", "cache", pin)}`);
+    // Claude Code loads the plugin from the pin, so it is read once more.
+    const pinAfter = readTreeAt(pinPath);
+    if (!pinAfter.ok || treeHash(pinAfter.files) !== hash) throw new Refusal("the pinned copy changed during the install");
     try {
       writeRecord(a.stateDir, { plugin: a.plugin, marketplace: a.marketplace, config: a.config, pinned: pin, ...(commit ? { commit } : {}), tree: hash, installPath: at as string, pinPath, at: (d.now?.() ?? new Date()).toISOString(), reader: d.reader.name });
     } catch (e) {

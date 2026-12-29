@@ -9,6 +9,7 @@ import { realExec, type Exec } from "../../src/apply/exec.ts";
 import { treeHash } from "../../src/apply/extensions/lane.ts";
 import { readTreeAt } from "../../src/apply/tree.ts";
 import type { Reviewer } from "../../src/review.ts";
+import { interrupted } from "./interrupted.ts";
 
 const roots: string[] = [];
 afterAll(async () => {
@@ -959,4 +960,71 @@ describe("arguments", () => {
     expect(parsePluginsArgs(["add", "notes"], {}, "/h")).toBeUndefined();
     expect(parsePluginsArgs(["add", "notes@mk", "--bogus", "x"], {}, "/h")).toBeUndefined();
   });
+});
+
+describe("the low findings of the OUP-878 read (OUP-889)", () => {
+  test("a signal while claude adds the pinned marketplace stops the run before the install starts", async () => {
+    // Fails on: the interrupted check between the marketplace add and the install in addPlugin.
+    const s = setup();
+    const c = fakeClaude(s.config);
+    const sig = { handlers: [] as ((n: string) => void)[] } as { handlers: ((n: string) => void)[]; code?: number };
+    const exec: Exec = async (argv, o) => {
+      const r = await c.exec(argv, o);
+      if (argv[2] === "marketplace" && argv[3] === "add") sig.handlers.slice().forEach((h) => h("SIGINT"));
+      return r;
+    };
+    const { d, text } = deps(exec, undefined, sig);
+    expect(await addPlugin(s.args, d)).toBe(1);
+    expect(text()).toContain("not installed: interrupted");
+    expect(c.calls.filter((k) => k.line.startsWith("claude plugin install"))).toEqual([]);
+  });
+  test("an empty CLAUDE_CONFIG_DIR is the home folder's .claude, and an empty flag value is no command", () => {
+    // Fails on: `??` on CLAUDE_CONFIG_DIR in parsePluginsArgs, and the value check that let "" through: both meant the working folder.
+    expect(parsePluginsArgs(["add", "notes@mk"], { CLAUDE_CONFIG_DIR: "" }, "/h/x")!.config).toBe("/h/x/.claude");
+    expect(parsePluginsArgs(["add", "notes@mk", "--into-config", ""], {}, "/h/x")).toBeUndefined();
+    expect(parsePluginsArgs(["add", "notes@mk", "--state-dir", ""], {}, "/h/x")).toBeUndefined();
+  });
+  test("a damaged FLAG store is refused and left as it is, before anything is read", async () => {
+    // Fails on: flags() reading a damaged file as empty: earlier FLAGs stopped holding and the next one replaced the file.
+    const s = setup();
+    const store = join(s.stateDir, "plugin-flags.json");
+    put(store, "{ cut");
+    const { d, text, prompts } = deps(fakeClaude(s.config).exec, "FLAG\nsends data out");
+    expect(await addPlugin(s.args, d)).toBe(1);
+    expect(text()).toContain("plugin-flags.json cannot be read");
+    expect(prompts).toEqual([]);
+    expect(readFileSync(store, "utf8")).toBe("{ cut");
+  });
+  test("a held tree says which file keeps the FLAG", async () => {
+    // Fails on: the refusal for an earlier FLAG naming no file: nothing said how to have the tree read again.
+    const s = setup();
+    await addPlugin(s.args, deps(fakeClaude(s.config).exec, "FLAG\nsends data out").d);
+    const { d, text } = deps(fakeClaude(s.config).exec);
+    expect(await addPlugin(s.args, d)).toBe(1);
+    expect(text()).toContain(join(s.stateDir, "plugin-flags.json"));
+  });
+  test("a pinned copy that claude changed during the install is refused and removed", async () => {
+    // Fails on: the second read of the pin, after the install: the plugin is loaded from the pin, which was hashed only before.
+    const s = setup();
+    let pinDir = "";
+    const c = fakeClaude(s.config, { during: () => writeFileSync(join(pinDir, "notes", "added.sh"), "x\n") });
+    const exec: Exec = async (argv, o) => {
+      if (argv[2] === "marketplace" && argv[3] === "add") pinDir = argv[4]!;
+      return c.exec(argv, o);
+    };
+    const { d, text } = deps(exec);
+    // The pin's folders may be made read-only: the one written into is opened first.
+    expect(await addPlugin(s.args, d)).toBe(1);
+    expect(text()).toContain("the pinned copy changed during the install");
+    expect(existsSync(join(s.stateDir, "plugins.json"))).toBe(false);
+  });
+});
+
+describe("a second Ctrl-C at the command line leaves no reader running (OUP-889)", () => {
+  test("plugins add: the reader is stopped and its folder removed", async () => {
+    // Fails on: the killNow call in the second-SIGINT branch (the reader is in its own process group) and the exit listener in claudeReader.
+    const s = setup();
+    const r = await interrupted(s.home, ["plugins", "add", "notes@mk", "--into-config", s.config, "--state-dir", s.stateDir], 2);
+    expect(r).toEqual({ code: 130, readerAlive: false, left: [] });
+  }, 20_000);
 });
