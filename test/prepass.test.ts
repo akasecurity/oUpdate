@@ -125,6 +125,53 @@ describe("prepass: python", () => {
     const bare = prepass("pypi", files({ "sitecustomize.py": "X = 1" }), files({ "sitecustomize.py": "X = 1\n# a note\n" }));
     expect(bare.hard).toEqual([]);
   });
+
+  test("a gained # line that can close a string the old sitecustomize.py holds open is not a comment", () => {
+    for (const [before, after] of [
+      ['"""doc\n"""\nX = 1\n', '"""doc\n# """; exec(zzbuilt); """\n"""\nX = 1\n'],
+      ["'''doc\n'''\n", "'''doc\n# '''; exec(zzbuilt); '''\n'''\n"],
+      ["z = f'''\n'''\n", "z = f'''\n# {exec(zzbuilt)}\n'''\n"],
+      ["z = 'a\\\nb'\n", "z = 'a\\\n# '; exec(zzbuilt)\n"],
+    ]) {
+      const r = prepass("pypi", files({ "sitecustomize.py": before! }), files({ "sitecustomize.py": after! }));
+      expect(r.hard.map((s) => s.kind)).toContain("startup-hook-exec-added");
+    }
+  });
+
+  test("a # line inside a continued f-string, or after a break python does not end a line at, is not a comment", () => {
+    for (const [before, after] of [
+      ["z = f'a\\\nb'\n", "z = f'a\\\n# {exec(zzbuilt)}\\\nb'\n"],
+      ...["\f", "\v", "\x85", "\u2028"].map((br) => ["z = 'a\\\nb'\n", `z = 'a\\\n#${br}# '; exec(zzbuilt)\n`]),
+    ]) {
+      const r = prepass("pypi", files({ "sitecustomize.py": before! }), files({ "sitecustomize.py": after! }));
+      expect(r.hard.map((s) => s.kind)).toContain("startup-hook-exec-added");
+    }
+  });
+
+  test("an over-long # line that closes an open docstring in __init__.py is not skipped as a comment", () => {
+    const old = files({ "zzpkg/__init__.py": '"""doc\n"""\n' });
+    const r = prepass("pypi", old, files({ "zzpkg/__init__.py": `"""doc\n# """; zz = "${"a".repeat(260_000)}"; """\n"""\n` }));
+    expect(r.hard.map((s) => s.kind)).toContain("init-import-time");
+  });
+
+  test("many gained # lines with a brace are judged in linear time", () => {
+    const notes = "# {\n".repeat(150_000);
+    const started = performance.now();
+    for (const name of ["sitecustomize.py", "zzpkg/__init__.py"]) prepass("pypi", files({ [name]: "X = 1\n" }), files({ [name]: `X = 1\n${notes}` }));
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
+  test("a gained comment with a lone quote, or braces in a file with no triple f-string, stays soft", () => {
+    const old = files({ "sitecustomize.py": '"""doc"""\nX = 1\n' });
+    const r = prepass("pypi", old, files({ "sitecustomize.py": '"""doc"""\nX = 1\n# don\'t drop {version}\n' }));
+    expect(r.hard).toEqual([]);
+  });
+
+  test("a gained # line in __init__.py that closes an open docstring is read as code", () => {
+    const old = files({ "zzpkg/__init__.py": '"""doc\n"""\n' });
+    const r = prepass("pypi", old, files({ "zzpkg/__init__.py": '"""doc\n# """; __import__("zzmod"); """\n"""\n' }));
+    expect(r.hard.map((s) => s.kind)).toContain("init-import-time");
+  });
 });
 
 describe("prepass: python build-system", () => {
