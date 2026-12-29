@@ -3,6 +3,7 @@
 // type is an error, so a typo never silently turns a guard off.
 
 import { basename, isAbsolute, join, posix } from "node:path";
+import { entryKey } from "./appbundle-release.ts";
 import { expandEnv } from "../env.ts";
 import type { Caps } from "./chunked.ts";
 import type { DeferredService } from "./waiter.ts";
@@ -460,10 +461,12 @@ function uniqueApps(list: AppBundle[], w: string): AppBundle[] {
   const apps = new Map<string, boolean>();
   list.forEach((b, i) => {
     const has = !!b.release;
-    const app = posix.resolve(b.app);
-    if (names.has(b.name) && (has || names.get(b.name))) throw new Error(`${w}.appBundles[${i}]: the name ${b.name} is used by another entry`);
+    // Folded as a file system that ignores case reads them: two such entries would share one record folder or one app.
+    const name = entryKey(b.name).toLowerCase();
+    const app = posix.resolve(b.app).toLowerCase();
+    if (names.has(name) && (has || names.get(name))) throw new Error(`${w}.appBundles[${i}]: the name ${b.name} is used by another entry`);
     if (apps.has(app) && (has || apps.get(app))) throw new Error(`${w}.appBundles[${i}]: the app ${b.app} is used by another entry`);
-    names.set(b.name, (names.get(b.name) ?? false) || has);
+    names.set(name, (names.get(name) ?? false) || has);
     apps.set(app, (apps.get(app) ?? false) || has);
   });
   return list;
