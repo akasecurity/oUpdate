@@ -2,7 +2,7 @@
 // each skill that was copied in some other way, or changed since it was installed. It reports and changes nothing in them. Run by hand: no
 // schedule is installed.
 
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { Reviewer } from "../review.ts";
 import { treeHash } from "./extensions/lane.ts";
@@ -36,13 +36,13 @@ const shown = (s: string) => s.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "?");
 
 function verdicts(stateDir: string): Verdict[] {
   const path = join(stateDir, CHECKS);
-  if (!existsSync(path)) return [];
+  if (!statSync(path, { throwIfNoEntry: false })?.isFile()) return [];
   try {
     const list = (JSON.parse(readFileSync(path, "utf8")) as { checks?: unknown }).checks;
     if (Array.isArray(list)) return list as Verdict[];
   } catch {}
-  // Only a cache: an unreadable one means every skill is read again.
-  return [];
+  // It holds the FLAGs: read as empty they would stop holding, and the next write would drop them.
+  throw new Error(`${path} cannot be read; fix it or remove it by hand`);
 }
 
 /** Why a check flagged this tree, under whatever folder name; `skills add` holds it too. */
@@ -65,6 +65,7 @@ export async function checkSkills(a: CheckArgs, d: CheckDeps): Promise<number> {
   let installed: ReturnType<typeof records>;
   try {
     installed = records(a.stateDir);
+    verdicts(a.stateDir);
   } catch (e) {
     d.out(e instanceof Error ? e.message : String(e));
     return 1;

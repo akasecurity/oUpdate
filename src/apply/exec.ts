@@ -266,6 +266,11 @@ export async function killLive(graceMs = 500, w: KillWait = {}): Promise<void> {
   }
 }
 
+/** SIGKILL to every command's group at once, with no wait: for a caller that exits right after (a second Ctrl-C). */
+export function killNow(): void {
+  for (const pid of live) killGroup(pid, "SIGKILL");
+}
+
 /** The process groups killLive would stop now (for tests). */
 export const liveGroups = () => [...live];
 

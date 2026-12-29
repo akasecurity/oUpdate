@@ -9,6 +9,7 @@ import { realExec, type Exec } from "../../src/apply/exec.ts";
 import { treeHash } from "../../src/apply/extensions/lane.ts";
 import { readTreeAt } from "../../src/apply/tree.ts";
 import type { Reviewer } from "../../src/review.ts";
+import { interrupted } from "./interrupted.ts";
 
 const roots: string[] = [];
 afterAll(() => roots.forEach((r) => rmSync(r, { recursive: true, force: true })));
@@ -440,5 +441,25 @@ describe("the arguments", () => {
   });
   test("anything else is no command", () => {
     for (const argv of [[], ["add"], ["update", "d"], ["add", "d", "e"], ["add", "d", "--force"], ["add", "d", "--name"]]) expect(parseSkillsArgs(argv, {}, "/h")).toBeUndefined();
+  });
+});
+
+describe("skills add, the low findings of the OUP-878 read (OUP-889)", () => {
+  test("Ctrl-C while the reader works stops it and removes its folder", async () => {
+    // Fails on: no signal handler for `skills` in src/cli.ts: the reader, in its own process group, went on and was billed.
+    const s = setup();
+    const r = await interrupted(s.home, ["skills", "add", s.source, "--into", s.into, "--state-dir", s.stateDir], 1);
+    expect(r).toEqual({ code: 130, readerAlive: false, left: [] });
+  }, 20_000);
+  test("a damaged check store is refused and left as it is, before anything is read", async () => {
+    // Fails on: verdicts() reading a damaged file as empty: earlier FLAGs stopped holding and the next one replaced the file.
+    const s = setup();
+    const store = join(s.stateDir, "skill-checks.json");
+    put(store, "{ cut");
+    const { d, text, prompts } = deps("FLAG\nsends data out");
+    expect(await addSkill(s.args, d)).toBe(1);
+    expect(text()).toContain("skill-checks.json cannot be read");
+    expect(prompts).toEqual([]);
+    expect(readFileSync(store, "utf8")).toBe("{ cut");
   });
 });
