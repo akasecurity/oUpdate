@@ -284,7 +284,7 @@ describe("what settles the day for --skip-if-ok-today (OUP-906)", () => {
     expect((await down({ name: "odd", review: async () => "FLAG unavailable", lastUnverified: () => true })).settled).toBe(PREV.settled);
   });
   test("a container step that could not read leaves the day unsettled", async () => {
-    const cfg = { containers: { composeDir: "/srv.test/compose", services: { web: { policy: "auto" as const } } } };
+    const cfg = { containers: { staleImageDays: 30, composeDir: "/srv.test/compose", services: { web: { policy: "auto" as const } } } };
     expect((await down(scripted([], APPROVES).r, cfg, { files: { [FILE]: JSON.stringify(PREV) } })).settled).toBe(PREV.settled);
   });
   test("a stop after the file was written, before the OS-update step: the file takes it and settles nothing", async () => {
