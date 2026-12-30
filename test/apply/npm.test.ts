@@ -69,6 +69,10 @@ describe("parseNpmOutdated", () => {
     expect([...parseNpmOutdated(OUTDATED)!]).toEqual([["tool", { current: "1.0.0", next: "1.1.0" }], ["@scope/b", { current: "2.0.0", next: "3.0.0" }]]);
     expect(parseNpmOutdated("")!.size).toBe(0);
   });
+  test("npm's offline answer is a failed query, not a package named error; the real package of that name still reads", () => {
+    expect(parseNpmOutdated(JSON.stringify({ error: { code: "ENOTFOUND", summary: "request failed", detail: "" } }))).toBeUndefined();
+    expect([...parseNpmOutdated(JSON.stringify({ error: { current: "1.0.0", latest: "2.0.0" } }))!]).toEqual([["error", { current: "1.0.0", next: "2.0.0" }]]);
+  });
   test("anything else is a failed query", () => {
     for (const bad of ["nope", "[]", '{"a":1}', '{"a b":{}}']) expect(parseNpmOutdated(bad)).toBeUndefined();
   });

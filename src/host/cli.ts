@@ -31,6 +31,7 @@ import { brewPrefix, grantFiles, renderGrant } from "../apply/firewall.ts";
 import { osGrantFiles } from "../apply/osupdate-grant.ts";
 import { helperOption, ownerDir, realHttpStatus, realReleaseLock, realTakeLock, runOwnerWaiter } from "../apply/owner-waiter.ts";
 import { realFs } from "../apply/fs.ts";
+import { okToday } from "../apply/last-run.ts";
 import { appRoot, parseLaunchdArgs, stableKegPath, type LaunchdArgs } from "./launchd.ts";
 import { parseScheduleArgs, type ScheduleArgs } from "./schedule.ts";
 import { HOST_OK, outcomeLines, type Read } from "./outcome.ts";
@@ -122,7 +123,7 @@ export async function hostMain(a: HostArgs, deps: { run: Runner; feed: AdvisoryF
 
 export type HostCommand =
   | { mode: "report"; args: HostArgs }
-  | { mode: "apply"; config: string; dryRun: boolean; host?: string }
+  | { mode: "apply"; config: string; dryRun: boolean; host?: string; skipIfOkToday?: boolean }
   | { mode: "gatekeeper"; action: "approve" | "revert"; cask: string; config: string; host?: string }
   | { mode: "owner-waiter"; config: string; host?: string }
   | { mode: "readiness"; config: string; host?: string }
@@ -157,6 +158,7 @@ export function parseHostCommand(argv: string[]): HostCommand {
   let host: string | undefined;
   let cask: string | undefined;
   let dryRun = false;
+  let skipIfOkToday = false;
   let previous: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
@@ -168,6 +170,7 @@ export function parseHostCommand(argv: string[]): HostCommand {
     if (a === "--apply" || a === "--stale-owners-waiter" || a === "--readiness" || a === "--cruft-count" || a === "--outcome-count") continue;
     else if (a === "--previous") previous = value();
     else if (a === "--dry-run") dryRun = true;
+    else if (a === "--skip-if-ok-today") skipIfOkToday = true;
     else if (a === "--config") config = value();
     else if (a === "--host") host = value();
     else if (a === "--gatekeeper-approve" || a === "--gatekeeper-revert") cask = value();
@@ -175,7 +178,8 @@ export function parseHostCommand(argv: string[]): HostCommand {
   }
   config ??= defaultConfigPath();
   if (previous !== undefined && modes[0] !== "--outcome-count") throw new Error("--previous goes with --outcome-count");
-  if (modes[0] === "--apply") return { mode: "apply", config, dryRun, ...(host ? { host } : {}) };
+  if (skipIfOkToday && modes[0] !== "--apply") throw new Error("--skip-if-ok-today goes with --apply");
+  if (modes[0] === "--apply") return { mode: "apply", config, dryRun, ...(host ? { host } : {}), ...(skipIfOkToday ? { skipIfOkToday } : {}) };
   if (dryRun) throw new Error("--dry-run goes with --apply");
   if (modes[0] === "--readiness") return { mode: "readiness", config, ...(host ? { host } : {}) };
   if (modes[0] === "--outcome-count") return { mode: "outcome", config, ...(host ? { host } : {}), ...(previous ? { previous } : {}) };
@@ -670,6 +674,11 @@ export async function applyMain(c: Extract<HostCommand, { mode: "apply" | "gatek
       // stdout gone (a closed pipe): the log file still has the line
     }
   };
+  // A schedule's second start of the day (OUP-906): after an ok run today there is no run, so no review, notice or run count.
+  if (c.mode === "apply" && c.skipIfOkToday && (await okToday(deps.fs, cfg.stateDir, now))) {
+    out("oupdate: skipped — today already has an ok run");
+    return { text: "", rc: 0 };
+  }
   const lines: string[] = [];
   let logBroken = false;
   if (cfg.logFile) {

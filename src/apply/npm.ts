@@ -92,6 +92,9 @@ export function parseNpmOutdated(text: string): Map<string, Outdated> | undefine
     return undefined;
   }
   if (!j || typeof j !== "object" || Array.isArray(j)) return undefined;
+  // Offline, npm prints {"error": {code, summary, detail}} with rc 1: a failed query, not a package of that name (one has versions).
+  const err = (j as { error?: Record<string, unknown> }).error;
+  if (err && typeof err === "object" && ("code" in err || "summary" in err) && !("current" in err) && !("latest" in err) && !("wanted" in err)) return undefined;
   const out = new Map<string, Outdated>();
   for (const [name, v] of Object.entries(j as Record<string, unknown>)) {
     if (!v || typeof v !== "object" || /\s/.test(name) || !name) return undefined;

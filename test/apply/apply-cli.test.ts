@@ -1041,3 +1041,34 @@ describe("realExec timeout", () => {
     expect(r).toEqual({ rc: 0, out: "", err: "" });
   });
 });
+
+describe("--skip-if-ok-today (OUP-906)", () => {
+  const now = new Date("2026-12-30T19:00:00");
+  const run = async (last: string | undefined, skip = true) => {
+    const c = config({ logFile: join(root, `skip${n}.log`) });
+    const h = fakeHost();
+    if (last !== undefined) await h.fs.writeFile(join(c.dir, "state", "last-run.json"), last);
+    const printed: string[] = [];
+    const r = await applyMain({ mode: "apply", config: c.path, dryRun: false, host: "hosta", ...(skip ? { skipIfOkToday: true } : {}) }, { exec: h.exec, fs: h.fs, out: (l) => printed.push(l), now });
+    return { r, printed };
+  };
+  const ok = (ended: string) => JSON.stringify({ ok: true, ended, lastOk: ended });
+
+  test("the flag is read from the command line", () => {
+    expect(parseHostCommand(["--apply", "--skip-if-ok-today", "--config", "/c.json"])).toEqual({ mode: "apply", config: "/c.json", dryRun: false, skipIfOkToday: true });
+    expect(() => parseHostCommand(["--readiness", "--skip-if-ok-today"])).toThrow(/--skip-if-ok-today goes with --apply/);
+  });
+  test("an ok run today: nothing runs, one line, rc 0", async () => {
+    const { r, printed } = await run(ok("2026-12-30T07:00:31-08:00"));
+    expect(r).toEqual({ text: "", rc: 0 });
+    expect(printed).toEqual(["oupdate: skipped — today already has an ok run"]);
+  });
+  test("an ok run yesterday, a failed run today, no file or an unreadable one: it runs", async () => {
+    for (const last of [ok("2026-12-29T07:00:31-08:00"), JSON.stringify({ ok: false, ended: "2026-12-30T07:00:31-08:00" }), undefined, "not json"]) {
+      expect((await run(last)).r.text).toContain("=== hosta summary ===");
+    }
+  });
+  test("a manual run without the flag is never skipped", async () => {
+    expect((await run(ok("2026-12-30T07:00:31-08:00"), false)).r.text).toContain("=== hosta summary ===");
+  });
+});
