@@ -78,8 +78,22 @@ async function readCapped(r: Response, cap: number): Promise<Uint8Array> {
   return out;
 }
 
-/** npm exits 1 for an answer that says no (no such version, not allowed, no tree that fits) as well as for no answer; its error code tells them apart. */
-export const npmSaidNo = (r: { out: string; err: string; timedOut?: boolean }): boolean => !r.timedOut && /\bE(401|403|404|TARGET|RESOLVE)\b/.test(`${r.err}\n${r.out}`);
+/** npm exits 1 for an answer that says no (no such version, not allowed, nothing that fits) as well as for no answer; its own error code tells them apart. */
+const NPM_NO = /^E(401|403|404|TARGET|RESOLVE|BADPLATFORM|UNSUPPORTEDPROTOCOL)$/;
+
+/** Only npm's error code counts, from its "code" line or the --json answer: a warning can carry the same word ("npm warn ERESOLVE overriding peer dependency"). */
+export const npmSaidNo = (r: { out: string; err: string; timedOut?: boolean }): boolean => {
+  if (r.timedOut) return false;
+  let code: unknown = /^npm (?:error|ERR!) code (\S+)/m.exec(r.err)?.[1];
+  if (code === undefined) {
+    try {
+      code = (JSON.parse(r.out) as { error?: { code?: unknown } } | null)?.error?.code;
+    } catch {
+      return false;
+    }
+  }
+  return typeof code === "string" && NPM_NO.test(code);
+};
 
 /** An object `npm view` printed for fields asked together, or why not. */
 function viewObject(text: string): Record<string, unknown> | string {

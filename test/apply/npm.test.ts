@@ -378,11 +378,11 @@ describe("npmSection: an added dependency is read", () => {
   const ADDED = JSON.stringify({ dependencies: { fresh: "^1.0.0" } });
   // What `npm install -g --dry-run --json -- tool@1.1.0` prints: the entries npm would add, each with its path.
   const DRY = (...e: [string, string, string?][]) => JSON.stringify({ add: e.map(([name, version, path]) => ({ name, version, path: path ?? `/g/lib/node_modules/tool/node_modules/${name}` })), change: [] });
-  const run = async (newDep: NpmOptions["newDep"], over: Parameters<typeof host>[0] = {}, bundled = "", dry: { out?: string; rc?: number } = {}, age: { days?: number; now?: number; time?: { out?: string; rc?: number }; into?: NonNullable<NpmOptions["into"]> } = {}) => {
+  const run = async (newDep: NpmOptions["newDep"], over: Parameters<typeof host>[0] = {}, bundled = "", dry: { out?: string; rc?: number; err?: string } = {}, age: { days?: number; now?: number; time?: { out?: string; rc?: number }; into?: NonNullable<NpmOptions["into"]> } = {}) => {
     const h = host({ outdated: [JSON.stringify({ tool: { current: "1.0.0", latest: "1.1.0" } }), "{}"], ...over, deps: over.deps ?? ADDED, oldDeps: over.oldDeps ?? "" });
     const drys: string[] = [];
     const times: string[] = [];
-    const exec: Exec = async (argv, ...rest) => (argv[1] === "view" && argv.at(-1) === "time" ? (times.push(argv.join(" ")), { rc: age.time?.rc ?? (age.time ? 0 : 1), out: age.time?.out ?? "", err: "" }) : argv[5] === "bundleDependencies" ? { rc: 0, out: bundled, err: "" } : argv.includes("--dry-run") ? (drys.push(argv.join(" ")), { rc: dry.rc ?? 0, out: dry.out ?? DRY(["fresh", "1.2.0"]), err: "" }) : h.exec(argv, ...rest));
+    const exec: Exec = async (argv, ...rest) => (argv[1] === "view" && argv.at(-1) === "time" ? (times.push(argv.join(" ")), { rc: age.time?.rc ?? (age.time ? 0 : 1), out: age.time?.out ?? "", err: "" }) : argv[5] === "bundleDependencies" ? { rc: 0, out: bundled, err: "" } : argv.includes("--dry-run") ? (drys.push(argv.join(" ")), { rc: dry.rc ?? 0, out: dry.out ?? DRY(["fresh", "1.2.0"]), err: dry.err ?? "" }) : h.exec(argv, ...rest));
     const q = opts({ newDep, ...(age.into ? { into: age.into } : {}), ...("days" in age ? { newDepDays: age.days } : {}), ...(age.now !== undefined ? { now: () => age.now! } : {}) });
     const seen: string[] = [];
     const reviewer = scripted([APPROVE]);
@@ -547,6 +547,10 @@ describe("npmSection: an added dependency is read", () => {
     const into: NonNullable<NpmOptions["into"]> = { log: [], pending: [], upgraded: [], failed: [], held: [], errored: false };
     await run(readOk, {}, "", { rc: 1, out: JSON.stringify({ error: { code: "ETARGET", summary: "No matching version found for fresh@^1.0.0." } }) }, { into });
     expect(into.unread).toBeUndefined();
+    // As npm 12.2.3 printed it: a peer warning under the ERESOLVE heading, then the registry failing further down the tree.
+    const warned: NonNullable<NpmOptions["into"]> = { log: [], pending: [], upgraded: [], failed: [], held: [], errored: false };
+    await run(readOk, {}, "", { rc: 1, out: "", err: "npm warn ERESOLVE overriding peer dependency\nnpm error code E503\nnpm error 503 Service Unavailable - GET http://registry.test/down" }, { into: warned });
+    expect(warned.unread).toBe(true);
   });
   test("a change entry under the parent counts as the answer", async () => {
     const r = await run(async () => ({ kind: "scannable", version: "1.2.0", files: 1, paths: ["package.json"], parts: [] }), { landedDeps: { fresh: "1.2.0" } }, "", { out: JSON.stringify({ add: [], change: [{ from: { name: "fresh", version: "1.0.0", path: "/g/lib/node_modules/tool/node_modules/fresh" }, to: { name: "fresh", version: "1.2.0", path: "/g/lib/node_modules/tool/node_modules/fresh" } }] }) });

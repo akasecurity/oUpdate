@@ -116,7 +116,7 @@ describe("readNewDependency: an outage is marked, an answer is not (OUP-906)", (
     for (const over of [{ viewRc: 1 }, { view: "not json" }, { view: "3" }, { status: 503 }, { status: 429 }]) expect([over, await outage(over)]).toEqual([over, ["unread", true]]);
   });
   test("npm's own no (E404, ETARGET) is an answer, though it exits 1", async () => {
-    for (const code of ["E404", "ETARGET"]) {
+    for (const code of ["E404", "ETARGET", "EBADPLATFORM", "EUNSUPPORTEDPROTOCOL"]) {
       const view = JSON.stringify({ error: { code } });
       expect([code, await outage({ viewRc: 1, view })]).toEqual([code, ["unread", undefined]]);
       const no: Exec = async () => ({ rc: 1, out: view, err: `npm error code ${code}` });
