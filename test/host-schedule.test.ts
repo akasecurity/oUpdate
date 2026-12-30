@@ -1679,3 +1679,19 @@ describe("a hard kill between the single steps of the record", () => {
     });
   }
 });
+
+describe("a second daily start (OUP-906)", () => {
+  test("the config's again time is validated", () => {
+    expect(parseSchedule({ at: "07:00", again: "19:00" }, "schedule")).toMatchObject({ at: "07:00", again: "19:00" });
+    expect(() => parseSchedule({ at: "07:00", again: "7pm" }, "schedule")).toThrow(/schedule\.again takes HH:MM/);
+    expect(() => parseSchedule({ at: "07:00", again: "07:00" }, "schedule")).toThrow(/schedule\.again must differ/);
+  });
+  test("the plist of --schedule has both times and passes --skip-if-ok-today", async () => {
+    const r = rig({ schedule: { at: "07:00", again: "19:00", label: "org.example.oupdate" } });
+    await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG, "--home", "/srv/svc"], CONFIG), r.deps);
+    const plist = r.files.get(`${STATE}/schedule/schedule.plist`)!;
+    expect(plistTimes(plist)).toEqual([420, 1140]);
+    expect(plist).toContain("<string>--skip-if-ok-today</string>");
+    expect(plist).toContain("<array>\n    <dict>\n      <key>Hour</key>");
+  });
+});

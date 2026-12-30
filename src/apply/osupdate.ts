@@ -168,7 +168,7 @@ export const SERVICE_OK = /^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$/;
 export const OS_HELPER = "/usr/local/sbin/os-update";
 /** One line: the volume owner's account name, read by the helper (never an argument): the account whose password authenticates the install. */
 export const OS_OWNER = "/private/etc/os-update.owner";
-const PENDING_FILE = "os-update-pending.json";
+export const PENDING_FILE = "os-update-pending.json";
 const RESULT_FILE = "os-update-result.json";
 const USED_FILE = "os-update-go-used.json";
 const LOCK_FILE = "os-update.lock";

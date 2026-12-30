@@ -1052,7 +1052,7 @@ describe("--skip-if-ok-today (OUP-906)", () => {
     const r = await applyMain({ mode: "apply", config: c.path, dryRun: false, host: "hosta", ...(skip ? { skipIfOkToday: true } : {}) }, { exec: h.exec, fs: h.fs, out: (l) => printed.push(l), now });
     return { r, printed };
   };
-  const ok = (ended: string) => JSON.stringify({ ok: true, ended, lastOk: ended });
+  const ok = (started: string) => JSON.stringify({ ok: true, started, ended: started, lastOk: started, settled: started });
 
   test("the flag is read from the command line", () => {
     expect(parseHostCommand(["--apply", "--skip-if-ok-today", "--config", "/c.json"])).toEqual({ mode: "apply", config: "/c.json", dryRun: false, skipIfOkToday: true });
@@ -1067,6 +1067,18 @@ describe("--skip-if-ok-today (OUP-906)", () => {
     for (const last of [ok("2026-12-29T07:00:31-08:00"), JSON.stringify({ ok: false, ended: "2026-12-30T07:00:31-08:00" }), undefined, "not json"]) {
       expect((await run(last)).r.text).toContain("=== hosta summary ===");
     }
+  });
+  test("the day is the day the run started: a run that ended today but started yesterday does not skip", async () => {
+    const late = JSON.stringify({ ok: true, started: "2026-12-29T19:00:00-08:00", ended: "2026-12-30T00:10:00-08:00", lastOk: "2026-12-30T00:10:00-08:00", settled: "2026-12-29T19:00:00-08:00" });
+    expect((await run(late)).r.text).toContain("=== hosta summary ===");
+  });
+  test("a pending OS-update marker: it runs, so the follow-up is not put off", async () => {
+    const c = config({ logFile: join(root, `marker${n}.log`) });
+    const h = fakeHost();
+    await h.fs.writeFile(join(c.dir, "state", "last-run.json"), ok("2026-12-30T07:00:31-08:00"));
+    await h.fs.writeFile(join(c.dir, "state", "os-update-pending.json"), "{}");
+    const r = await applyMain({ mode: "apply", config: c.path, dryRun: false, host: "hosta", skipIfOkToday: true }, { exec: h.exec, fs: h.fs, out: () => {}, now });
+    expect(r.text).toContain("=== hosta summary ===");
   });
   test("a manual run without the flag is never skipped", async () => {
     expect((await run(ok("2026-12-30T07:00:31-08:00"), false)).r.text).toContain("=== hosta summary ===");

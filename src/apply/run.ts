@@ -113,6 +113,31 @@ const unavailable: Reviewer = {
   },
 };
 
+/** The reviewer, with every call that got no answer noted: such a run does not settle its day (last-run.ts). */
+function watchReviewer(r: Reviewer, outage: { seen: boolean }): Reviewer {
+  return {
+    get name() {
+      return r.name;
+    },
+    async review(prompt, o) {
+      try {
+        const text = await r.review(prompt, o);
+        if (typeof text !== "string" || !text.trim()) outage.seen = true;
+        return text;
+      } catch (e) {
+        outage.seen = true;
+        throw e;
+      }
+    },
+    ...(r.ready ? { ready: () => r.ready!() } : {}),
+    ...(r.health ? { health: () => r.health!() } : {}),
+    ...(r.degraded ? { degraded: () => r.degraded!() } : {}),
+    ...(r.answeredBy ? { answeredBy: () => r.answeredBy!() } : {}),
+    ...(r.lastServedBy ? { lastServedBy: () => r.lastServedBy!() } : {}),
+    ...(r.lastUnverified ? { lastUnverified: () => r.lastUnverified!() } : {}),
+  };
+}
+
 /**
  * The operator's one-offs: release a cask nobody ever approved, or put back what a release
  * removed. rc 1 when nothing was released or restored.
@@ -184,7 +209,7 @@ async function osUpdateAfter(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: Ap
   try {
     os = await osUpdateStep(exec, cfg.host, cfg.osUpdate, {
       dryRun: opts.dryRun,
-      platform: process.platform,
+      platform: opts.platform ?? process.platform,
       localHost: opts.localHost ?? hostname().split(".")[0]!,
       stateDir: cfg.stateDir,
       ...(opts.reloadOsUpdate ? { reload: opts.reloadOsUpdate } : {}),
@@ -197,7 +222,10 @@ async function osUpdateAfter(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: Ap
   if (!os) return res;
   const lines = ["", "--- os update ---", ...os.log, `  os: ${os.line}`];
   for (const l of lines) opts.onLine?.(l);
-  return { ...res, log: [...res.log, ...lines], rc: os.failed.length ? 1 : res.rc, failed: [...res.failed, ...os.failed] };
+  const failed = [...res.failed, ...os.failed];
+  // last-run.json was written before this step (a restart ends the run): a failure here is put into it, so the day is not read as ok.
+  if (os.failed.length) await res.amendLastRun?.(opts.cliRc?.() ?? 1, failed);
+  return { ...res, log: [...res.log, ...lines], rc: os.failed.length ? 1 : res.rc, failed };
 }
 
 async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOptions, sweepLock: { path: string; held: boolean | undefined; why: string }, brewMarker: { path: string; held: boolean }, caskLock: { path: string; held: boolean }): Promise<ApplyResult> {
@@ -206,7 +234,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   const today = day(now);
   const host = cfg.host;
   const specs = cfg.reviewers ?? (cfg.reviewer ? [cfg.reviewer] : []);
-  const r = opts.reviewer ?? (specs.length ? reviewerChain(specs.map(makeReviewer)) : unavailable);
+  const outage = { seen: false };
+  const r = watchReviewer(opts.reviewer ?? (specs.length ? reviewerChain(specs.map(makeReviewer)) : unavailable), outage);
   const tb = opts.typeB ?? { upgrades: typeBUpgrades, awaiting: awaitingTapApproval };
 
   // Streamed: every line reaches the sink as it is pushed, so a run that hangs or is killed still
@@ -536,7 +565,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
 
   const record = makeRunRecord({ fs, stateDir: cfg.stateDir, host, now, stamp, dryRun, log });
   const rt: RunCtx = {
-    opts, cfg, fs, exec, dryRun, now, host, r, tb, log, stamp, b, brewHeld, brewHeldBase, record, x, notify, step, tbEnv, tbOpts, brewFailed, quarantined, installEnv,
+    opts, cfg, fs, exec, dryRun, now, host, r, outage, tb, log, stamp, b, brewHeld, brewHeldBase, record, x, notify, step, tbEnv, tbOpts, brewFailed, quarantined, installEnv,
     rcEnv, rcPending, rcOpenLeft, rcBroken, rcThisRun, rcUnchecked, rcJobs, rcRemovedJobs, rcReadFailed, mergeOwners, rcStopOff, stoppingNow, afterOwed, oweAfter, expectedKeg, retiredFor, gatedOutdated, sweepGated, sweepLock,
     fresh: makeFreshCollector(), ownerLock, brewMarker, clock, restartOpts, waiterEnv, kegEnv, ownerHanded, helperRunning, helperWithheld, track, recoverTo, releaseRacks, npmFailed, st,
   };

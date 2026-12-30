@@ -232,3 +232,37 @@ describe("last-run.json (OUP-326)", () => {
     expect(Object.keys(r.doc).sort()).toEqual(["ended", "failed", "freshness", "held", "host", "lastOk", "linkage", "log", "ok", "pid", "rc", "started", "upgraded", "version"]);
   });
 });
+
+describe("what settles the day for --skip-if-ok-today (OUP-906)", () => {
+  const PREV = { ok: true, started: "2026-10-21T07:00:00-07:00", ended: "2026-10-21T07:05:00-07:00", lastOk: "2026-10-21T07:05:00-07:00", settled: "2026-10-21T07:00:00-07:00" };
+  const NPM: HostScript = { npmOutdated: JSON.stringify({ tool: { current: "1.0.0", latest: "9.9.9" } }), files: { [FILE]: JSON.stringify(PREV) } };
+  const npm = { npm: "npm" };
+
+  test("an ok run settles the day with its start time", async () => {
+    expect((await run(BREW)).doc.settled).toBe(isoZone(NOW));
+  });
+  test("a package the registry did not answer for: ok, but the day stays unsettled", async () => {
+    const r = await run({ ...NPM, rc: { "npm view tool@9.9.9 scripts --json": 1 } }, { cfg: npm });
+    expect(r.doc).toMatchObject({ ok: true, settled: PREV.settled });
+  });
+  test("a reviewer that does not answer: ok, but the day stays unsettled", async () => {
+    const h = fakeHost(NPM);
+    await applyHost(testConfig({ npm: "npm" }), h.exec, h.fs, { dryRun: false, reviewer: { name: "down", review: async () => Promise.reject(new Error("unreachable")) }, typeB: fakeTypeB(0).typeB, now: NOW });
+    expect(JSON.parse(h.files.get(FILE)!)).toMatchObject({ ok: true, settled: PREV.settled });
+  });
+  test("a FLAG is a real hold and settles the day", async () => {
+    const r = await run(NPM, { cfg: npm, reply: "FLAG odd name" });
+    expect(r.doc).toMatchObject({ held: ["tool"], settled: isoZone(NOW) });
+  });
+  test("an OS-update step that fails: last-run.json takes the final rc and settles nothing", async () => {
+    const h = fakeHost({ ...BREW, files: { [FILE]: JSON.stringify(PREV) } });
+    const exec: typeof h.exec = async (argv, o) => {
+      if (argv.join(" ").includes("softwareupdate")) throw new Error("spawn failed");
+      return h.exec(argv, o);
+    };
+    const cfg = testConfig({ osUpdate: { ...testConfig().osUpdate, enabled: true } });
+    const res = await applyHost(cfg, exec, h.fs, { dryRun: false, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB, now: NOW, platform: "darwin", localHost: "hosta" });
+    expect(res.rc).toBe(1);
+    expect(JSON.parse(h.files.get(FILE)!)).toMatchObject({ ok: false, rc: 1, failed: ["os:error"], lastOk: PREV.lastOk, settled: PREV.settled });
+  });
+});

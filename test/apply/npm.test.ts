@@ -833,6 +833,14 @@ describe("npmSection: what a one-package hold must not let through (OUP-907)", (
     expect(installs(h.calls)).toEqual(["npm install -g hooked@1.7.1", "npm install -g @scope/b@3.0.0"]);
     expect(s.status).toContain("FLAGGED — held tool: dependency floor dropped or alias retargeted: tool@1.1.0");
   });
+  test("a package that depends on a held one through an alias is held with it", async () => {
+    const d = deps({ ali: "npm:hooked@^1.0.0" });
+    const h = three({ depsFor: { "tool@1.0.0": d, "tool@1.1.0": d } });
+    const run = record();
+    await npmSection(h.exec, scripted([APPROVE]).r, { ...opts().o, into: run });
+    expect(run.held).toContain("tool");
+    expect(installs(h.calls)).toEqual(["npm install -g @scope/b@3.0.0"]);
+  });
   test("a package that depends on a held one is held with it", async () => {
     const d = deps({ hooked: "^1.0.0" });
     const h = three({ depsFor: { "tool@1.0.0": d, "tool@1.1.0": d } });

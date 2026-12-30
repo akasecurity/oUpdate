@@ -38,6 +38,8 @@ export interface NpmRun {
   held: string[];
   /** An ERROR status (the query, the binary or the stuck state failed). */
   errored: boolean;
+  /** A package could not be read from the registry, so nothing was reviewed: an outage, not a hold on what a package is. */
+  unread?: boolean;
 }
 
 export interface NpmOptions {
@@ -419,7 +421,8 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
     if (depAfter && depBefore && peerAfter && peerBefore) {
       const [b, a] = [{ ...depBefore, peerDependencies: peerBefore }, { ...depAfter, peerDependencies: peerAfter }];
       depLines = depDiff(b, a);
-      needs.set(pkg, Object.values(a).flatMap((block) => Object.keys(block)));
+      // An alias ("x": "npm:name@range") brings in the named package, whatever it is called here.
+      needs.set(pkg, Object.values(a).flatMap((block) => Object.entries(block).flatMap(([n, range]) => [n, ...(/^npm:((?:@[^/@]+\/)?[^@]+)/.exec(String(range))?.slice(1) ?? [])])));
       for (const n of dependencyDowngrades(depFiles(b), depFiles(a))) drops.push(`${pkg}@${v.next} ${regText(n)}`);
       if (o.newDep) {
         // Added direct dependencies only (a raised or unchanged one is not new code by name); bundled ones ship in the parent's own tarball.
@@ -528,6 +531,7 @@ ${VERDICT_CONTRACT}
 One-line reason if FLAG. 6 lines max.`;
 
   if (unread.length) {
+    run.unread = true;
     const reason = `could not read ${unread.join(", ")} — not reviewed`;
     log.push(`${label}: ${reason}; skipping upgrade`);
     run.held.push(...names);
