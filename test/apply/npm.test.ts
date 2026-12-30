@@ -533,6 +533,21 @@ describe("npmSection: an added dependency is read", () => {
     expect(await unreadAfter(readOk, {}, { depsRc: 1 })).toBe(true);
     expect(await unreadAfter(readOk, {}, { deps: "not json" })).toBe(true);
   });
+  test("npm exits 1 for an answer too: E404 and ETARGET do not mark the run unread, a network failure does (OUP-906)", async () => {
+    const viewFails = async (err: string) => {
+      const h = host({ outdated: [JSON.stringify({ tool: { current: "1.0.0", latest: "1.1.0" } }), "{}"] });
+      const into: NonNullable<NpmOptions["into"]> = { log: [], pending: [], upgraded: [], failed: [], held: [], errored: false };
+      const exec: Exec = async (argv, ...rest) => (argv[1] === "view" && argv[2] === "tool@1.0.0" && argv[3] === "scripts" ? { rc: 1, out: "", err } : h.exec(argv, ...rest));
+      const res = await npmSection(exec, scripted([APPROVE]).r, opts({ into }).o);
+      expect(res.status).toMatch(/FLAGGED.*could not read/);
+      return into.unread;
+    };
+    expect(await viewFails("npm error code E404\nnpm error 404 No match found for version 1.0.0")).toBeUndefined();
+    expect(await viewFails("npm error code ETIMEDOUT\nnpm error network request failed")).toBe(true);
+    const into: NonNullable<NpmOptions["into"]> = { log: [], pending: [], upgraded: [], failed: [], held: [], errored: false };
+    await run(readOk, {}, "", { rc: 1, out: JSON.stringify({ error: { code: "ETARGET", summary: "No matching version found for fresh@^1.0.0." } }) }, { into });
+    expect(into.unread).toBeUndefined();
+  });
   test("a change entry under the parent counts as the answer", async () => {
     const r = await run(async () => ({ kind: "scannable", version: "1.2.0", files: 1, paths: ["package.json"], parts: [] }), { landedDeps: { fresh: "1.2.0" } }, "", { out: JSON.stringify({ add: [], change: [{ from: { name: "fresh", version: "1.0.0", path: "/g/lib/node_modules/tool/node_modules/fresh" }, to: { name: "fresh", version: "1.2.0", path: "/g/lib/node_modules/tool/node_modules/fresh" } }] }) });
     expect(r.seen).toEqual(["fresh@1.2.0"]);

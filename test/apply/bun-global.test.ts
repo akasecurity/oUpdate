@@ -12,7 +12,7 @@ const DIR = "/home.test/.bun/install/global";
 const PKG = JSON.stringify({ dependencies: { "@example/cli": "^0.166.0", plain: "^1.0.0" } });
 const LS = (cli = "0.166.0", plain = "1.0.0") => `${DIR} node_modules (5 installed)\n├── @example/cli@${cli}\n└── plain@${plain}\n`;
 
-function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; latest?: Record<string, string | undefined>; addRc?: number; lands?: Record<string, string>; scripts?: string; review?: string; lockIntegrity?: string; budgetMs?: number; integrity?: Record<string, string>; viewRc?: number; noLock?: boolean; lock?: string; scriptsRc?: number; newDeps?: string; days?: number; daysNote?: string; nested?: Record<string, string>; nestedIntegrity?: string; lockLines?: string[]; dep?: string; readFresh?: boolean; failLockRead?: number; scriptsFor?: Record<string, string> } = {}) {
+function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; latest?: Record<string, string | undefined>; addRc?: number; lands?: Record<string, string>; scripts?: string; review?: string; lockIntegrity?: string; budgetMs?: number; integrity?: Record<string, string>; viewRc?: number; viewErr?: string; noLock?: boolean; lock?: string; scriptsRc?: number; newDeps?: string; days?: number; daysNote?: string; nested?: Record<string, string>; nestedIntegrity?: string; lockLines?: string[]; dep?: string; readFresh?: boolean; failLockRead?: number; scriptsFor?: Record<string, string> } = {}) {
   const calls: string[] = [];
   const ls = [...(o.ls ?? [LS(), LS("0.174.0", "1.0.0")])];
   // bun.lock follows the tree bun last printed: one top-level entry per package with its integrity.
@@ -39,7 +39,7 @@ function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; lat
     if (argv[1] === "install" && argv.includes("--dry-run") && o.newDeps) return { rc: 0, out: JSON.stringify({ add: [{ name: dep, version: "1.2.0", path: `/g/lib/node_modules/@example/cli/node_modules/${dep}` }], change: [] }), err: "" };
     if (argv[1] === "view" && argv[3] === "dist.tarball") return { rc: 0, out: `https://registry.npmjs.org/${argv[2]!.replace(/@[^@]*$/, "")}/-/x.tgz\n`, err: "" };
     // The registry's integrity is keyed by name@version, else by version: a read of the wrong version gets another value. "" is an answer with no integrity.
-    if (argv[1] === "view" && argv[3] === "dist.integrity") return o.viewRc ? { rc: o.viewRc, out: "", err: "E503" } : { rc: 0, out: `${o.integrity?.[argv[2]!] ?? o.integrity?.[argv[2]!.replace(/^.*@/, "")] ?? "sha512-good"}\n`, err: "" };
+    if (argv[1] === "view" && argv[3] === "dist.integrity") return o.viewRc ? { rc: o.viewRc, out: "", err: o.viewErr ?? "E503" } : { rc: 0, out: `${o.integrity?.[argv[2]!] ?? o.integrity?.[argv[2]!.replace(/^.*@/, "")] ?? "sha512-good"}\n`, err: "" };
     if (argv[1] === "view") return { rc: 0, out: "", err: "" };
     return { rc: 0, out: "", err: "" };
   };
@@ -344,6 +344,12 @@ describe("bunGlobalSection", () => {
     const h = host({ ls: [LS("0.174.0")], viewRc: 1 });
     await h.go(true);
     expect(h.into.unread).toBe(true);
+  });
+
+  test("a registry that says it has no such version has answered: the lane is not unread (OUP-906)", async () => {
+    const h = host({ ls: [LS("0.174.0")], viewRc: 1, viewErr: "npm error code E404" });
+    await h.go(true);
+    expect(h.into.unread).toBeUndefined();
   });
 
   test("with no bun.lock entry there is no registry read for a current package, and bun.lock is read once for all packages", async () => {

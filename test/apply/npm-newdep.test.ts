@@ -115,6 +115,15 @@ describe("readNewDependency: an outage is marked, an answer is not (OUP-906)", (
   test("no answer: a failed or unparseable view, a 5xx or 429 download", async () => {
     for (const over of [{ viewRc: 1 }, { view: "not json" }, { view: "3" }, { status: 503 }, { status: 429 }]) expect([over, await outage(over)]).toEqual([over, ["unread", true]]);
   });
+  test("npm's own no (E404, ETARGET) is an answer, though it exits 1", async () => {
+    for (const code of ["E404", "ETARGET"]) {
+      const view = JSON.stringify({ error: { code } });
+      expect([code, await outage({ viewRc: 1, view })]).toEqual([code, ["unread", undefined]]);
+      const no: Exec = async () => ({ rc: 1, out: view, err: `npm error code ${code}` });
+      const t = await publishedAt(no, "npm", "dep", "1.2.0");
+      expect(!t.ok && t.unread).toBeFalsy();
+    }
+  });
   test("a download that throws", async () => {
     const w = world(bytes);
     const down = (async () => Promise.reject(new Error("connection reset"))) as unknown as typeof fetch;

@@ -17,7 +17,7 @@ import type { Reviewer } from "../review.ts";
 import { LOG_ONLY, type Exec } from "./exec.ts";
 import { verText } from "./extensions/lane.ts";
 import { npmSection, type NpmRun, type Outdated } from "./npm.ts";
-import { readNewDependency } from "./npm-newdep.ts";
+import { npmSaidNo, readNewDependency } from "./npm-newdep.ts";
 
 export interface BunGlobalOptions {
   bun: string;
@@ -110,8 +110,11 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
   };
   const readLock = (dir: string | undefined) => (dir ? o.readText(join(dir, "bun.lock")).catch(() => undefined) : Promise.resolve(undefined));
   // The registry's integrity for a version, read from the reviewed registry; a failed read is said once, so an outage does not switch the check off silently.
+  // The versions the registry said no to: its answer, so the lane is not unread for them.
+  const refused = new Set<string>();
   const registryIntegrity = async (pkg: string, v: string) => {
     const q = await exec([o.npm, "view", `${pkg}@${v}`, "dist.integrity", `--registry=${o.registry}`]);
+    if (q.rc !== 0 && npmSaidNo(q)) refused.add(`${pkg}@${v}`);
     if (q.rc !== 0) run.log.push(`  bun: npm view ${pkg}@${v} dist.integrity failed (rc ${q.rc}) — integrity not checked`);
     const got = q.rc === 0 ? q.out.trim().split("\n")[0] || undefined : undefined;
     // An rc-0 answer with nothing in it is as unread as a failed one: said, so it is not a silent off (a current package's read is made once per run).
@@ -210,7 +213,7 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
             const want = await currentChecks.get(key)!;
             if (want === undefined) {
               regFailed.add(n);
-              run.unread = true;
+              if (!refused.has(key)) run.unread = true;
             }
             if (want && got !== want) flagged.push(`${n} installed ${current} (bun.lock integrity ${got}, the registry's ${want})`);
           }

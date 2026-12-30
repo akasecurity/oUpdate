@@ -944,12 +944,15 @@ describe("what an outage looks like to --skip-if-ok-today (OUP-906)", () => {
     expect((await step(fake(), web)).res?.unread).toBeUndefined();
   });
   test("a registry that answered no, or a host that cannot ask, is not unread", async () => {
-    for (const o of [{ digestRc: 1 }, { digestRc: 1, digestErr: "docker.io/team/app:503: not found" }, { pull: 1 }, { noBuildx: true }, { compose: 1 }, { psErr: "daemon error" }]) {
+    for (const o of [{ digestRc: 1 }, { digestRc: 1, digestErr: "docker.io/team/app:503: not found" }, { digestRc: 1, digestErr: "registry.test/team/tls-proxy:1.0: not found" }, { pull: 1 }, { noBuildx: true }, { compose: 1 }, { psErr: "daemon error" }]) {
       expect([o, (await step(fake(o), web)).res?.unread]).toEqual([o, undefined]);
     }
   });
   test("a daemon that could not be reached while the step was reading is unread", async () => {
-    expect((await step(fake({ psErr: "dial unix /var/run/docker.sock: connect: connection refused" }), web)).res?.unread).toBe(true);
+    // Both texts as docker CLI 29 prints them for a daemon that is down: no socket, and a socket nobody listens on.
+    for (const err of ["failed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon is running: dial unix /var/run/docker.sock: connect: no such file or directory", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"]) {
+      expect([err, (await step(fake({ psErr: err }), web)).res?.unread]).toEqual([err, true]);
+    }
     expect((await step(fake({ timeout: "docker compose ps" }), web)).res?.unread).toBe(true);
   });
 });

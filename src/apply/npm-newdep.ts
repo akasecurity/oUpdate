@@ -78,6 +78,9 @@ async function readCapped(r: Response, cap: number): Promise<Uint8Array> {
   return out;
 }
 
+/** npm exits 1 for an answer that says no (no such version, not allowed, no tree that fits) as well as for no answer; its error code tells them apart. */
+export const npmSaidNo = (r: { out: string; err: string; timedOut?: boolean }): boolean => !r.timedOut && /\bE(401|403|404|TARGET|RESOLVE)\b/.test(`${r.err}\n${r.out}`);
+
 /** An object `npm view` printed for fields asked together, or why not. */
 function viewObject(text: string): Record<string, unknown> | string {
   let j: unknown;
@@ -102,7 +105,7 @@ export async function readNewDependency(exec: Exec, name: string, version: strin
   const unread = (why: string, outage?: true): NewDep => ({ kind: "unread", why: `${spec}: ${why}`, ...(outage ? { outage } : {}) });
   const picked = version;
   const v = await exec([o.npm, "view", "--json", "--", spec, "version", "dist.tarball", "dist.integrity"]);
-  if (v.rc !== 0) return unread(`npm view ${picked} rc ${v.rc}`, true);
+  if (v.rc !== 0) return unread(`npm view ${picked} rc ${v.rc}`, npmSaidNo(v) ? undefined : true);
   const one = viewObject(v.out);
   if (typeof one === "string") return unread(one, true);
   const view = { version: one.version, tarball: one["dist.tarball"], integrity: one["dist.integrity"] };
@@ -201,7 +204,7 @@ const REGISTRY_START = Date.parse("2010-01-01T00:00:00Z");
 export async function publishedAt(exec: Exec, npm: string, name: string, version: string): Promise<{ ok: true; ms: number } | { ok: false; why: string; unread?: true }> {
   const r = await exec([npm, "view", "--json", "--", name, "time"]);
   // unread: the registry gave no answer to read. Every other "not ok" below is its answer.
-  if (r.rc !== 0) return { ok: false, why: `npm view time rc ${r.rc}`, unread: true };
+  if (r.rc !== 0) return { ok: false, why: `npm view time rc ${r.rc}`, ...(npmSaidNo(r) ? {} : { unread: true as const }) };
   let j: unknown;
   try {
     j = JSON.parse(r.out);

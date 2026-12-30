@@ -151,7 +151,7 @@ class Skip extends Error {
 }
 
 // Statuses count only with their words: a bare number can be an image tag ("app:503: not found").
-const NO_ANSWER = /time(d )?out|deadline exceeded|\bi\/o\b|dial tcp|no such host|network is unreachable|connection (refused|reset)|\bTLS\b|\bEOF\b|\b429\b Too|toomanyrequests|\b50[0-4] (Internal|Bad|Service|Gateway)/i;
+const NO_ANSWER = /time(d )?out|deadline exceeded|\bi\/o\b|dial tcp|no such host|network is unreachable|connection (refused|reset)|cannot connect to the docker daemon|failed to connect to the docker API|TLS handshake|\bEOF\b|\b429\b Too|toomanyrequests|\b50[0-4] (Internal|Bad|Service|Gateway)/i;
 const noAnswer = (r: { err: string; timedOut?: boolean }) => !!r.timedOut || NO_ANSWER.test(r.err);
 
 // os[/arch[/variant]], each part starting with a letter or digit: amd64, linux/amd64, x86_64, x86-64, linux/arm64/v8.
@@ -407,7 +407,7 @@ export async function composeStep(
         if (dig.rc !== 0 && (await x(["docker", "buildx", "version"])).rc !== 0) flags.push(`flag: HELD service ${name}, docker buildx is not installed (it reads the registry's digest)`);
         else flags.push(`flag: HELD service ${name}, the registry's digest for ${ref} could not be read`);
         // A host without buildx cannot ask, and "not a digest" at rc 0 is an answer: neither is an outage.
-        if (dig.timedOut || (dig.rc !== 0 && noAnswer(dig))) outage = true;
+        if (dig.rc !== 0 && noAnswer(dig)) outage = true;
         lines.push(`compose: digest of ${ref} rc ${dig.rc}: ${(dig.rc !== 0 ? dig.err : "not a digest").trim().split("\n")[0] ?? ""}`);
         continue;
       }
