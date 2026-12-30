@@ -461,6 +461,7 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
             const t = await publishedAt(exec, o.npm, dn2, nd.version);
             const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
             const held = (why: string) => newDepHolds.push(`${pkg}@${v.next} added ${regText(nd.why)}; ${regText(why)}`);
+            if (!t.ok && t.unread) run.unread = true;
             if (!t.ok) held(`held, there is no publish time to wait on (${t.why})`);
             else if (t.ms > (o.now ?? Date.now)()) held(`held, its publish time ${new Date(t.ms).toISOString()} is in the future`);
             else if ((o.now ?? Date.now)() - t.ms < days * 86_400_000) held(`held until ${day(t.ms + days * 86_400_000)} (UTC), ${days} days after it was published ${day(t.ms)}`);

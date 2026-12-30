@@ -818,7 +818,7 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
     run: {
       host, pid: process.pid, started: isoZone(rt.now), ended: isoZone(new Date()), rc: opts.cliRc?.() ?? rc, stopped: stoppedRun,
       failed,
-      outage: rt.outage.seen || !!npmRun.unread || !!bunRun?.unread,
+      outage: rt.outage.seen || !!npmRun.unread || !!bunRun?.unread || !!compose?.unread,
       upgraded: [...b.upgraded, ...b.casksUp, ...b.appUpgraded, ...npmRun.upgraded, ...(bunRun?.upgraded ?? []), ...(plugins?.updated ?? []).map((u) => u.name), ...(pi?.updated ?? []).map((u) => u.name)],
       held: uniq([...heldNames, ...(plugins?.held ?? []), ...(pi?.held ?? [])]),
       linkage: b.linkageNote, log: rt.cfg.logFile ?? "",

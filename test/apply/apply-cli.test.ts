@@ -1080,6 +1080,17 @@ describe("--skip-if-ok-today (OUP-906)", () => {
     const r = await applyMain({ mode: "apply", config: c.path, dryRun: false, host: "hosta", skipIfOkToday: true }, { exec: h.exec, fs: h.fs, out: () => {}, now });
     expect(r.text).toContain("=== hosta summary ===");
   });
+  test("a marker that is there and cannot be read: it runs", async () => {
+    const c = config({ logFile: join(root, `unreadable${n}.log`) });
+    const h = fakeHost();
+    await h.fs.writeFile(join(c.dir, "state", "last-run.json"), ok("2026-12-30T07:00:31-08:00"));
+    const readState = async (p: string) => {
+      if (p.endsWith("os-update-pending.json")) throw new Error("EACCES");
+      return h.files.get(p);
+    };
+    const r = await applyMain({ mode: "apply", config: c.path, dryRun: false, host: "hosta", skipIfOkToday: true }, { exec: h.exec, fs: { ...h.fs, readState }, out: () => {}, now });
+    expect(r.text).toContain("=== hosta summary ===");
+  });
   test("a manual run without the flag is never skipped", async () => {
     expect((await run(ok("2026-12-30T07:00:31-08:00"), false)).r.text).toContain("=== hosta summary ===");
   });

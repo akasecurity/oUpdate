@@ -4,6 +4,7 @@ import type { AppNet } from "../../src/apply/appbundle.ts";
 import { isoZone } from "../../src/apply/last-run.ts";
 import { applyHost, fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
+import type { Reviewer } from "../../src/review.ts";
 
 const FILE = "/state.test/last-run.json";
 const BREW: HostScript = { formulas: "good-a", verbose: "good-a (1.0) < 1.1", formulaTaps: { "good-a": "homebrew/core" } };
@@ -264,5 +265,38 @@ describe("what settles the day for --skip-if-ok-today (OUP-906)", () => {
     const res = await applyHost(cfg, exec, h.fs, { dryRun: false, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB, now: NOW, platform: "darwin", localHost: "hosta" });
     expect(res.rc).toBe(1);
     expect(JSON.parse(h.files.get(FILE)!)).toMatchObject({ ok: false, rc: 1, failed: ["os:error"], lastOk: PREV.lastOk, settled: PREV.settled });
+  });
+  const down = async (reviewer: Reviewer, cfg: Parameters<typeof testConfig>[0] = npm, script: HostScript = NPM, extra: { isStopping?: () => boolean; cliRc?: () => number | undefined } = {}) => {
+    const h = fakeHost(script);
+    await applyHost(testConfig(cfg), h.exec, h.fs, { dryRun: false, reviewer, typeB: fakeTypeB(0).typeB, now: NOW, ...extra });
+    return JSON.parse(h.files.get(FILE)!);
+  };
+  const APPROVES = "APPROVE\nno attack indicators found";
+
+  test("an empty answer leaves the day unsettled", async () => {
+    expect((await down({ name: "mute", review: async () => "" })).settled).toBe(PREV.settled);
+  });
+  test("an answer after the review budget leaves the day unsettled", async () => {
+    const slow: Reviewer = { name: "slow", review: async () => (await Bun.sleep(60), APPROVES) };
+    expect((await down(slow, { ...npm, reviewBudgetMs: 20 })).settled).toBe(PREV.settled);
+  });
+  test("an answer from a base that failed the header check leaves the day unsettled", async () => {
+    expect((await down({ name: "odd", review: async () => "FLAG unavailable", lastUnverified: () => true })).settled).toBe(PREV.settled);
+  });
+  test("a container step that could not read leaves the day unsettled", async () => {
+    const cfg = { containers: { composeDir: "/srv.test/compose", services: { web: { policy: "auto" as const } } } };
+    expect((await down(scripted([], APPROVES).r, cfg, { files: { [FILE]: JSON.stringify(PREV) } })).settled).toBe(PREV.settled);
+  });
+  test("a stop after the file was written, before the OS-update step: the file takes it and settles nothing", async () => {
+    let stopping = false;
+    const h = fakeHost({ ...BREW, files: { [FILE]: JSON.stringify(PREV) } });
+    const write = h.fs.writeFile;
+    h.fs.writeFile = async (p, t) => {
+      await write(p, t);
+      if (p === FILE) stopping = true;
+    };
+    const cfg = testConfig({ osUpdate: { ...testConfig().osUpdate, enabled: true } });
+    await applyHost(cfg, h.exec, h.fs, { dryRun: false, reviewer: scripted([], APPROVES).r, typeB: fakeTypeB(0).typeB, now: NOW, isStopping: () => stopping, cliRc: () => (stopping ? 143 : undefined) });
+    expect(JSON.parse(h.files.get(FILE)!)).toMatchObject({ ok: false, rc: 143, settled: PREV.settled });
   });
 });

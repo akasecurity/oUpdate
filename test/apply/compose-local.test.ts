@@ -930,3 +930,12 @@ describe("composeStep", () => {
     expect(changes(f.calls)).toEqual([]);
   });
 });
+
+describe("what an outage looks like to --skip-if-ok-today (OUP-906)", () => {
+  const web: Record<string, ServiceConfig> = { web: { policy: "auto" } };
+  test("a digest or a pull that failed is unread; a reviewed hold is not", async () => {
+    expect((await step(fake({ digestRc: 1 }), web)).res?.unread).toBe(true);
+    expect((await step(fake({ pull: 1 }), web)).res?.unread).toBe(true);
+    expect((await step(fake(), web)).res?.unread).toBeUndefined();
+  });
+});

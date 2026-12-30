@@ -340,6 +340,12 @@ describe("bunGlobalSection", () => {
     expect(s.log).toContain("  bun: npm view @example/cli@0.174.0 dist.integrity failed (rc 1) — integrity not checked");
   });
 
+  test("that failed integrity read marks the lane unread, so it does not settle the day (OUP-906)", async () => {
+    const h = host({ ls: [LS("0.174.0")], viewRc: 1 });
+    await h.go(true);
+    expect(h.into.unread).toBe(true);
+  });
+
   test("with no bun.lock entry there is no registry read for a current package, and bun.lock is read once for all packages", async () => {
     // Fails on: the `!got` skip and the single readLock in outdated() (bun-global.ts): one npm view and one lock read per package.
     const none = host({ ls: [LS("0.174.0")], noLock: true });

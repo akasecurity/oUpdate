@@ -68,6 +68,8 @@ export interface Reviewer {
   lastServedBy?(): string | undefined;
   /** True when the latest answer came from a base that failed the expected-header check (only a FLAG is ever taken from one): it holds, but is no verdict to keep. Same one-value-per-instance caveat as lastServedBy. */
   lastUnverified?(): boolean;
+  /** Told that a review ended with no verdict for a reason the answer itself does not show (no time left, an answer too late to land). */
+  noVerdict?(): void;
 }
 
 /** A static rule scanner (e.g. GuardDog in a sandbox) run on each release; only findings new in the new release count. */

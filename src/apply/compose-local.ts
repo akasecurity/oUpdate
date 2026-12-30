@@ -139,6 +139,8 @@ export interface ComposeStepResult {
   checks: ComposeCheck[];
   /** The failed-check state could not be read or written: a failure of the step (rc 1). */
   stateFailed?: true;
+  /** A read, pull or review got no answer (an outage, not a hold on what an image is). */
+  unread?: true;
 }
 
 class Skip extends Error {}
@@ -198,6 +200,8 @@ export async function composeStep(
   let kept: Record<string, FailedCheck> = {};
   let stateFailed = false;
   let unread = false;
+  // The registry, the daemon or a review gave no answer: such a run does not settle its day (last-run.ts).
+  let outage = false;
   try {
     kept = (await o.failedChecks?.load()) ?? {};
   } catch (e) {
@@ -248,7 +252,7 @@ export async function composeStep(
     if (res.rc !== 0) throw new Skip(`${what} could not be read`);
     return res.out;
   };
-  const done = (): ComposeStepResult => ({ parts: [...failures, ...flags, ...notes], failed, lines, checks, ...(stateFailed ? { stateFailed: true as const } : {}) });
+  const done = (): ComposeStepResult => ({ parts: [...failures, ...flags, ...notes], failed, lines, checks, ...(stateFailed ? { stateFailed: true as const } : {}), ...(outage ? { unread: true as const } : {}) });
   // The image ids a service's containers run, or (err) why they could not be read.
   const imagesOf = async (name: string): Promise<{ imgs: string[]; err?: string }> => {
     try {
@@ -393,12 +397,14 @@ export async function composeStep(
         // A host with docker and compose but no buildx fails here with an unknown-flag error that names no cause.
         if (dig.rc !== 0 && (await x(["docker", "buildx", "version"])).rc !== 0) flags.push(`flag: HELD service ${name}, docker buildx is not installed (it reads the registry's digest)`);
         else flags.push(`flag: HELD service ${name}, the registry's digest for ${ref} could not be read`);
+        outage = true;
         lines.push(`compose: digest of ${ref} rc ${dig.rc}: ${(dig.rc !== 0 ? dig.err : "not a digest").trim().split("\n")[0] ?? ""}`);
         continue;
       }
       const byDigest = `${repo}@${digest}`;
       const pull = await x(["docker", "pull", "--quiet", ...(platform ? ["--platform", platform] : []), byDigest], PULL_TIMEOUT_MS);
       if (pull.rc !== 0) {
+        outage = true;
         flags.push(`flag: HELD service ${name}, pull failed`);
         lines.push(`compose: pull ${name} rc ${pull.rc}: ${pull.err.trim().split("\n")[0] ?? ""}`);
         continue;
@@ -434,6 +440,7 @@ export async function composeStep(
       // hit, and an answer that did not approve, are said first.
       const late = o.reviewBudgetMs !== undefined && performance.now() - asked >= o.reviewBudgetMs;
       if (o.reviewBudgetMs && !hits.length && (capped || (late && (approvedAnswer(answer) || answer === "")))) {
+        outage = true;
         flags.push(`flag: HELD service ${name}, review time budget (${o.reviewBudgetMs} ms) spent, pulled, not started`);
         continue;
       }
@@ -458,6 +465,7 @@ export async function composeStep(
       failed.push(name);
       failures.push(`FAILED: service ${name} failed its check on ${k.image} and was not checked again: ${e.message}`);
     }
+    outage = true;
     flags.push(`flag: compose services not checked, ${e.message}`);
     await save();
     return done();

@@ -378,12 +378,12 @@ describe("npmSection: an added dependency is read", () => {
   const ADDED = JSON.stringify({ dependencies: { fresh: "^1.0.0" } });
   // What `npm install -g --dry-run --json -- tool@1.1.0` prints: the entries npm would add, each with its path.
   const DRY = (...e: [string, string, string?][]) => JSON.stringify({ add: e.map(([name, version, path]) => ({ name, version, path: path ?? `/g/lib/node_modules/tool/node_modules/${name}` })), change: [] });
-  const run = async (newDep: NpmOptions["newDep"], over: Parameters<typeof host>[0] = {}, bundled = "", dry: { out?: string; rc?: number } = {}, age: { days?: number; now?: number; time?: { out?: string; rc?: number } } = {}) => {
+  const run = async (newDep: NpmOptions["newDep"], over: Parameters<typeof host>[0] = {}, bundled = "", dry: { out?: string; rc?: number } = {}, age: { days?: number; now?: number; time?: { out?: string; rc?: number }; into?: NonNullable<NpmOptions["into"]> } = {}) => {
     const h = host({ outdated: [JSON.stringify({ tool: { current: "1.0.0", latest: "1.1.0" } }), "{}"], ...over, deps: over.deps ?? ADDED, oldDeps: over.oldDeps ?? "" });
     const drys: string[] = [];
     const times: string[] = [];
     const exec: Exec = async (argv, ...rest) => (argv[1] === "view" && argv.at(-1) === "time" ? (times.push(argv.join(" ")), { rc: age.time?.rc ?? (age.time ? 0 : 1), out: age.time?.out ?? "", err: "" }) : argv[5] === "bundleDependencies" ? { rc: 0, out: bundled, err: "" } : argv.includes("--dry-run") ? (drys.push(argv.join(" ")), { rc: dry.rc ?? 0, out: dry.out ?? DRY(["fresh", "1.2.0"]), err: "" }) : h.exec(argv, ...rest));
-    const q = opts({ newDep, ...("days" in age ? { newDepDays: age.days } : {}), ...(age.now !== undefined ? { now: () => age.now! } : {}) });
+    const q = opts({ newDep, ...(age.into ? { into: age.into } : {}), ...("days" in age ? { newDepDays: age.days } : {}), ...(age.now !== undefined ? { now: () => age.now! } : {}) });
     const seen: string[] = [];
     const reviewer = scripted([APPROVE]);
     const res = await npmSection(exec, reviewer.r, { ...q.o, newDep: newDep && (async (n, r) => (seen.push(`${n}@${r}`), newDep(n, r))) });
@@ -610,6 +610,16 @@ describe("npmSection: an added dependency is read", () => {
     const zero = await ageRun(BINARY, PUBLISHED + 1000, 0);
     expect(zero.res.status).toBe("upgraded: tool");
     expect(zero.prompts.join("\n")).toContain("let through after 0 days");
+  });
+  test("a publish time that could not be read is an outage; one the registry does not list is an answer", async () => {
+    const unread = async (time: { out?: string; rc?: number }) => {
+      const into = { log: [] as string[], pending: [] as string[], upgraded: [] as string[], failed: [] as string[], held: [] as string[], errored: false, unread: undefined as boolean | undefined };
+      await run(BINARY, YALLIST, "", { out: DRY(["yallist", "4.0.0"]) }, { now: PUBLISHED + 99 * DAY, time, into });
+      return !!into.unread;
+    };
+    expect(await unread({ rc: 1 })).toBe(true);
+    expect(await unread({ out: "nope" })).toBe(true);
+    expect(await unread({ out: YALLIST_TIME.replace('"4.0.0"', '"4.0.1"') })).toBe(false);
   });
   test("a publish time that is missing, unreadable or in the future holds, whatever the days", async () => {
     const future = { out: JSON.stringify([{ "4.0.0": new Date(PUBLISHED + 40 * DAY).toISOString() }]) };

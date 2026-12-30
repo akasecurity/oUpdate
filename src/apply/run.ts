@@ -122,12 +122,16 @@ function watchReviewer(r: Reviewer, outage: { seen: boolean }): Reviewer {
     async review(prompt, o) {
       try {
         const text = await r.review(prompt, o);
-        if (typeof text !== "string" || !text.trim()) outage.seen = true;
+        // An answer from a base that failed the header check is no verdict (review.ts).
+        if (typeof text !== "string" || !text.trim() || r.lastUnverified?.()) outage.seen = true;
         return text;
       } catch (e) {
         outage.seen = true;
         throw e;
       }
+    },
+    noVerdict() {
+      outage.seen = true;
     },
     ...(r.ready ? { ready: () => r.ready!() } : {}),
     ...(r.health ? { health: () => r.health!() } : {}),
@@ -203,7 +207,16 @@ export async function applyHost(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts:
  * not in the summary block, the brew line or last-run.json. Off unless apply.osUpdate.enabled.
  */
 async function osUpdateAfter(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOptions, res: ApplyResult): Promise<ApplyResult> {
-  if (!cfg.osUpdate.enabled || opts.isStopping?.() || execStopping()) return res;
+  if (!cfg.osUpdate.enabled) return res;
+  // A stop after last-run.json was written ends the run without this step: the file takes the run's real end.
+  const late = async (failed: string[]) => {
+    const rc = opts.cliRc?.() ?? (opts.isStopping?.() || execStopping() ? 1 : undefined);
+    if (rc !== undefined || failed.length) await res.amendLastRun?.(rc ?? 1, [...res.failed, ...failed]);
+  };
+  if (opts.isStopping?.() || execStopping()) {
+    await late([]);
+    return res;
+  }
   // A finished run never becomes an abort for this step: a throw is its failure line and rc 1.
   let os: Awaited<ReturnType<typeof osUpdateStep>>;
   try {
@@ -219,12 +232,11 @@ async function osUpdateAfter(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: Ap
   } catch (e) {
     os = { line: `failed: ${shown(e instanceof Error ? e.message : String(e), 200)}`, log: [], failed: ["os:error"], flagged: false };
   }
+  await late(os?.failed ?? []);
   if (!os) return res;
   const lines = ["", "--- os update ---", ...os.log, `  os: ${os.line}`];
   for (const l of lines) opts.onLine?.(l);
   const failed = [...res.failed, ...os.failed];
-  // last-run.json was written before this step (a restart ends the run): a failure here is put into it, so the day is not read as ok.
-  if (os.failed.length) await res.amendLastRun?.(opts.cliRc?.() ?? 1, failed);
   return { ...res, log: [...res.log, ...lines], rc: os.failed.length ? 1 : res.rc, failed };
 }
 

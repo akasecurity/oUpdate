@@ -195,17 +195,18 @@ const REGISTRY_START = Date.parse("2010-01-01T00:00:00Z");
  * one-element array on npm 12, the map itself on older npm), keyed by version beside "created" and "modified". No entry
  * for that version, an unreadable answer or a date that is not a full ISO timestamp is no time (the caller holds).
  */
-export async function publishedAt(exec: Exec, npm: string, name: string, version: string): Promise<{ ok: true; ms: number } | { ok: false; why: string }> {
+export async function publishedAt(exec: Exec, npm: string, name: string, version: string): Promise<{ ok: true; ms: number } | { ok: false; why: string; unread?: true }> {
   const r = await exec([npm, "view", "--json", "--", name, "time"]);
-  if (r.rc !== 0) return { ok: false, why: `npm view time rc ${r.rc}` };
+  // unread: the registry gave no answer to read. Every other "not ok" below is its answer.
+  if (r.rc !== 0) return { ok: false, why: `npm view time rc ${r.rc}`, unread: true };
   let j: unknown;
   try {
     j = JSON.parse(r.out);
   } catch {
-    return { ok: false, why: "npm view time is not JSON" };
+    return { ok: false, why: "npm view time is not JSON", unread: true };
   }
   const map = Array.isArray(j) ? (j.length === 1 ? j[0] : undefined) : j;
-  if (!map || typeof map !== "object" || Array.isArray(map)) return { ok: false, why: "npm view time answered in an unexpected shape" };
+  if (!map || typeof map !== "object" || Array.isArray(map)) return { ok: false, why: "npm view time answered in an unexpected shape", unread: true };
   // "created" and "modified" sit in the same map: only a version entry is a publish time.
   const at = /^\d+\.\d+\.\d+/.test(version) ? (map as Record<string, unknown>)[version] : undefined;
   if (typeof at !== "string") return { ok: false, why: `the registry lists no publish time for ${name}@${version}` };

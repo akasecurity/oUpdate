@@ -78,7 +78,9 @@ const settledOf = (doc: unknown): string | undefined => {
  */
 export async function okToday(fs: ApplyFs, stateDir: string, now: Date): Promise<boolean> {
   try {
-    if ((await fs.readFile(`${stateDir}/${PENDING_FILE}`)) != null) return false;
+    // readState, where there is one, throws on a marker that is there and cannot be read (readFile answers undefined).
+    const marker = `${stateDir}/${PENDING_FILE}`;
+    if ((await (fs.readState ? fs.readState(marker) : fs.readFile(marker))) != null) return false;
   } catch {
     return false;
   }

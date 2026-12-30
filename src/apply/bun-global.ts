@@ -208,7 +208,10 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
             const key = `${n}@${current}`;
             if (!currentChecks.has(key)) currentChecks.set(key, registryIntegrity(n, current));
             const want = await currentChecks.get(key)!;
-            if (want === undefined) regFailed.add(n);
+            if (want === undefined) {
+              regFailed.add(n);
+              run.unread = true;
+            }
             if (want && got !== want) flagged.push(`${n} installed ${current} (bun.lock integrity ${got}, the registry's ${want})`);
           }
         }
