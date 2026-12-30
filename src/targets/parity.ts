@@ -35,7 +35,8 @@ const uniqSorted = (xs: string[]) => [...new Set(xs)].sort();
 export function recordFacts(r: OupRecord | undefined): NightFacts {
   if (!r || !r.checked) return { changed: "unknown", plugins: "unknown", os: "not checked", pregate: [], verdict: "not asked/not asked" };
   return {
-    ...(r.notReviewed?.length ? { notReviewed: true as const } : {}),
+    // A record from before the notReviewed key, or from a plugin leg that does not set it, still says "unavailable".
+    ...(r.notReviewed?.length || r.verdict?.first === "unavailable" || r.verdict?.second === "unavailable" ? { notReviewed: true as const } : {}),
     changed: r.changed ? uniqSorted(r.changed) : "unknown",
     plugins: r.plugins ? uniqSorted(r.plugins) : "unknown",
     os: r.os ?? "not checked",

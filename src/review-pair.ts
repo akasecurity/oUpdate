@@ -15,10 +15,13 @@ export interface PairVerdict {
   second: Opinion;
   approved: boolean;
   lines: string[];
+  /** A FLAG came from an answer that failed the expected headers: it stands, and the night counts as not reviewed. */
+  unverified?: true;
 }
 
 export async function reviewTwice(r: ReviewerPair, prompt: string, accept: (text: string) => boolean): Promise<PairVerdict> {
   const lines: string[] = [];
+  let unverified = false;
   const ask = async (who: string, rev: Reviewer | undefined): Promise<Opinion> => {
     if (!rev) {
       lines.push(`${who}: no reviewer configured`);
@@ -36,7 +39,10 @@ export async function reviewTwice(r: ReviewerPair, prompt: string, accept: (text
       return "unavailable";
     }
     lines.push(`┌─ ${who} (${rev.name})`, ...text.split("\n").map((l) => `│ ${l}`), "└─");
-    if (!accept(text)) return "FLAG";
+    if (!accept(text)) {
+      if (rev.lastUnverified?.()) unverified = true;
+      return "FLAG";
+    }
     // An approval from an answer that failed the expected headers is nobody's: the adapter lets through any text it does
     // not itself read as a bare APPROVE, and a caller's answer form may approve further down.
     if (rev.lastUnverified?.()) {
@@ -47,5 +53,5 @@ export async function reviewTwice(r: ReviewerPair, prompt: string, accept: (text
   };
   const first = await ask("first", r.first);
   const second: Opinion = first === "APPROVE" ? await ask("second", r.second) : "not asked";
-  return { first, second, approved: first === "APPROVE" && second === "APPROVE", lines };
+  return { first, second, approved: first === "APPROVE" && second === "APPROVE", lines, ...(unverified ? { unverified: true as const } : {}) };
 }

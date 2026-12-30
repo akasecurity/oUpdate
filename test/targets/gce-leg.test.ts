@@ -98,6 +98,16 @@ describe("os-packages leg", () => {
     expect(await t.run(leg(true))).toMatchObject({ summary: "vm-a: blocked (review: first unavailable) · held 3", notReviewed: true });
   });
 
+  test("a second reviewer that fails marks the leg not reviewed", async () => {
+    const t = setup({ vms: { [VM_A]: vmScene(VM_A) } }, [VM_A], OLD_SEEN, { first: fakeReviewer("first-model", "APPROVE").reviewer, second: fakeReviewer("second-model", new Error("router: 503")).reviewer });
+    expect(await t.run(leg(true))).toMatchObject({ summary: "vm-a: blocked (review: second unavailable) · held 3", notReviewed: true });
+  });
+
+  test("a model FLAG from an unverified answer stands and marks the leg not reviewed", async () => {
+    const t = setup({ vms: { [VM_A]: vmScene(VM_A) } }, [VM_A], OLD_SEEN, { first: { ...fakeReviewer("first-model", "FLAG").reviewer, lastUnverified: () => true }, second: fakeReviewer("second-model", "APPROVE").reviewer });
+    expect(await t.run(leg(true))).toMatchObject({ summary: "vm-a: blocked (review: first FLAG) · held 3", notReviewed: true });
+  });
+
   test("a model FLAG holds the VM with trouble and sends nothing", async () => {
     const t = setup({ vms: { [VM_A]: vmScene(VM_A) } }, [VM_A], OLD_SEEN, { first: fakeReviewer("first-model", "FLAG\n1. openssl").reviewer, second: fakeReviewer("second-model", "APPROVE").reviewer });
     expect(await t.run(leg(true))).toMatchObject({ summary: "vm-a: blocked (review: first FLAG) · held 3", trouble: true });

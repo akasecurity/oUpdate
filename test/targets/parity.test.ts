@@ -48,6 +48,13 @@ describe("compareNight", () => {
     expect(addNight([], c)).toMatchObject({ streak: 0, adjudication: "" });
   });
 
+  test("a night with a recorded unavailable does not count, with or without the notReviewed key", () => {
+    for (const verdict of [{ first: "unavailable", second: "not asked" }, { first: "APPROVE", second: "unavailable" }] as const) {
+      const c = compareNight("2026-10-25", recordFacts(rec({ verdict })), parseScriptLog(fixture("night.log")));
+      expect(c).toMatchObject({ match: false, verdictOupdate: "not reviewed" });
+    }
+  });
+
   test("a differing plugin list, an unchecked night or a missing record does not match", () => {
     const script = parseScriptLog(fixture("night.log"));
     expect(compareNight("2026-10-25", recordFacts(rec({ plugins: [] })), script).fields.plugins).toBe(false);
