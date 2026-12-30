@@ -378,12 +378,12 @@ describe("npmSection: an added dependency is read", () => {
   const ADDED = JSON.stringify({ dependencies: { fresh: "^1.0.0" } });
   // What `npm install -g --dry-run --json -- tool@1.1.0` prints: the entries npm would add, each with its path.
   const DRY = (...e: [string, string, string?][]) => JSON.stringify({ add: e.map(([name, version, path]) => ({ name, version, path: path ?? `/g/lib/node_modules/tool/node_modules/${name}` })), change: [] });
-  const run = async (newDep: NpmOptions["newDep"], over: Parameters<typeof host>[0] = {}, bundled = "", dry: { out?: string; rc?: number } = {}, age: { days?: number; now?: number; time?: { out?: string; rc?: number } } = {}) => {
+  const run = async (newDep: NpmOptions["newDep"], over: Parameters<typeof host>[0] = {}, bundled = "", dry: { out?: string; rc?: number; err?: string } = {}, age: { days?: number; now?: number; time?: { out?: string; rc?: number }; into?: NonNullable<NpmOptions["into"]> } = {}) => {
     const h = host({ outdated: [JSON.stringify({ tool: { current: "1.0.0", latest: "1.1.0" } }), "{}"], ...over, deps: over.deps ?? ADDED, oldDeps: over.oldDeps ?? "" });
     const drys: string[] = [];
     const times: string[] = [];
-    const exec: Exec = async (argv, ...rest) => (argv[1] === "view" && argv.at(-1) === "time" ? (times.push(argv.join(" ")), { rc: age.time?.rc ?? (age.time ? 0 : 1), out: age.time?.out ?? "", err: "" }) : argv[5] === "bundleDependencies" ? { rc: 0, out: bundled, err: "" } : argv.includes("--dry-run") ? (drys.push(argv.join(" ")), { rc: dry.rc ?? 0, out: dry.out ?? DRY(["fresh", "1.2.0"]), err: "" }) : h.exec(argv, ...rest));
-    const q = opts({ newDep, ...("days" in age ? { newDepDays: age.days } : {}), ...(age.now !== undefined ? { now: () => age.now! } : {}) });
+    const exec: Exec = async (argv, ...rest) => (argv[1] === "view" && argv.at(-1) === "time" ? (times.push(argv.join(" ")), { rc: age.time?.rc ?? (age.time ? 0 : 1), out: age.time?.out ?? "", err: "" }) : argv[5] === "bundleDependencies" ? { rc: 0, out: bundled, err: "" } : argv.includes("--dry-run") ? (drys.push(argv.join(" ")), { rc: dry.rc ?? 0, out: dry.out ?? DRY(["fresh", "1.2.0"]), err: dry.err ?? "" }) : h.exec(argv, ...rest));
+    const q = opts({ newDep, ...(age.into ? { into: age.into } : {}), ...("days" in age ? { newDepDays: age.days } : {}), ...(age.now !== undefined ? { now: () => age.now! } : {}) });
     const seen: string[] = [];
     const reviewer = scripted([APPROVE]);
     const res = await npmSection(exec, reviewer.r, { ...q.o, newDep: newDep && (async (n, r) => (seen.push(`${n}@${r}`), newDep(n, r))) });
@@ -518,6 +518,40 @@ describe("npmSection: an added dependency is read", () => {
       expect(r.calls.some((c) => c.startsWith("npm install") && !c.includes("--dry-run"))).toBe(false);
     }
   });
+  test("only a missing answer marks the run unread: a dry-run that names no such dependency is an answer (OUP-906)", async () => {
+    const unreadAfter = async (newDep: NpmOptions["newDep"], dry: { out?: string; rc?: number }, over: Parameters<typeof host>[0] = {}) => {
+      const into: NonNullable<NpmOptions["into"]> = { log: [], pending: [], upgraded: [], failed: [], held: [], errored: false };
+      const r = await run(newDep, over, "", dry, { into });
+      expect(r.res.status).toMatch(/FLAGGED.*could not read/);
+      return into.unread;
+    };
+    expect(await unreadAfter(readOk, { out: DRY(["other", "1.0.0"]) })).toBeUndefined();
+    expect(await unreadAfter(async () => ({ kind: "unread", why: "fresh@1.2.0: download 404" }), {})).toBeUndefined();
+    expect(await unreadAfter(async () => ({ kind: "unread", why: "fresh@1.2.0: download 503", outage: true }), {})).toBe(true);
+    expect(await unreadAfter(readOk, { rc: 1 })).toBe(true);
+    expect(await unreadAfter(readOk, { out: "nope" })).toBe(true);
+    expect(await unreadAfter(readOk, {}, { depsRc: 1 })).toBe(true);
+    expect(await unreadAfter(readOk, {}, { deps: "not json" })).toBe(true);
+  });
+  test("npm exits 1 for an answer too: E404 and ETARGET do not mark the run unread, a network failure does (OUP-906)", async () => {
+    const viewFails = async (err: string) => {
+      const h = host({ outdated: [JSON.stringify({ tool: { current: "1.0.0", latest: "1.1.0" } }), "{}"] });
+      const into: NonNullable<NpmOptions["into"]> = { log: [], pending: [], upgraded: [], failed: [], held: [], errored: false };
+      const exec: Exec = async (argv, ...rest) => (argv[1] === "view" && argv[2] === "tool@1.0.0" && argv[3] === "scripts" ? { rc: 1, out: "", err } : h.exec(argv, ...rest));
+      const res = await npmSection(exec, scripted([APPROVE]).r, opts({ into }).o);
+      expect(res.status).toMatch(/FLAGGED.*could not read/);
+      return into.unread;
+    };
+    expect(await viewFails("npm error code E404\nnpm error 404 No match found for version 1.0.0")).toBeUndefined();
+    expect(await viewFails("npm error code ETIMEDOUT\nnpm error network request failed")).toBe(true);
+    const into: NonNullable<NpmOptions["into"]> = { log: [], pending: [], upgraded: [], failed: [], held: [], errored: false };
+    await run(readOk, {}, "", { rc: 1, out: JSON.stringify({ error: { code: "ETARGET", summary: "No matching version found for fresh@^1.0.0." } }) }, { into });
+    expect(into.unread).toBeUndefined();
+    // As npm 12.2.3 printed it: a peer warning under the ERESOLVE heading, then the registry failing further down the tree.
+    const warned: NonNullable<NpmOptions["into"]> = { log: [], pending: [], upgraded: [], failed: [], held: [], errored: false };
+    await run(readOk, {}, "", { rc: 1, out: "", err: "npm warn ERESOLVE overriding peer dependency\nnpm error code E503\nnpm error 503 Service Unavailable - GET http://registry.test/down" }, { into: warned });
+    expect(warned.unread).toBe(true);
+  });
   test("a change entry under the parent counts as the answer", async () => {
     const r = await run(async () => ({ kind: "scannable", version: "1.2.0", files: 1, paths: ["package.json"], parts: [] }), { landedDeps: { fresh: "1.2.0" } }, "", { out: JSON.stringify({ add: [], change: [{ from: { name: "fresh", version: "1.0.0", path: "/g/lib/node_modules/tool/node_modules/fresh" }, to: { name: "fresh", version: "1.2.0", path: "/g/lib/node_modules/tool/node_modules/fresh" } }] }) });
     expect(r.seen).toEqual(["fresh@1.2.0"]);
@@ -610,6 +644,16 @@ describe("npmSection: an added dependency is read", () => {
     const zero = await ageRun(BINARY, PUBLISHED + 1000, 0);
     expect(zero.res.status).toBe("upgraded: tool");
     expect(zero.prompts.join("\n")).toContain("let through after 0 days");
+  });
+  test("a publish time that could not be read is an outage; one the registry does not list is an answer", async () => {
+    const unread = async (time: { out?: string; rc?: number }) => {
+      const into = { log: [] as string[], pending: [] as string[], upgraded: [] as string[], failed: [] as string[], held: [] as string[], errored: false, unread: undefined as boolean | undefined };
+      await run(BINARY, YALLIST, "", { out: DRY(["yallist", "4.0.0"]) }, { now: PUBLISHED + 99 * DAY, time, into });
+      return !!into.unread;
+    };
+    expect(await unread({ rc: 1 })).toBe(true);
+    expect(await unread({ out: "nope" })).toBe(true);
+    expect(await unread({ out: YALLIST_TIME.replace('"4.0.0"', '"4.0.1"') })).toBe(false);
   });
   test("a publish time that is missing, unreadable or in the future holds, whatever the days", async () => {
     const future = { out: JSON.stringify([{ "4.0.0": new Date(PUBLISHED + 40 * DAY).toISOString() }]) };
@@ -832,6 +876,14 @@ describe("npmSection: what a one-package hold must not let through (OUP-907)", (
     expect(run.held).toEqual(["tool"]);
     expect(installs(h.calls)).toEqual(["npm install -g hooked@1.7.1", "npm install -g @scope/b@3.0.0"]);
     expect(s.status).toContain("FLAGGED — held tool: dependency floor dropped or alias retargeted: tool@1.1.0");
+  });
+  test("a package that depends on a held one through an alias is held with it", async () => {
+    const d = deps({ ali: "npm:hooked@^1.0.0" });
+    const h = three({ depsFor: { "tool@1.0.0": d, "tool@1.1.0": d } });
+    const run = record();
+    await npmSection(h.exec, scripted([APPROVE]).r, { ...opts().o, into: run });
+    expect(run.held).toContain("tool");
+    expect(installs(h.calls)).toEqual(["npm install -g @scope/b@3.0.0"]);
   });
   test("a package that depends on a held one is held with it", async () => {
     const d = deps({ hooked: "^1.0.0" });

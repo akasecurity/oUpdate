@@ -106,6 +106,38 @@ async function read(bytes: Uint8Array, over: Parameters<typeof world>[1] = {}, e
   }
 }
 
+describe("readNewDependency: an outage is marked, an answer is not (OUP-906)", () => {
+  const bytes = new Uint8Array([1, 2, 3]);
+  const outage = async (over: Parameters<typeof world>[1]) => {
+    const { r } = await read(bytes, over);
+    return [r.kind, r.kind === "unread" ? r.outage : undefined];
+  };
+  test("no answer: a failed or unparseable view, a 5xx or 429 download", async () => {
+    for (const over of [{ viewRc: 1 }, { view: "not json" }, { view: "3" }, { status: 503 }, { status: 429 }]) expect([over, await outage(over)]).toEqual([over, ["unread", true]]);
+  });
+  test("npm's own no (E404, ETARGET) is an answer, though it exits 1", async () => {
+    for (const code of ["E404", "ETARGET", "EBADPLATFORM", "EUNSUPPORTEDPROTOCOL"]) {
+      const view = JSON.stringify({ error: { code } });
+      expect([code, await outage({ viewRc: 1, view })]).toEqual([code, ["unread", undefined]]);
+      const no: Exec = async () => ({ rc: 1, out: view, err: `npm error code ${code}` });
+      const t = await publishedAt(no, "npm", "dep", "1.2.0");
+      expect(!t.ok && t.unread).toBeFalsy();
+    }
+  });
+  test("a download that throws", async () => {
+    const w = world(bytes);
+    const down = (async () => Promise.reject(new Error("connection reset"))) as unknown as typeof fetch;
+    const r = await readNewDependency(w.exec, "dep", "1.2.0", { npm: "npm", registry: REG, fetch: down });
+    expect(r.kind === "unread" && r.outage).toBe(true);
+  });
+  test("an answer: no integrity, no tarball, a foreign tarball, 404, a mismatch, tarball content", async () => {
+    const view = (o: Record<string, string>) => ({ view: JSON.stringify({ version: "1.2.0", "dist.tarball": `${REG}/d.tgz`, "dist.integrity": sri(bytes), ...o }) });
+    for (const over of [view({ "dist.integrity": "" }), view({ "dist.tarball": "" }), view({ "dist.tarball": "https://elsewhere.test/d.tgz" }), view({ version: "1.9.9" }), { status: 404 }, { integrity: sri(new Uint8Array([9])) }, {}]) {
+      expect([over, await outage(over)]).toEqual([over, ["unread", undefined]]);
+    }
+  });
+});
+
 describe("readNewDependency: sorted", () => {
   test("text files only: scannable", async () => {
     const { r, w, left } = await read(tgz([["package/package.json", manifest()], ["package/index.js", "module.exports = 1"]]));

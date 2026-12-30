@@ -11,6 +11,8 @@ export interface LaunchdArgs {
   user: string;
   hour: number;
   minute: number;
+  /** A second daily start. */
+  again?: { hour: number; minute: number };
   /** The run's HOME: where the default config ($HOME/.config/oupdate/config.json) is read. */
   home: string;
   bun: string;
@@ -73,8 +75,8 @@ export const appRoot = (dir: string = import.meta.dir) => stableKegPath(resolve(
 
 /** The system dirs, last on the job's PATH. */
 const SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
-const VALUE_FLAGS = new Set(["--label", "--user", "--at", "--config", "--bun", "--app", "--home", "--stdout", "--path"]);
-const USAGE = "usage: oupdate host --launchd-plist --label LABEL --user USER --at HH:MM [--config FILE] [--bun PATH] [--app DIR] [--home DIR] [--stdout FILE] [--path DIR]...";
+const VALUE_FLAGS = new Set(["--label", "--user", "--at", "--again", "--config", "--bun", "--app", "--home", "--stdout", "--path"]);
+const USAGE = "usage: oupdate host --launchd-plist --label LABEL --user USER --at HH:MM [--again HH:MM] [--config FILE] [--bun PATH] [--app DIR] [--home DIR] [--stdout FILE] [--path DIR]...";
 
 /** What the plist takes from the config: the stdout default beside its logFile, and the dirs of its absolute brew and npm. */
 function fromConfig(config: string, read: (path: string) => string): { stdout?: string; dirs: string[] } {
@@ -154,6 +156,10 @@ export function parseLaunchdArgs(argv: string[], deps: LaunchdDeps = {}): Launch
   const hour = at ? Number(at[1]) : NaN;
   const minute = at ? Number(at[2]) : NaN;
   if (!(hour <= 23 && minute <= 59)) throw new Error(`--at takes HH:MM from 00:00 to 23:59, got ${f.get("--at")}`);
+  const at2 = f.has("--again") ? /^(\d\d):(\d\d)$/.exec(f.get("--again")!) : undefined;
+  const again = at2 ? { hour: Number(at2[1]), minute: Number(at2[2]) } : undefined;
+  if (at2 === null || (again && !(again.hour <= 23 && again.minute <= 59))) throw new Error(`--again takes HH:MM from 00:00 to 23:59, got ${f.get("--again")}`);
+  if (again && again.hour === hour && again.minute === minute) throw new Error("--again must differ from --at");
   const config = f.has("--config") ? abs("--config", f.get("--config")!) : undefined;
   const invoker = deps.invoker ?? userInfo();
   let bun = f.get("--bun");
@@ -196,7 +202,7 @@ export function parseLaunchdArgs(argv: string[], deps: LaunchdDeps = {}): Launch
   if (!stdout) throw new Error("--launchd-plist needs --stdout FILE (the default sits beside the config's apply.logFile, and none was given)");
   abs("--stdout", stdout);
   if (basename(stdout).startsWith("2")) throw new Error(`--stdout ${stdout}: a name that starts with 2 looks like a run log to a log reader, which takes the newest 2*.log`);
-  return { label, user, hour, minute, home, bun, app, stdout, path, ...(config ? { config } : {}) };
+  return { label, user, hour, minute, ...(again ? { again } : {}), home, bun, app, stdout, path, ...(config ? { config } : {}) };
 }
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
@@ -206,11 +212,13 @@ const str = (s: string) => `<string>${esc(s)}</string>`;
 export const SH = "/bin/sh";
 export const EXEC_SH = 'exec "$0" "$@"';
 
+const calendar = (t: { hour: number; minute: number }, pad: string) => [`${pad}<dict>`, `${pad}  <key>Hour</key>`, `${pad}  <integer>${t.hour}</integer>`, `${pad}  <key>Minute</key>`, `${pad}  <integer>${t.minute}</integer>`, `${pad}</dict>`];
+
 /** The LaunchDaemon plist (with a marker comment after the XML declaration when o.marker is given). No KeepAlive and no AbandonProcessGroup: the idle waiter detaches itself. */
 export function launchdPlist(a: LaunchdArgs, o: { marker?: string } = {}): string {
   // launchd ties a job to the program it starts and refuses the next start once after that program changes (a bun upgrade). The job starts /bin/sh, which hands over to bun at once
   // by exec (same pid, signals reach bun), so the program launchd remembers is one an upgrade does not change. Every path is its own argument: none is put into the shell text.
-  const argv = [SH, "-c", EXEC_SH, a.bun, join(a.app, "src", "cli.ts"), "host", "--apply", ...(a.config ? ["--config", a.config] : [])];
+  const argv = [SH, "-c", EXEC_SH, a.bun, join(a.app, "src", "cli.ts"), "host", "--apply", ...(a.again ? ["--skip-if-ok-today"] : []), ...(a.config ? ["--config", a.config] : [])];
   const path = [...new Set([dirname(a.bun), ...a.path, ...SYSTEM_PATH])].join(":");
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
@@ -239,12 +247,7 @@ export function launchdPlist(a: LaunchdArgs, o: { marker?: string } = {}): strin
     "  <key>RunAtLoad</key>",
     "  <false/>",
     "  <key>StartCalendarInterval</key>",
-    "  <dict>",
-    "    <key>Hour</key>",
-    `    <integer>${a.hour}</integer>`,
-    "    <key>Minute</key>",
-    `    <integer>${a.minute}</integer>`,
-    "  </dict>",
+    ...(a.again ? ["  <array>", ...[{ hour: a.hour, minute: a.minute }, a.again].flatMap((t) => calendar(t, "    ")), "  </array>"] : calendar(a, "  ")),
     "  <key>StandardOutPath</key>",
     `  ${str(a.stdout)}`,
     "  <key>StandardErrorPath</key>",

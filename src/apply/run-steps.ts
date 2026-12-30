@@ -813,11 +813,12 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   // Brew names are bare (a tap prefix stripped); an npm name stays whole (@a/tool and @b/tool are two packages).
   const heldNames = [...[...b.pinned.map((p) => p.replace(/\([\s\S]*$/, "")), ...[...b.plan.typeAHeld].map((k) => k.slice(k.indexOf(":") + 1)), ...b.selfBun, ...b.rcHeldNames, ...b.casksRunning, ...b.casksIdleWait, ...b.casksBack, ...b.casksMarked, ...b.casksUnfinished, ...b.unreadable].map(last), ...b.appHeld, ...npmRun.held, ...(bunRun?.held ?? [])];
   const failed = uniq([...b.failed.map((t, i) => b.timeoutAt.brew.get(i) ?? t), ...npmTokens, ...(ccFailed ? ["claude-code"] : []), ...composeFailed.map((n) => (n === STATE_TOKEN ? n : `compose:${n}`)), ...(plugins?.failed ?? []), ...(pi?.failed ?? [])]);
-  await writeLastRun({
+  const amendLastRun = await writeLastRun({
     fs: rt.fs, stateDir: rt.cfg.stateDir, dryRun, log,
     run: {
       host, pid: process.pid, started: isoZone(rt.now), ended: isoZone(new Date()), rc: opts.cliRc?.() ?? rc, stopped: stoppedRun,
       failed,
+      outage: rt.outage.seen || !!npmRun.unread || !!bunRun?.unread || !!compose?.unread,
       upgraded: [...b.upgraded, ...b.casksUp, ...b.appUpgraded, ...npmRun.upgraded, ...(bunRun?.upgraded ?? []), ...(plugins?.updated ?? []).map((u) => u.name), ...(pi?.updated ?? []).map((u) => u.name)],
       held: uniq([...heldNames, ...(plugins?.held ?? []), ...(pi?.held ?? [])]),
       linkage: b.linkageNote, log: rt.cfg.logFile ?? "",
@@ -829,5 +830,5 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   if (cfg.newVersionsCommand && !dryRun && !opts.isStopping?.()) {
     await reportNewVersions({ fs: rt.fs, stateDir: cfg.stateDir, exec: rt.exec, argv: cfg.newVersionsCommand, seen: rt.fresh.seen, claudeVersion: rt.claudeVersion, log });
   }
-  return { log, summary, rc, failed, plan: { holds: Object.fromEntries(rt.b.plan.holds), typeAHeld: [...rt.b.plan.typeAHeld], typeAUp: [...rt.b.plan.typeAUp], typeAIf: Object.fromEntries(rt.b.plan.typeAIf) }, ...(rt.b.dryUpdateFailed ? { dryUpdateFailed: rt.b.dryUpdateFailed } : {}), ...(rt.b.dryUpdateSkipped ? { dryUpdateSkipped: true } : {}) };
+  return { log, summary, rc, failed, ...(amendLastRun ? { amendLastRun } : {}), plan: { holds: Object.fromEntries(rt.b.plan.holds), typeAHeld: [...rt.b.plan.typeAHeld], typeAUp: [...rt.b.plan.typeAUp], typeAIf: Object.fromEntries(rt.b.plan.typeAIf) }, ...(rt.b.dryUpdateFailed ? { dryUpdateFailed: rt.b.dryUpdateFailed } : {}), ...(rt.b.dryUpdateSkipped ? { dryUpdateSkipped: true } : {}) };
 }

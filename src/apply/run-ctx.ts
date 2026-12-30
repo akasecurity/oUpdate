@@ -48,6 +48,8 @@ export interface ApplyOptions {
   reloadOsUpdate?: () => Promise<ApplyConfig["osUpdate"]>;
   /** This machine's short host name, for the OS-update step's host check; default os.hostname(). A test seam. */
   localHost?: string;
+  /** Default: process.platform (the OS-update step runs on darwin only). */
+  platform?: string;
   /** What the CLI will exit with when it is not the apply result: the signal's code after a stop, 1 once the log file could not be written. */
   cliRc?: () => number | undefined;
   /** Every line of the run, the summary block included, as it is produced. */
@@ -74,6 +76,8 @@ export interface ApplyOptions {
 }
 
 export interface ApplyResult {
+  /** Set once last-run.json is written: rewrites it for a failure after that (the OS-update step). */
+  amendLastRun?: import("./last-run.ts").AmendLastRun;
   /** The run body, as the previous updater logged it, and the end-of-run notice after the summary. */
   log: string[];
   /** The summary block. */
@@ -405,6 +409,8 @@ export interface RunCtx {
   now: Date;
   host: string;
   r: Reviewer;
+  /** Set once a review got no answer (run.ts). */
+  outage: { seen: boolean };
   /** The reviewer health check's loud text (reviewer-health.ts), set at the start of the run; undefined when it answered. */
   reviewerLine?: string;
   /** The Cellar path read once before the first brew upgrade of the run (keg-modes.ts); the promise, "" when unreadable. */

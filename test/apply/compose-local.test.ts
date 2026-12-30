@@ -53,7 +53,7 @@ const IMAGES: Record<string, Img> = {
  * readMin: a `ps -q` or image read given less than this many ms times out, as docker would with so little time.
  * digestRc: the registry's digest read fails with this rc. inspectRc: the read of the pulled image's id fails with this rc. stopAfterPull: once the pull ran, a command given no `force` is not started (rc 143), as realExec does while stopping. forced: each call's `force`.
  */
-function fake(o: { noBuildx?: boolean; digestRc?: number; inspectRc?: number; stopAfterPull?: boolean; readMs?: number; emptyInspect?: boolean; upErr?: string; readMin?: number; compose?: number; running?: Record<string, string[]>; pulled?: string; pull?: number; up?: number; upTimeout?: boolean; stopping?: boolean; upRuns?: string; timeout?: string; images?: Record<string, Img>; checks?: (line: string, runs: string | undefined, cid: string) => { rc: number; out: string; timedOut?: boolean }; tag?: number; rollbackUp?: number; rollbackRuns?: string; probeMs?: number; probeSwaps?: string; exited?: number; removed?: number; afterUp?: "fail" | "timeout"; stale?: number; upRecreates?: boolean; config?: Record<string, unknown>; rollbackUpStarts?: boolean; afterRollbackUp?: boolean; oneoffs?: number; probeExits?: number } = {}) {
+function fake(o: { digestErr?: string; digestTimedOut?: boolean; pullErr?: string; psErr?: string; noBuildx?: boolean; digestRc?: number; inspectRc?: number; stopAfterPull?: boolean; readMs?: number; emptyInspect?: boolean; upErr?: string; readMin?: number; compose?: number; running?: Record<string, string[]>; pulled?: string; pull?: number; up?: number; upTimeout?: boolean; stopping?: boolean; upRuns?: string; timeout?: string; images?: Record<string, Img>; checks?: (line: string, runs: string | undefined, cid: string) => { rc: number; out: string; timedOut?: boolean }; tag?: number; rollbackUp?: number; rollbackRuns?: string; probeMs?: number; probeSwaps?: string; exited?: number; removed?: number; afterUp?: "fail" | "timeout"; stale?: number; upRecreates?: boolean; config?: Record<string, unknown>; rollbackUpStarts?: boolean; afterRollbackUp?: boolean; oneoffs?: number; probeExits?: number } = {}) {
   const time = { t: 0 };
   const exited = new Set<string>();
   const calls: string[] = [];
@@ -90,6 +90,7 @@ function fake(o: { noBuildx?: boolean; digestRc?: number; inspectRc?: number; st
     if (o.timeout && line.startsWith(o.timeout)) return { rc: 124, out: "", err: "", timedOut: true };
     if (line === "docker compose version") return { rc: o.compose ?? 0, out: "", err: "" };
     if (line === "docker compose config --format json") return ok(JSON.stringify({ services: o.config ?? { web: { image: A }, db: { image: B }, tool: { build: { context: "." } } } }));
+    if (o.psErr && /^docker compose ps -q /.test(line)) return { rc: 1, out: "", err: o.psErr };
     if (between && o.afterUp && /^docker compose ps -q /.test(line)) return o.afterUp === "fail" ? { rc: 1, out: "", err: "daemon error" } : { rc: 124, out: "", err: "", timedOut: true };
     if (afterRb && o.afterRollbackUp && /^docker compose ps -q /.test(line)) return { rc: 1, out: "", err: "daemon error" };
     let m = /^docker compose ps (-a )?-q (\S+)$/.exec(line);
@@ -104,8 +105,9 @@ function fake(o: { noBuildx?: boolean; digestRc?: number; inspectRc?: number; st
     if ((m = /^docker compose pull --quiet (\S+)$/.exec(line))) { refTo = o.pulled ?? NEW; return { rc: o.pull ?? 0, out: "", err: o.pull ? "pull access denied" : "" }; }
     if (line === "docker buildx version") return o.noBuildx ? { rc: 1, out: "", err: "docker: unknown command: docker buildx" } : ok("github.com/docker/buildx v0.39.1\n");
     if (o.noBuildx && line.startsWith("docker buildx imagetools inspect ")) return { rc: 125, out: "", err: "unknown flag: --format" };
-    if (line.startsWith("docker buildx imagetools inspect ")) return o.digestRc ? { rc: o.digestRc, out: "", err: "unauthorized" } : ok(`${DIGEST}\n`);
-    if (/^docker pull --quiet (--platform \S+ )?\S+@sha256:[0-9a-f]{64}$/.test(line)) return { rc: o.pull ?? 0, out: "", err: o.pull ? "pull access denied" : "" };
+    if (o.digestTimedOut && line.startsWith("docker buildx imagetools inspect ")) return { rc: 124, out: "", err: "", timedOut: true };
+    if (line.startsWith("docker buildx imagetools inspect ")) return o.digestRc ? { rc: o.digestRc, out: "", err: o.digestErr ?? "unauthorized" } : ok(`${DIGEST}\n`);
+    if (/^docker pull --quiet (--platform \S+ )?\S+@sha256:[0-9a-f]{64}$/.test(line)) return { rc: o.pull ?? 0, out: "", err: o.pull ? (o.pullErr ?? "pull access denied") : "" };
     if (/^docker image inspect --format \{\{\.Id\}\} \S+@sha256:/.test(line)) return ok(`${o.pulled ?? NEW}\n`);
     if (o.inspectRc && /^docker image inspect --format \{\{\.Id\}\} /.test(line)) return { rc: o.inspectRc, out: "", err: "no such image" };
     if (line === `docker image inspect --format {{.Id}} ${A}`) return ok(`${o.pulled ?? NEW}\n`);
@@ -928,5 +930,29 @@ describe("composeStep", () => {
     const f = fake({ timeout: "docker compose ps" });
     expect((await step(f, { web: { policy: "auto" } })).res?.parts).toEqual(["flag: compose services not checked, docker compose ps timed out"]);
     expect(changes(f.calls)).toEqual([]);
+  });
+});
+
+describe("what an outage looks like to --skip-if-ok-today (OUP-906)", () => {
+  const web: Record<string, ServiceConfig> = { web: { policy: "auto" } };
+  test("a digest or a pull that got no answer is unread; a reviewed hold is not", async () => {
+    for (const err of ["Head https://registry.test/v2/: dial tcp: i/o timeout", "dial tcp: lookup registry.test: no such host", "read: connection reset by peer", "net/http: TLS handshake timeout", "unexpected EOF", "429 Too Many Requests", "unexpected status: 503 Service Unavailable"]) {
+      expect([err, (await step(fake({ digestRc: 1, digestErr: err }), web)).res?.unread]).toEqual([err, true]);
+      expect([err, (await step(fake({ pull: 1, pullErr: err }), web)).res?.unread]).toEqual([err, true]);
+    }
+    expect((await step(fake({ digestTimedOut: true }), web)).res?.unread).toBe(true);
+    expect((await step(fake(), web)).res?.unread).toBeUndefined();
+  });
+  test("a registry that answered no, or a host that cannot ask, is not unread", async () => {
+    for (const o of [{ digestRc: 1 }, { digestRc: 1, digestErr: "docker.io/team/app:503: not found" }, { digestRc: 1, digestErr: "registry.test/team/tls-proxy:1.0: not found" }, { pull: 1 }, { noBuildx: true }, { compose: 1 }, { psErr: "daemon error" }]) {
+      expect([o, (await step(fake(o), web)).res?.unread]).toEqual([o, undefined]);
+    }
+  });
+  test("a daemon that could not be reached while the step was reading is unread", async () => {
+    // Both texts as docker CLI 29 prints them for a daemon that is down: no socket, and a socket nobody listens on.
+    for (const err of ["failed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon is running: dial unix /var/run/docker.sock: connect: no such file or directory", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"]) {
+      expect([err, (await step(fake({ psErr: err }), web)).res?.unread]).toEqual([err, true]);
+    }
+    expect((await step(fake({ timeout: "docker compose ps" }), web)).res?.unread).toBe(true);
   });
 });

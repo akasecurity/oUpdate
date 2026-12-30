@@ -27,7 +27,8 @@ const SCRIPT_HOOKS = ["preinstall", "install", "postinstall"];
 export type NewDep =
   | { kind: "scannable"; version: string; files: number; paths: string[]; parts: string[] }
   | { kind: "unscannable"; version: string; why: string }
-  | { kind: "unread"; why: string };
+  /** outage: no answer came (a failed read or download), as against an answer that will not change until a new release. */
+  | { kind: "unread"; why: string; outage?: true };
 
 export interface NewDepOptions {
   npm: string;
@@ -77,6 +78,23 @@ async function readCapped(r: Response, cap: number): Promise<Uint8Array> {
   return out;
 }
 
+/** npm exits 1 for an answer that says no (no such version, not allowed, nothing that fits) as well as for no answer; its own error code tells them apart. */
+const NPM_NO = /^E(401|403|404|TARGET|RESOLVE|BADPLATFORM|UNSUPPORTEDPROTOCOL)$/;
+
+/** Only npm's error code counts, from its "code" line or the --json answer: a warning can carry the same word ("npm warn ERESOLVE overriding peer dependency"). */
+export const npmSaidNo = (r: { out: string; err: string; timedOut?: boolean }): boolean => {
+  if (r.timedOut) return false;
+  let code: unknown = /^npm (?:error|ERR!) code (\S+)/m.exec(r.err)?.[1];
+  if (code === undefined) {
+    try {
+      code = (JSON.parse(r.out) as { error?: { code?: unknown } } | null)?.error?.code;
+    } catch {
+      return false;
+    }
+  }
+  return typeof code === "string" && NPM_NO.test(code);
+};
+
 /** An object `npm view` printed for fields asked together, or why not. */
 function viewObject(text: string): Record<string, unknown> | string {
   let j: unknown;
@@ -98,12 +116,12 @@ const archiveProblems = (files: FileMap): string[] => tarNoteEntries(files).map(
  */
 export async function readNewDependency(exec: Exec, name: string, version: string, o: NewDepOptions): Promise<NewDep> {
   const spec = `${name}@${version}`;
-  const unread = (why: string): NewDep => ({ kind: "unread", why: `${spec}: ${why}` });
+  const unread = (why: string, outage?: true): NewDep => ({ kind: "unread", why: `${spec}: ${why}`, ...(outage ? { outage } : {}) });
   const picked = version;
   const v = await exec([o.npm, "view", "--json", "--", spec, "version", "dist.tarball", "dist.integrity"]);
-  if (v.rc !== 0) return unread(`npm view ${picked} rc ${v.rc}`);
+  if (v.rc !== 0) return unread(`npm view ${picked} rc ${v.rc}`, npmSaidNo(v) ? undefined : true);
   const one = viewObject(v.out);
-  if (typeof one === "string") return unread(one);
+  if (typeof one === "string") return unread(one, true);
   const view = { version: one.version, tarball: one["dist.tarball"], integrity: one["dist.integrity"] };
   if (view.version !== picked) return unread(`npm view answered ${String(view.version)} for ${picked}`);
   if (typeof view.tarball !== "string" || !view.tarball) return unread("npm view named no tarball");
@@ -116,14 +134,16 @@ export async function readNewDependency(exec: Exec, name: string, version: strin
   }
   // Its own directory, and only that is deleted.
   const dir = mkdtempSync(join(o.tmp ?? tmpdir(), "oupdate-newdep-"));
+  let fetching = true;
   try {
     const f = o.fetch ?? fetch;
     const r = await fetchIdle(f, view.tarball, {}, downloadIdleMs(), downloadTotalMs());
     if (!r.ok) {
       await r.body?.cancel().catch(() => {});
-      return unread(`download ${r.status}`);
+      return unread(`download ${r.status}`, r.status >= 500 || r.status === 429 ? true : undefined);
     }
     const bytes = await readCapped(r, o.maxDownloadBytes ?? NEW_DEP_MAX_DOWNLOAD_BYTES);
+    fetching = false;
     for (const h of sriHashes(view.integrity)) {
       const got = `${h.alg}-${createHash(h.alg).update(bytes).digest("base64")}`;
       if (got !== h.sri) return unread(`integrity mismatch: the bytes are ${got}, the registry lists ${h.sri}`);
@@ -170,7 +190,7 @@ export async function readNewDependency(exec: Exec, name: string, version: strin
     const why = e instanceof Error ? e.message : String(e);
     // Too big to read is a package this lane cannot scan, not one that could not be fetched: a person decides, or it waits out its age.
     if (e instanceof ArtifactCapError) return { kind: "unscannable", version: view.version, why: `${spec} is too large to read (${why.replace(/: \S*$/, "").slice(0, 160)})` };
-    return unread(why);
+    return unread(why, fetching ? true : undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -195,17 +215,18 @@ const REGISTRY_START = Date.parse("2010-01-01T00:00:00Z");
  * one-element array on npm 12, the map itself on older npm), keyed by version beside "created" and "modified". No entry
  * for that version, an unreadable answer or a date that is not a full ISO timestamp is no time (the caller holds).
  */
-export async function publishedAt(exec: Exec, npm: string, name: string, version: string): Promise<{ ok: true; ms: number } | { ok: false; why: string }> {
+export async function publishedAt(exec: Exec, npm: string, name: string, version: string): Promise<{ ok: true; ms: number } | { ok: false; why: string; unread?: true }> {
   const r = await exec([npm, "view", "--json", "--", name, "time"]);
-  if (r.rc !== 0) return { ok: false, why: `npm view time rc ${r.rc}` };
+  // unread: the registry gave no answer to read. Every other "not ok" below is its answer.
+  if (r.rc !== 0) return { ok: false, why: `npm view time rc ${r.rc}`, ...(npmSaidNo(r) ? {} : { unread: true as const }) };
   let j: unknown;
   try {
     j = JSON.parse(r.out);
   } catch {
-    return { ok: false, why: "npm view time is not JSON" };
+    return { ok: false, why: "npm view time is not JSON", unread: true };
   }
   const map = Array.isArray(j) ? (j.length === 1 ? j[0] : undefined) : j;
-  if (!map || typeof map !== "object" || Array.isArray(map)) return { ok: false, why: "npm view time answered in an unexpected shape" };
+  if (!map || typeof map !== "object" || Array.isArray(map)) return { ok: false, why: "npm view time answered in an unexpected shape", unread: true };
   // "created" and "modified" sit in the same map: only a version entry is a publish time.
   const at = /^\d+\.\d+\.\d+/.test(version) ? (map as Record<string, unknown>)[version] : undefined;
   if (typeof at !== "string") return { ok: false, why: `the registry lists no publish time for ${name}@${version}` };

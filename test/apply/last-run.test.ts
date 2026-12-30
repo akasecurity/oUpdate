@@ -4,6 +4,7 @@ import type { AppNet } from "../../src/apply/appbundle.ts";
 import { isoZone } from "../../src/apply/last-run.ts";
 import { applyHost, fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
+import type { Reviewer } from "../../src/review.ts";
 
 const FILE = "/state.test/last-run.json";
 const BREW: HostScript = { formulas: "good-a", verbose: "good-a (1.0) < 1.1", formulaTaps: { "good-a": "homebrew/core" } };
@@ -229,6 +230,84 @@ describe("last-run.json (OUP-326)", () => {
     expect(r.text).toBeDefined();
     expect(r.text).not.toContain("SECRET-NOTIFY-TOKEN-9f3");
     expect(r.text).not.toContain("CONFIG-VALUE-7c1");
-    expect(Object.keys(r.doc).sort()).toEqual(["ended", "failed", "freshness", "held", "host", "lastOk", "linkage", "log", "ok", "pid", "rc", "started", "upgraded", "version"]);
+    expect(Object.keys(r.doc).sort()).toEqual(["ended", "failed", "freshness", "held", "host", "lastOk", "linkage", "log", "ok", "pid", "rc", "settled", "started", "upgraded", "version"]);
+  });
+});
+
+describe("what settles the day for --skip-if-ok-today (OUP-906)", () => {
+  const PREV = { ok: true, started: "2026-10-21T07:00:00-07:00", ended: "2026-10-21T07:05:00-07:00", lastOk: "2026-10-21T07:05:00-07:00", settled: "2026-10-21T07:00:00-07:00" };
+  const NPM: HostScript = { npmOutdated: JSON.stringify({ tool: { current: "1.0.0", latest: "9.9.9" } }), files: { [FILE]: JSON.stringify(PREV) } };
+  const npm = { npm: "npm" };
+
+  test("an ok run settles the day with its start time", async () => {
+    expect((await run(BREW)).doc.settled).toBe(isoZone(NOW));
+  });
+  test("a package the registry did not answer for: ok, but the day stays unsettled", async () => {
+    const r = await run({ ...NPM, rc: { "npm view tool@9.9.9 scripts --json": 1 } }, { cfg: npm });
+    expect(r.doc).toMatchObject({ ok: true, settled: PREV.settled });
+  });
+  test("a reviewer that does not answer: ok, but the day stays unsettled", async () => {
+    const h = fakeHost(NPM);
+    await applyHost(testConfig({ npm: "npm" }), h.exec, h.fs, { dryRun: false, reviewer: { name: "down", review: async () => Promise.reject(new Error("unreachable")) }, typeB: fakeTypeB(0).typeB, now: NOW });
+    expect(JSON.parse(h.files.get(FILE)!)).toMatchObject({ ok: true, settled: PREV.settled });
+  });
+  test("a FLAG is a real hold and settles the day", async () => {
+    const r = await run(NPM, { cfg: npm, reply: "FLAG odd name" });
+    expect(r.doc).toMatchObject({ held: ["tool"], settled: isoZone(NOW) });
+  });
+  test("an OS-update step that fails: last-run.json takes the final rc and settles nothing", async () => {
+    const h = fakeHost({ ...BREW, files: { [FILE]: JSON.stringify(PREV) } });
+    const exec: typeof h.exec = async (argv, o) => {
+      if (argv.join(" ").includes("softwareupdate")) throw new Error("spawn failed");
+      return h.exec(argv, o);
+    };
+    const cfg = testConfig({ osUpdate: { ...testConfig().osUpdate, enabled: true } });
+    const res = await applyHost(cfg, exec, h.fs, { dryRun: false, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB, now: NOW, platform: "darwin", localHost: "hosta" });
+    expect(res.rc).toBe(1);
+    expect(JSON.parse(h.files.get(FILE)!)).toMatchObject({ ok: false, rc: 1, failed: ["os:error"], lastOk: PREV.lastOk, settled: PREV.settled });
+  });
+  const down = async (reviewer: Reviewer, cfg: Parameters<typeof testConfig>[0] = npm, script: HostScript = NPM, extra: { isStopping?: () => boolean; cliRc?: () => number | undefined } = {}) => {
+    const h = fakeHost(script);
+    await applyHost(testConfig(cfg), h.exec, h.fs, { dryRun: false, reviewer, typeB: fakeTypeB(0).typeB, now: NOW, ...extra });
+    return JSON.parse(h.files.get(FILE)!);
+  };
+  const APPROVES = "APPROVE\nno attack indicators found";
+
+  test("an empty answer leaves the day unsettled", async () => {
+    expect((await down({ name: "mute", review: async () => "" })).settled).toBe(PREV.settled);
+  });
+  test("an answer after the review budget leaves the day unsettled", async () => {
+    const slow: Reviewer = { name: "slow", review: async () => (await Bun.sleep(60), APPROVES) };
+    expect((await down(slow, { ...npm, reviewBudgetMs: 20 })).settled).toBe(PREV.settled);
+  });
+  test("an answer from a base that failed the header check leaves the day unsettled", async () => {
+    expect((await down({ name: "odd", review: async () => "FLAG unavailable", lastUnverified: () => true })).settled).toBe(PREV.settled);
+  });
+  test("a container step that could not read leaves the day unsettled", async () => {
+    const cfg = { containers: { staleImageDays: 30, composeDir: "/srv.test/compose", services: { web: { policy: "auto" as const } } } };
+    expect((await down(scripted([], APPROVES).r, cfg, { files: { [FILE]: JSON.stringify(PREV) }, timeout: ["docker compose"] })).settled).toBe(PREV.settled);
+  });
+  test("with the OS-update step off, a stop after the file was written still reaches it (OUP-906)", async () => {
+    let stopping = false;
+    const h = fakeHost({ ...BREW, files: { [FILE]: JSON.stringify(PREV) } });
+    const write = h.fs.writeFile;
+    h.fs.writeFile = async (p, t) => {
+      await write(p, t);
+      if (p === FILE) stopping = true;
+    };
+    await applyHost(testConfig(), h.exec, h.fs, { dryRun: false, reviewer: scripted([], APPROVES).r, typeB: fakeTypeB(0).typeB, now: NOW, isStopping: () => stopping, cliRc: () => (stopping ? 143 : undefined) });
+    expect(JSON.parse(h.files.get(FILE)!)).toMatchObject({ ok: false, rc: 143, settled: PREV.settled });
+  });
+  test("a stop after the file was written, before the OS-update step: the file takes it and settles nothing", async () => {
+    let stopping = false;
+    const h = fakeHost({ ...BREW, files: { [FILE]: JSON.stringify(PREV) } });
+    const write = h.fs.writeFile;
+    h.fs.writeFile = async (p, t) => {
+      await write(p, t);
+      if (p === FILE) stopping = true;
+    };
+    const cfg = testConfig({ osUpdate: { ...testConfig().osUpdate, enabled: true } });
+    await applyHost(cfg, h.exec, h.fs, { dryRun: false, reviewer: scripted([], APPROVES).r, typeB: fakeTypeB(0).typeB, now: NOW, isStopping: () => stopping, cliRc: () => (stopping ? 143 : undefined) });
+    expect(JSON.parse(h.files.get(FILE)!)).toMatchObject({ ok: false, rc: 143, settled: PREV.settled });
   });
 });

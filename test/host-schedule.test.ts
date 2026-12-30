@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { parseSchedule } from "../src/apply/schedule-setting.ts";
 import type { Exec, ExecResult } from "../src/apply/exec.ts";
 import { parseHostCommand } from "../src/host/cli.ts";
-import { launchdPlist, type LaunchdArgs } from "../src/host/launchd.ts";
+import { launchdPlist, parseLaunchdArgs, type LaunchdArgs } from "../src/host/launchd.ts";
 import { ROW_TIMEOUT_MS } from "./machine-speed.ts";
 import {
   installScript, lineDiff, minutesApart, parseScheduleArgs, plistTimes, removeScript, rootCommand, scheduleMain, SCHEDULE_MARKER, SYSTEM_TOOLS,
@@ -1678,4 +1678,38 @@ describe("a hard kill between the single steps of the record", () => {
       expect(acc.leaving).toBeGreaterThan(0);
     });
   }
+});
+
+describe("a second daily start (OUP-906)", () => {
+  test("the config's again time is validated", () => {
+    expect(parseSchedule({ at: "07:00", again: "19:00" }, "schedule")).toMatchObject({ at: "07:00", again: "19:00" });
+    expect(() => parseSchedule({ at: "07:00", again: "7pm" }, "schedule")).toThrow(/schedule\.again takes HH:MM/);
+    expect(() => parseSchedule({ at: "07:00", again: "07:00" }, "schedule")).toThrow(/schedule\.again must differ/);
+  });
+  test("the plist of --schedule has both times and passes --skip-if-ok-today", async () => {
+    const r = rig({ schedule: { at: "07:00", again: "19:00", label: "org.example.oupdate" } });
+    await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG, "--home", "/srv/svc"], CONFIG), r.deps);
+    const plist = r.files.get(`${STATE}/schedule/schedule.plist`)!;
+    expect(plistTimes(plist)).toEqual([420, 1140]);
+    expect(plist).toContain("<string>--skip-if-ok-today</string>");
+    expect(plist).toContain("<array>\n    <dict>\n      <key>Hour</key>");
+  });
+  test("an installed one-time plist: the note names both of the config's times", async () => {
+    const one = rig({ schedule: { at: "07:00", label: "org.example.oupdate" } });
+    await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG, "--home", "/srv/svc"], CONFIG), one.deps);
+    const two = rig({ schedule: { at: "07:00", again: "19:00", label: "org.example.oupdate" } });
+    two.files.set(TARGET, one.files.get(`${STATE}/schedule/schedule.plist`)!);
+    await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG, "--home", "/srv/svc"], CONFIG), two.deps);
+    expect(two.out.join("\n")).toContain("it runs at 07:00, the config says 07:00, 19:00");
+  });
+  test("a run within ten minutes of the second time is refused", async () => {
+    const r = rig({ schedule: { at: "07:00", again: "19:00", label: "org.example.oupdate" }, at: [18, 55] });
+    await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG, "--home", "/srv/svc"], CONFIG), r.deps).catch(() => undefined);
+    expect(r.out.join("\n")).toContain("within 10 minutes of a run (19:00)");
+  });
+  test("--launchd-plist refuses a second time that is no time or equals the first", () => {
+    const argv = (again: string) => ["--launchd-plist", "--label", "org.example.oupdate", "--user", "svc", "--at", "07:00", "--again", again];
+    expect(() => parseLaunchdArgs(argv("24:00"))).toThrow("--again takes HH:MM");
+    expect(() => parseLaunchdArgs(argv("07:00"))).toThrow("--again must differ from --at");
+  });
 });

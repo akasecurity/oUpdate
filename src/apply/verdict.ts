@@ -100,8 +100,11 @@ export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: G
   // The reason of an answer that said something other than a clean APPROVE and is being asked again.
   let held: string | undefined;
   // No usable answer to this call: a chunk already answered keeps that answer's FLAG, one nobody answered has no verdict.
-  const none = (calls: number, reason: string, spent: boolean): ChunkVerdict =>
-    held !== undefined ? { verdict: "FLAG", calls, log, reason: held } : { verdict: "UNAVAILABLE", calls, log, reason, ...(spent ? { spent } : {}) };
+  const none = (calls: number, reason: string, spent: boolean): ChunkVerdict => {
+    if (held !== undefined) return { verdict: "FLAG", calls, log, reason: held };
+    r.noVerdict?.();
+    return { verdict: "UNAVAILABLE", calls, log, reason, ...(spent ? { spent } : {}) };
+  };
   for (let calls = 1; ; calls++) {
     let text: unknown;
     // Under a budget each call gets only what is left of it; none left, no call (the update holds).

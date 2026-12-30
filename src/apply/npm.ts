@@ -14,7 +14,7 @@ import { reviewChunk } from "./verdict.ts";
 import { VERDICT_CONTRACT } from "./formula.ts";
 import { dependencyDowngrades } from "../prepass.ts";
 import { DEFAULTS } from "./config.ts";
-import { isRegistryRange, publishedAt, type NewDep } from "./npm-newdep.ts";
+import { isRegistryRange, publishedAt, type NewDep, npmSaidNo } from "./npm-newdep.ts";
 import { logText } from "./extensions/lane.ts";
 import { OFF_VERSION } from "../host/npm-line.ts";
 
@@ -38,6 +38,8 @@ export interface NpmRun {
   held: string[];
   /** An ERROR status (the query, the binary or the stuck state failed). */
   errored: boolean;
+  /** A package could not be read from the registry, so nothing was reviewed: an outage, not a hold on what a package is. */
+  unread?: boolean;
 }
 
 export interface NpmOptions {
@@ -256,9 +258,9 @@ export async function npmInstalled(exec: Exec, npm: string, pkg: string): Promis
  * npm's. --ignore-scripts matters: a dry run still fetches a git dependency's manifest, and that runs its prepare script.
  * Name → version for the entries nested under the parent; undefined when the answer cannot be read.
  */
-async function resolvedUnder(exec: Exec, npm: string, pkg: string, next: string): Promise<Map<string, string | null> | undefined> {
+async function resolvedUnder(exec: Exec, npm: string, pkg: string, next: string): Promise<Map<string, string | null> | "no" | undefined> {
   const r = await exec([npm, "install", "-g", "--dry-run", "--json", "--ignore-scripts", "--", `${pkg}@${next}`]);
-  if (r.rc !== 0) return undefined;
+  if (r.rc !== 0) return npmSaidNo(r) ? "no" : undefined;
   try {
     const j = JSON.parse(r.out) as { add?: unknown; change?: unknown };
     const out = new Map<string, string | null>();
@@ -366,6 +368,12 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
   run.pending.push(...names);
   let details = "";
   const unread: string[] = [];
+  // A read that got no answer marks the run unread too; every other entry of `unread` is the registry's or npm's answer.
+  const missed = (what: string) => {
+    unread.push(what);
+    run.unread = true;
+  };
+  const failedRead = (r: Parameters<typeof npmSaidNo>[0], what: string) => (npmSaidNo(r) ? unread.push(what) : missed(what));
   const hooks: string[] = [];
   const runs: string[] = [];
   const drops: string[] = [];
@@ -389,13 +397,13 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
     const dv = await exec([o.npm, "view", `${pkg}@${v.current}`, "dependencies", "optionalDependencies", "--json"]);
     const pn = await exec([o.npm, "view", `${pkg}@${v.next}`, "peerDependencies", "--json"]);
     const pv = await exec([o.npm, "view", `${pkg}@${v.current}`, "peerDependencies", "--json"]);
-    if (sv.rc !== 0) unread.push(`${pkg}@${v.next} scripts (npm view rc ${sv.rc})`);
-    if (ov.rc !== 0) unread.push(`${pkg}@${v.current} scripts (npm view rc ${ov.rc})`);
-    if (tv.rc !== 0) unread.push(`${pkg}@${v.next} tarball (npm view rc ${tv.rc})`);
+    if (sv.rc !== 0) failedRead(sv, `${pkg}@${v.next} scripts (npm view rc ${sv.rc})`);
+    if (ov.rc !== 0) failedRead(ov, `${pkg}@${v.current} scripts (npm view rc ${ov.rc})`);
+    if (tv.rc !== 0) failedRead(tv, `${pkg}@${v.next} tarball (npm view rc ${tv.rc})`);
     const after = sv.rc === 0 ? parseScripts(sv.out) : {};
     const before = ov.rc === 0 ? parseScripts(ov.out) : {};
-    if (!after) unread.push(`${pkg}@${v.next} scripts (unparseable)`);
-    if (!before) unread.push(`${pkg}@${v.current} scripts (unparseable)`);
+    if (!after) missed(`${pkg}@${v.next} scripts (unparseable)`);
+    if (!before) missed(`${pkg}@${v.current} scripts (unparseable)`);
     // A new or changed install hook runs code this lane never sees (the file it calls), so it is a person's call.
     for (const k of INSTALL_HOOKS) if (after?.[k] !== undefined && after[k] !== before?.[k]) hooks.push(`${pkg}@${v.next} ${k}: ${regText(after[k]!.slice(0, 200))}`);
     // An unchanged hook string can run a changed file (audit 0.2.3: same "node setup.js", new setup.js), and this
@@ -403,23 +411,24 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
     for (const k of RUN_HOOKS) if (after?.[k] !== undefined && after[k] === before?.[k]) runs.push(`${pkg}@${v.next} ${k}: ${regText(after[k]!.slice(0, 200))}`);
     // Transitive reach: a new or changed dependency is code this lane never sees either. A floor drop or an alias
     // retarget holds through the prepass rule itself; additions and raises are shown to the reviewer.
-    if (dn.rc !== 0) unread.push(`${pkg}@${v.next} dependencies (npm view rc ${dn.rc})`);
-    if (dv.rc !== 0) unread.push(`${pkg}@${v.current} dependencies (npm view rc ${dv.rc})`);
-    if (pn.rc !== 0) unread.push(`${pkg}@${v.next} peerDependencies (npm view rc ${pn.rc})`);
-    if (pv.rc !== 0) unread.push(`${pkg}@${v.current} peerDependencies (npm view rc ${pv.rc})`);
+    if (dn.rc !== 0) failedRead(dn, `${pkg}@${v.next} dependencies (npm view rc ${dn.rc})`);
+    if (dv.rc !== 0) failedRead(dv, `${pkg}@${v.current} dependencies (npm view rc ${dv.rc})`);
+    if (pn.rc !== 0) failedRead(pn, `${pkg}@${v.next} peerDependencies (npm view rc ${pn.rc})`);
+    if (pv.rc !== 0) failedRead(pv, `${pkg}@${v.current} peerDependencies (npm view rc ${pv.rc})`);
     const depAfter = dn.rc === 0 ? parseDeps(dn.out) : undefined;
     const depBefore = dv.rc === 0 ? parseDeps(dv.out) : undefined;
     const peerAfter = pn.rc === 0 ? parsePeers(pn.out) : undefined;
     const peerBefore = pv.rc === 0 ? parsePeers(pv.out) : undefined;
-    if (pn.rc === 0 && !peerAfter) unread.push(`${pkg}@${v.next} peerDependencies (unparseable)`);
-    if (pv.rc === 0 && !peerBefore) unread.push(`${pkg}@${v.current} peerDependencies (unparseable)`);
-    if (dn.rc === 0 && !depAfter) unread.push(`${pkg}@${v.next} dependencies (unparseable)`);
-    if (dv.rc === 0 && !depBefore) unread.push(`${pkg}@${v.current} dependencies (unparseable)`);
+    if (pn.rc === 0 && !peerAfter) missed(`${pkg}@${v.next} peerDependencies (unparseable)`);
+    if (pv.rc === 0 && !peerBefore) missed(`${pkg}@${v.current} peerDependencies (unparseable)`);
+    if (dn.rc === 0 && !depAfter) missed(`${pkg}@${v.next} dependencies (unparseable)`);
+    if (dv.rc === 0 && !depBefore) missed(`${pkg}@${v.current} dependencies (unparseable)`);
     let depLines: string[] = [];
     if (depAfter && depBefore && peerAfter && peerBefore) {
       const [b, a] = [{ ...depBefore, peerDependencies: peerBefore }, { ...depAfter, peerDependencies: peerAfter }];
       depLines = depDiff(b, a);
-      needs.set(pkg, Object.values(a).flatMap((block) => Object.keys(block)));
+      // An alias ("x": "npm:name@range") brings in the named package, whatever it is called here.
+      needs.set(pkg, Object.values(a).flatMap((block) => Object.entries(block).flatMap(([n, range]) => [n, ...(/^npm:((?:@[^/@]+\/)?[^@]+)/.exec(String(range))?.slice(1) ?? [])])));
       for (const n of dependencyDowngrades(depFiles(b), depFiles(a))) drops.push(`${pkg}@${v.next} ${regText(n)}`);
       if (o.newDep) {
         // Added direct dependencies only (a raised or unchanged one is not new code by name); bundled ones ship in the parent's own tarball.
@@ -431,7 +440,7 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
           const names = bd.rc === 0 ? parseBundled(bd.out) : undefined;
           // Without the list no added dependency is fetched: the batch holds unread already.
           if (!names) {
-            unread.push(`${pkg}@${v.next} bundleDependencies (${bd.rc === 0 ? "unparseable" : `npm view rc ${bd.rc}`})`);
+            failedRead(bd, `${pkg}@${v.next} bundleDependencies (${bd.rc === 0 ? "unparseable" : `npm view rc ${bd.rc}`})`);
             added.clear();
           } else for (const n of names) bundled.add(n);
         }
@@ -439,9 +448,11 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
         for (const [n, range] of added) if (!bundled.has(n) && !isRegistryRange(range)) newDepHolds.push(`${pkg}@${v.next} added dependency ${regText(n)} is "${regText(range.slice(0, 120))}", not a plain registry version range: its code is not read`);
         const need = [...added.keys()].filter((n) => !bundled.has(n) && isRegistryRange(added.get(n)!));
         const resolved = need.length ? await resolvedUnder(exec, o.npm, pkg, v.next) : new Map<string, string | null>();
-        if (!resolved) unread.push(`${pkg}@${v.next} install dry-run (npm's own resolution of its dependencies) could not be read`);
-        for (const dn2 of resolved ? need : []) {
-          const at = resolved?.get(dn2);
+        const noTree = `${pkg}@${v.next} install dry-run (npm's own resolution of its dependencies) could not be read`;
+        if (resolved === "no") unread.push(noTree);
+        else if (!resolved) missed(noTree);
+        for (const dn2 of resolved instanceof Map ? need : []) {
+          const at = (resolved as Map<string, string | null>).get(dn2);
           if (!at) {
             unread.push(`${pkg}@${v.next} added dependency ${regText(dn2)}: npm's dry-run ${at === null ? "names two versions" : "does not list it"}`);
             continue;
@@ -458,6 +469,7 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
             const t = await publishedAt(exec, o.npm, dn2, nd.version);
             const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
             const held = (why: string) => newDepHolds.push(`${pkg}@${v.next} added ${regText(nd.why)}; ${regText(why)}`);
+            if (!t.ok && t.unread) run.unread = true;
             if (!t.ok) held(`held, there is no publish time to wait on (${t.why})`);
             else if (t.ms > (o.now ?? Date.now)()) held(`held, its publish time ${new Date(t.ms).toISOString()} is in the future`);
             else if ((o.now ?? Date.now)() - t.ms < days * 86_400_000) held(`held until ${day(t.ms + days * 86_400_000)} (UTC), ${days} days after it was published ${day(t.ms)}`);
@@ -467,7 +479,7 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
               readDeps.set(pkg, [...(readDeps.get(pkg) ?? []), [dn2, nd.version]]);
             }
           }
-          else unread.push(`${pkg}@${v.next} added dependency ${regText(nd.why)}`);
+          else (nd.outage ? missed : (w: string) => unread.push(w))(`${pkg}@${v.next} added dependency ${regText(nd.why)}`);
         }
       }
     }

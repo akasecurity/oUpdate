@@ -444,7 +444,7 @@ export async function scheduleMain(a: ScheduleArgs, deps: ScheduleDeps): Promise
     files = [{ name: "remove.sh", text: script }];
   } else {
     // The same refusals as --launchd-plist: any of them is a thrown error here, nothing written.
-    const argv = ["--launchd-plist", "--label", label, "--user", sched!.user ?? (deps.invoker ?? userInfo()).username, "--at", sched!.at, "--config", config, ...(a.home ? ["--home", a.home] : [])];
+    const argv = ["--launchd-plist", "--label", label, "--user", sched!.user ?? (deps.invoker ?? userInfo()).username, "--at", sched!.at, ...(sched!.again ? ["--again", sched!.again] : []), "--config", config, ...(a.home ? ["--home", a.home] : [])];
     let la: ReturnType<typeof parseLaunchdArgs>;
     try {
       la = parseLaunchdArgs(argv, { readFile: (p) => (p === config ? text : readText(p) ?? ""), ...(deps.launchd ?? {}), ...(deps.invoker ? { invoker: deps.invoker } : {}) });
@@ -467,10 +467,10 @@ export async function scheduleMain(a: ScheduleArgs, deps: ScheduleDeps): Promise
       (deps.removeFile ?? ((p) => rmSync(p, { force: true })))(lint);
     }
     // Near a fire time: the job is about to run (or just did).
-    const newMin = Number(sched!.at.slice(0, 2)) * 60 + Number(sched!.at.slice(3));
+    const newMins = [sched!.at, ...(sched!.again ? [sched!.again] : [])].map((t) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3)));
     const installedTimes = plistTimes(installed);
     if (installed !== undefined && !installedTimes.length) notes.push(`the run time of the installed ${target} could not be read, so it is not checked against the clock`);
-    const near = [newMin, ...installedTimes].filter((t) => minutesApart(nowMin, t) <= NEAR_MINUTES);
+    const near = [...newMins, ...installedTimes].filter((t) => minutesApart(nowMin, t) <= NEAR_MINUTES);
     if (near.length) refusals.push(`the time is within ${NEAR_MINUTES} minutes of a run (${near.map((t) => `${String(Math.floor(t / 60)).padStart(2, "0")}:${String(t % 60).padStart(2, "0")}`).join(", ")}): try again later`);
     if (installed !== undefined && installed !== plist && !installed.includes(SCHEDULE_MARKER)) {
       const msg = `${target} exists, differs and was not written by oupdate host --schedule`;
@@ -481,10 +481,10 @@ export async function scheduleMain(a: ScheduleArgs, deps: ScheduleDeps): Promise
     if (installed !== undefined && installed !== plist && installed.includes(SCHEDULE_MARKER)) {
       const hhmm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
       // The diff compares lines as a set, so a time with its hour and minute swapped can leave it empty: the two times are named when they differ, and no empty diff is printed.
-      const timeDiffers = installedTimes.length !== 1 || installedTimes[0] !== newMin;
+      const timeDiffers = installedTimes.join() !== newMins.join();
       const diff = lineDiff(installed, plist);
       notes.push(
-        `the installed ${target} differs from the plist this config describes${timeDiffers && installedTimes.length ? `: it runs at ${installedTimes.map(hhmm).join(", ")}, the config says ${hhmm(newMin)}` : ""}${diff.length ? `; diff (- installed, + new):\n${diff.join("\n")}` : ""}`,
+        `the installed ${target} differs from the plist this config describes${timeDiffers && installedTimes.length ? `: it runs at ${installedTimes.map(hhmm).join(", ")}, the config says ${newMins.map(hhmm).join(", ")}` : ""}${diff.length ? `; diff (- installed, + new):\n${diff.join("\n")}` : ""}`,
       );
     }
     same = installed === plist && mine.kind === "loaded";
