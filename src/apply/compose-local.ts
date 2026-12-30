@@ -143,7 +143,16 @@ export interface ComposeStepResult {
   unread?: true;
 }
 
-class Skip extends Error {}
+class Skip extends Error {
+  /** No answer came (a timeout or a network failure), as against an answer that says no. */
+  constructor(message: string, readonly noAnswer = false) {
+    super(message);
+  }
+}
+
+// Statuses count only with their words: a bare number can be an image tag ("app:503: not found").
+const NO_ANSWER = /time(d )?out|deadline exceeded|\bi\/o\b|dial tcp|no such host|network is unreachable|connection (refused|reset)|\bTLS\b|\bEOF\b|\b429\b Too|toomanyrequests|\b50[0-4] (Internal|Bad|Service|Gateway)/i;
+const noAnswer = (r: { err: string; timedOut?: boolean }) => !!r.timedOut || NO_ANSWER.test(r.err);
 
 // os[/arch[/variant]], each part starting with a letter or digit: amd64, linux/amd64, x86_64, x86-64, linux/arm64/v8.
 const PLATFORM = /^[a-z0-9][a-z0-9_.-]*(\/[a-z0-9][a-z0-9_.-]*(\/[a-z0-9][a-z0-9_.-]*)?)?$/i;
@@ -244,12 +253,12 @@ export async function composeStep(
   // soft: a hung docker is returned as a timeout for this step to report, never a failed phase of the run.
   const x = async (argv: string[], timeoutMs = READ_TIMEOUT_MS) => {
     const res = await exec(argv, { cwd: c.composeDir, soft: true, timeoutMs });
-    if (res.timedOut) throw new Skip(`${argv.slice(0, 3).join(" ")} timed out`);
+    if (res.timedOut) throw new Skip(`${argv.slice(0, 3).join(" ")} timed out`, true);
     return res;
   };
   const read = async (argv: string[], what: string) => {
     const res = await x(argv);
-    if (res.rc !== 0) throw new Skip(`${what} could not be read`);
+    if (res.rc !== 0) throw new Skip(`${what} could not be read`, noAnswer(res));
     return res.out;
   };
   const done = (): ComposeStepResult => ({ parts: [...failures, ...flags, ...notes], failed, lines, checks, ...(stateFailed ? { stateFailed: true as const } : {}), ...(outage ? { unread: true as const } : {}) });
@@ -397,14 +406,15 @@ export async function composeStep(
         // A host with docker and compose but no buildx fails here with an unknown-flag error that names no cause.
         if (dig.rc !== 0 && (await x(["docker", "buildx", "version"])).rc !== 0) flags.push(`flag: HELD service ${name}, docker buildx is not installed (it reads the registry's digest)`);
         else flags.push(`flag: HELD service ${name}, the registry's digest for ${ref} could not be read`);
-        outage = true;
+        // A host without buildx cannot ask, and "not a digest" at rc 0 is an answer: neither is an outage.
+        if (dig.timedOut || (dig.rc !== 0 && noAnswer(dig))) outage = true;
         lines.push(`compose: digest of ${ref} rc ${dig.rc}: ${(dig.rc !== 0 ? dig.err : "not a digest").trim().split("\n")[0] ?? ""}`);
         continue;
       }
       const byDigest = `${repo}@${digest}`;
       const pull = await x(["docker", "pull", "--quiet", ...(platform ? ["--platform", platform] : []), byDigest], PULL_TIMEOUT_MS);
       if (pull.rc !== 0) {
-        outage = true;
+        if (noAnswer(pull)) outage = true;
         flags.push(`flag: HELD service ${name}, pull failed`);
         lines.push(`compose: pull ${name} rc ${pull.rc}: ${pull.err.trim().split("\n")[0] ?? ""}`);
         continue;
@@ -465,7 +475,7 @@ export async function composeStep(
       failed.push(name);
       failures.push(`FAILED: service ${name} failed its check on ${k.image} and was not checked again: ${e.message}`);
     }
-    outage = true;
+    if (e.noAnswer) outage = true;
     flags.push(`flag: compose services not checked, ${e.message}`);
     await save();
     return done();

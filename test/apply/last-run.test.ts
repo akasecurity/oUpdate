@@ -285,7 +285,18 @@ describe("what settles the day for --skip-if-ok-today (OUP-906)", () => {
   });
   test("a container step that could not read leaves the day unsettled", async () => {
     const cfg = { containers: { staleImageDays: 30, composeDir: "/srv.test/compose", services: { web: { policy: "auto" as const } } } };
-    expect((await down(scripted([], APPROVES).r, cfg, { files: { [FILE]: JSON.stringify(PREV) } })).settled).toBe(PREV.settled);
+    expect((await down(scripted([], APPROVES).r, cfg, { files: { [FILE]: JSON.stringify(PREV) }, timeout: ["docker compose"] })).settled).toBe(PREV.settled);
+  });
+  test("with the OS-update step off, a stop after the file was written still reaches it (OUP-906)", async () => {
+    let stopping = false;
+    const h = fakeHost({ ...BREW, files: { [FILE]: JSON.stringify(PREV) } });
+    const write = h.fs.writeFile;
+    h.fs.writeFile = async (p, t) => {
+      await write(p, t);
+      if (p === FILE) stopping = true;
+    };
+    await applyHost(testConfig(), h.exec, h.fs, { dryRun: false, reviewer: scripted([], APPROVES).r, typeB: fakeTypeB(0).typeB, now: NOW, isStopping: () => stopping, cliRc: () => (stopping ? 143 : undefined) });
+    expect(JSON.parse(h.files.get(FILE)!)).toMatchObject({ ok: false, rc: 143, settled: PREV.settled });
   });
   test("a stop after the file was written, before the OS-update step: the file takes it and settles nothing", async () => {
     let stopping = false;

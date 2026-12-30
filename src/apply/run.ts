@@ -207,13 +207,12 @@ export async function applyHost(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts:
  * not in the summary block, the brew line or last-run.json. Off unless apply.osUpdate.enabled.
  */
 async function osUpdateAfter(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOptions, res: ApplyResult): Promise<ApplyResult> {
-  if (!cfg.osUpdate.enabled) return res;
   // A stop after last-run.json was written ends the run without this step: the file takes the run's real end.
   const late = async (failed: string[]) => {
     const rc = opts.cliRc?.() ?? (opts.isStopping?.() || execStopping() ? 1 : undefined);
     if (rc !== undefined || failed.length) await res.amendLastRun?.(rc ?? 1, [...res.failed, ...failed]);
   };
-  if (opts.isStopping?.() || execStopping()) {
+  if (!cfg.osUpdate.enabled || opts.isStopping?.() || execStopping()) {
     await late([]);
     return res;
   }

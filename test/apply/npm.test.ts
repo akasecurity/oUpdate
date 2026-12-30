@@ -518,6 +518,21 @@ describe("npmSection: an added dependency is read", () => {
       expect(r.calls.some((c) => c.startsWith("npm install") && !c.includes("--dry-run"))).toBe(false);
     }
   });
+  test("only a missing answer marks the run unread: a dry-run that names no such dependency is an answer (OUP-906)", async () => {
+    const unreadAfter = async (newDep: NpmOptions["newDep"], dry: { out?: string; rc?: number }, over: Parameters<typeof host>[0] = {}) => {
+      const into: NonNullable<NpmOptions["into"]> = { log: [], pending: [], upgraded: [], failed: [], held: [], errored: false };
+      const r = await run(newDep, over, "", dry, { into });
+      expect(r.res.status).toMatch(/FLAGGED.*could not read/);
+      return into.unread;
+    };
+    expect(await unreadAfter(readOk, { out: DRY(["other", "1.0.0"]) })).toBeUndefined();
+    expect(await unreadAfter(async () => ({ kind: "unread", why: "fresh@1.2.0: download 404" }), {})).toBeUndefined();
+    expect(await unreadAfter(async () => ({ kind: "unread", why: "fresh@1.2.0: download 503", outage: true }), {})).toBe(true);
+    expect(await unreadAfter(readOk, { rc: 1 })).toBe(true);
+    expect(await unreadAfter(readOk, { out: "nope" })).toBe(true);
+    expect(await unreadAfter(readOk, {}, { depsRc: 1 })).toBe(true);
+    expect(await unreadAfter(readOk, {}, { deps: "not json" })).toBe(true);
+  });
   test("a change entry under the parent counts as the answer", async () => {
     const r = await run(async () => ({ kind: "scannable", version: "1.2.0", files: 1, paths: ["package.json"], parts: [] }), { landedDeps: { fresh: "1.2.0" } }, "", { out: JSON.stringify({ add: [], change: [{ from: { name: "fresh", version: "1.0.0", path: "/g/lib/node_modules/tool/node_modules/fresh" }, to: { name: "fresh", version: "1.2.0", path: "/g/lib/node_modules/tool/node_modules/fresh" } }] }) });
     expect(r.seen).toEqual(["fresh@1.2.0"]);

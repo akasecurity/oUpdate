@@ -27,7 +27,8 @@ const SCRIPT_HOOKS = ["preinstall", "install", "postinstall"];
 export type NewDep =
   | { kind: "scannable"; version: string; files: number; paths: string[]; parts: string[] }
   | { kind: "unscannable"; version: string; why: string }
-  | { kind: "unread"; why: string };
+  /** outage: no answer came (a failed read or download), as against an answer that will not change until a new release. */
+  | { kind: "unread"; why: string; outage?: true };
 
 export interface NewDepOptions {
   npm: string;
@@ -98,12 +99,12 @@ const archiveProblems = (files: FileMap): string[] => tarNoteEntries(files).map(
  */
 export async function readNewDependency(exec: Exec, name: string, version: string, o: NewDepOptions): Promise<NewDep> {
   const spec = `${name}@${version}`;
-  const unread = (why: string): NewDep => ({ kind: "unread", why: `${spec}: ${why}` });
+  const unread = (why: string, outage?: true): NewDep => ({ kind: "unread", why: `${spec}: ${why}`, ...(outage ? { outage } : {}) });
   const picked = version;
   const v = await exec([o.npm, "view", "--json", "--", spec, "version", "dist.tarball", "dist.integrity"]);
-  if (v.rc !== 0) return unread(`npm view ${picked} rc ${v.rc}`);
+  if (v.rc !== 0) return unread(`npm view ${picked} rc ${v.rc}`, true);
   const one = viewObject(v.out);
-  if (typeof one === "string") return unread(one);
+  if (typeof one === "string") return unread(one, true);
   const view = { version: one.version, tarball: one["dist.tarball"], integrity: one["dist.integrity"] };
   if (view.version !== picked) return unread(`npm view answered ${String(view.version)} for ${picked}`);
   if (typeof view.tarball !== "string" || !view.tarball) return unread("npm view named no tarball");
@@ -116,14 +117,16 @@ export async function readNewDependency(exec: Exec, name: string, version: strin
   }
   // Its own directory, and only that is deleted.
   const dir = mkdtempSync(join(o.tmp ?? tmpdir(), "oupdate-newdep-"));
+  let fetching = true;
   try {
     const f = o.fetch ?? fetch;
     const r = await fetchIdle(f, view.tarball, {}, downloadIdleMs(), downloadTotalMs());
     if (!r.ok) {
       await r.body?.cancel().catch(() => {});
-      return unread(`download ${r.status}`);
+      return unread(`download ${r.status}`, r.status >= 500 || r.status === 429 ? true : undefined);
     }
     const bytes = await readCapped(r, o.maxDownloadBytes ?? NEW_DEP_MAX_DOWNLOAD_BYTES);
+    fetching = false;
     for (const h of sriHashes(view.integrity)) {
       const got = `${h.alg}-${createHash(h.alg).update(bytes).digest("base64")}`;
       if (got !== h.sri) return unread(`integrity mismatch: the bytes are ${got}, the registry lists ${h.sri}`);
@@ -170,7 +173,7 @@ export async function readNewDependency(exec: Exec, name: string, version: strin
     const why = e instanceof Error ? e.message : String(e);
     // Too big to read is a package this lane cannot scan, not one that could not be fetched: a person decides, or it waits out its age.
     if (e instanceof ArtifactCapError) return { kind: "unscannable", version: view.version, why: `${spec} is too large to read (${why.replace(/: \S*$/, "").slice(0, 160)})` };
-    return unread(why);
+    return unread(why, fetching ? true : undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
