@@ -465,6 +465,16 @@ const PARTS: Part[] = [
     on: (m, o) => { for (const s of m[1]!.matchAll(/([^\s,]+) installed ([^\s,]+), reviewed ([^\s,]+)/g)) o.waiting.push(`${one(s[1]!)}: installed at ${one(s[2]!)}, but the review covered ${one(s[3]!)}; read the run log`); },
   },
   {
+    // One package held, the rest of the lane went on (npm.ts).
+    re: /^FLAGGED — held ([^:]+): (.*)$/s,
+    lane: "npm",
+    open: true,
+    on: (m, o, lane) => {
+      o.held.push(`${lane} ${one(m[1]!)}: ${one(m[2]!)}`);
+      o.waiting.push(`${lane} ${one(m[1]!)}: read the reason, then update it by hand or wait for a newer release`);
+    },
+  },
+  {
     re: /^(?:FLAGGED|STRUCTURAL FLAG)\b(?: — )?(.*)$/s,
     lane: "npm",
     open: true,

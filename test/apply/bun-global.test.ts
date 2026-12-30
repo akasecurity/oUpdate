@@ -12,7 +12,7 @@ const DIR = "/home.test/.bun/install/global";
 const PKG = JSON.stringify({ dependencies: { "@example/cli": "^0.166.0", plain: "^1.0.0" } });
 const LS = (cli = "0.166.0", plain = "1.0.0") => `${DIR} node_modules (5 installed)\n├── @example/cli@${cli}\n└── plain@${plain}\n`;
 
-function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; latest?: Record<string, string | undefined>; addRc?: number; lands?: Record<string, string>; scripts?: string; review?: string; lockIntegrity?: string; budgetMs?: number; integrity?: Record<string, string>; viewRc?: number; noLock?: boolean; lock?: string; scriptsRc?: number; newDeps?: string; days?: number; daysNote?: string; nested?: Record<string, string>; nestedIntegrity?: string; lockLines?: string[]; dep?: string; readFresh?: boolean; failLockRead?: number } = {}) {
+function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; latest?: Record<string, string | undefined>; addRc?: number; lands?: Record<string, string>; scripts?: string; review?: string; lockIntegrity?: string; budgetMs?: number; integrity?: Record<string, string>; viewRc?: number; noLock?: boolean; lock?: string; scriptsRc?: number; newDeps?: string; days?: number; daysNote?: string; nested?: Record<string, string>; nestedIntegrity?: string; lockLines?: string[]; dep?: string; readFresh?: boolean; failLockRead?: number; scriptsFor?: Record<string, string> } = {}) {
   const calls: string[] = [];
   const ls = [...(o.ls ?? [LS(), LS("0.174.0", "1.0.0")])];
   // bun.lock follows the tree bun last printed: one top-level entry per package with its integrity.
@@ -33,6 +33,7 @@ function host(o: { pkg?: string; dir?: string; ls?: string[]; lsRc?: number; lat
       if (o.lands) ls.splice(0, ls.length, LS(o.lands["@example/cli"] ?? "0.166.0"));
       return { rc: o.addRc ?? 0, out: "", err: "" };
     }
+    if (argv[1] === "view" && argv[3] === "scripts" && o.scriptsFor) return { rc: 0, out: o.scriptsFor[argv[2]!.replace(/(?!^)@[^@]*$/, "")] ?? "", err: "" };
     if (argv[1] === "view" && argv[3] === "scripts") return { rc: o.scriptsRc ?? 0, out: o.scripts ?? "", err: "" };
     if (argv[1] === "view" && argv[3] === "dependencies" && o.newDeps && argv[2] === "@example/cli@0.174.0") return { rc: 0, out: o.newDeps, err: "" };
     if (argv[1] === "install" && argv.includes("--dry-run") && o.newDeps) return { rc: 0, out: JSON.stringify({ add: [{ name: dep, version: "1.2.0", path: `/g/lib/node_modules/@example/cli/node_modules/${dep}` }], change: [] }), err: "" };
@@ -545,4 +546,41 @@ describe("bunStep in a run", () => {
       await server.stop(true);
     }
   }, 8000);
+});
+
+describe("a hold for one bun global (OUP-907)", () => {
+  const o = { latest: { "@example/cli": "0.174.0", plain: "1.1.0" }, scriptsFor: { plain: '{"postinstall": "node postinstall.mjs"}' } };
+
+  test("the package with the install script is held, the other is added", async () => {
+    const h = host(o);
+    const s = await h.go();
+    expect(h.calls.filter((c) => c.startsWith("bun add"))).toEqual(["bun add -g --registry=https://registry.npmjs.org @example/cli@0.174.0"]);
+    expect(h.into.held).toEqual(["plain"]);
+    expect(h.into.failed).toEqual([]);
+    expect(s.status).toBe("upgraded: @example/cli; FLAGGED — held plain: install script runs unreviewed package files: plain@1.1.0 postinstall: node postinstall.mjs");
+  });
+  test("a held package that bun moved while adding the other is FLAGGED", async () => {
+    const h = host({ ...o, ls: [LS("0.166.0", "1.0.0"), LS("0.174.0", "1.1.0")] });
+    const s = await h.go();
+    expect(s.status).toContain("FLAGGED — plain installed 1.1.0, reviewed 1.0.0");
+    expect(h.into.failed).toEqual(["plain"]);
+  });
+});
+
+describe("a bun hold that must not move or false-flag (OUP-907)", () => {
+  const o = { latest: { "@example/cli": "0.174.0", plain: "1.1.0" }, scriptsFor: { plain: '{"postinstall": "node postinstall.mjs"}' } };
+
+  test("a held package installed at a tag holds all: bun would move it while adding another", async () => {
+    const h = host({ ...o, pkg: JSON.stringify({ dependencies: { "@example/cli": "^0.166.0", plain: "latest" } }) });
+    const s = await h.go();
+    expect(h.calls.filter((c) => c.startsWith("bun add"))).toEqual([]);
+    expect(h.into.held).toEqual(["@example/cli", "plain"]);
+    expect(s.status).toMatch(/^FLAGGED — FLAG: install script runs unreviewed package files: plain@1\.1\.0/);
+  });
+  test("an unread registry integrity is no move", async () => {
+    const h = host({ ...o, integrity: { "plain@1.0.0": "" } });
+    const s = await h.go();
+    expect(h.into.failed).toEqual([]);
+    expect(s.status).not.toContain("installed");
+  });
 });

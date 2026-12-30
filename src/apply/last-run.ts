@@ -54,6 +54,16 @@ export function lastOkOf(doc: unknown): string | undefined {
   return d.ok === true && dated(d.ended) ? d.ended : undefined;
 }
 
+/** True when the last-run file records an ok run that ended today (local day); a missing or unreadable file is false. */
+export async function okToday(fs: ApplyFs, stateDir: string, now: Date): Promise<boolean> {
+  try {
+    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    return lastOkOf(JSON.parse((await fs.readFile(lastRunPath(stateDir))) ?? "null"))?.slice(0, 10) === today;
+  } catch {
+    return false;
+  }
+}
+
 export async function writeLastRun(o: { fs: ApplyFs; stateDir: string; dryRun: boolean; log: string[]; run: Omit<LastRun, "version" | "ok" | "stopped"> & { stopped: boolean } }): Promise<void> {
   if (o.dryRun) return;
   const path = lastRunPath(o.stateDir);

@@ -161,6 +161,9 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
         }
         const map = new Map<string, Outdated>();
         const flagged: string[] = [];
+        // A version, ^ or ~ range stays where bun.lock put it; a tag ("latest") moves when any package is added.
+        const specs = (JSON.parse(text) as { dependencies?: Record<string, unknown> }).dependencies ?? {};
+        const loose = new Set(names.filter((n) => !/^[\^~=v]*\d+(\.[\dx*]+){0,2}([-+][\w.+-]*)?$/.test(String(specs[n]))));
         const lock = await readLock(t.dir);
         // A failed read for one package does not end the pass: the packages after it are still checked, so a held mismatch there is not lost while the cause persists.
         let why: string | undefined;
@@ -213,7 +216,7 @@ export async function bunGlobalSection(exec: Exec, r: Reviewer, o: BunGlobalOpti
           if (lock === undefined) flagParts.add("flag: bun.lock could not be read, integrity of current packages not checked");
           else if (!examined.some((n) => lockIntegrity(lock, n, t.pkgs.get(n)!) !== undefined)) flagParts.add("flag: bun.lock has no integrity for any listed package, integrity of current packages not checked");
         }
-        return why === undefined ? { map, flagged } : { why, flagged };
+        return why === undefined ? { map, flagged, loose } : { why, flagged };
       },
       // The dependencies the review read are the ones that landed: bun's own resolver picked them, and bun.lock says which. The copy nested under the parent wins
       // whenever its key is there, else the hoisted one at the top; a dependency the lock does not list, a nested entry of a shape this reader does not know (never
