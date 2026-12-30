@@ -229,7 +229,7 @@ describe("last-run.json (OUP-326)", () => {
     expect(r.text).toBeDefined();
     expect(r.text).not.toContain("SECRET-NOTIFY-TOKEN-9f3");
     expect(r.text).not.toContain("CONFIG-VALUE-7c1");
-    expect(Object.keys(r.doc).sort()).toEqual(["ended", "failed", "freshness", "held", "host", "lastOk", "linkage", "log", "ok", "pid", "rc", "started", "upgraded", "version"]);
+    expect(Object.keys(r.doc).sort()).toEqual(["ended", "failed", "freshness", "held", "host", "lastOk", "linkage", "log", "ok", "pid", "rc", "settled", "started", "upgraded", "version"]);
   });
 });
 
