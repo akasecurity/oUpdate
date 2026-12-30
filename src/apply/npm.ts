@@ -71,7 +71,7 @@ export interface GlobalsBackend {
   /** The lane's name in the log, notices and record ("bun"). */
   label: "bun";
   /** What is outdated; flagged: current packages whose installed bytes are not the registry's (held, never updated by the lane); missing: the manager is not on this host (not managed here); why: the query failed. */
-  outdated: () => Promise<{ map: Map<string, Outdated>; flagged?: string[] } | { missing: true } | { why: string; flagged?: string[] }>;
+  outdated: () => Promise<{ map: Map<string, Outdated>; flagged?: string[]; /** Installed at a tag or another spec that another package's install can move. */ loose?: Set<string> } | { missing: true } | { why: string; flagged?: string[] }>;
   install: (pkg: string, version: string) => Promise<{ rc: number }>;
   installed: (pkg: string) => Promise<string | undefined>;
   /** The added dependencies whose landed version is not the one the review read ("dep 1.1.0, read 1.0.0"): the manager's own tree read; absent: not compared. */
@@ -315,6 +315,7 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
     }
   };
   let outdated: Map<string, Outdated> | undefined;
+  let loose = new Set<string>();
   const preFlags: string[] = [];
   let withFlags = (status: string) => status;
   if (g) {
@@ -338,6 +339,7 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
       return { status: withFlags(`ERROR — ${label} globals query failed (${a.why})`), log };
     }
     outdated = a.map;
+    loose = a.loose ?? loose;
   }
   // `npm outdated` exits 1 when something is outdated: the answer decides, not the exit code.
   const q = g ? { rc: 0, out: "" } : await exec([o.npm, "outdated", "-g", "--json"]);
@@ -375,6 +377,8 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
   // Each package's text for the reviewer: a held one leaves it, so the reviewer judges only what would be installed.
   const blocks = new Map<string, string>();
   const scripted = new Set<string>();
+  /** Per package, the names its new version depends on: one that names a held package is held with it (its install can bring the held version along). */
+  const needs = new Map<string, string[]>();
   for (const [pkg, v] of outdated) {
     const found = hooks.length + runs.length + drops.length;
     // A failed view is not "no scripts": what could not be read cannot be reviewed.
@@ -415,6 +419,7 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
     if (depAfter && depBefore && peerAfter && peerBefore) {
       const [b, a] = [{ ...depBefore, peerDependencies: peerBefore }, { ...depAfter, peerDependencies: peerAfter }];
       depLines = depDiff(b, a);
+      needs.set(pkg, Object.values(a).flatMap((block) => Object.keys(block)));
       for (const n of dependencyDowngrades(depFiles(b), depFiles(a))) drops.push(`${pkg}@${v.next} ${regText(n)}`);
       if (o.newDep) {
         // Added direct dependencies only (a raised or unchanged one is not new code by name); bundled ones ship in the parent's own tarball.
@@ -479,8 +484,21 @@ export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promis
   const scriptHit = [hooks.length ? `new or changed install script: ${hooks.join(", ")}` : "", runs.length ? `install script runs unreviewed package files: ${runs.join(", ")}` : "", drops.length ? `dependency floor dropped or alias retargeted: ${drops.join(", ")}` : ""].filter(Boolean).join("; ");
   const textHit = npmHardHit(details);
   // A per-package hold only when something is left to install and nothing points at the whole batch.
-  const split = !textHit && !unread.length && !newDepHolds.length && scripted.size > 0 && scripted.size < names.length;
-  const held = split ? names.filter((n) => scripted.has(n)) : [];
+  const holds = new Set(scripted);
+  const withThem: string[] = [];
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const n of names) {
+      const on = holds.has(n) ? undefined : needs.get(n)?.find((d) => holds.has(d));
+      if (on === undefined) continue;
+      holds.add(n);
+      withThem.push(`${n} depends on held ${on}`);
+      grew = true;
+    }
+  }
+  const split = !textHit && !unread.length && !newDepHolds.length && holds.size > 0 && holds.size < names.length && ![...holds].some((n) => loose.has(n));
+  const held = split ? names.filter((n) => holds.has(n)) : [];
+  const holdWhy = [scriptHit, ...withThem].join(", ");
   const rest = names.filter((n) => !held.includes(n));
   const reviewed = split ? rest.map((n) => blocks.get(n)!).join("") : details;
 
@@ -552,13 +570,13 @@ One-line reason if FLAG. 6 lines max.`;
     run.held.push(...names);
     return { status: withFlags(`FLAGGED — ${reason}`), log };
   }
-  const holdStatus = held.length ? `FLAGGED — held ${held.join(" ")}: ${scriptHit}` : "";
+  const holdStatus = held.length ? `FLAGGED — held ${held.join(" ")}: ${holdWhy}` : "";
   if (held.length) {
-    log.push(`${label}: STRUCTURAL FLAG (pre-gate) — ${scriptHit}`, `${label}: holding ${held.join(" ")} — the rest goes on`);
+    log.push(`${label}: STRUCTURAL FLAG (pre-gate) — ${holdWhy}`, `${label}: holding ${held.join(" ")} — the rest goes on`);
     run.held.push(...held);
   }
   const sendHold = async () => {
-    if (held.length) await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\nUpgraded: ${esc(run.upgraded.join(" ") || "none")}\nHeld: ${esc(held.join(" "))}\n${esc(scriptHit)}\nLog: ${o.logFile ?? "-"}`);
+    if (held.length) await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\nUpgraded: ${esc(run.upgraded.join(" ") || "none")}\nHeld: ${esc(held.join(" "))}\n${esc(holdWhy)}\nLog: ${o.logFile ?? "-"}`);
   };
   if (o.dryRun) {
     log.push(`dry-run: would upgrade: ${rest.join(" ")}`);
@@ -568,6 +586,8 @@ One-line reason if FLAG. 6 lines max.`;
 
   let status = "";
   const off: string[] = [];
+  // A stop part-way (an install that throws) still says the hold.
+  try {
   for (const [pkg, v] of outdated) {
     if (held.includes(pkg)) continue;
     // Exactly the reviewed version: `npm update` would take whatever is newest by now.
@@ -604,13 +624,18 @@ One-line reason if FLAG. 6 lines max.`;
   // Another package's install can move a held one (one shared tree in bun's globals): read it back.
   for (const pkg of held) {
     const was = outdated.get(pkg)!.current;
-    const got = g ? await g.installed(pkg) : await npmInstalled(exec, o.npm, pkg);
+    // The version only: bun's read appends an integrity note when a side is unread, which is no move.
+    const got = (g ? await g.installed(pkg) : await npmInstalled(exec, o.npm, pkg))?.split(" ")[0];
     if (got === was) continue;
     const what = `${pkg} installed ${got ?? "unknown"}, reviewed ${was}`;
     off.push(what);
     run.failed.push(pkg);
     log.push(`${label}: held ${what} — FLAGGED`);
     await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(what)}\nLog: ${o.logFile ?? "-"}`);
+  }
+  } catch (e) {
+    await sendHold();
+    throw e;
   }
   if (off.length) status = [status, `FLAGGED — ${off.join(", ")}`].filter(Boolean).join("; ");
   if (held.length) status = [run.upgraded.length ? `upgraded: ${run.upgraded.join(" ")}` : "", status].filter(Boolean).join("; ");

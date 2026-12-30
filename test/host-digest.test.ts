@@ -1300,3 +1300,12 @@ describe("the OS update step: an earlier run's result is judged like a result", 
     expect(section(d, "Notes")).toBe("- os update: macOS 27.3 drained for reasons");
   });
 });
+
+describe("a one-package hold (OUP-907)", () => {
+  test("names the held package, never the whole batch", () => {
+    const text = digest("=== studio summary ===\n  brew: nothing to update\n  npm:  upgraded: cli; FLAGGED — held plain: install script runs unreviewed package files: plain@1.1.0 postinstall: node p.js\n");
+    expect(section(text, "Held")).toContain("npm plain: install script runs unreviewed package files");
+    expect(text).not.toContain("whole batch");
+    expect(section(text, "Waiting on you")).toContain("npm plain: read the reason, then update it by hand or wait for a newer release");
+  });
+});

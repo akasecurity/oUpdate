@@ -566,3 +566,21 @@ describe("a hold for one bun global (OUP-907)", () => {
     expect(h.into.failed).toEqual(["plain"]);
   });
 });
+
+describe("a bun hold that must not move or false-flag (OUP-907)", () => {
+  const o = { latest: { "@example/cli": "0.174.0", plain: "1.1.0" }, scriptsFor: { plain: '{"postinstall": "node postinstall.mjs"}' } };
+
+  test("a held package installed at a tag holds all: bun would move it while adding another", async () => {
+    const h = host({ ...o, pkg: JSON.stringify({ dependencies: { "@example/cli": "^0.166.0", plain: "latest" } }) });
+    const s = await h.go();
+    expect(h.calls.filter((c) => c.startsWith("bun add"))).toEqual([]);
+    expect(h.into.held).toEqual(["@example/cli", "plain"]);
+    expect(s.status).toMatch(/^FLAGGED — FLAG: install script runs unreviewed package files: plain@1\.1\.0/);
+  });
+  test("an unread registry integrity is no move", async () => {
+    const h = host({ ...o, integrity: { "plain@1.0.0": "" } });
+    const s = await h.go();
+    expect(h.into.failed).toEqual([]);
+    expect(s.status).not.toContain("installed");
+  });
+});

@@ -9,7 +9,7 @@ import { npmParts, OFF_VERSION } from "../../src/host/npm-line.ts";
 const APPROVE = "APPROVE\nno attack indicators found";
 const OUTDATED = JSON.stringify({ tool: { current: "1.0.0", wanted: "1.1.0", latest: "1.1.0" }, "@scope/b": { current: "2.0.0", latest: "3.0.0" } });
 
-function host(o: { outdated?: string[]; outdatedRc?: number; scripts?: string; oldScripts?: string; tarball?: string; updateRc?: Record<string, number>; installs?: Record<string, string>; deps?: string; oldDeps?: string; depsRc?: number; peers?: string; oldPeers?: string; peersRc?: number; landedDeps?: Record<string, string>; lsAllRc?: number; scriptsFor?: Record<string, string>; viewRcFor?: string; present?: Record<string, string> } = {}) {
+function host(o: { outdated?: string[]; outdatedRc?: number; scripts?: string; oldScripts?: string; tarball?: string; updateRc?: Record<string, number>; installs?: Record<string, string>; deps?: string; oldDeps?: string; depsRc?: number; peers?: string; oldPeers?: string; peersRc?: number; landedDeps?: Record<string, string>; lsAllRc?: number; scriptsFor?: Record<string, string>; viewRcFor?: string; present?: Record<string, string>; depsFor?: Record<string, string>; throwOn?: string } = {}) {
   const installed = new Map<string, string>(Object.entries(o.present ?? {}));
   const calls: string[] = [];
   const outdated = [...(o.outdated ?? [OUTDATED, "{}"])];
@@ -23,6 +23,9 @@ function host(o: { outdated?: string[]; outdatedRc?: number; scripts?: string; o
     // The installed versions in OUTDATED are 1.0.0 and 2.0.0; their scripts default to the new ones (no hook change).
     const bare = argv[2]?.replace(/(?!^)@[^@]*$/, "") ?? "";
     if (argv[1] === "view" && o.viewRcFor && argv[2]?.startsWith(`${o.viewRcFor}@`)) return { rc: 1, out: "", err: "" };
+    if (argv[1] === "view" && argv[3] === "dependencies" && o.depsFor) return { rc: 0, out: o.depsFor[argv[2]!] ?? "", err: "" };
+    if (argv[1] === "install" && argv.includes("--dry-run")) return { rc: 0, out: JSON.stringify({ add: [{ name: "fresh", version: "1.2.0", path: "/g/lib/node_modules/hooked/node_modules/fresh" }], change: [] }), err: "" };
+    if (argv[1] === "install" && o.throwOn && argv[3]!.startsWith(`${o.throwOn}@`)) throw new Error("boom");
     if (argv[1] === "view" && argv[3] === "scripts" && o.scriptsFor) return { rc: 0, out: o.scriptsFor[bare] ?? "", err: "" };
     if (argv[1] === "view" && argv[3] === "scripts") return { rc: 0, out: (/@(1|2)\.0\.0$|@7\.2\.3$/.test(argv[2]!) ? o.oldScripts ?? o.scripts : o.scripts) ?? "", err: "" };
     // The registry answers `dependencies optionalDependencies --json` as one object, or nothing when both are empty.
@@ -805,5 +808,54 @@ describe("npmSection: a hold for one package (OUP-907)", () => {
     expect(s.status).toBe(`dry-run OK; FLAGGED — held hooked: ${REASON}`);
     expect(s.log).toContain("dry-run: would upgrade: tool @scope/b");
     expect(installs(h.calls)).toEqual([]);
+  });
+});
+
+describe("npmSection: what a one-package hold must not let through (OUP-907)", () => {
+  const THREE = JSON.stringify({ tool: { current: "1.0.0", latest: "1.1.0" }, hooked: { current: "1.0.0", latest: "1.7.1" }, "@scope/b": { current: "2.0.0", latest: "3.0.0" } });
+  const HOOK = { hooked: '{"postinstall": "node postinstall.mjs"}' };
+  const three = (o: Parameters<typeof host>[0] = {}) => host({ outdated: [THREE, "{}"], scriptsFor: HOOK, present: { hooked: "1.0.0" }, ...o });
+  const installs = (calls: string[]) => calls.filter((c) => c.startsWith("npm install") && !c.includes("--dry-run"));
+  const record = () => ({ log: [] as string[], pending: [] as string[], upgraded: [] as string[], failed: [] as string[], held: [] as string[], errored: false });
+  const deps = (d: Record<string, string>) => JSON.stringify({ dependencies: d });
+
+  test("an added dependency that cannot be read holds all, beside a package with an install script", async () => {
+    const h = three({ depsFor: { "tool@1.1.0": deps({ x: "git+https://x.example/x.git" }) } });
+    const s = await npmSection(h.exec, scripted([APPROVE]).r, opts({ newDep: async () => ({ kind: "unread", why: "unused" }) as never }).o);
+    expect(s.status).toMatch(/^FLAGGED — FLAG: .*an added dependency the reviewer cannot read: tool@1\.1\.0 added dependency x/);
+    expect(installs(h.calls)).toEqual([]);
+  });
+  test("a floor drop holds only its own package", async () => {
+    const h = three({ scriptsFor: {}, depsFor: { "tool@1.0.0": deps({ y: "^2.0.0" }), "tool@1.1.0": deps({ y: "^1.0.0" }) }, present: { tool: "1.0.0" } });
+    const run = record();
+    const s = await npmSection(h.exec, scripted([APPROVE]).r, { ...opts().o, into: run });
+    expect(run.held).toEqual(["tool"]);
+    expect(installs(h.calls)).toEqual(["npm install -g hooked@1.7.1", "npm install -g @scope/b@3.0.0"]);
+    expect(s.status).toContain("FLAGGED — held tool: dependency floor dropped or alias retargeted: tool@1.1.0");
+  });
+  test("a package that depends on a held one is held with it", async () => {
+    const d = deps({ hooked: "^1.0.0" });
+    const h = three({ depsFor: { "tool@1.0.0": d, "tool@1.1.0": d } });
+    const run = record();
+    const s = await npmSection(h.exec, scripted([APPROVE]).r, { ...opts().o, into: run });
+    expect(run.held).toEqual(["tool", "hooked"]);
+    expect(installs(h.calls)).toEqual(["npm install -g @scope/b@3.0.0"]);
+    expect(s.status).toContain("tool depends on held hooked");
+  });
+  test("the reviewer is not asked about a held package's added dependencies", async () => {
+    const h = three({ depsFor: { "hooked@1.7.1": deps({ fresh: "^1.0.0" }) } });
+    const { r, prompts } = scripted([APPROVE]);
+    await npmSection(h.exec, r, opts({ newDep: async (name, version) => ({ kind: "scannable", version, files: 1, paths: [`${name}/i.js`], parts: ["x"] }) }).o);
+    expect(prompts).toHaveLength(1);
+    expect(installs(h.calls)).toHaveLength(2);
+  });
+  test("when every other install fails the line does not read upgraded", async () => {
+    const s = await npmSection(three({ updateRc: { tool: 1, "@scope/b": 1 } }).exec, scripted([APPROVE]).r, opts().o);
+    expect(s.status).toMatch(/^FAILED — @scope\/b; FLAGGED — held hooked: /);
+  });
+  test("a stop part-way still says the hold", async () => {
+    const { o, notices } = opts();
+    await expect(npmSection(three({ throwOn: "tool" }).exec, scripted([APPROVE]).r, o)).rejects.toThrow("boom");
+    expect(notices.join("\n")).toContain("Held: hooked");
   });
 });
