@@ -1694,4 +1694,12 @@ describe("a second daily start (OUP-906)", () => {
     expect(plist).toContain("<string>--skip-if-ok-today</string>");
     expect(plist).toContain("<array>\n    <dict>\n      <key>Hour</key>");
   });
+  test("an installed one-time plist: the note names both of the config's times", async () => {
+    const one = rig({ schedule: { at: "07:00", label: "org.example.oupdate" } });
+    await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG, "--home", "/srv/svc"], CONFIG), one.deps);
+    const two = rig({ schedule: { at: "07:00", again: "19:00", label: "org.example.oupdate" } });
+    two.files.set(TARGET, one.files.get(`${STATE}/schedule/schedule.plist`)!);
+    await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG, "--home", "/srv/svc"], CONFIG), two.deps);
+    expect(two.out.join("\n")).toContain("it runs at 07:00, the config says 07:00, 19:00");
+  });
 });

@@ -481,10 +481,10 @@ export async function scheduleMain(a: ScheduleArgs, deps: ScheduleDeps): Promise
     if (installed !== undefined && installed !== plist && installed.includes(SCHEDULE_MARKER)) {
       const hhmm = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
       // The diff compares lines as a set, so a time with its hour and minute swapped can leave it empty: the two times are named when they differ, and no empty diff is printed.
-      const timeDiffers = installedTimes.length !== 1 || installedTimes[0] !== newMin;
+      const timeDiffers = installedTimes.join() !== newMins.join();
       const diff = lineDiff(installed, plist);
       notes.push(
-        `the installed ${target} differs from the plist this config describes${timeDiffers && installedTimes.length ? `: it runs at ${installedTimes.map(hhmm).join(", ")}, the config says ${hhmm(newMin)}` : ""}${diff.length ? `; diff (- installed, + new):\n${diff.join("\n")}` : ""}`,
+        `the installed ${target} differs from the plist this config describes${timeDiffers && installedTimes.length ? `: it runs at ${installedTimes.map(hhmm).join(", ")}, the config says ${newMins.map(hhmm).join(", ")}` : ""}${diff.length ? `; diff (- installed, + new):\n${diff.join("\n")}` : ""}`,
       );
     }
     same = installed === plist && mine.kind === "loaded";
