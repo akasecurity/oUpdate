@@ -375,6 +375,11 @@ describe("pin-bump leg", () => {
     expect((await setup({ npmLatest: "1.2.4" }).run()).notReviewed).toBeUndefined();
   });
 
+  test("a release artifact whose reviewer gave no answer marks the leg not reviewed", async () => {
+    const held: ReviewResult = { eco: "npm", name: "@scope/cli", from: "1.2.3", to: "1.2.4", decision: "hold", layers: [{ layer: "reviewer", verdict: "error", detail: "no answer" }] };
+    expect((await setup({ npmLatest: "1.2.4", npmReview: held }).run()).notReviewed).toBe(true);
+  });
+
   // Final review: a repeat proposal must not hide a missing proposal or an unpushed branch.
   test("already proposed with no proposal on disk is trouble", async () => {
     const s = setup({ npmLatest: "1.2.4", exists: true });

@@ -145,7 +145,7 @@ async function oneVm(vm: string, leg: OsPackagesLeg, ctx: LegContext, g: OpenGce
   lines.push(...v.lines);
   if (!v.approved) {
     const who = v.first !== "APPROVE" ? `first ${v.first}` : `second ${v.second}`;
-    const notReviewed = v.first === "unavailable" || v.second === "unavailable";
+    const notReviewed = v.first === "unavailable" || v.second === "unavailable" || !!v.unverified;
     return { summary: `blocked (review: ${who}) · held ${inv.candidates.length}`, trouble: true, notReviewed };
   }
   const names = new Set(rules.eligible.map((c) => c.name));

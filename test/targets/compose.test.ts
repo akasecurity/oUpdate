@@ -191,3 +191,19 @@ describe("docker-compose leg", () => {
     expect(most).toBe(1);
   });
 });
+
+describe("docker-compose leg: a short review is marked", () => {
+  test("a second reviewer that fails marks the leg not reviewed", async () => {
+    const { target } = openBroker(scene());
+    const { o, reviewers: rv } = reviewers();
+    const res = await composeLeg(leg(), ctx(target), target, { ...rv, second: { ...o.reviewer, review: async () => { throw new Error("router: 503"); } } });
+    expect(res).toMatchObject({ summary: "blocked (1 changed — review: second unavailable)", notReviewed: true });
+  });
+
+  test("a FLAG from an unverified answer stands and marks the leg not reviewed", async () => {
+    const { target } = openBroker(scene());
+    const { r, reviewers: rv } = reviewers();
+    const res = await composeLeg(leg(), ctx(target), target, { ...rv, first: { ...r.reviewer, review: async () => "hello", lastUnverified: () => true } });
+    expect(res).toMatchObject({ summary: "blocked (1 changed — review: first FLAG)", notReviewed: true, parity: { verdict: { first: "FLAG", second: "not asked" } } });
+  });
+});
