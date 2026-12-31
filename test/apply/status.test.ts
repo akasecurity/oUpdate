@@ -181,7 +181,8 @@ describe("now", () => {
       if (argv.join(" ") === "brew update") handlers.get("uncaughtException")!(new Error("stray"));
       return h.exec(argv, opts);
     };
-    const proc = { on: (event: string, f: (e: unknown) => void) => handlers.set(event, f), exit: () => atExit.push(read(dir).now) };
+    // The process's two kinds of listener take different arguments.
+    const proc = { on: (event: string, f: (x: any) => void) => void handlers.set(event, f), exit: () => atExit.push(read(dir).now) };
     await applyMain({ mode: "apply", config, dryRun: false, host: "hosta" }, { exec, fs: h.fs, statusDir: dir, proc, err: () => {}, out: () => {}, signals: { on: () => {}, off: () => {} }, now: NOW });
     expect(atExit).toEqual(["idle"]);
   });
@@ -200,7 +201,7 @@ describe("the reason of each kind of hold reaches the file", () => {
   });
   test("a cask definition weaker than the approved one", async () => {
     const files = { "/state.test/cask-approved.json": JSON.stringify({ app: { sha256: "hex", url: "https" } }) };
-    const got = await held({ lsof: [{ rc: 1, out: "" }], casks: "app", caskTaps: { app: "homebrew/cask" }, verbose: "app (1.0) != 1.1", caskDefs: { app: { sha256: "no_check", url: "https://example.test/app.dmg" } }, files });
+    const got = await held({ lsof: ["COMMAND PID USER FD TYPE DEVICE SIZE NODE NAME\nlaunchd 1 root txt REG 1,4 1 2 /sbin/launchd\n"], casks: "app", caskTaps: { app: "homebrew/cask" }, verbose: "app (1.0) != 1.1", caskDefs: { app: { sha256: "no_check", url: "https://example.test/app.dmg" } }, files });
     expect(got).toMatchObject([{ id: "cask:app", reason: { code: "cask-definition", text: "sha256 hex -> no_check" } }]);
   });
   test("an app bundle the updater holds", async () => {

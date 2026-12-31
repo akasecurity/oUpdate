@@ -1,6 +1,6 @@
 // OUP-914: the "models" part of the status file (apply/status-models.ts).
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { CLAIM_FILE_MAX, ENTRY_CLAIMS_MAX, ENTRY_FILES_MAX, modelsStatus, parseClaims, realIo, type Claim, type ModelsIo, type ModelsStatus } from "../../src/apply/status-models.ts";
@@ -261,7 +261,7 @@ describe("bounds", () => {
     expect(byId(s, `${d}/cache/a`).unclaimed).toBe(false);
   });
   test("the file is cut to its bound, largest entries kept, and left counts the rest", async () => {
-    const entry = (i: number) => ({ id: `/m/${"n".repeat(200)}${i}`, bytes: 5000 - i, sharedBytes: 0, modified: null, source: null, claims: [], unclaimed: null });
+    const entry = (i: number) => ({ id: `/m/${"n".repeat(200)}${i}`, bytes: 5000 - i, sharedBytes: 0, modified: null, source: null, claims: [], unclaimed: null, removable: true });
     const listed = { state: "listed" as const, readAt: "r", roots: [], claimSources: [], entries: Array.from({ length: 3000 }, (_, i) => entry(i)), left: 0, clonesDetected: false as const };
     const text = statusText(buildStatus({ computer: "h", generatedAt: "g", now: "idle", run: { started: "s", ended: "e", rc: 0, stopped: false, settled: true, upgraded: [], failed: [] }, held: [], behind: [], models: listed }));
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(STATUS_MAX_BYTES);
@@ -449,7 +449,7 @@ describe("large and odd trees", () => {
     const count = 1_100_000;
     const stat = (kind: "dir" | "file", ino: number) => ({ isDirectory: () => kind === "dir", isFile: () => kind === "file", isSymbolicLink: () => false, dev: 1n, ino: BigInt(ino), nlink: 1n, size: 1n, mtimeMs: 5n }) as never;
     const virtual: ModelsIo = {
-      lstat: async (p) => (/\/f\d+$/.test(p) ? stat("file", Number(p.slice(p.lastIndexOf("f") + 1))) : stat("dir", 0)),
+      lstat: async (p) => (/\/f\d+$/.test(p) ? stat("file", Number(p.slice(p.lastIndexOf("f") + 1))) : stat("dir", -1 - p.length)),
       readdir: async (p) => (p === "/v" ? ["m"] : p === "/v/m" ? Array.from({ length: count }, (_, i) => `f${i}`) : []),
       readlink: async () => "",
       head: async () => undefined,
@@ -531,4 +531,81 @@ test("anything that throws in the status step is one note, and the run keeps its
   const res = await applyHost(testConfig(), h.exec, h.fs, { dryRun: false, statusDir: dir, reviewer: scripted([], "APPROVE").r, typeB: fakeTypeB(0).typeB });
   expect(res.rc).toBe(0);
   expect(res.log.filter((l) => l.includes("status file"))).toEqual(["  note: status file not written: no home"]);
+});
+
+/** Whether this file system takes another case or another Unicode form for the same name (macOS by default). */
+const probe = join(base, "probe-é");
+writeFileSync(probe, "");
+const folds = existsSync(join(base, "PROBE-É")) && existsSync(join(base, "probe-e\u0301"));
+const firmlink = existsSync(`/System/Volumes/Data${base}`);
+
+describe("claims and roots match a file by its identity, not by its spelling", () => {
+  test.skipIf(!folds)("a claim in another case or Unicode form keeps the entry", async () => {
+    const d = box();
+    file(`${d}/m/Org/Modèle/config.json`);
+    file(`${d}/m/free/x`);
+    for (const path of [`${d}/M/ORG/MODÈLE`, `${d}/m/org/mode\u0300le/CONFIG.json`]) {
+      const s = await list({ dirs: [`${d}/m`], claims: [claim(path)] });
+      expect([path, byId(s, `${d}/m/Org/Modèle`).unclaimed, byId(s, `${d}/m/free`).unclaimed]).toEqual([path, false, true]);
+    }
+  });
+  test.skipIf(!folds)("one folder written in two cases is one root", async () => {
+    const d = box();
+    file(`${d}/m/a/x`);
+    const s = await list({ dirs: [`${d}/m`], extraRoots: [`${d}/M`] });
+    expect([s.roots.length, ids(s)]).toEqual([1, [`${d}/m/a`]]);
+  });
+  test.skipIf(!firmlink)("a claim through the data volume's spelling keeps the entry", async () => {
+    const d = box();
+    file(`${d}/m/a/x`);
+    file(`${d}/m/free/x`);
+    for (const path of [`/System/Volumes/Data${d}/m/a`, `/System/Volumes/Data${d}/m/a/x`]) {
+      const s = await list({ dirs: [`${d}/m`], claims: [claim(path)] });
+      expect([byId(s, `${d}/m/a`).unclaimed, byId(s, `${d}/m/free`).unclaimed]).toEqual([false, true]);
+    }
+    const s = await list({ dirs: [`${d}/m`], extraRoots: [`/System/Volumes/Data${d}/m`] });
+    expect(s.roots.length).toBe(1);
+  });
+});
+
+describe("a claim path that is not there", () => {
+  test("strictly under a listed root it is harmless", async () => {
+    const d = box();
+    file(`${d}/m/free/x`);
+    const s = await list({ dirs: [`${d}/m`], claims: [claim(`${d}/m/gone/model`)] });
+    expect(byId(s, `${d}/m/free`).unclaimed).toBe(true);
+  });
+  test("anywhere else, or behind a dangling link, leaves nothing unclaimed and is named", async () => {
+    const d = box();
+    file(`${d}/m/free/x`);
+    const serve = box();
+    link(`${serve}/nowhere`, `${d}/m/dangling`);
+    link(`${d}/m/gone`, `${serve}/to-gone`);
+    const absent = `${d}/absent-root`;
+    for (const path of [`${serve}/not/there`, `${d}/m/dangling/x`, `${d}/m/dangling`, `${serve}/to-gone/x`, `${absent}/x`, absent]) {
+      const s = await list({ dirs: [`${d}/m`, absent], claims: [claim(path, { kind: "router" })] });
+      expect([path, byId(s, `${d}/m/free`).unclaimed]).toEqual([path, null]);
+      expect(s.claimSources).toContainEqual({ kind: "router", state: "unreadable", path });
+    }
+  });
+});
+
+test("a -spare folder that is another name of a listed one still claims what it is", async () => {
+  const d = box();
+  file(`${d}/m/org/model/config.json`);
+  file(`${d}/m/free/x`);
+  link(`${d}/m/org`, `${d}/m-spare`);
+  const whole = await list({ dirs: [`${d}/m`], extraRoots: [`${d}/m/org`], claims: [] });
+  expect(byId(whole, `${d}/m/org/model`)).toMatchObject({ unclaimed: false, claims: [{ why: "kept on purpose" }] });
+  expect(byId(whole, `${d}/m/free`).unclaimed).toBe(true);
+});
+
+test("'..' is taken after the link before it is followed", async () => {
+  const d = box();
+  const serve = box();
+  file(`${d}/m/a/x`);
+  file(`${d}/m/b/x`);
+  link(`${d}/m/a`, `${serve}/l`);
+  const s = await list({ dirs: [`${d}/m`], claims: [claim(`${serve}/l/../b`)] });
+  expect([byId(s, `${d}/m/b`).unclaimed, byId(s, `${d}/m/a`).unclaimed]).toEqual([false, true]);
 });

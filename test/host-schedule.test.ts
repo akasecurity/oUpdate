@@ -1756,6 +1756,12 @@ describe("a second daily start (OUP-906)", () => {
     await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG], CONFIG), r.deps);
     expect(r.out.join("\n")).toContain("is missing, so a run writes no status file. To make it for a job that runs as svc: sudo /usr/bin/install -d -o svc");
   });
+  test("with no apply.schedule, a folder that is another user's is said too", async () => {
+    // Fails on: the uid passed to the folder check where there is no schedule.
+    const r = rig({ schedule: null, deps: { folder: () => ({ dir: true, uid: 0, mode: 0o755 }) } });
+    await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG], CONFIG), r.deps);
+    expect(r.out.join("\n")).toContain("is not owned by the job's user");
+  });
   test("the prepared script makes the status folder oupdate writes to", async () => {
     // Fails on: the statusDir scheduleMain passes to installScript.
     const r = rig({ schedule: { at: "07:00", label: "org.example.oupdate" } });

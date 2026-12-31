@@ -383,7 +383,7 @@ export async function scheduleMain(a: ScheduleArgs, deps: ScheduleDeps): Promise
     out(`no apply.schedule in ${config}: nothing to do`);
     // A job scheduled by hand has no script that makes the folder.
     const user = (deps.invoker ?? userInfo()).username;
-    const fault = (deps.platform ?? process.platform) === "darwin" ? statusFolderFault(deps, undefined) : undefined;
+    const fault = (deps.platform ?? process.platform) === "darwin" ? statusFolderFault(deps, (deps.uid ?? (() => process.getuid?.() ?? -1))()) : undefined;
     if (fault) out(`note: the status folder ${STATUS_DIR} ${fault}, so a run writes no status file. To make it for a job that runs as ${user}: ${makeStatusFolder(user)}`);
     return 0;
   }
