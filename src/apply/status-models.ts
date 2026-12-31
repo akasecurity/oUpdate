@@ -11,7 +11,7 @@
 import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, readdir, readlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, posix } from "node:path";
-import { clean } from "./freshness.ts";
+import { plainLine } from "./fail-text.ts";
 import { isoZone } from "./last-run.ts";
 import { REPO_ID, recordedCommit, type ModelsConfig, type ModelsFs } from "./model-notices.ts";
 
@@ -413,7 +413,9 @@ async function reach(io: ModelsIo, groups: string[][], listed: Listed[], roots: 
         try {
           const st = await io.lstat(p);
           if (st.isSymbolicLink()) {
-            const { real, hops } = await resolveAll(io, p);
+            const { real, hops, missing } = await resolveAll(io, p);
+            // It leads nowhere now (a mount that is not there, say), so what it keeps cannot be told.
+            if (missing) sure = false;
             return open([real], hops);
           }
           if (!st.isDirectory()) return open([]);
@@ -511,7 +513,7 @@ export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsSta
   const claim = (c: Claim) => {
     const key = JSON.stringify([c.kind, c.by, c.why, c.until ?? null]);
     let g = groups.get(key);
-    if (!g) groups.set(key, (g = { paths: [], shown: { kind: c.kind, by: clean(c.by), why: clean(c.why), until: c.until === undefined ? null : clean(c.until) } }));
+    if (!g) groups.set(key, (g = { paths: [], shown: { kind: c.kind, by: plainLine(c.by), why: plainLine(c.why), until: c.until === undefined ? null : plainLine(c.until) } }));
     g.paths.push(full(c.path));
   };
 

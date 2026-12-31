@@ -32,7 +32,7 @@ export interface LaneEnv {
   /** The real path (symlinks resolved); undefined when it does not exist or cannot be read. */
   realpath: (path: string) => Promise<string | undefined>;
   /** One chunked review of an item's file diff; approved only on APPROVE of every chunk. */
-  review: (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => Promise<{ approved: boolean; reason?: string; noVerdict?: true; spent?: true; findings?: string }>;
+  review: (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => Promise<{ approved: boolean; reason?: string; noVerdict?: true; spent?: true; findings?: string; calls?: number }>;
   notify: (text: string) => Promise<void | boolean>;
   host: string;
   log: string[];
@@ -346,6 +346,8 @@ interface VerdictEntry {
   reason?: string;
   /** The reviewer's own risk lines of a FLAG. */
   findings?: string;
+  /** A FLAG of a completed review (false: none was made, as with a diff too large to ask about). Absent: an older entry. */
+  reviewed?: boolean;
   at: string;
   /** The DIFF_FORMAT the reviewer was shown. */
   format?: number;
@@ -621,7 +623,8 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
           res.held.push(`${label}:${p.id}`);
           const why = partText(ok.reason ?? "review FLAG");
           (res.why ??= new Map()).set(`${label}:${p.id}`, why);
-          (res.canAllow ??= new Map()).set(`${label}:${p.id}`, !ok.noWaiver);
+          const allow = ok.noWaiver ? false : ok.canAllow;
+          if (allow !== undefined) (res.canAllow ??= new Map()).set(`${label}:${p.id}`, allow);
           if (ok.findings) (res.findings ??= new Map()).set(`${label}:${p.id}`, ok.findings);
           if (ok.noWaiver) {
             log(`${label}: ${p.id} held: ${why}`);
@@ -815,7 +818,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
   }
 
   /** The verdict for this candidate: a waiver, a stored verdict for the same plugin and tree hash, else a review (stored). */
-  async function decide(label: string, p: I, to: string, upgrade: string, hash: string, old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): Promise<{ approved: boolean; reason?: string; detail?: string; noWaiver?: true; findings?: string }> {
+  async function decide(label: string, p: I, to: string, upgrade: string, hash: string, old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): Promise<{ approved: boolean; reason?: string; detail?: string; noWaiver?: true; findings?: string; canAllow?: boolean }> {
     // Before any waiver: the update of such a candidate would only be installed and rolled back.
     const always = adapter.holdAlways?.(old, now);
     if (always) return { approved: false, reason: always, noWaiver: true };
@@ -830,23 +833,24 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
     // A waiver releases every hold on the candidate, so the files that cannot be read are named beside any other.
     const unread = unreadHold(old, now);
     const and = (s: string) => (other ? `${s}, ${other}` : s);
-    if (unread) return { approved: false, reason: and(unread.say), detail: and(unread.detail) };
-    if (other) return { approved: false, reason: other };
+    // A waiver for these skips the review, which has not been made: not one to offer.
+    if (unread) return { approved: false, reason: and(unread.say), detail: and(unread.detail), canAllow: false };
+    if (other) return { approved: false, reason: other, canAllow: false };
     const stored = verdicts.find((v) => v.id === p.id && v.sha256 === hash);
     if (stored && stored.verdict !== "SPENT") {
       log(`${label}: ${p.id} ${verText(to)}: ${stored.verdict} stored ${stored.at.slice(0, 10)} for sha256 ${hash}`);
       if (stored.verdict === "APPROVE") return { approved: true };
-      return { approved: false, reason: stored.reason ?? "review FLAG", ...(typeof stored.findings === "string" ? { findings: stored.findings } : {}) };
+      return { approved: false, reason: stored.reason ?? "review FLAG", ...(typeof stored.findings === "string" ? { findings: stored.findings } : {}), ...(typeof stored.reviewed === "boolean" ? { canAllow: stored.reviewed } : {}) };
     }
     if (stored && stored.runs! >= SPENT_RUNS) {
       log(`${label}: ${p.id} ${verText(to)}: out of review time ${stored.runs} runs in a row, stored ${stored.at.slice(0, 10)} for sha256 ${hash}`);
       // Held for as long as it is the candidate: marked changed, so the write puts it at the end and newer entries do not push it out.
       changed.add(verdictKey(p.id, hash));
-      return { approved: false, reason: SPENT_HELD };
+      return { approved: false, reason: SPENT_HELD, canAllow: false };
     }
     const key = verdictKey(p.id, hash);
     const again = spentNow.get(key);
-    if (again) return { approved: false, reason: again };
+    if (again) return { approved: false, reason: again, canAllow: false };
     const diff = treeDiff(old, now, adapter.word);
     if (!diff) {
       log(`${label}: ${p.id} ${verText(to)}: no file changes`);
@@ -865,13 +869,14 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
       changed.add(key);
       if (runs >= SPENT_RUNS) reason = SPENT_HELD;
       spentNow.set(key, reason!);
-      return { approved: false, reason };
+      return { approved: false, reason, canAllow: false };
     }
+    const completed = !r.noVerdict && r.calls !== 0;
     // No verdict (see ChunkedReviewResult.noVerdict) is not stored, so the next run asks again. The reason's words decide nothing: they are the reviewer's own.
     if (r.approved || !r.noVerdict) {
-      verdicts.push({ id: p.id, sha256: hash, verdict: r.approved ? "APPROVE" : "FLAG", ...(reason ? { reason } : {}), ...(!r.approved && r.findings ? { findings: r.findings } : {}), at: new Date().toISOString(), format: DIFF_FORMAT });
+      verdicts.push({ id: p.id, sha256: hash, verdict: r.approved ? "APPROVE" : "FLAG", ...(reason ? { reason } : {}), ...(!r.approved && r.findings ? { findings: r.findings } : {}), ...(r.approved ? {} : { reviewed: completed }), at: new Date().toISOString(), format: DIFF_FORMAT });
       changed.add(key);
     }
-    return { approved: r.approved, ...(reason ? { reason } : {}), ...(!r.approved && !r.noVerdict && r.findings ? { findings: r.findings } : {}) };
+    return { approved: r.approved, ...(reason ? { reason } : {}), ...(!r.approved && !r.noVerdict && r.findings ? { findings: r.findings } : {}), ...(r.approved ? {} : { canAllow: completed }) };
   }
 }

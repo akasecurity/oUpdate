@@ -541,6 +541,17 @@ describe("apply", () => {
   test("a FLAG holds the plugin with its waiver hash, updates nothing, and the stored FLAG is not reviewed again", async () => {
     // Fails on: the `!ok.approved` hold in applyOne: a FLAGged plugin was updated.
     const w = thirdWorld({ verdict: { approved: false, reason: "quoted line", findings: "quoted line" } as { approved: boolean; reason: string } });
+    // OUP-914: a waiver skips the review, so it may be offered only where a review was completed.
+    for (const [kind, verdict, want] of [
+      ["no reviewer", { approved: false, reason: "reviewer unavailable", noVerdict: true }, false],
+      ["out of time", { approved: false, reason: "time", noVerdict: true, spent: true }, false],
+      ["nothing asked", { approved: false, reason: "diff too large", calls: 0 }, false],
+      ["a bare FLAG", { approved: false, reason: "FLAG", calls: 1 }, true],
+    ] as const) {
+      const one = thirdWorld({ verdict: verdict as { approved: boolean; reason: string } });
+      const got = [(await one.go()).canAllow?.get(".claude-example:t@third-mkt"), (await one.go()).canAllow?.get(".claude-example:t@third-mkt")];
+      expect([kind, ...got]).toEqual([kind, want, want]);
+    }
     const r = await w.go();
     const hash = treeHash(NEW);
     expect(r.rows).toEqual([`.claude-example: 0 current; t@third-mkt 1.0.0 -> 1.1.0 held (review FLAG: quoted line) waive sha256 ${hash}`]);

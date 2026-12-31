@@ -1,11 +1,12 @@
 // OUP-914 points 9 to 11: disk, what a hold allows, the next run and the line of a failure.
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { errorLine, plainLine } from "../../src/apply/fail-text.ts";
 import { isoZone } from "../../src/apply/last-run.ts";
-import { wayBackOf } from "../../src/apply/status.ts";
+import { buildStatus, wayBackOf } from "../../src/apply/status.ts";
+import { modelsStatus } from "../../src/apply/status-models.ts";
 import { diskOf, nextRun, type DiskIo } from "../../src/apply/status-machine.ts";
 import type { Exec } from "../../src/apply/exec.ts";
 import type { ApplyFs } from "../../src/apply/fs.ts";
@@ -135,4 +136,46 @@ describe("nextRun", () => {
     const { doc } = await run({ ...BREW, files: { "/Library/LaunchDaemons/org.example.job.plist": plist([[3, 0]]) } }, { cfg: { schedule: { at: "03:00", label: "org.example.job" } } });
     expect(doc.nextRun).toMatch(/T03:00:00/);
   });
+});
+
+describe("nothing that looks like a credential reaches the file", () => {
+  // Built from parts when the test runs, so no scanner takes a line of this file for a credential.
+  const value = ["Zq7", "Lm2", "Xv9", "Rt4", "Bn8"].join("");
+  const ESC = String.fromCharCode(27);
+  const word = (...parts: string[]) => parts.join("");
+  const cases: [string, string][] = [
+    ["a registry token setting", `npm error //registry.example/:${word("_auth", "Token")}=${value}`],
+    ["a camel-case name", `Error: ${word("access", "Token")}=${value}`],
+    ["an upper-case name", `Error: ${word("NPM", "TOKEN")}=${value}`],
+    ["a glued word", `Error: ${word("my", "password")}: ${value}`],
+    ["a signed link", `Error: GET https://h.example/x?${word("si", "g")}=${value} failed`],
+    ["a coloured value", `Error: ${ESC}[33m${word("gh", "p_")}${value}${value}${ESC}[0m refused`],
+  ];
+  test.each(cases)("%s is masked in a failure, findings, a reason and a claim", async (_n, line) => {
+    const claims = [{ path: join(root, "claimed"), kind: "served" as const, by: line, why: line, until: line }];
+    mkdirSync(join(root, "claimed", "m"), { recursive: true });
+    writeFileSync(join(root, "claimed", "m", "x"), "x");
+    const models = await modelsStatus({ dirs: [join(root, "claimed")], sources: {}, claims }, { home: root });
+    const doc = buildStatus({ computer: "h", generatedAt: "g", now: "idle", run: { started: "s", ended: "e", rc: 1, stopped: false, settled: false, upgraded: [], failed: ["f"] }, held: [{ kind: "npm", name: "n", why: line, findings: line }], behind: [], failText: new Map([["f", line]]), models });
+    expect(doc.models.entries[0]!.claims).toHaveLength(1);
+    expect(JSON.stringify(doc)).not.toContain(value);
+  });
+});
+
+test("nextRun follows what the next start will do when a late failure unsettles the day", async () => {
+  const label = "org.example.job";
+  const plist = `<string>host</string><string>--apply</string><string>--skip-if-ok-today</string><key>StartCalendarInterval</key><dict><key>Hour</key><integer>23</integer><key>Minute</key><integer>59</integer></dict>`;
+  const once = async (late: boolean) => {
+    const dir = mkdtempSync(join(root, `n${++n}-`));
+    chmodSync(dir, 0o755);
+    const h = fakeHost({ ...BREW, files: { [`/Library/LaunchDaemons/${label}.plist`]: plist } });
+    let calls = 0;
+    await applyHost(testConfig({ schedule: { at: "23:59", label } }), h.exec, h.fs, { dryRun: false, statusDir: dir, reviewer: scripted([], "APPROVE").r, typeB: fakeTypeB(0).typeB, cliRc: () => (++calls > 1 && late ? 1 : undefined) });
+    const doc = JSON.parse(readFileSync(join(dir, "status.json"), "utf8"));
+    return [doc.lastRun.settled, new Date(doc.nextRun).getDate()];
+  };
+  const today = new Date().getDate();
+  const tomorrow = new Date(Date.now() + 86_400_000).getDate();
+  expect(await once(false)).toEqual([true, tomorrow]);
+  expect(await once(true)).toEqual([false, today]);
 });

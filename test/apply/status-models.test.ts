@@ -609,3 +609,12 @@ test("'..' is taken after the link before it is followed", async () => {
   const s = await list({ dirs: [`${d}/m`], claims: [claim(`${serve}/l/../b`)] });
   expect([byId(s, `${d}/m/b`).unclaimed, byId(s, `${d}/m/a`).unclaimed]).toEqual([false, true]);
 });
+
+test("a dangling link inside a claimed folder leaves nothing unclaimed", async () => {
+  const d = box();
+  const serve = box();
+  file(`${d}/m/free/x`);
+  link(`${serve}/not-mounted/weights`, `${serve}/claimed/w`);
+  const s = await list({ dirs: [`${d}/m`], claims: [claim(`${serve}/claimed`)] });
+  expect(byId(s, `${d}/m/free`).unclaimed).toBeNull();
+});

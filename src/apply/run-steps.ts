@@ -17,7 +17,7 @@ import type { TreeLimits, TreeSide } from "./tree.ts";
 import { staleKegCheck } from "./kegs.ts";
 import { MAS_NOT_CHECKED } from "./summary-text.ts";
 import { DEFAULT_FRESHNESS, behindList, daysBetween, freshnessRows, isDay, oneLine, recordFreshness, type Behind, type FreshKind } from "./freshness.ts";
-import { isoZone, lastOkOf, lastRunPath, writeLastRun } from "./last-run.ts";
+import { isoZone, lastOkOf, lastRunPath, okToday, writeLastRun } from "./last-run.ts";
 import { reportNewVersions } from "./new-versions.ts";
 import { heldItems, wayBackOf, writeStatus } from "./status.ts";
 import { diskOf, nextRun } from "./status-machine.ts";
@@ -857,7 +857,10 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
         if (note) failText.set(n, note);
       }
       const disk = await diskOf(cfg.models?.dirs ?? [], rt.fs.home);
-      const next = await nextRun({ label: cfg.schedule?.label, fs: rt.fs, exec: rt.exec, now: new Date(), settled: endRc === 0 && !stoppedRun && !outage });
+      // Whether today's later start is skipped is asked as that start asks it (okToday, after last-run.json is written). With the OS-update step
+      // still to come, which can leave a follow-up owed, the earlier start is named.
+      const nextStart = async () => nextRun({ label: cfg.schedule?.label, fs: rt.fs, exec: rt.exec, now: new Date(), settled: !cfg.osUpdate.enabled && (await okToday(rt.fs, cfg.stateDir, new Date())) });
+      let next = await nextStart();
       // Read once, after last-run.json: it never throws, is bounded in time and stops with the run.
       const listed = await modelsStatus(cfg.models, { home: rt.fs.home, stopping: () => !!opts.isStopping?.() || execStopping() });
       const status = (endedRc: number, endedFailed: string[], settled: boolean, into: string[]) =>
@@ -866,6 +869,7 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
       const amend = amendLastRun;
       amendLastRun = async (lateRc, lateFailed) => {
         await amend?.(lateRc, lateFailed);
+        next = await nextStart();
         // The first write already said why there is no file.
         status(lateRc, lateFailed, false, []);
       };
