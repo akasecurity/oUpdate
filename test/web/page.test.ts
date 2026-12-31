@@ -196,6 +196,10 @@ describe("drawing", () => {
     }));
     return root;
   };
+  test("a reading dated ahead of the clock is not current", () => {
+    const page = view(status({ models: models([entry("/m/a")], { readAt: iso(2, 0, 30) }) }), NOW)!;
+    expect(page.models.listed).toEndWith("This listing is old.");
+  });
   test("names, paths and reasons are text, never markup or elements", () => {
     const root = draw();
     for (const part of [`${bad} reason`, `${bad} saw`, `/m/${bad}`, `${bad} failed`]) expect(root.text()).toContain(part);

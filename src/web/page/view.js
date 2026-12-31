@@ -29,8 +29,8 @@ function when(iso, now) {
 }
 
 const dated = (d) => (Number.isNaN(d.getTime()) ? "a time that is not known" : `${day(d)}, ${clock(d)}`);
-/** Whether a reading of that time still counts as now's: under 24 hours old. */
-const fresh = (d, now) => now - d < 24 * 3600 * 1000;
+/** Whether a reading of that time still counts as now's: under 24 hours old, and not from a clock that runs ahead. */
+const fresh = (d, now) => now - d < 24 * 3600 * 1000 && d - now < 5 * 60 * 1000;
 
 /**
  * What the file's content was read at. Not generatedAt: a run that starts, or ends without a reading, renews that and
