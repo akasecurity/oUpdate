@@ -80,7 +80,7 @@ export interface GlobalsBackend {
   label: "bun";
   /** What is outdated; flagged: current packages whose installed bytes are not the registry's (held, never updated by the lane); missing: the manager is not on this host (not managed here); why: the query failed. */
   outdated: () => Promise<{ map: Map<string, Outdated>; flagged?: string[]; /** Installed at a tag or another spec that another package's install can move. */ loose?: Set<string> } | { missing: true } | { why: string; flagged?: string[] }>;
-  install: (pkg: string, version: string) => Promise<{ rc: number }>;
+  install: (pkg: string, version: string) => Promise<{ rc: number; out?: string; err?: string; timedOut?: boolean }>;
   installed: (pkg: string) => Promise<string | undefined>;
   /** The added dependencies whose landed version is not the one the review read ("dep 1.1.0, read 1.0.0"): the manager's own tree read; absent: not compared. */
   nested?: (pkg: string, read: [string, string][]) => Promise<string[]>;

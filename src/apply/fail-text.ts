@@ -5,8 +5,8 @@ import { failureTail } from "./failure-tail.ts";
 import { clean } from "./freshness.ts";
 
 /** The tool's first "Error" line, stderr first; undefined when it printed none. */
-export function errorLine(res: { out: string; err: string }): string | undefined {
-  return `${res.err}\n${res.out}`.split("\n").find((l) => /^\s*(?:Error\b|error[: ]|npm (?:error|ERR!) )/.test(l));
+export function errorLine(res: { out?: string; err?: string }): string | undefined {
+  return `${res.err ?? ""}\n${res.out ?? ""}`.split("\n").find((l) => /^\s*(?:Error\b|error[: ]|npm (?:error|ERR!) )/.test(l));
 }
 
 /**
