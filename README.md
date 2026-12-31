@@ -498,6 +498,10 @@ The roots are each `apply.models.dirs` folder, its `<folder>-spare` sibling when
 - A claim on a folder covers what is under it, and what the links under it point at, followed wherever they lead. A claim on one file keeps what the links of its whole model point at. Where a claimed path cannot be followed or read, entries without a claim are `null`. Everything in a `-spare` folder is claimed ("kept on purpose").
 - `unclaimed` is `true` only when at least one claim source is configured, every one was read, and the listing is complete. Otherwise an entry without a claim has `null`: not known.
 
+#### Status page (`oupdate web`)
+
+`oupdate web [--port N]` shows the status file as a page at `http://127.0.0.1:8914/` (macOS only for now): what is behind and for how long, what is held and why, the disk, the model copies and the last run. It is read only: it has no way to answer a hold or remove anything. It listens on `127.0.0.1` only, answers `GET` for its own files and `/status.json` (the text `status --json` prints), checks the `Host` header and sends no CORS header. There is no login: **any local account on the computer can open the page**, as it can already read the status file. It runs until you stop it.
+
 #### Let oUpdate write its own schedule (`apply.schedule`)
 
 Instead of copying a printed plist by hand, put the schedule in the config and let `oupdate host --schedule` make the host match it. It is off by default: with no `schedule` key nothing changes.
