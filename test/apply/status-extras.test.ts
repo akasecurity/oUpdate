@@ -32,6 +32,10 @@ describe("held: findings, undo, canAllow", () => {
     const { doc } = await run({ npmOutdated: NPM }, { cfg: { npm: "npm" }, reply: "FLAG odd name" });
     expect(doc.held).toMatchObject([{ id: "npm:tool", findings: "FLAG odd name", undo: "no", canAllow: false }]);
   });
+  test("findings leave out a bare verdict word", async () => {
+    const { doc } = await run({ npmOutdated: NPM }, { cfg: { npm: "npm" }, reply: "FLAG\n\nthe script reads a key file\nand sends it away" });
+    expect(doc.held[0].findings).toBe("the script reads a key file; and sends it away");
+  });
   test("a Type B hold is under held with its findings, and not under behind", async () => {
     const { doc } = await run({ formulas: "svc", verbose: "svc (0.1) < 0.2", formulaTaps: { svc: "example/svc" } }, { tbRc: 1 });
     expect(doc.held).toMatchObject([{ id: "formula:svc", from: "0.1", to: "0.2", reason: { code: "review", text: "review FLAG" }, findings: "fixture FLAG", canAllow: false }]);
@@ -123,6 +127,7 @@ describe("nextRun", () => {
     expect(await next(undefined)).toBeNull();
     expect(await next(plist([[3, 0]]).replace("--apply", "--readiness"))).toBeNull();
     expect(await next(plist([[3, 0]], "<key>Weekday</key>"))).toBeNull();
+    expect(await next(plist([[3, 0]], "<key>StartInterval</key><integer>60</integer>"))).toBeNull();
     expect(await next(plist([[3, 0]]), { rc: 113 })).toBeNull();
     expect(await next(plist([[3, 0]]), { disabled: "org.example.job" })).toBeNull();
   });
