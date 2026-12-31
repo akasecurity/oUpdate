@@ -60,6 +60,6 @@ const USERINFO = /\/\/[^\s/@:"'<>]*:[^\s"'<>]*@/g;
  * from the masks), then tokens and URL passwords, then failureTail's strict masks, those for text a command printed.
  */
 export function plainLine(text: string): string {
-  const bare = stripTerminal(text.replace(SEQUENCES, "").replace(/[\t\r\n\u2028\u2029]+/g, " ").replace(/[\x00-\x1f\x7f-\x9f]/g, ""));
+  const bare = stripTerminal(text.replace(SEQUENCES, "").replace(/[\t\r\n\u2028\u2029]+/g, " "));
   return clean(failureTail(bare.replace(USERINFO, "//").replace(TOKENS, "…"))[0] ?? "");
 }
