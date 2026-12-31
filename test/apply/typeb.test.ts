@@ -267,6 +267,17 @@ describe("awaitingTapApproval", () => {
   });
 });
 
+describe("holds for the status file (OUP-914)", () => {
+  test("a reviewer's FLAG is held with its words as findings; a hold before any review has none", async () => {
+    const flagged = await upgradeRun({}, scripted([], FLAG).r);
+    expect(flagged.run.holds).toEqual([{ name: `${TAP}/tool`, why: expect.stringContaining("indicator 5"), findings: expect.stringContaining("indicator 5") }]);
+    const early = await upgradeRun({ newVersion: "0.8.6rc1" }, scripted([], APPROVE).r);
+    expect(early.run.holds).toEqual([{ name: `${TAP}/tool`, why: "prerelease version held" }]);
+    const down = await upgradeRun({}, { name: "down", review: async () => Promise.reject(new Error("unreachable")) });
+    expect(down.run.holds![0]).not.toHaveProperty("findings");
+  });
+});
+
 describe("a prerelease formula version is held unless the host allows it", () => {
   test("0.8.6rc1 is held with no reviewer call and a notice; the upgrade is never run", async () => {
     const { r, prompts } = scripted([], APPROVE);

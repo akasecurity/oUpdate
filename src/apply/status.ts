@@ -8,6 +8,9 @@ import { join } from "node:path";
 import pkg from "../../package.json";
 import { clean, oneLine, type Behind } from "./freshness.ts";
 import { isoZone } from "./last-run.ts";
+import type { ApplyConfig } from "./config.ts";
+import { plainLine } from "./fail-text.ts";
+import type { Disk } from "./status-machine.ts";
 import { last, type BrewState } from "./run-ctx.ts";
 import { noModels, type ModelsStatus } from "./status-models.ts";
 
@@ -24,12 +27,29 @@ export interface HeldItem {
   /** The hold's reason, where the run has it as data, and what made the hold. */
   why?: string;
   code?: string;
+  findings?: string;
+  canAllow?: boolean;
 }
 
 /** A lane's held names, and the reason of each where it recorded one. */
 export interface LaneHolds {
   held: string[];
   why?: Map<string, string>;
+  findings?: Map<string, string>;
+  canAllow?: Map<string, boolean>;
+}
+
+/** Whether the run can take an update of this package back: "yes" only where it has a way back for that kind. */
+export function wayBackOf(cfg: Pick<ApplyConfig, "releaseChecks" | "postUpgradeCheck" | "appBundles">): (kind: string, name: string) => "yes" | "no" {
+  return (kind, name) => {
+    // A release binary is installed beside the old version; the plugin and Pi lanes keep the old tree.
+    const yes =
+      kind === "bin" || kind === "plugin" || kind === "pi-package" ||
+      (kind === "formula" && !!cfg.releaseChecks?.some((c) => last(c.formula) === name)) ||
+      (kind === "cask" && !!cfg.postUpgradeCheck && Object.hasOwn(cfg.postUpgradeCheck, name)) ||
+      (kind === "app" && cfg.appBundles.some((a) => a.name === name && a.release !== undefined));
+    return yes ? "yes" : "no";
+  };
 }
 
 /**
@@ -37,7 +57,7 @@ export interface LaneHolds {
  * like, first), else from b.reasons or the lane that held it; a package only waiting (its app runs) has none.
  */
 export function heldItems(
-  b: Pick<BrewState, "plan" | "selfBun" | "rcHeldNames" | "unreadable" | "casksRunning" | "casksIdleWait" | "casksBack" | "casksMarked" | "casksUnfinished" | "appHeld" | "reasons">,
+  b: Pick<BrewState, "plan" | "selfBun" | "rcHeldNames" | "unreadable" | "casksRunning" | "casksIdleWait" | "casksBack" | "casksMarked" | "casksUnfinished" | "appHeld" | "reasons" | "findings" | "canAllow" | "typeBHeld">,
   lanes: { npm?: LaneHolds; bun?: LaneHolds; plugins?: LaneHolds; pi?: LaneHolds; releaseBinaries: string[] },
 ): HeldItem[] {
   const keyed = (key: string, why?: string): HeldItem => {
@@ -48,11 +68,14 @@ export function heldItems(
   const lane = (kind: string, l: LaneHolds | undefined): HeldItem[] =>
     (l?.held ?? []).map((name) => {
       const why = l!.why?.get(name);
-      return { kind, name, ...(why === undefined ? {} : { why, code: "review" }) };
+      const findings = l!.findings?.get(name);
+      const canAllow = l!.canAllow?.get(name);
+      return { kind, name, ...(why === undefined ? {} : { why, code: "review" }), ...(findings === undefined ? {} : { findings }), ...(canAllow === undefined ? {} : { canAllow }) };
     });
   const all = [
     ...[...b.plan.holds].map(([key, why]) => keyed(key, why)),
     ...[...b.plan.typeAHeld].map((key) => keyed(key)),
+    ...b.typeBHeld.map((h) => ({ kind: "formula", name: last(h.name), why: h.why, code: "review", ...(h.findings === undefined ? {} : { findings: h.findings }) })),
     ...of("formula", [...b.selfBun, ...b.rcHeldNames, ...b.unreadable].map(last)),
     ...of("cask", [...b.casksRunning, ...b.casksIdleWait, ...b.casksBack, ...b.casksMarked, ...b.casksUnfinished].map(last)),
     ...b.appHeld.map((name) => ({ kind: lanes.releaseBinaries.includes(name) ? "bin" : "app", name })),
@@ -65,7 +88,9 @@ export function heldItems(
   for (const h of all) if (!seen.has(`${h.kind}:${h.name}`)) seen.set(`${h.kind}:${h.name}`, h);
   return [...seen].map(([key, h]) => {
     const r = h.why === undefined ? b.reasons.get(key) : undefined;
-    return r ? { ...h, why: r.text, code: r.code } : h;
+    const findings = b.findings.get(key);
+    const canAllow = b.canAllow.get(key);
+    return { ...h, ...(r ? { why: r.text, code: r.code } : {}), ...(findings === undefined ? {} : { findings }), ...(canAllow === undefined ? {} : { canAllow }) };
   });
 }
 
@@ -79,6 +104,11 @@ export interface StatusInput {
   behind: Behind[] | undefined;
   /** The model listing (status-models.ts); undefined: none. */
   models?: ModelsStatus;
+  disk?: Disk | null;
+  nextRun?: string | null;
+  /** The line of a failure, by its failed name. */
+  failText?: Map<string, string>;
+  wayBack?: ReturnType<typeof wayBackOf>;
 }
 
 export function buildStatus(i: StatusInput) {
@@ -95,7 +125,11 @@ export function buildStatus(i: StatusInput) {
       name: clean(h.name),
       from: version(f?.from),
       to: version(f?.to),
-      reason: h.why === undefined ? null : { code: h.code ?? (h.why.startsWith("pinned: ") ? "pinned" : "held"), text: clean(h.why) },
+      reason: h.why === undefined ? null : { code: h.code ?? (h.why.startsWith("pinned: ") ? "pinned" : "held"), text: plainLine(h.why) },
+      findings: h.findings === undefined ? null : plainLine(h.findings),
+      undo: i.wayBack?.(h.kind, h.name) ?? null,
+      // No waiver or verdict action reaches a brew, npm or bun hold, or a release binary's; for the others only the lane that held it knows.
+      canAllow: h.canAllow ?? (["formula", "cask", "npm", "bun", "bin"].includes(h.kind) ? false : null),
     };
   });
   const { run } = i;
@@ -118,8 +152,13 @@ export function buildStatus(i: StatusInput) {
     held,
     behind: i.behind === undefined ? null : i.behind.filter((x) => !ids.has(`${x.kind}:${x.name}`)).map((x) => ({ name: x.name, days: x.days, checked: !x.unchecked, from: version(x.from), to: version(x.to) })),
     // Version 1's form of a failure is this list; lastRun.failed stays the bare names, as last-run.json has them.
-    failed: failed.map((name) => ({ name, text: null })),
+    failed: run.failed.map((name) => {
+      const text = i.failText?.get(name);
+      return { name: clean(name), text: text === undefined || !text ? null : plainLine(text) };
+    }),
     now: i.now,
+    disk: i.disk ?? null,
+    nextRun: i.nextRun ?? null,
     models: i.models ?? noModels(),
   };
 }
@@ -215,7 +254,7 @@ export function markStatus(dir: string, now: "running" | "idle", computer: strin
     const prev = text === undefined ? undefined : (JSON.parse(text) as Record<string, unknown>);
     if (now === "idle" && prev?.now !== "running") return;
     const generatedAt = isoZone(new Date());
-    const doc = prev ?? { format: "oupdate.status", version: 1, generatedAt, computer: clean(computer), lastRun: null, held: [], behind: null, failed: [], now, models: noModels(), left: { held: 0, behind: 0, failed: 0, upgraded: 0 } };
+    const doc = prev ?? { format: "oupdate.status", version: 1, generatedAt, computer: clean(computer), lastRun: null, held: [], behind: null, failed: [], now, disk: null, nextRun: null, models: noModels(), left: { held: 0, behind: 0, failed: 0, upgraded: 0 } };
     writeStatusFile(dir, JSON.stringify({ ...doc, generatedAt, now }, null, 2) + "\n");
   } catch {
     // never a change of the run

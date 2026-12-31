@@ -49,7 +49,7 @@ describe("a run writes the status file", () => {
   });
   test("a held formula has its versions and the reason the run had, and is not under behind", async () => {
     const doc = read((await run(PINNED)).dir);
-    expect(doc.held).toEqual([{ id: "formula:duckdb", kind: "formula", name: "duckdb", from: "1.5.5", to: "2.0.0", reason: { code: "pinned", text: "pinned: example-repo" } }]);
+    expect(doc.held).toEqual([{ id: "formula:duckdb", kind: "formula", name: "duckdb", from: "1.5.5", to: "2.0.0", reason: { code: "pinned", text: "pinned: example-repo" }, findings: null, undo: "no", canAllow: false }]);
     expect(doc.behind).toEqual([]);
   });
   test("a failed run lists the token with no text, and is neither ok nor settled", async () => {
@@ -243,7 +243,7 @@ describe("buildStatus", () => {
       { name: "twin", days: 4, checked: true, from: "1", to: "2" },
       { name: "@scope/tool", days: 3, checked: false, from: null, to: "2" },
     ]);
-    expect(doc.held).toEqual([{ id: "cask:twin", kind: "cask", name: "twin", from: "1", to: "2", reason: null }]);
+    expect(doc.held).toEqual([{ id: "cask:twin", kind: "cask", name: "twin", from: "1", to: "2", reason: null, findings: null, undo: null, canAllow: false }]);
   });
   test("a held item with no reading has null versions; a reason other than a pin has the code held, as plain text of bounded length", () => {
     const doc = buildStatus(input({ held: [{ kind: "formula", name: "x", why: `runs\nunder it ${"y".repeat(400)}` }] }));

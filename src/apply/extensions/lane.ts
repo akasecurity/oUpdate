@@ -32,7 +32,7 @@ export interface LaneEnv {
   /** The real path (symlinks resolved); undefined when it does not exist or cannot be read. */
   realpath: (path: string) => Promise<string | undefined>;
   /** One chunked review of an item's file diff; approved only on APPROVE of every chunk. */
-  review: (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => Promise<{ approved: boolean; reason?: string; noVerdict?: true; spent?: true }>;
+  review: (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => Promise<{ approved: boolean; reason?: string; noVerdict?: true; spent?: true; findings?: string }>;
   notify: (text: string) => Promise<void | boolean>;
   host: string;
   log: string[];
@@ -58,6 +58,10 @@ export interface LaneResult {
   held: string[];
   /** The reason of each held item, by its name in `held`, for the status file. */
   why?: Map<string, string>;
+  /** By held name: the reviewer's own risk lines, and whether a waiver releases the hold. By failed token: its line. */
+  findings?: Map<string, string>;
+  canAllow?: Map<string, boolean>;
+  failText?: Map<string, string>;
   updated: { name: string; from: string; to: string }[];
   seen: FreshSeen[];
   /** Every root and source was read: an item's freshness entry not seen now is current. */
@@ -340,6 +344,8 @@ interface VerdictEntry {
   verdict: "APPROVE" | "FLAG" | "SPENT";
   runs?: number;
   reason?: string;
+  /** The reviewer's own risk lines of a FLAG. */
+  findings?: string;
   at: string;
   /** The DIFF_FORMAT the reviewer was shown. */
   format?: number;
@@ -453,7 +459,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
     for (let n = 2; used.has(label); n++) label = `${base}#${n}`;
     used.add(label);
     const parts: string[] = [];
-    const fail: Fail = (token, text, into = parts) => (res.failed.push(`${adapter.kind}:${label}:${token}`), into.push(text));
+    const fail: Fail = (token, text, into = parts) => (res.failed.push(`${adapter.kind}:${label}:${token}`), (res.failText ??= new Map()).set(`${adapter.kind}:${label}:${token}`, text), into.push(text));
     await root(dir, label, parts, fail);
     res.rows.push(`${label}: ${parts.join("; ")}`);
   }
@@ -524,6 +530,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
       if (s && "hold" in s) {
         res.held.push(`${label}:${p.id}`);
         (res.why ??= new Map()).set(`${label}:${p.id}`, s.hold);
+        (res.canAllow ??= new Map()).set(`${label}:${p.id}`, false);
         tail.push(s.hold);
         continue;
       }
@@ -614,6 +621,8 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
           res.held.push(`${label}:${p.id}`);
           const why = partText(ok.reason ?? "review FLAG");
           (res.why ??= new Map()).set(`${label}:${p.id}`, why);
+          (res.canAllow ??= new Map()).set(`${label}:${p.id}`, !ok.noWaiver);
+          if (ok.findings) (res.findings ??= new Map()).set(`${label}:${p.id}`, ok.findings);
           if (ok.noWaiver) {
             log(`${label}: ${p.id} held: ${why}`);
             tail.push(`${p.id} ${upgrade} held (${why})`);
@@ -806,7 +815,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
   }
 
   /** The verdict for this candidate: a waiver, a stored verdict for the same plugin and tree hash, else a review (stored). */
-  async function decide(label: string, p: I, to: string, upgrade: string, hash: string, old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): Promise<{ approved: boolean; reason?: string; detail?: string; noWaiver?: true }> {
+  async function decide(label: string, p: I, to: string, upgrade: string, hash: string, old: Map<string, TreeEntry>, now: Map<string, TreeEntry>): Promise<{ approved: boolean; reason?: string; detail?: string; noWaiver?: true; findings?: string }> {
     // Before any waiver: the update of such a candidate would only be installed and rolled back.
     const always = adapter.holdAlways?.(old, now);
     if (always) return { approved: false, reason: always, noWaiver: true };
@@ -826,7 +835,8 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
     const stored = verdicts.find((v) => v.id === p.id && v.sha256 === hash);
     if (stored && stored.verdict !== "SPENT") {
       log(`${label}: ${p.id} ${verText(to)}: ${stored.verdict} stored ${stored.at.slice(0, 10)} for sha256 ${hash}`);
-      return stored.verdict === "APPROVE" ? { approved: true } : { approved: false, reason: stored.reason ?? "review FLAG" };
+      if (stored.verdict === "APPROVE") return { approved: true };
+      return { approved: false, reason: stored.reason ?? "review FLAG", ...(typeof stored.findings === "string" ? { findings: stored.findings } : {}) };
     }
     if (stored && stored.runs! >= SPENT_RUNS) {
       log(`${label}: ${p.id} ${verText(to)}: out of review time ${stored.runs} runs in a row, stored ${stored.at.slice(0, 10)} for sha256 ${hash}`);
@@ -859,9 +869,9 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
     }
     // No verdict (see ChunkedReviewResult.noVerdict) is not stored, so the next run asks again. The reason's words decide nothing: they are the reviewer's own.
     if (r.approved || !r.noVerdict) {
-      verdicts.push({ id: p.id, sha256: hash, verdict: r.approved ? "APPROVE" : "FLAG", ...(reason ? { reason } : {}), at: new Date().toISOString(), format: DIFF_FORMAT });
+      verdicts.push({ id: p.id, sha256: hash, verdict: r.approved ? "APPROVE" : "FLAG", ...(reason ? { reason } : {}), ...(!r.approved && r.findings ? { findings: r.findings } : {}), at: new Date().toISOString(), format: DIFF_FORMAT });
       changed.add(key);
     }
-    return { approved: r.approved, ...(reason ? { reason } : {}) };
+    return { approved: r.approved, ...(reason ? { reason } : {}), ...(!r.approved && !r.noVerdict && r.findings ? { findings: r.findings } : {}) };
   }
 }

@@ -81,6 +81,8 @@ export interface ChunkVerdict {
   log: string[];
   /** For a FLAG: the answer's first line and why it stood, for the notice. */
   reason?: string;
+  /** For a FLAG the reviewer wrote: what it said beyond the bare word, on one line. */
+  findings?: string;
   /** UNAVAILABLE because the budget ran out: none left, the call's cap ended it (a capped ReviewerError), or an APPROVE came in late. */
   spent?: boolean;
   /** A FLAG only because the answer was empty: the reviewer said nothing. */
@@ -91,6 +93,12 @@ export interface ChunkVerdict {
 export function reviewBox(title: string, answer: string): string[] {
   // Any other control (a C1 NEL or CSI, ESC) or a line or paragraph separator is a space: the answer starts no log line of its own.
   return [`┌─ ${title}`, ...answer.replace(/\r\n?/g, "\n").split("\n").map((l) => `│ ${l.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ")}`), "└─"];
+}
+
+/** The reviewer's own risk lines: the answer without blank lines and a bare verdict word. */
+function riskLines(answer: string): { findings?: string } {
+  const lines = answer.split(/[\r\n\u2028\u2029]+/).map((l) => l.trim()).filter((l) => l && !/^\W*FLAG\W*$/i.test(l));
+  return lines.length ? { findings: lines.join("; ").slice(0, 600) } : {};
 }
 
 export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: Grounding; box?: string; chunk?: number; left?: () => number; words?: VerdictWords }): Promise<ChunkVerdict> {
@@ -144,7 +152,7 @@ export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: G
     }
     if (v.first === "APPROVE" && !v.contradictory) return { verdict: "APPROVE", calls, log };
     if (v.first === "APPROVE") {
-      if (!retry) return { verdict: "FLAG", calls, log, reason: reason(" (contradictory APPROVE)") };
+      if (!retry) return { verdict: "FLAG", calls, log, reason: reason(" (contradictory APPROVE)"), ...riskLines(text) };
       log.push(`contradictory APPROVE (verdict words in an approval): ${again}`);
       ask = `${prompt}\n\n${CLARIFY}`;
       held = reason(" (contradictory APPROVE)");
@@ -163,6 +171,6 @@ export async function reviewChunk(r: Reviewer, prompt: string, opts: { ground: G
       continue;
     }
     if (!first && held !== undefined) return { verdict: "FLAG", calls, log, reason: held };
-    return { verdict: "FLAG", calls, log, reason: reason(g === "UNGROUNDED" ? " (ungrounded)" : ""), ...(first ? {} : { empty: true, ...(left !== undefined && opts.left!() <= 0 ? { spent: true } : {}) }) };
+    return { verdict: "FLAG", calls, log, reason: reason(g === "UNGROUNDED" ? " (ungrounded)" : ""), ...riskLines(text), ...(first ? {} : { empty: true, ...(left !== undefined && opts.left!() <= 0 ? { spent: true } : {}) }) };
   }
 }

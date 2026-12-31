@@ -464,13 +464,16 @@ Each real run of `host --apply` writes `/Library/Application Support/oupdate/sta
 
 - the computer's configured name, and when the file was written;
 - the last run: its start and end, exit code, result, oUpdate version, and the names it upgraded and failed on;
-- held packages and apps: kind, name, installed and offered version, and why each is held (which can quote a reviewer's words, name a repo that pins it and name local paths);
+- held packages and apps: kind, name, installed and offered version, why each is held (which can quote a reviewer's words, name a repo that pins it and name local paths), the reviewer's risk lines where a review held it, whether an update can be taken back (`undo`) and whether a waiver would release the hold (`canAllow`);
+- one line for each failure where the run saw one (`failed[].text`): a timeout with its limit, the tool's first Error line, a failed check; recognized credentials are masked;
+- the size and free space of the volume holding the model folders (`disk`), and when the installed job starts next (`nextRun`);
 - what is behind: names, versions, days;
 - with model folders configured: the full path of every root, claim file and entry (and of the files in a split entry), sizes, change times, the hub repo and commit each model came from, and each claim's kind, holder, reason and end date. Folder and file names under a scratch or cache root are listed as they are.
 
 Do not add a root whose names another account on the Mac must not see.
 
 - `now` is `running` from the start of a real run and `idle` at its end, a failed or stopped one included. A run that is killed outright or loses power leaves `running` until the next run.
+- `undo`, `canAllow`, `disk`, `nextRun` and `failed[].text` are `null` where not known.
 - While a run is under way the rest of the file is still the earlier run's. `lastRun` is `null` before the first run has reached its end.
 - A list cut to keep the file within 256 KiB is counted under `left`.
 - `models` lists what takes space under the model folders (below); it is `not-configured` without `apply.models.dirs` or `extraRoots`.

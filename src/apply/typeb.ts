@@ -64,6 +64,8 @@ export interface TypeBReview {
   unreadable?: true;
   /** Why a FLAG was raised before any review: the advisory item shows it instead of a bare FLAG. */
   reason?: string;
+  /** The reviewer's own risk lines, when a review FLAGged. */
+  findings?: string;
 }
 
 const firstVersion = (out: string) => out.trim().split("\n")[0]?.trim().split(/\s+/)[1] ?? "";
@@ -106,7 +108,7 @@ export async function typeBReview(env: TypeBEnv, r: Reviewer, pkg: string, tap: 
   log.push(...f.log);
   // The kind is reported only with a verdict: an rc 2 "no review" must not read as reviewed.
   const withKind = f.rc === 0 || f.rc === 1 ? { kind } : {};
-  if (f.rc !== 0) return { rc: f.rc, calls: f.calls, log, ...(f.unreadable ? { unreadable: true as const } : {}), ...withKind };
+  if (f.rc !== 0) return { rc: f.rc, calls: f.calls, log, ...(f.unreadable ? { unreadable: true as const } : {}), ...(f.findings ? { findings: f.findings } : {}), ...withKind };
   if (artifact === "prebuilt") {
     log.push(`  ${pkg}: formula APPROVEd — prebuilt artifact (${stableUrl}); brew verifies it against the formula's pinned sha256`);
     return { rc: 0, calls: f.calls, log, pin: f.pin, ...withKind };
@@ -200,6 +202,8 @@ export interface TypeBRun {
   log: string[];
   /** Full names (tap/pkg) held because the gate cannot read the installed formula. */
   unreadable?: string[];
+  /** Every package held here, by full name, with why, for the status file. */
+  holds?: { name: string; why: string; findings?: string }[];
 }
 
 /** Reviews and upgrades each Type B package in turn; a hold never stops the rest. */
@@ -222,12 +226,14 @@ export async function typeBUpgrades(
       run.log.push(`  ${pkg}: HEAD install: its review is not in this oupdate version — FLAG, not upgrading`);
       await send(o, run.log, `⚠️ <b>${o.host} Type B FLAG — ${pkg} (HEAD)</b>\nHEAD install: its review is not in this oupdate version — not upgraded\nLog: ${o.logFile ?? "-"}`);
       run.flagged = true;
+      (run.holds ??= []).push({ name: `${tap}/${pkg}`, why: "HEAD install: no review for it" });
       continue;
     }
     const v = await typeBReview(env, r, pkg, tap, o);
     run.log.push(...v.log);
     if (v.rc !== 0) {
       if (v.unreadable) (run.unreadable ??= []).push(`${tap}/${pkg}`);
+      (run.holds ??= []).push({ name: `${tap}/${pkg}`, why: v.reason ?? v.findings ?? (v.rc === 1 ? "review FLAG" : "no review could be made"), ...(v.findings ? { findings: v.findings } : {}) });
       run.flagged = true;
       continue;
     }
@@ -236,10 +242,12 @@ export async function typeBUpgrades(
       continue;
     }
     if (!(await tapUnchangedSinceReview(env, pkg, v.pin, o, run.log))) {
+      (run.holds ??= []).push({ name: `${tap}/${pkg}`, why: "tap changed after review" });
       run.flagged = true;
       continue;
     }
     if (!(await offTapDepsCurrent(env, pkg, tap, run.upgradedFull, o, run.log))) {
+      (run.holds ??= []).push({ name: `${tap}/${pkg}`, why: "a dependency from another tap is outdated and not reviewed" });
       run.flagged = true;
       continue;
     }

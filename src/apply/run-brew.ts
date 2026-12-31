@@ -807,7 +807,7 @@ export async function brewSection(rt: RunCtx) {
   }
   if (typeBPairs.length) {
     await readCellar(rt);
-    const into: TypeBRun = { upgraded: b.upgraded, upgradedFull: [], failed: b.failed, flagged: false, log, unreadable: b.unreadable };
+    const into: TypeBRun = { upgraded: b.upgraded, upgradedFull: [], failed: b.failed, flagged: false, log, unreadable: b.unreadable, holds: b.typeBHeld };
     try {
       await tb.upgrades(tbEnv, r, typeBPairs, {
         ...tbOpts,
@@ -1324,10 +1324,13 @@ export async function appBundlesSection(rt: RunCtx) {
       b.flagged = true;
       b.appHeld.push(app.name);
       b.reasons.set(`app:${app.name}`, { code: "app", text: res.note });
+      if (res.findings) b.findings.set(`app:${app.name}`, res.findings);
+      b.canAllow.set(`app:${app.name}`, !!res.canAllow);
     }
     else if (res.status === "failed") {
       b.flagged = true;
       b.failed.push(`app:${app.name}`);
+      b.failText.set(`app:${app.name}`, res.note);
     }
     if (res.note) b.appNotes.push(res.note);
   }
@@ -1384,7 +1387,10 @@ export async function releaseBinariesSection(rt: RunCtx) {
         b.appHeld.push(rb.name);
         b.reasons.set(`bin:${rb.name}`, { code: "app", text: res.note });
       }
-      else if (res.status === "failed") b.failed.push(`bin:${rb.name}`);
+      else if (res.status === "failed") {
+        b.failed.push(`bin:${rb.name}`);
+        b.failText.set(`bin:${rb.name}`, res.note);
+      }
       if (res.note) b.appNotes.push(res.note);
     }
   } finally {
@@ -1884,6 +1890,8 @@ export async function casksSection(rt: RunCtx) {
             }
             if (back !== undefined) b.failed.push(`cask-start:${cask}`);
             if (healthWhy) b.failed.push(`cask-health:${cask}`);
+            if (back !== undefined) b.failText.set(`cask-start:${cask}`, `${cask} did not start after the update (${back}); not rolled back`);
+            if (healthWhy) b.failText.set(`cask-health:${cask}`, `health check failed after restart (${healthWhy}); not rolled back`);
             if (back !== undefined || healthWhy) b.flagged = true;
             const said = back === undefined ? "restarted" : `start failed (${back})`;
             // Stopping and the start failed (the kill pass can end the start command itself): this run's lines are dropped, so the stop task stays registered and says it.

@@ -146,6 +146,10 @@ export interface AppResult {
   status: "current" | "dry-run" | "upgraded" | "staged" | "unchecked" | "held" | "failed";
   note: string;
   log: string[];
+  /** Held on a review FLAG: the reviewer's own risk lines. */
+  findings?: string;
+  /** Held only on findings a waiver can pass (oupdate waive add --eco app-bundle). */
+  canAllow?: true;
 }
 
 const STABLE_TAG = /^v(\d+)\.(\d+)\.(\d+)$/;
@@ -648,6 +652,7 @@ async function appBundleInner(env: AppEnv, r: Reviewer, b: AppBundle, o: AppOpti
     }
     const open: string[] = [];
     const commands: string[] = [];
+    let waivable = true;
     for (const [path, e] of byPath) {
       let sha: string | undefined;
       try {
@@ -663,6 +668,7 @@ async function appBundleInner(env: AppEnv, r: Reviewer, b: AppBundle, o: AppOpti
       }
       open.push(...e.texts.map((t) => logText(sha ? `${t} [sha256 ${sha}]` : `${t} [sha256 not read]`)));
       if (!sha) {
+        waivable = false;
         commands.push(`${logText(path)}: its sha256 could not be read whole (a failed, cut or too large read); nothing to waive`);
         continue;
       }
@@ -675,7 +681,8 @@ async function appBundleInner(env: AppEnv, r: Reviewer, b: AppBundle, o: AppOpti
     }
     if (open.length) {
       for (const c of commands) say(c);
-      return held(`release surface — manual review: ${open.join("; ")}`);
+      const res = await held(`release surface — manual review: ${open.join("; ")}`);
+      return waivable ? { ...res, canAllow: true as const } : res;
     }
   }
   let body = "";
@@ -707,7 +714,7 @@ Artifact: the project's own signed, notarized app bundle from its GitHub release
   log.push(...res.log.map((l) => `  ${l}`));
   if (!res.approved) {
     say(`review FLAG: ${res.reason ?? "no verdict"}`);
-    return fin({ status: "held", note: `${b.name} held: review FLAG`, log });
+    return fin({ status: "held", note: `${b.name} held: review FLAG`, log, ...(res.findings ? { findings: res.findings } : {}) });
   }
   say(`release surface APPROVEd (${g.surface.files.length} surface files)`);
 

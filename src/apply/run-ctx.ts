@@ -294,6 +294,13 @@ export function newBrewState(dryRun: boolean) {
     appHeld: [] as string[],
     /** Why a package was held, by "<kind>:<name>", for the status file only (status.ts); plan.holds has the others. */
     reasons: new Map<string, { code: string; text: string }>(),
+    /** For the status file, by "<kind>:<name>": a reviewer's own risk lines, and whether a waiver releases the hold. */
+    findings: new Map<string, string>(),
+    canAllow: new Map<string, boolean>(),
+    /** Type B formulas their review or its gates held, by full name (not in last-run.json's held). */
+    typeBHeld: [] as { name: string; why: string; findings?: string }[],
+    /** For the status file: the line of a failure, by the failed token or the package name. */
+    failText: new Map<string, string>(),
     /** By position in the lane's failed list (b.failed, or the npm lane's): what the result file writes for an entry a timeout made, the program only, never an argument. */
     timeoutAt: { brew: new Map<number, string>(), npm: new Map<number, string>() },
     failed: [] as string[],

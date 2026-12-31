@@ -540,13 +540,16 @@ describe("apply", () => {
 
   test("a FLAG holds the plugin with its waiver hash, updates nothing, and the stored FLAG is not reviewed again", async () => {
     // Fails on: the `!ok.approved` hold in applyOne: a FLAGged plugin was updated.
-    const w = thirdWorld({ verdict: { approved: false, reason: "quoted line" } });
+    const w = thirdWorld({ verdict: { approved: false, reason: "quoted line", findings: "quoted line" } as { approved: boolean; reason: string } });
     const r = await w.go();
     const hash = treeHash(NEW);
     expect(r.rows).toEqual([`.claude-example: 0 current; t@third-mkt 1.0.0 -> 1.1.0 held (review FLAG: quoted line) waive sha256 ${hash}`]);
     expect(r.held).toEqual([".claude-example:t@third-mkt"]);
     // Fails on: the reason recorded at the review hold (lane.ts).
     expect(r.why).toEqual(new Map([[".claude-example:t@third-mkt", "review FLAG: quoted line"]]));
+    expect([r.canAllow?.get(".claude-example:t@third-mkt"), r.findings?.get(".claude-example:t@third-mkt")]).toEqual([true, "quoted line"]);
+    // The stored FLAG of the next run carries the same words.
+    expect((await w.go()).findings?.get(".claude-example:t@third-mkt")).toBe("quoted line");
     expect(w.calls.some((c) => c.startsWith("claude plugin update"))).toBe(false);
     expect(w.log.join("\n")).toContain(`oupdate waive add --state-dir ${STATE} --eco claude-plugin --name t@third-mkt --version 1.1.0 --sha256 ${hash}`);
     // Fails on: the stored-verdict lookup in decide(): the same candidate was reviewed every night.
@@ -1200,6 +1203,8 @@ describe("apply", () => {
     expect(r.held).toEqual([".claude-example:t@own-mkt", ".claude-example:same@own-mkt"]);
     // Fails on: the reason recorded at the screen hold (lane.ts).
     expect(r.why?.get(".claude-example:t@own-mkt")).toBe(`t@own-mkt ${live}`);
+    // No waiver reaches a screen hold, and no reviewer spoke.
+    expect([r.canAllow?.get(".claude-example:t@own-mkt"), r.findings]).toEqual([false, undefined]);
     expect(w.reviews).toEqual([]);
     expect(w.calls.some((c) => c.startsWith("claude plugin update"))).toBe(false);
   });

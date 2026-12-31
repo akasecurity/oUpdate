@@ -8,6 +8,7 @@
 // ERROR, not "nothing to update"; the tarball must come from the registry's own origin, not merely
 // mention it; the stuck lane counts "<name>=<latest>" like the brew lane.
 
+import { errorLine } from "./fail-text.ts";
 import { untrusted, type Reviewer, reviewPrompt } from "../review.ts";
 import { LOG_ONLY, type Exec } from "./exec.ts";
 import { reviewChunk } from "./verdict.ts";
@@ -38,6 +39,9 @@ export interface NpmRun {
   held: string[];
   /** The reason of each held name, for the status file. */
   why?: Map<string, string>;
+  /** The reviewer's own risk lines, and a failed install's line, by name. */
+  findings?: Map<string, string>;
+  failText?: Map<string, string>;
   /** An ERROR status (the query, the binary or the stuck state failed). */
   errored: boolean;
   /** A package could not be read from the registry, so nothing was reviewed: an outage, not a hold on what a package is. */
@@ -306,6 +310,11 @@ function hold(run: NpmRun, names: string[], why: string) {
   run.held.push(...names);
   run.why ??= new Map();
   for (const n of names) run.why.set(n, why);
+}
+
+function failed(run: NpmRun, name: string, text: string) {
+  run.failed.push(name);
+  (run.failText ??= new Map()).set(name, text);
 }
 
 export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promise<{ status: string; log: string[] }> {
@@ -589,6 +598,8 @@ One-line reason if FLAG. 6 lines max.`;
     await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(reason)}\nPackages: ${esc(names.join(" "))}\nLog: ${o.logFile ?? "-"}`);
     log.push(`${label}: flagged — skipping upgrade`);
     hold(run, names, reason);
+    const said = v.findings;
+    if (!hard && v.verdict === "FLAG" && said) run.findings = new Map(names.map((n) => [n, said]));
     return { status: withFlags(`FLAGGED — ${reason}`), log };
   }
   const holdStatus = held.length ? `FLAGGED — held ${held.join(" ")}: ${holdWhy}` : "";
@@ -616,7 +627,7 @@ One-line reason if FLAG. 6 lines max.`;
     const u = g ? await g.install(pkg, v.next) : await exec([o.npm, "install", "-g", `${pkg}@${v.next}`], { ...LOG_ONLY });
     if (u.rc !== 0) {
       status = `FAILED — ${pkg}`;
-      run.failed.push(pkg);
+      failed(run, pkg, errorLine(u) ?? (u.timedOut ? "the install timed out" : `the install exited ${u.rc}`));
       log.push(`${label}: upgrade failed for ${pkg} — continuing`);
       await send(`⚠️ <b>${o.host} ${label} FAILED — ${esc(pkg)}</b>\nLog: ${o.logFile ?? "-"}`);
       continue;
@@ -626,7 +637,7 @@ One-line reason if FLAG. 6 lines max.`;
     if (got !== v.next) {
       const what = `${pkg} installed ${got ?? "unknown"}, reviewed ${v.next}`;
       off.push(what);
-      run.failed.push(pkg);
+      failed(run, pkg, what);
       log.push(`${label}: ${what} — FLAGGED`);
       await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(what)}\nLog: ${o.logFile ?? "-"}`);
     } else {
