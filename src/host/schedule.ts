@@ -5,7 +5,7 @@
 // root has copied and checked. Nothing the user can write is ever executed as root.
 
 import { createHash } from "node:crypto";
-import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { Exec } from "../apply/exec.ts";
@@ -303,6 +303,8 @@ export interface ScheduleDeps {
   launchd?: LaunchdDeps;
   /** Can this person make the folder (it is there, or its nearest folder that is there takes a new entry). */
   canMake?: (path: string) => boolean;
+  /** What is at the status folder's path (lstat); undefined: nothing. */
+  folder?: (path: string) => { dir: boolean; uid: number; mode: number } | undefined;
   daemonsDir?: string;
   rootBase?: string;
   tmp?: string;
@@ -329,6 +331,25 @@ const realCanMake = (p: string): boolean => {
     return false;
   }
 };
+
+const realFolder = (p: string) => {
+  try {
+    const st = lstatSync(p);
+    return { dir: st.isDirectory(), uid: st.uid, mode: st.mode };
+  } catch {
+    return undefined;
+  }
+};
+
+/** Why oupdate, running as `uid`, would write no status file there; undefined when it would (apply/status.ts writeStatusFile). */
+function statusFolderFault(deps: ScheduleDeps, uid: number | undefined): string | undefined {
+  const f = (deps.folder ?? realFolder)(STATUS_DIR);
+  if (!f) return "is missing";
+  if (!f.dir) return "is a link or a file: move it away first";
+  if (uid !== undefined && f.uid !== uid) return "is not owned by the job's user";
+  return f.mode & 0o022 ? "is writable by its group or others" : undefined;
+}
+const makeStatusFolder = (user: string) => `sudo /usr/bin/install -d -o ${user} -m 755 '${STATUS_DIR}'`;
 
 const realList = (p: string): string[] => {
   try {
@@ -360,6 +381,10 @@ export async function scheduleMain(a: ScheduleArgs, deps: ScheduleDeps): Promise
   const sched: ScheduleSetting | undefined = cfg.schedule;
   if (!a.remove && !sched) {
     out(`no apply.schedule in ${config}: nothing to do`);
+    // A job scheduled by hand has no script that makes the folder.
+    const user = (deps.invoker ?? userInfo()).username;
+    const fault = (deps.platform ?? process.platform) === "darwin" ? statusFolderFault(deps, undefined) : undefined;
+    if (fault) out(`note: the status folder ${STATUS_DIR} ${fault}, so a run writes no status file. To make it for a job that runs as ${user}: ${makeStatusFolder(user)}`);
     return 0;
   }
   const label = a.remove ? (a.label ?? sched?.label ?? DEFAULT_SCHEDULE_LABEL) : sched!.label;
@@ -442,6 +467,7 @@ export async function scheduleMain(a: ScheduleArgs, deps: ScheduleDeps): Promise
   let name = "remove.sh";
   let same = false;
   let jobUser = "";
+  let jobUid: number | undefined;
   let logDir = "";
 
   if (a.remove) {
@@ -461,6 +487,7 @@ export async function scheduleMain(a: ScheduleArgs, deps: ScheduleDeps): Promise
     const stdoutDir = need("the stdout folder", dirname(la.stdout));
     if (!SAFE.test(la.user) || la.user.includes("/")) throw new Error(`the user ${JSON.stringify(la.user)} has characters the root script cannot carry (letters, digits and ._+@- only)`);
     const idr = await exec(["/usr/bin/id", "-u", la.user], { soft: true, timeoutMs: 15_000 });
+    jobUid = idr.rc === 0 && /^\d+$/.test(idr.out.trim()) ? Number(idr.out.trim()) : undefined;
     if (idr.rc === 0 && idr.out.trim() === "0") refusals.push(`the job's user ${la.user} has the id 0 (root): the job would run oUpdate as root. Name an account that is not root`);
     // Lint a copy: plutil as the user, in a temp file that is removed again.
     const lint = join(deps.tmp ?? tmpdir(), `oupdate-schedule-${process.pid}.plist`);
@@ -510,7 +537,10 @@ export async function scheduleMain(a: ScheduleArgs, deps: ScheduleDeps): Promise
 
   for (const n of notes) out(`note: ${n}`);
   if (refusals.length) return stop(refusals);
-  if (same && !a.remove) {
+  // A job in place whose status folder is not: the script makes it.
+  const fault = same && !a.remove ? statusFolderFault(deps, jobUid) : undefined;
+  if (fault) out(`note: ${target} is in place, but the status folder ${STATUS_DIR} ${fault}, so its runs write no status file. The command below makes the folder (it loads the same job again); or make only the folder: ${makeStatusFolder(jobUser)}`);
+  if (same && !a.remove && !fault) {
     out(`already in place: ${target} is the plist this config describes and ${label} is loaded; nothing to do`);
     return 0;
   }

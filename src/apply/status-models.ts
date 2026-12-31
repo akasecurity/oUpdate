@@ -1,17 +1,17 @@
 // OUP-914: the "models" part of the status file: what takes space under the model folders, and who says it is in use.
-// Read only. The walk never descends through a link (lstat), so nothing outside a root is listed; a link's target is
-// resolved only to match claims. It is bounded in time, stops with the run, and never throws.
+// Read only. The listing never descends through a link (lstat), so nothing outside a root is listed. Claims are followed
+// wherever they lead, links outside the roots included: what cannot be followed makes "unclaimed" unknown. Every read
+// is async and inside one time limit, so a dead mount neither blocks nor outlasts it. It stops with the run and never throws.
 //
 // Sizes are file sizes, a hard-linked file counted once. APFS clones share blocks that Node's file APIs cannot see, so
 // two cloned files both count in full (`clonesDetected: false`).
 
-import type { BigIntStats } from "node:fs";
-import { lstat, readdir, readlink, realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { constants, type BigIntStats } from "node:fs";
+import { lstat, open, readdir, readlink } from "node:fs/promises";
+import { basename, dirname, isAbsolute, posix, resolve } from "node:path";
 import { clean } from "./freshness.ts";
-import { realFs, type ApplyFs } from "./fs.ts";
 import { isoZone } from "./last-run.ts";
-import { REPO_ID, recordedCommit, type ModelsConfig } from "./model-notices.ts";
+import { REPO_ID, recordedCommit, type ModelsConfig, type ModelsFs } from "./model-notices.ts";
 
 export const CLAIM_KINDS = ["served", "manifest", "router", "hand"] as const;
 export type ClaimKind = (typeof CLAIM_KINDS)[number];
@@ -51,8 +51,10 @@ export interface ModelEntry {
   claims: { kind: ClaimKind; by: string; why: string; until: string | null }[];
   /** true: no claim, and every claim source was read. null: not known. */
   unclaimed: boolean | null;
-  /** Every path of an entry that is only part of a folder: what to remove, since the id is not the whole of it. */
+  /** The paths of an entry that is only part of a folder: what to remove, since the id is not the whole of it. */
   files?: string[];
+  /** false: `files` is cut, so the entry cannot be removed from this listing. */
+  removable: boolean;
 }
 export interface ModelsStatus {
   state: "listed" | "not-configured" | "partial";
@@ -70,6 +72,46 @@ export const noModels = (): ModelsStatus => ({ state: "not-configured", readAt: 
 export const MODELS_STATUS_CAP_MS = 60_000;
 /** A claim file larger than this is unreadable. */
 export const CLAIM_FILE_MAX = 1024 * 1024;
+/** The most paths one entry carries, and the most claims: one huge entry must not crowd out the rest of the file. */
+export const ENTRY_FILES_MAX = 200;
+export const ENTRY_CLAIMS_MAX = 20;
+
+/** The reads of the listing, all async so that one that never answers is left behind at the time limit. */
+export interface ModelsIo {
+  lstat(path: string): Promise<BigIntStats>;
+  readdir(path: string): Promise<string[]>;
+  readlink(path: string): Promise<string>;
+  /** The first `bytes` of a regular file, never through a link at the path; undefined for anything else. */
+  head(path: string, bytes: number): Promise<string | undefined>;
+}
+export const realIo: ModelsIo = {
+  lstat: (p) => lstat(p, { bigint: true }),
+  readdir: (p) => readdir(p),
+  readlink: (p) => readlink(p),
+  head: async (p, bytes) => {
+    try {
+      // A stat first, so a device or a FIFO is never opened; O_NONBLOCK and the second stat cover one swapped in after it.
+      if (!(await lstat(p)).isFile()) return undefined;
+      const file = await open(p, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+      try {
+        const st = await file.stat();
+        if (!st.isFile()) return undefined;
+        const buf = Buffer.alloc(Math.min(bytes, st.size));
+        let got = 0;
+        while (got < buf.length) {
+          const { bytesRead } = await file.read(buf, got, buf.length - got, got);
+          if (!bytesRead) break;
+          got += bytesRead;
+        }
+        return buf.subarray(0, got).toString("utf8");
+      } finally {
+        await file.close();
+      }
+    } catch {
+      return undefined;
+    }
+  },
+};
 
 export interface ModelsStatusEnv {
   home: string;
@@ -90,7 +132,11 @@ interface FileAt extends At {
   mtime: number;
 }
 interface LinkAt extends At {
+  /** Where the link leads, every link on the way resolved; itself when that cannot be told (`lost`). */
   target: string;
+  /** The links passed on the way, which must stay for it to lead there. */
+  hops: string[];
+  lost: boolean;
 }
 /** One thing under a root, walked whole. */
 interface Found {
@@ -99,6 +145,8 @@ interface Found {
   files: FileAt[];
   links: LinkAt[];
   unreadable: boolean;
+  /** Another root lies inside: removing the folder would remove more than is counted here. */
+  nested: boolean;
   source: ModelEntry["source"];
 }
 
@@ -112,28 +160,76 @@ const QUANT = /(?:^|[-._/])(?:I?Q\d+(?:_[A-Z0-9]+)*|TQ\d+(?:_[A-Z0-9]+)*|BF16|FP
 const under = (p: string, dir: string) => p === dir || p.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
 const gone = (e: unknown) => (e as NodeJS.ErrnoException).code === "ENOENT";
 
-const names = async (dir: string) => (await readdir(dir)).filter((n) => n !== JUNK).sort();
-const resolved = async (p: string) => realpath(p).catch(() => p);
+class Halt extends Error {}
+/** A folder that was no longer the folder once its names were read. */
+class Swapped extends Error {}
 
-/** A folder that holds a model itself: weights or a config at its top, a download record folder, or a hub cache folder. */
-async function isModel(real: string): Promise<boolean> {
-  if (HUB_DIR.test(basename(real))) return true;
-  return (await readdir(real).catch(() => [] as string[])).some((n) => WEIGHTS.test(n) || n === ".cache");
+/** A folder's names; thrown away when the folder became a link (or anything else) while it was read. */
+async function names(io: ModelsIo, dir: string): Promise<string[]> {
+  const got = await io.readdir(dir);
+  if (!(await io.lstat(dir)).isDirectory()) throw new Swapped(dir);
+  return got.filter((n) => n !== JUNK).sort();
 }
 
-class Halt extends Error {}
+/**
+ * `path` with every link resolved, one at a time, and the links passed. A part that does not exist ends the walk: the
+ * rest stands under the nearest folder that does. Any other failure (no access, a loop) is thrown.
+ */
+async function resolveAll(io: ModelsIo, path: string): Promise<{ real: string; hops: string[] }> {
+  let rest = path.split("/").filter((p) => p && p !== ".");
+  let at = "";
+  const hops: string[] = [];
+  while (rest.length) {
+    const name = rest.shift()!;
+    if (name === "..") {
+      at = at.slice(0, Math.max(0, at.lastIndexOf("/")));
+      continue;
+    }
+    const next = `${at}/${name}`;
+    let st: BigIntStats;
+    try {
+      st = await io.lstat(next);
+    } catch (e) {
+      if (!gone(e)) throw e;
+      return { real: posix.normalize([next, ...rest].join("/")), hops };
+    }
+    if (!st.isSymbolicLink()) {
+      at = next;
+      continue;
+    }
+    if (hops.push(next) > 40) throw new Error(`too many links at ${path}`);
+    const to = await io.readlink(next);
+    if (isAbsolute(to)) at = "";
+    rest = to.split("/").filter((p) => p && p !== ".").concat(rest);
+  }
+  return { real: at || "/", hops };
+}
 
-async function walk(at: At, st: BigIntStats, into: Found, roots: ReadonlySet<string>, halted: () => boolean): Promise<void> {
+async function linkAt(io: ModelsIo, at: At): Promise<LinkAt> {
+  try {
+    const { real, hops } = await resolveAll(io, at.real);
+    return { ...at, target: real, hops, lost: false };
+  } catch {
+    return { ...at, target: at.real, hops: [], lost: true };
+  }
+}
+
+/** A folder that holds a model itself: weights or a config at its top, a download record folder, or a hub cache folder. */
+async function isModel(io: ModelsIo, real: string): Promise<boolean> {
+  if (HUB_DIR.test(basename(real))) return true;
+  return (await io.readdir(real).catch(() => [] as string[])).some((n) => WEIGHTS.test(n) || n === ".cache");
+}
+
+async function walk(io: ModelsIo, at: At, st: BigIntStats, into: Found, roots: ReadonlySet<string>, halted: () => boolean): Promise<void> {
   if (halted()) throw new Halt();
   if (st.isSymbolicLink()) {
-    const to = await readlink(at.real);
-    into.links.push({ ...at, target: await resolved(resolve(dirname(at.real), to)) });
+    into.links.push(await linkAt(io, at));
   } else if (st.isFile()) {
     into.files.push({ ...at, inode: `${st.dev}:${st.ino}`, links: Number(st.nlink), size: Number(st.size), mtime: Number(st.mtimeMs) });
   } else if (st.isDirectory()) {
     let list: string[];
     try {
-      list = await names(at.real);
+      list = await names(io, at.real);
     } catch (e) {
       if (!gone(e)) into.unreadable = true;
       return;
@@ -141,9 +237,12 @@ async function walk(at: At, st: BigIntStats, into: Found, roots: ReadonlySet<str
     for (const n of list) {
       const child = { path: `${at.path}/${n}`, real: `${at.real}/${n}` };
       // A root inside another is listed as itself, once.
-      if (roots.has(child.real)) continue;
+      if (roots.has(child.real)) {
+        into.nested = true;
+        continue;
+      }
       try {
-        await walk(child, await lstat(child.real, { bigint: true }), into, roots, halted);
+        await walk(io, child, await io.lstat(child.real), into, roots, halted);
       } catch (e) {
         if (e instanceof Halt) throw e;
         if (!gone(e)) into.unreadable = true;
@@ -152,17 +251,28 @@ async function walk(at: At, st: BigIntStats, into: Found, roots: ReadonlySet<str
   }
 }
 
+/** The download-record reader's surface (model-notices.ts) over the async reads. */
+const recordsFs = (io: ModelsIo): ModelsFs => ({
+  isDir: async (p) => (await io.lstat(p).catch(() => undefined))?.isDirectory() ?? false,
+  listDir: (p) => io.readdir(p).catch(() => []),
+  kind: async (p) => {
+    const st = await io.lstat(p).catch(() => undefined);
+    return st === undefined ? undefined : st.isSymbolicLink() ? "link" : st.isDirectory() ? "dir" : "file";
+  },
+  readHead: (p, bytes) => io.head(p, bytes),
+});
+
 /** Where a found folder came from: the hub cache's own name and ref, the download records, or the config's sources. */
-async function sourceOf(cfg: ModelsConfig, fs: ApplyFs, root: string, at: At, folder: boolean, home: string): Promise<ModelEntry["source"]> {
+async function sourceOf(cfg: ModelsConfig, io: ModelsIo, root: string, at: At, folder: boolean, home: string): Promise<ModelEntry["source"]> {
   const hub = folder ? HUB_DIR.exec(basename(at.path)) : null;
   if (hub) {
     const repo = `${hub[1]}/${hub[2]}`;
-    const ref = ((await fs.readHead!(`${at.real}/refs/main`, 64, { noFollow: true })) ?? "").trim();
+    const ref = ((await io.head(`${at.real}/refs/main`, 64)) ?? "").trim();
     return REPO_ID.test(repo) ? { repo, commit: SHA.test(ref) ? ref : null } : null;
   }
   const rel = at.path.slice(root.length + 1);
   const unit = { path: at.real, rel: folder ? rel : basename(rel), file: !folder };
-  const commit = (await recordedCommit({ fs: { isDir: fs.isDir, listDir: fs.listDir, kind: fs.kind!, readHead: fs.readHead! }, hubGet: async () => ({ status: 0, body: "" }) }, dirname(at.real), unit)) ?? null;
+  const commit = (await recordedCommit({ fs: recordsFs(io), hubGet: async () => ({ status: 0, body: "" }) }, dirname(at.real), unit)) ?? null;
   if (commit && REPO_ID.test(rel)) return { repo: rel, commit };
   const key = (k: string) => k.replace(/^~(?=\/)/, home).replace(/\/+$/, "");
   const named = Object.entries(cfg.sources).find(([k]) => key(k) === rel || key(k) === at.path)?.[1];
@@ -170,7 +280,7 @@ async function sourceOf(cfg: ModelsConfig, fs: ApplyFs, root: string, at: At, fo
 }
 
 /** The parts one found thing is listed as: one per GGUF quantization when it holds two or more (split parts together), else itself whole. */
-function partsOf(f: Found): { id: string; files: FileAt[]; links: LinkAt[]; whole: boolean }[] {
+function partsOf(f: Found): Part[] {
   const groups = new Map<string, { id: string; files: Set<FileAt>; links: LinkAt[] }>();
   const byReal = new Map(f.files.map((x) => [x.real, x]));
   // A hub cache names its blobs only by the links of its snapshots, so a link to a file of this folder names that file.
@@ -188,12 +298,24 @@ function partsOf(f: Found): { id: string; files: FileAt[]; links: LinkAt[]; whol
     taken.add(file);
     groups.set(stem, g);
   }
-  if (groups.size < 2) return [{ id: f.at.path, files: f.files, links: f.links, whole: true }];
-  const parts = [...groups.values()].map((g) => ({ id: g.id, files: [...g.files], links: g.links, whole: false }));
+  const rest = `${f.at.path} (other files)`;
+  // With a root inside, the folder's path is not what this entry is: it is listed as its files.
+  if (groups.size < 2) return [f.nested ? { id: rest, files: f.files, links: f.links, listed: true, rest: false } : { id: f.at.path, files: f.files, links: f.links, listed: false, rest: false }];
+  const parts: Part[] = [...groups.values()].map((g) => ({ id: g.id, files: [...g.files], links: g.links, listed: true, rest: false }));
   const usedLinks = new Set(parts.flatMap((p) => p.links));
   const files = f.files.filter((x) => !taken.has(x));
   const links = f.links.filter((x) => !usedLinks.has(x));
-  return files.length ? [...parts, { id: `${f.at.path} (other files)`, files, links, whole: false }] : parts;
+  return files.length || links.length ? [...parts, { id: rest, files, links, listed: true, rest: true }] : parts;
+}
+
+interface Part {
+  id: string;
+  files: FileAt[];
+  links: LinkAt[];
+  /** The entry is its files, not the whole folder: it carries them. */
+  listed: boolean;
+  /** What is left of a split folder. */
+  rest: boolean;
 }
 
 function sizes(files: FileAt[]): { bytes: number; sharedBytes: number } {
@@ -207,50 +329,174 @@ function sizes(files: FileAt[]): { bytes: number; sharedBytes: number } {
   return { bytes, sharedBytes };
 }
 
-export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsStatusEnv, fs: ApplyFs = realFs): Promise<ModelsStatus> {
-  if (!cfg || !(cfg.dirs.length || cfg.extraRoots?.length)) return noModels();
-  const now = env.now ?? Date.now;
-  const end = now() + (env.capMs ?? MODELS_STATUS_CAP_MS);
-  let timedOut = false;
-  const halted = () => timedOut || !!env.stopping?.() || now() >= end;
-  const out: ModelsStatus = { ...noModels(), state: "listed", readAt: isoZone(new Date()) };
-  let partial = false;
-  const found: Found[] = [];
-  const topLinks: LinkAt[] = [];
-  const claims: Claim[] = [];
-  const full = (p: string) => resolve(p.replace(/^~(?=\/|$)/, env.home));
+/** One found thing with its parts, which claim groups reach each, and where its paths are. */
+interface Listed {
+  f: Found;
+  parts: Part[];
+  claims: Set<number>[];
+  /** A path of the entry, or a folder inside it, to the parts it belongs to. */
+  index: Map<string, Set<number>>;
+}
 
-  const read = async () => {
+function listedOf(f: Found): Listed {
+  const parts = partsOf(f);
+  const index = new Map<string, Set<number>>();
+  parts.forEach((p, i) => {
+    for (const x of [...p.files, ...p.links]) {
+      for (let at = x.real; ; at = dirname(at)) {
+        const have = index.get(at);
+        if (have?.has(i)) break;
+        if (have) have.add(i);
+        else index.set(at, new Set([i]));
+        if (at === f.at.real || at === "/") break;
+      }
+    }
+  });
+  return { f, parts, claims: parts.map(() => new Set<number>()), index };
+}
+
+/**
+ * Marks what each group of claims reaches. From a claim's paths: every entry that holds the path or lies under it, every
+ * link of such an entry, and everything under the path on disk, links followed wherever they lead. Each path is visited
+ * once per group. Returns false when something on the way could not be read, so that "no claim" proves nothing.
+ */
+async function reach(io: ModelsIo, groups: string[][], listed: Listed[], halted: () => boolean): Promise<boolean> {
+  let sure = true;
+  const byReal = new Map<string, Listed[]>();
+  const above = new Map<string, Listed[]>();
+  const add = (m: Map<string, Listed[]>, k: string, l: Listed) => {
+    const have = m.get(k);
+    if (have) have.push(l);
+    else m.set(k, [l]);
+  };
+  for (const l of listed) {
+    add(byReal, l.f.at.real, l);
+    for (let at = l.f.at.real; at !== "/"; ) add(above, (at = dirname(at)), l);
+  }
+  // What lies at a path, read once: its folder's names, or where it leads.
+  const seenOnDisk = new Map<string, Promise<string[]>>();
+  const next = (p: string) => {
+    let got = seenOnDisk.get(p);
+    if (!got) {
+      got = (async () => {
+        try {
+          const st = await io.lstat(p);
+          if (st.isSymbolicLink()) {
+            const { real, hops } = await resolveAll(io, p);
+            return [real, ...hops];
+          }
+          if (!st.isDirectory()) return [];
+          return (await names(io, p)).map((n) => `${p === "/" ? "" : p}/${n}`);
+        } catch (e) {
+          if (!gone(e)) sure = false;
+          return [];
+        }
+      })();
+      seenOnDisk.set(p, got);
+    }
+    return got;
+  };
+
+  for (let g = 0; g < groups.length; g++) {
+    const queue: string[] = [];
+    for (const start of groups[g]!) {
+      if (halted()) throw new Halt();
+      try {
+        const { real, hops } = await resolveAll(io, start);
+        queue.push(real);
+        for (const h of hops) queue.push(h);
+      } catch {
+        sure = false;
+        queue.push(start);
+      }
+    }
+    const seen = new Set<string>();
+    const kept = new Set<Listed>();
+    const mark = (l: Listed, parts: Iterable<number>) => {
+      for (const i of parts) l.claims[i]!.add(g);
+      if (kept.has(l)) return;
+      kept.add(l);
+      // What a kept entry links to is kept too, whichever of its files the claim named.
+      for (const link of l.f.links) {
+        if (link.lost) sure = false;
+        queue.push(link.target);
+        for (const h of link.hops) queue.push(h);
+      }
+    };
+    while (queue.length) {
+      if (halted()) throw new Halt();
+      const p = queue.pop()!;
+      if (seen.has(p)) continue;
+      seen.add(p);
+      for (const l of above.get(p) ?? []) mark(l, l.parts.keys());
+      for (let at = p; ; at = dirname(at)) {
+        // A path inside the folder that names no part keeps them all.
+        for (const l of byReal.get(at) ?? []) mark(l, l.index.get(p) ?? l.parts.keys());
+        if (at === "/" || at === ".") break;
+      }
+      for (const n of await next(p)) queue.push(n);
+    }
+  }
+  return sure;
+}
+
+export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsStatusEnv, io: ModelsIo = realIo): Promise<ModelsStatus> {
+  const out: ModelsStatus = { ...noModels(), state: "listed", readAt: isoZone(new Date()) };
+  const now = env.now ?? Date.now;
+  const cap = env.capMs ?? MODELS_STATUS_CAP_MS;
+  const end = now() + cap;
+  let over = false;
+  const halted = () => over || !!env.stopping?.() || now() >= end;
+  let partial = false;
+  let sure = true;
+  const listed: Listed[] = [];
+  /** The claims that read the same, as one: their paths together, and what an entry shows of them. */
+  const groups = new Map<string, { paths: string[]; shown: ModelEntry["claims"][number] }>();
+  const full = (p: string) => resolve(p.replace(/^~(?=\/|$)/, env.home));
+  const claim = (c: Claim) => {
+    const key = JSON.stringify([c.kind, c.by, c.why, c.until ?? null]);
+    let g = groups.get(key);
+    if (!g) groups.set(key, (g = { paths: [], shown: { kind: c.kind, by: clean(c.by), why: clean(c.why), until: c.until === undefined ? null : clean(c.until) } }));
+    g.paths.push(full(c.path));
+  };
+
+  const read = async (c: ModelsConfig) => {
     const source = (path: string | null, list: () => Claim[]) => {
       try {
         const got = list();
-        claims.push(...got);
-        const kinds = [...new Set(got.map((c) => c.kind))];
-        for (const kind of kinds.length ? kinds : [null]) out.claimSources.push({ kind, state: "read", path });
+        const kinds = new Set<ClaimKind>();
+        for (const one of got) {
+          claim(one);
+          kinds.add(one.kind);
+        }
+        for (const kind of kinds.size ? kinds : [null]) out.claimSources.push({ kind, state: "read", path });
       } catch {
         out.claimSources.push({ kind: null, state: "unreadable", path });
       }
     };
-    if (cfg.claims) source(null, () => cfg.claims!);
-    for (const raw of cfg.claimFiles ?? []) {
+    if (c.claims) source(null, () => c.claims!);
+    for (const raw of c.claimFiles ?? []) {
       const path = full(raw);
-      // A regular file within the bound (readHead opens nothing else, and never blocks on a FIFO).
-      const text = await fs.readHead!(path, CLAIM_FILE_MAX + 1);
+      const text = await resolveAll(io, path).then((r) => io.head(r.real, CLAIM_FILE_MAX + 1), () => undefined);
       source(path, () => {
         if (text === undefined || Buffer.byteLength(text) > CLAIM_FILE_MAX) throw new Error("unreadable");
         return parseClaims(JSON.parse(text), path);
       });
     }
 
-    const dirs = cfg.dirs.map(full);
-    const wanted = [...new Set([...dirs, ...dirs.map((d) => `${d}-spare`), ...(cfg.extraRoots ?? []).map(full)])];
+    const dirs = c.dirs.map(full);
+    const extra = (c.extraRoots ?? []).map(full);
     const roots: At[] = [];
-    for (const path of wanted) {
-      const spareSibling = !dirs.includes(path) && !(cfg.extraRoots ?? []).map(full).includes(path);
+    const rootReals = new Set<string>();
+    for (const path of new Set([...dirs, ...dirs.map((d) => `${d}-spare`), ...extra])) {
+      const spareSibling = !dirs.includes(path) && !extra.includes(path);
       try {
-        const real = await realpath(path);
-        await readdir(real);
+        const { real } = await resolveAll(io, path);
+        // One folder under two names is one root.
+        if (rootReals.has(real)) continue;
+        await names(io, real);
         roots.push({ path, real });
+        rootReals.add(real);
         out.roots.push({ path, state: "read" });
       } catch (e) {
         // A spare folder is listed only when it is there.
@@ -259,30 +505,29 @@ export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsSta
         if (!gone(e)) partial = true;
       }
     }
-    const rootReals = new Set(roots.map((r) => r.real));
-    for (const root of roots) if (root.path.endsWith("-spare")) claims.push({ path: root.path, kind: "manifest", by: "spare folder", why: "kept on purpose" });
+    for (const r of roots) if (r.path.endsWith("-spare")) claim({ path: r.path, kind: "manifest", by: "spare folder", why: "kept on purpose" });
 
     const take = async (root: At, at: At, top: boolean): Promise<void> => {
       if (halted()) throw new Halt();
       if (rootReals.has(at.real) && at.real !== root.real) return;
       let st: BigIntStats;
       try {
-        st = await lstat(at.real, { bigint: true });
+        st = await io.lstat(at.real);
       } catch (e) {
         if (!gone(e)) partial = true;
         return;
       }
       // A link at this level is no entry: what it points at is listed where it lies, if under a root.
-      if (st.isSymbolicLink()) {
-        topLinks.push({ ...at, target: await resolved(at.real) });
-        return;
-      }
-      if (top && st.isDirectory() && !(await isModel(at.real))) {
-        const children = await names(at.real).catch(() => [] as string[]);
+      if (st.isSymbolicLink()) return;
+      if (top && st.isDirectory() && !(await isModel(io, at.real))) {
+        const children = await names(io, at.real).catch((e) => {
+          if (e instanceof Swapped) throw e;
+          return [] as string[];
+        });
         let container = false;
         for (const n of children) {
-          const c = await lstat(`${at.real}/${n}`).catch(() => undefined);
-          if (c?.isDirectory() && (await isModel(`${at.real}/${n}`))) container = true;
+          const kid = await io.lstat(`${at.real}/${n}`).catch(() => undefined);
+          if (kid?.isDirectory() && (await isModel(io, `${at.real}/${n}`))) container = true;
         }
         // An <org> folder (or a cache's "hub"): its children are the entries.
         if (container) {
@@ -290,59 +535,67 @@ export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsSta
           return;
         }
       }
-      const f: Found = { at, folder: st.isDirectory(), files: [], links: [], unreadable: false, source: null };
-      await walk(at, st, f, rootReals, halted);
-      f.source = await sourceOf(cfg, fs, root.path, at, f.folder, env.home);
+      const f: Found = { at, folder: st.isDirectory(), files: [], links: [], unreadable: false, nested: false, source: null };
+      await walk(io, at, st, f, rootReals, halted);
+      // Nothing of its own: the root inside lists what there is.
+      if (f.nested && !f.files.length && !f.links.length && !f.unreadable) return;
+      f.source = await sourceOf(c, io, root.path, at, f.folder, env.home);
       if (f.unreadable) partial = true;
-      found.push(f);
+      listed.push(listedOf(f));
     };
-    for (const root of roots) for (const n of await names(root.real)) await take(root, { path: `${root.path}/${n}`, real: `${root.real}/${n}` }, true);
+    for (const root of roots) {
+      try {
+        for (const n of await names(io, root.real)) {
+          try {
+            await take(root, { path: `${root.path}/${n}`, real: `${root.real}/${n}` }, true);
+          } catch (e) {
+            if (!(e instanceof Swapped)) throw e;
+            partial = true;
+          }
+        }
+      } catch (e) {
+        if (e instanceof Halt) throw e;
+        partial = true;
+      }
+    }
+    sure = await reach(io, [...groups.values()].map((g) => g.paths), listed, halted);
   };
 
-  // The race ends a read that hangs (a dead mount); the checks between files end the walk itself.
+  let done = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await Promise.race([read(), new Promise<never>((_, no) => (timer = setTimeout(() => no(new Halt()), env.capMs ?? MODELS_STATUS_CAP_MS)))]);
+    if (!cfg || !(cfg.dirs.length || cfg.extraRoots?.length)) return noModels();
+    // The race ends a read that never answers (a dead mount); the checks between reads end the work itself.
+    await Promise.race([read(cfg), new Promise<never>((_, no) => (timer = setTimeout(() => no(new Halt()), cap)))]);
+    done = true;
   } catch {
-    partial = true;
+    // out of time, stopping or a fault: what was read is listed, and nothing is called unclaimed
   } finally {
     clearTimeout(timer);
-    timedOut = true;
+    over = true;
   }
+  if (!done) partial = true;
 
-  // Each claim's paths: as written, resolved, and what the links under them point at.
-  const links = [...topLinks, ...found.flatMap((f) => f.links)];
-  const reach: { claim: Claim; paths: string[] }[] = [];
-  for (const claim of claims) {
-    const path = full(claim.path);
-    const paths = [...new Set([path, await resolved(path)])];
-    for (let i = 0; i < paths.length; i++) for (const l of links) if (under(l.real, paths[i]!) && !paths.includes(l.target)) paths.push(l.target);
-    reach.push({ claim, paths });
-  }
-  const unsure = partial || !out.claimSources.length || out.claimSources.some((s) => s.state === "unreadable");
-
-  for (const f of found) {
-    const parts = partsOf(f);
-    const mine = parts.map((p) => [...p.files, ...p.links].map((x) => x.real));
-    const claimed = parts.map(() => [] as Claim[]);
-    for (const { claim, paths } of reach) {
-      // A claim on a folder covers what is under it.
-      let hit = parts.map((p, i) => paths.some((c) => (p.whole && under(f.at.real, c)) || mine[i]!.some((m) => under(m, c))));
-      // A claim on something inside the folder keeps the folder; where it names no part, it keeps them all.
-      if (!hit.some(Boolean) && paths.some((c) => under(c, f.at.real))) hit = parts.map(() => true);
-      hit.forEach((h, i) => h && claimed[i]!.push(claim));
-    }
+  const claimGroups = [...groups.values()];
+  const unsure = partial || !sure || !out.claimSources.length || out.claimSources.some((s) => s.state === "unreadable");
+  for (const { f, parts, claims } of listed) {
+    // What is left of a split folder goes with its quantizations: claimed whenever one of them is.
+    parts.forEach((p, i) => {
+      if (p.rest) for (const set of claims) for (const g of set) claims[i]!.add(g);
+    });
     parts.forEach((p, i) => {
       const size = f.unreadable ? { bytes: null, sharedBytes: null } : sizes(p.files);
-      const newest = Math.max(...p.files.map((x) => x.mtime));
+      const newest = p.files.reduce((a, x) => Math.max(a, x.mtime), 0);
+      const paths = p.listed ? [...p.links, ...p.files].map((x) => x.path).sort() : undefined;
       out.entries.push({
         id: p.id,
         ...size,
         modified: p.files.length ? isoZone(new Date(newest)) : null,
         source: f.source,
-        claims: claimed[i]!.map((c) => ({ kind: c.kind, by: clean(c.by), why: clean(c.why), until: c.until === undefined ? null : clean(c.until) })),
-        unclaimed: claimed[i]!.length ? false : unsure ? null : true,
-        ...(p.whole ? {} : { files: [...p.links, ...p.files].map((x) => x.path).sort() }),
+        claims: [...claims[i]!].sort((a, b) => a - b).slice(0, ENTRY_CLAIMS_MAX).map((g) => claimGroups[g]!.shown),
+        unclaimed: claims[i]!.size ? false : unsure ? null : true,
+        ...(paths ? { files: paths.slice(0, ENTRY_FILES_MAX) } : {}),
+        removable: !paths || paths.length <= ENTRY_FILES_MAX,
       });
     });
   }

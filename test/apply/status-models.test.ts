@@ -3,11 +3,10 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { CLAIM_FILE_MAX, modelsStatus, parseClaims, type Claim, type ModelsStatus } from "../../src/apply/status-models.ts";
+import { CLAIM_FILE_MAX, ENTRY_CLAIMS_MAX, ENTRY_FILES_MAX, modelsStatus, parseClaims, realIo, type Claim, type ModelsIo, type ModelsStatus } from "../../src/apply/status-models.ts";
 import { buildStatus, statusText, STATUS_MAX_BYTES } from "../../src/apply/status.ts";
 import { parseApplyConfig } from "../../src/apply/config.ts";
 import type { ModelsConfig } from "../../src/apply/model-notices.ts";
-import { realFs } from "../../src/apply/fs.ts";
 import { applyHost, fakeHost, fakeTypeB, testConfig } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
 import { readFileSync } from "node:fs";
@@ -102,7 +101,7 @@ describe("what is listed", () => {
     file(`${d}/top/x`, 3);
     file(`${d}/top/inner/y`, 2);
     const s = await list({ dirs: [d], extraRoots: [`${d}/cache`, `${d}/top/inner`] });
-    expect(s.entries.map((e) => [e.id, e.bytes])).toEqual([[`${d}/cache/c`, 5], [`${d}/top`, 3], [`${d}/top/inner/y`, 2]]);
+    expect(s.entries.map((e) => [e.id, e.bytes])).toEqual([[`${d}/cache/c`, 5], [`${d}/top (other files)`, 3], [`${d}/top/inner/y`, 2]]);
   });
   test("hard links count once; a file held elsewhere too is shared, not freed", async () => {
     const d = box();
@@ -128,7 +127,7 @@ describe("quantizations", () => {
     file(`${m}/mmproj-F16.gguf`, 3);
     file(`${m}/README.md`, 1);
     const s = await list({ dirs: [d], claims: [claim(`${m}/Q8_0/m-00002-of-00002.gguf`)] });
-    expect(s.entries.map((e) => [e.id, e.bytes, e.unclaimed])).toEqual([[`${m}/Q8_0/m-00001-of-00002.gguf`, 41, false], [`${m}/m-Q4_K_M.gguf`, 10, true], [`${m} (other files)`, 4, true]]);
+    expect(s.entries.map((e) => [e.id, e.bytes, e.unclaimed])).toEqual([[`${m}/Q8_0/m-00001-of-00002.gguf`, 41, false], [`${m}/m-Q4_K_M.gguf`, 10, true], [`${m} (other files)`, 4, false]]);
     expect(s.entries[0]!.files).toEqual([`${m}/Q8_0/m-00001-of-00002.gguf`, `${m}/Q8_0/m-00002-of-00002.gguf`]);
   });
   test("one quantization, or safetensors shards, stay one entry", async () => {
@@ -249,8 +248,8 @@ describe("bounds", () => {
   test("a read that never answers ends at the cap", async () => {
     const d = box();
     file(`${d}/a/x`);
-    const stuck = { ...realFs, readHead: () => new Promise<string>(() => {}) };
-    const s = await modelsStatus({ dirs: [d], sources: {}, claimFiles: ["/claims.test/c.json"] }, { home: base, capMs: 30 }, stuck);
+    const stuck: ModelsIo = { ...realIo, head: () => new Promise<string>(() => {}) };
+    const s = await modelsStatus({ dirs: [d], sources: {}, claimFiles: [file(`${d}.json`)] }, { home: base, capMs: 30 }, stuck);
     expect(s).toMatchObject({ state: "partial", entries: [] });
   });
   test("a claim on a folder of top-level links keeps what they point at", async () => {
@@ -293,4 +292,209 @@ describe("config and run", () => {
     await applyHost(testConfig({ models: { dirs: [`${d}/m`], sources: {} } }), h.exec, h.fs, { dryRun: false, statusDir: dir, reviewer: scripted([], "APPROVE").r, typeB: fakeTypeB(0).typeB });
     expect(JSON.parse(readFileSync(join(dir, "status.json"), "utf8")).models).toMatchObject({ state: "listed", entries: [{ id: `${d}/m/a`, bytes: 4 }] });
   });
+});
+
+describe("claims are followed wherever they lead", () => {
+  test("a claimed folder outside every root keeps what its links point at, links of links too", async () => {
+    const d = box();
+    const serve = box();
+    const mid = box();
+    file(`${d}/a/w.bin`);
+    file(`${d}/b/w.bin`);
+    file(`${d}/free/w.bin`);
+    link(`${d}/a/w.bin`, `${serve}/deep/w.bin`);
+    link(mid, `${serve}/more`);
+    link(`${d}/b`, `${mid}/b`);
+    const s = await list({ dirs: [d], claims: [claim(serve)] });
+    expect([byId(s, `${d}/a`).unclaimed, byId(s, `${d}/b`).unclaimed, byId(s, `${d}/free`).unclaimed]).toEqual([false, false, true]);
+  });
+  test("a link passed on the way to the target keeps its entry", async () => {
+    const d = box();
+    const serve = box();
+    file(`${d}/real/w.bin`);
+    link(`${d}/real/w.bin`, `${d}/middle/w.bin`);
+    link(`${d}/middle/w.bin`, `${serve}/w.bin`);
+    const s = await list({ dirs: [d], claims: [claim(`${serve}/w.bin`)] });
+    expect(byId(s, `${d}/middle`).unclaimed).toBe(false);
+  });
+  test("a claim on one file keeps what the links of its whole entry point at", async () => {
+    const d = box();
+    file(`${d}/cache/b/w.bin`);
+    file(`${d}/served/config.json`);
+    link(`${d}/cache/b`, `${d}/served/b`);
+    const s = await list({ dirs: [d], claims: [claim(`${d}/served/config.json`)] });
+    expect(byId(s, `${d}/cache/b`).unclaimed).toBe(false);
+  });
+  test("a claim path that does not exist is resolved through its nearest folder that does", async () => {
+    const d = box();
+    const serve = box();
+    file(`${d}/a/w.bin`);
+    link(`${d}/a`, `${serve}/alias`);
+    const s = await list({ dirs: [d], claims: [claim(`${serve}/alias/not/there`)] });
+    expect(byId(s, `${d}/a`).unclaimed).toBe(false);
+  });
+  test("a claim that cannot be followed or read leaves nothing unclaimed", async () => {
+    const d = box();
+    file(`${d}/m/a/x`);
+    const shut = box();
+    file(`${shut}/in/x`);
+    const loop = box();
+    link(`${loop}/x`, `${loop}/x`);
+    const under = box();
+    link(`${loop}/x`, `${under}/l`);
+    chmodSync(`${shut}/in`, 0o000);
+    try {
+      for (const path of [shut, `${shut}/in/x`, `${loop}/x`, under]) {
+        const s = await list({ dirs: [`${d}/m`], claims: [claim(path)] });
+        expect([path, s.entries[0]!.unclaimed]).toEqual([path, null]);
+      }
+    } finally {
+      chmodSync(`${shut}/in`, 0o755);
+    }
+  });
+  test("a link in a kept entry that cannot be followed leaves nothing unclaimed", async () => {
+    const d = box();
+    file(`${d}/a/x`);
+    file(`${d}/b/x`);
+    link(`${d}/a/loop`, `${d}/a/loop`);
+    const s = await list({ dirs: [d], claims: [claim(`${d}/a/x`)] });
+    expect(byId(s, `${d}/b`).unclaimed).toBeNull();
+  });
+  test("what is left of a split folder is claimed with any of its quantizations", async () => {
+    const d = box();
+    file(`${d}/m/m-Q4_0.gguf`);
+    file(`${d}/m/m-Q8_0.gguf`);
+    file(`${d}/m/README.md`);
+    const s = await list({ dirs: [d], claims: [claim(`${d}/m/m-Q4_0.gguf`)] });
+    expect([byId(s, `${d}/m (other files)`).unclaimed, byId(s, `${d}/m/m-Q8_0.gguf`).unclaimed]).toEqual([false, true]);
+  });
+});
+
+describe("no read outlasts the time limit", () => {
+  const never = () => new Promise<never>(() => {});
+  test.each(["lstat", "readdir", "readlink"] as const)("a %s under a claim path that never answers ends at the cap", async (op) => {
+    const d = box();
+    const mount = box();
+    file(`${d}/a/x`);
+    link(`${d}/a`, `${mount}/l`);
+    const stuck = { ...realIo, [op]: (p: string) => (p.startsWith(mount) ? never() : (realIo[op] as (x: string) => Promise<unknown>)(p)) } as ModelsIo;
+    const s = await modelsStatus({ dirs: [d], sources: {}, claims: [claim(mount)] }, { home: base, capMs: 500 }, stuck);
+    expect(s.state).toBe("partial");
+    expect(s.entries.map((e) => e.unclaimed)).toEqual([null]);
+  });
+  test("a claim file on a mount that never answers ends at the cap", async () => {
+    const d = box();
+    file(`${d}/a/x`);
+    const stuck: ModelsIo = { ...realIo, lstat: (p) => (p.startsWith("/dead.test") ? never() : realIo.lstat(p)) };
+    const s = await modelsStatus({ dirs: [d], sources: {}, claimFiles: ["/dead.test/c.json"] }, { home: base, capMs: 50 }, stuck);
+    expect(s).toMatchObject({ state: "partial", entries: [] });
+  });
+  test("the real reader opens only a regular file, so a FIFO claim file is unreadable and does not block", async () => {
+    const d = box();
+    file(`${d}/a/x`);
+    const fifo = `${box()}/claims.json`;
+    Bun.spawnSync(["mkfifo", fifo]);
+    const s = await list({ dirs: [d], claimFiles: [fifo] });
+    expect(s).toMatchObject({ state: "listed", claimSources: [{ state: "unreadable" }] });
+  });
+  test("many claims that read alike visit each path once", async () => {
+    const d = box();
+    for (let i = 0; i < 50; i++) link(file(`${d}/cache/c/blob${i}`), `${d}/served/l${i}`);
+    const seen = new Map<string, number>();
+    const counting: ModelsIo = { ...realIo, readlink: (p) => (seen.set(p, (seen.get(p) ?? 0) + 1), realIo.readlink(p)) };
+    const claims = Array.from({ length: 50 }, (_, i) => claim(`${d}/served/l${i}`));
+    const s = await modelsStatus({ dirs: [d], sources: {}, claims }, { home: base }, counting);
+    expect(byId(s, `${d}/cache`).claims).toHaveLength(1);
+    // The walk, the links and the claims each look a bounded number of times, never once per claim.
+    expect([...seen.values()].reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(200);
+  });
+});
+
+describe("large and odd trees", () => {
+  test("an entry of very many files is listed (no spread of its files into one call)", async () => {
+    const count = 1_100_000;
+    const stat = (kind: "dir" | "file", ino: number) => ({ isDirectory: () => kind === "dir", isFile: () => kind === "file", isSymbolicLink: () => false, dev: 1n, ino: BigInt(ino), nlink: 1n, size: 1n, mtimeMs: 5n }) as never;
+    const virtual: ModelsIo = {
+      lstat: async (p) => (/\/f\d+$/.test(p) ? stat("file", Number(p.slice(p.lastIndexOf("f") + 1))) : stat("dir", 0)),
+      readdir: async (p) => (p === "/v" ? ["m"] : p === "/v/m" ? Array.from({ length: count }, (_, i) => `f${i}`) : []),
+      readlink: async () => "",
+      head: async () => undefined,
+    };
+    const s = await modelsStatus({ dirs: ["/v"], sources: {} }, { home: base, capMs: 100_000 }, virtual);
+    expect(s).toMatchObject({ state: "listed", entries: [{ id: "/v/m", bytes: count }] });
+  }, 120_000);
+  test("an entry's paths and claims are cut, and a cut list of paths is not removable", async () => {
+    const d = box();
+    for (let i = 0; i <= ENTRY_FILES_MAX; i++) file(`${d}/m/x-Q4_0-${String(i).padStart(5, "0")}-of-00999.gguf`);
+    file(`${d}/m/x-Q8_0.gguf`);
+    const claims = Array.from({ length: ENTRY_CLAIMS_MAX + 5 }, (_, i) => claim(`${d}/m`, { why: `w${i}` }));
+    const s = await list({ dirs: [d], claims });
+    const big = s.entries[0]!;
+    expect([big.files!.length, big.removable, big.claims.length, big.unclaimed]).toEqual([ENTRY_FILES_MAX, false, ENTRY_CLAIMS_MAX, false]);
+    expect(byId(s, `${d}/m/x-Q8_0.gguf`).removable).toBe(true);
+  });
+  test("one folder under two names is one root", async () => {
+    const d = box();
+    file(`${d}/m/a/x`);
+    link(`${d}/m`, `${d}/alias`);
+    const s = await list({ dirs: [`${d}/m`], extraRoots: [`${d}/alias`, `${d}/m/`] });
+    expect(s.roots).toEqual([{ path: `${d}/m`, state: "read" }]);
+    expect(ids(s)).toEqual([`${d}/m/a`]);
+  });
+  test("a folder that holds a root is listed as its own files, never as the folder", async () => {
+    const d = box();
+    file(`${d}/m/org/model/config.json`, 2);
+    file(`${d}/m/org/model/scratch/big`, 90);
+    const s = await list({ dirs: [`${d}/m`], extraRoots: [`${d}/m/org/model/scratch`] });
+    expect(s.entries.map((e) => [e.id, e.bytes, e.files])).toEqual([
+      [`${d}/m/org/model/scratch/big`, 90, undefined],
+      [`${d}/m/org/model (other files)`, 2, [`${d}/m/org/model/config.json`]],
+    ]);
+  });
+  test("a folder that becomes a link while it is read is dropped, not walked", async () => {
+    const d = box();
+    const outside = box();
+    file(`${outside}/secretfile`, 50);
+    file(`${d}/m/a/sub/x`);
+    file(`${d}/m/a/config.json`);
+    const target = `${d}/m/a/sub`;
+    let swapped = false;
+    const racing: ModelsIo = {
+      ...realIo,
+      readdir: async (p) => {
+        if (p !== target || swapped) return realIo.readdir(p);
+        swapped = true;
+        rmSync(target, { recursive: true });
+        symlinkSync(outside, target);
+        return realIo.readdir(p);
+      },
+    };
+    const s = await modelsStatus({ dirs: [`${d}/m`], sources: {}, claims: [] }, { home: base }, racing);
+    expect(JSON.stringify(s)).not.toContain("secretfile");
+    expect(s.state).toBe("partial");
+    expect(s.entries).toMatchObject([{ id: `${d}/m/a`, bytes: null, unclaimed: null }]);
+  });
+  test("the listing never throws, and a run goes on", async () => {
+    const bad = { dirs: [], sources: {}, get extraRoots(): string[] { throw new Error("boom"); } };
+    expect(await modelsStatus(bad, { home: base })).toMatchObject({ state: "partial", entries: [] });
+  });
+  test("cutting the file takes model entries first: held and failed stay", () => {
+    const entry = { id: "/m/a", bytes: 1, sharedBytes: 0, modified: null, source: null, claims: [], unclaimed: null, files: Array.from({ length: 200 }, (_, i) => `/m/${"n".repeat(2000)}${i}`), removable: true };
+    const listed = { state: "listed" as const, readAt: "r", roots: [], claimSources: [], entries: [entry], left: 0, clonesDetected: false as const };
+    const text = statusText(buildStatus({ computer: "h", generatedAt: "g", now: "idle", run: { started: "s", ended: "e", rc: 1, stopped: false, settled: false, upgraded: ["u"], failed: ["f"] }, held: [{ kind: "npm", name: "held" }], behind: [], models: listed }));
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(STATUS_MAX_BYTES);
+    const doc = JSON.parse(text);
+    expect([doc.held.length, doc.failed.length, doc.lastRun.upgraded.length, doc.models.entries.length, doc.models.left]).toEqual([1, 1, 1, 0, 1]);
+  });
+});
+
+test("anything that throws in the status step is one note, and the run keeps its result", async () => {
+  const dir = box();
+  chmodSync(dir, 0o755);
+  const h = fakeHost();
+  // The home folder is read by earlier steps too: it fails only once the run's record is written.
+  Object.defineProperty(h.fs, "home", { get: () => { if (h.files.has("/state.test/last-run.json")) throw new Error("no home"); return "/home.test"; } });
+  const res = await applyHost(testConfig(), h.exec, h.fs, { dryRun: false, statusDir: dir, reviewer: scripted([], "APPROVE").r, typeB: fakeTypeB(0).typeB });
+  expect(res.rc).toBe(0);
+  expect(res.log.filter((l) => l.includes("status file"))).toEqual(["  note: status file not written: no home"]);
 });

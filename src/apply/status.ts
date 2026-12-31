@@ -125,9 +125,10 @@ export function buildStatus(i: StatusInput) {
 }
 export type Status = ReturnType<typeof buildStatus>;
 
-/** The file's text: at most STATUS_MAX_BYTES, every list cut to one length until it fits; `left` counts what each one lost. */
+/** The file's text: at most STATUS_MAX_BYTES. The model entries are cut first, then every other list to one length, until it fits; `left` counts what each one lost. */
 export function statusText(s: Status): string {
-  let cap = Math.max(s.held.length, s.behind?.length ?? 0, s.failed.length, s.lastRun.upgraded.length, s.models.entries.length);
+  let cap = Math.max(s.held.length, s.behind?.length ?? 0, s.failed.length, s.lastRun.upgraded.length);
+  let models = s.models.entries.length;
   for (;;) {
     const lost = (list: unknown[] | null) => Math.max(0, (list?.length ?? 0) - cap);
     const doc = {
@@ -136,12 +137,13 @@ export function statusText(s: Status): string {
       held: s.held.slice(0, cap),
       behind: s.behind?.slice(0, cap) ?? null,
       failed: s.failed.slice(0, cap),
-      models: { ...s.models, entries: s.models.entries.slice(0, cap), left: lost(s.models.entries) },
+      models: { ...s.models, entries: s.models.entries.slice(0, models), left: s.models.entries.length - models },
       left: { held: lost(s.held), behind: lost(s.behind), failed: lost(s.failed), upgraded: lost(s.lastRun.upgraded) },
     };
     const text = JSON.stringify(doc, null, 2) + "\n";
-    if (Buffer.byteLength(text) <= STATUS_MAX_BYTES || cap === 0) return text;
-    cap = Math.floor(cap / 2);
+    if (Buffer.byteLength(text) <= STATUS_MAX_BYTES || (cap === 0 && models === 0)) return text;
+    if (models > 0) models = Math.floor(models / 2);
+    else cap = Math.floor(cap / 2);
   }
 }
 

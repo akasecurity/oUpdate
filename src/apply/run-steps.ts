@@ -16,7 +16,7 @@ import { chunkedReview } from "./chunked.ts";
 import type { TreeLimits, TreeSide } from "./tree.ts";
 import { staleKegCheck } from "./kegs.ts";
 import { MAS_NOT_CHECKED } from "./summary-text.ts";
-import { DEFAULT_FRESHNESS, behindList, daysBetween, freshnessRows, isDay, recordFreshness, type Behind, type FreshKind } from "./freshness.ts";
+import { DEFAULT_FRESHNESS, behindList, daysBetween, freshnessRows, isDay, oneLine, recordFreshness, type Behind, type FreshKind } from "./freshness.ts";
 import { isoZone, lastOkOf, lastRunPath, writeLastRun } from "./last-run.ts";
 import { reportNewVersions } from "./new-versions.ts";
 import { heldItems, writeStatus } from "./status.ts";
@@ -840,18 +840,23 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   // The status file (status.ts): a real run only, and again when a late failure amends last-run.json. It stays "running" until applyHost ends (the OS-update step is still to come).
   const statusDir = opts.statusDir;
   if (statusDir && !dryRun) {
-    const held = heldItems(b, { npm: npmRun, bun: bunRun, plugins, pi, releaseBinaries: cfg.releaseBinaries.map((x) => x.name) });
-    // Read once, after last-run.json: it never throws, is bounded in time and stops with the run.
-    const listed = await modelsStatus(cfg.models, { home: rt.fs.home, stopping: () => !!opts.isStopping?.() || execStopping() });
-    const status = (endedRc: number, endedFailed: string[], settled: boolean, into: string[]) =>
-      writeStatus(statusDir, () => ({ computer: host, generatedAt: isoZone(new Date()), now: opts.isStopping?.() ? "idle" : "running", run: { started: isoZone(rt.now), ended, rc: endedRc, stopped: stoppedRun, settled, upgraded, failed: endedFailed }, held, behind: fresh?.behind, models: listed }), into);
-    status(endRc, failed, endRc === 0 && !stoppedRun && !outage, log);
-    const amend = amendLastRun;
-    amendLastRun = async (lateRc, lateFailed) => {
-      await amend?.(lateRc, lateFailed);
-      // The first write already said why there is no file.
-      status(lateRc, lateFailed, false, []);
-    };
+    // Nothing of the status file may fail or change a run.
+    try {
+      const held = heldItems(b, { npm: npmRun, bun: bunRun, plugins, pi, releaseBinaries: cfg.releaseBinaries.map((x) => x.name) });
+      // Read once, after last-run.json: it never throws, is bounded in time and stops with the run.
+      const listed = await modelsStatus(cfg.models, { home: rt.fs.home, stopping: () => !!opts.isStopping?.() || execStopping() });
+      const status = (endedRc: number, endedFailed: string[], settled: boolean, into: string[]) =>
+        writeStatus(statusDir, () => ({ computer: host, generatedAt: isoZone(new Date()), now: opts.isStopping?.() ? "idle" : "running", run: { started: isoZone(rt.now), ended, rc: endedRc, stopped: stoppedRun, settled, upgraded, failed: endedFailed }, held, behind: fresh?.behind, models: listed }), into);
+      status(endRc, failed, endRc === 0 && !stoppedRun && !outage, log);
+      const amend = amendLastRun;
+      amendLastRun = async (lateRc, lateFailed) => {
+        await amend?.(lateRc, lateFailed);
+        // The first write already said why there is no file.
+        status(lateRc, lateFailed, false, []);
+      };
+    } catch (e) {
+      log.push(`  note: status file not written: ${oneLine(e)}`);
+    }
   }
   // The new-versions command: after the run's records are written (so it sees a finished run), before the optional OS update. A dry run and a run being stopped make no call; a failure is one log line (new-versions.ts).
   if (cfg.newVersionsCommand && !dryRun && !opts.isStopping?.()) {

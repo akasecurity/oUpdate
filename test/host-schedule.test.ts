@@ -82,6 +82,7 @@ function rig(o: { schedule?: Record<string, unknown> | null; at?: [number, numbe
     launchd: { which: () => "/opt/homebrew/bin/bun", executable: () => true, isFile: () => true, dir: "/srv/oupdate/src/host" },
     tmp: "/tmp",
     canMake: () => true,
+    folder: () => ({ dir: true, uid: 501, mode: 0o40755 }),
     host: "testhost",
     ...o.deps,
   };
@@ -1721,6 +1722,39 @@ describe("a second daily start (OUP-906)", () => {
     expect(parseSchedule({ at: "07:00", again: "19:00" }, "schedule")).toMatchObject({ at: "07:00", again: "19:00" });
     expect(() => parseSchedule({ at: "07:00", again: "7pm" }, "schedule")).toThrow(/schedule\.again takes HH:MM/);
     expect(() => parseSchedule({ at: "07:00", again: "07:00" }, "schedule")).toThrow(/schedule\.again must differ/);
+  });
+  test.each([
+    ["missing", undefined, "is missing"],
+    ["a link", { dir: false, uid: 501, mode: 0o755 }, "is a link or a file"],
+    ["another user's", { dir: true, uid: 0, mode: 0o755 }, "is not owned by the job's user"],
+    ["group writable", { dir: true, uid: 501, mode: 0o775 }, "is writable by its group or others"],
+  ])("a job in place whose status folder is %s is not 'nothing to do': the script and the command are given", async (_n, folder, why) => {
+    // Fails on: the folder check before the "already in place" return.
+    const one = rig({ schedule: { at: "07:00", label: "org.example.oupdate" } });
+    await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG, "--home", "/srv/svc"], CONFIG), one.deps);
+    const two = rig({ schedule: { at: "07:00", label: "org.example.oupdate" }, deps: { folder: () => folder } });
+    two.files.set(TARGET, one.files.get(`${STATE}/schedule/schedule.plist`)!);
+    two.jobs.set("org.example.oupdate", {});
+    expect(await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG, "--home", "/srv/svc"], CONFIG), two.deps)).toBe(0);
+    const text = two.out.join("\n");
+    expect(text).not.toContain("nothing to do");
+    expect(text).toContain(`the status folder /Library/Application Support/oupdate ${why}`);
+    expect(text).toContain("sudo /usr/bin/install -d -o svc -m 755 '/Library/Application Support/oupdate'");
+    expect(two.files.has(`${STATE}/schedule/schedule.sh`)).toBe(true);
+  });
+  test("a job in place with its folder is still nothing to do", async () => {
+    const one = rig({ schedule: { at: "07:00", label: "org.example.oupdate" } });
+    await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG, "--home", "/srv/svc"], CONFIG), one.deps);
+    const two = rig({ schedule: { at: "07:00", label: "org.example.oupdate" } });
+    two.files.set(TARGET, one.files.get(`${STATE}/schedule/schedule.plist`)!);
+    two.jobs.set("org.example.oupdate", {});
+    await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG, "--home", "/srv/svc"], CONFIG), two.deps);
+    expect(two.out.join("\n")).toContain("nothing to do");
+  });
+  test("with no apply.schedule, a missing folder is still said, with the command", async () => {
+    const r = rig({ schedule: null, deps: { folder: () => undefined } });
+    await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG], CONFIG), r.deps);
+    expect(r.out.join("\n")).toContain("is missing, so a run writes no status file. To make it for a job that runs as svc: sudo /usr/bin/install -d -o svc");
   });
   test("the prepared script makes the status folder oupdate writes to", async () => {
     // Fails on: the statusDir scheduleMain passes to installScript.
