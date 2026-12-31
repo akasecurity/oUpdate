@@ -292,6 +292,8 @@ export function newBrewState(dryRun: boolean) {
     /** App bundles upgraded and held this run, by name. */
     appUpgraded: [] as string[],
     appHeld: [] as string[],
+    /** Why a package was held, by "<kind>:<name>", for the status file only (status.ts); plan.holds has the others. */
+    reasons: new Map<string, { code: string; text: string }>(),
     /** By position in the lane's failed list (b.failed, or the npm lane's): what the result file writes for an entry a timeout made, the program only, never an argument. */
     timeoutAt: { brew: new Map<number, string>(), npm: new Map<number, string>() },
     failed: [] as string[],

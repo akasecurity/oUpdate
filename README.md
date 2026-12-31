@@ -430,6 +430,7 @@ Pick the time the old updater ran. launchd does not create the stdout file's dir
 
 ```
 mkdir -p /var/log/oupdate && chown USER:staff /var/log/oupdate
+[ ! -L "/Library/Application Support/oupdate" ] && install -d -o USER -m 755 "/Library/Application Support/oupdate"
 cp org.example.oupdate-apply.plist /Library/LaunchDaemons/org.example.oupdate-apply.plist
 chown root:wheel /Library/LaunchDaemons/org.example.oupdate-apply.plist
 chmod 644 /Library/LaunchDaemons/org.example.oupdate-apply.plist
@@ -453,6 +454,19 @@ launchctl enable system/org.example.old-updater
 launchctl bootstrap system /Library/LaunchDaemons/org.example.old-updater.plist
 ```
 
+The `install -d` line makes the folder of the [status file](#status-file-oupdate-status---json), owned by the job's user. It does nothing when a link is at that path: look at the link before you go on. `--schedule` (below) makes the folder itself.
+
+#### Status file (`oupdate status --json`)
+
+Each real run of `host --apply` writes `/Library/Application Support/oupdate/status.json` (macOS only for now), and `oupdate status --json` prints it. The command only reads and needs no config.
+
+**Any local account on the Mac can read the file** (mode 0644): the computer's configured name, package names and versions, why packages are held (which can quote a reviewer's words and name local paths), and what failed.
+
+- `now` is `running` from the start of a real run and `idle` at its end, a failed or stopped one included. A run that is killed outright or loses power leaves `running` until the next run.
+- While a run is under way the rest of the file is still the earlier run's. `lastRun` is `null` before the first run has reached its end.
+- A list cut to keep the file within 256 KiB is counted under `left`.
+- oUpdate never makes the folder during a run. When it is missing, a link, another user's, or writable by group or others, no file is written, the run's log has one `note:` line, and the run is otherwise as usual.
+
 #### Let oUpdate write its own schedule (`apply.schedule`)
 
 Instead of copying a printed plist by hand, put the schedule in the config and let `oupdate host --schedule` make the host match it. It is off by default: with no `schedule` key nothing changes.
@@ -464,6 +478,7 @@ Instead of copying a printed plist by hand, put the schedule in the config and l
 - `at` (required): `HH:MM`, one daily local time. `again` (optional): a second daily `HH:MM`, different from `at`; the job then passes `--skip-if-ok-today`. `label`: a letter or digit first, then letters, digits, `.` and `-`; default `local.oupdate.apply`; it is the plist's file name. `user`: the account the job runs as; default the account that runs the command; never `root`. No weekdays, intervals, several times, KeepAlive or `RunAtLoad`.
 - **An old update job is turned off by hand first.** This version does not take over another job (a `replaces` key is a load error). To turn an old one off for good: `sudo launchctl disable system/<its label>`, then `sudo launchctl bootout system/<its label>`; check with `launchctl print-disabled system | grep <its label>` (it says `disabled`, or `true` on older macOS) and `launchctl print system/<its label>` (it should say it cannot find the service). If a job in `/Library/LaunchDaemons` that runs `host --apply` is loaded, or is not loaded and not disabled either, the command refuses and names it; a job it cannot see that way (another folder, another program) is not checked.
 - Bun, the app tree, `PATH`, `HOME` and the stdout file come from the same places `--launchd-plist` takes them, with the same refusals (exit 2, nothing written); the messages name `--bun` and `--stdout`, which `--schedule` does not take: put the bun you want first on `PATH` and set `apply.logFile`. For an account other than yours give `--home DIR`.
+- The script also makes `/Library/Application Support/oupdate` for the [status file](#status-file-oupdate-status---json), owned by the job's user with mode 0755, and stops before changing the job if a link is there. `--remove` leaves the folder.
 - The state folder and the log folder are named in the script, so their paths take letters, digits and `._/+@-` only; the command stops with a text otherwise. Root never runs oUpdate's code. The command runs as you, never as root, and writes only `<stateDir>/schedule/schedule.plist` and `schedule.sh` (and, when the job runs as you, makes its log folder). It then prints one command to run as root: it copies the script into a root-only folder (`/var/db/oupdate-schedule/<label>`), checks the script's sha256 there against the one printed, and runs it with `/bin/sh`. The script uses only `/bin/sh`, `launchctl` and system tools, on a plist it has copied and checked against its own sha256 (a file changed after printing stops it before any change). Root creates, changes the owner of and changes the mode of nothing outside `/Library/LaunchDaemons` and its own folder: when the log folder is missing and the job runs as another account, the script has that account make it (`sudo -n -u <user> mkdir -p`) and stops with a text if it cannot. One thing stays outside this: launchd itself opens the log file named in the plist when the job runs.
 - `oupdate host --schedule --dry-run` runs the same reads, prints the script, exits 0 (the real run would be allowed) or 1 (it would be refused), and leaves nothing behind (it lints a copy of the plist in the temp folder and deletes it).
 - It refuses (exit 1, nothing written) when a run is in progress (the label is running, or an apply holds the brew marker); when the time is within ten minutes of the installed or the new run time; when the label is loaded from a file other than `/Library/LaunchDaemons/<label>.plist`, or loaded with that file gone; when another plist in the folder was written by this command (a changed label: remove the old one first with `--remove --label <old>`); when a job that runs `host --apply` is loaded, or is not loaded but not disabled either (`launchctl print-disabled system` says; one that cannot be read is a note); when the job's user has the id 0; when the log folder is missing and this account cannot make it; and when a plist is there under the label that differs and was not written by this command (a diff is printed; `--force` replaces it, and the old one is kept). When `launchctl print` cannot be read without root, that is a note and the script does the check as root; a plist in the folder that cannot be read without root is a note that names the file (the script does not check other plists as root: look at it yourself and make sure it is not another update job); the label's own plist that cannot be read is a refusal that names it. Same bytes and loaded and not disabled: it says so and writes nothing. A run time that cannot be read from the installed plist (a binary plist, an interval job) is a note, not a check.

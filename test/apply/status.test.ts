@@ -3,11 +3,13 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildStatus, heldItems, statusDirFor, statusMain, statusText, STATUS_MAX_BYTES, STATUS_USAGE, writeStatus, writeStatusFile, type StatusInput } from "../../src/apply/status.ts";
+import { buildStatus, heldItems, markStatus, statusDirFor, statusMain, statusText, STATUS_MAX_BYTES, STATUS_USAGE, writeStatus, writeStatusFile, type StatusInput } from "../../src/apply/status.ts";
 import { isoZone } from "../../src/apply/last-run.ts";
 import { newBrewState } from "../../src/apply/run-ctx.ts";
 import type { Behind } from "../../src/apply/freshness.ts";
 import { applyMain } from "../../src/host/cli.ts";
+import { mergeLanes } from "../../src/apply/run-steps.ts";
+import { runStopTasks } from "../../src/apply/exec.ts";
 import { applyHost, fakeHost, fakeTypeB, testConfig, type HostScript } from "./host-fixture.ts";
 import { scripted } from "./helpers.ts";
 import pkg from "../../package.json";
@@ -93,8 +95,145 @@ describe("a run writes the status file", () => {
   });
 });
 
+describe("now", () => {
+  test("running keeps the last run's content, and idle keeps it again", async () => {
+    const { dir } = await run(BREW);
+    const before = read(dir);
+    expect(before.now).toBe("idle");
+    markStatus(dir, "running", "other-name");
+    expect(read(dir)).toEqual({ ...before, generatedAt: expect.any(String), now: "running" });
+    markStatus(dir, "idle", "other-name");
+    expect(read(dir)).toEqual({ ...before, generatedAt: expect.any(String) });
+  });
+  test("with no earlier file it writes a whole document with no last run", () => {
+    const dir = folder();
+    markStatus(dir, "running", "hosta");
+    expect(read(dir)).toMatchObject({ format: "oupdate.status", version: 1, computer: "hosta", lastRun: null, held: [], behind: null, failed: [], now: "running", models: { state: "not-configured" } });
+  });
+  test("idle writes nothing unless the file says running, and no unsafe folder is written", () => {
+    const dir = folder();
+    markStatus(dir, "idle", "hosta");
+    expect(readdirSync(dir)).toEqual([]);
+    chmodSync(dir, 0o777);
+    markStatus(dir, "running", "hosta");
+    expect(readdirSync(dir)).toEqual([]);
+  });
+  /** What the file says each time the run asks brew to update. */
+  async function during(dir: string, o: { throws?: boolean; dryRun?: boolean; stop?: boolean } = {}) {
+    const h = fakeHost(BREW);
+    const seen: (string | undefined)[] = [];
+    let afterStop: string | undefined;
+    const exec: typeof h.exec = async (argv, opts) => {
+      if (argv.join(" ") === "brew update") {
+        seen.push(existsSync(join(dir, "status.json")) ? read(dir).now : undefined);
+        if (o.stop) {
+          await runStopTasks();
+          afterStop = read(dir).now;
+        }
+      }
+      return h.exec(argv, opts);
+    };
+    const fs = o.throws ? { ...h.fs, writeFile: async () => Promise.reject(new Error("disk")), pinFiles: () => { throw new Error("boom"); } } : h.fs;
+    const onLine = o.throws ? (l: string) => { if (l.startsWith("=== hosta summary")) throw new Error("boom"); } : undefined;
+    let threw = false;
+    await applyHost(testConfig(), exec, fs, { dryRun: o.dryRun ?? false, statusDir: dir, reviewer: scripted([], "APPROVE\nno attack indicators found").r, typeB: fakeTypeB(0).typeB, now: NOW, ...(onLine ? { onLine } : {}) }).catch(() => (threw = true));
+    return { seen, afterStop, threw };
+  }
+  test("a real run says running while it works and idle at its end", async () => {
+    const dir = folder();
+    expect((await during(dir)).seen).toEqual(["running"]);
+    expect(read(dir).now).toBe("idle");
+  });
+  test("a run that throws ends idle", async () => {
+    const dir = folder();
+    const r = await during(dir, { throws: true });
+    expect(r).toMatchObject({ seen: ["running"], threw: true });
+    expect(read(dir).now).toBe("idle");
+  });
+  test("a stop writes idle at once, before the run has ended", async () => {
+    const dir = folder();
+    expect((await during(dir, { stop: true })).afterStop).toBe("idle");
+  });
+  test.each([
+    ["a run still has steps to go after its own write: running", false, "running"],
+    ["a run being stopped may exit right after its write: idle", true, "idle"],
+  ])("%s", async (_n, stopping, want) => {
+    const dir = folder();
+    const seen: unknown[] = [];
+    // cliRc is asked once more after the run's own write (run.ts osUpdateAfter).
+    const cliRc = () => void seen.push(existsSync(join(dir, "status.json")) && read(dir).lastRun !== null ? read(dir).now : undefined);
+    await run(BREW, { dir, isStopping: () => stopping, cliRc });
+    expect(seen.at(-1)).toBe(want);
+  });
+  test("a dry run does not say running", async () => {
+    const dir = folder();
+    expect((await during(dir, { dryRun: true })).seen).toEqual([undefined]);
+  });
+  test("an error nothing caught leaves idle before the process exits", async () => {
+    const at = folder();
+    const config = join(at, "config.json");
+    writeFileSync(config, JSON.stringify({ apply: { stateDir: join(at, "state"), npm: null, bun: null } }));
+    const dir = folder();
+    const handlers = new Map<string, (e: unknown) => void>();
+    const atExit: string[] = [];
+    const h = fakeHost();
+    const exec: typeof h.exec = async (argv, opts) => {
+      if (argv.join(" ") === "brew update") handlers.get("uncaughtException")!(new Error("stray"));
+      return h.exec(argv, opts);
+    };
+    const proc = { on: (event: string, f: (e: unknown) => void) => handlers.set(event, f), exit: () => atExit.push(read(dir).now) };
+    await applyMain({ mode: "apply", config, dryRun: false, host: "hosta" }, { exec, fs: h.fs, statusDir: dir, proc, err: () => {}, out: () => {}, signals: { on: () => {}, off: () => {} }, now: NOW });
+    expect(atExit).toEqual(["idle"]);
+  });
+});
+
+describe("the reason of each kind of hold reaches the file", () => {
+  async function held(script: HostScript, over: Parameters<typeof testConfig>[0] = {}, reply = "APPROVE\nno attack indicators found", more: Partial<Parameters<typeof applyHost>[3]> = {}) {
+    const dir = folder();
+    const h = fakeHost(script);
+    await applyHost(testConfig(over), h.exec, h.fs, { dryRun: false, statusDir: dir, reviewer: scripted([], reply).r, typeB: fakeTypeB(0).typeB, now: NOW, ...more });
+    return read(dir).held;
+  }
+  test("Type A: a sensitive formula's major increase", async () => {
+    const got = await held({ formulas: "openssl@3", verbose: "openssl@3 (3.6.3) < 4.0.0", formulaTaps: { "openssl@3": "homebrew/core" } });
+    expect(got).toMatchObject([{ id: "formula:openssl@3", reason: { code: "type-a", text: "Sensitive major increase or unverifiable version baseline." } }]);
+  });
+  test("a cask definition weaker than the approved one", async () => {
+    const files = { "/state.test/cask-approved.json": JSON.stringify({ app: { sha256: "hex", url: "https" } }) };
+    const got = await held({ lsof: [{ rc: 1, out: "" }], casks: "app", caskTaps: { app: "homebrew/cask" }, verbose: "app (1.0) != 1.1", caskDefs: { app: { sha256: "no_check", url: "https://example.test/app.dmg" } }, files });
+    expect(got).toMatchObject([{ id: "cask:app", reason: { code: "cask-definition", text: "sha256 hex -> no_check" } }]);
+  });
+  test("an app bundle the updater holds", async () => {
+    const app = { name: "exampleapp", app: "/Applications/Example.app", repo: "owner/exampleapp", asset: "x" };
+    const plist = (k: string) => `/usr/bin/plutil -extract ${k} raw -o - /Applications/Example.app/Contents/Info.plist`;
+    const answers = { [plist("CFBundleShortVersionString")]: { rc: 0, out: "0.7.0\n" }, [plist("CFBundleIdentifier")]: { rc: 0, out: "com.example.app\n" }, "codesign -dv /Applications/Example.app": { rc: 0, out: "TeamIdentifier=ABCDE12345\n" } };
+    const appNet = { releases: async () => [{ tag_name: "v0.7.1", prerelease: false, draft: false, assets: [] }], download: async () => {}, sha256: async () => "", exists: async () => false, mkdir: async () => {}, remove: async () => {} };
+    const got = await held({ ...BREW, answers }, { appBundles: [app] }, undefined, { appNet });
+    expect(got).toMatchObject([{ id: "app:exampleapp", reason: { code: "app" } }]);
+    expect(got[0].reason.text).toStartWith("exampleapp held: 0 release assets match x");
+  });
+  test("a release binary inside its cooldown", async () => {
+    const dir = "/home.test/.example-engine/bin";
+    const rb = { name: "example-engine", source: { kind: "github" as const, repo: "example-org/example-engine", asset: "^example-engine$" }, install: { shape: "versioned-dir" as const, dir, binary: "example-engine" }, sha256: { source: "asset-digest" as const }, cooldownDays: 2, maxBytes: 1024 };
+    const nothing = async () => {};
+    const binEnv = { releases: async () => [{ tag_name: "v1.1.0", prerelease: false, draft: false, published_at: NOW.toISOString(), assets: [] }], download: nothing, sha256: async () => "", size: async () => 0, exists: async (p: string) => p === `${dir}/1.0.0/example-engine`, listDir: async () => ["1.0.0"], mkdir: nothing, claim: async () => true, rename: nothing, remove: nothing, writeText: nothing, chmod: nothing, mtimeMs: async () => 0, rmdir: nothing, unlink: nothing, isRealDir: async () => true };
+    const got = await held(BREW, { releaseBinaries: [rb] }, undefined, { binEnv });
+    expect(got).toMatchObject([{ id: "bin:example-engine", reason: { code: "app" } }]);
+    expect(got[0].reason.text).toStartWith("example-engine 1.1.0 held: ");
+  });
+  test("the two Pi lanes keep both their reasons when joined", () => {
+    const lane = (name: string) => ({ rows: [], failed: [], held: [name], why: new Map([[name, `why ${name}`]]), updated: [], seen: [], complete: true });
+    expect(mergeLanes(lane("a"), lane("b")).why).toEqual(new Map([["a", "why a"], ["b", "why b"]]));
+  });
+  test("an npm review FLAG", async () => {
+    const npmOutdated = JSON.stringify({ tool: { current: "1.0.0", latest: "9.9.9" } });
+    const got = await held({ npmOutdated }, { npm: "npm" }, "FLAG odd name");
+    expect(got).toMatchObject([{ id: "npm:tool", reason: { code: "review", text: "FLAG odd name" } }]);
+  });
+});
+
 const behind = (kind: Behind["kind"], name: string, days: number, over: Partial<Behind> = {}): Behind => ({ kind, name, from: "1", to: "2", first: "2026-10-01", days, ...over });
-const input = (over: Partial<StatusInput> = {}): StatusInput => ({ computer: "hosta", generatedAt: "g", run: { started: "s", ended: "e", rc: 0, stopped: false, settled: true, upgraded: [], failed: [] }, held: [], behind: [], ...over });
+const input = (over: Partial<StatusInput> = {}): StatusInput => ({ computer: "hosta", generatedAt: "g", now: "idle", run: { started: "s", ended: "e", rc: 0, stopped: false, settled: true, upgraded: [], failed: [] }, held: [], behind: [], ...over });
 
 describe("buildStatus", () => {
   test("behind leaves out what is held, by kind and name, and marks what was not checked", () => {
@@ -119,6 +258,8 @@ test("heldItems: one row per kind and name from every list of the run, the reaso
   b.plan.typeAHeld.add("cask:major");
   b.plan.typeAHeld.add("formula:pinned-a");
   b.selfBun.push("bun");
+  b.reasons.set("cask:major", { code: "type-a", text: "major bump" });
+  b.reasons.set("formula:pinned-a", { code: "type-a", text: "not this one" });
   b.rcHeldNames.push("acme/tools/checked");
   b.unreadable.push("unread");
   b.casksRunning.push("running");
@@ -127,9 +268,12 @@ test("heldItems: one row per kind and name from every list of the run, the reaso
   b.casksMarked.push("marked");
   b.casksUnfinished.push("unfinished");
   b.appHeld.push("App", "tool");
-  const got = heldItems(b, { npm: ["@scope/pkg"], bun: ["bunpkg"], plugins: ["root:plug"], pi: ["root:pi"], releaseBinaries: ["tool"] });
+  const got = heldItems(b, { npm: { held: ["@scope/pkg"], why: new Map([["@scope/pkg", "flagged"]]) }, bun: { held: ["bunpkg"] }, plugins: { held: ["root:plug"] }, pi: { held: ["root:pi"] }, releaseBinaries: ["tool"] });
   expect(got.map((h) => `${h.kind}:${h.name}`)).toEqual(["formula:pinned-a", "cask:major", "formula:bun", "formula:checked", "formula:unread", "cask:running", "cask:busy", "cask:back", "cask:marked", "cask:unfinished", "app:App", "bin:tool", "npm:@scope/pkg", "bun:bunpkg", "plugin:root:plug", "pi-package:root:pi"]);
-  expect(got[0]!.why).toBe("pinned: repo");
+  expect(got[0]).toEqual({ kind: "formula", name: "pinned-a", why: "pinned: repo" });
+  expect(got[1]).toEqual({ kind: "cask", name: "major", why: "major bump", code: "type-a" });
+  expect(got.find((h) => h.name === "@scope/pkg")).toEqual({ kind: "npm", name: "@scope/pkg", why: "flagged", code: "review" });
+  expect(got.find((h) => h.name === "bunpkg")).toEqual({ kind: "bun", name: "bunpkg" });
 });
 
 describe("statusText", () => {

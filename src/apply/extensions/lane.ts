@@ -56,6 +56,8 @@ export interface LaneResult {
   failed: string[];
   /** "<label>:<id>" of each item held by the review. */
   held: string[];
+  /** The reason of each held item, by its name in `held`, for the status file. */
+  why?: Map<string, string>;
   updated: { name: string; from: string; to: string }[];
   seen: FreshSeen[];
   /** Every root and source was read: an item's freshness entry not seen now is current. */
@@ -521,6 +523,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
       if (s && "skip" in s) continue;
       if (s && "hold" in s) {
         res.held.push(`${label}:${p.id}`);
+        (res.why ??= new Map()).set(`${label}:${p.id}`, s.hold);
         tail.push(s.hold);
         continue;
       }
@@ -610,6 +613,7 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
         if (!ok.approved) {
           res.held.push(`${label}:${p.id}`);
           const why = partText(ok.reason ?? "review FLAG");
+          (res.why ??= new Map()).set(`${label}:${p.id}`, why);
           if (ok.noWaiver) {
             log(`${label}: ${p.id} held: ${why}`);
             tail.push(`${p.id} ${upgrade} held (${why})`);

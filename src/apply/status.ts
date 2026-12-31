@@ -1,65 +1,85 @@
 // OUP-914: the status file, version 1: what the last real run knows about this computer, as JSON any local account can read
-// (`oupdate status --json` prints it). Written at the end of each real run into a folder an install step makes; this code
-// never makes the folder. A folder that is missing, a symlink, another user's or writable by others gets no file: one log
+// (`oupdate status --json` prints it). Written by each real run, at its start and its end, into a folder an install step makes; this code
+// never makes the folder (the --schedule install script does, host/schedule.ts). A folder that is missing, a symlink, another user's or writable by others gets no file: one log
 // line, never a change of the run's rc. Names, versions and hold reasons only.
 
-import { closeSync, fchmodSync, fsyncSync, lstatSync, openSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import pkg from "../../package.json";
 import { clean, oneLine, type Behind } from "./freshness.ts";
-import { realFs } from "./fs.ts";
+import { isoZone } from "./last-run.ts";
 import { last, type BrewState } from "./run-ctx.ts";
 
 export const STATUS_FILE = "status.json";
 /** The folder of the status file; undefined where version 1 has none (Linux comes later). */
-export const statusDirFor = (platform: string): string | undefined => (platform === "darwin" ? "/Library/Application Support/oupdate" : undefined);
+export const STATUS_DIR = "/Library/Application Support/oupdate";
+export const statusDirFor = (platform: string): string | undefined => (platform === "darwin" ? STATUS_DIR : undefined);
 /** The largest file written; lists are cut until it fits. */
 export const STATUS_MAX_BYTES = 256 * 1024;
 
 export interface HeldItem {
   kind: string;
   name: string;
-  /** The hold's reason, where the run has it as data. */
+  /** The hold's reason, where the run has it as data, and what made the hold. */
   why?: string;
+  code?: string;
+}
+
+/** A lane's held names, and the reason of each where it recorded one. */
+export interface LaneHolds {
+  held: string[];
+  why?: Map<string, string>;
 }
 
 /**
- * Every package the run held, once per kind and name. b.plan.holds comes first: it is the one source with a reason
- * (pins, release checks and the like). The other lists name what was held without one.
+ * Every package the run held, once per kind and name. A reason comes from b.plan.holds (pins, release checks and the
+ * like, first), else from b.reasons or the lane that held it; a package only waiting (its app runs) has none.
  */
 export function heldItems(
-  b: Pick<BrewState, "plan" | "selfBun" | "rcHeldNames" | "unreadable" | "casksRunning" | "casksIdleWait" | "casksBack" | "casksMarked" | "casksUnfinished" | "appHeld">,
-  lanes: { npm: string[]; bun: string[]; plugins: string[]; pi: string[]; releaseBinaries: string[] },
+  b: Pick<BrewState, "plan" | "selfBun" | "rcHeldNames" | "unreadable" | "casksRunning" | "casksIdleWait" | "casksBack" | "casksMarked" | "casksUnfinished" | "appHeld" | "reasons">,
+  lanes: { npm?: LaneHolds; bun?: LaneHolds; plugins?: LaneHolds; pi?: LaneHolds; releaseBinaries: string[] },
 ): HeldItem[] {
   const keyed = (key: string, why?: string): HeldItem => {
     const i = key.indexOf(":");
     return { kind: key.slice(0, i), name: last(key.slice(i + 1)), ...(why === undefined ? {} : { why }) };
   };
   const of = (kind: string, names: string[]): HeldItem[] => names.map((name) => ({ kind, name }));
+  const lane = (kind: string, l: LaneHolds | undefined): HeldItem[] =>
+    (l?.held ?? []).map((name) => {
+      const why = l!.why?.get(name);
+      return { kind, name, ...(why === undefined ? {} : { why, code: "review" }) };
+    });
   const all = [
     ...[...b.plan.holds].map(([key, why]) => keyed(key, why)),
     ...[...b.plan.typeAHeld].map((key) => keyed(key)),
     ...of("formula", [...b.selfBun, ...b.rcHeldNames, ...b.unreadable].map(last)),
     ...of("cask", [...b.casksRunning, ...b.casksIdleWait, ...b.casksBack, ...b.casksMarked, ...b.casksUnfinished].map(last)),
     ...b.appHeld.map((name) => ({ kind: lanes.releaseBinaries.includes(name) ? "bin" : "app", name })),
-    ...of("npm", lanes.npm),
-    ...of("bun", lanes.bun),
-    ...of("plugin", lanes.plugins),
-    ...of("pi-package", lanes.pi),
+    ...lane("npm", lanes.npm),
+    ...lane("bun", lanes.bun),
+    ...lane("plugin", lanes.plugins),
+    ...lane("pi-package", lanes.pi),
   ];
   const seen = new Map<string, HeldItem>();
   for (const h of all) if (!seen.has(`${h.kind}:${h.name}`)) seen.set(`${h.kind}:${h.name}`, h);
-  return [...seen.values()];
+  return [...seen].map(([key, h]) => {
+    const r = h.why === undefined ? b.reasons.get(key) : undefined;
+    return r ? { ...h, why: r.text, code: r.code } : h;
+  });
 }
 
 export interface StatusInput {
   computer: string;
   generatedAt: string;
+  now: "running" | "idle";
   run: { started: string; ended: string; rc: number; stopped: boolean; settled: boolean; upgraded: string[]; failed: string[] };
   held: HeldItem[];
   /** Every package behind, held ones included; undefined: the run has no reading (stopped, or the freshness record could not be read). */
   behind: Behind[] | undefined;
 }
+
+/** Version 1 lists no models yet. */
+const noModels = () => ({ state: "not-configured", readAt: null, roots: [], claimSources: [], entries: [], left: 0 });
 
 export function buildStatus(i: StatusInput) {
   const fresh = new Map((i.behind ?? []).map((x) => [`${x.kind}:${x.name}`, x]));
@@ -75,7 +95,7 @@ export function buildStatus(i: StatusInput) {
       name: clean(h.name),
       from: version(f?.from),
       to: version(f?.to),
-      reason: h.why === undefined ? null : { code: h.why.startsWith("pinned: ") ? "pinned" : "held", text: clean(h.why) },
+      reason: h.why === undefined ? null : { code: h.code ?? (h.why.startsWith("pinned: ") ? "pinned" : "held"), text: clean(h.why) },
     };
   });
   const { run } = i;
@@ -97,10 +117,10 @@ export function buildStatus(i: StatusInput) {
     },
     held,
     behind: i.behind === undefined ? null : i.behind.filter((x) => !ids.has(`${x.kind}:${x.name}`)).map((x) => ({ name: x.name, days: x.days, checked: !x.unchecked, from: version(x.from), to: version(x.to) })),
+    // Version 1's form of a failure is this list; lastRun.failed stays the bare names, as last-run.json has them.
     failed: failed.map((name) => ({ name, text: null })),
-    // The file is written as the run ends.
-    now: "idle",
-    models: { state: "not-configured", readAt: null, roots: [], claimSources: [], entries: [], left: 0 },
+    now: i.now,
+    models: noModels(),
   };
 }
 export type Status = ReturnType<typeof buildStatus>;
@@ -166,6 +186,39 @@ export function writeStatus(dir: string, input: () => StatusInput, log: string[]
   if (why !== undefined) log.push(`  note: status file not written: ${why}`);
 }
 
+/** The file's text when it is a status file within the bound; undefined otherwise. A link at the path is not followed, and a FIFO there does not block. */
+export function readStatusText(dir: string): string | undefined {
+  try {
+    const fd = openSync(join(dir, STATUS_FILE), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if (fstatSync(fd).size > STATUS_MAX_BYTES) return undefined;
+      const text = readFileSync(fd, "utf8");
+      return (JSON.parse(text) as { format?: unknown }).format === "oupdate.status" ? text : undefined;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Sets `now`, keeping the rest of the file: "running" as a real run starts, "idle" as it ends however it ends. "idle"
+ * only replaces "running". Silent: the run's own write of the whole file says why there is none.
+ */
+export function markStatus(dir: string, now: "running" | "idle", computer: string): void {
+  try {
+    const text = readStatusText(dir);
+    const prev = text === undefined ? undefined : (JSON.parse(text) as Record<string, unknown>);
+    if (now === "idle" && prev?.now !== "running") return;
+    const generatedAt = isoZone(new Date());
+    const doc = prev ?? { format: "oupdate.status", version: 1, generatedAt, computer: clean(computer), lastRun: null, held: [], behind: null, failed: [], now, models: noModels(), left: { held: 0, behind: 0, failed: 0, upgraded: 0 } };
+    writeStatusFile(dir, JSON.stringify({ ...doc, generatedAt, now }, null, 2) + "\n");
+  } catch {
+    // never a change of the run
+  }
+}
+
 export const STATUS_USAGE = "usage: oupdate status --json";
 
 /** `oupdate status --json`: prints the file the last real run wrote. Reads only. */
@@ -178,16 +231,11 @@ export async function statusMain(argv: string[], d: { dir: string | undefined; o
     d.err("oupdate status: there is no status file on this system yet (macOS only)");
     return 1;
   }
-  const path = join(d.dir, STATUS_FILE);
-  // One byte over the bound, so a larger file shows as one. A link at the path is not followed.
-  const text = await realFs.readHead!(path, STATUS_MAX_BYTES + 1, { noFollow: true });
-  try {
-    if (Buffer.byteLength(text ?? "") > STATUS_MAX_BYTES) throw new Error("too large");
-    if ((JSON.parse(text ?? "") as { format?: unknown }).format !== "oupdate.status") throw new Error("not a status file");
-  } catch {
-    d.err(`oupdate status: no readable status file at ${path}`);
+  const text = readStatusText(d.dir);
+  if (text === undefined) {
+    d.err(`oupdate status: no readable status file at ${join(d.dir, STATUS_FILE)}`);
     return 1;
   }
-  d.out(text!.trimEnd());
+  d.out(text.trimEnd());
   return 0;
 }

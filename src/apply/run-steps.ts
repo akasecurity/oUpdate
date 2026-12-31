@@ -415,7 +415,12 @@ export async function piPackagesStep(rt: RunCtx): Promise<PluginLaneResult | und
   const b = await piPinStep(rt);
   noteFreshness(rt.fresh, [a, b].filter((x): x is PluginLaneResult => !!x));
   if (!a || !b) return a ?? b;
-  return { rows: [...a.rows, ...b.rows], failed: [...a.failed, ...b.failed], held: [...a.held, ...b.held], updated: [...a.updated, ...b.updated], seen: [...a.seen, ...b.seen], complete: a.complete && b.complete };
+  return mergeLanes(a, b);
+}
+
+/** The two Pi lanes' results as one. */
+export function mergeLanes(a: PluginLaneResult, b: PluginLaneResult): PluginLaneResult {
+  return { rows: [...a.rows, ...b.rows], failed: [...a.failed, ...b.failed], held: [...a.held, ...b.held], why: new Map([...(a.why ?? []), ...(b.why ?? [])]), updated: [...a.updated, ...b.updated], seen: [...a.seen, ...b.seen], complete: a.complete && b.complete };
 }
 
 /** One freshness note for every Pi lane that ran: a lane noting alone would replace the other's entries, and a lane that did not finish keeps the last known days. */
@@ -831,12 +836,12 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
       ...(fresh ? { freshness: { behind: fresh.behind.map((x) => ({ name: x.name, days: x.days, ...(x.unchecked ? { unchecked: true as const } : {}), ...(x.unread ? { unread: true as const } : {}) })), daysSinceRun: fresh.sinceRun ?? null } } : {}),
     },
   });
-  // The status file (status.ts): a real run only, and again when a late failure amends last-run.json.
+  // The status file (status.ts): a real run only, and again when a late failure amends last-run.json. It stays "running" until applyHost ends (the OS-update step is still to come).
   const statusDir = opts.statusDir;
   if (statusDir && !dryRun) {
-    const held = heldItems(b, { npm: npmRun.held, bun: bunRun?.held ?? [], plugins: plugins?.held ?? [], pi: pi?.held ?? [], releaseBinaries: cfg.releaseBinaries.map((x) => x.name) });
+    const held = heldItems(b, { npm: npmRun, bun: bunRun, plugins, pi, releaseBinaries: cfg.releaseBinaries.map((x) => x.name) });
     const status = (endedRc: number, endedFailed: string[], settled: boolean, into: string[]) =>
-      writeStatus(statusDir, () => ({ computer: host, generatedAt: isoZone(new Date()), run: { started: isoZone(rt.now), ended, rc: endedRc, stopped: stoppedRun, settled, upgraded, failed: endedFailed }, held, behind: fresh?.behind }), into);
+      writeStatus(statusDir, () => ({ computer: host, generatedAt: isoZone(new Date()), now: opts.isStopping?.() ? "idle" : "running", run: { started: isoZone(rt.now), ended, rc: endedRc, stopped: stoppedRun, settled, upgraded, failed: endedFailed }, held, behind: fresh?.behind }), into);
     status(endRc, failed, endRc === 0 && !stoppedRun && !outage, log);
     const amend = amendLastRun;
     amendLastRun = async (lateRc, lateFailed) => {

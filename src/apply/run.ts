@@ -39,6 +39,7 @@ import { isStopping as execStopping, onStop } from "./exec.ts";
 import type { Reviewer } from "../review.ts";
 import { makeReviewer } from "../adapters/reviewer/spec.ts";
 import { makeFreshCollector } from "./freshness.ts";
+import { markStatus } from "./status.ts";
 import { reviewerChain, reviewerHealthLine } from "./reviewer-health.ts";
 import type { ApplyConfig } from "./config.ts";
 import type { Exec, ExecResult } from "./exec.ts";
@@ -192,9 +193,15 @@ export async function applyHost(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts:
     }
   }
   const caskLock = { path: caskLockPath(cfg.stateDir), held: false };
+  // The status file says "running" from the start of a real run, and "idle" however it ends: returned, thrown, or stopped by a signal (the stop task).
+  const statusDir = opts.dryRun ? undefined : opts.statusDir;
+  const statusStopOff = statusDir ? onStop(async () => markStatus(statusDir, "idle", cfg.host)) : undefined;
   try {
+    if (statusDir) markStatus(statusDir, "running", cfg.host);
     return await osUpdateAfter(cfg, exec, fs, opts, await runApply(cfg, exec, fs, opts, sweepLock, brewMarker, caskLock));
   } finally {
+    statusStopOff?.();
+    if (statusDir) markStatus(statusDir, "idle", cfg.host);
     if (caskLock.held) await ownerLock.release(caskLock.path).catch(() => undefined);
     if (brewMarker.held) await ownerLock.release(brewMarker.path).catch(() => undefined);
     if (sweepLock.held) await ownerLock.release(sweepLock.path).catch(() => undefined);

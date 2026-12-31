@@ -32,6 +32,7 @@ import { osGrantFiles } from "../apply/osupdate-grant.ts";
 import { helperOption, ownerDir, realHttpStatus, realReleaseLock, realTakeLock, runOwnerWaiter } from "../apply/owner-waiter.ts";
 import { realFs } from "../apply/fs.ts";
 import { okToday } from "../apply/last-run.ts";
+import { markStatus } from "../apply/status.ts";
 import { appRoot, parseLaunchdArgs, stableKegPath, type LaunchdArgs } from "./launchd.ts";
 import { parseScheduleArgs, type ScheduleArgs } from "./schedule.ts";
 import { HOST_OK, outcomeLines, type Read } from "./outcome.ts";
@@ -739,6 +740,8 @@ export async function applyMain(c: Extract<HostCommand, { mode: "apply" | "gatek
         // stderr gone: the log file still has the line
       }
     }
+    // The run's own end is never reached from here.
+    if (real && deps.statusDir) markStatus(deps.statusDir, "idle", cfg.host);
     deps.proc!.exit(1);
   };
   deps.proc?.on("uncaughtException", uncaught);

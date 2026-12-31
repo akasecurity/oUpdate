@@ -11,6 +11,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { Exec } from "../apply/exec.ts";
 import { parseApplyConfig } from "../apply/config.ts";
 import { brewMarkerPath } from "../apply/run-ctx.ts";
+import { STATUS_DIR } from "../apply/status.ts";
 import { realHeldLock } from "../apply/owner-waiter.ts";
 import { DEFAULT_SCHEDULE_LABEL, LABEL_RE, type ScheduleSetting } from "../apply/schedule-setting.ts";
 import { launchdPlist, parseLaunchdArgs, type LaunchdDeps } from "./launchd.ts";
@@ -165,7 +166,7 @@ function prelude(o: { label: string; root: string; target: string; tools?: Tools
 }
 
 /** The install script (root). */
-export function installScript(o: { label: string; user: string; root: string; target: string; state: string; plistSha: string; stdoutDir: string; tools?: Tools }): string {
+export function installScript(o: { label: string; user: string; root: string; target: string; state: string; plistSha: string; stdoutDir: string; statusDir: string; tools?: Tools }): string {
   const tl = o.tools ?? SYSTEM_TOOLS;
   return [
     ...prelude(o),
@@ -178,6 +179,10 @@ export function installScript(o: { label: string; user: string; root: string; ta
     'idle "$L"',
     // A plist this command did not write, with an older original already kept: the person has put a plist there since, and the record would lose it.
     'if [ ! -e "$R/journal" ] && [ -e "$T" ] && [ -e "$R/original" ] && ! /usr/bin/grep -qF \'' + SCHEDULE_MARKER + '\' "$T" && ! /usr/bin/cmp -s "$T" "$R/original/plist"; then echo "schedule: $T is another plist than the one in $R/original, which holds an older plist that was replaced before; look at $R/original, move it out of $R, then run the command again; nothing changed" >&2; exit 1; fi',
+    // The status file's folder (apply/status.ts): made here because the job cannot make it. A link there is refused; its parent is root's, so none can be put there between the two lines.
+    `F='${o.statusDir}'`,
+    'if [ -L "$F" ]; then /bin/rm -f "$R/new.plist"; echo "schedule: $F is a link; nothing changed. Move it away, then run the command again" >&2; exit 1; fi',
+    `${tl.install} -d -o '${o.user}' -m 755 "$F" || { /bin/rm -f "$R/new.plist"; echo "schedule: could not make the folder $F for ${o.user}; the job is not changed" >&2; exit 1; }`,
     // The log folder is made by the job's user, never by root and never chowned: a link in its path then leads where that user could go anyway.
     `if [ ! -d "$D" ]; then ${tl.sudo} -n -u '${o.user}' /bin/mkdir -p "$D" || { echo "schedule: could not make $D as ${o.user}; make it by hand, owned by ${o.user}, and run the command again; nothing changed" >&2; exit 1; }; fi`,
     "trap 'fail interrupted' HUP INT TERM QUIT",
@@ -495,7 +500,7 @@ export async function scheduleMain(a: ScheduleArgs, deps: ScheduleDeps): Promise
         notes.push(d === undefined ? `launchctl print-disabled cannot be read without root: the script enables ${label} if it is disabled` : `${label} is disabled: the script enables it`);
       }
     }
-    script = installScript({ label, user: la.user, root, target, state: need("the state folder", dir), plistSha: sha(plist), stdoutDir });
+    script = installScript({ label, user: la.user, root, target, state: need("the state folder", dir), plistSha: sha(plist), stdoutDir, statusDir: STATUS_DIR });
     jobUser = la.user;
     logDir = stdoutDir;
     if (jobUser === (deps.invoker ?? userInfo()).username && !(deps.canMake ?? realCanMake)(logDir)) refusals.push(`the log folder ${logDir} is not there and cannot be made by ${jobUser}: make it by hand, owned by ${jobUser}`);

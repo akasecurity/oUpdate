@@ -36,6 +36,8 @@ export interface NpmRun {
   failed: string[];
   /** Held, not upgraded: the batch a review flagged or could not read, or the packages an install script or floor drop holds. */
   held: string[];
+  /** The reason of each held name, for the status file. */
+  why?: Map<string, string>;
   /** An ERROR status (the query, the binary or the stuck state failed). */
   errored: boolean;
   /** A package could not be read from the registry, so nothing was reviewed: an outage, not a hold on what a package is. */
@@ -299,6 +301,13 @@ async function depsOff(exec: Exec, npm: string, pkg: string, read: [string, stri
   return read.filter(([n, v]) => have?.[n]?.version !== v).map(([n, v]) => `${n} ${String(have?.[n]?.version ?? "unknown")}, read ${v}`);
 }
 
+/** Holds the names, with the reason each was held for. */
+function hold(run: NpmRun, names: string[], why: string) {
+  run.held.push(...names);
+  run.why ??= new Map();
+  for (const n of names) run.why.set(n, why);
+}
+
 export async function npmSection(exec: Exec, r: Reviewer, o: NpmOptions): Promise<{ status: string; log: string[] }> {
   const run: NpmRun = o.into ?? { log: [], pending: [], upgraded: [], failed: [], held: [], errored: false };
   const log = run.log;
@@ -542,7 +551,7 @@ One-line reason if FLAG. 6 lines max.`;
   if (unread.length) {
     const reason = `could not read ${unread.join(", ")} — not reviewed`;
     log.push(`${label}: ${reason}; skipping upgrade`);
-    run.held.push(...names);
+    hold(run, names, reason);
     await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(reason)}\nPackages: ${esc(names.join(" "))}\nLog: ${o.logFile ?? "-"}`);
     return { status: withFlags(`FLAGGED — ${reason}`), log };
   }
@@ -579,13 +588,13 @@ One-line reason if FLAG. 6 lines max.`;
   if (reason) {
     await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\n${esc(reason)}\nPackages: ${esc(names.join(" "))}\nLog: ${o.logFile ?? "-"}`);
     log.push(`${label}: flagged — skipping upgrade`);
-    run.held.push(...names);
+    hold(run, names, reason);
     return { status: withFlags(`FLAGGED — ${reason}`), log };
   }
   const holdStatus = held.length ? `FLAGGED — held ${held.join(" ")}: ${holdWhy}` : "";
   if (held.length) {
     log.push(`${label}: STRUCTURAL FLAG (pre-gate) — ${holdWhy}`, `${label}: holding ${held.join(" ")} — the rest goes on`);
-    run.held.push(...held);
+    hold(run, held, holdWhy);
   }
   const sendHold = async () => {
     if (held.length) await send(`⚠️ <b>${o.host} ${label} FLAGGED</b>\nUpgraded: ${esc(run.upgraded.join(" ") || "none")}\nHeld: ${esc(held.join(" "))}\n${esc(holdWhy)}\nLog: ${o.logFile ?? "-"}`);
