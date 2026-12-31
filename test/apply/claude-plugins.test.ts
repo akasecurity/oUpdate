@@ -32,7 +32,7 @@ const installed = (ps: P[]) =>
   JSON.stringify({ version: 2, plugins: Object.fromEntries(ps.map((p) => [p.id, [{ scope: p.scope ?? "user", version: p.version, installPath: p.installPath ?? `${PROF}/plugins/cache/${p.id.split("@")[1]}/${p.id.split("@")[0]}/${p.version}`, ...(p.commit ? { gitCommitSha: p.commit } : {}) }]])) });
 
 /** A profile: two marketplaces, own-mkt (a directory source) and third-mkt (github, owner example-other). */
-function world(o: { profiles?: string[]; plugins: P[]; entries: Record<string, unknown[]>; files?: Record<string, string>; trees?: Record<string, Map<string, TreeEntry>>; rc?: Record<string, number>; out?: Record<string, string>; ownOwners?: string[]; dryRun?: boolean; judge?: (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => Promise<{ approved: boolean; reason?: string; noVerdict?: true }>; review?: boolean; verdict?: { approved: boolean; reason?: string; noVerdict?: true }; afterUpdate?: (id: string) => P | undefined; landed?: Map<string, TreeEntry>; updateRc?: number; readTree?: PluginEnv["readTree"]; ownDirs?: string[]; real?: Record<string, string>; clobberOld?: Map<string, TreeEntry>; deny?: string[]; dirs?: Record<string, string[] | undefined>; envExtra?: Partial<PluginEnv>; stopping?: boolean; failWrite?: string; plists?: Record<string, Record<string, unknown> | undefined> }) {
+function world(o: { profiles?: string[]; plugins: P[]; entries: Record<string, unknown[]>; files?: Record<string, string>; trees?: Record<string, Map<string, TreeEntry>>; rc?: Record<string, number>; out?: Record<string, string>; ownOwners?: string[]; dryRun?: boolean; judge?: (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => Promise<{ approved: boolean; reason?: string; noVerdict?: true }>; review?: boolean; verdict?: { approved: boolean; reason?: string; noVerdict?: true; spent?: true; findings?: string; calls?: number; partial?: true }; afterUpdate?: (id: string) => P | undefined; landed?: Map<string, TreeEntry>; updateRc?: number; readTree?: PluginEnv["readTree"]; ownDirs?: string[]; real?: Record<string, string>; clobberOld?: Map<string, TreeEntry>; deny?: string[]; dirs?: Record<string, string[] | undefined>; envExtra?: Partial<PluginEnv>; stopping?: boolean; failWrite?: string; plists?: Record<string, Record<string, unknown> | undefined> }) {
   const files = new Map<string, string>(Object.entries({
     [`${PROF}/plugins/installed_plugins.json`]: installed(o.plugins),
     [`${PROF}/plugins/known_marketplaces.json`]: JSON.stringify({
@@ -540,7 +540,7 @@ describe("apply", () => {
 
   test("a FLAG holds the plugin with its waiver hash, updates nothing, and the stored FLAG is not reviewed again", async () => {
     // Fails on: the `!ok.approved` hold in applyOne: a FLAGged plugin was updated.
-    const w = thirdWorld({ verdict: { approved: false, reason: "quoted line", findings: "quoted line" } as { approved: boolean; reason: string } });
+    const w = thirdWorld({ verdict: { approved: false, reason: "quoted line", findings: "quoted line" } });
     // OUP-914: a waiver skips the review, so it may be offered only where a review was completed.
     for (const [kind, verdict, want] of [
       ["no reviewer", { approved: false, reason: "reviewer unavailable", noVerdict: true }, false],
@@ -549,7 +549,7 @@ describe("apply", () => {
       ["a bare FLAG", { approved: false, reason: "FLAG", calls: 1 }, true],
       ["stopped on the first of four chunks", { approved: false, reason: "FLAG (chunk 1/4)", calls: 1, partial: true }, false],
     ] as const) {
-      const one = thirdWorld({ verdict: verdict as { approved: boolean; reason: string } });
+      const one = thirdWorld({ verdict });
       const got = [(await one.go()).canAllow?.get(".claude-example:t@third-mkt"), (await one.go()).canAllow?.get(".claude-example:t@third-mkt")];
       expect([kind, ...got]).toEqual([kind, want, want]);
     }
