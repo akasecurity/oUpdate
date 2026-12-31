@@ -1,6 +1,7 @@
 // What the host apply run's steps share (run.ts drives them; run-brew.ts and run-release.ts hold the steps): the
 // option and result types, the run's context and brew bookkeeping, and the small name helpers.
 
+import type { FailNote } from "./fail-text.ts";
 import type { RunRecord } from "./run-record.ts";
 import type { CaskKept } from "./cask-back.ts";
 import type { FreshCollector } from "./freshness.ts";
@@ -299,8 +300,8 @@ export function newBrewState(dryRun: boolean) {
     canAllow: new Map<string, boolean>(),
     /** Type B formulas their review or its gates held, by full name (not in last-run.json's held). */
     typeBHeld: [] as { name: string; why: string; findings?: string }[],
-    /** For the status file: the line of a failure, by the failed token or the package name. */
-    failText: new Map<string, string>(),
+    /** For the status file: what the run saw of a failure, by the failed token or the package name. */
+    failText: new Map<string, FailNote>(),
     /** By position in the lane's failed list (b.failed, or the npm lane's): what the result file writes for an entry a timeout made, the program only, never an argument. */
     timeoutAt: { brew: new Map<number, string>(), npm: new Map<number, string>() },
     failed: [] as string[],

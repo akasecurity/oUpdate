@@ -40,7 +40,7 @@ import type { Reviewer } from "../review.ts";
 import { makeReviewer } from "../adapters/reviewer/spec.ts";
 import { makeFreshCollector } from "./freshness.ts";
 import { markStatus } from "./status.ts";
-import { errorLine } from "./fail-text.ts";
+import { errorLines } from "./fail-text.ts";
 import { reviewerChain, reviewerHealthLine } from "./reviewer-health.ts";
 import type { ApplyConfig } from "./config.ts";
 import type { Exec, ExecResult } from "./exec.ts";
@@ -301,7 +301,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     const res = cutNote(argv, await exec(argv, { ...o, ...(env ? { env } : {}), timeoutMs: o.timeoutMs ?? cfg.timeoutMs }));
     // For the status file: what a failed brew update or upgrade said, by the token or the name the run fails it under.
     if (argv[0] === cfg.brew && (res.rc !== 0 || res.timedOut) && ["update", "upgrade", "reinstall"].includes(argv[1] ?? "")) {
-      const said = res.timedOut ? `brew ${argv[1]} timed out after ${Math.round((o.timeoutMs ?? cfg.timeoutMs) / 1000)} s` : errorLine(res);
+      const said = res.timedOut ? { timedOutMs: o.timeoutMs ?? cfg.timeoutMs } : errorLines(res);
       if (said) for (const n of argv[1] === "update" ? ["update"] : argv.slice(2).filter((a) => !a.startsWith("-")).map((a) => a.split("/").at(-1)!)) b.failText.set(n, said);
     }
     // How long each upgrade took, so the limit can be set from measured runs.
@@ -323,8 +323,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
       const lane = phase === "brew" ? b.failed : npmFailed;
       b.timeoutAt[phase].set(lane.length, `timeout:${basename(argv[0] ?? "?")}`);
       lane.push(token);
-      b.failText.set(phase === "brew" ? `timeout:${basename(argv[0] ?? "?")}` : token, `${basename(argv[0] ?? "?")} timed out after ${Math.round((o.timeoutMs ?? cfg.timeoutMs) / 1000)} s`);
-      b.failText.set(`timeout:${basename(argv[0] ?? "?")}`, b.failText.get(phase === "brew" ? `timeout:${basename(argv[0] ?? "?")}` : token)!);
+      // The brew lane fails it under the first name, the npm lane under the token.
+      for (const k of [`timeout:${basename(argv[0] ?? "?")}`, token]) b.failText.set(k, { timedOutMs: o.timeoutMs ?? cfg.timeoutMs });
       log.push(`  TIMEOUT after ${o.timeoutMs ?? cfg.timeoutMs} ms: ${argv.join(" ")} — killed; ${phase} phase FAILED (${token})`);
       throw new PhaseTimeout();
     }

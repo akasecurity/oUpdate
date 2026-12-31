@@ -547,6 +547,7 @@ describe("apply", () => {
       ["out of time", { approved: false, reason: "time", noVerdict: true, spent: true }, false],
       ["nothing asked", { approved: false, reason: "diff too large", calls: 0 }, false],
       ["a bare FLAG", { approved: false, reason: "FLAG", calls: 1 }, true],
+      ["stopped on the first of four chunks", { approved: false, reason: "FLAG (chunk 1/4)", calls: 1, partial: true }, false],
     ] as const) {
       const one = thirdWorld({ verdict: verdict as { approved: boolean; reason: string } });
       const got = [(await one.go()).canAllow?.get(".claude-example:t@third-mkt"), (await one.go()).canAllow?.get(".claude-example:t@third-mkt")];

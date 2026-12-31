@@ -167,6 +167,8 @@ export interface ChunkedReviewResult {
   spent?: true;
   /** The reviewer's own risk lines, where its FLAG held it. */
   findings?: string;
+  /** Held before the last chunk was asked: part of the diff was never reviewed. */
+  partial?: true;
 }
 
 export async function chunkedReview(r: Reviewer, a: ChunkedReviewInput): Promise<ChunkedReviewResult> {
@@ -176,6 +178,7 @@ export async function chunkedReview(r: Reviewer, a: ChunkedReviewInput): Promise
   let noVerdict = false;
   let spent = false;
   let findings: string | undefined;
+  let partial = false;
   try {
     reason = await decide();
   } catch (e) {
@@ -190,7 +193,7 @@ export async function chunkedReview(r: Reviewer, a: ChunkedReviewInput): Promise
   } catch {
     log.push(`${a.label}: the FLAG notice could not be sent`);
   }
-  return { approved: false, calls, log, reason, ...(findings === undefined || noVerdict || spent ? {} : { findings }), ...(noVerdict ? { noVerdict: true as const } : {}), ...(spent ? { spent: true as const } : {}) };
+  return { approved: false, calls, log, reason, ...(findings === undefined || noVerdict || spent ? {} : { findings }), ...(partial ? { partial: true as const } : {}), ...(noVerdict ? { noVerdict: true as const } : {}), ...(spent ? { spent: true as const } : {}) };
 
   // The reason the review did not approve, or undefined when every chunk APPROVEd.
   async function decide(): Promise<string | undefined> {
@@ -228,6 +231,7 @@ export async function chunkedReview(r: Reviewer, a: ChunkedReviewInput): Promise
       noVerdict = v.verdict === "UNAVAILABLE" || !!v.empty;
       spent = !!v.spent;
       findings = v.findings;
+      partial = i < n;
       let reason = v.reason ?? "FLAG";
       if (spent) reason = `review time budget (${budget} ms) spent: manual review`;
       if (n > 1) reason += ` (chunk ${i}/${n}, lines ${c.from}-${c.to})`;

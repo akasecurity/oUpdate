@@ -3,7 +3,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { errorLine, plainLine } from "../../src/apply/fail-text.ts";
+import { errorLines, failureText, plainLine } from "../../src/apply/fail-text.ts";
 import { isoZone } from "../../src/apply/last-run.ts";
 import { buildStatus, wayBackOf } from "../../src/apply/status.ts";
 import { modelsStatus } from "../../src/apply/status-models.ts";
@@ -49,38 +49,52 @@ describe("held: findings, undo, canAllow", () => {
   });
 });
 
-describe("failed[].text", () => {
+describe("failed[].text is our own wording of a cause, never a tool's line", () => {
   const failedOf = async (script: HostScript, cfg?: Parameters<typeof testConfig>[0]) => (await run(script, { cfg })).doc.failed;
-  const upgrade = { "brew upgrade good-a": { rc: 1, out: "==> Upgrading good-a\n", err: "noise\nError: the bottle needs a newer system\nError: second\n" } };
-  test("a failed brew upgrade gives the tool's first Error line", async () => {
-    expect(await failedOf({ ...BREW, answers: upgrade })).toEqual([{ name: "good-a", text: "Error: the bottle needs a newer system" }]);
+  const upgrade = (err: string, out = "") => ({ ...BREW, answers: { "brew upgrade good-a": { rc: 1, out, err } } });
+  test("a recognized cause of a brew upgrade", async () => {
+    expect(await failedOf(upgrade("noise\nError: No space left on device @ rb_sysopen - /private/thing\n"))).toEqual([{ name: "good-a", text: "no space left on device" }]);
+    expect(await failedOf(upgrade("", "cp: /opt/thing: Permission denied\n"))).toEqual([{ name: "good-a", text: "permission denied" }]);
   });
-  test("a failed brew update gives its line", async () => {
-    expect(await failedOf({ ...BREW, answers: { "brew update": { rc: 1, out: "", err: "error: cannot reach the server\n" } } })).toContainEqual({ name: "update", text: "error: cannot reach the server" });
+  test("an unrecognized line is null: none of it reaches the file", async () => {
+    const { doc } = await run(upgrade("Error: the bottle of internal-thing needs a newer system\n"));
+    expect(doc.failed).toEqual([{ name: "good-a", text: null }]);
+    expect(JSON.stringify(doc)).not.toContain("internal-thing");
   });
-  test("a timeout says its limit", async () => {
-    expect(await failedOf({ ...BREW, timeout: ["brew update"] })).toContainEqual({ name: "timeout:brew", text: "brew timed out after 1 s" });
+  test("a failed brew update gives its cause", async () => {
+    expect(await failedOf({ ...BREW, answers: { "brew update": { rc: 1, out: "", err: "fatal: unable to access: Could not resolve host: h.example\n" } } })).toContainEqual({ name: "update", text: "network unreachable" });
   });
-  test("a failed npm install gives npm's line, or its exit code", async () => {
+  test("a timeout says the run's own limit", async () => {
+    expect(await failedOf({ ...BREW, timeout: ["brew update"] })).toContainEqual({ name: "timeout:brew", text: "timed out after 1 second" });
+    expect(await failedOf({ ...BREW, timeout: ["brew update"] }, { timeoutMs: 45 * 60_000 })).toContainEqual({ name: "timeout:brew", text: "timed out after 45 minutes" });
+  });
+  test("a failed npm install gives its cause, or null", async () => {
     const script: HostScript = { npmOutdated: NPM, answers: { "npm install -g tool@9.9.9": { rc: 7, out: "", err: "npm error code E404\n" } } };
-    expect(await failedOf(script, { npm: "npm" })).toEqual([{ name: "npm:tool", text: "npm error code E404" }]);
-    expect(await failedOf({ npmOutdated: NPM, rc: { "npm install -g tool@9.9.9": 7 } }, { npm: "npm" })).toEqual([{ name: "npm:tool", text: "the install exited 7" }]);
+    expect(await failedOf(script, { npm: "npm" })).toEqual([{ name: "npm:tool", text: "the download or package was not found" }]);
+    expect(await failedOf({ npmOutdated: NPM, rc: { "npm install -g tool@9.9.9": 7 } }, { npm: "npm" })).toEqual([{ name: "npm:tool", text: null }]);
   });
-  test("a failed post-upgrade check says why and whether it went back", async () => {
-    const [f] = await failedOf({ ...BREW, rc: { "/bin/check.test": 3 } }, { postUpgradeCheck: { "good-a": ["/bin/check.test"] } });
-    expect(f.name).toBe("check:good-a");
-    expect(f.text).toStartWith("post-upgrade check failed (");
+  test("a failed post-upgrade check says whether it went back", async () => {
+    expect(await failedOf({ ...BREW, rc: { "/bin/check.test": 3 } }, { postUpgradeCheck: { "good-a": ["/bin/check.test"] } })).toEqual([{ name: "check:good-a", text: "its post-upgrade check failed (not rolled back)" }]);
   });
-  test("a failure with no line of its own is null", async () => {
-    expect(await failedOf({ ...BREW, rc: { "brew update": 1 } })).toContainEqual({ name: "update", text: null });
+  test.each([
+    ["health check failed after restart; rolled back to 1.0", "not healthy after restart (rolled back)"],
+    ["x is unhealthy, not rolled back", "not healthy after restart (not rolled back)"],
+    ["the health check failed", "not healthy after restart"],
+    ["Error: It seems there is already an App at '/Applications/X.app'.", "a program is already at the target"],
+    ["Error: Target /opt/bin/x already exists", "a program is already at the target"],
+    ["Error: SHA256 mismatch", "the download did not match its checksum"],
+    ["Error: Another active Homebrew update process is already in progress.", "another install held a lock"],
+    ["sudo: a terminal is required to read the password", "it needs an administrator password"],
+    ["npm error code ERESOLVE", "its dependencies conflict"],
+    ["x FAILED (installed files differ from the reviewed candidate, rolled back)", "the installed files were not the reviewed ones (rolled back)"],
+    ["the install timed out", "timed out"],
+    ["something else entirely", null],
+  ])("%s", (said, want) => {
+    expect(failureText(said)).toBe(want);
   });
-  test("the line is the first Error line, stderr first, masked and bounded", () => {
-    expect(errorLine({ out: "Error: from out", err: "warning\n" })).toBe("Error: from out");
-    expect(errorLine({ out: "Error: from out", err: "Error: from err" })).toBe("Error: from err");
-    expect(errorLine({ out: "no errors here", err: "" })).toBeUndefined();
-    const secret = "ghp_" + "a1B2c3D4".repeat(5);
-    expect(plainLine(`Error: token ${secret} refused`)).not.toContain(secret);
-    expect(plainLine("x".repeat(900)).length).toBeLessThanOrEqual(300);
+  test("the lines taken from a command are its error lines", () => {
+    expect(errorLines({ out: "Permission denied while reading\nfine", err: "warning: 404 pages\nError: x" })).toBe("Error: x\nPermission denied while reading");
+    expect(failureText(undefined)).toBeNull();
   });
 });
 
@@ -178,4 +192,43 @@ test("nextRun follows what the next start will do when a late failure unsettles 
   const tomorrow = new Date(Date.now() + 86_400_000).getDate();
   expect(await once(false)).toEqual([true, tomorrow]);
   expect(await once(true)).toEqual([false, today]);
+});
+
+describe("terminal codes are gone before the masks", () => {
+  const value = ["Zq7", "Lm2", "Xv9", "Rt4", "Bn8"].join("");
+  const ch = String.fromCharCode;
+  const ESC = ch(27);
+  const gh = ["gh", "p_"].join("") + value + value;
+  test.each([
+    ["a charset escape before a token", `key ${ESC}(B${gh} end`],
+    ["an escape inside a token's prefix", `key gh${ESC}(Bp_${value}${value} end`],
+    ["an 8-bit CSI", `key ${ch(0x9b)}33m${gh}${ch(0x9b)}0m end`],
+    ["a NUL inside a token's prefix", `key gh\${ch(0)}p_\${value}\${value} end`],
+    ["another C1 control", `key x${ch(0x85)}${gh}`],
+    ["a title sequence", `${ESC}]0;t${ch(7)}key ${gh}`],
+    ["a two-byte escape", `key ${ESC}7${gh}`],
+    ["a token glued to letters", `keyabc${gh}`],
+    ["an npm token", `see x${["np", "m_"].join("")}${value}${value}`],
+    ["a model hub token", `see x${["h", "f_"].join("")}${value}${value}`],
+    ["a password with a slash in a URL", `GET https://someone:ab/${value}@h.example/x`],
+  ])("%s", (_n, line) => {
+    expect(plainLine(line)).not.toContain(value);
+  });
+});
+
+describe("nextRun with the OS-update step", () => {
+  const label = "org.example.job";
+  const dict = (h: number, m: number) => `<dict><key>Hour</key><integer>${h}</integer><key>Minute</key><integer>${m}</integer></dict>`;
+  const osUpdate = { ...testConfig().osUpdate, enabled: true };
+  const once = async (flag: string, on: boolean) => {
+    const dir = mkdtempSync(join(root, `o${++n}-`));
+    chmodSync(dir, 0o755);
+    const h = fakeHost({ ...BREW, files: { [`/Library/LaunchDaemons/${label}.plist`]: `<string>host</string><string>--apply</string>${flag}<key>StartCalendarInterval</key>${dict(23, 59)}` } });
+    await applyHost(testConfig({ schedule: { at: "23:59", label }, ...(on ? { osUpdate } : {}) }), h.exec, h.fs, { dryRun: false, statusDir: dir, reviewer: scripted([], "APPROVE").r, typeB: fakeTypeB(0).typeB, platform: "linux" });
+    return JSON.parse(readFileSync(join(dir, "status.json"), "utf8")).nextRun;
+  };
+  test("is null when whether today's start is skipped is still open, and named when it cannot matter", async () => {
+    expect(await once("<string>--skip-if-ok-today</string>", true)).toBeNull();
+    expect(new Date(await once("", true)).getDate()).toBe(new Date().getDate());
+  });
 });

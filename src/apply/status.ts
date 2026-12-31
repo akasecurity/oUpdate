@@ -9,7 +9,7 @@ import pkg from "../../package.json";
 import { clean, oneLine, type Behind } from "./freshness.ts";
 import { isoZone } from "./last-run.ts";
 import type { ApplyConfig } from "./config.ts";
-import { plainLine } from "./fail-text.ts";
+import { failureText, plainLine, type FailNote } from "./fail-text.ts";
 import type { Disk } from "./status-machine.ts";
 import { last, type BrewState } from "./run-ctx.ts";
 import { noModels, type ModelsStatus } from "./status-models.ts";
@@ -106,8 +106,8 @@ export interface StatusInput {
   models?: ModelsStatus;
   disk?: Disk | null;
   nextRun?: string | null;
-  /** The line of a failure, by its failed name. */
-  failText?: Map<string, string>;
+  /** What the run saw of a failure, by its failed name; only a recognized cause is written. */
+  failText?: Map<string, FailNote>;
   wayBack?: ReturnType<typeof wayBackOf>;
 }
 
@@ -152,10 +152,7 @@ export function buildStatus(i: StatusInput) {
     held,
     behind: i.behind === undefined ? null : i.behind.filter((x) => !ids.has(`${x.kind}:${x.name}`)).map((x) => ({ name: x.name, days: x.days, checked: !x.unchecked, from: version(x.from), to: version(x.to) })),
     // Version 1's form of a failure is this list; lastRun.failed stays the bare names, as last-run.json has them.
-    failed: run.failed.map((name) => {
-      const text = i.failText?.get(name);
-      return { name: clean(name), text: text === undefined || !text ? null : plainLine(text) };
-    }),
+    failed: run.failed.map((name) => ({ name: clean(name), text: failureText(i.failText?.get(name)) })),
     now: i.now,
     disk: i.disk ?? null,
     nextRun: i.nextRun ?? null,

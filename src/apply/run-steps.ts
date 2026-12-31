@@ -19,6 +19,7 @@ import { MAS_NOT_CHECKED } from "./summary-text.ts";
 import { DEFAULT_FRESHNESS, behindList, daysBetween, freshnessRows, isDay, oneLine, recordFreshness, type Behind, type FreshKind } from "./freshness.ts";
 import { isoZone, lastOkOf, lastRunPath, okToday, writeLastRun } from "./last-run.ts";
 import { reportNewVersions } from "./new-versions.ts";
+import type { FailNote } from "./fail-text.ts";
 import { heldItems, wayBackOf, writeStatus } from "./status.ts";
 import { diskOf, nextRun } from "./status-machine.ts";
 import { modelsStatus } from "./status-models.ts";
@@ -613,7 +614,7 @@ export async function postUpgradeChecks(rt: RunCtx, npmRun: NpmRun): Promise<voi
             }
             if (!passes) {
               b.failed.push(`check:${name}`);
-              b.failText.set(`check:${name}`, `post-upgrade check failed (${why})${back.replace("\n", "; ")}`);
+              b.failText.set(`check:${name}`, { fixed: `its post-upgrade check failed (${back.startsWith("\nIt is rolled back") ? "rolled back" : "not rolled back"})` });
             }
             await notify(`⚠️ <b>${host} post-upgrade check FAILED: ${name}</b>\n${argv.join(" ")} (${why})${back}\nLog: ${cfg.logFile ?? "-"}`);
           }
@@ -848,7 +849,7 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
     try {
       const held = heldItems(b, { npm: npmRun, bun: bunRun, plugins, pi, releaseBinaries: cfg.releaseBinaries.map((x) => x.name) });
       // The line of each failure the run has one for, by the failed token.
-      const failText = new Map<string, string>(b.failText);
+      const failText = new Map<string, FailNote>(b.failText);
       for (const [n, t] of npmRun.failText ?? []) failText.set(`npm:${n}`, t);
       for (const [n, t] of bunRun?.failText ?? []) failText.set(`bun:${n}`, t);
       for (const [n, t] of [...(plugins?.failText ?? []), ...(pi?.failText ?? [])]) failText.set(n, t);
@@ -858,8 +859,13 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
       }
       const disk = await diskOf(cfg.models?.dirs ?? [], rt.fs.home);
       // Whether today's later start is skipped is asked as that start asks it (okToday, after last-run.json is written). With the OS-update step
-      // still to come, which can leave a follow-up owed, the earlier start is named.
-      const nextStart = async () => nextRun({ label: cfg.schedule?.label, fs: rt.fs, exec: rt.exec, now: new Date(), settled: !cfg.osUpdate.enabled && (await okToday(rt.fs, cfg.stateDir, new Date())) });
+      // still to come, which can leave a follow-up owed and so undo the skip, a start is named only when it is the same either way.
+      const nextStart = async () => {
+        const at = (settled: boolean) => nextRun({ label: cfg.schedule?.label, fs: rt.fs, exec: rt.exec, now: new Date(), settled });
+        const settled = await okToday(rt.fs, cfg.stateDir, new Date());
+        const named = await at(settled);
+        return settled && cfg.osUpdate.enabled && (await at(false)) !== named ? null : named;
+      };
       let next = await nextStart();
       // Read once, after last-run.json: it never throws, is bounded in time and stops with the run.
       const listed = await modelsStatus(cfg.models, { home: rt.fs.home, stopping: () => !!opts.isStopping?.() || execStopping() });

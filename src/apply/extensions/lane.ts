@@ -32,7 +32,7 @@ export interface LaneEnv {
   /** The real path (symlinks resolved); undefined when it does not exist or cannot be read. */
   realpath: (path: string) => Promise<string | undefined>;
   /** One chunked review of an item's file diff; approved only on APPROVE of every chunk. */
-  review: (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => Promise<{ approved: boolean; reason?: string; noVerdict?: true; spent?: true; findings?: string; calls?: number }>;
+  review: (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => Promise<{ approved: boolean; reason?: string; noVerdict?: true; spent?: true; findings?: string; calls?: number; partial?: true }>;
   notify: (text: string) => Promise<void | boolean>;
   host: string;
   log: string[];
@@ -871,7 +871,8 @@ export async function extensionLane<I extends ExtItem, C>(adapter: ExtensionAdap
       spentNow.set(key, reason!);
       return { approved: false, reason, canAllow: false };
     }
-    const completed = !r.noVerdict && r.calls !== 0;
+    // A waiver skips the review: offered only where the whole diff had one.
+    const completed = !r.noVerdict && r.calls !== 0 && !r.partial;
     // No verdict (see ChunkedReviewResult.noVerdict) is not stored, so the next run asks again. The reason's words decide nothing: they are the reviewer's own.
     if (r.approved || !r.noVerdict) {
       verdicts.push({ id: p.id, sha256: hash, verdict: r.approved ? "APPROVE" : "FLAG", ...(reason ? { reason } : {}), ...(!r.approved && r.findings ? { findings: r.findings } : {}), ...(r.approved ? {} : { reviewed: completed }), at: new Date().toISOString(), format: DIFF_FORMAT });

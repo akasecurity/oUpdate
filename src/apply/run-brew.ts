@@ -1890,8 +1890,8 @@ export async function casksSection(rt: RunCtx) {
             }
             if (back !== undefined) b.failed.push(`cask-start:${cask}`);
             if (healthWhy) b.failed.push(`cask-health:${cask}`);
-            if (back !== undefined) b.failText.set(`cask-start:${cask}`, `${cask} did not start after the update (${back}); not rolled back`);
-            if (healthWhy) b.failText.set(`cask-health:${cask}`, `health check failed after restart (${healthWhy}); not rolled back`);
+            if (back !== undefined) b.failText.set(`cask-start:${cask}`, { fixed: "did not start after the update (not rolled back)" });
+            if (healthWhy) b.failText.set(`cask-health:${cask}`, { fixed: "not healthy after restart (not rolled back)" });
             if (back !== undefined || healthWhy) b.flagged = true;
             const said = back === undefined ? "restarted" : `start failed (${back})`;
             // Stopping and the start failed (the kill pass can end the start command itself): this run's lines are dropped, so the stop task stays registered and says it.

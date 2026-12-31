@@ -465,7 +465,7 @@ Each real run of `host --apply` writes `/Library/Application Support/oupdate/sta
 - the computer's configured name, and when the file was written;
 - the last run: its start and end, exit code, result, oUpdate version, and the names it upgraded and failed on;
 - held packages and apps: kind, name, installed and offered version, why each is held (which can quote a reviewer's words, name a repo that pins it and name local paths), the reviewer's risk lines where a review held it, whether an update can be taken back (`undo`) and whether a waiver would release the hold (`canAllow`);
-- one line for each failure where the run saw one (`failed[].text`): a timeout with its limit, the tool's first Error line, a failed check; recognized credentials are masked;
+- for each failure, a sentence of oUpdate's own about a cause it recognizes (`failed[].text`): timed out (with the run's limit), no space left, a program already at the target, permission denied, not healthy after restart, network unreachable and a few more. No line a tool printed is copied; an unrecognized cause is `null`;
 - the size and free space of the volume holding the model folders (`disk`), and when the installed job starts next (`nextRun`);
 - what is behind: names, versions, days;
 - with model folders configured: the full path of every root, claim file and entry (and of the files in a split entry), sizes, change times, the hub repo and commit each model came from, and each claim's kind, holder, reason and end date. Folder and file names under a scratch or cache root are listed as they are.
