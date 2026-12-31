@@ -44,7 +44,7 @@ describe("a run writes the status file", () => {
     expect(doc).toMatchObject({ format: "oupdate.status", version: 1, computer: "hosta", now: "idle", held: [], behind: [], failed: [] });
     expect(doc.lastRun).toMatchObject({ started: isoZone(NOW), rc: 0, ok: true, settled: true, appVersion: pkg.version, upgraded: ["good-a"], failed: [] });
     expect(doc.lastRun.ended >= doc.lastRun.started).toBe(true);
-    expect(doc.models).toEqual({ state: "not-configured", readAt: null, roots: [], claimSources: [], entries: [], left: 0 });
+    expect(doc.models).toEqual({ state: "not-configured", readAt: null, roots: [], claimSources: [], entries: [], left: 0, clonesDetected: false });
     expect(r.log.join("\n")).not.toContain("status file");
   });
   test("a held formula has its versions and the reason the run had, and is not under behind", async () => {

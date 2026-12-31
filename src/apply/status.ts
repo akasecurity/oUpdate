@@ -9,6 +9,7 @@ import pkg from "../../package.json";
 import { clean, oneLine, type Behind } from "./freshness.ts";
 import { isoZone } from "./last-run.ts";
 import { last, type BrewState } from "./run-ctx.ts";
+import { noModels, type ModelsStatus } from "./status-models.ts";
 
 export const STATUS_FILE = "status.json";
 /** The folder of the status file; undefined where version 1 has none (Linux comes later). */
@@ -76,10 +77,9 @@ export interface StatusInput {
   held: HeldItem[];
   /** Every package behind, held ones included; undefined: the run has no reading (stopped, or the freshness record could not be read). */
   behind: Behind[] | undefined;
+  /** The model listing (status-models.ts); undefined: none. */
+  models?: ModelsStatus;
 }
-
-/** Version 1 lists no models yet. */
-const noModels = () => ({ state: "not-configured", readAt: null, roots: [], claimSources: [], entries: [], left: 0 });
 
 export function buildStatus(i: StatusInput) {
   const fresh = new Map((i.behind ?? []).map((x) => [`${x.kind}:${x.name}`, x]));
@@ -120,14 +120,14 @@ export function buildStatus(i: StatusInput) {
     // Version 1's form of a failure is this list; lastRun.failed stays the bare names, as last-run.json has them.
     failed: failed.map((name) => ({ name, text: null })),
     now: i.now,
-    models: noModels(),
+    models: i.models ?? noModels(),
   };
 }
 export type Status = ReturnType<typeof buildStatus>;
 
 /** The file's text: at most STATUS_MAX_BYTES, every list cut to one length until it fits; `left` counts what each one lost. */
 export function statusText(s: Status): string {
-  let cap = Math.max(s.held.length, s.behind?.length ?? 0, s.failed.length, s.lastRun.upgraded.length);
+  let cap = Math.max(s.held.length, s.behind?.length ?? 0, s.failed.length, s.lastRun.upgraded.length, s.models.entries.length);
   for (;;) {
     const lost = (list: unknown[] | null) => Math.max(0, (list?.length ?? 0) - cap);
     const doc = {
@@ -136,6 +136,7 @@ export function statusText(s: Status): string {
       held: s.held.slice(0, cap),
       behind: s.behind?.slice(0, cap) ?? null,
       failed: s.failed.slice(0, cap),
+      models: { ...s.models, entries: s.models.entries.slice(0, cap), left: lost(s.models.entries) },
       left: { held: lost(s.held), behind: lost(s.behind), failed: lost(s.failed), upgraded: lost(s.lastRun.upgraded) },
     };
     const text = JSON.stringify(doc, null, 2) + "\n";

@@ -20,6 +20,7 @@ import { DEFAULT_FRESHNESS, behindList, daysBetween, freshnessRows, isDay, recor
 import { isoZone, lastOkOf, lastRunPath, writeLastRun } from "./last-run.ts";
 import { reportNewVersions } from "./new-versions.ts";
 import { heldItems, writeStatus } from "./status.ts";
+import { modelsStatus } from "./status-models.ts";
 import { npmSection, type NpmRun } from "./npm.ts";
 import { readNewDependency } from "./npm-newdep.ts";
 import { bunGlobalSection } from "./bun-global.ts";
@@ -840,8 +841,10 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   const statusDir = opts.statusDir;
   if (statusDir && !dryRun) {
     const held = heldItems(b, { npm: npmRun, bun: bunRun, plugins, pi, releaseBinaries: cfg.releaseBinaries.map((x) => x.name) });
+    // Read once, after last-run.json: it never throws, is bounded in time and stops with the run.
+    const listed = await modelsStatus(cfg.models, { home: rt.fs.home, stopping: () => !!opts.isStopping?.() || execStopping() });
     const status = (endedRc: number, endedFailed: string[], settled: boolean, into: string[]) =>
-      writeStatus(statusDir, () => ({ computer: host, generatedAt: isoZone(new Date()), now: opts.isStopping?.() ? "idle" : "running", run: { started: isoZone(rt.now), ended, rc: endedRc, stopped: stoppedRun, settled, upgraded, failed: endedFailed }, held, behind: fresh?.behind }), into);
+      writeStatus(statusDir, () => ({ computer: host, generatedAt: isoZone(new Date()), now: opts.isStopping?.() ? "idle" : "running", run: { started: isoZone(rt.now), ended, rc: endedRc, stopped: stoppedRun, settled, upgraded, failed: endedFailed }, held, behind: fresh?.behind, models: listed }), into);
     status(endRc, failed, endRc === 0 && !stoppedRun && !outage, log);
     const amend = amendLastRun;
     amendLastRun = async (lateRc, lateFailed) => {

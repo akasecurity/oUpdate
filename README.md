@@ -465,7 +465,27 @@ Each real run of `host --apply` writes `/Library/Application Support/oupdate/sta
 - `now` is `running` from the start of a real run and `idle` at its end, a failed or stopped one included. A run that is killed outright or loses power leaves `running` until the next run.
 - While a run is under way the rest of the file is still the earlier run's. `lastRun` is `null` before the first run has reached its end.
 - A list cut to keep the file within 256 KiB is counted under `left`.
+- `models` lists what takes space under the model folders (below); it is `not-configured` without `apply.models.dirs` or `extraRoots`.
 - oUpdate never makes the folder during a run. When it is missing, a link, another user's, or writable by group or others, no file is written, the run's log has one `note:` line, and the run is otherwise as usual.
+
+##### The `models` list
+
+The roots are each `apply.models.dirs` folder, its `<folder>-spare` sibling when there is one, and each `apply.models.extraRoots` folder (download caches, scratch folders). An entry is an `<org>/<model>` folder, a hub cache `models--org--name` folder, or any other folder or file at the top of a root. A folder with two or more GGUF quantizations is one entry per quantization (split parts together) plus one for the other files; those carry `files`, the paths to remove. The listing only reads, never goes through a link, and stops after 60 s (`state: "partial"`).
+
+`bytes` is what removing the entry frees; `sharedBytes` is held by a hard link from elsewhere too. APFS clones are not detected (`clonesDetected: false`), so cloned files count in full. Say what is in use with `claims` and `claimFiles`:
+
+```json
+"models": {
+  "dirs": ["/srv/models"],
+  "extraRoots": ["/srv/cache/hub"],
+  "claims": [{ "path": "/srv/models/org/model", "kind": "served", "by": "model server", "why": "loaded at start", "until": "2027-03-01" }],
+  "claimFiles": ["/srv/claims/router.json"]
+}
+```
+
+- `kind` is `served`, `manifest`, `router` or `hand`; `until` is optional and shown as written (a claim past its date still counts). A claim file holds the same list as `claims`.
+- A claim on a folder covers what is under it, and what the links under it point at. Everything in a `-spare` folder is claimed ("kept on purpose").
+- `unclaimed` is `true` only when at least one claim source is configured, every one was read, and the listing is complete. Otherwise an entry without a claim has `null`: not known.
 
 #### Let oUpdate write its own schedule (`apply.schedule`)
 
