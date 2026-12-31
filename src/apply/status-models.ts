@@ -132,11 +132,8 @@ interface FileAt extends At {
   mtime: number;
 }
 interface LinkAt extends At {
-  /** Where the link leads, every link on the way resolved; itself when that cannot be told (`lost`). */
+  /** Where the link leads, every link on the way resolved (it names a hub cache's blobs); itself when that cannot be told. */
   target: string;
-  /** The links passed on the way, which must stay for it to lead there. */
-  hops: string[];
-  lost: boolean;
 }
 /** One thing under a root, walked whole. */
 interface Found {
@@ -205,14 +202,7 @@ async function resolveAll(io: ModelsIo, path: string): Promise<{ real: string; h
   return { real: at || "/", hops };
 }
 
-async function linkAt(io: ModelsIo, at: At): Promise<LinkAt> {
-  try {
-    const { real, hops } = await resolveAll(io, at.real);
-    return { ...at, target: real, hops, lost: false };
-  } catch {
-    return { ...at, target: at.real, hops: [], lost: true };
-  }
-}
+const linkAt = async (io: ModelsIo, at: At): Promise<LinkAt> => ({ ...at, target: await resolveAll(io, at.real).then((r) => r.real, () => at.real) });
 
 /** A folder that holds a model itself: weights or a config at its top, a download record folder, or a hub cache folder. */
 async function isModel(io: ModelsIo, real: string): Promise<boolean> {
@@ -373,23 +363,25 @@ async function reach(io: ModelsIo, groups: string[][], listed: Listed[], halted:
     add(byReal, l.f.at.real, l);
     for (let at = l.f.at.real; at !== "/"; ) add(above, (at = dirname(at)), l);
   }
-  // What lies at a path, read once: its folder's names, or where it leads.
-  const seenOnDisk = new Map<string, Promise<string[]>>();
+  // What lies at a path, read once: `open` is followed further (a folder's names, where a link leads), `passed` are the
+  // links on the way there, which are kept but not followed again: following one claims all of what it points at.
+  const seenOnDisk = new Map<string, Promise<{ open: string[]; passed: string[] }>>();
   const next = (p: string) => {
     let got = seenOnDisk.get(p);
     if (!got) {
       got = (async () => {
+        const open = (list: string[], passed: string[] = []) => ({ open: list, passed });
         try {
           const st = await io.lstat(p);
           if (st.isSymbolicLink()) {
             const { real, hops } = await resolveAll(io, p);
-            return [real, ...hops];
+            return open([real], hops);
           }
-          if (!st.isDirectory()) return [];
-          return (await names(io, p)).map((n) => `${p === "/" ? "" : p}/${n}`);
+          if (!st.isDirectory()) return open([]);
+          return open((await names(io, p)).map((n) => `${p === "/" ? "" : p}/${n}`));
         } catch (e) {
           if (!gone(e)) sure = false;
-          return [];
+          return open([]);
         }
       })();
       seenOnDisk.set(p, got);
@@ -399,12 +391,13 @@ async function reach(io: ModelsIo, groups: string[][], listed: Listed[], halted:
 
   for (let g = 0; g < groups.length; g++) {
     const queue: string[] = [];
+    const passed: string[] = [];
     for (const start of groups[g]!) {
       if (halted()) throw new Halt();
       try {
-        const { real, hops } = await resolveAll(io, start);
-        queue.push(real);
-        for (const h of hops) queue.push(h);
+        const r = await resolveAll(io, start);
+        queue.push(r.real);
+        for (const h of r.hops) passed.push(h);
       } catch {
         sure = false;
         queue.push(start);
@@ -417,24 +410,30 @@ async function reach(io: ModelsIo, groups: string[][], listed: Listed[], halted:
       if (kept.has(l)) return;
       kept.add(l);
       // What a kept entry links to is kept too, whichever of its files the claim named.
-      for (const link of l.f.links) {
-        if (link.lost) sure = false;
-        queue.push(link.target);
-        for (const h of link.hops) queue.push(h);
-      }
+      for (const link of l.f.links) queue.push(link.real);
     };
-    while (queue.length) {
-      if (halted()) throw new Halt();
-      const p = queue.pop()!;
-      if (seen.has(p)) continue;
-      seen.add(p);
+    /** The entries that hold the path or lie under it. */
+    const hit = (p: string) => {
       for (const l of above.get(p) ?? []) mark(l, l.parts.keys());
       for (let at = p; ; at = dirname(at)) {
         // A path inside the folder that names no part keeps them all.
         for (const l of byReal.get(at) ?? []) mark(l, l.index.get(p) ?? l.parts.keys());
         if (at === "/" || at === ".") break;
       }
-      for (const n of await next(p)) queue.push(n);
+    };
+    while (queue.length || passed.length) {
+      if (halted()) throw new Halt();
+      if (passed.length) {
+        hit(passed.pop()!);
+        continue;
+      }
+      const p = queue.pop()!;
+      if (seen.has(p)) continue;
+      seen.add(p);
+      hit(p);
+      const found = await next(p);
+      for (const n of found.open) queue.push(n);
+      for (const n of found.passed) passed.push(n);
     }
   }
   return sure;

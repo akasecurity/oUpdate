@@ -333,6 +333,40 @@ describe("claims are followed wherever they lead", () => {
     const s = await list({ dirs: [d], claims: [claim(`${serve}/alias/not/there`)] });
     expect(byId(s, `${d}/a`).unclaimed).toBe(false);
   });
+  test("a link on the way to a claim keeps only what was claimed, not all that link points at", async () => {
+    const d = box();
+    const serve = box();
+    file(`${d}/org/a/config.json`);
+    file(`${d}/org/b/config.json`);
+    link(`${d}/org`, `${serve}/alias`);
+    for (const path of [`${serve}/alias/a`, `${serve}/alias/a/not/there`]) {
+      const s = await list({ dirs: [d], claims: [claim(path)] });
+      expect([path, byId(s, `${d}/org/a`).unclaimed, byId(s, `${d}/org/b`).unclaimed]).toEqual([path, false, true]);
+    }
+  });
+  test("a link found under a claimed folder keeps the links it passes, without following them whole", async () => {
+    const d = box();
+    const serve = box();
+    file(`${d}/org/a/config.json`);
+    file(`${d}/org/b/config.json`);
+    file(`${d}/real/w.bin`);
+    link(`${d}/real/w.bin`, `${d}/middle/w.bin`);
+    link(`${d}/org`, `${serve}/alias`);
+    link(`${serve}/alias/a`, `${serve}/claimed/a`);
+    link(`${d}/middle/w.bin`, `${serve}/claimed/w.bin`);
+    const s = await list({ dirs: [d], claims: [claim(`${serve}/claimed`)] });
+    expect(["org/a", "org/b", "middle", "real"].map((n) => byId(s, `${d}/${n}`).unclaimed)).toEqual([false, true, false, false]);
+  });
+  test("a claim whose links cannot be read on the way leaves nothing unclaimed", async () => {
+    const d = box();
+    const serve = box();
+    file(`${d}/m/a/x`);
+    file(`${serve}/real/in/x`);
+    link(`${serve}/real`, `${serve}/alias`);
+    const deaf: ModelsIo = { ...realIo, readlink: async () => { throw Object.assign(new Error("denied"), { code: "EACCES" }); } };
+    const s = await modelsStatus({ dirs: [`${d}/m`], sources: {}, claims: [claim(`${serve}/alias/in`)] }, { home: base }, deaf);
+    expect(s.entries[0]!.unclaimed).toBeNull();
+  });
   test("a claim that cannot be followed or read leaves nothing unclaimed", async () => {
     const d = box();
     file(`${d}/m/a/x`);
