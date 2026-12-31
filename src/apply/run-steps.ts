@@ -19,6 +19,7 @@ import { MAS_NOT_CHECKED } from "./summary-text.ts";
 import { DEFAULT_FRESHNESS, behindList, daysBetween, freshnessRows, isDay, recordFreshness, type Behind, type FreshKind } from "./freshness.ts";
 import { isoZone, lastOkOf, lastRunPath, writeLastRun } from "./last-run.ts";
 import { reportNewVersions } from "./new-versions.ts";
+import { heldItems, writeStatus } from "./status.ts";
 import { npmSection, type NpmRun } from "./npm.ts";
 import { readNewDependency } from "./npm-newdep.ts";
 import { bunGlobalSection } from "./bun-global.ts";
@@ -813,19 +814,37 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   // Brew names are bare (a tap prefix stripped); an npm name stays whole (@a/tool and @b/tool are two packages).
   const heldNames = [...[...b.pinned.map((p) => p.replace(/\([\s\S]*$/, "")), ...[...b.plan.typeAHeld].map((k) => k.slice(k.indexOf(":") + 1)), ...b.selfBun, ...b.rcHeldNames, ...b.casksRunning, ...b.casksIdleWait, ...b.casksBack, ...b.casksMarked, ...b.casksUnfinished, ...b.unreadable].map(last), ...b.appHeld, ...npmRun.held, ...(bunRun?.held ?? [])];
   const failed = uniq([...b.failed.map((t, i) => b.timeoutAt.brew.get(i) ?? t), ...npmTokens, ...(ccFailed ? ["claude-code"] : []), ...composeFailed.map((n) => (n === STATE_TOKEN ? n : `compose:${n}`)), ...(plugins?.failed ?? []), ...(pi?.failed ?? [])]);
-  const amendLastRun = await writeLastRun({
+  const outage = rt.outage.seen || !!npmRun.unread || !!bunRun?.unread || !!compose?.unread;
+  const upgraded = [...b.upgraded, ...b.casksUp, ...b.appUpgraded, ...npmRun.upgraded, ...(bunRun?.upgraded ?? []), ...(plugins?.updated ?? []).map((u) => u.name), ...(pi?.updated ?? []).map((u) => u.name)];
+  const endRc = opts.cliRc?.() ?? rc;
+  const ended = isoZone(new Date());
+  let amendLastRun = await writeLastRun({
     fs: rt.fs, stateDir: rt.cfg.stateDir, dryRun, log,
     run: {
-      host, pid: process.pid, started: isoZone(rt.now), ended: isoZone(new Date()), rc: opts.cliRc?.() ?? rc, stopped: stoppedRun,
+      host, pid: process.pid, started: isoZone(rt.now), ended, rc: endRc, stopped: stoppedRun,
       failed,
-      outage: rt.outage.seen || !!npmRun.unread || !!bunRun?.unread || !!compose?.unread,
-      upgraded: [...b.upgraded, ...b.casksUp, ...b.appUpgraded, ...npmRun.upgraded, ...(bunRun?.upgraded ?? []), ...(plugins?.updated ?? []).map((u) => u.name), ...(pi?.updated ?? []).map((u) => u.name)],
+      outage,
+      upgraded,
       held: uniq([...heldNames, ...(plugins?.held ?? []), ...(pi?.held ?? [])]),
       linkage: b.linkageNote, log: rt.cfg.logFile ?? "",
       ...(compose?.checks.length ? { compose: compose.checks } : {}),
       ...(fresh ? { freshness: { behind: fresh.behind.map((x) => ({ name: x.name, days: x.days, ...(x.unchecked ? { unchecked: true as const } : {}), ...(x.unread ? { unread: true as const } : {}) })), daysSinceRun: fresh.sinceRun ?? null } } : {}),
     },
   });
+  // The status file (status.ts): a real run only, and again when a late failure amends last-run.json.
+  const statusDir = opts.statusDir;
+  if (statusDir && !dryRun) {
+    const held = heldItems(b, { npm: npmRun.held, bun: bunRun?.held ?? [], plugins: plugins?.held ?? [], pi: pi?.held ?? [], releaseBinaries: cfg.releaseBinaries.map((x) => x.name) });
+    const status = (endedRc: number, endedFailed: string[], settled: boolean, into: string[]) =>
+      writeStatus(statusDir, () => ({ computer: host, generatedAt: isoZone(new Date()), run: { started: isoZone(rt.now), ended, rc: endedRc, stopped: stoppedRun, settled, upgraded, failed: endedFailed }, held, behind: fresh?.behind }), into);
+    status(endRc, failed, endRc === 0 && !stoppedRun && !outage, log);
+    const amend = amendLastRun;
+    amendLastRun = async (lateRc, lateFailed) => {
+      await amend?.(lateRc, lateFailed);
+      // The first write already said why there is no file.
+      status(lateRc, lateFailed, false, []);
+    };
+  }
   // The new-versions command: after the run's records are written (so it sees a finished run), before the optional OS update. A dry run and a run being stopped make no call; a failure is one log line (new-versions.ts).
   if (cfg.newVersionsCommand && !dryRun && !opts.isStopping?.()) {
     await reportNewVersions({ fs: rt.fs, stateDir: cfg.stateDir, exec: rt.exec, argv: cfg.newVersionsCommand, seen: rt.fresh.seen, claudeVersion: rt.claudeVersion, log });

@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// oupdate CLI. Subcommands: review (one package update), waive (recorded acceptance of a held binary), image (one container image repin), gate (forge PRs), host (report-only shadow of the previous updater, --apply, or --launchd-plist), targets (OS targets: --apply [--dry-run] --config FILE; parity --record … --script-log … --date … --ledger …).
+// oupdate CLI. Subcommands: review (one package update), status (--json: what the last real run left, read only), waive (recorded acceptance of a held binary), image (one container image repin), gate (forge PRs), host (report-only shadow of the previous updater, --apply, or --launchd-plist), targets (OS targets: --apply [--dry-run] --config FILE; parity --record … --script-log … --date … --ledger …).
 
 import { homedir } from "node:os";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -29,6 +29,7 @@ import { launchdPlist } from "./host/launchd.ts";
 import { killLive, killNow, realExec } from "./apply/exec.ts";
 import { SIGHUP_IGNORED_AT_START, stopSignalsToHandle } from "./sighup.ts";
 import { realFs } from "./apply/fs.ts";
+import { statusDirFor, statusMain } from "./apply/status.ts";
 import { spawnRunner } from "./host/probe.ts";
 import { checkClientKeys, readKeyFiles, renderKeys, failing } from "./clientkeys.ts";
 import { appRev, parseTargetsCommand, targetsMain } from "./targets/cli.ts";
@@ -616,6 +617,7 @@ if (import.meta.main) {
       console.log((JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version);
       process.exit(0);
     }
+    if (cmd === "status") process.exit(await statusMain(rest, { dir: statusDirFor(process.platform), out: (l) => console.log(l), err: (l) => console.error(l) }));
     if (cmd === "gate") process.exit(await gateMain(rest));
     if (cmd === "verdicts") process.exit(await verdictsMain(rest));
     if (cmd === "keys") process.exit(keysMain(rest));
@@ -696,7 +698,7 @@ if (import.meta.main) {
       const named = compat.previousUpdater ? { previousUpdater: compat.previousUpdater } : {};
       if (hc.mode !== "report") {
         try {
-          const { rc } = await applyMain(hc, { exec: realExec, fs: realFs, proc: process, ...named, ...(compat.jobRunners ? { jobRunners: compat.jobRunners } : {}) });
+          const { rc } = await applyMain(hc, { exec: realExec, fs: realFs, proc: process, statusDir: statusDirFor(process.platform), ...named, ...(compat.jobRunners ? { jobRunners: compat.jobRunners } : {}) });
           process.exit(rc);
         } catch (e) {
           // Cut as an error nothing caught is: a thrown error names files of this machine and may quote a credential or a long text.
@@ -709,7 +711,7 @@ if (import.meta.main) {
       console.log(text);
       process.exit(0);
     }
-    if (cmd !== "review") throw new Error(`${REVIEW_USAGE}\n       oupdate verdicts --verdict-dir DIR [--forget <key>|<eco>:<name>@<from>><to>]\n       oupdate waive add|list|remove --state-dir DIR ...\n       oupdate image <old-ref> <new-ref> [--platform linux/amd64] [--reviewer JSON] [--second-reviewer JSON] [--now ISO] [--json FILE]\n       oupdate vendor claude-code <version> [--cooldown-days N] [--json FILE]\n       oupdate targets --apply [--dry-run] --config FILE [--target ID]...\n       oupdate targets parity --record FILE --script-log FILE --date YYYY-MM-DD --ledger FILE [--target ID]\n       oupdate skills add <folder|git address> [--path DIR] [--ref REF] [--name NAME] [--into DIR] [--state-dir DIR]\n       oupdate skills check [--dir DIR]... [--state-dir DIR]\n       oupdate plugins add <plugin>@<marketplace> [--into-config DIR] [--state-dir DIR]\n       oupdate models install|update <org>/<model> [--config FILE] [--dir DIR] [--dry-run]\n       oupdate firewall-grant [--config FILE] [--user NAME]\n       oupdate os-update-grant [--config FILE] [--user NAME]\n       oupdate setup [--provider ID] [--model NAME] [--key keychain|file:PATH|env|none] [--dry-run] [--list]\n       oupdate deploy --hosts a,b,c --ref vX.Y.Z [--config FILE] [--dir DIR] [--repo URL] [--dry-run]`);
+    if (cmd !== "review") throw new Error(`${REVIEW_USAGE}\n       oupdate verdicts --verdict-dir DIR [--forget <key>|<eco>:<name>@<from>><to>]\n       oupdate status --json\n       oupdate waive add|list|remove --state-dir DIR ...\n       oupdate image <old-ref> <new-ref> [--platform linux/amd64] [--reviewer JSON] [--second-reviewer JSON] [--now ISO] [--json FILE]\n       oupdate vendor claude-code <version> [--cooldown-days N] [--json FILE]\n       oupdate targets --apply [--dry-run] --config FILE [--target ID]...\n       oupdate targets parity --record FILE --script-log FILE --date YYYY-MM-DD --ledger FILE [--target ID]\n       oupdate skills add <folder|git address> [--path DIR] [--ref REF] [--name NAME] [--into DIR] [--state-dir DIR]\n       oupdate skills check [--dir DIR]... [--state-dir DIR]\n       oupdate plugins add <plugin>@<marketplace> [--into-config DIR] [--state-dir DIR]\n       oupdate models install|update <org>/<model> [--config FILE] [--dir DIR] [--dry-run]\n       oupdate firewall-grant [--config FILE] [--user NAME]\n       oupdate os-update-grant [--config FILE] [--user NAME]\n       oupdate setup [--provider ID] [--model NAME] [--key keychain|file:PATH|env|none] [--dry-run] [--list]\n       oupdate deploy --hosts a,b,c --ref vX.Y.Z [--config FILE] [--dir DIR] [--repo URL] [--dry-run]`);
     const args = parseReviewArgs(rest);
     const r = await runReview(args);
     if (args.json) writeFileSync(args.json, JSON.stringify(r, null, 2) + "\n");

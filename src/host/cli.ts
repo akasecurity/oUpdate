@@ -583,6 +583,8 @@ export interface ApplyDeps {
     on(event: "uncaughtException" | "unhandledRejection", f: (e: unknown) => void): unknown;
     exit(code: number): unknown;
   };
+  /** The folder of the status file (apply/status.ts); absent: none is written. */
+  statusDir?: string;
   /** Where the stack of an error nothing caught goes (default: stderr). */
   err?: (l: string) => void;
 }
@@ -791,7 +793,7 @@ export async function applyMain(c: Extract<HostCommand, { mode: "apply" | "gatek
     if (!c.dryRun) mkdirSync(cfg.stateDir, { recursive: true });
     // config.json's mtime before the run: the backup cleanup is skipped if it changed meanwhile.
     const cfgMtimeBefore = await deps.fs.mtimeMs?.(c.config);
-    const r = await applyHost(cfg, deps.exec, deps.fs, { dryRun: c.dryRun, now, reloadOsUpdate: async () => loadConfig(c, true).osUpdate, onLine: (l) => emit(l), isStopping: () => stopCode !== undefined, cliRc: () => stopCode ?? (logBroken ? 1 : undefined), ownerWaiterArgv: deps.ownerWaiterArgv ?? ownerWaiterArgv(c.config), ...(deps.previousUpdater ? { previousUpdater: deps.previousUpdater } : {}), ...(deps.jobRunners ? { jobRunners: deps.jobRunners } : {}) });
+    const r = await applyHost(cfg, deps.exec, deps.fs, { dryRun: c.dryRun, now, reloadOsUpdate: async () => loadConfig(c, true).osUpdate, onLine: (l) => emit(l), isStopping: () => stopCode !== undefined, cliRc: () => stopCode ?? (logBroken ? 1 : undefined), ownerWaiterArgv: deps.ownerWaiterArgv ?? ownerWaiterArgv(c.config), ...(deps.statusDir ? { statusDir: deps.statusDir } : {}), ...(deps.previousUpdater ? { previousUpdater: deps.previousUpdater } : {}), ...(deps.jobRunners ? { jobRunners: deps.jobRunners } : {}) });
     // The end-of-run notice is logged after the summary block: emitted by applyHost already.
     // The policy check's warnings, after the summary (the digest reads only the run block above it).
     for (const l of cfg.policyNotes ?? []) emit(l);

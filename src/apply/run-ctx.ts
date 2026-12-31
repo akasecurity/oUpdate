@@ -50,6 +50,8 @@ export interface ApplyOptions {
   localHost?: string;
   /** Default: process.platform (the OS-update step runs on darwin only). */
   platform?: string;
+  /** The folder the status file is written to (status.ts); absent: none is written. The CLI names it. */
+  statusDir?: string;
   /** What the CLI will exit with when it is not the apply result: the signal's code after a stop, 1 once the log file could not be written. */
   cliRc?: () => number | undefined;
   /** Every line of the run, the summary block included, as it is produced. */
