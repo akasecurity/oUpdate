@@ -16,11 +16,13 @@ export interface View {
     headline: string;
     lines: string[];
     rows: { name: string; versions: string; days: number; checked: boolean; failed: boolean; width: number }[];
+    today: string;
     more: string | null;
   };
   held: { cards: { title: string; why: string | null; findings: string | null; undo: string; locked: boolean }[]; more: string | null };
   models: {
     title: string;
+    listed: string | null;
     notes: string[];
     bar: { kind: EntryRow["kind"]; bytes: number; label: string }[];
     total: string | null;

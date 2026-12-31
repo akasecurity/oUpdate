@@ -28,6 +28,19 @@ function when(iso, now) {
   return d.toDateString() === now.toDateString() ? clock(d) : `${day(d)}, ${clock(d)}`;
 }
 
+const dated = (d) => (Number.isNaN(d.getTime()) ? "a time that is not known" : `${day(d)}, ${clock(d)}`);
+/** Whether a reading of that time still counts as now's: under 24 hours old. */
+const fresh = (d, now) => now - d < 24 * 3600 * 1000;
+
+/**
+ * What the file's content was read at. Not generatedAt: a run that starts, or ends without a reading, renews that and
+ * keeps the old content, so only the last finished run dates it.
+ */
+function reading(s, now) {
+  const ended = new Date(s.lastRun?.ended ?? NaN);
+  return { ended, current: s.lastRun !== null && fresh(ended, now) };
+}
+
 function versions(from, to) {
   if (from && to) return `${from} to ${to}`;
   if (to) return `to ${to}`;
@@ -35,6 +48,7 @@ function versions(from, to) {
 }
 
 function software(s, now) {
+  const { ended, current } = reading(s, now);
   const failedNames = new Set(s.lastRun?.failed ?? []);
   const rows = (s.behind ?? []).map((b) => ({
     name: b.name,
@@ -50,16 +64,19 @@ function software(s, now) {
   let headline;
   if (s.behind === null) headline = "What is behind is not known";
   else if (allFailed) headline = `${word(count)} could not update`;
-  else if (count > 0) headline = `${word(count)} ${count === 1 ? "is" : "are"} behind`;
+  else if (count > 0) headline = `${word(count)} ${count === 1 ? (current ? "is" : "was") : current ? "are" : "were"} behind`;
   else if (s.held.length || s.left?.held || s.failed.length || s.left?.failed || !s.lastRun?.ok) headline = "Nothing is listed as behind";
-  else headline = "Everything is up to date";
+  else if (current && s.now !== "running") headline = "Everything is up to date";
+  else headline = "Nothing was behind at the last run";
 
   const lines = [];
   if (s.now === "running") lines.push("A run is under way. What is shown is from before it.");
-  lines.push(s.disk ? `${freeGb(s.disk.freeBytes)} of ${Math.round(s.disk.totalBytes / 1e9)} GB of the disk are free.` : "Free disk space is not known.");
-  if (s.disk && s.models.entries.some((e) => isUnclaimed(e) && e.bytes > 0)) lines.push("Model copies below can make room.");
-  if (s.nextRun) lines.push(`Next run: ${when(s.nextRun, now)}.`);
-  return { headline, lines, rows, more: more ? `${more} more behind are not listed. The list is not complete.` : null };
+  lines.push(s.disk ? `${freeGb(s.disk.freeBytes)} of ${Math.round(s.disk.totalBytes / 1e9)} GB of the disk ${current ? "are" : "were"} free.` : "Free disk space is not known.");
+  if (s.disk && !oldListing(s, now) && s.models.entries.some((e) => isUnclaimed(e) && e.bytes > 0)) lines.push("Model copies below can make room.");
+  // A time that has passed is no next run.
+  if (s.nextRun && new Date(s.nextRun) > now) lines.push(`Next run: ${when(s.nextRun, now)}.`);
+  const today = current || Number.isNaN(ended.getTime()) ? "Today" : day(ended);
+  return { headline, lines, rows, today, more: more ? `${more} more behind are not listed. The list is not complete.` : null };
 }
 
 function held(s) {
@@ -88,12 +105,24 @@ function entryRow(e) {
   return { kind: kindOf(e), name, bytes: e.bytes, size: size(e.bytes), path: commit ? `${e.id} (commit ${commit.slice(0, 7)})` : e.id, claims: e.claims.map(claimText) };
 }
 
-function models(s) {
+/** A listing from before the last run, over 24 hours old or undated says what was, not what is. */
+function oldListing(s, now) {
+  const read = new Date(s.models.readAt ?? NaN);
+  return !fresh(read, now) || read < new Date(s.lastRun?.started ?? NaN);
+}
+
+function models(s, now) {
   const m = s.models;
   const rows = m.entries.map(entryRow);
   const of = (kind) => rows.filter((r) => r.kind === kind);
   const [unclaimed, claimed, unknown] = [of("unclaimed"), of("claimed"), of("unknown")];
-  if (m.state === "not-configured") return { title: "No model folders are set up", notes: [], bar: [], total: null, groups: [] };
+  if (m.state === "not-configured") return { title: "No model folders are set up", listed: null, notes: [], bar: [], total: null, groups: [] };
+
+  const old = oldListing(s, now);
+  const read = new Date(m.readAt ?? NaN);
+  const dateKnown = !Number.isNaN(read.getTime());
+  const then = dateKnown ? `when listed ${day(read)}` : "when last listed";
+  const listed = dateKnown ? `Listed ${dated(read)}.${old ? " This listing is old." : ""}` : "When this was listed is not known.";
 
   const notes = [];
   const badRoots = m.roots.filter((r) => r.state === "unreadable");
@@ -109,8 +138,12 @@ function models(s) {
   const bytes = (list) => sum(list.map((r) => r.bytes ?? 0));
   const atLeast = (list, partial) => (partial || list.some((r) => r.bytes === null) ? "At least " : "");
   let title;
-  if (unclaimed.length) title = `${atLeast(unclaimed, incomplete || unknown.length > 0)}${size(bytes(unclaimed))} of model copies that nobody claims`;
+  if (unclaimed.length) {
+    const sum = `${atLeast(unclaimed, incomplete || unknown.length > 0)}${size(bytes(unclaimed))} of model copies`;
+    title = old ? `${sum} was unclaimed ${then}` : `${sum} that nobody claims`;
+  }
   else if (unknown.length || incomplete || badSources) title = "Not known which model copies are in use";
+  else if (old) title = rows.length ? `Every model copy was claimed ${then}` : `No model copies ${then}`;
   else title = rows.length ? "Every model copy is claimed" : "No model copies";
 
   const bar = [unclaimed, unknown, claimed].flatMap((list) => {
@@ -120,11 +153,11 @@ function models(s) {
     return rest.length ? [...shown, { kind: rest[0].kind, bytes: bytes(rest), label: `${rest.length} more` }] : shown;
   });
   const groups = [
-    { kind: "unclaimed", title: "Nobody claims", rows: unclaimed },
+    { kind: "unclaimed", title: old ? `Was unclaimed ${then}` : "Nobody claims", rows: unclaimed },
     { kind: "unknown", title: "Not known", rows: unknown },
-    { kind: "claimed", title: "Claimed", rows: claimed },
+    { kind: "claimed", title: old ? "Was claimed" : "Claimed", rows: claimed },
   ].filter((g) => g.rows.length);
-  return { title, notes, bar, total: rows.length ? `${atLeast(rows, incomplete)}${size(bytes(rows))} of copies` : null, groups };
+  return { title, listed, notes, bar, total: rows.length ? `${atLeast(rows, incomplete)}${size(bytes(rows))} of copies` : null, groups };
 }
 
 function lastRun(s, now) {
@@ -132,7 +165,7 @@ function lastRun(s, now) {
   if (!run) return { title: "Last night", times: null, headline: "No run has finished yet", notes: [], failed: [], updated: [], more: null };
   const ended = new Date(run.ended);
   // An older run is not "last night".
-  const recent = now - ended < 24 * 3600 * 1000;
+  const recent = fresh(ended, now);
   const times = recent ? `${clock(new Date(run.started))} to ${clock(ended)}` : `${when(run.started, now)} to ${when(run.ended, now)}`;
   const failed = s.failed.map((f) => ({ name: f.name, text: f.text ?? "Why it failed is not recorded" }));
   const nFailed = failed.length + (s.left?.failed ?? 0);
@@ -146,5 +179,5 @@ function lastRun(s, now) {
 /** The page's content; null for anything that is not a version 1 status. */
 export function view(s, now) {
   if (s?.format !== "oupdate.status" || s.version !== 1) return null;
-  return { computer: s.computer, readAt: `Read at ${when(s.generatedAt, now)}`, software: software(s, now), held: held(s), models: models(s), last: lastRun(s, now) };
+  return { computer: s.computer, readAt: s.lastRun ? `From the run that ended ${dated(reading(s, now).ended)}` : "No run has finished yet", software: software(s, now), held: held(s), models: models(s, now), last: lastRun(s, now) };
 }

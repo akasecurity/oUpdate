@@ -38,7 +38,7 @@ export function render(doc, root, model) {
       const lane = el("div", r.checked ? "lane" : "lane old", bar, inside ? null : name);
       return el("li", "br", el("p", "pn", ...label(r), note(r)), lane, el("p", "nu", el("b", "", String(r.days)), r.days === 1 ? "day" : "days"));
     };
-    const axis = el("div", "br axr", el("div", "ax", el("span", "", "4 weeks"), el("span", "", "3"), el("span", "", "2"), el("span", "", "1"), el("span", "", "Today")));
+    const axis = el("div", "br axr", el("div", "ax", el("span", "", "4 weeks"), el("span", "", "3"), el("span", "", "2"), el("span", "", "1"), el("span", "", model.software.today)));
     return el(
       "section",
       "cell bh",
@@ -94,6 +94,7 @@ export function render(doc, root, model) {
       "section",
       "cell md",
       el("h2", "", m.title),
+      m.listed ? el("p", "cut", m.listed) : null,
       ...m.notes.map((n) => el("p", "cut", n)),
       bar,
       m.total ? el("p", "tot", m.total) : null,

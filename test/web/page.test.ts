@@ -104,6 +104,52 @@ describe("model copies", () => {
   });
 });
 
+describe("old readings are not told as now", () => {
+  const two = [entry("/m/free", { bytes: 41e9 }), entry("/m/held", { claims: [claim], unclaimed: false })];
+  const old = (day: number, o: Record<string, unknown> = {}) => models(two, { readAt: iso(2, 0, day), ...o });
+
+  test("the header is dated by the last run, not by a renewed generatedAt", () => {
+    const page = v({ generatedAt: iso(8, 10), lastRun: { ...RUN, started: iso(2, 0, 20), ended: iso(2, 14, 20) } });
+    expect(page.readAt).toMatch(/^From the run that ended Oct 20, 2:14\sAM$/);
+    expect(v({ lastRun: null }).readAt).toBe("No run has finished yet");
+  });
+  test("a current listing says when, and nobody claims", () => {
+    const m = v({ models: old(22) }).models;
+    expect(m.listed).toMatch(/^Listed Oct 22, 2:00\sAM\.$/);
+    expect(m.title).toBe("41 GB of model copies that nobody claims");
+  });
+  test("a listing over 24 hours old, or from before the last run, says what was", () => {
+    for (const [listing, run] of [[old(20), { ...RUN, started: iso(2, 0, 20), ended: iso(2, 14, 20) }], [old(22, { readAt: iso(1) }), RUN]] as const) {
+      const page = v({ models: listing, lastRun: run });
+      expect(page.models.title).toMatch(/^41 GB of model copies was unclaimed when listed Oct 2[02]$/);
+      expect(page.models.listed).toEndWith("This listing is old.");
+      expect(page.models.groups.map((g) => g.title)).toEqual([expect.stringMatching(/^Was unclaimed when listed Oct/), "Was claimed"]);
+      expect(JSON.stringify(page)).not.toMatch(/nobody claims/i);
+      expect(page.software.lines).not.toContain("Model copies below can make room.");
+    }
+  });
+  test("an undated listing is old", () => {
+    const m = v({ models: old(22, { readAt: null }) }).models;
+    expect([m.title, m.listed]).toEqual(["41 GB of model copies was unclaimed when last listed", "When this was listed is not known."]);
+  });
+  test("up to date needs a current reading", () => {
+    const fine = { behind: [], failed: [], lastRun: { ...RUN, rc: 0, ok: true, failed: [] } };
+    const stale = { ...fine, lastRun: { ...fine.lastRun, started: iso(2, 0, 20), ended: iso(2, 14, 20) } };
+    expect(v(stale).software.headline).toBe("Nothing was behind at the last run");
+    expect(v({ ...fine, now: "running" }).software.headline).toBe("Nothing was behind at the last run");
+  });
+  test("an old reading is told in the past, with its own date on the bars and no passed next run", () => {
+    const s = v({ lastRun: { ...RUN, started: iso(2, 0, 20), ended: iso(2, 14, 20), failed: [] }, nextRun: iso(2, 0, 21) }).software;
+    expect([s.headline, s.lines, s.today]).toEqual(["Two were behind", ["3.9 of 494 GB of the disk were free."], "Oct 20"]);
+    expect(v().software.today).toBe("Today");
+  });
+  test("the listing's time is drawn", () => {
+    const root = new El("main");
+    render(doc, root, v({ models: old(22) }));
+    expect(root.text()).toContain("Listed Oct 22");
+  });
+});
+
 /** Just enough of a DOM: elements keep their children; writing markup is an error. */
 class El {
   children: (El | string)[] = [];
