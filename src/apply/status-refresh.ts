@@ -1,10 +1,13 @@
 // OUP-914: `oupdate status --refresh --config FILE`: writes the status file from what earlier runs recorded on this computer
 // (last-run.json, freshness.json, the previous status file of the same run) and a live read of the model folders, the disk
-// and the next scheduled start, then prints it. Its one write is the status file. The only commands it runs are the two
-// `launchctl print` reads of the next start. What no record holds is null.
+// and the next scheduled start, then prints it. Its one write is the status file. The only commands it runs are
+// `launchctl print` reads: is the scheduled job running, and when does it start next. What no record holds is null.
 
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
+import { join } from "node:path";
+import { probeJob } from "../host/schedule.ts";
+import { caskLockPath } from "./cask-back.ts";
 import { parseApplyConfig, type ApplyConfig } from "./config.ts";
 import type { Exec } from "./exec.ts";
 import { behindList, clean, FRESH_KINDS, freshnessPath, isDay, MAX_ENTRIES, oneLine, readEntry, type Behind, type FreshKind } from "./freshness.ts";
@@ -12,9 +15,11 @@ import type { ApplyFs } from "./fs.ts";
 import { isoZone, lastRunPath, okToday, type LastRun } from "./last-run.ts";
 import { realHeldLock } from "./owner-waiter.ts";
 import { brewMarkerPath } from "./run-ctx.ts";
+import { DEFAULT_SCHEDULE_LABEL } from "./schedule-setting.ts";
 import { diskOf, nextRun } from "./status-machine.ts";
 import { modelsStatus } from "./status-models.ts";
 import { buildStatus, readStatusText, STATUS_USAGE, statusText, writeStatusFile, type Status } from "./status.ts";
+import { sweepLockPath } from "./tailscale-sweep.ts";
 
 export interface RefreshDeps {
   dir: string | undefined;
@@ -80,8 +85,11 @@ async function buildRefresh(cfg: ApplyConfig, d: Pick<RefreshDeps, "fs" | "exec"
   const now = d.now ?? new Date();
   const today = isoZone(now).slice(0, 10);
   const last = lastRunOf(lastText, lastRunPath(cfg.stateDir));
-  const behind = await behindOf(d.fs, cfg.stateDir, today, last);
   const before = sameRun(previous, last?.started);
+  // A run that recorded no reading of what is behind (a stopped one) keeps it unknown: the freshness record is then older than the run.
+  const noReading = !!last && (!last.freshness || before?.behind === null);
+  const upgraded = new Set((last?.upgraded ?? []).map(clean));
+  const behind = noReading ? undefined : (await behindOf(d.fs, cfg.stateDir, today, last))?.filter((b) => !upgraded.has(b.name));
   // last-run.json has names only: the kind is the previous file's for this run, else the freshness record's when it has exactly one.
   const held = (last?.held ?? []).flatMap((raw) => {
     const name = clean(raw);
@@ -113,15 +121,26 @@ async function buildRefresh(cfg: ApplyConfig, d: Pick<RefreshDeps, "fs" | "exec"
   };
 }
 
-/** Refuses when a run may be under way: it holds the brew marker, or the status file says so. */
+/**
+ * Refuses when a run may be under way: it holds one of its locks, the scheduled job is running, or the status file says so.
+ * An older version writes no "running" and drops the brew marker before its last steps, so the other signs are needed.
+ * A lock probe holds a shared lock for an instant.
+ */
 async function noRun(cfg: ApplyConfig, d: RefreshDeps, previous: string | undefined): Promise<void> {
-  let marker: boolean;
-  try {
-    marker = await (d.held ?? realHeldLock)(brewMarkerPath(cfg.stateDir));
-  } catch (e) {
-    throw new Refused(`cannot tell whether a run is under way (${oneLine(e)})`);
+  const locks = [brewMarkerPath(cfg.stateDir), sweepLockPath(cfg.stateDir), caskLockPath(cfg.stateDir), join(cfg.stateDir, "compose.lock")];
+  for (const path of locks) {
+    let held: boolean;
+    try {
+      held = await (d.held ?? realHeldLock)(path);
+    } catch (e) {
+      throw new Refused(`cannot tell whether a run is under way (${oneLine(e)})`);
+    }
+    if (held) throw new Refused(`a run is under way (${path} is held); try again when it has finished`);
   }
-  if (marker) throw new Refused("a run is under way; try again when it has finished");
+  const label = cfg.schedule?.label ?? DEFAULT_SCHEDULE_LABEL;
+  const job = await probeJob(d.exec, label);
+  if (job.running) throw new Refused(`a run is under way (${label} is running); try again when it has finished`);
+  if (job.kind === "unreadable") throw new Refused(`cannot tell whether a run is under way (launchctl print system/${label}: ${job.note})`);
   if (previous !== undefined && (JSON.parse(previous) as { now?: unknown }).now === "running") {
     throw new Refused("the status file says a run is under way (if that run was killed, the next run clears this)");
   }

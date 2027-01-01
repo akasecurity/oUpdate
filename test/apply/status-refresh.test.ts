@@ -28,7 +28,7 @@ const FRESH = {
 /** Every file under a folder with its text. */
 const snapshot = (dir: string) => Object.fromEntries((readdirSync(dir, { recursive: true }) as string[]).sort().map((f) => [f, statSync(join(dir, f)).isFile() ? readFileSync(join(dir, f), "utf8") : "<dir>"]));
 
-function setup(o: { last?: unknown; fresh?: unknown; previous?: unknown; held?: boolean; plist?: string } = {}) {
+function setup(o: { last?: unknown; fresh?: unknown; previous?: unknown; held?: string; launchd?: { rc: number; out: string }; plist?: string } = {}) {
   const at = join(root, `d${++n}`);
   const state = join(at, "state");
   const dir = join(at, "status");
@@ -49,7 +49,7 @@ function setup(o: { last?: unknown; fresh?: unknown; previous?: unknown; held?: 
   const err: string[] = [];
   const exec: Exec = async (argv) => {
     calls.push(argv.join(" "));
-    return { rc: 0, out: "", err: "" };
+    return { err: "", ...(argv[1] === "print" && o.launchd ? o.launchd : { rc: 0, out: "" }) };
   };
   const reads = ["home", "readFile", "readState"];
   // Every other member of the file system throws: a write, a removal or a spawn is a failed test.
@@ -60,7 +60,7 @@ function setup(o: { last?: unknown; fresh?: unknown; previous?: unknown; held?: 
       return t[k as keyof ApplyFs];
     },
   });
-  const deps: RefreshDeps = { dir, out: (l) => out.push(l), err: (l) => err.push(l), fs, exec, now: NOW, held: async () => !!o.held };
+  const deps: RefreshDeps = { dir, out: (l) => out.push(l), err: (l) => err.push(l), fs, exec, now: NOW, held: async (p) => o.held !== undefined && p === join(state, o.held) };
   const run = () => refreshMain(["--refresh", "--config", config], deps);
   const doc = () => JSON.parse(readFileSync(join(dir, "status.json"), "utf8"));
   return { run, doc, deps, calls, out, err, state, dir, models };
@@ -98,8 +98,11 @@ describe("status --refresh", () => {
     const plist = "<string>--apply</string><key>StartCalendarInterval</key><dict><key>Hour</key><integer>23</integer><key>Minute</key><integer>0</integer></dict>";
     const s = setup({ last: LAST, fresh: FRESH, plist });
     const before = snapshot(s.state);
+    // The real lock probe: it must neither make a lock file nor touch one.
+    delete s.deps.held;
     expect(await s.run()).toBe(0);
-    expect(s.calls).toEqual(["/bin/launchctl print system/local.oupdate.apply", "/bin/launchctl print-disabled system"]);
+    const job = "/bin/launchctl print system/local.oupdate.apply";
+    expect(s.calls).toEqual([job, job, "/bin/launchctl print-disabled system", job]);
     expect(s.doc().nextRun).toStartWith("2026-10-22T23:00:00");
     expect(snapshot(s.state)).toEqual(before);
     expect(readdirSync(s.dir)).toEqual(["status.json"]);
@@ -127,15 +130,42 @@ describe("status --refresh", () => {
   });
 
   test.each([
-    ["a held brew marker", { held: true }],
+    ["a held brew marker", { held: "brew-live.lock" }],
+    ["a held tailscale sweep lock", { held: "tailscale-sweep/lock" }],
+    ["a held cask lock", { held: "cask-keep.lock" }],
+    ["a held compose lock", { held: "compose.lock" }],
+    ["the scheduled job running", { launchd: { rc: 0, out: "\tstate = running\n" } }],
+    ["a scheduled job that cannot be read", { launchd: { rc: 1, out: "Operation not permitted" } }],
     ["a file that says running", { previous: { format: "oupdate.status", now: "running", lastRun: null } }],
     ["a last-run record that cannot be read as one", { last: "{" }],
-  ])("refuses with %s and leaves the file", async (_, o) => {
-    const s = setup(o);
-    const before = snapshot(s.dir);
+  ])("refuses with %s and writes nothing", async (_, o) => {
+    const s = setup({ last: LAST, fresh: FRESH, previous: previous(STARTED), ...o });
+    const before = [snapshot(s.dir), snapshot(s.state)];
     expect(await s.run()).toBe(1);
     expect(s.err[0]).toStartWith("oupdate status: not written: ");
-    expect(snapshot(s.dir)).toEqual(before);
+    expect([snapshot(s.dir), snapshot(s.state)]).toEqual(before);
+    expect(s.calls.filter((c) => !c.startsWith("/bin/launchctl print"))).toEqual([]);
+    expect(s.out).toEqual([]);
+  });
+
+  test("a run with no freshness reading of its own (a stopped one): what is behind is not known", async () => {
+    const { freshness: _, ...stopped } = LAST;
+    const s = setup({ last: { ...stopped, stopped: true }, fresh: FRESH });
+    expect(await s.run()).toBe(0);
+    expect(s.doc().behind).toBeNull();
+    expect(s.doc().held[0]).toMatchObject({ name: "duckdb", from: null, to: null });
+  });
+
+  test("the same run's behind: null is not replaced from the record", async () => {
+    const s = setup({ last: LAST, fresh: FRESH, previous: { ...previous(STARTED), behind: null } });
+    expect(await s.run()).toBe(0);
+    expect(s.doc().behind).toBeNull();
+  });
+
+  test("what the last run upgraded is not behind", async () => {
+    const s = setup({ last: { ...LAST, upgraded: ["plain"] }, fresh: FRESH });
+    expect(await s.run()).toBe(0);
+    expect(s.doc().behind.map((b: { name: string }) => b.name)).toEqual(["slow", "old-app"]);
   });
 
   test("a run that writes its record during the listing keeps its file", async () => {
