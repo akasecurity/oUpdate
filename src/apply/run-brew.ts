@@ -1067,12 +1067,27 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
     }
     // The turn was decided on one version: with no record and no rollback here, a candidate that moved since is never installed.
     const turned = rt.sweepGated.get(last(full));
-    if (turned !== undefined && (await brewView(rcEnv.exec, cfg.brew, full, kegDirFor(rcEnv)))?.candidate !== turned) {
+    const before = turned === undefined ? undefined : await brewView(rcEnv.exec, cfg.brew, full, kegDirFor(rcEnv));
+    if (turned !== undefined && before?.candidate !== turned) {
       log.push(`  ${last(full)}: not upgraded — brew no longer offers ${turned}, the version its turn was decided on; the next run decides again`);
       holdOf(b, "formula", full, `sweep: the candidate changed from ${turned}`);
       return "held";
     }
     const code = await brewUpgrade(rt, [full]);
+    // A stop starts no further command, so nothing read then would say what brew did.
+    if (turned !== undefined && !rt.dryRun && !rt.stoppingNow()) {
+      // brew installs by name, so a newer version can arrive after the last read: no record follows that would catch it.
+      const got = (await brewView(rcEnv.exec, cfg.brew, full, kegDirFor(rcEnv)))?.current;
+      let moved = "";
+      if (got === undefined) {
+        if (code === 0) moved = `${last(full)}: brew upgrade exited 0 with no check and the installed version could not be read, the sweep decided on ${turned}`;
+      } else if (got !== turned && got !== before?.current) moved = `${last(full)} ${got} is installed with no check, the sweep decided on ${turned}`;
+      if (moved) {
+        log.push(`  ${moved}`);
+        b.rcNotes.push(moved);
+        b.flagged = true;
+      }
+    }
     // The summary note is the restart step's, once the upgrade is counted (a Type A version mismatch is not); the
     // stale-keg step leaves it alone once brew ran it, whatever comes after.
     if (code === 0) unchecked.ran = true;

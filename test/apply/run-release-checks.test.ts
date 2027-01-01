@@ -2822,6 +2822,54 @@ describe("a check whose owner is left unloaded on purpose (ownerUnloaded: upgrad
     expect(r.notices().some((n) => n.includes("⚠️"))).toBe(false);
     expect(r.files.has(PENDING)).toBe(false);
   });
+  test("ordered and unloaded: brew installs another version than the turn was decided on, and the result names both", async () => {
+    // Fails on: the unloaded-owner upgrade path never reading what brew installed (run-brew.ts upgradeFormula).
+    const o = owners({ [A]: { state: "unloaded" } });
+    let upgradedNow = false;
+    const answer = (line: string, argv: string[]) => {
+      if (line === "/r gadget 1.3.0") return { rc: 0, out: "a 1.3.0\n", err: "" };
+      if (line === "brew upgrade example/tap/gadget") upgradedNow = true;
+      else if (upgradedNow && line === "/usr/bin/readlink /brew/opt/gadget") return { rc: 0, out: "../Cellar/gadget/1.4.0\n", err: "" };
+      else if (upgradedNow && line === "brew info --json=v2 example/tap/gadget")
+        return { rc: 0, out: JSON.stringify({ formulae: [{ name: "gadget", full_name: "example/tap/gadget", tap: "example/tap", linked_keg: "1.4.0", installed: [{ version: "1.4.0" }], versions: { stable: "1.4.0" }, revision: 0 }] }), err: "" };
+      return o.answer(line, argv);
+    };
+    const onFs: typeof o.onFs = (fs) => {
+      o.onFs?.(fs);
+      const isDir = fs.isDir;
+      fs.isDir = async (p) => p === "/brew/Cellar/gadget/1.4.0" || isDir(p);
+    };
+    const r = await rcRun({ cfg: { releaseChecks: [{ ...CHECK, owners: [A], ownerUnloaded: "upgrade" as const, canaryOrder: ["a", testConfig().host], sweepRead: ["/r", "gadget"] }] }, onFs, script: o.script, answer });
+    expect(upgradedNow).toBe(true);
+    expect(r.res.summary.join("\n")).toContain("gadget 1.4.0 is installed with no check, the sweep decided on 1.3.0");
+  });
+  /** An ordered follower whose owner is unloaded; after the upgrade line, `seen` answers what brew reads (or nothing: the harness answers). */
+  const followUpgrade = async (seen: (line: string) => { rc: number; out: string; err: string } | undefined, o2: Partial<Rc> = {}) => {
+    const o = owners({ [A]: { state: "unloaded" } });
+    let upgradedNow = false;
+    const answer = (line: string, argv: string[]) => {
+      if (line === "/r gadget 1.3.0") return { rc: 0, out: "a 1.3.0\n", err: "" };
+      if (line === "brew upgrade example/tap/gadget") upgradedNow = true;
+      const a = upgradedNow ? seen(line) : undefined;
+      return a ?? o.answer(line, argv);
+    };
+    const r = await rcRun({ cfg: { releaseChecks: [{ ...CHECK, owners: [A], ownerUnloaded: "upgrade" as const, canaryOrder: ["a", testConfig().host], sweepRead: ["/r", "gadget"] }] }, onFs: o.onFs, script: o.script, answer, ...o2 });
+    return { ...r, said: r.res.summary.join("\n") };
+  };
+  const failedUpgrade = { rc: 1, out: "", err: "boom" };
+  test("ordered and unloaded: a failed upgrade, and one that changes nothing, report no unchecked install", async () => {
+    // Fails on: run-brew.ts reporting an unread or unchanged version as installed.
+    const unread = await followUpgrade((l) => (l === "brew upgrade example/tap/gadget" || l === "brew info --json=v2 example/tap/gadget" ? failedUpgrade : undefined));
+    expect(unread.said).not.toContain("the sweep decided on");
+    const same = await followUpgrade((l) => (l === "brew upgrade example/tap/gadget" ? { rc: 0, out: "", err: "" } : undefined));
+    expect(same.said).not.toContain("the sweep decided on");
+    const stopped = await followUpgrade(() => undefined, { stopAt: "brew upgrade example/tap/gadget" });
+    expect(stopped.said).not.toContain("the sweep decided on");
+  });
+  test("ordered and unloaded: an upgrade that exited 0 whose version cannot be read says so, not that it is installed", async () => {
+    const r = await followUpgrade((l) => (l === "brew info --json=v2 example/tap/gadget" ? failedUpgrade : undefined));
+    expect(r.said).toContain("gadget: brew upgrade exited 0 with no check and the installed version could not be read, the sweep decided on 1.3.0");
+  });
   test("a formula upgraded unchecked keeps its old keg: the run's cleanup leaves it out, since a process may still run from it", async () => {
     // Fails on: `rcUnchecked.has(k)` in the keepKegs loop (run.ts): the unchecked formula was not restarted, yet the cleanup deleted its old keg.
     const r = await rcRun({ cfg: cfgOf([A]), ...owners({ [A]: { state: "unloaded" } }) });
@@ -4080,4 +4128,73 @@ describe("ordered release check: what it reads and says", () => {
     expect(await said(follow, 1)).toContain("sweepRead gave no answer");
     for (const s of [await said({ ...follow, canaryOrder: ["a"] }, 0), await said(follow, 1)]) expect(s).not.toContain("tailscale");
   });
+});
+
+test("ordered check: a PASS whose sweep record could not be written is published by the next run without a second check", async () => {
+  // Fails on: run-release.ts dropping an ended record with a saved PASS before it republishes it.
+  const first = await rcRun({
+    cfg: { releaseChecks: [ORDERED] },
+    onFs: (fs) => {
+      const write = fs.writeFile;
+      fs.writeFile = async (p, t) => {
+        if (p === REC) throw new Error("ENOSPC");
+        return write(p, t);
+      };
+    },
+  });
+  expect(first.files.has(REC)).toBe(false);
+  expect(JSON.parse(first.files.get(PENDING)!).verdict).toBe("pass");
+  const next = await rcRun({ cfg: { releaseChecks: [ORDERED] }, startLinked: "1.3.0", script: { formulas: "", verbose: "" }, files: { [PENDING]: first.files.get(PENDING)! } });
+  expect(JSON.parse(next.files.get(REC) ?? "{}").status).toBe("verified");
+  expect(next.flow.filter((c) => c.includes("GATE_VERSION"))).toEqual([]);
+});
+
+test("ordered check: one formula whose in-use check cannot run does not skip the next one", async () => {
+  // Fails on: recordOrderedInUse letting a throw leave its loop (run-release.ts).
+  const widget = { ...ORDERED, formula: "example/tap/widget" };
+  const answer = (line: string) => {
+    if (/^brew info --json=v2 (example\/tap\/)?widget$/.test(line))
+      return { rc: 0, out: JSON.stringify({ formulae: [{ name: "widget", full_name: "example/tap/widget", tap: "example/tap", linked_keg: "1.3.0", installed: [{ version: "1.3.0" }], versions: { stable: "1.3.0" }, revision: 0 }] }), err: "" };
+    if (line === "brew --cellar widget") throw new Error("brew --cellar timed out");
+    return undefined;
+  };
+  const r = await rcRun({
+    cfg: { releaseChecks: [widget, ORDERED] }, startLinked: "1.3.0", script: { formulas: "", verbose: "" }, answer,
+    onFs: (fs) => {
+      const isDir = fs.isDir;
+      fs.isDir = async (p) => p === "/brew/Cellar/widget/1.3.0" || isDir(p);
+    },
+  });
+  expect(JSON.parse(r.files.get(REC) ?? "{}").status).toBe("verified");
+  expect(r.res.summary.join("\n")).toContain("widget 1.3.0 is in use and cannot be recorded: brew --cellar timed out");
+});
+
+test("ordered check: a verified record that cannot be written for a version in use fails the run", async () => {
+  // Fails on: recordOrderedInUse's catch only noting a write that threw.
+  const r = await rcRun({
+    cfg: { releaseChecks: [ORDERED] }, startLinked: "1.3.0", script: { formulas: "", verbose: "" },
+    onFs: (fs) => {
+      fs.writeFile = async (p) => {
+        if (p === REC) throw new Error("ENOSPC");
+      };
+    },
+  });
+  expect(r.res.rc).toBe(1);
+  expect(r.res.summary.join("\n")).toContain("release-check:gadget");
+});
+
+test("ordered check: a timed out command in the in-use check is named as a timeout", async () => {
+  // Fails on: the empty message of PhaseTimeout being printed as the reason.
+  const r = await rcRun({
+    cfg: { releaseChecks: [ORDERED] }, startLinked: "1.3.0", script: { formulas: "", verbose: "" },
+    answer: (line) => (line === "brew --cellar gadget" ? { rc: 124, out: "", err: "", timedOut: true } : undefined),
+  });
+  expect(r.res.summary.join("\n")).toContain("cannot be recorded: a command timed out, later hosts wait");
+});
+
+test("ordered check: a saved PASS is not published for a version that was put back by hand", async () => {
+  // Fails on: publishing an ended record's PASS without reading the version in use.
+  const saved = JSON.stringify({ formula: "gadget", full: "example/tap/gadget", rack: "/brew/Cellar/gadget", from: "1.2.0", to: "1.3.0", gated: "1.3.0", folder: "gadget", upgraded: true, upgradeStarted: true, beforeRan: false, verdict: "pass", ended: true, at: "2026-10-25 04:00" });
+  const r = await rcRun({ cfg: { releaseChecks: [ORDERED] }, startLinked: "1.2.0", candidate: "1.2.0", script: { formulas: "", verbose: "" }, files: { [PENDING]: saved } });
+  expect(r.files.has(REC)).toBe(false);
 });
