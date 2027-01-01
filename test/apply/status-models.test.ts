@@ -723,6 +723,7 @@ describe("what the engines serve", () => {
     file(`${d}/org/repo/.oupdate-deleting-t-m-Q2_K.gguf`);
     const s = await listing(d, answering());
     expect(s.entries.filter((e) => e.removable && (e.files ?? [e.id]).some((p) => p.includes(".oupdate-")))).toEqual([]);
+    expect(ids(s).filter((id) => id.includes(".oupdate-"))).toEqual([]);
   });
   test("an engine's url must be this computer", () => {
     const cfg = (u: string) => JSON.stringify({ apply: { stateDir: "/s", models: { dirs: ["/m"], engines: [{ url: u }] } } });
