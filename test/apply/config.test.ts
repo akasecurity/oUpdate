@@ -572,3 +572,12 @@ describe("apply.runningApps (what happens when a cask's app is running)", () => 
     expect(parse([{ cask: "a", policy: "wait" }], { inPlaceCasks: ["*", "b"] }).runningApps).toHaveLength(1);
   });
 });
+
+test("canaryOrder and sweepRead come together, on an own check only", () => {
+  const parse = (c: object) => parseApplyConfig(JSON.stringify({ apply: { stateDir: "/state.test", releaseChecks: [{ formula: "gadget", command: ["/c"], ...c }] } }), "h", {});
+  expect(parse({ canaryOrder: ["a", "h"], sweepRead: ["/r", "gadget"] }).releaseChecks![0]).toMatchObject({ canaryOrder: ["a", "h"], sweepRead: ["/r", "gadget"] });
+  expect(() => parse({ canaryOrder: ["a"] })).toThrow(/canaryOrder and sweepRead/);
+  expect(() => parse({ sweepRead: ["/r"] })).toThrow(/canaryOrder and sweepRead/);
+  expect(() => parse({ canaryOrder: ["a", "a"], sweepRead: ["/r"] })).toThrow(/lists a host twice/);
+  expect(() => parse({ formula: "tailscale", canaryOrder: ["a"], sweepRead: ["/r"] })).toThrow(/not for tailscale|built-in/);
+});

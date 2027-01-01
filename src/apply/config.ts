@@ -81,6 +81,10 @@ export interface ReleaseCheck {
   timeoutSec: number;
   /** The check the config makes for tailscale (tailscale-verify.ts): a run that does not upgrade tailscale behaves as if it were not there. */
   builtin?: boolean;
+  /** Host names, first goes first: a host upgrades the formula only after every earlier one recorded a pass. With sweepRead, never for tailscale. */
+  canaryOrder?: string[];
+  /** The reader of the other hosts' records (argv; the version is appended), as tailscaleSweepRead. */
+  sweepRead?: string[];
   /** Run right before the formula's upgrade (only when it is upgraded this run). */
   before?: string[];
   /** Run once the check passed, could not run, or the restored version passed; also when the run stops before any verdict. */
@@ -740,7 +744,8 @@ function staleOwner(v: unknown, i: number): StaleOwner {
   };
 }
 
-const CHECK_KEYS = ["formula", "command", "retries", "timeoutSec", "before", "after", "runAs", "owners", "ownerUnloaded", "couldNotRun"];
+const HOST_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const CHECK_KEYS = ["formula", "command", "retries", "timeoutSec", "before", "after", "runAs", "owners", "ownerUnloaded", "couldNotRun", "canaryOrder", "sweepRead"];
 
 function releaseCheck(v: unknown, i: number, seen: Set<string>): ReleaseCheck {
   const where = `apply.releaseChecks[${i}]`;
@@ -768,8 +773,15 @@ function releaseCheck(v: unknown, i: number, seen: Set<string>): ReleaseCheck {
   if (v.ownerUnloaded !== undefined && !owners) throw new Error(`${where}.ownerUnloaded needs owners`);
   if (v.couldNotRun !== undefined && v.couldNotRun !== "keep" && v.couldNotRun !== "fail") throw new Error(`${where}.couldNotRun must be "keep" or "fail"`);
   if (v.couldNotRun === "fail" && short === "tailscale") throw new Error(`${where}.couldNotRun is not for tailscale (its check decides by its own verdict)`);
+  const canaryOrder = list(v, "canaryOrder", where, true);
+  const sweepRead = absArgv(v, "sweepRead", where);
+  if (!canaryOrder !== !sweepRead) throw new Error(`${where}: canaryOrder and sweepRead come together`);
+  if (canaryOrder && new Set(canaryOrder).size !== canaryOrder.length) throw new Error(`${where}.canaryOrder lists a host twice`);
+  for (const h of canaryOrder ?? []) if (!HOST_NAME.test(h)) throw new Error(`${where}.canaryOrder: ${JSON.stringify(h)} is not a host name`);
+  if (canaryOrder && short === "tailscale") throw new Error(`${where}.canaryOrder is not for tailscale (use tailscaleCanaryOrder)`);
   return { formula, command: [...command], retries, timeoutSec, ...(before ? { before: [...before] } : {}), ...(after ? { after: [...after] } : {}), ...(runAs ? { runAs } : {}), ...(owners ? { owners: [...owners] } : {}),
-    ...(v.ownerUnloaded === "upgrade" ? { ownerUnloaded: "upgrade" as const } : {}), ...(v.couldNotRun === "fail" ? { couldNotRun: "fail" as const } : {}) };
+    ...(v.ownerUnloaded === "upgrade" ? { ownerUnloaded: "upgrade" as const } : {}), ...(v.couldNotRun === "fail" ? { couldNotRun: "fail" as const } : {}),
+    ...(canaryOrder ? { canaryOrder: [...canaryOrder], sweepRead: sweepRead! } : {}) };
 }
 
 /** An absolute-path argv of the tailscale keys: non-empty, at most RESTART_ARGV_MAX entries, each a plain argument. */
@@ -781,8 +793,6 @@ function absArgv(a: Obj, k: string, where: string): string[] | undefined {
   }
   return [...(v as string[])];
 }
-
-const HOST_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 const ROOT_COPY_LABEL = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,120}$/;
 /** A path in its plain absolute form: no `..`, no `.` segment, no doubled or trailing slash. */
