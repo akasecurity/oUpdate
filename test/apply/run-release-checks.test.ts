@@ -2794,6 +2794,21 @@ describe("a check whose owner is left unloaded on purpose (ownerUnloaded: upgrad
     expect(r.res.log.some((l) => l.includes("upgraded unchecked"))).toBe(false);
   };
 
+  test("ordered: a candidate that moved after the turn is not installed unchecked either", async () => {
+    const o = owners({ [A]: { state: "unloaded" } });
+    let turned = false;
+    const answer = (line: string, argv: string[]) => {
+      if (line === "/r gadget 1.3.0") {
+        turned = true;
+        return { rc: 0, out: "a 1.3.0\n", err: "" };
+      }
+      if (turned && line === "brew info --json=v2 example/tap/gadget")
+        return { rc: 0, out: JSON.stringify({ formulae: [{ name: "gadget", full_name: "example/tap/gadget", tap: "example/tap", linked_keg: "1.2.0", installed: [{ version: "1.2.0" }], versions: { stable: "1.4.0" }, revision: 0 }] }), err: "" };
+      return o.answer(line, argv);
+    };
+    const r = await rcRun({ cfg: { releaseChecks: [{ ...CHECK, owners: [A], ownerUnloaded: "upgrade" as const, canaryOrder: ["a", testConfig().host], sweepRead: ["/r", "gadget"] }] }, onFs: o.onFs, script: o.script, answer });
+    expect(r.calls.some((c) => c.startsWith("brew upgrade"))).toBe(false);
+  });
   test("unloaded (plist naming the label, rc 113 'Could not find service' in system, gui and user), nothing on its kegs: upgraded with no before, check or after, said after the upgrade, no FAILED, no warning, no record", async () => {
     const r = await rcRun({ cfg: cfgOf([A]), ...owners({ [A]: { state: "unloaded" } }) });
     expect(r.flow).toEqual(["brew upgrade example/tap/gadget"]);
@@ -4008,4 +4023,31 @@ test("ordered check: a version in use with no record is checked once and recorde
   const fail = await inUse([1]);
   expect(fail.files.has(REC)).toBe(false);
   expect(fail.res.log.join("\n")).toContain("gadget 1.3.0 is in use but its check did not pass");
+});
+
+describe("ordered release check: review fixes", () => {
+  const pending = JSON.stringify({ formula: "gadget", full: "example/tap/gadget", rack: "/brew/Cellar/gadget", from: "1.2.0", to: "1.3.0", upgraded: true, upgradeStarted: true, beforeRan: false, at: "2026-10-25 04:00" });
+  const inUse = (o: Partial<Rc> = {}) => rcRun({ cfg: { releaseChecks: [ORDERED] }, startLinked: "1.3.0", script: { formulas: "", verbose: "" }, ...o });
+  test("a process still on another keg: the version in use is not checked or recorded", async () => {
+    const r = await inUse({ script: { formulas: "", verbose: "", lsof: [`${LSOF_HEAD}gadget 77 u txt REG 1,4 1 2 /brew/Cellar/gadget/1.2.0/bin/gadget\n`] } });
+    expect(r.files.has(REC)).toBe(false);
+    expect(r.flow).toEqual([]);
+    expect(r.res.log.join("\n")).toContain("a process still runs another version");
+  });
+  test("an unreadable hold or a foreign record at the path: named, not checked", async () => {
+    const hold = await inUse({ files: { [HOLD]: "not json" } });
+    expect(hold.files.has(REC)).toBe(false);
+    expect(hold.res.log.join("\n")).toContain("cannot be recorded");
+    const foreign = await inUse({ files: { [REC]: JSON.stringify({ host: "other", version: "1.3.0", status: "verified" }) } });
+    expect(foreign.res.log.join("\n")).toContain("is not this host's record");
+  });
+  test("a busy sweep lock leaves an own check's pending record worked, so its previous keg is not cleaned up", async () => {
+    const r = await rcRun({ cfg: { releaseChecks: [ORDERED] }, startLinked: "1.3.0", script: { formulas: "", verbose: "" }, files: { [PENDING]: pending }, lock: [false] });
+    expect(r.flow).toContain("/opt/gate.test/check GATE_VERSION=1.3.0");
+    expect(r.calls).not.toContain("brew cleanup");
+  });
+  test("a pending record from before the order existed never writes into tailscale's folder", async () => {
+    const r = await rcRun({ cfg: { releaseChecks: [ORDERED] }, startLinked: "1.3.0", script: { formulas: "", verbose: "" }, files: { [PENDING]: pending } });
+    expect([...r.files.keys()].filter((k) => k.includes("/tailscale-sweep/"))).toEqual([]);
+  });
 });

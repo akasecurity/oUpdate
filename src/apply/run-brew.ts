@@ -1065,6 +1065,13 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
       await ownerHold(rt, unchecked.name, last(full), why ?? `its owner ${unchecked.owners.join(" ")} runs now, though it was not loaded when this run planned`);
       return "held";
     }
+    // The turn was decided on one version: with no record and no rollback here, a candidate that moved since is never installed.
+    const turned = rt.sweepGated.get(last(full));
+    if (turned !== undefined && (await brewView(rcEnv.exec, cfg.brew, full, kegDirFor(rcEnv)))?.candidate !== turned) {
+      log.push(`  ${last(full)}: not upgraded — brew no longer offers ${turned}, the version its turn was decided on; the next run decides again`);
+      holdOf(b, "formula", full, `sweep: the candidate changed from ${turned}`);
+      return "held";
+    }
     const code = await brewUpgrade(rt, [full]);
     // The summary note is the restart step's, once the upgrade is counted (a Type A version mismatch is not); the
     // stale-keg step leaves it alone once brew ran it, whatever comes after.

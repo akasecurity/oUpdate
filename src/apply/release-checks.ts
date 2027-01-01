@@ -168,9 +168,6 @@ export const HOOK_VARS = ["GATE_FORMULA", "GATE_FROM", "GATE_VERSION", "GATE_RES
 /** What the check said, as after reads it: pass, fail (the new version failed and the restored one passed) or none (no verdict yet: a stop; kept is made in hookEnv). */
 export const gateResult = (p: Pick<PendingCheck, "verdict" | "restoredVerdict">): "pass" | "fail" | "none" | "unjudged" => (p.restoredVerdict === "pass" ? (p.verdict === "unjudged" ? "unjudged" : "fail") : p.verdict === "pass" ? "pass" : "none");
 
-/** A check whose verdicts the hosts after this one read: tailscale's built-in one, or one with an order. */
-export const ordered = (rc: ReleaseCheck) => !!rc.builtin || !!rc.canaryOrder;
-
 /** The exit code of a check command that means "not judged": the version is neither good nor bad (never a hold at the first answer, a count instead). */
 export const UNJUDGED_RC = 75;
 /** How long a version that was not judged waits before it is asked again, and how many tries it gets on a host. */
