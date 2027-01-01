@@ -26,6 +26,9 @@ const run = async (a: DeployArgs, ssh: Ssh, readConfig?: (p: string) => string) 
   return { code, lines, text: lines.join("\n") };
 };
 
+// A non-interactive ssh login often has neither Homebrew's bin nor ~/.bun/bin on PATH (OUP-709); every script the deploy runs adds them after it.
+const BUN_PATH = 'export PATH="$PATH:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin"';
+
 describe("arguments", () => {
   const ok = ["--hosts", "a,b", "--ref", "v1.2.3"];
   test("a user@host name is accepted", () => {
@@ -148,7 +151,7 @@ describe("the roll", () => {
     const r = await run(args(), f.ssh);
     expect(r.code).toBe(1);
     expect(f.calls.some((c) => c.command.includes(`reset --hard ${SHA};`))).toBe(false);
-    expect(r.text).toContain(`ROLL_FAIL a: left at v1.2.3 for inspection; to put it back: ssh a 'set -e; cd "$HOME/oupdate"; git reset --hard ${SHA}; bun install --frozen-lockfile && echo __RC0__'`);
+    expect(r.text).toContain(`ROLL_FAIL a: left at v1.2.3 for inspection; to put it back: ssh a 'set -e; ${BUN_PATH}; cd "$HOME/oupdate"; git reset --hard ${SHA}; bun install --frozen-lockfile && echo __RC0__'`);
     expect(f.calls.every((c) => c.host === "a")).toBe(true);
   });
   test("a blocked preflight on the second host stops it with the first one rolled", async () => {
@@ -413,6 +416,25 @@ describe("the remote scripts", () => {
   });
   test("the production check stays host-wide: the scripts name pgrep with no parent filter", () => {
     for (const cmd of [preflightCmd(A), rollCmd(A), configCmd(A)]) expect(cmd).toContain("pgrep -f 'cli.ts host [-]-apply'");
+  });
+  test("every script that names bun adds ~/.bun/bin and Homebrew's bin folders to the PATH, for these commands only", () => {
+    // Fails on: the bare `bun` in these scripts (deploy.ts): a host whose login PATH lacks those folders — where bun.sh and Homebrew install it — was blocked, and
+    // the roll, install, verify and config check could not run there.
+    for (const cmd of [preflightCmd(A), rollCmd(A), backCmd(A, SHA), verifyCmd(A), configCmd(A)]) expect(cmd).toContain(BUN_PATH);
+  });
+  test("a bun only in ~/.bun/bin, off the login PATH, is found by the preflight and used by the roll and the verify", async () => {
+    // Fails on: preflightCmd's bare `bun --version` and the roll's and verify's bare `bun` (deploy.ts): the host read as having no bun, though it is the standard install folder.
+    await withHome(async (home) => {
+      mkdirSync(`${home}/.bun/bin`, { recursive: true });
+      rmSync(`${home}/fakes/bun`);
+      const script = `#!/bin/sh\necho "bun $*" >> "$HOME/calls.log"\ncase "$*" in "--version") echo 1.3.0;; esac\nexit 0\n`;
+      writeFileSync(`${home}/.bun/bin/bun`, script, { mode: 0o755 });
+      const pre = await sh(home, preflightCmd(A));
+      expect(pre).toContain("PRE bun=1.3.0");
+      expect(marked(await sh(home, rollCmd(A)))).toBe(true);
+      expect(marked(await sh(home, verifyCmd(A)))).toBe(true);
+      expect(readFileSync(`${home}/calls.log`, "utf8")).toContain("bun install --frozen-lockfile");
+    });
   });
   test("the preflight sees a live `host --apply` and does not mistake its own shell for one", async () => {
     // Fails on: the pgrep in preflightCmd being dropped or its pattern not matching `cli.ts host --apply`. (It cannot fail on a pattern that matches the preflight's own shell: macOS pgrep skips its own ancestors, so the `[-]-apply` spelling is only a guard for hosts where it does not.)
