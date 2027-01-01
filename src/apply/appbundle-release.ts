@@ -73,6 +73,8 @@ export interface RelDeps {
   version(app: string, force?: boolean): Promise<string>;
   /** Removes a copy beside the app by the lane's own rules (touchable, renamed first). */
   removeCopy(path: string, why: string): Promise<boolean>;
+  /** Records that this version's failed copy was told, so the lane's next listing does not tell it again: the sequence tells a bad proof's moving aside itself, and a bad copy it moves aside is not a new check failure the person must hear about twice (OUP-742). */
+  markFailed?: (ver: string) => Promise<void>;
   /** The <app>.bak-oupdate-<version> directories beside the app, or undefined when the listing was not made. */
   backups(): Promise<{ path: string; ver: string }[] | undefined>;
   host: string;
@@ -495,6 +497,8 @@ export class Release {
         : { ...rec, step: "back", verdict, why: rec.why ?? "the release could not be completed", afterOwed: rec.afterOwed, result: verdict === "unjudged" ? "unjudged" : "fail" };
     if (verdict === "bad") await this.writeHold(next).catch(() => {});
     await this.save(next).catch(() => {});
+    // The person is told of the copy put aside by the reason below: the record keeps the next run's listing from telling it a second time (OUP-742).
+    if (verdict === "bad") await d.markFailed?.(rec.to);
     // The reason is owed before any command (the restart of the old version, after) can run or the program can end; the state part is made when it is sent.
     await this.reason(
       back ? `${rec.to} was live and not proven and was moved aside; the old bundle ${rec.from} was put back from ${rec.backup}` : moved ? `${rec.to} was live and not proven and was moved aside; the old bundle could not be put back` : `${rec.to} was live and not proven; the old bundle could not be put back`,
@@ -559,8 +563,9 @@ export class Release {
     if (k.backup === "dir") {
       if (!(await this.mv(rec.backup, this.d.b.app, force))) throw new Error(`could not put ${rec.backup} back at ${this.d.b.app}`);
       // A notice of an earlier run may have ended saying APP MISSING: the run that puts the app back is the one that tells the person it is back (OUP-894) — the log line alone left that message the last one they had.
-      // The words are past-tense and name no version at the app path: the reason may sit owed until a later run sends it, and a notice must not claim a bundle is somewhere the run of the notice no longer left it.
-      const back = `the app was missing at the start of this run; the old bundle was put back from ${rec.backup} into ${this.d.b.app}`;
+      // The words name no "start of this run": a stop puts the app back in a run that started with the app in place (OUP-926). Past-tense, no version at the app path: the reason may sit owed
+      // until a later run sends it, and a notice must not claim a bundle is somewhere the run of the notice no longer left it.
+      const back = `the app was found missing; the old bundle was put back from ${rec.backup} into ${this.d.b.app}`;
       await this.reason(back).catch(() => {});
       return back;
     }
@@ -984,6 +989,8 @@ export class Release {
           } else return this.mismatch(rec, k);
           // The hold that could not be written before the renames is written now (the old bundle is back, so a throw here leaves a rule-keeping disk).
           if (holdFailed) await this.writeHold(rec);
+          // The person hears of the bad copy from the sequence (the owed reason or the unproven notice): the record tells the lane's listing its failed-copy notice is owed nowhere (OUP-742).
+          if (rec.verdict === "bad") await d.markFailed?.(rec.to);
           rec = { ...rec, step: "proof" };
           await this.save(rec);
           break;
@@ -1214,8 +1221,10 @@ export async function orphanRecords(d: { exec: Exec; read(p: string): Promise<st
     // cut run leaves them. A file named release.json deeper inside (a vendor's own, inside that app) is no record of its own, and telling it as one writes a noticed file beside it on
     // every run, forever on a read-only mount. The working folders say themselves by name below the entry folder, whoever is configured: keying the skip on the configured names was
     // wrong twice — a name may hold a slash, so the record of a removed "example/extra" sits under a configured "example/" and must still be told, and an entry taken out of the
-    // config keeps its clone and tag folder with their vendor files (OUP-894 review). A name whose own first step reads like a working folder is still that entry's record.
-    if (name.split("/").some((s, i) => i > 0 && (s.toLowerCase() === "src.git" || /^v[0-9]+[.][0-9]+[.][0-9]+$/.test(s)))) continue;
+    // config keeps its clone and tag folder with their vendor files (OUP-894 review). But the names of those folders are names a person may configure an entry with: only a working-folder
+    // step with folders under it is a left-behind folder; the record of a removed entry named like "tools/v1.2.3" lies directly under its own last step and is told (OUP-926).
+    const nameSteps = name.split("/");
+    if (nameSteps.some((s, i) => i > 0 && i < nameSteps.length - 1 && (s.toLowerCase() === "src.git" || /^v[0-9]+[.][0-9]+[.][0-9]+$/.test(s)))) continue;
     const rec = parseRecord((await d.read(p).catch(() => undefined)) ?? "");
     // A record that cannot be read or parsed is told as well: the old bundle may lie beside the app.
     const key = rec ? `orphan-${rec.app}-${rec.from}-${rec.to}` : `orphan-unreadable-${name}`;

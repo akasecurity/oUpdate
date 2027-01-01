@@ -247,7 +247,7 @@ async function copiesBeside(env: AppEnv, app: string): Promise<Copy[] | undefine
 }
 
 /** The deps of one entry's release: the file operations of the lane, its notice and its copy removal. */
-export function releaseDeps(env: AppEnv, b: AppBundle & { release: AppRelease }, o: AppOptions, x: { say: (s: string) => void; tell: (t: string) => Promise<boolean>; removeCopy: (p: string, why: string) => Promise<boolean>; log: string[] }): RelDeps {
+export function releaseDeps(env: AppEnv, b: AppBundle & { release: AppRelease }, o: AppOptions, x: { say: (s: string) => void; tell: (t: string) => Promise<boolean>; removeCopy: (p: string, why: string) => Promise<boolean>; markFailed?: (ver: string) => Promise<void>; log: string[] }): RelDeps {
   // Every command of the release is soft: a timeout comes back as a result the sequence judges (a bad proof goes back, a hook that timed out is a failed hook), it does not
   // throw out of the entry and leave the new version in place.
   const exec: Exec = (argv, opts) => env.exec(argv, { ...opts, soft: true });
@@ -260,6 +260,7 @@ export function releaseDeps(env: AppEnv, b: AppBundle & { release: AppRelease },
     write: async (p, text) => void (await env.write?.(p, text)),
     mkdir: (p) => env.mkdir(p),
     remove: (p) => env.remove(p),
+    markFailed: x.markFailed,
     lstat: async (p) => (await env.lstat?.(p)) ?? "none",
     version: async (app, force) => (await plistValue(force ? { ...env2, exec: (argv, opts) => exec(argv, { ...opts, force: true }) } : env2, app, "CFBundleShortVersionString")) ?? "",
     removeCopy: x.removeCopy,
@@ -383,6 +384,16 @@ async function appBundleInner(env: AppEnv, r: Reviewer, b: AppBundle, o: AppOpti
     if (live === real || live.startsWith(`${real}/`)) return `the live app ${b.app} resolves into it`;
     return undefined;
   };
+  /** Per version: the record that its failed copy was told (the next run's listing retry stays quiet on it; it goes with the copy). */
+  const failedToldPath = (ver: string) => join(o.stateDir, "appbundle", b.name, `failed-noticed-${ver}`);
+  const markFailedTold = async (ver: string) => {
+    try {
+      await env.mkdir(dirname(failedToldPath(ver)));
+      await env.write(failedToldPath(ver), "told\n");
+    } catch {
+      say("the failed-copy notice was sent but could not be recorded; the next run sends it again");
+    }
+  };
   // Every removal of a copy goes through here: touchable, renamed to this lane's own temp name first (one atomic step, so a cut-off removal leaves no half bundle
   // under a copy name and a person's mv wins whole or finds nothing), then deleted. Once the rename worked the copy is removed; a delete that then throws is one
   // line that says where the rest lies. A step that fails is a log line and the copy stays.
@@ -394,6 +405,15 @@ async function appBundleInner(env: AppEnv, r: Reviewer, b: AppBundle, o: AppOpti
       const mv = await env.exec(["/bin/mv", path, tmpGone]);
       if (mv.rc !== 0) return keep(`kept ${path}: moving it aside ended ${mv.rc}`);
       notes.delete(path);
+      // the told record of a failed copy goes with the copy: a later failed copy of that version is told again (OUP-742)
+      const told = /\.failed-oupdate-(\d+\.\d+\.\d+)$/.exec(path);
+      if (told) {
+        try {
+          await env.remove(failedToldPath(told[1]!));
+        } catch {
+          say(`the told record of ${told[1]} could not be cleared`);
+        }
+      }
       try {
         await env.remove(tmpGone);
         say(`removed ${path} (${why})`);
@@ -407,10 +427,10 @@ async function appBundleInner(env: AppEnv, r: Reviewer, b: AppBundle, o: AppOpti
     }
   };
   // An entry with a release block finishes an open release first, before the network and before the installed bundle is read.
-  const rl = b.release ? new Release(releaseDeps(env, b as AppBundle & { release: AppRelease }, o, { say, tell, removeCopy, log })) : undefined;
+  const rl = b.release ? new Release(releaseDeps(env, b as AppBundle & { release: AppRelease }, o, { say, tell, removeCopy, markFailed: markFailedTold, log })) : undefined;
   // An entry whose block was taken out of the config (stageOnly or not) while a release is open: the old bundle still goes back. With no record it changes nothing.
   if (!rl) {
-    const gone = await new Release(releaseDeps(env, { ...b, release: { restart: [], command: [], timeoutSec: 1 } }, o, { say, tell, removeCopy, log })).openGone();
+    const gone = await new Release(releaseDeps(env, { ...b, release: { restart: [], command: [], timeoutSec: 1 } }, o, { say, tell, removeCopy, markFailed: markFailedTold, log })).openGone();
     if (gone.kind === "result") return fin({ status: gone.status, note: gone.note, log });
   }
   const ended = (x: RelOut): AppResult | undefined => (x.kind === "result" ? fin({ status: x.status, note: x.note, log }) : undefined);
@@ -476,11 +496,22 @@ async function appBundleInner(env: AppEnv, r: Reviewer, b: AppBundle, o: AppOpti
 
   const stagePath = pathOf(`.staged-oupdate-${newVer}`);
   const noticePath = join(o.stateDir, "appbundle", b.name, "noticed");
-  /** A staged copy whose check said no loses the ready name at once: renamed to <app>.failed-oupdate-<version>, said in the summary and in one notice. false: it could not be moved and is still at the ready name. */
+  /** A staged copy whose check said no loses the ready name at once: renamed to <app>.failed-oupdate-<version>, said in the summary and in one notice. false: it could not be moved and is still at the ready name, or the copy is gone. */
   const failCopy = async (c: Copy, why: string): Promise<boolean> => {
     const to = pathOf(`.failed-oupdate-${c.ver}`);
+    // the ready-notice record goes first: a cut-off after this costs at most one ready notice the next run re-sends, while a cut-off between the rename and this used to silence the next staging of that version (the record is the only memory that it was told)
+    try {
+      await env.remove(noticePath);
+    } catch {
+      say("the notice record could not be cleared; a restaged copy of that version may be told again");
+    }
     let moved = false;
     try {
+      // a hand swap during the check moved this very copy in: the path is empty and the "still at" text would point at nothing (touchable reports that first — the gone read comes before it, OUP-742 L3)
+      if ((await env.lstat(c.path)) === "none") {
+        say(`the staged copy ${c.path} is gone (swapped in by hand?)`);
+        return false;
+      }
       if (!(await touchable(c.path))) {
         if ((await env.lstat(to)) !== "none") await removeCopy(to, "an earlier failed copy of the same version");
         if ((await env.lstat(to)) === "none") moved = (await env.exec(["/bin/mv", c.path, to])).rc === 0;
@@ -488,14 +519,15 @@ async function appBundleInner(env: AppEnv, r: Reviewer, b: AppBundle, o: AppOpti
     } catch {
       moved = false;
     }
-    await env.remove(noticePath).catch(() => {});
     const text = moved
       ? `the staged copy ${c.ver} no longer passes (${why}), it is now at ${to}, do not swap it in`
       : `the staged copy ${c.ver} no longer passes (${why}), it could not be moved aside and is still at ${c.path}, do not swap it in`;
     if (moved) failedCopies.push({ path: to, ver: c.ver, kind: "failed" });
     notes.set(moved ? to : c.path, `${b.name} staged: ${text}`);
     say(text);
-    await tell(`⚠️ <b>${o.host} app bundle staged copy failed — ${b.name}</b>\n${text}.\nLog: ${o.logFile ?? "-"}`);
+    // the notice is only owed once: when the send fails the listing of the next run that finds this copy sends it
+    if (await tell(`⚠️ <b>${o.host} app bundle staged copy failed — ${b.name}</b>\n${text}.\nLog: ${o.logFile ?? "-"}`)) await markFailedTold(c.ver);
+    else say("the notice of the failed copy was not sent; the next run that finds this copy sends it");
     return moved;
   };
 
@@ -528,6 +560,11 @@ async function appBundleInner(env: AppEnv, r: Reviewer, b: AppBundle, o: AppOpti
       } else if (c.kind === "failed") {
         failedCopies.push(c);
         notes.set(c.path, `${b.name} staged: the copy ${c.ver} failed its check and lies at ${c.path}, do not swap it in`);
+        // the notice of a failed copy that a down notify command or a cut-off owed: the listing finding the copy not yet told is where the next run sends it
+        if (!o.dryRun && (await env.read(failedToldPath(c.ver)).catch(() => undefined)) === undefined) {
+          if (await tell(`⚠️ <b>${o.host} app bundle staged copy failed — ${b.name}</b>\nthe copy ${c.ver} failed its check and lies at ${c.path}, do not swap it in.\nLog: ${o.logFile ?? "-"}`)) await markFailedTold(c.ver);
+          else say(`the notice of the failed copy ${c.ver} was not sent; the next run sends it`);
+        }
       } else {
         copies.push(c);
         if (newer(c.ver, newVer)) {
@@ -612,8 +649,10 @@ async function appBundleInner(env: AppEnv, r: Reviewer, b: AppBundle, o: AppOpti
         say(`the staged copy ${ours.path} was not checked: ${c.why}; it stays, no staged row this run`);
         return unchecked();
       }
-      if (o.dryRun) say(`dry-run: the staged copy ${ours.path} no longer passes (${c.why}); would move it aside as .failed-oupdate-${ours.ver} and stage again`);
-      else if (!(await failCopy(ours, c.why))) return unchecked();
+      if (o.dryRun) {
+        say(`dry-run: the staged copy ${ours.path} no longer passes (${c.why}); would move it aside as .failed-oupdate-${ours.ver} and stage again`);
+        notes.set(ours.path, `${b.name} staged: the staged copy ${ours.ver} no longer passes (${c.why}), do not swap it in`);
+      } else if (!(await failCopy(ours, c.why))) return unchecked();
     }
   }
 
@@ -755,6 +794,8 @@ Artifact: the project's own signed, notarized app bundle from its GitHub release
   try {
     await rm(rdir);
     await rm(staged);
+    // stageOnly: a leftover that would not clear is never copied over — ditto would merge the new bundle into the old folder and every later run would blame the release for a leftover on disk.
+    if (b.stageOnly && (await env.lstat(staged)) !== "none") return await failed(`${staged} could not be cleared`);
     await env.mkdir(mnt);
     try {
       await env.download(asset.browser_download_url, dmg);

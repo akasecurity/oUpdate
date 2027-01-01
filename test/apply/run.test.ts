@@ -14,7 +14,7 @@ import type { ApplyConfig } from "../../src/apply/config.ts";
 import { KILL_GRACE_MS, STOPPING_NOT_STARTED, isStopping, killLive, realExec, resetStopping, runStopTasks, type Exec } from "../../src/apply/exec.ts";
 import { makeNotify, type GkOps } from "../../src/apply/run.ts";
 import { helperStartTime, newBrewState } from "../../src/apply/run-ctx.ts";
-import { assembleBrew } from "../../src/apply/run-brew.ts";
+import { appBundlesSection, assembleBrew } from "../../src/apply/run-brew.ts";
 import { pendingPath } from "../../src/apply/release-checks.ts";
 import type { Reviewer } from "../../src/review.ts";
 import { parsePrevSummary } from "../../src/host/prev-log.ts";
@@ -2476,6 +2476,57 @@ describe("app bundles: a staged copy", () => {
     expect(assembleBrew(rt)).toBe(`nothing to update; ${note}`);
     expect(b.appUpgraded).toEqual([]);
     expect(b.failed).toEqual([]);
+  });
+  test("a staged copy and a stopped check go through the section itself: the staged row is not an upgrade, and the run's stop flag reaches the lane", async () => {
+    // Fails on: the result switch and the isStopping wiring in appBundlesSection (run-brew.ts): counting staged as upgraded there, or dropping the isStopping option, turns one half red.
+    const ENTRY = { name: "exampleapp", app: "/Applications/Example.app", repo: "owner/exampleapp", asset: "x", stageOnly: true };
+    const rel = { tag_name: "v0.7.1", name: "v0.7.1", prerelease: false, draft: false, assets: [{ name: "example.dmg", browser_download_url: "https://github.com/owner/exampleapp/releases/download/v0.7.1/example.dmg", digest: `sha256:${"0".repeat(64)}` }] };
+    const STAGED = "/Applications/Example.app.staged-oupdate-0.7.1";
+    // installed 0.7.0, a passing 0.7.1 copy lies at the staged name: the lane answers without any download
+    const x: HostExec = async (argv) => {
+      const [cmd, ...a] = argv;
+      const path = a.at(-1) ?? "";
+      const vers = path.includes(".staged-oupdate-") ? "0.7.1" : "0.7.0";
+      if (cmd === "/usr/bin/plutil") return { rc: 0, out: `${a[1] === "CFBundleShortVersionString" ? vers : a[1] === "CFBundleIdentifier" ? "app.exampleapp" : ""}\n`, err: "" };
+      if (cmd === "codesign") return { rc: 0, out: "", err: "TeamIdentifier=TEAMAAAAA1\n" };
+      if (cmd === "/usr/bin/plutil" || cmd === "/usr/bin/codesign") return { rc: 0, out: "", err: "" };
+      if (cmd === "/usr/sbin/spctl") return { rc: 0, out: `${path}: accepted\nsource=Notarized Developer ID\norigin=Example (TEAMAAAAA1)\n`, err: "" };
+      if (cmd === "/usr/bin/find" && a.includes("-type")) return { rc: 0, out: STAGED, err: "" };
+      return { rc: 0, out: "", err: "" };
+    };
+    const ctx = (stopping: boolean) => {
+      const log: string[] = [];
+      const notices: string[] = [];
+      const written = new Map<string, string>();
+      const b = newBrewState(true);
+      const net: AppNet = {
+        releases: async () => [rel],
+        download: async () => {}, sha256: async () => "", exists: async () => false, mkdir: async () => {}, remove: async () => {},
+        lstat: async (p) => (p === STAGED ? "dir" : "none"), realpath: async (p) => p, read: async () => undefined, write: async (p, t) => void written.set(p, t), readStore: async () => undefined,
+      };
+      const rt = { opts: { isStopping: () => stopping, appNet: net }, dryRun: false, host: "fixture", r: {} as never, log, b, x, notify: async (t: string) => void notices.push(t), tbEnv: { git: async () => ({ rc: 0, out: "" }) }, cfg: { appBundles: [ENTRY], stateDir: "/s", notify: [], caps: {}, reviewBudgetMs: 1 }, fs: { spawnDetached: async () => 0 } } as never;
+      return { log, notices, written, b, rt };
+    };
+    // everything passes: the section records a staged row, not an upgrade, and the notice is told and recorded
+    const one = ctx(false);
+    await appBundlesSection(one.rt);
+    expect(one.b.appUpgraded).toEqual([]);
+    expect(one.b.failed).toEqual([]);
+    expect(one.b.flagged).toBe(false);
+    expect(one.b.appNotes).toHaveLength(1);
+    expect(one.b.appNotes[0]).toContain("staged: 0.7.1 is ready");
+    expect(one.notices).toHaveLength(1);
+    expect([...one.written.keys()].some((p) => p.endsWith("noticed"))).toBe(true);
+    // oupdate is stopping: the section's flag must reach check() — without the wiring this copy would be staged from an unchecked bundle
+    const two = ctx(true);
+    await appBundlesSection(two.rt);
+    expect(two.b.appUpgraded).toEqual([]);
+    expect(two.b.failed).toEqual([]);
+    expect(two.b.flagged).toBe(false);
+    expect(two.b.appNotes).toEqual([]);
+    expect(two.notices).toEqual([]);
+    expect(two.log.join("\n")).toContain("was not checked");
+    expect(two.log.join("\n")).toContain("oupdate is stopping");
   });
 });
 

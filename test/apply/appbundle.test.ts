@@ -4,7 +4,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { appBundleUpgrade, fetchFollowing, latestStable, newer, onReleasePath, realAppNet, TooBigError, type AppBundle, type AppEnv, type GhRelease } from "../../src/apply/appbundle.ts";
+import { appBundleUpgrade, fetchFollowing, latestStable, newer, onReleasePath, realAppNet, TooBigError, type AppBundle, type AppEnv, type AppRelease, type GhRelease } from "../../src/apply/appbundle.ts";
+import { recordPath } from "../../src/apply/appbundle-release.ts";
 import { parseApplyConfig } from "../../src/apply/config.ts";
 import { killLive, realExec, resetStopping, type Exec } from "../../src/apply/exec.ts";
 import { scripted } from "./helpers.ts";
@@ -103,8 +104,16 @@ interface World {
   removeThrows?: string[];
   /** The download fails. */
   downloadFails?: boolean;
-  /** The check (codesign) of the copy on disk, or the listing, runs past its timeout (soft: timedOut, rc 124). */
+  /** The check (codesign) of the copy on disk, or the listing, runs past its timeout (soft: timedOut, rc 124; not soft: the rig throws, as the real exec does). */
   timesOut?: "check" | "listing";
+  /** The copy on disk disappears while its check is running (a person swaps it in under the app's name mid-check). */
+  copyGoneDuringCheck?: boolean;
+  /** Failed-copy notices already told, as the versions of their records. */
+  failedTold?: string[];
+  /** apply.appBundles[].release: the entry runs its releases. */
+  release?: AppRelease;
+  /** The release record an earlier run left, written to the record path before the run. */
+  record?: Record<string, unknown>;
   /** The live app cannot be resolved (realpath says undefined). */
   unresolvable?: boolean;
   /** The new bundle's version (default: the release's). */
@@ -127,6 +136,8 @@ function rig(state: string, w: World = {}) {
   const appeared = new Set<string>();
   const noticePath = join(state, "appbundle", "exampleapp", "noticed");
   if (w.noticed !== undefined) store.set(noticePath, w.noticed);
+  for (const v of w.failedTold ?? []) store.set(join(state, "appbundle", "exampleapp", `failed-noticed-${v}`), "told\n");
+  if (w.record) store.set(recordPath(state, "exampleapp"), JSON.stringify(w.record));
   const appDir = w.appDir ?? "/Applications";
   const copyPaths = (w.copies ?? []).map((n) => (n.startsWith("/") ? n : `${appDir}/${n}`));
   const real = (argv: string[]) => {
@@ -139,13 +150,20 @@ function rig(state: string, w: World = {}) {
   const isCopy = (p: string) => p.includes(".staged-oupdate-");
   /** What the fake reads at a path: the installed bundle, the new one, or a staged copy already on disk. */
   const at = (p: string) => (isCopy(p) ? { ...stg, ...w.copy } : isNew(p) ? stg : { ...inst, codesign: 0, notarized: true });
-  const exec: Exec = async (argv) => {
+  const exec: Exec = async (argv, opts) => {
     calls.push(argv);
     const [cmd, ...a] = argv;
     const out = (s: string, rc = 0) => ({ rc, out: s, err: "" });
     if (cmd === "/usr/bin/codesign" && w.viaStopState) return realExec(argv);
-    if (w.timesOut === "check" && cmd === "/usr/bin/codesign" && isCopy(a.at(-1)!)) return { rc: 124, out: "", err: "", timedOut: true };
-    if (w.timesOut === "listing" && cmd === "/usr/bin/find" && a.includes("-type")) return { rc: 124, out: "", err: "", timedOut: true };
+    // A soft exec comes back timed out; one not asked soft throws, exactly as the real exec's PhaseTimeout does — otherwise a lane that forgot { soft: true } would pass here and fail on a real host.
+    if (w.timesOut === "check" && cmd === "/usr/bin/codesign" && isCopy(a.at(-1)!)) {
+      if (!opts?.soft) throw new Error("rig: the exec was not asked soft (the real exec throws PhaseTimeout here)");
+      return { rc: 124, out: "", err: "", timedOut: true };
+    }
+    if (w.timesOut === "listing" && cmd === "/usr/bin/find" && a.includes("-type")) {
+      if (!opts?.soft) throw new Error("rig: the listing exec was not asked soft (the real exec throws PhaseTimeout here)");
+      return { rc: 124, out: "", err: "", timedOut: true };
+    }
     if (w.realFs && ((cmd === "/usr/bin/find" && a.includes("-type")) || cmd === "/bin/mv")) {
       if (cmd === "/bin/mv") events.push(`mv ${a.join(" ")}`);
       return real(argv);
@@ -154,7 +172,11 @@ function rig(state: string, w: World = {}) {
       const o = at(a.at(-1)!);
       return a[1] === "CFBundleShortVersionString" ? out(`${o.ver}\n`) : a[1] === "CFBundleIdentifier" ? out(`${o.id}\n`) : out("", 1);
     }
-    if (cmd === "codesign") return { rc: 0, out: "", err: `TeamIdentifier=${at(a.at(-1)!).team}\n` };
+    if (cmd === "codesign") {
+      // mid-check the person moves the staged copy in: the lane's next read of the path finds it gone
+      if (w.copyGoneDuringCheck && isCopy(a.at(-1)!)) vanished.add(a.at(-1)!);
+      return { rc: 0, out: "", err: `TeamIdentifier=${at(a.at(-1)!).team}\n` };
+    }
     if (cmd === "/usr/bin/codesign") return out("", at(a.at(-1)!).codesign);
     if (cmd === "/usr/sbin/spctl") {
       const o = at(a.at(-1)!);
@@ -210,7 +232,7 @@ function rig(state: string, w: World = {}) {
       return 4242;
     },
   };
-  const bundle: AppBundle = { name: "exampleapp", app: `${appDir}/Example.app`, repo: REPO, asset: "macos26-27\\.dmg$", restart: w.restart, ...(w.stageOnly ? { stageOnly: true } : {}) };
+  const bundle: AppBundle = { name: "exampleapp", app: `${appDir}/Example.app`, repo: REPO, asset: "macos26-27\\.dmg$", restart: w.restart, ...(w.stageOnly ? { stageOnly: true } : {}), ...(w.release ? { release: w.release } : {}) };
   const notices: string[] = [];
   const run = async (answers: string[] = [], dryRun = false) => {
     const { r, prompts } = scripted(answers, "APPROVE\nno attack indicators found");
@@ -465,12 +487,14 @@ describe("stageOnly: verified, kept beside the app, never swapped", () => {
   test("absent: exactly today's swap, no listing, nothing staged, no temp cleared, no notice record", async () => {
     // Fails on: the `b.stageOnly` guards in appBundleUpgrade (a default entry listed, staged, cleared a name or wrote a record).
     const { state } = project();
-    const t = rig(state, {});
+    const t = rig(state, { kinds: { [`${APP}.removing-oupdate`]: "dir" } });
     const res = await t.run();
     expect(res.status).toBe("upgraded");
     expect(swapped(t.calls)).toBe(true);
     expect(t.calls.some((c) => c[0] === "/usr/bin/find" && c.includes("-type"))).toBe(false);
-    expect(t.events.some((e) => e.includes("staged-oupdate") || e.includes("old-oupdate"))).toBe(false);
+    expect(t.events.some((e) => e.includes("staged-oupdate") || e.includes("removing-oupdate"))).toBe(false); // the swap itself moves the .new-oupdate temp, so that name may appear
+    // a real leftover of the stage-only lane is there and a default entry never clears it (clearTemp must stay behind the stageOnly guard)
+    expect(t.removed.includes(`${APP}.removing-oupdate`)).toBe(false);
     expect(t.store.size).toBe(0);
   });
   test("staged: the live app is not touched, the copy sits beside it, one notice says what a person does and is recorded", async () => {
@@ -660,10 +684,12 @@ describe("stageOnly: verified, kept beside the app, never swapped", () => {
     const rn = await next.run();
     expect(rn.status).toBe("failed");
     expect(rn.note).toContain(`the copy 0.7.1 failed its check and lies at ${FAILED}, do not swap it in`);
-    // A dry run names it too and moves nothing.
+    // A dry run names it in the summary too and moves nothing (fix2-736: the note is on every result, a dry run included).
     const dry = rig(state, { ...base });
     const rd = await dry.run([], true);
+    expect(rd.status).toBe("dry-run");
     expect(rd.log.join("\n")).toContain("would move it aside as .failed-oupdate-0.7.1");
+    expect(rd.note).toContain("the staged copy 0.7.1 no longer passes (signer Team ID changed TEAMAAAAA1 → unsigned), do not swap it in");
     expect(dry.events).toEqual([]);
     // The failed copy is removed once the installed version is that one or newer.
     const gone = rig(state, { stageOnly: true, installed: INST1, copies: ["Example.app.failed-oupdate-0.7.1"] });
@@ -680,6 +706,86 @@ describe("stageOnly: verified, kept beside the app, never swapped", () => {
     expect(t.notices).toHaveLength(1);
     expect(t.notices[0]).toContain(`still at ${S071}`);
     expect(t.downloads).toEqual([]);
+  });
+  test("the notice record is cleared before the bad copy is moved aside, and a clearing that fails is said (OUP-742 L2)", async () => {
+    // Fails on: the order in failCopy (a run cut off between the rename and the clearing left the record, and the next fresh 0.7.1 was read as "already told" and went untold).
+    const { state } = project();
+    const FAILED = `${APP}.failed-oupdate-0.7.1`;
+    const t = rig(state, { stageOnly: true, copies: [N("0.7.1")], copy: { team: "EVIL" }, noticed: "0.7.1\n", downloadFails: true });
+    await t.run();
+    const iClear = t.events.indexOf(`remove ${t.noticePath}`);
+    const iMove = t.events.indexOf(`mv ${S071} ${FAILED}`);
+    expect(iMove).toBeGreaterThanOrEqual(0);
+    expect(iClear).toBeGreaterThanOrEqual(0);
+    expect(iClear).toBeLessThan(iMove);
+    // a clearing that throws is one line, not silence
+    const s = rig(state, { stageOnly: true, copies: [N("0.7.1")], copy: { team: "EVIL" }, noticed: "0.7.1\n", downloadFails: true, removeThrows: [t.noticePath] });
+    const res = await s.run();
+    expect(res.log.join("\n")).toContain("the notice record could not be cleared");
+  });
+  test("a failed-copy notice that could not be sent goes the next run that finds the copy, once (OUP-742 L2)", async () => {
+    // Fails on: the ignored result of tell in failCopy and the missing retry in the listing (the copy lay at the failed name and the only notice the person had said "ready").
+    const { state } = project();
+    const first = rig(state, { stageOnly: true, copies: [N("0.7.1")], copy: { team: "EVIL" }, notifyFails: true, downloadFails: true });
+    const r1 = await first.run();
+    expect(r1.status).toBe("failed");
+    expect(r1.log.join("\n")).toContain("the notice of the failed copy was not sent");
+    const toldPath = join(state, "appbundle", "exampleapp", "failed-noticed-0.7.1");
+    expect(first.store.has(toldPath)).toBe(false); // not sent, so not recorded
+    // the next run finds the copy in the listing and sends what it owes (the run itself ends failed on its own download: that notice is the lane's own, so count only the failed-copy one)
+    const second = rig(state, { stageOnly: true, copies: ["Example.app.failed-oupdate-0.7.1"], downloadFails: true });
+    await second.run();
+    const owed = second.notices.filter((n) => n.includes("staged copy failed"));
+    expect(owed).toHaveLength(1);
+    expect(owed[0]).toContain("do not swap it in");
+    expect(second.store.get(toldPath)).toBe("told\n"); // the run that sends the debt records it
+    // told once: the run after stays quiet
+    const third = rig(state, { stageOnly: true, copies: ["Example.app.failed-oupdate-0.7.1"], downloadFails: true, failedTold: ["0.7.1"] });
+    await third.run();
+    expect(third.notices.filter((n) => n.includes("staged copy failed"))).toEqual([]);
+  });
+  test("the told record of a failed copy goes with the copy when it is removed (OUP-742)", async () => {
+    // Fails on: the failed-noticed record never cleared: a later failed copy of that version would sit untold forever because the record still said it was told.
+    const { state } = project();
+    const t = rig(state, { stageOnly: true, copies: ["Example.app.failed-oupdate-0.7.1"], failedTold: ["0.7.1"] });
+    const res = await t.run();
+    expect(res.status).toBe("staged"); // the failed copy is replaced by the fresh verified one and goes
+    expect(t.store.has(join(state, "appbundle", "exampleapp", "failed-noticed-0.7.1"))).toBe(false);
+  });
+  test("the open record of a bad copy ends with the told record written by the lane (OUP-742)", async () => {
+    // Fails on: the lane not handing releaseDeps a markFailed: the sequence moved its bad copy aside and told it, no lane record was written, and the next run's copy listing would send a second "failed its check" notice for a reason that is not what happened.
+    const { state } = project();
+    const APP = "/Applications/Example.app";
+    const t = rig(state, {
+      installed: { ver: "1.0.0", id: "app.exampleapp", team: "TEAMAAAAA1" },
+      release: { restart: ["/bin/true"], command: ["/bin/true"], timeoutSec: 5 },
+      record: { v: 1, entry: "exampleapp", app: APP, from: "1.0.0", to: "1.1.0", backup: `${APP}.bak-oupdate-1.0.0`, staged: `${APP}.staged-oupdate-1.1.0`, failed: `${APP}.failed-oupdate-1.1.0`, step: "back", verdict: "bad", why: "the command exited 1", attempts: 1, afterOwed: false },
+      kinds: { [APP]: "dir", [`${APP}.failed-oupdate-1.1.0`]: "dir" },
+      rels: [{ tag_name: "v1.0.0", prerelease: false, draft: false, assets: [] }],
+    });
+    await t.run();
+    expect(t.store.get(join(state, "appbundle", "exampleapp", "failed-noticed-1.1.0"))).toBe("told\n");
+  });
+  test("a hand swap during the check: the copy that is gone is said gone, not 'still at the ready path', and no notice goes (OUP-742 L3)", async () => {
+    // Fails on: failCopy's "still at <path>" text (the path was empty: the person had just moved that very copy in under the app's name).
+    const { state } = project();
+    const t = rig(state, { stageOnly: true, copies: [N("0.7.1")], copy: { team: "EVIL" }, copyGoneDuringCheck: true, downloadFails: true });
+    const res = await t.run();
+    expect(res.status).toBe("unchecked");
+    expect(res.log.join("\n")).toContain("is gone (swapped in by hand?)");
+    expect(res.log.join("\n")).not.toContain("still at");
+    expect(res.note).not.toContain("do not swap it in");
+    expect(t.notices).toEqual([]);
+  });
+  test("a temp copy of an earlier version that could not be cleared is never copied over (OUP-742 L6)", async () => {
+    // Fails on: the unchecked rm before ditto (the new bundle was merged into the old leftover and every later run blamed the release for a leftover on disk).
+    const { state } = project();
+    const NEW = `${APP}.new-oupdate`;
+    const t = rig(state, { stageOnly: true, kinds: { [NEW]: "dir" }, removeThrows: [NEW] });
+    const res = await t.run();
+    expect(res.status).toBe("failed");
+    expect(res.note).toContain(`${NEW} could not be cleared`);
+    expect(t.calls.some((c) => c[0] === "/usr/bin/ditto")).toBe(false);
   });
   test.each([
     ["a check that ended 143 (killed)", { copy: { codesign: 143 } }],
@@ -930,6 +1036,13 @@ describe("stageOnly: verified, kept beside the app, never swapped", () => {
     expect(res.status).toBe("staged");
     expect(wentAway(t.events)).toEqual([]);
     expect(res.log.join("\n")).toContain("the notice of 0.7.2 was not sent");
+    // and it really goes the next run, once the notice went out (the "goes the next run" half of the name)
+    const again = rig(state, { stageOnly: true, ...R2, copies: [N("0.7.1"), N("0.7.2")] });
+    const r2 = await again.run();
+    expect(r2.status).toBe("staged");
+    expect(again.notices).toHaveLength(1);
+    expect(again.store.get(again.noticePath)).toBe("0.7.2\n");
+    expect(wentAway(again.events)).toEqual([S("0.7.1")]);
   });
   test("every result carries the withdrawn-release note, a held one included; a dry run too", async () => {
     // Fails on: fin() in held (the warning about a staged copy newer than the newest release was only in the log).

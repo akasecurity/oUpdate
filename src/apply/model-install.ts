@@ -194,12 +194,6 @@ function toKeep(root: string, files: Listed[]): Map<string, number> {
 }
 
 /**
- * prune with the one order the space count depends on: a stale clone goes before its record (OUP-892). The record is the only thing that keeps a clone from counting as
- * bytes already downloaded, and the walk reads .cache wherever readdir puts it — a run killed within the few unlinks between a record and its clone, or a walk that
- * throws when the clone will not unlink, would otherwise leave the clone standing with no record and the next run fetching the whole file over it on a nearly full disk.
- * So the stale records stay in keep through the walk and go last; a record that cannot go then stays harmlessly beside a clone that is gone.
- */
-/**
  * The prune walk's fs boundary: listing a folder and unlinking one file. The seam a test reads the removal order through, so the rule does not lean on the order one volume
  * happens to list names in (ext4, tmpfs and APFS differ) (OUP-892 review). The real fs by default.
  */
@@ -209,6 +203,12 @@ interface Walk {
 }
 const realWalk: Walk = { readdir: readdirSync, unlink: unlinkSync };
 
+/**
+ * prune with the one order the space count depends on: a stale clone goes before its record (OUP-892). The record is the only thing that keeps a clone from counting as
+ * bytes already downloaded, and the walk reads .cache wherever readdir puts it — a run killed within the few unlinks between a record and its clone, or a walk that
+ * throws when the clone will not unlink, would otherwise leave the clone standing with no record and the next run fetching the whole file over it on a nearly full disk.
+ * So the stale records stay in keep through the walk and go last; a record that cannot go then stays harmlessly beside a clone that is gone.
+ */
 export function pruneStaged(root: string, files: Listed[], vol: Walk = realWalk): void {
   const staleRecs = files.filter((f) => stale(root, f)).map((f) => `${RECORDS}/${f.path}.metadata`.normalize("NFC"));
   const keep = toKeep(root, files);
@@ -218,7 +218,7 @@ export function pruneStaged(root: string, files: Listed[], vol: Walk = realWalk)
     try {
       vol.unlink(join(root, r));
     } catch {
-      /* the walk that could not remove the clone ends here; a record beside a clone that is gone asks the next run again */
+      /* only this record could not be taken: it stays beside the clone that is gone and the next run asks about it again (a clone that will not unlink throws from the walk itself, before this loop) */
     }
   }
 }

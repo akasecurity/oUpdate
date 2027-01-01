@@ -423,8 +423,9 @@ function service(v: unknown, i: number): DeferredService {
   for (const k of Object.keys(v)) if (!(SERVICE_KEYS as readonly string[]).includes(k)) throw new Error(`${where}: unknown key ${k}`);
   const name = str(v, "name", where);
   if (!name) throw new Error(`${where}.name is required`);
-  // The stuck-keg tail writes this name into its items and the host digest reads it back by a class without spaces, commas or brackets and 80 characters wide (stuck.ts): a name outside that class makes the reader refuse the whole tail and drop every stuck package's advice line (OUP-717). Refuse it here, at load. (ch.trim() === "" is a whitespace character, as the reader's class reads it.)
-  if (name.length > 80 || Array.from(name).some((ch) => ch.trim() === "" || ",()".includes(ch))) throw new Error(`${where}.name must be 1-80 characters with no spaces, commas or brackets (the summary's stuck-keg line is read back by this name)`);
+  // The stuck-keg tail writes this name into its items and the host digest reads it back by a class without spaces, commas or brackets and 80 characters wide (stuck.ts): a name outside that class makes the reader refuse the whole tail and drop every stuck package's advice line (OUP-717). A name ending in ";" is the same break from the other side: the tail line "<name>; ..." splits there and the service part is lost (OUP-925). Refuse both here, at load. (ch.trim() === "" is a whitespace character, as the reader's class reads it.)
+  if (name.length > 80 || name.endsWith(";") || Array.from(name).some((ch) => ch.trim() === "" || ",()".includes(ch)))
+    throw new Error(`${where}.name must be 1-80 characters with no spaces, commas or brackets, and it may not end in a semicolon (the summary's stuck-keg line is read back by this name)`);
   const out: Record<string, string | string[]> = { name };
   for (const k of SERVICE_KEYS.slice(1, -1)) {
     const p = path(v, k, where);

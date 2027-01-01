@@ -1186,6 +1186,8 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   const stillHolders = new Map<string, string[]>();
   for (const h of kegHolders(again, cellar)) {
     if (leftAlone.has(pair(h.pid, h.pkg)) || (!isRetired(h.keg) && !isKept(h.keg) && (await env.isDir(h.keg)))) continue;
+    // A service that forked a fresh worker between the scans was never asked at the first pass: ask it here too, so the note item's service form reads a decision, not a miss (OUP-925).
+    if (!deferredMemo.has(h.pid)) await deferredOf(h.pid, basename(await ps("comm", h.pid)));
     stillHolders.set(h.pkg, [...(stillHolders.get(h.pkg) ?? []), h.pid]);
     if (stale.includes(h.pkg)) add(still, h.pkg);
   }

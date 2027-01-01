@@ -89,8 +89,8 @@ const STUCK_ADVICE: Record<StaleAdvice, string> = {
   unload: "unload that job by hand, it is never restarted here",
   check: CHECK_ADVICE,
   restart: "restart it by hand",
-  // Reachable only for a summary this run did not write (an older binary's note, a hand-edited one): since the OUP-718 review the writer gates the note item's service part on the run's own checks, and a tail item then carries the same part, so a read-as-held item is worded by the tail rule above. Never guess the waiter is running.
-  held: "the deferred service that has it restarts it at an idle moment: read the run log",
+  // Reachable only for a summary this run did not write (an older binary's note, a hand-edited one): since the OUP-718 review the writer gates the note item's service part on the run's own checks, and a tail item then carries the same part, so a read-as-held item is worded by the tail rule above. Never guess the waiter is running: the held states include a waiter that did not start (OUP-925).
+  held: "a deferred service has it: read the run log",
 };
 // Whole escape sequences (CSI "ESC [ ... letter", OSC "ESC ] ... BEL|ST"), then the remaining controls.
 const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?)/g;
