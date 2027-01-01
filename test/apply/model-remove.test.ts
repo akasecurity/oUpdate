@@ -1,6 +1,6 @@
 // OUP-914: removing one listed model copy (apply/model-remove.ts). Real throwaway folders and the real listing.
 import { afterAll, describe, expect, test } from "bun:test";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { lsofOpen, removeEntry, runLsof, type RemoveDeps, type RemoveRequest } from "../../src/apply/model-remove.ts";
@@ -174,6 +174,70 @@ describe("removeEntry", () => {
       openFiles: async () => (probes++, "not-seen"),
     });
     expect(probes).toBe(0);
+  });
+
+  test("a blob two copies share is never removed with one of them", async () => {
+    const b = box();
+    const dir = join(b.root, "models--org--hub");
+    const blob = file(join(dir, "blobs/h1"), "shared-weights");
+    const snap = join(dir, "snapshots", "a".repeat(40));
+    mkdirSync(snap, { recursive: true });
+    for (const name of ["m-f16.gguf", "m-fp16.gguf"]) symlinkSync("../../blobs/h1", join(snap, name));
+    file(join(snap, "m-Q8_0.gguf"), "eight");
+    const req = await b.ask(join(snap, "m-fp16.gguf"));
+    expect(await removeEntry(req, b.deps)).toEqual({ id: req.id, removed: false, why: "cannot-remove" });
+    expect(readFileSync(blob, "utf8")).toBe("shared-weights");
+    expect(readFileSync(join(snap, "m-f16.gguf"), "utf8")).toBe("shared-weights");
+  });
+
+  test("a delete that fails with nothing gone puts the copy back", async () => {
+    const b = box();
+    await refused(b, await b.ask(b.old), "failed", {
+      delete: async () => {
+        throw new Error("EACCES");
+      },
+    });
+  });
+  test("a delete that fails halfway says so and leaves the rest under a name that is never put back", async () => {
+    const b = box();
+    const got = await removeEntry(await b.ask(b.old), {
+      ...b.deps,
+      delete: async (path) => {
+        rmSync(join(path, "config.json"));
+        throw new Error("EPERM");
+      },
+    });
+    const kept = join(b.root, "org/.oupdate-deleting-t1-old");
+    expect(got).toEqual({ id: b.old, removed: false, why: "failed", partial: true, left: [kept] });
+    expect(existsSync(b.old)).toBe(false);
+    expect(readFileSync(join(kept, "w.safetensors"), "utf8")).toBe("weights");
+  });
+
+  test("with a root inside a root the lock is the inner one's", async () => {
+    const b = box();
+    const inner = join(b.root, "inner");
+    const model = join(inner, "org/m");
+    file(join(model, "config.json"));
+    file(join(model, ".cache/huggingface/download/config.json.metadata"), `${"a".repeat(40)}\n`);
+    const cfg = { ...b.cfg, dirs: [b.root, inner] };
+    const list = () => modelsStatus(cfg, { home: b.d });
+    const e = (await list()).entries.find((x) => x.id === model)!;
+    const roots: string[] = [];
+    await removeEntry({ id: model, bytes: e.bytes!, modified: e.modified! }, {
+      ...b.deps,
+      list,
+      lockRepo: async (root) => (roots.push(root), undefined),
+    });
+    expect(roots).toEqual([inner]);
+  });
+
+  test("a folder that is only named like Finder's file is not deleted unseen", async () => {
+    const b = box();
+    const req = await b.ask(b.old);
+    const hidden = file(join(b.old, ".DS_Store/weights.bin"), "more");
+    utimesSync(hidden, 0, 0);
+    await refused(b, req, "changed");
+    expect(existsSync(hidden)).toBe(true);
   });
 
   test("a link inside the copy goes, what it points at outside the root stays", async () => {

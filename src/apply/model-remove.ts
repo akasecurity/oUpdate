@@ -7,7 +7,7 @@
 
 import { execFile } from "node:child_process";
 import { existsSync, type BigIntStats } from "node:fs";
-import { lstat, readdir, rename, rm } from "node:fs/promises";
+import { link, lstat, readdir, rename, rm, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { isoZone } from "./last-run.ts";
 import type { ModelEntry, ModelsStatus } from "./status-models.ts";
@@ -18,8 +18,11 @@ export interface RemoveRequest {
   modified: string;
 }
 export type RemoveRefusal = "not-listed" | "changed" | "claimed" | "not-known" | "cannot-remove" | "cannot-tell" | "open" | "busy" | "failed";
-/** `left`: paths that could not be put back or deleted, under the name they have now. */
-export type RemoveResult = { id: string; removed: true; bytes: number } | { id: string; removed: false; why: RemoveRefusal; left?: string[] };
+/**
+ * `left`: paths that could not be put back or deleted, under the name they have now. `partial`: something of the copy is
+ * already deleted, so what is left is never to be put back as the model (it keeps the "deleting" name).
+ */
+export type RemoveResult = { id: string; removed: true; bytes: number } | { id: string; removed: false; why: RemoveRefusal; partial?: true; left?: string[] };
 export type OpenState = "open" | "not-seen" | "unknown";
 
 export interface RemoveDeps {
@@ -32,11 +35,16 @@ export interface RemoveDeps {
   openFiles(paths: string[]): Promise<OpenState>;
   /** A part of the working name, new for each removal. */
   token(): string;
+  /** Deletes a file or a link, or a folder with all in it. */
+  delete?(path: string, folder: boolean): Promise<void>;
 }
 
 /** Names oUpdate works under (staging, and an entry being removed): never removed from a listing. */
 const OURS = ".oupdate-";
+/** Renamed and still whole: may be renamed back. */
 const STAGED = `${OURS}removing-`;
+/** Being deleted: may be part gone, and is never renamed back after a crash. */
+const DOOMED = `${OURS}deleting-`;
 const JUNK = ".DS_Store";
 
 class Refused extends Error {
@@ -72,7 +80,12 @@ async function look(targets: string[]): Promise<Seen> {
       seen.sizes.set(`${st.dev}:${st.ino}`, Number(st.size));
       seen.newest = Math.max(seen.newest, Number(st.mtimeMs));
     }
-    if (kind === "d") for (const n of (await readdir(path)).sort()) if (n !== JUNK) await walk(join(path, n), `${place}/${n}`);
+    if (kind !== "d") return;
+    for (const n of (await readdir(path)).sort()) {
+      // Finder's own file comes and goes; a folder or link of that name counts like any other.
+      if (n === JUNK && (await lstat(join(path, n))).isFile()) continue;
+      await walk(join(path, n), `${place}/${n}`);
+    }
   };
   for (const [i, t] of targets.entries()) await walk(t, String(i));
   seen.print = lines.join("\n");
@@ -87,6 +100,9 @@ function chosen(status: ModelsStatus, req: RemoveRequest): ModelEntry {
   if (e.claims.length) refuse("claimed");
   if (e.unclaimed !== true) refuse("not-known");
   if (e.bytes !== req.bytes || e.modified !== req.modified) refuse("changed");
+  // Two names of one blob (a hub cache): deleting this entry's files would empty the other one.
+  const mine = new Set(e.files ?? []);
+  if (status.entries.some((other) => other !== e && other.files?.some((f) => mine.has(f)))) refuse("cannot-remove");
   if (!status.claimSources.some((s) => s.state === "read" && (s.kind === "served" || s.kind === "router"))) refuse("cannot-tell");
   return e;
 }
@@ -97,18 +113,32 @@ const notOpen = async (deps: RemoveDeps, paths: string[]) => {
   if (state !== "not-seen") refuse("cannot-tell");
 };
 
+/** Back to the old name unless something is there. A file is linked back, which cannot replace one that just appeared. */
+async function restore(from: string, to: string): Promise<boolean> {
+  if ((await lstat(to)).isFile()) {
+    const linked = await link(to, from).then(() => true, (e: NodeJS.ErrnoException) => (e.code === "EEXIST" ? false : undefined));
+    if (linked !== undefined) {
+      if (linked) await unlink(to);
+      return linked;
+    }
+  }
+  if (await there(from)) return false;
+  await rename(to, from);
+  return true;
+}
+
 /** Renames each back, never over something that appeared at the old path; returns what stays under its working name. */
 async function putBack(moved: { from: string; to: string }[]): Promise<string[]> {
   const left: string[] = [];
   for (const m of [...moved].reverse()) {
-    if (await there(m.from)) left.push(m.to);
-    else await rename(m.to, m.from).catch(() => left.push(m.to));
+    if (!(await restore(m.from, m.to).catch(() => false))) left.push(m.to);
   }
   return left;
 }
 
 async function removeOne(req: RemoveRequest, deps: RemoveDeps): Promise<RemoveResult> {
   const moved: { from: string; to: string }[] = [];
+  const remove = deps.delete ?? ((path: string, folder: boolean) => rm(path, { recursive: folder }));
   let release: (() => Promise<void>) | undefined;
   try {
     if (await deps.runActive()) refuse("busy");
@@ -117,7 +147,8 @@ async function removeOne(req: RemoveRequest, deps: RemoveDeps): Promise<RemoveRe
     const entry = chosen(status, req);
     const targets = entry.files ?? [entry.id];
     if (entry.source) {
-      const root = status.roots.find((r) => entry.id.startsWith(`${r.path}/`))?.path ?? refuse("not-known");
+      // The innermost root: installs lock the folder the model is in.
+      const root = status.roots.map((r) => r.path).filter((r) => entry.id.startsWith(`${r}/`)).sort((a, b) => b.length - a.length)[0] ?? refuse("not-known");
       release = (await deps.lockRepo(root, entry.source.repo)) ?? refuse("busy");
     }
     const before = await look(targets);
@@ -127,9 +158,10 @@ async function removeOne(req: RemoveRequest, deps: RemoveDeps): Promise<RemoveRe
     await notOpen(deps, before.paths);
 
     const token = deps.token();
+    const named = (prefix: string, from: string, i: number) => join(dirname(from), `${prefix}${token}-${i ? `${i}-` : ""}${basename(from)}`);
     for (const [i, from] of targets.entries()) {
-      const to = join(dirname(from), `${STAGED}${token}-${i ? `${i}-` : ""}${basename(from)}`);
-      if (await there(to)) refuse("failed");
+      const to = named(STAGED, from, i);
+      if ((await there(to)) || (await there(named(DOOMED, from, i)))) refuse("failed");
       await rename(from, to);
       moved.push({ from, to });
     }
@@ -140,9 +172,23 @@ async function removeOne(req: RemoveRequest, deps: RemoveDeps): Promise<RemoveRe
     // Last, so that the least time lies between it and the delete.
     if ((await look(staged)).print !== before.print) refuse("changed");
 
-    const left: string[] = [];
-    for (const path of staged) await lstat(path).then((st) => rm(path, { recursive: st.isDirectory() })).catch(() => left.push(path));
-    return left.length ? { id: req.id, removed: false, why: "failed", left } : { id: req.id, removed: true, bytes: req.bytes };
+    for (const [i, m] of moved.entries()) {
+      const to = named(DOOMED, m.from, i);
+      await rename(m.to, to);
+      m.to = to;
+    }
+    const doomed = moved.map((m) => m.to);
+    try {
+      for (const path of doomed) await remove(path, (await lstat(path)).isDirectory());
+    } catch {
+      // Nothing gone: the copy goes back whole. Anything gone: it must not come back as the model.
+      const whole = await look(doomed).then((s) => s.print === before.print, () => false);
+      if (whole) refuse("failed");
+      const left: string[] = [];
+      for (const path of doomed) if (await there(path)) left.push(path);
+      return { id: req.id, removed: false, why: "failed", partial: true, left };
+    }
+    return { id: req.id, removed: true, bytes: req.bytes };
   } catch (e) {
     const left = await putBack(moved);
     return { id: req.id, removed: false, why: e instanceof Refused ? e.why : "failed", ...(left.length ? { left } : {}) };
