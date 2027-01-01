@@ -144,8 +144,8 @@ describe("containersLane, old image against the registry", () => {
   const STALE = `STALE image ${A} 37d old (created 2026-11-01, limit 21d)`;
 
   test("the tag still names the image on the host: not STALE, and the lane says why", async () => {
-    // Fails on: the `repoDigests.includes(remote)` comparison in containers.ts.
-    expect(await registry({ local: HERE, remote: HERE })).toBe("images within 21d or the newest in the registry (1 older)");
+    // Fails on: the `held.includes(there.out.trim())` comparison in containers.ts.
+    expect(await registry({ local: HERE, remote: HERE })).toBe("images within 21d or still what the tag names (1 older)");
   });
   test("the tag names another digest: STALE", async () => {
     expect(await registry({ local: HERE, remote: NEWER })).toBe(STALE);

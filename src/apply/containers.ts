@@ -1,6 +1,6 @@
 // The containers lane of the host summary: report-only, read-only. Each image a compose project names (`docker compose config --images`)
 // has a Created time (`docker image inspect`); one older than the limit is named STALE in the lane, so the digest shows it, unless the
-// registry's tag still names that same image (`docker buildx imagetools inspect`): there is nothing newer to take then. Nothing is
+// registry's tag still names that same image (`docker buildx imagetools inspect`): the tag has nothing newer to give then. Nothing is
 // pulled, started, stopped or pruned, and the lane never changes the run's exit code.
 
 import type { Exec } from "./exec.ts";
@@ -34,7 +34,7 @@ const skipped = (why: string) => `flag: images not checked, ${why}`;
 const DOCKER_TIMEOUT_MS = 30_000;
 
 /** True only when the registry answers that the tag names a digest the host holds. Anything that cannot be read is false, so the image stays STALE. */
-async function newestInRegistry(ref: string, x: Exec): Promise<boolean> {
+async function stillTagged(ref: string, x: Exec): Promise<boolean> {
   try {
     const here = await x(["docker", "image", "inspect", "--format", "{{range .RepoDigests}}{{.}} {{end}}", ref]);
     if (here.rc !== 0) return false;
@@ -67,7 +67,7 @@ export async function containersLane(c: ContainersConfig, exec: Exec, now: Date)
     const refs = all.filter((r) => !PINNED_REF.test(r));
     const stale: { ref: string; days: number; created: string }[] = [];
     let unknown = 0;
-    let newest = 0;
+    let tagged = 0;
     for (const ref of refs) {
       const r = IMAGE_REF.test(ref) ? await x(["docker", "image", "inspect", "--format", "{{.Created}}", ref]) : undefined;
       // Fractional seconds past milliseconds are cut: Date.parse reads only three digits of them.
@@ -78,14 +78,14 @@ export async function containersLane(c: ContainersConfig, exec: Exec, now: Date)
       }
       const days = Math.floor((now.getTime() - at) / DAY_MS);
       if (days <= c.staleImageDays) continue;
-      if (await newestInRegistry(ref, x)) newest++;
+      if (await stillTagged(ref, x)) tagged++;
       else stale.push({ ref, days, created: new Date(at).toISOString().slice(0, 10) });
     }
     const limit = `limit ${c.staleImageDays}d`;
     const unk = unknown ? `; age unknown for ${unknown} image${unknown === 1 ? "" : "s"}` : "";
     const pin = pinned.length ? `${pinnedText(pinned)}; ` : "";
     if (!refs.length) return pin.slice(0, -2) || `images within ${c.staleImageDays}d`;
-    const old = newest ? ` or the newest in the registry (${newest} older)` : "";
+    const old = tagged ? ` or still what the tag names (${tagged} older)` : "";
     if (!stale.length) return `${pin}images within ${c.staleImageDays}d${old}${unk}`;
     stale.sort((a, b) => b.days - a.days || a.ref.localeCompare(b.ref));
     const body = stale.length === 1
