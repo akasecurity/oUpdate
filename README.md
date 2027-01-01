@@ -492,20 +492,23 @@ Do not add a root whose names another account on the Mac must not see.
 
 The roots are each `apply.models.dirs` folder, its `<folder>-spare` sibling when there is one, and each `apply.models.extraRoots` folder (download caches, scratch folders). An entry is an `<org>/<model>` folder, a hub cache `models--org--name` folder, or any other folder or file at the top of a root. A folder with two or more GGUF quantizations is one entry per quantization (split parts together) plus one for the other files, which is claimed whenever any of them is. Those, and a folder that holds another root, carry `files`, the paths to remove; past 200 paths the list is cut and the entry has `removable: false`. The listing only reads, never goes through a link, and stops after 60 s (`state: "partial"`). One folder configured under two names is listed once. When the file would pass 256 KiB, model entries are cut first.
 
-`bytes` is what removing the entry frees; `sharedBytes` is held by a hard link from elsewhere too. APFS clones are not detected (`clonesDetected: false`), so cloned files count in full. Say what is in use with `claims` and `claimFiles`:
+`bytes` is what removing the entry frees; `sharedBytes` is held by a hard link from elsewhere too. APFS clones are not detected (`clonesDetected: false`), so cloned files count in full. Say what is in use with `claims`, `claimFiles` and `engines`:
 
 ```json
 "models": {
   "dirs": ["/srv/models"],
   "extraRoots": ["/srv/cache/hub"],
   "claims": [{ "path": "/srv/models/org/model", "kind": "served", "by": "model server", "why": "loaded at start", "until": "2027-03-01" }],
-  "claimFiles": ["/srv/claims/router.json"]
+  "claimFiles": ["/srv/claims/router.json"],
+  "engines": [{ "url": "http://127.0.0.1:8000" }]
 }
 ```
 
 - `kind` is `served`, `manifest`, `router` or `hand`; `until` is optional and shown as written (a claim past its date still counts). A claim file holds the same list as `claims`.
 - A claim on a folder covers what is under it, and what the links under it point at, followed wherever they lead. A claim on one file keeps what the links of its whole model point at. Where a claimed path cannot be followed or read, entries without a claim are `null`. Everything in a `-spare` folder is claimed ("kept on purpose").
-- `unclaimed` is `true` only when at least one claim source is configured, every one was read, and the listing is complete. Otherwise an entry without a claim has `null`: not known.
+- Each `engines` URL (this computer only) is asked for `/v1/models` and claims what it serves, loaded or not. An id names a folder, or GGUF files by name without the split suffix. An engine that does not answer, an id with no such folder, or an id that fits two places leaves everything without a claim `null`. A program oUpdate isn't told about isn't seen, and its copies need a claim.
+- `unclaimed` is `true` only when a `served` or `router` source was read (an engine's answer is one), every configured source was read, and the listing is complete. Otherwise an entry without a claim has `null`: not known. A list kept by hand alone gives `null`.
+- An empty folder nobody claims is not listed. What a removal left under its working name is in `leftovers`, with `removing` (whole) or `deleting` (may be part gone).
 
 #### Status page (`oupdate web`)
 

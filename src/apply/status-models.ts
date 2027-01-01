@@ -67,6 +67,24 @@ export interface ModelsStatus {
   entries: ModelEntry[];
   left: number;
   clonesDetected: false;
+  /** What a removal left under its working name: "removing" is whole, "deleting" may be part gone. */
+  leftovers?: { path: string; state: "removing" | "deleting" }[];
+}
+const LEFTOVER = /^\.oupdate-(removing|deleting)-/;
+/** The longest one engine is waited for. */
+const ENGINE_CAP_MS = 5_000;
+
+/** The ids each engine serves; undefined for one that does not answer with its list. */
+export async function servedIds(engines: { url: string }[], io: ModelsIo = realIo): Promise<{ url: string; ids: string[] | undefined }[]> {
+  return Promise.all(engines.map(async ({ url }) => {
+    try {
+      const data = (JSON.parse((await io.get!(`${url}/v1/models`))) as { data?: unknown }).data;
+      if (!Array.isArray(data) || !data.every((m) => typeof m?.id === "string" && m.id)) return { url, ids: undefined };
+      return { url, ids: data.map((m) => m.id as string) };
+    } catch {
+      return { url, ids: undefined };
+    }
+  }));
 }
 export const noModels = (): ModelsStatus => ({ state: "not-configured", readAt: null, roots: [], claimSources: [], entries: [], left: 0, clonesDetected: false });
 
@@ -85,8 +103,15 @@ export interface ModelsIo {
   readlink(path: string): Promise<string>;
   /** The first `bytes` of a regular file, never through a link at the path; undefined for anything else. */
   head(path: string, bytes: number): Promise<string | undefined>;
+  /** The body of a 200 answer to a GET of a local engine; throws otherwise. */
+  get?(url: string): Promise<string>;
 }
 export const realIo: ModelsIo = {
+  get: async (url) => {
+    const r = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(ENGINE_CAP_MS) });
+    if (r.status !== 200) throw new Error(`${url}: ${r.status}`);
+    return r.text();
+  },
   lstat: (p) => lstat(p, { bigint: true }),
   readdir: (p) => readdir(p),
   readlink: (p) => readlink(p),
@@ -541,6 +566,9 @@ export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsSta
       });
     }
 
+    const served = await servedIds(c.engines ?? [], io);
+    for (const s of served) out.claimSources.push({ kind: "served", state: s.ids ? "read" : "unreadable", path: s.url });
+
     const dirs = c.dirs.map(full);
     const extra = (c.extraRoots ?? []).map(full);
     const roots: (At & { id: string })[] = [];
@@ -581,6 +609,8 @@ export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsSta
         if (!gone(e)) partial = true;
         return;
       }
+      const left = LEFTOVER.exec(basename(at.path));
+      if (left) return void (out.leftovers ??= []).push({ path: at.path, state: left[1] as "removing" | "deleting" });
       // A link at this level is no entry: what it points at is listed where it lies, if under a root. A root inside another is listed as itself.
       if (st.isSymbolicLink() || rootIds.has(idOf(st))) return;
       if (top && st.isDirectory() && !(await isModel(io, at.real))) {
@@ -601,6 +631,11 @@ export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsSta
       }
       const f: Found = { at, folder: st.isDirectory(), files: [], links: [], ids: new Map(), unreadable: false, nested: false, source: null };
       await walk(io, at, st, f, rootIds, halted);
+      // Parts of a folder are renamed beside themselves, so a leftover can lie deeper.
+      for (const real of f.ids.keys()) {
+        const deep = real === at.real ? null : LEFTOVER.exec(basename(real));
+        if (deep) (out.leftovers ??= []).push({ path: at.path + real.slice(at.real.length), state: deep[1] as "removing" | "deleting" });
+      }
       // Nothing of its own: the root inside lists what there is.
       if (f.nested && !f.files.length && !f.links.length && !f.unreadable) return;
       f.source = await sourceOf(c, io, root.path, at, f.folder, env.home);
@@ -620,6 +655,24 @@ export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsSta
       } catch (e) {
         if (e instanceof Halt) throw e;
         partial = true;
+      }
+    }
+    // An id names a folder, or GGUF files by their name without the split suffix. Every match is claimed.
+    const byName = new Map<string, string[]>();
+    const named2 = (name: string, path: string) => byName.set(name, [...(byName.get(name) ?? []), path]);
+    for (const { f } of listed) {
+      const hub = HUB_DIR.exec(basename(f.at.path));
+      if (f.folder) for (const name of hub ? [basename(f.at.path), hub[2]!, `${hub[1]}--${hub[2]}`] : [basename(f.at.path)]) named2(name, f.at.path);
+      for (const x of [...f.files, ...f.links]) if (/\.gguf$/i.test(x.path)) named2(basename(x.path).replace(/\.gguf$/i, "").replace(/-\d{5}-of-\d{5}$/, ""), x.path);
+    }
+    for (const s of served) {
+      for (const id of s.ids ?? []) {
+        const paths = byName.get(id) ?? [];
+        // A match inside a matched folder is that folder's; the parts of one split GGUF are one place.
+        const places = new Set(paths.filter((p) => !paths.some((o) => o !== p && under(p, o))).map((p) => p.replace(/-\d{5}-of-\d{5}(?=\.gguf$)/i, "")));
+        // No place, or two: what it serves cannot be told, so nothing is "nobody claims".
+        if (places.size !== 1) out.claimSources.push({ kind: "served", state: "unreadable", path: `${s.url} ${plainLine(id)}` });
+        for (const path of paths) claim({ path, kind: "served", by: s.url, why: "listed by the engine" });
       }
     }
     const all = [...groups.values()];
@@ -650,13 +703,17 @@ export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsSta
   if (!done) partial = true;
 
   const claimGroups = [...groups.values()];
-  const unsure = partial || !sure || !out.claimSources.length || out.claimSources.some((s) => s.state === "unreadable");
+  const unsure = partial || !sure || !out.claimSources.length || out.claimSources.some((s) => s.state === "unreadable")
+    // A list kept by hand does not know what a server may load.
+    || !out.claimSources.some((s) => s.state === "read" && (s.kind === "served" || s.kind === "router"));
   for (const { f, parts, claims } of listed) {
     // What is left of a split folder goes with its quantizations: claimed whenever one of them is.
     parts.forEach((p, i) => {
       if (p.rest) for (const set of claims) for (const g of set) claims[i]!.add(g);
     });
     parts.forEach((p, i) => {
+      // An empty folder nobody claims is no copy to offer.
+      if (!f.unreadable && !p.files.length && !p.links.length && !claims[i]!.size) return;
       const size = f.unreadable ? { bytes: null, sharedBytes: null } : sizes(p.files);
       const newest = p.files.reduce((a, x) => Math.max(a, x.mtime), 0);
       const paths = p.listed ? [...p.links, ...p.files].map((x) => x.path).sort() : undefined;

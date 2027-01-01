@@ -34,6 +34,7 @@ function box() {
     list,
     claimFiles: async () => readFileSync(claims, "utf8"),
     runActive: async () => false,
+    served: async () => [],
     lockRepo: async (_root, repo) => {
       locked.push(repo);
       return async () => {};
@@ -80,11 +81,17 @@ describe("removeEntry", () => {
     await refused(b, { ...req, bytes: req.bytes + 1 }, "changed");
     await refused(b, { ...req, modified: "2000-01-01T00:00:00+00:00" }, "changed");
   });
-  test("an unreadable claim file: not known", async () => {
+  test("an unreadable claim file and no other source: cannot tell", async () => {
     const b = box();
     const req = await b.ask(b.old);
     writeFileSync(b.claims, "not json");
-    await refused(b, req, "not-known");
+    await refused(b, req, "cannot-tell");
+  });
+  test("a served source beside an unreadable claim file: not known", async () => {
+    const b = box();
+    const req = await b.ask(b.old);
+    const list = () => modelsStatus({ ...b.cfg, claims: [b.claim(b.used)], claimFiles: [join(b.d, "gone.json")] }, { home: b.d });
+    await refused(b, req, "not-known", { list });
   });
   test("no served or router source: cannot tell about other accounts", async () => {
     const b = box();
@@ -185,7 +192,7 @@ describe("removeEntry", () => {
     for (const name of ["m-f16.gguf", "m-fp16.gguf"]) symlinkSync("../../blobs/h1", join(snap, name));
     file(join(snap, "m-Q8_0.gguf"), "eight");
     const req = await b.ask(join(snap, "m-fp16.gguf"));
-    expect(await removeEntry(req, b.deps)).toEqual({ id: req.id, removed: false, why: "cannot-remove" });
+    expect(await removeEntry(req, b.deps)).toEqual({ id: req.id, removed: false, why: "shared" });
     expect(readFileSync(blob, "utf8")).toBe("shared-weights");
     expect(readFileSync(join(snap, "m-f16.gguf"), "utf8")).toBe("shared-weights");
   });
@@ -201,7 +208,7 @@ describe("removeEntry", () => {
     symlinkSync("../../blobs/h1", join(snap, "m-Q4_K_M.gguf"));
     symlinkSync("../../blobs/h2", join(snap, "m-Q8_0.gguf"));
     const req = await b.ask(join(snap, "m-Q4_K_M.gguf"));
-    expect(await removeEntry(req, b.deps)).toEqual({ id: req.id, removed: false, why: "cannot-remove" });
+    expect(await removeEntry(req, b.deps)).toEqual({ id: req.id, removed: false, why: "shared" });
     expect(readFileSync(blob, "utf8")).toBe("shared-weights");
   });
   test("a folder another copy links into is kept, through a link to a link too", async () => {
@@ -210,7 +217,7 @@ describe("removeEntry", () => {
     file(join(other, "config.json"));
     symlinkSync(join(b.old, "w.safetensors"), join(b.d, "hop"));
     symlinkSync(join(b.d, "hop"), join(other, "model.safetensors"));
-    await refused(b, await b.ask(b.old), "cannot-remove");
+    await refused(b, await b.ask(b.old), "shared");
     expect(readFileSync(join(other, "model.safetensors"), "utf8")).toBe("weights");
   });
   test("a link on the way to somewhere that stays is still not removed from under another copy", async () => {
@@ -220,7 +227,7 @@ describe("removeEntry", () => {
     const other = join(b.root, "org/local");
     file(join(other, "config.json"));
     symlinkSync(join(b.old, "via"), join(other, "model.safetensors"));
-    await refused(b, await b.ask(b.old), "cannot-remove");
+    await refused(b, await b.ask(b.old), "shared");
     expect(readFileSync(join(other, "model.safetensors"), "utf8")).toBe("far");
   });
   test("a file another copy reaches through a link to its folder is kept", async () => {
@@ -231,7 +238,7 @@ describe("removeEntry", () => {
     file(join(b.root, "org/local/config.json"));
     symlinkSync(snap, join(b.root, "org/local/gguf"));
     const req = await b.ask(q4);
-    expect(await removeEntry(req, b.deps)).toEqual({ id: q4, removed: false, why: "cannot-remove" });
+    expect(await removeEntry(req, b.deps)).toEqual({ id: q4, removed: false, why: "shared" });
     expect(readFileSync(join(b.root, "org/local/gguf/m-Q4_K_M.gguf"), "utf8")).toBe("four");
   });
   test("a link that passes through a linked folder inside the copy keeps it", async () => {
@@ -240,7 +247,7 @@ describe("removeEntry", () => {
     symlinkSync(join(b.d, "outside"), join(b.old, "sub"));
     file(join(b.root, "org/local/config.json"));
     symlinkSync(join(b.old, "sub/w"), join(b.root, "org/local/w.safetensors"));
-    await refused(b, await b.ask(b.old), "cannot-remove");
+    await refused(b, await b.ask(b.old), "shared");
     expect(readFileSync(join(b.root, "org/local/w.safetensors"), "utf8")).toBe("far");
   });
   test("a link that only loops borrows nothing and blocks nothing", async () => {
@@ -337,13 +344,38 @@ describe("removeEntry", () => {
     expect(existsSync(q4)).toBe(false);
     expect(readFileSync(q8, "utf8")).toBe("eight888");
   });
-  test("our own working folders are never removable", async () => {
+  test("what a removal left behind is no copy: it is named as a leftover, with its state", async () => {
     const b = box();
     const left = join(b.root, "org/.oupdate-removing-t0-old");
+    const doomed = join(b.root, "org/.oupdate-deleting-t0-gone");
     file(join(left, "config.json"));
-    const req = await b.ask(left);
-    expect(await removeEntry(req, b.deps)).toEqual({ id: left, removed: false, why: "cannot-remove" });
-    expect(existsSync(left)).toBe(true);
+    file(join(doomed, "config.json"));
+    const s = await b.deps.list();
+    expect(s.entries.map((e) => e.id).sort()).toEqual([b.old, b.used]);
+    expect(s.leftovers).toEqual([{ path: doomed, state: "deleting" }, { path: left, state: "removing" }]);
+  });
+  test("our staging folder is never removable", async () => {
+    const b = box();
+    const staging = join(b.root, "org/.oupdate-new");
+    file(join(staging, "config.json"));
+    expect(await removeEntry(await b.ask(staging), b.deps)).toEqual({ id: staging, removed: false, why: "cannot-remove" });
+    expect(existsSync(staging)).toBe(true);
+  });
+
+  test("an engine that stops answering, or newly serves something, between the checks", async () => {
+    const b = box();
+    const req = await b.ask(b.old);
+    await refused(b, req, "cannot-tell", { served: async () => undefined });
+    let calls = 0;
+    let probes = 0;
+    await refused(b, req, "cannot-tell", { served: async () => (++calls === 1 ? undefined : []), openFiles: async () => (probes++, "not-seen") });
+    expect(probes).toBe(0);
+    calls = 0;
+    await refused(b, req, "cannot-tell", { served: async () => (++calls === 1 ? [] : undefined) });
+    calls = 0;
+    await refused(b, req, "changed", { served: async () => (++calls === 1 ? [] : ["new-model"]) });
+    calls = 0;
+    expect((await removeEntry(req, { ...b.deps, served: async () => (++calls === 1 ? [] : [".oupdate-removing-t1-old"]) })).removed).toBe(true);
   });
 });
 
