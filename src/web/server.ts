@@ -67,6 +67,8 @@ export function serveWeb(o: { port: number; dir: string }) {
     hostname: WEB_HOST,
     port: o.port,
     development: false,
+    // Without this a second process can bind the same port, and either one may answer.
+    reusePort: false,
     fetch: (req, srv) => handleWeb(req, { port: srv.port!, dir: o.dir, assets }),
     error: () => answer(500, "error\n"),
   });

@@ -100,3 +100,14 @@ describe("arguments", () => {
     expect(await webMain([], { ...d, dir: undefined })).toBe(1);
   });
 });
+
+test("a second process cannot take the port and share the requests", () => {
+  const mine = serveWeb({ port: 0, dir: import.meta.dir });
+  try {
+    const url = new URL("../../src/web/server.ts", import.meta.url).href;
+    const child = Bun.spawnSync([process.execPath, "-e", `import { serveWeb } from "${url}"; try { serveWeb({ port: ${mine.port}, dir: "." }).stop(true); console.log("started"); } catch { console.log("refused"); }`]);
+    expect(child.stdout.toString().trim()).toBe("refused");
+  } finally {
+    mine.stop(true);
+  }
+});
