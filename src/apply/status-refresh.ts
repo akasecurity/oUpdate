@@ -108,13 +108,16 @@ async function buildRefresh(cfg: ApplyConfig, d: Pick<RefreshDeps, "fs" | "exec"
   // last-run.json has upgraded names only: where the run record has the kind, another package of that name stays.
   const behind = noReading ? undefined : (await behindOf(d.fs, cfg.stateDir, today, last))?.filter((b) => !(upgraded.has(b.name) && (moved?.get(b.name)?.has(b.kind) ?? true)));
   // last-run.json has names only: the kind is the previous file's for this run, else the freshness record's when it has exactly one.
-  const held = (last?.held ?? []).flatMap((raw): { name: string; kind: string | null; known: Status["held"][number] | undefined }[] => {
+  const named = (last?.held ?? []).flatMap((raw): { name: string; kind: string | null; known: Status["held"][number] | undefined }[] => {
     const name = clean(raw);
     const known = before?.held.filter((h) => h.name === name) ?? [];
     if (known.length) return known.map((h) => ({ name, kind: h.kind, known: h }));
     const kinds = (behind ?? []).filter((b) => b.name === name).map((b) => b.kind);
     return [{ name, kind: kinds.length === 1 ? kinds[0]! : null, known: undefined }];
   });
+  // A run's own file also lists holds that last-run.json does not name (third-party taps, the tailscale sweep): they stay.
+  const names = new Set(named.map((h) => h.name));
+  const held = [...named, ...(before?.held ?? []).filter((h) => !names.has(h.name)).map((h) => ({ name: h.name, kind: h.kind, known: h }))];
   const built = buildStatus({
     computer: cfg.host,
     generatedAt: isoZone(now),
@@ -132,7 +135,7 @@ async function buildRefresh(cfg: ApplyConfig, d: Pick<RefreshDeps, "fs" | "exec"
     held: built.held.map((h, i) => {
       const { kind, known } = held[i]!;
       const own = kind === null ? { ...h, id: h.name, kind, canAllow: null } : h;
-      return known ? { ...own, reason: known.reason, findings: known.findings, undo: known.undo, canAllow: known.canAllow } : own;
+      return known ? { ...own, from: own.from ?? known.from, to: own.to ?? known.to, reason: known.reason, findings: known.findings, undo: known.undo, canAllow: known.canAllow } : own;
     }),
     failed: built.failed.map((f) => ({ ...f, text: before?.failed.find((p) => p.name === f.name)?.text ?? null })),
   };

@@ -76,6 +76,19 @@ const previous = (started: string) => ({
 });
 
 describe("status --refresh", () => {
+  test("keeps a hold of the same run that last-run.json does not name", async () => {
+    // A third-party tap hold is in the status file of its run, but not among last-run.json's held names.
+    const tap = { id: "formula:plain", kind: "formula", name: "plain", from: "1", to: "2", reason: { code: "review", text: "review FLAG" }, findings: "opens a socket", undo: "yes", canAllow: true };
+    // One the freshness record does not list (a tailscale sweep hold) keeps its versions too.
+    const sweep = { ...tap, id: "formula:tailscale", name: "tailscale", from: "1.0", to: "1.1" };
+    const s = setup({ last: LAST, fresh: FRESH, previous: { ...previous(STARTED), held: [tap, sweep] } });
+    expect(await s.run()).toBe(0);
+    const d = s.doc();
+    expect(d.held.find((h: { name: string }) => h.name === "plain")).toEqual(tap);
+    expect(d.held.find((h: { name: string }) => h.name === "tailscale")).toEqual(sweep);
+    expect(d.behind.map((b: { name: string }) => b.name)).not.toContain("plain");
+  });
+
   test("writes and prints the file from the records and the model folders", async () => {
     const s = setup({ last: LAST, fresh: FRESH });
     expect(await s.run()).toBe(0);
