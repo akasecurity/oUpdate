@@ -157,16 +157,25 @@ async function buildRefresh(cfg: ApplyConfig, d: Pick<RefreshDeps, "fs" | "exec"
  * The holds that this run's own earlier file had already cut to fit the size bound stay counted in `left.held`: no record
  * names them anymore, so their count is all that is left of them. The count keeps the writer's own bound: when its digits
  * would take the file past it, the listing loses its last hold to pay for them, and that hold joins the counted losses.
+ * With no hold left to pay, a model entry does and its own `left` counts it (the writer cuts models first); only when
+ * nothing is left to cut does the count stay uncarried — the file must stay within the bound (OUP-924 5).
+ * Exported for the tests that build a text one step off the bound; the run reaches it only through refreshMain.
  */
-function countLostHolds(status: Status, lostHeld: number): string {
+export function countLostHolds(status: Status, lostHeld: number): string {
   for (;;) {
     const text = statusText(status);
     if (lostHeld <= 0) return text;
-    const doc = JSON.parse(text) as { left: { held: number } };
+    const doc = JSON.parse(text) as { left: { held: number }; models: { entries: unknown[]; left: number } };
     doc.left.held += lostHeld;
-    const bumped = JSON.stringify(doc, null, 2) + "\n";
-    if (Buffer.byteLength(bumped) <= STATUS_MAX_BYTES) return bumped;
-    if (status.held.length === 0) return text;
+    let bumped = JSON.stringify(doc, null, 2) + "\n";
+    for (;;) {
+      if (Buffer.byteLength(bumped) <= STATUS_MAX_BYTES) return bumped;
+      if (status.held.length > 0) break;
+      if (doc.models.entries.length === 0) return text;
+      doc.models.entries.pop();
+      doc.models.left += 1;
+      bumped = JSON.stringify(doc, null, 2) + "\n";
+    }
     status = { ...status, held: status.held.slice(0, -1) };
     lostHeld += 1;
   }

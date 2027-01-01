@@ -155,19 +155,27 @@ export async function keepCask(rt: Ctx, name: string, to?: string): Promise<Cask
   // A clone takes no room until brew removes the original.
   const cleared = await wipe(rt, keep);
   if (cleared.rc !== 0) return `the old version could not be copied (rm of a leftover copy exited ${cleared.rc})`;
-  for (const argv of [["/bin/mkdir", "-p", keep], copyTree(rt, join(folder, old), join(keep, "version")), copyTree(rt, join(folder, METADATA), join(keep, "metadata"))]) {
-    const r = await x(argv);
-    if (r.rc !== 0) {
-      // Half a copy has no record that would use it: what was copied takes room until the next keep unless it goes now.
-      await wipe(rt, keep);
-      return `the old version could not be copied (${argv[0]!.slice(5)} exited ${r.rc})`;
+  // The copy and its record are one step: a throw halfway — a cp past its time limit (this copy is not run soft, so the
+  // timeout is a throw), the record onto a full disk — would otherwise leave a copy no record uses, which only this cask's
+  // next keep clears (OUP-924 2).
+  try {
+    for (const argv of [["/bin/mkdir", "-p", keep], copyTree(rt, join(folder, old), join(keep, "version")), copyTree(rt, join(folder, METADATA), join(keep, "metadata"))]) {
+      const r = await x(argv);
+      if (r.rc !== 0) {
+        // Half a copy has no record that would use it: what was copied takes room until the next keep unless it goes now.
+        await wipe(rt, keep);
+        return `the old version could not be copied (${argv[0]!.slice(5)} exited ${r.rc})`;
+      }
     }
+    const completions = artifacts.some((a) => "generate_completions_from_executable" in a);
+    const k: CaskKept = { cask, old, keep, links: found.map(([p, t]) => [p, t.slice(inside.length)]), completions, name, to };
+    // The record goes down after the copy is whole: a record always means a whole copy.
+    await save(rt, k);
+    return k;
+  } catch (e) {
+    await wipe(rt, keep);
+    throw e;
   }
-  const completions = artifacts.some((a) => "generate_completions_from_executable" in a);
-  const k: CaskKept = { cask, old, keep, links: found.map(([p, t]) => [p, t.slice(inside.length)]), completions, name, to };
-  // The record goes down after the copy is whole: a record always means a whole copy.
-  await save(rt, k);
-  return k;
 }
 
 /** Whether every link leads into `dest` and to something that is there. */
@@ -253,8 +261,10 @@ export async function settleCask(rt: Ctx, k: CaskKept, check: () => Promise<stri
   const folder = join(dirs.room, k.cask);
   const drop = async (done: "gone" | "changed" | "intact" | "kept"): Promise<Settled> => {
     // A metadata copy cut off part way left this module's temporary folder in the Caskroom, and intactCask never sees its
-    // name: with the record gone no run visits this cask again, so the leftover has to go with the record.
-    await wipe(rt, join(folder, TEMP), join(folder, `${METADATA}${TEMP}`));
+    // name: with the record gone no run visits this cask again, so the leftover has to go with the record — and if rm cannot
+    // take it, the record stays, or the leftover would lie there for good (OUP-924 8).
+    const wiped = await wipe(rt, join(folder, TEMP), join(folder, `${METADATA}${TEMP}`));
+    if (wiped.rc !== 0) return { waiting: `the left-over ${TEMP} could not be removed (rm exited ${wiped.rc})` };
     await dropKept(rt, k);
     return { done };
   };

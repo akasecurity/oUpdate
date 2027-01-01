@@ -317,6 +317,46 @@ describe("a cask put back after a failed check", () => {
     expect(existsSync(join(p.stateDir, "cask-keep", "tool"))).toBe(false);
   });
 
+  test("a keep whose copy runs past its time limit (a throw, not a failing exit) wipes the partial copy too", async () => {
+    // Fails on: keepCask (cask-back.ts): only a nonzero exit wiped — the copy is not run soft, so a cp past the time limit throws
+    // PhaseTimeout past the wipe and the partial copy sat in cask-keep/<cask> with no record, until that cask's next keep.
+    const p = prefix();
+    let partial = false;
+    const x: Exec = async (argv, opts) => {
+      if (argv[0] === "/bin/cp" && argv.slice(2).some((a) => a.endsWith("metadata"))) {
+        partial = existsSync(join(p.stateDir, "cask-keep", "tool", "version", "tool"));
+        throw new Error("timeout");
+      }
+      return p.rt.x(argv, opts);
+    };
+    await expect(keepCask({ ...p.rt, x }, "tool", p.to)).rejects.toThrow("timeout");
+    expect(partial).toBe(true);
+    expect(existsSync(join(p.stateDir, "cask-keep", "tool"))).toBe(false);
+  });
+
+  test("a keep whose record cannot be written wipes the whole copy it made", async () => {
+    // Fails on: keepCask (cask-back.ts): the record was saved after the copy with no guard — a write that threw (a full disk)
+    // left the whole copy in cask-keep/<cask> with no record to use it, which only that cask's next keep cleared.
+    const p = prefix();
+    const fs = { ...p.rt.fs, writeFile: async (path: string, text: string) => (path.endsWith("record.json") ? Promise.reject(new Error("full disk")) : p.rt.fs.writeFile(path, text)) };
+    await expect(keepCask({ ...p.rt, fs }, "tool", p.to)).rejects.toThrow("full disk");
+    expect(await back.hasRecord(p.rt, "tool")).toBe(false);
+    expect(existsSync(join(p.stateDir, "cask-keep", "tool"))).toBe(false);
+  });
+
+  test("a settle whose leftover cannot be removed keeps the record: the next run visits the cask again", async () => {
+    // Fails on: settleCask's drop (cask-back.ts): the wipe of the module's own leftovers was ignored and the record went anyway —
+    // with the record gone no later run visits this cask, so a leftover rm could not remove stayed for good.
+    const p = prefix();
+    const k = await kept(p);
+    const x: Exec = async (argv, opts) => (argv[0] === "/bin/rm" ? { rc: 1, out: "", err: "Operation not permitted" } : p.rt.x(argv, opts));
+    expect(await back.settleCask({ ...p.rt, x }, k, async () => "", () => false)).toEqual({ waiting: expect.stringContaining("could not be removed") });
+    expect(await back.readRecord(p.rt, "tool")).toBeDefined();
+    // The record asks the next run, which removes the leftovers and ends.
+    expect(await back.settleCask(p.rt, k, async () => "", () => false)).toMatchObject({ done: "intact" });
+    expect(await back.readRecord(p.rt, "tool")).toBeUndefined();
+  });
+
   test("a version with a read-only folder leaves no copy behind that would block the next one", async () => {
     const p = prefix();
     const ro = join(p.cask, "1.0.0", "share");

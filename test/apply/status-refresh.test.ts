@@ -3,8 +3,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { refreshMain, type RefreshDeps } from "../../src/apply/status-refresh.ts";
-import { STATUS_MAX_BYTES, STATUS_USAGE } from "../../src/apply/status.ts";
+import { countLostHolds, refreshMain, type RefreshDeps } from "../../src/apply/status-refresh.ts";
+import { STATUS_MAX_BYTES, STATUS_USAGE, statusText, type Status } from "../../src/apply/status.ts";
 import type { Exec } from "../../src/apply/exec.ts";
 import { realFs, type ApplyFs } from "../../src/apply/fs.ts";
 
@@ -174,34 +174,60 @@ describe("status --refresh", () => {
     const d = s.doc();
     expect(d.held.map((h: { name: string }) => h.name)).toEqual(["duckdb", "mystery"]);
     expect(d.left).toEqual({ held: 0, behind: 0, failed: 0, upgraded: 0 });
-    // Refresh the file just written: duckdb and mystery are in its listing, so nothing is recovered and nothing is counted.
-    const s2 = setup({ last: LAST, fresh: FRESH, previous: d });
+    // The case the carry is for: this run's file gets cut again — mystery leaves the listing and its count goes into left.held.
+    // Refresh that file: last-run.json names mystery, so the refresh shows it again and takes it off the count: nothing grew.
+    const cut = { ...d, held: d.held.filter((h: { name: string }) => h.name !== "mystery"), left: { ...d.left, held: 1 } };
+    const s2 = setup({ last: LAST, fresh: FRESH, previous: cut });
     expect(await s2.run()).toBe(0);
+    expect(s2.doc().held.map((h: { name: string }) => h.name)).toEqual(["duckdb", "mystery"]);
     expect(s2.doc().left).toEqual({ held: 0, behind: 0, failed: 0, upgraded: 0 });
+    // And a third refresh of that file, whole again, stays zero.
+    const s3 = setup({ last: LAST, fresh: FRESH, previous: s2.doc() });
+    expect(await s3.run()).toBe(0);
+    expect(s3.doc().left).toEqual({ held: 0, behind: 0, failed: 0, upgraded: 0 });
   });
 
-  test("a carried hold count never takes the file past the size bound", async () => {
-    // Fails on: countLostHolds (status-refresh.ts): it added digits to left.held after statusText had stopped the 256 KiB
-    // check, so a first-fit file ending near the bound grew past it, and readStatusText then refused the new file: the next
-    // refresh would keep nothing of this run. Each of the behind entries, pushed from one to ten days, adds one byte, so the
-    // file crosses the bound while K grows. Both of last-run.json's holds stand in the previous file, so nothing is recovered
-    // and the whole count carries. The fix pays for digits that do not fit with the last hold of the listing, joined to the
-    // counted losses: that shows as left.held above the carried count, which the loop ends on.
-    const LOST = 10 ** 15 + 5; // sixteen digits over the file's "0": fifteen bytes.
-    const entry = (id: string, kind: string, name: string) => ({ id, kind, name, reason: null, findings: null, undo: null, canAllow: null });
-    const previousFile = { ...previous(STARTED), held: [entry("formula:duckdb", "formula", "duckdb"), entry("cask:mystery", "cask", "mystery")], failed: [], left: { held: LOST, behind: 0, failed: 0, upgraded: 0 } };
-    let sawBump = false;
-    for (let K = 0; K <= 700 && !sawBump; K++) {
-      const fresh = { checked: { formula: "2026-10-22" }, entries: Array.from({ length: 2000 }, (_, i) => ({ kind: "formula", name: `p${String(i).padStart(4, "0")}${"x".repeat(19)}`, from: "1", to: "2", first: i < K ? "2026-10-12" : "2026-10-21" })) };
-      const s = setup({ last: LAST, fresh, previous: previousFile });
-      expect(await s.run()).toBe(0);
-      const text = readFileSync(join(s.dir, "status.json"), "utf8");
-      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(STATUS_MAX_BYTES);
-      const doc = JSON.parse(text) as { left: { held: number }; held: { name: string }[] };
-      expect(doc.held.map((h) => h.name)).toEqual(doc.left.held > LOST ? ["duckdb"] : ["duckdb", "mystery"]);
-      sawBump = doc.left.held > LOST;
+  // countLostHolds directly: the file is built to end within 14 bytes of the 256 KiB bound (the carried count is sixteen
+  // digits over the "0": fifteen bytes, so the digits alone cross it). No temp path, no fixture luck: the bound is the only size.
+  const lost = 10 ** 15 + 5; // sixteen digits.
+  const skel = { computer: "hosta", generatedAt: STARTED, now: "idle", run: { started: STARTED, ended: "", rc: 0, stopped: false, settled: false, upgraded: [], failed: [] }, held: [] as unknown[], behind: [] as unknown[], failed: [] as unknown[], models: { entries: [] as unknown[] }, disk: null, nextRun: null, lastRun: null };
+  /** The same text padded with nextRun so its length lands in [bound - 14, bound] — bytes a listed cut cannot reach. */
+  const padTo = (base: object): Status => {
+    let pad = "";
+    for (let k = 0; ; k++) {
+      const text = statusText({ ...base, nextRun: `x ${pad}` } as unknown as Status);
+      const at = Buffer.byteLength(text);
+      if (at >= STATUS_MAX_BYTES - 14 && at <= STATUS_MAX_BYTES) return { ...base, nextRun: `x ${pad}` } as unknown as Status;
+      if (k > 3) throw new Error(`the bound could not be approached (${at})`);
+      pad = "y".repeat(Math.max(0, pad.length + STATUS_MAX_BYTES - 14 - at));
     }
-    expect(sawBump).toBe(true);
+  };
+
+  test("count digits that do not fit make the listing pay, hold by hold (OUP-924 7)", () => {
+    // Fails on: countLostHolds (status-refresh.ts): without the fit loop the digits go on and the file crosses the bound, which
+    // readStatusText then refuses; the loop drops the last hold and the carry grows by that one.
+    const held = [
+      { id: "formula:duckdb", kind: "formula", name: "duckdb", from: null, to: null, reason: null, findings: null, undo: null, canAllow: null },
+      { id: "cask:mystery", kind: "cask", name: "mystery", from: null, to: null, reason: null, findings: null, undo: null, canAllow: null },
+    ];
+    const s = countLostHolds(padTo({ ...skel, held }), lost);
+    expect(Buffer.byteLength(s)).toBeLessThanOrEqual(STATUS_MAX_BYTES);
+    const d = JSON.parse(s) as { held: unknown[]; left: { held: number } };
+    expect(d.left.held).toBe(lost + 1);
+    expect(d.held).toHaveLength(1);
+  });
+
+  test("with the hold listing empty the count pays with a model entry and is never silently dropped (OUP-924 5)", () => {
+    // Fails on: countLostHolds (status-refresh.ts): when the listing was already empty it returned the text without the carried
+    // count — a hold cut earlier left uncounted for good. The model entries are what the writer itself cuts first, so one of
+    // them pays for the digits and its own left counts it.
+    const models = { entries: [{ dir: "acme", name: "tiny", files: 1, bytes: 1024, mtime: STARTED }] };
+    const s = countLostHolds(padTo({ ...skel, models }), lost);
+    expect(Buffer.byteLength(s)).toBeLessThanOrEqual(STATUS_MAX_BYTES);
+    const d = JSON.parse(s) as { models: { entries: unknown[]; left: number }; left: { held: number } };
+    expect(d.left.held).toBe(lost);
+    expect(d.models.entries).toHaveLength(0);
+    expect(d.models.left).toBe(1);
   });
 
   test.each([

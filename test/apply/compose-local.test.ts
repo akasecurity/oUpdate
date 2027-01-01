@@ -671,6 +671,43 @@ describe("composeStep", () => {
         rmSync(dir, { recursive: true, force: true });
       }
     });
+    test("a pull error that names the platform in another case is redacted too", async () => {
+      // Fails on: the redaction in composeStep (compose-local.ts): text.split(value).join() is case-sensitive, and docker answers the
+      // manifest error in its own normalizing case: a mixed-case project value, printed back lower case, passed the redaction whole.
+      const dir = mkdtempSync(join(tmpdir(), "oup-env-"));
+      const saved = process.env.DOCKER_DEFAULT_PLATFORM;
+      delete process.env.DOCKER_DEFAULT_PLATFORM;
+      try {
+        writeFileSync(join(dir, ".env"), "DOCKER_DEFAULT_PLATFORM=Linux/AMD64/V9\n");
+        const g = fake({ pull: 1, pullErr: "no matching manifest for linux/amd64/v9 in the manifest list" });
+        const res = await composeStep({ composeDir: dir, services: { web: { policy: "auto" } } }, g.x, reviewer("APPROVE").r, { dryRun: false, now: NOW, failedChecks: memStore() });
+        expect(g.plats).toEqual(["Linux/AMD64/V9"]);
+        expect(res?.lines).toContain("compose: pull web rc 1: no matching manifest for <platform> in the manifest list");
+        expect(JSON.stringify([res?.parts, res?.lines, res?.failed]).toLowerCase()).not.toContain("amd64");
+      } finally {
+        if (saved === undefined) delete process.env.DOCKER_DEFAULT_PLATFORM;
+        else process.env.DOCKER_DEFAULT_PLATFORM = saved;
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+    test("a pull error naming the platform the process environment gives is redacted as well", async () => {
+      // Fails on: the redaction in composeStep (compose-local.ts): with no .env value the step redacts nothing, yet docker reads the
+      // process environment itself and its manifest error names the platform it answered for, which then reaches the log whole.
+      const dir = mkdtempSync(join(tmpdir(), "oup-env-"));
+      const saved = process.env.DOCKER_DEFAULT_PLATFORM;
+      try {
+        process.env.DOCKER_DEFAULT_PLATFORM = "linux/ppc64le";
+        const g = fake({ pull: 1, pullErr: "no matching manifest for linux/ppc64le in the manifest list" });
+        const res = await composeStep({ composeDir: dir, services: { web: { policy: "auto" } } }, g.x, reviewer("APPROVE").r, { dryRun: false, now: NOW, failedChecks: memStore() });
+        expect(g.plats).toEqual([undefined]);
+        expect(res?.lines).toContain("compose: pull web rc 1: no matching manifest for <platform> in the manifest list");
+        expect(JSON.stringify([res?.parts, res?.lines, res?.failed])).not.toContain("ppc64le");
+      } finally {
+        if (saved === undefined) delete process.env.DOCKER_DEFAULT_PLATFORM;
+        else process.env.DOCKER_DEFAULT_PLATFORM = saved;
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
     test("a host without buildx holds the service and the part says buildx is missing", async () => {
       // Fails on: the buildx check after a failed digest read in composeStep (compose-local.ts): the part named the registry, not the missing tool.
       const f = fake({ noBuildx: true });
