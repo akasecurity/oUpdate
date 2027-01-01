@@ -1,7 +1,7 @@
 // The release-check step of the host apply run (run.ts drives it): each unfinished check's owner restarts, its
 // pre-check gate and its verdict, and the owner jobs a check requires.
 
-import { type Exec } from "./exec.ts";
+import { LOG_ONLY, type Exec } from "./exec.ts";
 import { basename, dirname, join } from "node:path";
 import { kegHolders, lsofMaps, type Holder, type KegEnv } from "./kegs.ts";
 import { helperOption, matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, printedRunning, shownArgv, shownLabel, writeQueue, type OwnerWaiterEnv, type QueuedOwner } from "./owner-waiter.ts";
@@ -178,7 +178,8 @@ export async function recordOrderedInUse(rt: RunCtx) {
       log.push(`  dry-run: ${f} ${version} is in use with no record, would run its check`);
       continue;
     }
-    const r = await x(asUser(rc, rc.command), { env: { GATE_VERSION: version, GATE_PHASE: "installed" }, timeoutMs: rc.timeoutSec * 1000, soft: true });
+    // Its output is only logged: the tail is kept, never a stop for size (as the check after an upgrade).
+    const r = await x(asUser(rc, rc.command), { ...LOG_ONLY, env: { GATE_VERSION: version, GATE_PHASE: "installed" }, timeoutMs: rc.timeoutSec * 1000, soft: true });
     if (r.rc === 0 && !r.timedOut) {
       await rcEnv.writeFile(path, recordText({ host: cfg.host, version, status: "verified", at: rt.stamp }));
       log.push(`  ${f} ${version} was already in use and passed its check: recorded verified`);
