@@ -640,12 +640,18 @@ describe("what the engines serve", () => {
     expect(byId(s, `${d}/org/repo/Q4/m-Q4_K-00001-of-00002.gguf`).unclaimed).toBe(false);
     expect(byId(s, `${d}/org/repo/m-Q8_0.gguf`).unclaimed).toBe(true);
   });
-  test("an id without a folder, an id in two folders, no answer: nothing is unclaimed", async () => {
+  test("a local copy beside a hub copy of one id: both claimed, a third still unclaimed", async () => {
     const d = box();
-    file(`${d}/a/same/config.json`);
-    file(`${d}/b/same/config.json`);
+    file(`${d}/org/big/config.json`);
+    file(`${d}/models--org--big/snapshots/${SHA}/config.json`);
     file(`${d}/org/free/config.json`);
-    for (const io of [answering("elsewhere"), answering("same"), { ...realIo, get: async () => { throw new Error("down"); } }]) {
+    const s = await listing(d, answering("big"));
+    expect([byId(s, `${d}/org/big`).unclaimed, byId(s, `${d}/models--org--big`).unclaimed, byId(s, `${d}/org/free`).unclaimed]).toEqual([false, false, true]);
+  });
+  test("an id without a folder, no answer: nothing is unclaimed", async () => {
+    const d = box();
+    file(`${d}/org/free/config.json`);
+    for (const io of [answering("elsewhere"), { ...realIo, get: async () => { throw new Error("down"); } }]) {
       const s = await listing(d, io);
       expect(byId(s, `${d}/org/free`).unclaimed).toBeNull();
     }
@@ -684,14 +690,13 @@ describe("what the engines serve", () => {
     const s = await listing(d, answering("big"));
     expect(s.entries.filter((e) => e.unclaimed === true)).toEqual([]);
   });
-  test("the id's case does not matter: a second spelling elsewhere keeps both unknown or claimed", async () => {
+  test("the id's case does not matter: every spelling is claimed", async () => {
     const d = box();
     file(`${d}/a/Big/config.json`);
     file(`${d}/b/big/config.json`);
     file(`${d}/org/free/config.json`);
     const s = await listing(d, answering("big"));
-    expect(s.entries.filter((e) => e.unclaimed === true)).toEqual([]);
-    expect(byId(s, `${d}/a/Big`).unclaimed).toBe(false);
+    expect([byId(s, `${d}/a/Big`).unclaimed, byId(s, `${d}/b/big`).unclaimed, byId(s, `${d}/org/free`).unclaimed]).toEqual([false, false, true]);
   });
   test("a link named by the id claims what it points at", async () => {
     const d = box();

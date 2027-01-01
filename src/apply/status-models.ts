@@ -70,7 +70,7 @@ export interface ModelsStatus {
   /** What a removal left under its working name: "removing" is whole, "deleting" may be part gone. */
   leftovers?: { path: string; state: "removing" | "deleting" }[];
 }
-/** A hub cache's lock folders and oUpdate's own: no server loads from them, so a match there is no second place. */
+/** A hub cache's lock folders and oUpdate's own: no server loads from them, so a match there alone does not place an id. */
 const NOT_SERVED = /\/(\.locks|\.oupdate-[^/]*)(\/|$)/;
 const LEFTOVER = /^\.oupdate-(removing|deleting)-/;
 /** The longest one engine is waited for. */
@@ -691,17 +691,16 @@ export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsSta
       folder(path);
       gguf(path);
     }
-    /** What a match is, whatever path leads to it: split parts are one thing. */
-    const placeOf = async (path: string) => (await resolveAll(io, path).then((r) => r.real, () => path)).replace(/-\d{5}-of-\d{5}(?=\.gguf$)/i, "");
-    const spareReal = await Promise.all(spares.map(placeOf));
+    /** Where a match really is, whatever path leads to it. */
+    const realOf = (path: string) => resolveAll(io, path).then((r) => r.real, () => path);
+    const spareReal = await Promise.all(spares.map(realOf));
     for (const s of served) {
       for (const id of s.ids ?? []) {
         const paths = [...(byName.get(id.toLowerCase()) ?? [])];
-        const real = await Promise.all(paths.map(placeOf));
-        // A match inside a matched folder is that folder's. A spare copy is claimed already and is not where a server loads from.
-        const places = new Set(real.filter((p) => !real.some((o) => o !== p && under(p, o)) && !spareReal.some((d) => under(p, d)) && !NOT_SERVED.test(p)));
-        // No place, or two: what it serves cannot be told, so nothing is "nobody claims".
-        if (places.size !== 1) out.claimSources.push({ kind: "served", state: "unreadable", path: `${s.url} ${plainLine(id)}` });
+        const real = await Promise.all(paths.map(realOf));
+        // No folder a server loads from (a spare copy is not one): what it serves cannot be told, so nothing is "nobody claims".
+        // Two or more: each is claimed below, which can only keep a copy.
+        if (!real.some((p) => !spareReal.some((d) => under(p, d)) && !NOT_SERVED.test(p))) out.claimSources.push({ kind: "served", state: "unreadable", path: `${s.url} ${plainLine(id)}` });
         for (const path of paths) claim({ path, kind: "served", by: s.url, why: "listed by the engine" });
       }
     }
