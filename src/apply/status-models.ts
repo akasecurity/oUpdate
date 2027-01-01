@@ -531,6 +531,8 @@ export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsSta
   let partial = false;
   let sure = true;
   const listed: Listed[] = [];
+  /** Links directly under a root or an <org> folder: no entry, but an engine may serve a model by their name. */
+  const aliases: string[] = [];
   /** The claims that read the same, as one: their paths together, and what an entry shows of them. */
   const groups = new Map<string, { paths: string[]; shown: ModelEntry["claims"][number] }>();
   // "~" expanded and a trailing slash cut, nothing else: ".." is only right after the link before it is followed.
@@ -612,7 +614,8 @@ export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsSta
       const left = LEFTOVER.exec(basename(at.path));
       if (left) return void (out.leftovers ??= []).push({ path: at.path, state: left[1] as "removing" | "deleting" });
       // A link at this level is no entry: what it points at is listed where it lies, if under a root. A root inside another is listed as itself.
-      if (st.isSymbolicLink() || rootIds.has(idOf(st))) return;
+      if (st.isSymbolicLink()) return void aliases.push(at.path);
+      if (rootIds.has(idOf(st))) return;
       if (top && st.isDirectory() && !(await isModel(io, at.real))) {
         const children = await names(io, at.real).catch((e) => {
           if (e instanceof Swapped) throw e;
@@ -657,19 +660,40 @@ export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsSta
         partial = true;
       }
     }
-    // An id names a folder, or GGUF files by their name without the split suffix. Every match is claimed.
-    const byName = new Map<string, string[]>();
-    const named2 = (name: string, path: string) => byName.set(name, [...(byName.get(name) ?? []), path]);
+    // An id names a folder (or <its folder>/<name>), or GGUF files by their name without the split suffix, in any case.
+    const byName = new Map<string, Set<string>>();
+    const index = (name: string, path: string) => {
+      const key = name.toLowerCase();
+      byName.set(key, (byName.get(key) ?? new Set()).add(path));
+    };
+    const folder = (path: string) => {
+      const name = basename(path);
+      const hub = HUB_DIR.exec(name);
+      for (const n of hub ? [name, hub[2]!, `${hub[1]}--${hub[2]}`, `${hub[1]}/${hub[2]}`] : [name, `${basename(dirname(path))}/${name}`]) index(n, path);
+    };
+    const gguf = (path: string) => {
+      if (/\.gguf$/i.test(path)) index(basename(path).replace(/\.gguf$/i, "").replace(/-\d{5}-of-\d{5}$/, ""), path);
+    };
     for (const { f } of listed) {
-      const hub = HUB_DIR.exec(basename(f.at.path));
-      if (f.folder) for (const name of hub ? [basename(f.at.path), hub[2]!, `${hub[1]}--${hub[2]}`] : [basename(f.at.path)]) named2(name, f.at.path);
-      for (const x of [...f.files, ...f.links]) if (/\.gguf$/i.test(x.path)) named2(basename(x.path).replace(/\.gguf$/i, "").replace(/-\d{5}-of-\d{5}$/, ""), x.path);
+      const leaves = new Set([...f.files, ...f.links].map((x) => x.real));
+      // Every folder of the entry, not only its top: a model may lie deeper.
+      for (const real of f.ids.keys()) if (f.folder && !leaves.has(real) && under(real, f.at.real)) folder(f.at.path + real.slice(f.at.real.length));
+      for (const x of [...f.files, ...f.links]) gguf(x.path);
+      for (const x of f.links) folder(x.path);
     }
+    for (const path of aliases) {
+      folder(path);
+      gguf(path);
+    }
+    /** What a match is, whatever path leads to it: split parts are one thing. */
+    const placeOf = async (path: string) => (await resolveAll(io, path).then((r) => r.real, () => path)).replace(/-\d{5}-of-\d{5}(?=\.gguf$)/i, "");
+    const spareReal = await Promise.all(spares.map(placeOf));
     for (const s of served) {
       for (const id of s.ids ?? []) {
-        const paths = byName.get(id) ?? [];
-        // A match inside a matched folder is that folder's; the parts of one split GGUF are one place.
-        const places = new Set(paths.filter((p) => !paths.some((o) => o !== p && under(p, o))).map((p) => p.replace(/-\d{5}-of-\d{5}(?=\.gguf$)/i, "")));
+        const paths = [...(byName.get(id.toLowerCase()) ?? [])];
+        const real = await Promise.all(paths.map(placeOf));
+        // A match inside a matched folder is that folder's. A spare copy is claimed already and is not where a server loads from.
+        const places = new Set(real.filter((p) => !real.some((o) => o !== p && under(p, o)) && !spareReal.some((d) => under(p, d))));
         // No place, or two: what it serves cannot be told, so nothing is "nobody claims".
         if (places.size !== 1) out.claimSources.push({ kind: "served", state: "unreadable", path: `${s.url} ${plainLine(id)}` });
         for (const path of paths) claim({ path, kind: "served", by: s.url, why: "listed by the engine" });
@@ -712,6 +736,9 @@ export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsSta
       if (p.rest) for (const set of claims) for (const g of set) claims[i]!.add(g);
     });
     parts.forEach((p, i) => {
+      // What a removal left is named in `leftovers`, not offered again.
+      const ours = [...p.files, ...p.links].filter((x) => LEFTOVER.test(basename(x.real))).length;
+      if (p.listed && ours && ours === p.files.length + p.links.length) return;
       // An empty folder nobody claims is no copy to offer.
       if (!f.unreadable && !p.files.length && !p.links.length && !claims[i]!.size) return;
       const size = f.unreadable ? { bytes: null, sharedBytes: null } : sizes(p.files);
@@ -725,7 +752,7 @@ export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsSta
         claims: [...claims[i]!].sort((a, b) => a - b).slice(0, ENTRY_CLAIMS_MAX).map((g) => claimGroups[g]!.shown),
         unclaimed: claims[i]!.size ? false : unsure ? null : true,
         ...(paths ? { files: paths.slice(0, ENTRY_FILES_MAX) } : {}),
-        removable: !paths || paths.length <= ENTRY_FILES_MAX,
+        removable: !paths || (!ours && paths.length <= ENTRY_FILES_MAX),
       });
     });
   }

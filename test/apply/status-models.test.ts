@@ -675,6 +675,55 @@ describe("what the engines serve", () => {
     ]);
     expect(ids(s).some((id) => id.includes(".oupdate-removing-"))).toBe(false);
   });
+  test("a served folder deeper inside an entry, beside a copy of the same name: never unclaimed", async () => {
+    const d = box();
+    file(`${d}/org/.cache/x`);
+    file(`${d}/org/big/config.json`);
+    file(`${d}/team/org/big/config.json`);
+    file(`${d}/models--org--big/snapshots/${SHA}/config.json`);
+    const s = await listing(d, answering("big"));
+    expect(s.entries.filter((e) => e.unclaimed === true)).toEqual([]);
+  });
+  test("the id's case does not matter: a second spelling elsewhere keeps both unknown or claimed", async () => {
+    const d = box();
+    file(`${d}/a/Big/config.json`);
+    file(`${d}/b/big/config.json`);
+    file(`${d}/org/free/config.json`);
+    const s = await listing(d, answering("big"));
+    expect(s.entries.filter((e) => e.unclaimed === true)).toEqual([]);
+    expect(byId(s, `${d}/a/Big`).unclaimed).toBe(false);
+  });
+  test("a link named by the id claims what it points at", async () => {
+    const d = box();
+    file(`${d}/org/big-v2/config.json`);
+    file(`${d}/org/free/config.json`);
+    link(`${d}/org/big-v2`, `${d}/big`);
+    const s = await listing(d, answering("big"));
+    expect(byId(s, `${d}/org/big-v2`).unclaimed).toBe(false);
+    expect(byId(s, `${d}/org/free`).unclaimed).toBe(true);
+  });
+  test("a link and its target of one name are one place", async () => {
+    const d = box();
+    file(`${d}/org/used/config.json`);
+    file(`${d}/org/free/config.json`);
+    link(`${d}/org/used`, `${d}/used`);
+    expect(byId(await listing(d, answering("used")), `${d}/org/free`).unclaimed).toBe(true);
+  });
+  test("an id with its org, and a spare twin, do not blind the list", async () => {
+    const d = box();
+    file(`${d}/m/org/used/config.json`);
+    file(`${d}/m/org/free/config.json`);
+    file(`${d}/m-spare/org/used/config.json`);
+    for (const id of ["org/used", "used"]) expect(byId(await listing(`${d}/m`, answering(id)), `${d}/m/org/free`).unclaimed).toBe(true);
+  });
+  test("a leftover inside a split folder is not also offered as a copy", async () => {
+    const d = box();
+    file(`${d}/org/repo/m-Q8_0.gguf`);
+    file(`${d}/org/repo/m-Q4_K.gguf`);
+    file(`${d}/org/repo/.oupdate-deleting-t-m-Q2_K.gguf`);
+    const s = await listing(d, answering());
+    expect(s.entries.filter((e) => e.removable && (e.files ?? [e.id]).some((p) => p.includes(".oupdate-")))).toEqual([]);
+  });
   test("an engine's url must be this computer", () => {
     const cfg = (u: string) => JSON.stringify({ apply: { stateDir: "/s", models: { dirs: ["/m"], engines: [{ url: u }] } } });
     expect(parseApplyConfig(cfg(`${url}/`), "t").models?.engines).toEqual([{ url }]);
