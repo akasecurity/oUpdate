@@ -89,14 +89,14 @@ async function movedKinds(fs: ApplyFs, stateDir: string, last: LastRun): Promise
   return kinds;
 }
 
-/** The previous status file, only when it is of the same run. */
-function sameRun(text: string | undefined, started: string | undefined): Status | undefined {
+/** The previous status file, only when it is of the same run. `left` counts what that file's own write had already lost to the size bound. */
+function sameRun(text: string | undefined, started: string | undefined): (Status & { left?: { held?: unknown } }) | undefined {
   if (text === undefined || started === undefined) return undefined;
-  const doc = JSON.parse(text) as Status;
+  const doc = JSON.parse(text) as Status & { left?: { held?: unknown } };
   return doc.lastRun?.started === started && Array.isArray(doc.held) && Array.isArray(doc.failed) ? doc : undefined;
 }
 
-async function buildRefresh(cfg: ApplyConfig, d: Pick<RefreshDeps, "fs" | "exec" | "now">, previous: string | undefined, lastText: string | undefined): Promise<Status> {
+async function buildRefresh(cfg: ApplyConfig, d: Pick<RefreshDeps, "fs" | "exec" | "now">, previous: string | undefined, lastText: string | undefined): Promise<{ status: Status; lostHeld: number }> {
   const now = d.now ?? new Date();
   const today = isoZone(now).slice(0, 10);
   const last = lastRunOf(lastText, lastRunPath(cfg.stateDir));
@@ -129,16 +129,30 @@ async function buildRefresh(cfg: ApplyConfig, d: Pick<RefreshDeps, "fs" | "exec"
     disk: await diskOf(cfg.models?.dirs ?? [], d.fs.home),
     nextRun: await nextRun({ label: cfg.schedule?.label, fs: d.fs, exec: d.exec, now, settled: await okToday(d.fs, cfg.stateDir, now) }),
   });
+  const carried = before?.left?.held;
   return {
-    ...built,
-    lastRun: last ? { ...built.lastRun, ok: last.ok === true, appVersion: last.version ?? null } : null,
-    held: built.held.map((h, i) => {
-      const { kind, known } = held[i]!;
-      const own = kind === null ? { ...h, id: h.name, kind, canAllow: null } : h;
-      return known ? { ...own, from: own.from ?? known.from, to: own.to ?? known.to, reason: known.reason, findings: known.findings, undo: known.undo, canAllow: known.canAllow } : own;
-    }),
-    failed: built.failed.map((f) => ({ ...f, text: before?.failed.find((p) => p.name === f.name)?.text ?? null })),
+    status: {
+      ...built,
+      lastRun: last ? { ...built.lastRun, ok: last.ok === true, appVersion: last.version ?? null } : null,
+      held: built.held.map((h, i) => {
+        const { kind, known } = held[i]!;
+        const own = kind === null ? { ...h, id: h.name, kind, canAllow: null } : h;
+        // A known hold is the run's own: the versions it judged go with the reason, not the versions a later dry run wrote.
+        return known ? { ...own, from: known.from ?? own.from, to: known.to ?? own.to, reason: known.reason, findings: known.findings, undo: known.undo, canAllow: known.canAllow } : own;
+      }),
+      failed: built.failed.map((f) => ({ ...f, text: before?.failed.find((p) => p.name === f.name)?.text ?? null })),
+    },
+    // A file cut to the size bound left holds it never named, and only its own list carries over: those holds stay lost, but stay counted.
+    lostHeld: typeof carried === "number" && Number.isInteger(carried) && carried > 0 ? carried : 0,
   };
+}
+
+/** The holds that this run's own earlier file had already cut to fit the size bound stay counted in `left.held`: no record names them anymore, so their count is all that is left of them. */
+function countLostHolds(text: string, lostHeld: number): string {
+  if (lostHeld <= 0) return text;
+  const doc = JSON.parse(text) as { left: { held: number } };
+  doc.left.held += lostHeld;
+  return JSON.stringify(doc, null, 2) + "\n";
 }
 
 /**
@@ -185,7 +199,8 @@ export async function refreshMain(argv: string[], d: RefreshDeps): Promise<numbe
     if (read.status !== undefined && (JSON.parse(read.status) as { now?: unknown }).now === "running") {
       throw new Refused("the status file says a run is under way (if that run was killed, the next run clears this)");
     }
-    const text = statusText(await buildRefresh(cfg, d, read.status, read.last));
+    const built = await buildRefresh(cfg, d, read.status, read.last);
+    const text = countLostHolds(statusText(built.status), built.lostHeld);
     // The listing can take a while: a run that started, or finished, meanwhile keeps its own file.
     await noRun(cfg, d);
     // Read last, after the last command: nothing but the write follows.

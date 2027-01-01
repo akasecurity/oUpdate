@@ -142,6 +142,27 @@ describe("status --refresh", () => {
     expect(s.doc().failed).toEqual([{ name: "bad-a", text: null }]);
   });
 
+  test("a carried hold shows the versions its own run judged, not a later dry run's", async () => {
+    // Fails on: the from/to merge of a known hold in buildRefresh (status-refresh.ts): the freshness record's versions won, so a
+    // later dry run's 3.0 was printed beside the reason the run had given for 2.0, which that run never judged.
+    const duck = { id: "formula:duckdb", kind: "formula", name: "duckdb", from: "1.0", to: "2.0", reason: { code: "review", text: "review FLAG" }, findings: "opens a socket", undo: "yes", canAllow: false };
+    const fresh = { ...FRESH, entries: FRESH.entries.map((e) => (e.name === "duckdb" ? { ...e, to: "3.0" } : e)) };
+    const s = setup({ last: LAST, fresh, previous: { ...previous(STARTED), held: [duck] } });
+    expect(await s.run()).toBe(0);
+    expect(s.doc().held.find((h: { name: string }) => h.name === "duckdb")).toMatchObject({ from: "1.0", to: "2.0", reason: { code: "review", text: "review FLAG" } });
+  });
+
+  test("holds cut from the previous file of the same run stay counted in left.held", async () => {
+    // Fails on: buildRefresh (status-refresh.ts): it never read the previous file's left.held, and statusText recounts from the
+    // list that the earlier write had already cut, so a third-party tap hold was gone from the file and its count alike.
+    const prev = { ...previous(STARTED), left: { held: 2, behind: 0, failed: 0, upgraded: 0 } };
+    const s = setup({ last: LAST, fresh: FRESH, previous: prev });
+    expect(await s.run()).toBe(0);
+    const d = s.doc();
+    expect(d.held.map((h: { name: string }) => h.name)).toEqual(["duckdb", "mystery"]);
+    expect(d.left).toEqual({ held: 2, behind: 0, failed: 0, upgraded: 0 });
+  });
+
   test.each([
     ["a held brew marker", { held: "brew-live.lock" }],
     ["the scheduled job running", { launchd: { rc: 0, out: "\tstate = running\n" } }],
