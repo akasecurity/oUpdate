@@ -69,7 +69,7 @@ describe("who is answered", () => {
     }
   });
   test("the page has no inline script or style", () => {
-    const html = assets.get("/")!.body;
+    const html = assets.get("/")!.body as string;
     expect(html.match(/<script\b[^>]*>/g)).toEqual(['<script type="module" src="app.js">']);
     expect(html).not.toMatch(/<style|\sstyle=|\son\w+=/i);
   });
