@@ -70,6 +70,8 @@ export interface ModelsStatus {
   /** What a removal left under its working name: "removing" is whole, "deleting" may be part gone. */
   leftovers?: { path: string; state: "removing" | "deleting" }[];
 }
+/** A hub cache's lock folders and oUpdate's own: no server loads from them, so a match there is no second place. */
+const NOT_SERVED = /\/(\.locks|\.oupdate-[^/]*)(\/|$)/;
 const LEFTOVER = /^\.oupdate-(removing|deleting)-/;
 /** The longest one engine is waited for. */
 const ENGINE_CAP_MS = 5_000;
@@ -533,6 +535,8 @@ export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsSta
   const listed: Listed[] = [];
   /** Links directly under a root or an <org> folder: no entry, but an engine may serve a model by their name. */
   const aliases: string[] = [];
+  /** The roots read: one may itself be a model's folder. */
+  const rootPaths: string[] = [];
   /** The claims that read the same, as one: their paths together, and what an entry shows of them. */
   const groups = new Map<string, { paths: string[]; shown: ModelEntry["claims"][number] }>();
   // "~" expanded and a trailing slash cut, nothing else: ".." is only right after the link before it is followed.
@@ -592,6 +596,7 @@ export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsSta
         rootIds.add(id);
         if (path.endsWith("-spare")) spares.push(path);
         out.roots.push({ path, state: "read" });
+        rootPaths.push(path);
       } catch (e) {
         // A spare folder is listed only when it is there.
         if (gone(e) && spareSibling) continue;
@@ -681,6 +686,7 @@ export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsSta
       for (const x of [...f.files, ...f.links]) gguf(x.path);
       for (const x of f.links) folder(x.path);
     }
+    for (const path of rootPaths) folder(path);
     for (const path of aliases) {
       folder(path);
       gguf(path);
@@ -693,7 +699,7 @@ export async function modelsStatus(cfg: ModelsConfig | undefined, env: ModelsSta
         const paths = [...(byName.get(id.toLowerCase()) ?? [])];
         const real = await Promise.all(paths.map(placeOf));
         // A match inside a matched folder is that folder's. A spare copy is claimed already and is not where a server loads from.
-        const places = new Set(real.filter((p) => !real.some((o) => o !== p && under(p, o)) && !spareReal.some((d) => under(p, d))));
+        const places = new Set(real.filter((p) => !real.some((o) => o !== p && under(p, o)) && !spareReal.some((d) => under(p, d)) && !NOT_SERVED.test(p)));
         // No place, or two: what it serves cannot be told, so nothing is "nobody claims".
         if (places.size !== 1) out.claimSources.push({ kind: "served", state: "unreadable", path: `${s.url} ${plainLine(id)}` });
         for (const path of paths) claim({ path, kind: "served", by: s.url, why: "listed by the engine" });

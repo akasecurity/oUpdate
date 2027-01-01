@@ -725,6 +725,20 @@ describe("what the engines serve", () => {
     expect(s.entries.filter((e) => e.removable && (e.files ?? [e.id]).some((p) => p.includes(".oupdate-")))).toEqual([]);
     expect(ids(s).filter((id) => id.includes(".oupdate-"))).toEqual([]);
   });
+  test("a root that is itself the served model folder is not unclaimed beside a copy of its name", async () => {
+    const d = box();
+    file(`${d}/m/org/big/w.safetensors`);
+    file(`${d}/m/models--org--big/snapshots/${SHA}/config.json`);
+    const s = await listing(`${d}/m`, answering("big"), { extraRoots: [`${d}/m/org/big`] });
+    expect(s.entries.filter((e) => e.unclaimed === true)).toEqual([]);
+  });
+  test("a hub's lock folder and oUpdate's own old and staging folders are no second place", async () => {
+    const d = box();
+    file(`${d}/models--org--big/snapshots/${SHA}/config.json`);
+    for (const beside of [".locks/models--org--big/x.lock", ".oupdate-old/org/big/config.json", ".oupdate-new/org/big/config.json"]) file(`${d}/${beside}`);
+    file(`${d}/org/free/config.json`);
+    expect(byId(await listing(d, answering("big")), `${d}/org/free`).unclaimed).toBe(true);
+  });
   test("an engine's url must be this computer", () => {
     const cfg = (u: string) => JSON.stringify({ apply: { stateDir: "/s", models: { dirs: ["/m"], engines: [{ url: u }] } } });
     expect(parseApplyConfig(cfg(`${url}/`), "t").models?.engines).toEqual([{ url }]);
