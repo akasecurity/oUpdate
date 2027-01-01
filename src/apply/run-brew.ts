@@ -1095,7 +1095,7 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
   // A root-copy host (apply.tailscaleRootCopy): the record carries the mark from its first save, before brew upgrade (tailscale-root-copy.ts): it is worked by the root-copy flow, never set aside.
   // The mark's time is this attempt's own (read here, not the run's start): a result line stamped before the attempt began never counts.
   const rootCopyMark = rc.builtin && cfg.tailscaleRootCopy ? markFor(cfg.tailscaleRootCopy, new Date()) : undefined;
-  const p: PendingCheck = { formula: f, full, rack, from: view.current, trusted, beforeRan: false, at: stamp, ...(authorized !== undefined ? { gated: authorized } : {}), ...(rootCopyMark ? { rootCopy: rootCopyMark } : {}) };
+  const p: PendingCheck = { formula: f, full, rack, from: view.current, trusted, beforeRan: false, at: stamp, ...(authorized !== undefined ? { gated: authorized } : {}), ...(rootCopyMark ? { rootCopy: rootCopyMark } : {}), ...(!rc.builtin && rc.canaryOrder ? { folder: f } : {}) };
   // The config's busy check, right before this formula's own attempt (not at planning: a job can start while earlier formulae upgrade) and before any sweep record or
   // pending write: busy is a plain hold, nothing written, and the next run asks again. The owner restart asks again too (run-release.ts).
   if (gated !== undefined && cfg.tailscaleBusyCheck) {
@@ -1113,7 +1113,7 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
   // its invalidate list), so every later run asks again and a later candidate is held until the file is gone. A marker that cannot be saved holds the attempt without leaving a plain record.
   if (gated !== undefined) {
     // Only a record that names this host is this host's to delete: another host's, a hostless, malformed or unreadable one holds the attempt, named, the file left.
-    const held = await candidateRecordHold(rcEnv, gated);
+    const held = await candidateRecordHold(rcEnv, gated, p.folder);
     if (held !== undefined) {
       log.push(`  ${f}: not upgraded — ${held}; nothing is installed`);
       b.rcNotes.push(`${f} not upgraded, ${held.replaceAll(";", ",")}`);
@@ -1122,9 +1122,9 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
       return "held";
     }
     try {
-      await rt.fs.remove(recordPath(cfg.stateDir, gated));
+      await rt.fs.remove(recordPath(cfg.stateDir, gated, p.folder));
     } catch (e) {
-      const why = `the sweep record ${recordPath(cfg.stateDir, gated)} could not be removed (${e instanceof Error ? e.message : String(e)})`;
+      const why = `the sweep record ${recordPath(cfg.stateDir, gated, p.folder)} could not be removed (${e instanceof Error ? e.message : String(e)})`;
       log.push(`  ${f}: not upgraded — ${why}; nothing is installed`);
       b.rcNotes.push(`${f} not upgraded, ${why}`);
       b.flagged = true;

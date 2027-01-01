@@ -5,7 +5,7 @@ import { type Exec } from "./exec.ts";
 import { basename, dirname, join } from "node:path";
 import { kegHolders, lsofMaps, type Holder, type KegEnv } from "./kegs.ts";
 import { helperOption, matchOwner, ownerDir, ownerFiles, ownerOps, parsePrint, printedRunning, shownArgv, shownLabel, writeQueue, type OwnerWaiterEnv, type QueuedOwner } from "./owner-waiter.ts";
-import { ownerPendingOf, rollback, adoptInstalled, asUser, HOOK_VARS, brewView, installedAbove, kegDirFor, failOptLink, failUnauthorized, invalidateRecord, pendingText, resume, findCheck, holdFailed, holdPath, loadPending, pendingPath, readHold, runHook, savePending, type PendingCheck } from "./release-checks.ts";
+import { ordered, ownerPendingOf, rollback, adoptInstalled, asUser, HOOK_VARS, brewView, installedAbove, kegDirFor, failOptLink, failUnauthorized, invalidateRecord, pendingText, resume, findCheck, holdFailed, holdPath, loadPending, pendingPath, readHold, runHook, savePending, type PendingCheck } from "./release-checks.ts";
 import { restartUpgraded } from "./restarts.ts";
 import { TAILSCALE_LABELS, plistTarget, tailscaleLabelsOr } from "./restart-gate.ts";
 import { baseVersion, busyCheck, recordPath, recordText, sameVersion } from "./tailscale-sweep.ts";
@@ -281,7 +281,7 @@ export async function releaseChecksSection(rt: RunCtx) {
         log.push(`  release check ${f}: WARNING — ${why} — its sweep record is not removed, asked again next run`);
         b.failed.push(`release-check:${f}`);
         b.flagged = true;
-        b.rcNotes.push(marked ? `${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v)).join(", ")} still to be removed (${why}; followers read it until it is gone)` : `${f} pending record not removed (${why})`);
+        b.rcNotes.push(marked ? `${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v, p.folder)).join(", ")} still to be removed (${why}; followers read it until it is gone)` : `${f} pending record not removed (${why})`);
         continue;
       }
       if (outcome === "kept") {
@@ -299,7 +299,7 @@ export async function releaseChecksSection(rt: RunCtx) {
      * (logged, flagged): the pending record is then kept and the next run tries again, every run until it lands.
      */
     const republish = async (): Promise<boolean> => {
-      const path = recordPath(cfg.stateDir, p.to!);
+      const path = recordPath(cfg.stateDir, p.to!, p.folder);
       const status = p.verdict === "pass" ? "verified" : "failed";
       let text: string | undefined;
       try {
@@ -350,10 +350,10 @@ export async function releaseChecksSection(rt: RunCtx) {
         republishFailed = true;
         b.failed.push(`release-check:${f}`);
         b.flagged = true;
-        b.rcNotes.push(`${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v)).join(", ")} still to be removed (followers read it until it is gone)`);
+        b.rcNotes.push(`${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v, p.folder)).join(", ")} still to be removed (followers read it until it is gone)`);
       }
       // A confirmed fail is published before anything else, an ended record included: the rollback never waits on it, but the followers must read it (every run until it lands).
-      if (rc.builtin && p.verdict === "fail" && !p.unauthorized && p.to && !stoppingNow() && !dryRun && !(await republish())) republishFailed = true;
+      if (ordered(rc) && p.verdict === "fail" && !p.unauthorized && p.to && !stoppingNow() && !dryRun && !(await republish())) republishFailed = true;
       if (p.ended) {
         b.rcNotes.push(`${f}: after owed by an earlier run`);
         continue;
@@ -390,7 +390,7 @@ export async function releaseChecksSection(rt: RunCtx) {
             await savePending(rcEnv, p).catch((e) => log.push(`  release check ${f}: WARNING — the pending record could not be saved (${errText(e)}); the removal is tried anyway`));
             if (!(await invalidateRecord(rcEnv, p, () => savePending(rcEnv, p)))) {
               republishFailed = true;
-              b.rcNotes.push(`${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v)).join(", ")} still to be removed (followers read it until it is gone)`);
+              b.rcNotes.push(`${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v, p.folder)).join(", ")} still to be removed (followers read it until it is gone)`);
             }
           }
           continue;
@@ -406,7 +406,7 @@ export async function releaseChecksSection(rt: RunCtx) {
             republishFailed = true;
             b.failed.push(`release-check:${f}`);
             b.flagged = true;
-            b.rcNotes.push(`${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v)).join(", ")} still to be removed (followers read it until it is gone)`);
+            b.rcNotes.push(`${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v, p.folder)).join(", ")} still to be removed (followers read it until it is gone)`);
           }
           delete p.verdict;
           delete p.tail;
@@ -433,7 +433,7 @@ export async function releaseChecksSection(rt: RunCtx) {
       // keg) is compared to it every time, and another release is a confirmed fail, never adopted.
       if ((rc.builtin || p.gated) && !stoppingNow() && !dryRun) await failUnauthorized(rcEnv, p, () => savePending(rcEnv, p));
       // A saved PASS whose sweep record is missing or says something else (the run died between the two writes) is published again: followers never wait on a verdict already made.
-      if (rc.builtin && !stoppingNow() && !dryRun && p.to && !p.unauthorized && p.verdict === "pass" && !(await republish())) {
+      if (ordered(rc) && !stoppingNow() && !dryRun && p.to && !p.unauthorized && p.verdict === "pass" && !(await republish())) {
         republishFailed = true;
         // Nothing else is decided or pruned before the PASS is published: the next run publishes it, every run until it lands.
         continue;
@@ -700,8 +700,9 @@ export async function releaseChecksSection(rt: RunCtx) {
         },
         scan: (expect) => kegPids(rt, p.rack, expect),
       });
-      // A fail whose record could not be written inside the deciding run: the rollback went on, the pending record stays until the failed record lands.
-      if (rc.builtin && p.verdict === "fail" && !p.unauthorized && p.to && !stoppingNow() && !dryRun && !(await republish())) republishFailed = true;
+      // A fail whose record could not be written inside the deciding run: the rollback went on, the pending record stays until the failed record lands. A pass is published here for a check of the
+      // config's own: the built-in one's verify command writes its record itself.
+      if (ordered(rc) && (p.verdict === "fail" || (!rc.builtin && p.verdict === "pass" && !p.rolledBack)) && !p.unauthorized && p.to && !stoppingNow() && !dryRun && !(await republish())) republishFailed = true;
       if (d.flag) {
         b.flagged = true;
         b.rcNotes.push(d.flag);

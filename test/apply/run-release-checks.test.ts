@@ -3952,3 +3952,20 @@ describe("before says not now (exit 75), couldNotRun, and the hooks' environment
   });
 
 });
+
+const ORDERED = { ...CHECK, canaryOrder: [testConfig().host, "z"], sweepRead: ["/r", "gadget"] };
+const REC = "/state.test/sweep/gadget/1.3.0.json";
+describe("ordered release check: records", () => {
+  const rec = (r: Awaited<ReturnType<typeof rcRun>>) => (r.files.has(REC) ? JSON.parse(r.files.get(REC)!).status : undefined);
+  test("PASS writes verified, confirmed fail writes failed, no verdict writes nothing", async () => {
+    expect(rec(await rcRun({ cfg: { releaseChecks: [ORDERED] } }))).toBe("verified");
+    expect(rec(await rcRun({ cfg: { releaseChecks: [ORDERED] }, check: { "1.3.0": [1, 1] } }))).toBe("failed");
+    expect(rec(await rcRun({ cfg: { releaseChecks: [ORDERED] }, check: { "1.3.0": [2] } }))).toBeUndefined();
+    expect(rec(await rcRun({ cfg: { releaseChecks: [ORDERED] }, check: { "1.3.0": [75] } }))).toBeUndefined();
+  });
+  test("a revision keg is recorded under its own name, and a check without an order writes none", async () => {
+    const r = await rcRun({ cfg: { releaseChecks: [ORDERED] }, candidate: "1.3.0_1" });
+    expect(r.files.has("/state.test/sweep/gadget/1.3.0_5f1.json")).toBe(true);
+    expect([...(await rcRun()).files.keys()].filter((k) => k.includes("/sweep/"))).toEqual([]);
+  });
+});

@@ -56,6 +56,8 @@ export interface PendingCheck {
   from: string;
   /** The version in use after it; absent while the upgrade has not completed or it could not be read. */
   to?: string;
+  /** An ordered check of the config's own (canaryOrder): the formula its sweep records are filed under. Absent: tailscale's folder. */
+  folder?: string;
   /** `before` ran: `after` is owed unless a verdict says otherwise. */
   beforeRan: boolean;
   /** The tailscale sweep: the one version the upgrade was authorized to install (the turn was decided on it), written before brew upgrade runs. An installed version that is another release is a confirmed fail. */
@@ -165,6 +167,9 @@ export const HOOK_VARS = ["GATE_FORMULA", "GATE_FROM", "GATE_VERSION", "GATE_RES
 
 /** What the check said, as after reads it: pass, fail (the new version failed and the restored one passed) or none (no verdict yet: a stop; kept is made in hookEnv). */
 export const gateResult = (p: Pick<PendingCheck, "verdict" | "restoredVerdict">): "pass" | "fail" | "none" | "unjudged" => (p.restoredVerdict === "pass" ? (p.verdict === "unjudged" ? "unjudged" : "fail") : p.verdict === "pass" ? "pass" : "none");
+
+/** A check whose verdicts the hosts after this one read: tailscale's built-in one, or one with an order. */
+export const ordered = (rc: ReleaseCheck) => !!rc.builtin || !!rc.canaryOrder;
 
 /** The exit code of a check command that means "not judged": the version is neither good nor bad (never a hold at the first answer, a count instead). */
 export const UNJUDGED_RC = 75;
@@ -682,7 +687,7 @@ export async function failedRecord(env: Pick<ReleaseEnv, "writeFile" | "stateDir
   await save();
   const rec: SweepRecord = { host: env.host, version, status: "failed", at: env.stamp };
   try {
-    await env.writeFile(recordPath(env.stateDir, version), recordText(rec));
+    await env.writeFile(recordPath(env.stateDir, version, p.folder), recordText(rec));
   } catch (e) {
     env.log.push(`  release check ${p.formula}: WARNING — the failed sweep record for ${version} could not be written (${e instanceof Error ? e.message : String(e)}); the rollback goes on`);
   }
@@ -756,8 +761,8 @@ export async function installedAbove(env: Pick<ReleaseEnv, "listDir" | "isDir">,
  * Why this host may not delete its sweep record of `version`: undefined when there is none or it names this host (only that one is this host's to remove). A record that names another
  * host, no host or a non-string one, is not a record, or cannot be read is held, named, the file left as it is (the same way out as a stale record: remove it by hand).
  */
-export async function candidateRecordHold(env: Pick<ReleaseEnv, "readFile" | "stateDir" | "host">, version: string): Promise<string | undefined> {
-  const path = recordPath(env.stateDir, version);
+export async function candidateRecordHold(env: Pick<ReleaseEnv, "readFile" | "stateDir" | "host">, version: string, folder?: string): Promise<string | undefined> {
+  const path = recordPath(env.stateDir, version, folder);
   let text: string | undefined;
   try {
     text = await env.readFile(path);
@@ -829,8 +834,8 @@ export async function invalidateRecord(env: Pick<ReleaseEnv, "readFile" | "remov
   if (!p.invalidate?.length) return true;
   const left: string[] = [];
   for (const v of p.invalidate) {
-    const path = recordPath(env.stateDir, v);
-    const held = await candidateRecordHold(env, v);
+    const path = recordPath(env.stateDir, v, p.folder);
+    const held = await candidateRecordHold(env, v, p.folder);
     if (held !== undefined) {
       left.push(v);
       env.log.push(`  release check ${p.formula}: WARNING — ${held} — not removed, asked again next run`);
