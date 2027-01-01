@@ -4062,3 +4062,22 @@ describe("ordered release check: review fixes", () => {
     expect([...r.files.keys()].filter((k) => k.includes("/tailscale-sweep/"))).toEqual([]);
   });
 });
+
+describe("ordered release check: what it reads and says", () => {
+  test("a version in use is recorded when its check prints much and exits 0", async () => {
+    // As realExec: without the log-only option a command over the output bound is stopped, rc 125.
+    const answer = (line: string, _argv: string[], opt: Parameters<Exec>[1]) => (line === "/opt/gate.test/check" ? { rc: opt?.tail ? 0 : 125, out: "x\n", err: "" } : undefined);
+    const r = await rcRun({ cfg: { releaseChecks: [ORDERED] }, startLinked: "1.3.0", script: { formulas: "", verbose: "" }, answer });
+    expect(r.files.has(REC)).toBe(true);
+  });
+  test("a hold of an ordered formula names its own keys, never tailscale's", async () => {
+    const follow = { ...CHECK, canaryOrder: ["a", testConfig().host], sweepRead: ["/r", "gadget"] };
+    const said = async (c: typeof follow, rc: number) => {
+      const r = await rcRun({ cfg: { releaseChecks: [c] }, answer: (line: string) => (line === "/r gadget 1.3.0" ? { rc, out: "", err: "" } : undefined) });
+      return r.res.log.filter((l) => l.includes("holding gadget")).join("\n");
+    };
+    expect(await said({ ...follow, canaryOrder: ["a"] }, 0)).toContain(`host ${testConfig().host} is not in canaryOrder (refused)`);
+    expect(await said(follow, 1)).toContain("sweepRead gave no answer");
+    for (const s of [await said({ ...follow, canaryOrder: ["a"] }, 0), await said(follow, 1)]) expect(s).not.toContain("tailscale");
+  });
+});

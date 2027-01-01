@@ -1103,6 +1103,8 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
   // The mark's time is this attempt's own (read here, not the run's start): a result line stamped before the attempt began never counts.
   const rootCopyMark = rc.builtin && cfg.tailscaleRootCopy ? markFor(cfg.tailscaleRootCopy, new Date()) : undefined;
   const p: PendingCheck = { formula: f, full, rack, from: view.current, trusted, beforeRan: false, at: stamp, ...(authorized !== undefined ? { gated: authorized } : {}), ...(rootCopyMark ? { rootCopy: rootCopyMark } : {}), ...(!rc.builtin && rc.canaryOrder ? { folder: f } : {}) };
+  // What a hold of this attempt is filed under: a check of the config's own is no tailscale sweep.
+  const lane = p.folder ? "sweep" : "tailscale sweep";
   // The config's busy check, right before this formula's own attempt (not at planning: a job can start while earlier formulae upgrade) and before any sweep record or
   // pending write: busy is a plain hold, nothing written, and the next run asks again. The owner restart asks again too (run-release.ts).
   if (gated !== undefined && !p.folder && cfg.tailscaleBusyCheck) {
@@ -1125,7 +1127,7 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
       log.push(`  ${f}: not upgraded — ${held}; nothing is installed`);
       b.rcNotes.push(`${f} not upgraded, ${held.replaceAll(";", ",")}`);
       b.flagged = true;
-      holdOf(b, "formula", full, `tailscale sweep: ${held}`);
+      holdOf(b, "formula", full, `${lane}: ${held}`);
       return "held";
     }
     try {
@@ -1135,7 +1137,7 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
       log.push(`  ${f}: not upgraded — ${why}; nothing is installed`);
       b.rcNotes.push(`${f} not upgraded, ${why}`);
       b.flagged = true;
-      holdOf(b, "formula", full, `tailscale sweep: ${why}`);
+      holdOf(b, "formula", full, `${lane}: ${why}`);
       const marked: PendingCheck = { ...p, invalidate: [gated], ended: true };
       try {
         await savePending(rcEnv, marked);
@@ -1194,10 +1196,10 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
     const fresh = await brewView(rcEnv.exec, cfg.brew, full, kegDirFor(rcEnv));
     if (fresh?.candidate !== gated || fresh.current !== p.from || (rc.builtin && fresh.opt !== p.from)) {
       // Not the version the turn was decided on, or the version in use is no longer the one the rollback would return to (or cannot be read: no install on an unreadable baseline).
-      const why = fresh?.candidate !== gated ? `brew now offers ${fresh?.candidate ?? "no version"}, the tailscale sweep decided on ${gated}` : rc.builtin && fresh.opt !== p.from ? `the opt link ${fresh.optState === "unread" ? "could not be read" : fresh.opt ? `names ${fresh.opt}` : "is missing or names no keg"}, not the ${p.from} it would roll back to` : `the version in use is ${fresh.current ?? "unreadable"}, not the ${p.from} it would roll back to`;
+      const why = fresh?.candidate !== gated ? `brew now offers ${fresh?.candidate ?? "no version"}, the ${lane} decided on ${gated}` : rc.builtin && fresh.opt !== p.from ? `the opt link ${fresh.optState === "unread" ? "could not be read" : fresh.opt ? `names ${fresh.opt}` : "is missing or names no keg"}, not the ${p.from} it would roll back to` : `the version in use is ${fresh.current ?? "unreadable"}, not the ${p.from} it would roll back to`;
       log.push(`  ${f}: not upgraded — ${why}; the next run decides again`);
       b.rcNotes.push(`${f} not upgraded, ${fresh?.candidate !== gated ? `the candidate changed from ${gated}` : "the baseline changed or could not be read"}`);
-      holdOf(b, "formula", full, `tailscale sweep: ${fresh?.candidate !== gated ? `the candidate changed from ${gated}` : "the version in use changed or could not be read"}`);
+      holdOf(b, "formula", full, `${lane}: ${fresh?.candidate !== gated ? `the candidate changed from ${gated}` : "the version in use changed or could not be read"}`);
       rcPending.delete(f);
       rcThisRun.delete(f);
       rt.rcStopOff.get(f)?.();
@@ -1263,7 +1265,7 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
       const turn: Turn = sweepLock.held === false
         ? { go: false, why: sweepLock.why }
         : view?.candidate
-          ? await sweepTurn({ exec: x, host: cfg.host, order: own.canaryOrder, read: own.sweepRead, version: view.candidate })
+          ? await sweepTurn({ exec: x, host: cfg.host, order: own.canaryOrder, read: own.sweepRead, version: view.candidate, keys: { order: "canaryOrder", read: "sweepRead" } })
           : { go: false, why: "the version to install could not be read" };
       if (turn.go) {
         keep.push(n);

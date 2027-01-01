@@ -111,14 +111,14 @@ export interface Turn {
  * Whether `host` may upgrade now. `records` is what the reader printed for the version (undefined: no reader, or it failed); `readerSet` says which.
  * A host not in the order is refused; the first host needs no record; any other needs every host before it verified and none failed.
  */
-export function turnFor(host: string, order: readonly string[], records: ReadonlyMap<string, SweepRead> | undefined, readerSet: boolean): Turn {
+export function turnFor(host: string, order: readonly string[], records: ReadonlyMap<string, SweepRead> | undefined, readerSet: boolean, keys = { order: "tailscaleCanaryOrder", read: "tailscaleSweepRead" }): Turn {
   if (!order.length) return { go: false, why: "no tailscaleCanaryOrder is set: no host upgrades tailscale until the config lists the hosts, canary first" };
   const i = order.indexOf(host);
-  if (i < 0) return { go: false, why: `host ${host} is not in tailscaleCanaryOrder (refused)` };
+  if (i < 0) return { go: false, why: `host ${host} is not in ${keys.order} (refused)` };
   if (i === 0) return { go: true };
   const before = order.slice(0, i);
-  if (!readerSet) return { go: false, why: `waiting for ${before.at(-1)}: tailscaleSweepRead not set` };
-  if (!records) return { go: false, why: `waiting for ${before.at(-1)}: tailscaleSweepRead gave no answer` };
+  if (!readerSet) return { go: false, why: `waiting for ${before.at(-1)}: ${keys.read} not set` };
+  if (!records) return { go: false, why: `waiting for ${before.at(-1)}: ${keys.read} gave no answer` };
   for (const h of before) if (records.get(h) === "failed") return { go: false, why: `the sweep stopped at ${h}: its verify failed` };
   const unread = before.flatMap((h) => {
     const s = records.get(h);
@@ -163,8 +163,8 @@ export async function readSweep(exec: Exec, argv: readonly string[], version: st
 }
 
 /** The turn of this host for one version: reads only when it must (not the first host, a reader set). */
-export async function sweepTurn(a: { exec: Exec; host: string; order: readonly string[]; read: readonly string[] | undefined; version: string }): Promise<Turn> {
+export async function sweepTurn(a: { exec: Exec; host: string; order: readonly string[]; read: readonly string[] | undefined; version: string; keys?: { order: string; read: string } }): Promise<Turn> {
   const i = a.order.indexOf(a.host);
-  if (i <= 0 || !a.read) return turnFor(a.host, a.order, undefined, a.read !== undefined);
-  return turnFor(a.host, a.order, await readSweep(a.exec, a.read, a.version), true);
+  if (i <= 0 || !a.read) return turnFor(a.host, a.order, undefined, a.read !== undefined, a.keys);
+  return turnFor(a.host, a.order, await readSweep(a.exec, a.read, a.version), true, a.keys);
 }

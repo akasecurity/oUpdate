@@ -698,7 +698,7 @@ export async function failUnauthorized(env: Pick<ReleaseEnv, "writeFile" | "read
   // The comparison is exact (a revision `1.80.2_1` is not `1.80.2`). A record with no authorized version (written before it was kept) authorizes nothing.
   // A saved PASS is no authorization: only a pass of the authorized version stands (a record with a PASS and no authorized version is legacy).
   if (!p.to || p.to === p.gated || (p.verdict && !(p.verdict === "pass" && !p.rolledBack))) return false;
-  return failNotVerified(env, p, save, p.gated ? `installed ${p.to}, the tailscale sweep decided on ${p.gated}` : `installed ${p.to} with no authorized version on the record`);
+  return failNotVerified(env, p, save, p.gated ? `installed ${p.to}, the ${p.folder ? "sweep" : "tailscale sweep"} decided on ${p.gated}` : `installed ${p.to} with no authorized version on the record`);
 }
 
 /** The confirmed fail of a version that was never verified, with the rollback and hold of any fail; its sweep record is removed (see failUnauthorized). */
