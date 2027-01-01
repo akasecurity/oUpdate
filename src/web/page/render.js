@@ -36,9 +36,9 @@ export function render(doc, root, model) {
       const name = el("span", inside ? "lab" : "lab out", ...label(r), r.checked ? null : ", not checked last night");
       if (inside) bar.append(name);
       const lane = el("div", r.checked ? "lane" : "lane old", bar, inside ? null : name);
-      return el("li", "br", el("p", "pn", ...label(r), note(r)), lane, el("p", "nu", el("b", "", String(r.days)), r.days === 1 ? "day" : "days"));
+      return el("li", "br", el("p", "pn", ...label(r), note(r)), lane, r.days === 0 ? el("p", "nu", "new today") : el("p", "nu", el("b", "", String(r.days)), r.days === 1 ? "day" : "days"));
     };
-    const axis = el("div", "br axr", el("div", "ax", el("span", "", "4 weeks"), el("span", "", "3"), el("span", "", "2"), el("span", "", "1"), el("span", "", model.software.today)));
+    const axis = el("div", "br axr", el("div", "ax", el("span", "", "4 weeks", el("i", "ago", " ago")), el("span", "", "3"), el("span", "", "2"), el("span", "", "1"), el("span", "", model.software.today)));
     return el(
       "section",
       "cell bh",

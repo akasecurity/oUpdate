@@ -1,8 +1,11 @@
 :root{--bg:#12181f;--card:#1b2531;--you:#3b3413;--fg:#fff;--fg2:#b6c0c9;--mint:#00e0b8;--own:#a9bdcc;--out:#54697d;--red:#ff8a80}
+@font-face{font-family:"Hanken";src:url(/HankenGrotesk-VF.ttf) format("truetype");font-weight:100 900;font-display:swap}
+@font-face{font-family:"Public";src:url(/PublicSans-VF.ttf) format("truetype");font-weight:100 900;font-display:swap}
 *{box-sizing:border-box;margin:0;padding:0}
 html{background:var(--bg);color-scheme:dark}
-body{padding:0 14px 12px;font:400 14px/1.45 system-ui,sans-serif;color:var(--fg);font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased;overflow-wrap:anywhere}
-ul{list-style:none}em{font-style:normal}
+body{padding:0 14px 12px;font:400 14px/1.45 "Public",system-ui,sans-serif;color:var(--fg);font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased;overflow-wrap:anywhere}
+ul{list-style:none}em{font-style:normal}.ago{font-style:normal}
+h2,.olo,.nu b,.gb{font-family:"Hanken",system-ui,sans-serif}
 h2{font-weight:300;font-size:24px;line-height:1.18;letter-spacing:-.02em;margin-top:6px;text-wrap:balance}
 h3{font-size:13px;font-weight:600}
 small,em{display:block;font-size:12.5px;line-height:1.4;color:var(--fg2)}
@@ -86,4 +89,5 @@ main{display:flex;flex-direction:column;align-items:stretch}
 .nu b{font-size:26px;line-height:28px}
 .axr .ax{grid-column:1/-1}
 .bl{gap:11px}
+.ago{display:none}
 }

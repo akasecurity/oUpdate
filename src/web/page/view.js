@@ -41,7 +41,16 @@ function reading(s, now) {
   return { ended, current: s.lastRun !== null && fresh(ended, now) };
 }
 
-function versions(from, to) {
+/** What stands before a comma: the rest is a build hash, which tells a reader nothing. */
+const plain = (version) => version.split(",")[0];
+/** Several installed versions are listed with ", ": the newest of them. */
+const newest = (list) => list.split(", ").sort((a, b) => a.localeCompare(b, "en-US", { numeric: true })).pop();
+
+/** Only what is shown: the status file keeps the full strings. */
+function versions(whole, next) {
+  const from = whole && plain(newest(whole));
+  const to = next && plain(next);
+  if (from && to && from === to) return `${to}, a newer build`;
   if (from && to) return `${from} to ${to}`;
   if (to) return `to ${to}`;
   return from ? `from ${from}, new version not known` : "version not known";
@@ -71,7 +80,9 @@ function software(s, now) {
 
   const lines = [];
   if (s.now === "running") lines.push("A run is under way. What is shown is from before it.");
-  lines.push(s.disk ? `${freeGb(s.disk.freeBytes)} of ${Math.round(s.disk.totalBytes / 1e9)} GB of the disk ${current ? "are" : "were"} free.` : "Free disk space is not known.");
+  if (s.disk) lines.push(`${freeGb(s.disk.freeBytes)} of ${Math.round(s.disk.totalBytes / 1e9)} GB of the disk ${current ? "are" : "were"} free.`);
+  // Without model folders there is nothing a reader could do with it.
+  else if (s.models.state !== "not-configured") lines.push("Free disk space is not known.");
   if (s.disk && !oldListing(s, now) && s.models.entries.some((e) => isUnclaimed(e) && e.bytes > 0)) lines.push("Model copies below can make room.");
   // A time that has passed is no next run.
   if (s.nextRun && new Date(s.nextRun) > now) lines.push(`Next run: ${when(s.nextRun, now)}.`);
@@ -166,18 +177,22 @@ function lastRun(s, now) {
   const ended = new Date(run.ended);
   // An older run is not "last night".
   const recent = fresh(ended, now);
-  const times = recent ? `${clock(new Date(run.started))} to ${clock(ended)}` : `${when(run.started, now)} to ${when(run.ended, now)}`;
+  const started = new Date(run.started);
+  const [from, to] = recent ? [clock(started), clock(ended)] : [when(run.started, now), when(run.ended, now)];
+  const times = from === to ? from : `${from} to ${to}`;
+  // "Last night" only for a run that started in the night.
+  const night = recent && (started.getHours() >= 20 || started.getHours() < 6);
   const failed = s.failed.map((f) => ({ name: f.name, text: f.text ?? "Why it failed is not recorded" }));
   const nFailed = failed.length + (s.left?.failed ?? 0);
   const nUpdated = run.upgraded.length + (s.left?.upgraded ?? 0);
   const notes = run.ok ? [] : [`The run did not end well (exit code ${run.rc}).`];
   const headline = nFailed ? `${nFailed} failed, ${nUpdated} updated` : nUpdated ? `${nUpdated} updated` : "Nothing was updated";
   const cut = [s.left?.failed ? `${s.left.failed} more failed` : "", s.left?.upgraded ? `${s.left.upgraded} more updated` : ""].filter(Boolean).join(" and ");
-  return { title: recent ? "Last night" : "Last run", times, headline, notes, failed, updated: run.upgraded, more: cut ? `${cut} are not listed.` : null };
+  return { title: night ? "Last night" : "Last run", times, headline, notes, failed, updated: run.upgraded, more: cut ? `${cut} are not listed.` : null };
 }
 
 /** The page's content; null for anything that is not a version 1 status. */
 export function view(s, now) {
   if (s?.format !== "oupdate.status" || s.version !== 1) return null;
-  return { computer: s.computer, readAt: s.lastRun ? `From the run that ended ${dated(reading(s, now).ended)}` : "No run has finished yet", software: software(s, now), held: held(s), models: models(s, now), last: lastRun(s, now) };
+  return { computer: s.computer, readAt: s.lastRun ? `As of ${when(s.lastRun.ended, now)}` : "No run has finished yet", software: software(s, now), held: held(s), models: models(s, now), last: lastRun(s, now) };
 }
