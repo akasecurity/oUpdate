@@ -251,8 +251,9 @@ export async function composeStep(
   // A failure kept for a service: a rollback marker is not one.
   const failedOf = (name: string) => (kept[name]?.rollback ? undefined : kept[name]);
   // soft: a hung docker is returned as a timeout for this step to report, never a failed phase of the run.
-  const x = async (argv: string[], timeoutMs = READ_TIMEOUT_MS) => {
-    const res = await exec(argv, { cwd: c.composeDir, soft: true, timeoutMs });
+  // env is added to the command's own environment: what must not stand in the command's text never goes on its command line.
+  const x = async (argv: string[], timeoutMs = READ_TIMEOUT_MS, env?: Record<string, string>) => {
+    const res = await exec(argv, { cwd: c.composeDir, soft: true, timeoutMs, ...(env ? { env } : {}) });
     if (res.timedOut) throw new Skip(`${argv.slice(0, 3).join(" ")} timed out`, true);
     return res;
   };
@@ -399,6 +400,10 @@ export async function composeStep(
         continue;
       }
       const platform = chosen.platform;
+      // The value stays the project's own text even when it is understood: docker takes the pull's platform from the command's
+      // own environment, so it never stands in the command line (which a run logs whole when it stops a command); and a
+      // manifest error names the platform it was asked for, so it is taken out of docker's answer before it is logged.
+      const hide = (text: string) => (platform === undefined ? text : text.split(platform).join("<platform>"));
       const repo = ref.replace(/(?<=[^/]):[^/:@]+$/, "");
       const dig = await x(["docker", "buildx", "imagetools", "inspect", "--format", "{{.Manifest.Digest}}", ref]);
       const digest = dig.out.trim();
@@ -412,11 +417,11 @@ export async function composeStep(
         continue;
       }
       const byDigest = `${repo}@${digest}`;
-      const pull = await x(["docker", "pull", "--quiet", ...(platform ? ["--platform", platform] : []), byDigest], PULL_TIMEOUT_MS);
+      const pull = await x(["docker", "pull", "--quiet", byDigest], PULL_TIMEOUT_MS, platform === undefined ? undefined : { DOCKER_DEFAULT_PLATFORM: platform });
       if (pull.rc !== 0) {
         if (noAnswer(pull)) outage = true;
         flags.push(`flag: HELD service ${name}, pull failed`);
-        lines.push(`compose: pull ${name} rc ${pull.rc}: ${pull.err.trim().split("\n")[0] ?? ""}`);
+        lines.push(`compose: pull ${name} rc ${pull.rc}: ${hide(pull.err.trim().split("\n")[0] ?? "")}`);
         continue;
       }
       const pulled = (await read(["docker", "image", "inspect", "--format", "{{.Id}}", byDigest], `pulled image of ${name}`)).trim();

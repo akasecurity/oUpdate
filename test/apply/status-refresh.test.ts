@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { refreshMain, type RefreshDeps } from "../../src/apply/status-refresh.ts";
-import { STATUS_USAGE } from "../../src/apply/status.ts";
+import { STATUS_MAX_BYTES, STATUS_USAGE } from "../../src/apply/status.ts";
 import type { Exec } from "../../src/apply/exec.ts";
 import { realFs, type ApplyFs } from "../../src/apply/fs.ts";
 
@@ -140,6 +140,68 @@ describe("status --refresh", () => {
     expect(await s.run()).toBe(0);
     expect(s.doc().held[1]).toMatchObject({ kind: null, reason: null, findings: null });
     expect(s.doc().failed).toEqual([{ name: "bad-a", text: null }]);
+  });
+
+  test("a carried hold shows the versions its own run judged, not a later dry run's", async () => {
+    // Fails on: the from/to merge of a known hold in buildRefresh (status-refresh.ts): the freshness record's versions won, so a
+    // later dry run's 3.0 was printed beside the reason the run had given for 2.0, which that run never judged.
+    const duck = { id: "formula:duckdb", kind: "formula", name: "duckdb", from: "1.0", to: "2.0", reason: { code: "review", text: "review FLAG" }, findings: "opens a socket", undo: "yes", canAllow: false };
+    const fresh = { ...FRESH, entries: FRESH.entries.map((e) => (e.name === "duckdb" ? { ...e, to: "3.0" } : e)) };
+    const s = setup({ last: LAST, fresh, previous: { ...previous(STARTED), held: [duck] } });
+    expect(await s.run()).toBe(0);
+    expect(s.doc().held.find((h: { name: string }) => h.name === "duckdb")).toMatchObject({ from: "1.0", to: "2.0", reason: { code: "review", text: "review FLAG" } });
+  });
+
+  test("holds cut from the previous file of the same run stay counted in left.held", async () => {
+    // Fails on: buildRefresh (status-refresh.ts): it never read the previous file's left.held, and statusText recounts from the
+    // list that the earlier write had already cut, so a third-party tap hold was gone from the file and its count alike. The two
+    // cut holds are ones no record names: both of last-run.json's named holds stand in the previous file, so nothing recovers them.
+    const duck = { id: "formula:duckdb", kind: "formula", name: "duckdb", from: "1.0", to: "2.0", reason: { code: "review", text: "review FLAG" }, findings: null, undo: null, canAllow: false };
+    const prev = { ...previous(STARTED), held: [duck, ...previous(STARTED).held], left: { held: 2, behind: 0, failed: 0, upgraded: 0 } };
+    const s = setup({ last: LAST, fresh: FRESH, previous: prev });
+    expect(await s.run()).toBe(0);
+    const d = s.doc();
+    expect(d.held.map((h: { name: string }) => h.name)).toEqual(["duckdb", "mystery"]);
+    expect(d.left).toEqual({ held: 2, behind: 0, failed: 0, upgraded: 0 });
+  });
+
+  test("a hold the previous file cut but last-run.json names is shown, not counted as left, and a second refresh stays so", async () => {
+    // Fails on: the lostHeld carry in buildRefresh (status-refresh.ts): it added the previous file's whole left.held, but this
+    // refresh rebuilds a cut hold that last-run.json names by name, so that hold stood in the listing and in left.held at once,
+    // and every refit of the file added the same holds to left.held again.
+    const s = setup({ last: LAST, fresh: FRESH, previous: { ...previous(STARTED), left: { held: 1, behind: 0, failed: 0, upgraded: 0 } } });
+    expect(await s.run()).toBe(0);
+    const d = s.doc();
+    expect(d.held.map((h: { name: string }) => h.name)).toEqual(["duckdb", "mystery"]);
+    expect(d.left).toEqual({ held: 0, behind: 0, failed: 0, upgraded: 0 });
+    // Refresh the file just written: duckdb and mystery are in its listing, so nothing is recovered and nothing is counted.
+    const s2 = setup({ last: LAST, fresh: FRESH, previous: d });
+    expect(await s2.run()).toBe(0);
+    expect(s2.doc().left).toEqual({ held: 0, behind: 0, failed: 0, upgraded: 0 });
+  });
+
+  test("a carried hold count never takes the file past the size bound", async () => {
+    // Fails on: countLostHolds (status-refresh.ts): it added digits to left.held after statusText had stopped the 256 KiB
+    // check, so a first-fit file ending near the bound grew past it, and readStatusText then refused the new file: the next
+    // refresh would keep nothing of this run. Each of the behind entries, pushed from one to ten days, adds one byte, so the
+    // file crosses the bound while K grows. Both of last-run.json's holds stand in the previous file, so nothing is recovered
+    // and the whole count carries. The fix pays for digits that do not fit with the last hold of the listing, joined to the
+    // counted losses: that shows as left.held above the carried count, which the loop ends on.
+    const LOST = 10 ** 15 + 5; // sixteen digits over the file's "0": fifteen bytes.
+    const entry = (id: string, kind: string, name: string) => ({ id, kind, name, reason: null, findings: null, undo: null, canAllow: null });
+    const previousFile = { ...previous(STARTED), held: [entry("formula:duckdb", "formula", "duckdb"), entry("cask:mystery", "cask", "mystery")], failed: [], left: { held: LOST, behind: 0, failed: 0, upgraded: 0 } };
+    let sawBump = false;
+    for (let K = 0; K <= 700 && !sawBump; K++) {
+      const fresh = { checked: { formula: "2026-10-22" }, entries: Array.from({ length: 2000 }, (_, i) => ({ kind: "formula", name: `p${String(i).padStart(4, "0")}${"x".repeat(19)}`, from: "1", to: "2", first: i < K ? "2026-10-12" : "2026-10-21" })) };
+      const s = setup({ last: LAST, fresh, previous: previousFile });
+      expect(await s.run()).toBe(0);
+      const text = readFileSync(join(s.dir, "status.json"), "utf8");
+      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(STATUS_MAX_BYTES);
+      const doc = JSON.parse(text) as { left: { held: number }; held: { name: string }[] };
+      expect(doc.held.map((h) => h.name)).toEqual(doc.left.held > LOST ? ["duckdb"] : ["duckdb", "mystery"]);
+      sawBump = doc.left.held > LOST;
+    }
+    expect(sawBump).toBe(true);
   });
 
   test.each([

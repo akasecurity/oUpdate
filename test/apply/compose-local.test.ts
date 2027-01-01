@@ -60,6 +60,8 @@ function fake(o: { digestErr?: string; digestTimedOut?: boolean; pullErr?: strin
   const cwds: (string | undefined)[] = [];
   const tms: (number | undefined)[] = [];
   const forced: (boolean | undefined)[] = [];
+  // The DOCKER_DEFAULT_PLATFORM each `docker pull` was given in its own environment (undefined: none).
+  const plats: (string | undefined)[] = [];
   let probes = 0;
   let pullRan = false;
   let refTo = running0(o);
@@ -107,7 +109,10 @@ function fake(o: { digestErr?: string; digestTimedOut?: boolean; pullErr?: strin
     if (o.noBuildx && line.startsWith("docker buildx imagetools inspect ")) return { rc: 125, out: "", err: "unknown flag: --format" };
     if (o.digestTimedOut && line.startsWith("docker buildx imagetools inspect ")) return { rc: 124, out: "", err: "", timedOut: true };
     if (line.startsWith("docker buildx imagetools inspect ")) return o.digestRc ? { rc: o.digestRc, out: "", err: o.digestErr ?? "unauthorized" } : ok(`${DIGEST}\n`);
-    if (/^docker pull --quiet (--platform \S+ )?\S+@sha256:[0-9a-f]{64}$/.test(line)) return { rc: o.pull ?? 0, out: "", err: o.pull ? (o.pullErr ?? "pull access denied") : "" };
+    if (/^docker pull --quiet \S+@sha256:[0-9a-f]{64}$/.test(line)) {
+      plats.push(eo?.env?.DOCKER_DEFAULT_PLATFORM);
+      return { rc: o.pull ?? 0, out: "", err: o.pull ? (o.pullErr ?? "pull access denied") : "" };
+    }
     if (/^docker image inspect --format \{\{\.Id\}\} \S+@sha256:/.test(line)) return ok(`${o.pulled ?? NEW}\n`);
     if (o.inspectRc && /^docker image inspect --format \{\{\.Id\}\} /.test(line)) return { rc: o.inspectRc, out: "", err: "no such image" };
     if (line === `docker image inspect --format {{.Id}} ${A}`) return ok(`${o.pulled ?? NEW}\n`);
@@ -157,7 +162,7 @@ function fake(o: { digestErr?: string; digestTimedOut?: boolean; pullErr?: strin
     }
     return { rc: 127, out: "", err: "unexpected" };
   };
-  return { x, calls, cwds, tms, forced, time, ref: () => refTo };
+  return { x, calls, cwds, tms, forced, plats, time, ref: () => refTo };
 }
 
 function reviewer(answer: string | Error) {
@@ -530,10 +535,12 @@ describe("composeStep", () => {
       expect(changes(bare.calls)).toEqual([`docker pull --quiet registry.example:5000/team/app-a@${DIGEST}`]);
     });
     test("the pull is of the platform the service names, else the project's DOCKER_DEFAULT_PLATFORM, else none", async () => {
-      // Fails on: the argv of the digest pull in composeStep (compose-local.ts): with no --platform an amd64 service on an arm64 host pulls the wrong image or none.
+      // Fails on: the argv and the environment of the digest pull in composeStep (compose-local.ts): with no platform an amd64
+      // service on an arm64 host pulls the wrong image or none, and on the command line the value would reach the run log.
       const f = fake({ config: { web: { image: A, platform: "linux/amd64" } } });
       await step(f, { web: { policy: "auto" } });
-      expect(changes(f.calls)).toEqual([`docker pull --quiet --platform linux/amd64 ${REPO_A}@${DIGEST}`]);
+      expect(changes(f.calls)).toEqual([PULL_WEB]);
+      expect(f.plats).toEqual(["linux/amd64"]);
       const dir = mkdtempSync(join(tmpdir(), "oup-env-"));
       const saved = process.env.DOCKER_DEFAULT_PLATFORM;
       delete process.env.DOCKER_DEFAULT_PLATFORM;
@@ -541,10 +548,12 @@ describe("composeStep", () => {
         writeFileSync(join(dir, ".env"), "OTHER=1\nDOCKER_DEFAULT_PLATFORM=\"linux/arm64/v8\"\n");
         const g = fake();
         await composeStep({ composeDir: dir, services: { web: { policy: "auto" } } }, g.x, reviewer("APPROVE").r, { dryRun: false, now: NOW, failedChecks: memStore() });
-        expect(changes(g.calls)).toEqual([`docker pull --quiet --platform linux/arm64/v8 ${REPO_A}@${DIGEST}`]);
+        expect(changes(g.calls)).toEqual([PULL_WEB]);
+        expect(g.plats).toEqual(["linux/arm64/v8"]);
         const h = fake({ config: { web: { image: A, platform: "linux/amd64" } } });
         await composeStep({ composeDir: dir, services: { web: { policy: "auto" } } }, h.x, reviewer("APPROVE").r, { dryRun: false, now: NOW, failedChecks: memStore() });
-        expect(changes(h.calls)).toEqual([`docker pull --quiet --platform linux/amd64 ${REPO_A}@${DIGEST}`]);
+        expect(changes(h.calls)).toEqual([PULL_WEB]);
+        expect(h.plats).toEqual(["linux/amd64"]);
       } finally {
         if (saved === undefined) delete process.env.DOCKER_DEFAULT_PLATFORM;
         else process.env.DOCKER_DEFAULT_PLATFORM = saved;
@@ -555,7 +564,8 @@ describe("composeStep", () => {
       // Fails on: the PLATFORM pattern in compose-local.ts: a word with no slash is a platform compose accepts, and it was dropped.
       const f = fake({ config: { web: { image: A, platform: "amd64" } } });
       await step(f, { web: { policy: "auto" } });
-      expect(changes(f.calls)).toEqual([`docker pull --quiet --platform amd64 ${REPO_A}@${DIGEST}`]);
+      expect(changes(f.calls)).toEqual([PULL_WEB]);
+      expect(f.plats).toEqual(["amd64"]);
     });
     test("the project's .env is read as compose reads it: a trailing comment, the last of two entries, the process environment first", async () => {
       // Fails on: projectPlatform in compose-local.ts: a comment dropped the value, the first entry won, and the file won over the process environment.
@@ -564,9 +574,9 @@ describe("composeStep", () => {
         writeFileSync(join(dir, ".env"), envText);
         const g = fake();
         await composeStep({ composeDir: dir, services: { web: { policy: "auto" } } }, g.x, reviewer("APPROVE").r, { dryRun: false, now: NOW, failedChecks: memStore() });
-        return changes(g.calls);
+        return [changes(g.calls), g.plats];
       };
-      const want = (p: string) => [`docker pull --quiet --platform ${p} ${REPO_A}@${DIGEST}`];
+      const want = (p: string | undefined) => [[PULL_WEB], [p]];
       const saved = process.env.DOCKER_DEFAULT_PLATFORM;
       delete process.env.DOCKER_DEFAULT_PLATFORM;
       try {
@@ -574,9 +584,9 @@ describe("composeStep", () => {
         expect(await pulled('DOCKER_DEFAULT_PLATFORM="linux/arm64" # c\n')).toEqual(want("linux/arm64"));
         expect(await pulled("DOCKER_DEFAULT_PLATFORM='linux/arm64/v8'\n")).toEqual(want("linux/arm64/v8"));
         expect(await pulled("DOCKER_DEFAULT_PLATFORM=linux/amd64\nOTHER=1\nDOCKER_DEFAULT_PLATFORM=linux/arm64\n")).toEqual(want("linux/arm64"));
-        expect(await pulled("DOCKER_DEFAULT_PLATFORM=# nothing\n")).toEqual([`docker pull --quiet ${REPO_A}@${DIGEST}`]);
+        expect(await pulled("DOCKER_DEFAULT_PLATFORM=# nothing\n")).toEqual(want(undefined));
         process.env.DOCKER_DEFAULT_PLATFORM = "linux/s390x";
-        expect(await pulled("DOCKER_DEFAULT_PLATFORM=linux/amd64\n")).toEqual([`docker pull --quiet ${REPO_A}@${DIGEST}`]);
+        expect(await pulled("DOCKER_DEFAULT_PLATFORM=linux/amd64\n")).toEqual(want(undefined));
       } finally {
         if (saved === undefined) delete process.env.DOCKER_DEFAULT_PLATFORM;
         else process.env.DOCKER_DEFAULT_PLATFORM = saved;
@@ -588,7 +598,8 @@ describe("composeStep", () => {
       for (const p of ["x86_64", "x86-64", "linux/x86-64", "linux/x86_64", "linux/arm64/v8", "windows/amd64"]) {
         const f = fake({ config: { web: { image: A, platform: p } } });
         await step(f, { web: { policy: "auto" } });
-        expect(changes(f.calls)).toEqual([`docker pull --quiet --platform ${p} ${REPO_A}@${DIGEST}`]);
+        expect(changes(f.calls)).toEqual([PULL_WEB]);
+        expect(f.plats).toEqual([p]);
       }
     });
     test("a platform that is present but not understood holds the service, with nothing read or pulled", async () => {
@@ -603,6 +614,7 @@ describe("composeStep", () => {
       const none = fake({ config: { web: { image: A, platform: "" } } });
       await step(none, { web: { policy: "auto" } });
       expect(changes(none.calls)).toEqual([`docker pull --quiet ${REPO_A}@${DIGEST}`]);
+      expect(none.plats).toEqual([undefined]);
     });
     test("the project's .env: the colon form is read, the last entry of either form wins, and a value not understood holds the service", async () => {
       // Fails on: projectPlatform in compose-local.ts: the colon form was ignored, and a value with ${...} fell back to the native image.
@@ -613,22 +625,46 @@ describe("composeStep", () => {
         writeFileSync(join(dir, ".env"), envText);
         const g = fake();
         const res = await composeStep({ composeDir: dir, services: { web: { policy: "auto" } } }, g.x, reviewer("APPROVE").r, { dryRun: false, now: NOW, failedChecks: memStore() });
-        return { pulls: changes(g.calls), parts: res?.parts, reads: g.calls.filter((c) => c.startsWith("docker buildx imagetools")) };
+        return { pulls: changes(g.calls), plats: g.plats, parts: res?.parts, reads: g.calls.filter((c) => c.startsWith("docker buildx imagetools")) };
       };
-      const want = (p: string) => [`docker pull --quiet --platform ${p} ${REPO_A}@${DIGEST}`];
+      const want = (p: string | undefined) => [[PULL_WEB], [p]];
+      const got = async (envText: string) => {
+        const r = await run(envText);
+        return [r.pulls, r.plats];
+      };
       try {
-        expect((await run("DOCKER_DEFAULT_PLATFORM: linux/amd64\n")).pulls).toEqual(want("linux/amd64"));
-        expect((await run("export DOCKER_DEFAULT_PLATFORM: 'x86_64' # c\n")).pulls).toEqual(want("x86_64"));
-        expect((await run("DOCKER_DEFAULT_PLATFORM=linux/arm64\nDOCKER_DEFAULT_PLATFORM: linux/amd64\n")).pulls).toEqual(want("linux/amd64"));
-        expect((await run("DOCKER_DEFAULT_PLATFORM: linux/arm64\nDOCKER_DEFAULT_PLATFORM=linux/amd64\n")).pulls).toEqual(want("linux/amd64"));
+        expect(await got("DOCKER_DEFAULT_PLATFORM: linux/amd64\n")).toEqual(want("linux/amd64"));
+        expect(await got("export DOCKER_DEFAULT_PLATFORM: 'x86_64' # c\n")).toEqual(want("x86_64"));
+        expect(await got("DOCKER_DEFAULT_PLATFORM=linux/arm64\nDOCKER_DEFAULT_PLATFORM: linux/amd64\n")).toEqual(want("linux/amd64"));
+        expect(await got("DOCKER_DEFAULT_PLATFORM: linux/arm64\nDOCKER_DEFAULT_PLATFORM=linux/amd64\n")).toEqual(want("linux/amd64"));
         for (const bad of ["${P:-linux/amd64}", "$P", "linux/amd64 extra", "linux/"]) {
           const r = await run(`DOCKER_DEFAULT_PLATFORM=${bad}\n`);
           expect(r.parts).toEqual(["flag: HELD service web, DOCKER_DEFAULT_PLATFORM in .env is not understood, nothing read or pulled"]);
           expect([r.pulls, r.reads]).toEqual([[], []]);
         }
-        expect((await run("DOCKER_DEFAULT_PLATFORM=\n")).pulls).toEqual([`docker pull --quiet ${REPO_A}@${DIGEST}`]);
+        expect(await got("DOCKER_DEFAULT_PLATFORM=\n")).toEqual(want(undefined));
         process.env.DOCKER_DEFAULT_PLATFORM = "linux/s390x";
-        expect((await run("DOCKER_DEFAULT_PLATFORM=${P:-linux/amd64}\n")).pulls).toEqual([`docker pull --quiet ${REPO_A}@${DIGEST}`]);
+        expect(await got("DOCKER_DEFAULT_PLATFORM=${P:-linux/amd64}\n")).toEqual(want(undefined));
+      } finally {
+        if (saved === undefined) delete process.env.DOCKER_DEFAULT_PLATFORM;
+        else process.env.DOCKER_DEFAULT_PLATFORM = saved;
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+    test("a .env platform-like value reaches docker in the pull's own environment only, and a pull error that names it is logged without it", async () => {
+      // Fails on: the argv of the digest pull and the pull error line in composeStep (compose-local.ts): the value went on the
+      // command line, which the run logs whole when it stops a command, and docker's first error line was logged as it came.
+      const dir = mkdtempSync(join(tmpdir(), "oup-env-"));
+      const saved = process.env.DOCKER_DEFAULT_PLATFORM;
+      delete process.env.DOCKER_DEFAULT_PLATFORM;
+      try {
+        writeFileSync(join(dir, ".env"), "DOCKER_DEFAULT_PLATFORM=linux/amd64/v9\n");
+        const g = fake({ pull: 1, pullErr: "no matching manifest for linux/amd64/v9 in the manifest list" });
+        const res = await composeStep({ composeDir: dir, services: { web: { policy: "auto" } } }, g.x, reviewer("APPROVE").r, { dryRun: false, now: NOW, failedChecks: memStore() });
+        expect(changes(g.calls)).toEqual([PULL_WEB]);
+        expect(g.plats).toEqual(["linux/amd64/v9"]);
+        expect(res?.lines).toContain("compose: pull web rc 1: no matching manifest for <platform> in the manifest list");
+        expect(JSON.stringify([res?.parts, res?.lines, res?.failed])).not.toContain("amd64");
       } finally {
         if (saved === undefined) delete process.env.DOCKER_DEFAULT_PLATFORM;
         else process.env.DOCKER_DEFAULT_PLATFORM = saved;
