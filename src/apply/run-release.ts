@@ -127,6 +127,69 @@ export async function recordVersionInUse(rt: RunCtx) {
   b.rcNotes.push(`tailscale ${why.replaceAll(";", ",")}`);
 }
 
+/**
+ * recordVersionInUse for a check with an order of its own: a host that already runs the version brew offers, with no record of it (upgraded by hand, or a check that gave no verdict), runs its check on
+ * the version in use, once a run. A pass writes the verified record. Anything else writes nothing (there is no upgrade to roll back), is named, and the next run asks again.
+ */
+export async function recordOrderedInUse(rt: RunCtx) {
+  const { cfg, dryRun, log, b, x, rcEnv, rcPending, rcOpenLeft, rcBroken, sweepLock, stoppingNow } = rt;
+  for (const rc of cfg.releaseChecks ?? []) {
+    const f = rc.formula.split("/").at(-1)!;
+    const at = rc.canaryOrder?.indexOf(cfg.host) ?? -1;
+    if (rc.builtin || at < 0 || at === rc.canaryOrder!.length - 1) continue;
+    if ((!dryRun && sweepLock.held !== true) || rcPending.has(f) || rt.rcThisRun.has(f) || rcOpenLeft.has(f) || rcBroken.includes(f) || stoppingNow()) continue;
+    const view = await brewView(rcEnv.exec, cfg.brew, rc.formula, kegDirFor(rcEnv));
+    if (!view?.current || view.current !== view.candidate) continue;
+    const version = view.current;
+    const path = recordPath(cfg.stateDir, version, f);
+    const stuck = (why: string) => {
+      const text = `${f} ${version} is in use and cannot be recorded: ${why}, later hosts wait`;
+      log.push(`  ${text}`);
+      b.rcNotes.push(text);
+    };
+    try {
+      const recorded = await rcEnv.readFile(path);
+      if (recorded !== undefined) {
+        if (!ownRecord(recorded, cfg.host, version)) stuck(`the file at ${path} is not this host's record of it`);
+        continue;
+      }
+      // A held version is a release left in place after a failed rollback. A hold that cannot be read or parsed may name this one too.
+      if ((await rcEnv.readFile(holdPath(cfg.stateDir, f))) !== undefined) {
+        const held = (await readHold(rcEnv, f))?.version;
+        if (held === version) continue;
+        if (held === undefined) {
+          stuck(`${holdPath(cfg.stateDir, f)} cannot be read`);
+          continue;
+        }
+      }
+    } catch (e) {
+      stuck(errText(e));
+      continue;
+    }
+    // The pre-check gate's own question: a process still on another keg would answer for a version that did not run.
+    const cellar = await x([cfg.brew, "--cellar", f]);
+    const rack = cellar.rc === 0 ? cellar.out.trim() : "";
+    const others = rack.startsWith("/") ? await kegPids(rt, rack, join(rack, version)) : undefined;
+    if (others === undefined || others.length) {
+      stuck(others === undefined ? "the processes on its other versions cannot be read" : "a process still runs another version");
+      continue;
+    }
+    if (dryRun) {
+      log.push(`  dry-run: ${f} ${version} is in use with no record, would run its check`);
+      continue;
+    }
+    const r = await x(asUser(rc, rc.command), { env: { GATE_VERSION: version, GATE_PHASE: "installed" }, timeoutMs: rc.timeoutSec * 1000, soft: true });
+    if (r.rc === 0 && !r.timedOut) {
+      await rcEnv.writeFile(path, recordText({ host: cfg.host, version, status: "verified", at: rt.stamp }));
+      log.push(`  ${f} ${version} was already in use and passed its check: recorded verified`);
+      continue;
+    }
+    const why = `${f} ${version} is in use but its check did not pass (${r.timedOut ? "timeout" : `rc ${r.rc}`}), later hosts wait`;
+    log.push(`  ${why}`);
+    b.rcNotes.push(why);
+  }
+}
+
 export async function releaseChecksSection(rt: RunCtx) {
   const { opts, dryRun, now, host, stamp, log, b, x, notify, step, rcEnv, rcPending, mergeOwners, rcStopOff, stoppingNow, afterOwed, expectedKeg, retiredFor, ownerLock, sweepLock, clock, restartOpts, cfg, fs, exec, waiterEnv } = rt;
   // A root-copy host leaves tailscale alone (leavesTailscaleAlone): an open check from before the root copy was set aside untouched at load. Said here, in a dry run too.
@@ -281,7 +344,7 @@ export async function releaseChecksSection(rt: RunCtx) {
         log.push(`  release check ${f}: WARNING — ${why} — its sweep record is not removed, asked again next run`);
         b.failed.push(`release-check:${f}`);
         b.flagged = true;
-        b.rcNotes.push(marked ? `${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v)).join(", ")} still to be removed (${why}; followers read it until it is gone)` : `${f} pending record not removed (${why})`);
+        b.rcNotes.push(marked ? `${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v, p.folder)).join(", ")} still to be removed (${why}; followers read it until it is gone)` : `${f} pending record not removed (${why})`);
         continue;
       }
       if (outcome === "kept") {
@@ -299,7 +362,7 @@ export async function releaseChecksSection(rt: RunCtx) {
      * (logged, flagged): the pending record is then kept and the next run tries again, every run until it lands.
      */
     const republish = async (): Promise<boolean> => {
-      const path = recordPath(cfg.stateDir, p.to!);
+      const path = recordPath(cfg.stateDir, p.to!, p.folder);
       const status = p.verdict === "pass" ? "verified" : "failed";
       let text: string | undefined;
       try {
@@ -329,7 +392,7 @@ export async function releaseChecksSection(rt: RunCtx) {
       if (same) return true;
       try {
         await rcEnv.writeFile(path, recordText({ host, version: p.to!, status, at: stamp }));
-        log.push(`  release check ${f}: the sweep record for ${p.to} (${status}) was ${text === undefined ? "missing" : "not the verdict"} — written again`);
+        log.push(text === undefined && !rc.builtin ? `  release check ${f}: the sweep record for ${p.to} (${status}) is written` : `  release check ${f}: the sweep record for ${p.to} (${status}) was ${text === undefined ? "missing" : "not the verdict"} — written again`);
         return true;
       } catch (e) {
         b.failed.push(`release-check:${f}`);
@@ -350,10 +413,10 @@ export async function releaseChecksSection(rt: RunCtx) {
         republishFailed = true;
         b.failed.push(`release-check:${f}`);
         b.flagged = true;
-        b.rcNotes.push(`${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v)).join(", ")} still to be removed (followers read it until it is gone)`);
+        b.rcNotes.push(`${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v, p.folder)).join(", ")} still to be removed (followers read it until it is gone)`);
       }
       // A confirmed fail is published before anything else, an ended record included: the rollback never waits on it, but the followers must read it (every run until it lands).
-      if (rc.builtin && p.verdict === "fail" && !p.unauthorized && p.to && !stoppingNow() && !dryRun && !(await republish())) republishFailed = true;
+      if ((rc.builtin || p.folder) && p.verdict === "fail" && !p.unauthorized && p.to && !stoppingNow() && !dryRun && !(await republish())) republishFailed = true;
       if (p.ended) {
         b.rcNotes.push(`${f}: after owed by an earlier run`);
         continue;
@@ -390,7 +453,7 @@ export async function releaseChecksSection(rt: RunCtx) {
             await savePending(rcEnv, p).catch((e) => log.push(`  release check ${f}: WARNING — the pending record could not be saved (${errText(e)}); the removal is tried anyway`));
             if (!(await invalidateRecord(rcEnv, p, () => savePending(rcEnv, p)))) {
               republishFailed = true;
-              b.rcNotes.push(`${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v)).join(", ")} still to be removed (followers read it until it is gone)`);
+              b.rcNotes.push(`${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v, p.folder)).join(", ")} still to be removed (followers read it until it is gone)`);
             }
           }
           continue;
@@ -406,7 +469,7 @@ export async function releaseChecksSection(rt: RunCtx) {
             republishFailed = true;
             b.failed.push(`release-check:${f}`);
             b.flagged = true;
-            b.rcNotes.push(`${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v)).join(", ")} still to be removed (followers read it until it is gone)`);
+            b.rcNotes.push(`${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v, p.folder)).join(", ")} still to be removed (followers read it until it is gone)`);
           }
           delete p.verdict;
           delete p.tail;
@@ -429,11 +492,22 @@ export async function releaseChecksSection(rt: RunCtx) {
         if (rc.builtin) await adoptInstalled(rcEnv, p, v, () => savePending(rcEnv, p));
         else if (v?.current && v.current !== p.from) p.to = v.current;
       }
+      // A check of the config's own with an order: its verdict is shown to other hosts, so it is only ever made of the version in use. Changed since (by hand): no verdict, the record ends.
+      if (p.folder && !p.verdict && p.to && !p.rolledBack && !stoppingNow() && !dryRun) {
+        const inUse = (await brewView(rcEnv.exec, cfg.brew, p.full, kegDirFor(rcEnv)))?.current;
+        if (inUse !== p.to) {
+          log.push(`  release check ${f}: ${inUse ?? "an unreadable version"} is in use, no verdict on ${p.to}`);
+          b.rcNotes.push(`${f} ${p.to} not checked, ${inUse ?? "an unreadable version"} is in use`);
+          keep = inUse === undefined;
+          if (!keep) p.ended = true;
+          continue;
+        }
+      }
       // The tailscale check authorizes one version: whatever is installed now (a run that died after the install, an upgrade that exited nonzero but changed the
       // keg) is compared to it every time, and another release is a confirmed fail, never adopted.
       if ((rc.builtin || p.gated) && !stoppingNow() && !dryRun) await failUnauthorized(rcEnv, p, () => savePending(rcEnv, p));
       // A saved PASS whose sweep record is missing or says something else (the run died between the two writes) is published again: followers never wait on a verdict already made.
-      if (rc.builtin && !stoppingNow() && !dryRun && p.to && !p.unauthorized && p.verdict === "pass" && !(await republish())) {
+      if ((rc.builtin || p.folder) && !stoppingNow() && !dryRun && p.to && !p.unauthorized && p.verdict === "pass" && !(await republish())) {
         republishFailed = true;
         // Nothing else is decided or pruned before the PASS is published: the next run publishes it, every run until it lands.
         continue;
@@ -700,8 +774,9 @@ export async function releaseChecksSection(rt: RunCtx) {
         },
         scan: (expect) => kegPids(rt, p.rack, expect),
       });
-      // A fail whose record could not be written inside the deciding run: the rollback went on, the pending record stays until the failed record lands.
-      if (rc.builtin && p.verdict === "fail" && !p.unauthorized && p.to && !stoppingNow() && !dryRun && !(await republish())) republishFailed = true;
+      // A fail whose record could not be written inside the deciding run: the rollback went on, the pending record stays until the failed record lands. A pass is published here for a check of the
+      // config's own: the built-in one's verify command writes its record itself.
+      if ((rc.builtin || p.folder) && (p.verdict === "fail" || (!rc.builtin && p.verdict === "pass" && !p.rolledBack)) && !p.unauthorized && p.to && !stoppingNow() && !dryRun && !(await republish())) republishFailed = true;
       if (d.flag) {
         b.flagged = true;
         b.rcNotes.push(d.flag);

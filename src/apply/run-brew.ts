@@ -29,7 +29,7 @@ import type { TypeBRun } from "./typeb.ts";
 import { handoff } from "./waiter.ts";
 import { parsePrint } from "./owner-waiter.ts";
 import { describeOwnerRestarts, formulaPids, ownersNotRunning, daemonNotReady } from "./run-release.ts";
-import { planKey, type BrewState, type GkOps, type RunCtx, words, uniq, last, named, holdRunningBun, PKG_NAME, DECLARED_DEPS } from "./run-ctx.ts";
+import { planKey, type BrewState, type GkOps, type RunCtx, words, uniq, last, named, orderedFormulas, holdRunningBun, PKG_NAME, DECLARED_DEPS } from "./run-ctx.ts";
 
 /** A command the exec refused because oupdate is already stopping (143, not started): it never ran, so it answered nothing. */
 const refusedStopping = (r: { rc: number; timedOut?: boolean; err: string }) => r.rc === 143 && !r.timedOut && r.err === STOPPING_NOT_STARTED;
@@ -442,7 +442,7 @@ export async function brewSection(rt: RunCtx) {
   if (rt.dryRun && cfg.tailscaleBusyCheck) {
     const keepAfterBusy: string[] = [];
     for (const n of formulas) {
-      if (!rt.sweepGated.has(last(n))) {
+      if (last(n) !== "tailscale" || !rt.sweepGated.has(last(n))) {
         keepAfterBusy.push(n);
         continue;
       }
@@ -912,7 +912,7 @@ export async function cleanup(rt: RunCtx) {
   }
   const now = b.restartStepDone ? [...b.keepKegs] : b.upgraded.map(last);
   let kept = [...new Set([...earlier.filter((n) => !b.keptClean.has(n)), ...now])];
-  const skip = [...new Set([...kept, ...rt.b.runtimeSelf.map(last), ...rt.b.runtimePending, ...(quarantined ? [quarantined.name] : []), ...rcPending.keys(), ...rcBroken, ...cfg.riskyKeepPrevious.map(last)])];
+  const skip = [...new Set([...kept, ...rt.b.runtimeSelf.map(last), ...rt.b.runtimePending, ...(quarantined ? [quarantined.name] : []), ...rcPending.keys(), ...rcBroken, ...cfg.riskyKeepPrevious.map(last), ...(rt.sweepLock.held === false ? orderedFormulas(cfg) : [])])];
   if (skip.length) {
     const fl = await x([cfg.brew, "list", "--formula", "--full-name"]);
     const cl = await x([cfg.brew, "list", "--cask"]);
@@ -1065,6 +1065,13 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
       await ownerHold(rt, unchecked.name, last(full), why ?? `its owner ${unchecked.owners.join(" ")} runs now, though it was not loaded when this run planned`);
       return "held";
     }
+    // The turn was decided on one version: with no record and no rollback here, a candidate that moved since is never installed.
+    const turned = rt.sweepGated.get(last(full));
+    if (turned !== undefined && (await brewView(rcEnv.exec, cfg.brew, full, kegDirFor(rcEnv)))?.candidate !== turned) {
+      log.push(`  ${last(full)}: not upgraded — brew no longer offers ${turned}, the version its turn was decided on; the next run decides again`);
+      holdOf(b, "formula", full, `sweep: the candidate changed from ${turned}`);
+      return "held";
+    }
     const code = await brewUpgrade(rt, [full]);
     // The summary note is the restart step's, once the upgrade is counted (a Type A version mismatch is not); the
     // stale-keg step leaves it alone once brew ran it, whatever comes after.
@@ -1095,10 +1102,10 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
   // A root-copy host (apply.tailscaleRootCopy): the record carries the mark from its first save, before brew upgrade (tailscale-root-copy.ts): it is worked by the root-copy flow, never set aside.
   // The mark's time is this attempt's own (read here, not the run's start): a result line stamped before the attempt began never counts.
   const rootCopyMark = rc.builtin && cfg.tailscaleRootCopy ? markFor(cfg.tailscaleRootCopy, new Date()) : undefined;
-  const p: PendingCheck = { formula: f, full, rack, from: view.current, trusted, beforeRan: false, at: stamp, ...(authorized !== undefined ? { gated: authorized } : {}), ...(rootCopyMark ? { rootCopy: rootCopyMark } : {}) };
+  const p: PendingCheck = { formula: f, full, rack, from: view.current, trusted, beforeRan: false, at: stamp, ...(authorized !== undefined ? { gated: authorized } : {}), ...(rootCopyMark ? { rootCopy: rootCopyMark } : {}), ...(!rc.builtin && rc.canaryOrder ? { folder: f } : {}) };
   // The config's busy check, right before this formula's own attempt (not at planning: a job can start while earlier formulae upgrade) and before any sweep record or
   // pending write: busy is a plain hold, nothing written, and the next run asks again. The owner restart asks again too (run-release.ts).
-  if (gated !== undefined && cfg.tailscaleBusyCheck) {
+  if (gated !== undefined && !p.folder && cfg.tailscaleBusyCheck) {
     const busy = await busyCheck(x, cfg.tailscaleBusyCheck);
     if (busy) {
       log.push(`  holding ${f} (tailscale sweep: ${cfg.host} busy (${busy}), held; retry next run)`);
@@ -1113,7 +1120,7 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
   // its invalidate list), so every later run asks again and a later candidate is held until the file is gone. A marker that cannot be saved holds the attempt without leaving a plain record.
   if (gated !== undefined) {
     // Only a record that names this host is this host's to delete: another host's, a hostless, malformed or unreadable one holds the attempt, named, the file left.
-    const held = await candidateRecordHold(rcEnv, gated);
+    const held = await candidateRecordHold(rcEnv, gated, p.folder);
     if (held !== undefined) {
       log.push(`  ${f}: not upgraded — ${held}; nothing is installed`);
       b.rcNotes.push(`${f} not upgraded, ${held.replaceAll(";", ",")}`);
@@ -1122,9 +1129,9 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
       return "held";
     }
     try {
-      await rt.fs.remove(recordPath(cfg.stateDir, gated));
+      await rt.fs.remove(recordPath(cfg.stateDir, gated, p.folder));
     } catch (e) {
-      const why = `the sweep record ${recordPath(cfg.stateDir, gated)} could not be removed (${e instanceof Error ? e.message : String(e)})`;
+      const why = `the sweep record ${recordPath(cfg.stateDir, gated, p.folder)} could not be removed (${e instanceof Error ? e.message : String(e)})`;
       log.push(`  ${f}: not upgraded — ${why}; nothing is installed`);
       b.rcNotes.push(`${f} not upgraded, ${why}`);
       b.flagged = true;
@@ -1141,7 +1148,8 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
   }
   // Nothing remembers a record that could not be removed when its marker could not be saved either: the directory is read, and a record of another version this host did not just verify
   // holds the attempt, every run, until it is gone. Nothing is installed.
-  if (gated !== undefined) {
+  // Tailscale's folder only: a formula with its own order is read against the keg in use, so an old record of it gives no turn.
+  if (gated !== undefined && !p.folder) {
     const stale = await staleSweepRecords(rcEnv, p.from, gated);
     if (stale.length) {
       const why = `the sweep directory still holds ${stale.join("; ")}`;
@@ -1235,10 +1243,11 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
  */
 async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promise<{ formulas: string[]; casks: string[] }> {
   const { cfg, log, b, x, rcEnv, sweepGated, sweepLock } = rt;
-  if (!cfg.riskyKeepPrevious.some((p) => last(p) === "tailscale")) return { formulas, casks };
+  const swept = cfg.riskyKeepPrevious.some((p) => last(p) === "tailscale");
+  if (!swept && !cfg.releaseChecks?.some((c) => c.canaryOrder)) return { formulas, casks };
   const keptCasks: string[] = [];
   for (const k of casks) {
-    if (!isTailscaleCask(last(k))) {
+    if (!swept || !isTailscaleCask(last(k))) {
       keptCasks.push(k);
       continue;
     }
@@ -1247,7 +1256,26 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
   }
   const keep: string[] = [];
   for (const n of formulas) {
-    if (last(n) !== "tailscale") {
+    const own = findCheck(cfg.releaseChecks, n);
+    if (own?.canaryOrder && !own.builtin) {
+      // A check with an order of its own: the same turn rule, on the other hosts' records of this formula.
+      const view = sweepLock.held === false ? undefined : await brewView(rcEnv.exec, cfg.brew, n, kegDirFor(rcEnv));
+      const turn: Turn = sweepLock.held === false
+        ? { go: false, why: sweepLock.why }
+        : view?.candidate
+          ? await sweepTurn({ exec: x, host: cfg.host, order: own.canaryOrder, read: own.sweepRead, version: view.candidate })
+          : { go: false, why: "the version to install could not be read" };
+      if (turn.go) {
+        keep.push(n);
+        sweepGated.set(last(n), view!.candidate!);
+        continue;
+      }
+      if (turn.unreadable) b.rcNotes.push(`${last(n)}: ${turn.why} (later hosts wait)`);
+      log.push(`  holding ${last(n)} (sweep: ${turn.why})`);
+      holdOf(b, "formula", n, `sweep: ${turn.why}`);
+      continue;
+    }
+    if (!swept || last(n) !== "tailscale") {
       keep.push(n);
       continue;
     }

@@ -2794,6 +2794,21 @@ describe("a check whose owner is left unloaded on purpose (ownerUnloaded: upgrad
     expect(r.res.log.some((l) => l.includes("upgraded unchecked"))).toBe(false);
   };
 
+  test("ordered: a candidate that moved after the turn is not installed unchecked either", async () => {
+    const o = owners({ [A]: { state: "unloaded" } });
+    let turned = false;
+    const answer = (line: string, argv: string[]) => {
+      if (line === "/r gadget 1.3.0") {
+        turned = true;
+        return { rc: 0, out: "a 1.3.0\n", err: "" };
+      }
+      if (turned && line === "brew info --json=v2 example/tap/gadget")
+        return { rc: 0, out: JSON.stringify({ formulae: [{ name: "gadget", full_name: "example/tap/gadget", tap: "example/tap", linked_keg: "1.2.0", installed: [{ version: "1.2.0" }], versions: { stable: "1.4.0" }, revision: 0 }] }), err: "" };
+      return o.answer(line, argv);
+    };
+    const r = await rcRun({ cfg: { releaseChecks: [{ ...CHECK, owners: [A], ownerUnloaded: "upgrade" as const, canaryOrder: ["a", testConfig().host], sweepRead: ["/r", "gadget"] }] }, onFs: o.onFs, script: o.script, answer });
+    expect(r.calls.some((c) => c.startsWith("brew upgrade"))).toBe(false);
+  });
   test("unloaded (plist naming the label, rc 113 'Could not find service' in system, gui and user), nothing on its kegs: upgraded with no before, check or after, said after the upgrade, no FAILED, no warning, no record", async () => {
     const r = await rcRun({ cfg: cfgOf([A]), ...owners({ [A]: { state: "unloaded" } }) });
     expect(r.flow).toEqual(["brew upgrade example/tap/gadget"]);
@@ -3951,4 +3966,99 @@ describe("before says not now (exit 75), couldNotRun, and the hooks' environment
     expect(r.res.log.some((l) => l.includes(`before [${HOOK} svcctl off --now]`) && l.includes(`then after [${HOOK} svcctl on]`))).toBe(true);
   });
 
+});
+
+const ORDERED = { ...CHECK, canaryOrder: [testConfig().host, "z"], sweepRead: ["/r", "gadget"] };
+const REC = "/state.test/sweep/gadget/1.3.0.json";
+describe("ordered release check: records", () => {
+  const rec = (r: Awaited<ReturnType<typeof rcRun>>) => (r.files.has(REC) ? JSON.parse(r.files.get(REC)!).status : undefined);
+  test("PASS writes verified, confirmed fail writes failed, no verdict writes nothing", async () => {
+    expect(rec(await rcRun({ cfg: { releaseChecks: [ORDERED] } }))).toBe("verified");
+    expect(rec(await rcRun({ cfg: { releaseChecks: [ORDERED] }, check: { "1.3.0": [1, 1] } }))).toBe("failed");
+    expect(rec(await rcRun({ cfg: { releaseChecks: [ORDERED] }, check: { "1.3.0": [2] } }))).toBeUndefined();
+    expect(rec(await rcRun({ cfg: { releaseChecks: [ORDERED] }, check: { "1.3.0": [75] } }))).toBeUndefined();
+  });
+  test("a revision keg is recorded under its own name, and a check without an order writes none", async () => {
+    const r = await rcRun({ cfg: { releaseChecks: [ORDERED] }, candidate: "1.3.0_1" });
+    expect(r.files.has("/state.test/sweep/gadget/1.3.0_5f1.json")).toBe(true);
+    expect([...(await rcRun()).files.keys()].filter((k) => k.includes("/sweep/"))).toEqual([]);
+  });
+});
+
+describe("ordered release check: turns", () => {
+  const FOLLOW = { ...CHECK, canaryOrder: ["a", testConfig().host], sweepRead: ["/r", "gadget"] };
+  const reader = (out: string, rc = 0) => (line: string) => (line === "/r gadget 1.3.0" ? { rc, out, err: "" } : undefined);
+  const upgraded = (r: Awaited<ReturnType<typeof rcRun>>) => r.flow.includes("brew upgrade example/tap/gadget");
+  test("a follower waits for a verified record, then upgrades", async () => {
+    const held = await rcRun({ cfg: { releaseChecks: [FOLLOW] }, answer: reader("") });
+    expect(upgraded(held)).toBe(false);
+    expect(held.res.log).toContain("  holding gadget (sweep: waiting for a)");
+    expect(upgraded(await rcRun({ cfg: { releaseChecks: [FOLLOW] }, answer: reader("a 1.3.0\n") }))).toBe(true);
+  });
+  test("a failed record, a dead reader and a host outside the order all hold", async () => {
+    for (const o of [{ c: FOLLOW, a: reader("a 1.3.0 failed\n") }, { c: FOLLOW, a: reader("", 1) }, { c: { ...FOLLOW, canaryOrder: ["a"] }, a: reader("a 1.3.0\n") }])
+      expect(upgraded(await rcRun({ cfg: { releaseChecks: [o.c] }, answer: o.a }))).toBe(false);
+  });
+  test("a dry run on a follower says it holds and writes nothing", async () => {
+    const r = await rcRun({ cfg: { releaseChecks: [FOLLOW] }, answer: reader(""), dryRun: true });
+    expect(r.res.log).toContain("  holding gadget (sweep: waiting for a)");
+    expect(r.writes).toEqual(["/state.test/freshness.json"]);
+  });
+  test("a run without the sweep lock holds an ordered formula", async () => {
+    const r = await rcRun({ cfg: { releaseChecks: [FOLLOW] }, answer: reader("a 1.3.0\n"), lock: [false] });
+    expect(upgraded(r)).toBe(false);
+  });
+  test("an upgrade of an ordered formula leaves the tailscale records alone", async () => {
+    const other = "/state.test/tailscale-sweep/9.9.9.json";
+    const r = await rcRun({ cfg: { releaseChecks: [FOLLOW] }, answer: reader("a 1.3.0\n"), files: { [other]: JSON.stringify({ host: testConfig().host, version: "9.9.9", status: "verified" }) } });
+    expect(upgraded(r)).toBe(true);
+    expect(r.files.has(other)).toBe(true);
+  });
+});
+
+test("ordered check: a version in use with no record is checked once and recorded on PASS only", async () => {
+  const inUse = (check: number[]) => rcRun({ cfg: { releaseChecks: [ORDERED] }, startLinked: "1.3.0", script: { formulas: "", verbose: "" }, check: { "1.3.0": check } });
+  const pass = await inUse([0]);
+  expect(JSON.parse(pass.files.get(REC)!).status).toBe("verified");
+  const fail = await inUse([1]);
+  expect(fail.files.has(REC)).toBe(false);
+  expect(fail.res.log.join("\n")).toContain("gadget 1.3.0 is in use but its check did not pass");
+});
+
+describe("ordered release check: review fixes", () => {
+  const pending = JSON.stringify({ formula: "gadget", full: "example/tap/gadget", rack: "/brew/Cellar/gadget", from: "1.2.0", to: "1.3.0", upgraded: true, upgradeStarted: true, beforeRan: false, at: "2026-10-25 04:00" });
+  const inUse = (o: Partial<Rc> = {}) => rcRun({ cfg: { releaseChecks: [ORDERED] }, startLinked: "1.3.0", script: { formulas: "", verbose: "" }, ...o });
+  test("a process still on another keg: the version in use is not checked or recorded", async () => {
+    const r = await inUse({ script: { formulas: "", verbose: "", lsof: [`${LSOF_HEAD}gadget 77 u txt REG 1,4 1 2 /brew/Cellar/gadget/1.2.0/bin/gadget\n`] } });
+    expect(r.files.has(REC)).toBe(false);
+    expect(r.flow).toEqual([]);
+    expect(r.res.log.join("\n")).toContain("a process still runs another version");
+  });
+  test("an unreadable hold or a foreign record at the path: named, not checked", async () => {
+    const hold = await inUse({ files: { [HOLD]: "not json" } });
+    expect(hold.files.has(REC)).toBe(false);
+    expect(hold.res.log.join("\n")).toContain("cannot be recorded");
+    const foreign = await inUse({ files: { [REC]: JSON.stringify({ host: "other", version: "1.3.0", status: "verified" }) } });
+    expect(foreign.res.log.join("\n")).toContain("is not this host's record");
+  });
+  test("a busy sweep lock leaves an own check's pending record to the other run, and keeps its previous keg", async () => {
+    const r = await rcRun({ cfg: { releaseChecks: [ORDERED] }, startLinked: "1.3.0", script: { formulas: "", verbose: "" }, files: { [PENDING]: pending }, lock: [false] });
+    expect(r.flow).toEqual([]);
+    expect(r.files.get(PENDING)).toBe(pending);
+    expect(r.files.has(REC)).toBe(false);
+    expect(r.calls).not.toContain("brew cleanup");
+    expect(r.calls.filter((c) => c.startsWith("brew cleanup") && c.split(" ").includes("gadget"))).toEqual([]);
+  });
+  test("an undecided ordered check whose version was changed by hand gives no verdict", async () => {
+    const own = JSON.stringify({ ...JSON.parse(pending), gated: "1.3.0", folder: "gadget" });
+    const r = await rcRun({ cfg: { releaseChecks: [ORDERED] }, startLinked: "1.4.0", candidate: "1.4.0", script: { formulas: "", verbose: "" }, files: { [PENDING]: own } });
+    expect(r.flow.filter((c) => c.includes("GATE_VERSION=1.3.0"))).toEqual([]);
+    expect(r.files.has(REC)).toBe(false);
+    expect(r.files.has(PENDING)).toBe(false);
+    expect(r.res.log.join("\n")).toContain("no verdict on 1.3.0");
+  });
+  test("a pending record from before the order existed never writes into tailscale's folder", async () => {
+    const r = await rcRun({ cfg: { releaseChecks: [ORDERED] }, startLinked: "1.3.0", script: { formulas: "", verbose: "" }, files: { [PENDING]: pending } });
+    expect([...r.files.keys()].filter((k) => k.includes("/tailscale-sweep/"))).toEqual([]);
+  });
 });
