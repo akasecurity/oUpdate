@@ -7,8 +7,8 @@
 
 import { execFile } from "node:child_process";
 import { existsSync, type BigIntStats } from "node:fs";
-import { link, lstat, readdir, rename, rm, unlink } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { link, lstat, readdir, readlink, realpath, rename, rm, stat, unlink } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { isoZone } from "./last-run.ts";
 import type { ModelEntry, ModelsStatus } from "./status-models.ts";
 
@@ -66,16 +66,19 @@ interface Seen {
   /** Each regular file's size by identity, so a hard-linked one counts once. */
   sizes: Map<string, number>;
   newest: number;
+  /** The identity of every thing in the targets. */
+  ids: Set<string>;
 }
 
 async function look(targets: string[]): Promise<Seen> {
   const lines: string[] = [];
-  const seen: Seen = { print: "", paths: [], sizes: new Map(), newest: 0 };
+  const seen: Seen = { print: "", paths: [], sizes: new Map(), newest: 0, ids: new Set() };
   const walk = async (path: string, place: string): Promise<void> => {
     const st: BigIntStats = await lstat(path, { bigint: true });
     const kind = st.isDirectory() ? "d" : st.isFile() ? "f" : st.isSymbolicLink() ? "l" : "?";
     lines.push(JSON.stringify([place, kind, `${st.dev}:${st.ino}`, String(st.size), String(st.mtimeNs)]));
     if (kind === "d" || kind === "f") seen.paths.push(path);
+    seen.ids.add(`${st.dev}:${st.ino}`);
     if (kind === "f") {
       seen.sizes.set(`${st.dev}:${st.ino}`, Number(st.size));
       seen.newest = Math.max(seen.newest, Number(st.mtimeMs));
@@ -92,6 +95,48 @@ async function look(targets: string[]): Promise<Seen> {
   return seen;
 }
 
+const identity = (path: string) => lstat(path, { bigint: true }).then((st) => ({ st, id: `${st.dev}:${st.ino}` }));
+
+/** Whether the link at `path` leads into what is being removed, at any step of its chain. */
+async function leadsInto(path: string, doomed: ReadonlySet<string>): Promise<boolean> {
+  const missing = (e: NodeJS.ErrnoException) => (e.code === "ENOENT" ? undefined : Promise.reject(e));
+  // Where the system says the whole chain ends, linked folders on the way included.
+  const end = await stat(path, { bigint: true }).catch(missing);
+  if (end && doomed.has(`${end.dev}:${end.ino}`)) return true;
+  // A link on the way that would go breaks the chain, though the end stays.
+  let at = path;
+  for (let hop = 0; hop < 40; hop++) {
+    const to = resolve(dirname(at), await readlink(at));
+    const next = await identity(to).catch(missing);
+    if (!next) return false;
+    if (doomed.has(next.id)) return true;
+    if (!next.st.isSymbolicLink()) return false;
+    at = to;
+  }
+  return refuse("cannot-tell");
+}
+
+/**
+ * Refuses when a link elsewhere under the roots leads to something that would go (a blob two names share, a folder another
+ * copy borrows from): the listing's paths do not show that. A link from outside every root cannot be found this way; a
+ * claim on it is what covers that.
+ */
+async function noneBorrow(roots: string[], doomed: ReadonlySet<string>): Promise<void> {
+  const walked = new Set<string>();
+  const walk = async (path: string): Promise<void> => {
+    const { st, id } = await identity(path);
+    // What goes takes its own links with it.
+    if (walked.has(id) || (doomed.has(id) && !st.isDirectory())) return;
+    walked.add(id);
+    if (st.isSymbolicLink()) {
+      if (await leadsInto(path, doomed)) refuse("cannot-remove");
+    } else if (st.isDirectory() && !doomed.has(id)) {
+      for (const n of await readdir(path)) await walk(join(path, n));
+    }
+  };
+  for (const root of roots) await walk(await realpath(root));
+}
+
 /** The entry as the request names it, or the refusal. */
 function chosen(status: ModelsStatus, req: RemoveRequest): ModelEntry {
   if (status.state !== "listed") refuse("not-known");
@@ -100,9 +145,6 @@ function chosen(status: ModelsStatus, req: RemoveRequest): ModelEntry {
   if (e.claims.length) refuse("claimed");
   if (e.unclaimed !== true) refuse("not-known");
   if (e.bytes !== req.bytes || e.modified !== req.modified) refuse("changed");
-  // Two names of one blob (a hub cache): deleting this entry's files would empty the other one.
-  const mine = new Set(e.files ?? []);
-  if (status.entries.some((other) => other !== e && other.files?.some((f) => mine.has(f)))) refuse("cannot-remove");
   if (!status.claimSources.some((s) => s.state === "read" && (s.kind === "served" || s.kind === "router"))) refuse("cannot-tell");
   return e;
 }
@@ -155,6 +197,9 @@ async function removeOne(req: RemoveRequest, deps: RemoveDeps): Promise<RemoveRe
     // The listing is a moment old: what is there now must still add up to what it said.
     const size = [...before.sizes.values()].reduce((a, b) => a + b, 0);
     if (size !== entry.bytes! + entry.sharedBytes! || isoZone(new Date(before.newest)) !== entry.modified) refuse("changed");
+    await noneBorrow(status.roots.filter((r) => r.state === "read").map((r) => r.path), before.ids).catch((e) => {
+      throw e instanceof Refused ? e : new Refused("cannot-tell");
+    });
     await notOpen(deps, before.paths);
 
     const token = deps.token();

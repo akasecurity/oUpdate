@@ -190,6 +190,62 @@ describe("removeEntry", () => {
     expect(readFileSync(join(snap, "m-f16.gguf"), "utf8")).toBe("shared-weights");
   });
 
+  test("a blob reached by a link outside the entry's files is kept", async () => {
+    const b = box();
+    const dir = join(b.root, "models--org--hub");
+    const blob = file(join(dir, "blobs/h1"), "shared-weights");
+    const snap = join(dir, "snapshots", "a".repeat(40));
+    mkdirSync(snap, { recursive: true });
+    file(join(dir, "blobs/h2"), "eight");
+    symlinkSync("../../blobs/h1", join(snap, "model.gguf"));
+    symlinkSync("../../blobs/h1", join(snap, "m-Q4_K_M.gguf"));
+    symlinkSync("../../blobs/h2", join(snap, "m-Q8_0.gguf"));
+    const req = await b.ask(join(snap, "m-Q4_K_M.gguf"));
+    expect(await removeEntry(req, b.deps)).toEqual({ id: req.id, removed: false, why: "cannot-remove" });
+    expect(readFileSync(blob, "utf8")).toBe("shared-weights");
+  });
+  test("a folder another copy links into is kept, through a link to a link too", async () => {
+    const b = box();
+    const other = join(b.root, "org/local");
+    file(join(other, "config.json"));
+    symlinkSync(join(b.old, "w.safetensors"), join(b.d, "hop"));
+    symlinkSync(join(b.d, "hop"), join(other, "model.safetensors"));
+    await refused(b, await b.ask(b.old), "cannot-remove");
+    expect(readFileSync(join(other, "model.safetensors"), "utf8")).toBe("weights");
+  });
+  test("a link on the way to somewhere that stays is still not removed from under another copy", async () => {
+    const b = box();
+    file(join(b.d, "outside/w"), "far");
+    symlinkSync(join(b.d, "outside/w"), join(b.old, "via"));
+    const other = join(b.root, "org/local");
+    file(join(other, "config.json"));
+    symlinkSync(join(b.old, "via"), join(other, "model.safetensors"));
+    await refused(b, await b.ask(b.old), "cannot-remove");
+    expect(readFileSync(join(other, "model.safetensors"), "utf8")).toBe("far");
+  });
+  test("a link that something new replaced at the old path is not renamed over", async () => {
+    const b = box();
+    const dir = join(b.root, "models--org--hub");
+    const snap = join(dir, "snapshots", "a".repeat(40));
+    mkdirSync(snap, { recursive: true });
+    for (const [name, blob] of [["m-Q4_K_M.gguf", "h1"], ["m-Q8_0.gguf", "h2"]]) {
+      file(join(dir, "blobs", blob!), blob);
+      symlinkSync(`../../blobs/${blob}`, join(snap, name!));
+    }
+    const q4 = join(snap, "m-Q4_K_M.gguf");
+    let calls = 0;
+    const got = await removeEntry(await b.ask(q4), {
+      ...b.deps,
+      openFiles: async () => {
+        if (++calls !== 2) return "not-seen";
+        file(q4, "new");
+        return "open";
+      },
+    });
+    expect(got).toMatchObject({ removed: false, why: "open" });
+    expect(readFileSync(q4, "utf8")).toBe("new");
+  });
+
   test("a delete that fails with nothing gone puts the copy back", async () => {
     const b = box();
     await refused(b, await b.ask(b.old), "failed", {
