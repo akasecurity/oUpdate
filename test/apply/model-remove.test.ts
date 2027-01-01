@@ -134,18 +134,46 @@ describe("removeEntry", () => {
   });
   test("something new at the old path is not renamed over: both stay and the result names the staged one", async () => {
     const b = box();
+    const dir = join(b.root, "org/split");
+    const q4 = file(join(dir, "m-Q4_K_M.gguf"), "four");
+    file(join(dir, "m-Q8_0.gguf"), "eight888");
     let calls = 0;
-    const got = await removeEntry(await b.ask(b.old), {
+    const got = await removeEntry(await b.ask(q4), {
       ...b.deps,
       openFiles: async () => {
-        if (++calls === 2) file(join(b.old, "new"), "new");
+        if (++calls === 2) file(q4, "new");
         return calls === 2 ? "open" : "not-seen";
       },
     });
-    const kept = join(b.root, "org", staged(join(b.root, "org"))[0]!);
-    expect(got).toEqual({ id: b.old, removed: false, why: "open", left: [kept] });
-    expect(readFileSync(join(b.old, "new"), "utf8")).toBe("new");
-    expect(existsSync(join(kept, "w.safetensors"))).toBe(true);
+    const kept = join(dir, staged(dir)[0]!);
+    expect(got).toEqual({ id: q4, removed: false, why: "open", left: [kept] });
+    expect(readFileSync(q4, "utf8")).toBe("new");
+    expect(readFileSync(kept, "utf8")).toBe("four");
+  });
+
+  test("a run that ends right after the first look still refuses", async () => {
+    const b = box();
+    let calls = 0;
+    let probes = 0;
+    await refused(b, await b.ask(b.old), "busy", { runActive: async () => ++calls === 1, openFiles: async () => (probes++, "not-seen") });
+    expect(probes).toBe(0);
+  });
+  test("a partial listing: not known, whatever it says of the entry", async () => {
+    const b = box();
+    await refused(b, await b.ask(b.old), "not-known", { list: async () => ({ ...(await b.deps.list()), state: "partial" }) });
+  });
+  test("written to after the listing and before the rename: changed, and nothing is renamed", async () => {
+    const b = box();
+    let probes = 0;
+    await refused(b, await b.ask(b.old), "changed", {
+      list: async () => {
+        const s = await b.deps.list();
+        writeFileSync(join(b.old, "w.safetensors"), "weights and more");
+        return s;
+      },
+      openFiles: async () => (probes++, "not-seen"),
+    });
+    expect(probes).toBe(0);
   });
 
   test("a link inside the copy goes, what it points at outside the root stays", async () => {
