@@ -24,6 +24,7 @@
     "test/apply/status.test.ts",
     "test/apply/status-extras.test.ts",
     "test/apply/status-models.test.ts",
+    "test/apply/status-refresh.test.ts",
     "test/apply/tailscale-sweep.test.ts",
     "test/apply/taps.test.ts",
     "test/apply/tree-limits.test.ts",

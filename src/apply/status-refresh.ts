@@ -1,0 +1,166 @@
+// OUP-914: `oupdate status --refresh --config FILE`: writes the status file from what earlier runs recorded on this computer
+// (last-run.json, freshness.json, the previous status file of the same run) and a live read of the model folders, the disk
+// and the next scheduled start, then prints it. Its one write is the status file. The only commands it runs are the two
+// `launchctl print` reads of the next start. What no record holds is null.
+
+import { readFileSync } from "node:fs";
+import { hostname } from "node:os";
+import { parseApplyConfig, type ApplyConfig } from "./config.ts";
+import type { Exec } from "./exec.ts";
+import { behindList, clean, FRESH_KINDS, freshnessPath, isDay, MAX_ENTRIES, oneLine, readEntry, type Behind, type FreshKind } from "./freshness.ts";
+import type { ApplyFs } from "./fs.ts";
+import { isoZone, lastRunPath, okToday, type LastRun } from "./last-run.ts";
+import { realHeldLock } from "./owner-waiter.ts";
+import { brewMarkerPath } from "./run-ctx.ts";
+import { diskOf, nextRun } from "./status-machine.ts";
+import { modelsStatus } from "./status-models.ts";
+import { buildStatus, readStatusText, STATUS_USAGE, statusText, writeStatusFile, type Status } from "./status.ts";
+
+export interface RefreshDeps {
+  dir: string | undefined;
+  out: (text: string) => void;
+  err: (text: string) => void;
+  fs: ApplyFs;
+  exec: Exec;
+  now?: Date;
+  /** Whether a lock is held (owner-waiter.ts); reads only. */
+  held?: (path: string) => Promise<boolean>;
+}
+
+/** Why nothing is written; the message is the whole of what is said. */
+class Refused extends Error {}
+
+const texts = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
+
+/** last-run.json: undefined when there is none; a file that is there and is not one is refused, never read as "no run". */
+function lastRunOf(text: string | undefined, path: string): LastRun | undefined {
+  if (text === undefined) return undefined;
+  let d: Partial<LastRun> | null = null;
+  try {
+    d = JSON.parse(text) as Partial<LastRun> | null;
+  } catch {
+    // refused below
+  }
+  if (!d || typeof d.started !== "string" || typeof d.ended !== "string" || typeof d.rc !== "number" || !texts(d.failed) || !texts(d.upgraded) || !texts(d.held)) {
+    throw new Refused(`the last-run record ${path} is not readable as one`);
+  }
+  return d as LastRun;
+}
+
+/** What the freshness record says is behind, counted to today; undefined when there is no record or it cannot be read. */
+async function behindOf(fs: ApplyFs, stateDir: string, today: string, last: LastRun | undefined): Promise<Behind[] | undefined> {
+  try {
+    const text = await fs.readState!(freshnessPath(stateDir));
+    if (text === undefined) return undefined;
+    const doc = JSON.parse(text) as { entries: unknown[]; checked?: Partial<Record<FreshKind, unknown>> };
+    const entries = doc.entries.slice(0, MAX_ENTRIES).flatMap((e) => readEntry(e, today) ?? []);
+    // A kind counts as checked when the latest merge into the record asked for it.
+    const days = FRESH_KINDS.flatMap((k) => {
+      const d = doc.checked?.[k];
+      return typeof d === "string" && isDay(d) && d <= today ? [{ k, d }] : [];
+    });
+    const newest = days.map((x) => x.d).sort().at(-1);
+    // A name the last run marked as not checked stays so.
+    const marked = new Set((last?.freshness?.behind ?? []).filter((b) => b.unchecked || b.unread).map((b) => b.name));
+    const queried = new Set(days.filter((x) => x.d === newest).map((x) => x.k));
+    return behindList(entries, today, queried).map((b) => (marked.has(b.name) ? { ...b, unchecked: true as const } : b));
+  } catch {
+    return undefined;
+  }
+}
+
+/** The previous status file, only when it is of the same run. */
+function sameRun(text: string | undefined, started: string | undefined): Status | undefined {
+  if (text === undefined || started === undefined) return undefined;
+  const doc = JSON.parse(text) as Status;
+  return doc.lastRun?.started === started && Array.isArray(doc.held) && Array.isArray(doc.failed) ? doc : undefined;
+}
+
+async function buildRefresh(cfg: ApplyConfig, d: Pick<RefreshDeps, "fs" | "exec" | "now">, previous: string | undefined, lastText: string | undefined): Promise<Status> {
+  const now = d.now ?? new Date();
+  const today = isoZone(now).slice(0, 10);
+  const last = lastRunOf(lastText, lastRunPath(cfg.stateDir));
+  const behind = await behindOf(d.fs, cfg.stateDir, today, last);
+  const before = sameRun(previous, last?.started);
+  // last-run.json has names only: the kind is the previous file's for this run, else the freshness record's when it has exactly one.
+  const held = (last?.held ?? []).flatMap((raw) => {
+    const name = clean(raw);
+    const known = before?.held.filter((h) => h.name === name) ?? [];
+    if (known.length) return known.map((h) => ({ name, kind: h.kind, known: h }));
+    const kinds = (behind ?? []).filter((b) => b.name === name).map((b) => b.kind);
+    return [{ name, kind: kinds.length === 1 ? kinds[0]! : null, known: undefined }];
+  });
+  const built = buildStatus({
+    computer: cfg.host,
+    generatedAt: isoZone(now),
+    now: "idle",
+    run: { started: last?.started ?? "", ended: last?.ended ?? "", rc: last?.rc ?? 0, stopped: !!last?.stopped, settled: !!last && last.settled === last.started, upgraded: last?.upgraded ?? [], failed: last?.failed ?? [] },
+    held: held.map((h) => ({ kind: h.kind ?? "", name: h.name })),
+    behind,
+    models: await modelsStatus(cfg.models, { home: d.fs.home }),
+    disk: await diskOf(cfg.models?.dirs ?? [], d.fs.home),
+    nextRun: await nextRun({ label: cfg.schedule?.label, fs: d.fs, exec: d.exec, now, settled: await okToday(d.fs, cfg.stateDir, now) }),
+  });
+  return {
+    ...built,
+    lastRun: last ? { ...built.lastRun, ok: last.ok === true, appVersion: last.version ?? null } : null,
+    held: built.held.map((h, i) => {
+      const { kind, known } = held[i]!;
+      const own = kind === null ? { ...h, id: h.name, kind, canAllow: null } : h;
+      return known ? { ...own, reason: known.reason, findings: known.findings, undo: known.undo, canAllow: known.canAllow } : own;
+    }),
+    failed: built.failed.map((f) => ({ ...f, text: before?.failed.find((p) => p.name === f.name)?.text ?? null })),
+  };
+}
+
+/** Refuses when a run may be under way: it holds the brew marker, or the status file says so. */
+async function noRun(cfg: ApplyConfig, d: RefreshDeps, previous: string | undefined): Promise<void> {
+  let marker: boolean;
+  try {
+    marker = await (d.held ?? realHeldLock)(brewMarkerPath(cfg.stateDir));
+  } catch (e) {
+    throw new Refused(`cannot tell whether a run is under way (${oneLine(e)})`);
+  }
+  if (marker) throw new Refused("a run is under way; try again when it has finished");
+  if (previous !== undefined && (JSON.parse(previous) as { now?: unknown }).now === "running") {
+    throw new Refused("the status file says a run is under way (if that run was killed, the next run clears this)");
+  }
+}
+
+export async function refreshMain(argv: string[], d: RefreshDeps): Promise<number> {
+  const at = argv.indexOf("--config");
+  const config = argv[at + 1];
+  if (argv.length !== 3 || !argv.includes("--refresh") || at < 0 || config === undefined || config.startsWith("--")) {
+    d.err(STATUS_USAGE);
+    return 2;
+  }
+  if (d.dir === undefined) {
+    d.err("oupdate status: there is no status file on this system yet (macOS only)");
+    return 1;
+  }
+  const dir = d.dir;
+  let cfg: ApplyConfig;
+  try {
+    cfg = parseApplyConfig(readFileSync(config, "utf8"), hostname().split(".")[0]!);
+  } catch (e) {
+    d.err(`oupdate status: cannot use config ${config}: ${oneLine(e)}`);
+    return 2;
+  }
+  try {
+    const records = async () => ({ status: readStatusText(dir), last: await d.fs.readState!(lastRunPath(cfg.stateDir)) });
+    const read = await records();
+    await noRun(cfg, d, read.status);
+    const text = statusText(await buildRefresh(cfg, d, read.status, read.last));
+    // The listing can take a while: a run that started, or finished, meanwhile keeps its own file.
+    const again = await records();
+    await noRun(cfg, d, again.status);
+    if (again.status !== read.status || again.last !== read.last) throw new Refused("a run wrote its records meanwhile; run this again");
+    const why = writeStatusFile(dir, text);
+    if (why !== undefined) throw new Refused(why);
+    d.out(text.trimEnd());
+    return 0;
+  } catch (e) {
+    d.err(`oupdate status: not written: ${e instanceof Refused ? e.message : oneLine(e)}`);
+    return 1;
+  }
+}

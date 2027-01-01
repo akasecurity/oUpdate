@@ -460,6 +460,13 @@ The `install -d` line makes the folder of the [status file](#status-file-oupdate
 
 Each real run of `host --apply` writes `/Library/Application Support/oupdate/status.json` (macOS only for now), and `oupdate status --json` prints it. The command only reads and needs no config.
 
+`oupdate status --refresh --config FILE` writes the file without a run, then prints it; a first install uses it. It reads what is recorded on this computer (`last-run.json`, `freshness.json`) and reads the model folders, the disk and the next start afresh. It installs and updates nothing, asks no package manager and no network, and the status file is the only thing it writes; the only commands it runs are two `launchctl print` reads.
+
+- The folder of the file must already be there (`host --schedule` makes it).
+- `lastRun` is `null` when no run has been recorded, and `behind` is `null` without a readable freshness record.
+- The records hold no reasons, findings or failure texts. They are kept from the file being replaced when it is of the same run (same `started`), with `kind`, `undo` and `canAllow`; else they are `null`. A held name's `kind` then comes from the freshness record when exactly one entry has that name, else it is `null` and the `id` is the bare name.
+- It refuses, writing nothing, while a run is under way or the file says `now: running` (after a killed run, until the next run), and when `last-run.json` cannot be read.
+
 **Any local account on the Mac can read the file** (mode 0644). It holds:
 
 - the computer's configured name, and when the file was written;
