@@ -108,7 +108,7 @@ async function buildRefresh(cfg: ApplyConfig, d: Pick<RefreshDeps, "fs" | "exec"
   // last-run.json has upgraded names only: where the run record has the kind, another package of that name stays.
   const behind = noReading ? undefined : (await behindOf(d.fs, cfg.stateDir, today, last))?.filter((b) => !(upgraded.has(b.name) && (moved?.get(b.name)?.has(b.kind) ?? true)));
   // last-run.json has names only: the kind is the previous file's for this run, else the freshness record's when it has exactly one.
-  const held = (last?.held ?? []).flatMap((raw) => {
+  const held = (last?.held ?? []).flatMap((raw): { name: string; kind: string | null; known: Status["held"][number] | undefined }[] => {
     const name = clean(raw);
     const known = before?.held.filter((h) => h.name === name) ?? [];
     if (known.length) return known.map((h) => ({ name, kind: h.kind, known: h }));
