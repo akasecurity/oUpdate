@@ -3969,3 +3969,34 @@ describe("ordered release check: records", () => {
     expect([...(await rcRun()).files.keys()].filter((k) => k.includes("/sweep/"))).toEqual([]);
   });
 });
+
+describe("ordered release check: turns", () => {
+  const FOLLOW = { ...CHECK, canaryOrder: ["a", testConfig().host], sweepRead: ["/r", "gadget"] };
+  const reader = (out: string, rc = 0) => (line: string) => (line === "/r gadget 1.3.0" ? { rc, out, err: "" } : undefined);
+  const upgraded = (r: Awaited<ReturnType<typeof rcRun>>) => r.flow.includes("brew upgrade example/tap/gadget");
+  test("a follower waits for a verified record, then upgrades", async () => {
+    const held = await rcRun({ cfg: { releaseChecks: [FOLLOW] }, answer: reader("") });
+    expect(upgraded(held)).toBe(false);
+    expect(held.res.log).toContain("  holding gadget (sweep: waiting for a)");
+    expect(upgraded(await rcRun({ cfg: { releaseChecks: [FOLLOW] }, answer: reader("a 1.3.0\n") }))).toBe(true);
+  });
+  test("a failed record, a dead reader and a host outside the order all hold", async () => {
+    for (const o of [{ c: FOLLOW, a: reader("a 1.3.0 failed\n") }, { c: FOLLOW, a: reader("", 1) }, { c: { ...FOLLOW, canaryOrder: ["a"] }, a: reader("a 1.3.0\n") }])
+      expect(upgraded(await rcRun({ cfg: { releaseChecks: [o.c] }, answer: o.a }))).toBe(false);
+  });
+  test("a dry run on a follower says it holds and writes nothing", async () => {
+    const r = await rcRun({ cfg: { releaseChecks: [FOLLOW] }, answer: reader(""), dryRun: true });
+    expect(r.res.log).toContain("  holding gadget (sweep: waiting for a)");
+    expect(r.writes).toEqual(["/state.test/freshness.json"]);
+  });
+  test("a run without the sweep lock holds an ordered formula", async () => {
+    const r = await rcRun({ cfg: { releaseChecks: [FOLLOW] }, answer: reader("a 1.3.0\n"), lock: [false] });
+    expect(upgraded(r)).toBe(false);
+  });
+  test("an upgrade of an ordered formula leaves the tailscale records alone", async () => {
+    const other = "/state.test/tailscale-sweep/9.9.9.json";
+    const r = await rcRun({ cfg: { releaseChecks: [FOLLOW] }, answer: reader("a 1.3.0\n"), files: { [other]: JSON.stringify({ host: testConfig().host, version: "9.9.9", status: "verified" }) } });
+    expect(upgraded(r)).toBe(true);
+    expect(r.files.has(other)).toBe(true);
+  });
+});

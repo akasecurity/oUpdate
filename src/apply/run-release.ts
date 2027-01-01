@@ -329,7 +329,7 @@ export async function releaseChecksSection(rt: RunCtx) {
       if (same) return true;
       try {
         await rcEnv.writeFile(path, recordText({ host, version: p.to!, status, at: stamp }));
-        log.push(`  release check ${f}: the sweep record for ${p.to} (${status}) was ${text === undefined ? "missing" : "not the verdict"} — written again`);
+        log.push(text === undefined && !rc.builtin ? `  release check ${f}: the sweep record for ${p.to} (${status}) is written` : `  release check ${f}: the sweep record for ${p.to} (${status}) was ${text === undefined ? "missing" : "not the verdict"} — written again`);
         return true;
       } catch (e) {
         b.failed.push(`release-check:${f}`);

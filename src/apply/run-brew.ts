@@ -442,7 +442,7 @@ export async function brewSection(rt: RunCtx) {
   if (rt.dryRun && cfg.tailscaleBusyCheck) {
     const keepAfterBusy: string[] = [];
     for (const n of formulas) {
-      if (!rt.sweepGated.has(last(n))) {
+      if (last(n) !== "tailscale" || !rt.sweepGated.has(last(n))) {
         keepAfterBusy.push(n);
         continue;
       }
@@ -1098,7 +1098,7 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
   const p: PendingCheck = { formula: f, full, rack, from: view.current, trusted, beforeRan: false, at: stamp, ...(authorized !== undefined ? { gated: authorized } : {}), ...(rootCopyMark ? { rootCopy: rootCopyMark } : {}), ...(!rc.builtin && rc.canaryOrder ? { folder: f } : {}) };
   // The config's busy check, right before this formula's own attempt (not at planning: a job can start while earlier formulae upgrade) and before any sweep record or
   // pending write: busy is a plain hold, nothing written, and the next run asks again. The owner restart asks again too (run-release.ts).
-  if (gated !== undefined && cfg.tailscaleBusyCheck) {
+  if (gated !== undefined && !p.folder && cfg.tailscaleBusyCheck) {
     const busy = await busyCheck(x, cfg.tailscaleBusyCheck);
     if (busy) {
       log.push(`  holding ${f} (tailscale sweep: ${cfg.host} busy (${busy}), held; retry next run)`);
@@ -1141,7 +1141,8 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
   }
   // Nothing remembers a record that could not be removed when its marker could not be saved either: the directory is read, and a record of another version this host did not just verify
   // holds the attempt, every run, until it is gone. Nothing is installed.
-  if (gated !== undefined) {
+  // Tailscale's folder only: a formula with its own order is read against the keg in use, so an old record of it gives no turn.
+  if (gated !== undefined && !p.folder) {
     const stale = await staleSweepRecords(rcEnv, p.from, gated);
     if (stale.length) {
       const why = `the sweep directory still holds ${stale.join("; ")}`;
@@ -1235,10 +1236,11 @@ async function upgradeFormula(rt: RunCtx, full: string): Promise<number | "held"
  */
 async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promise<{ formulas: string[]; casks: string[] }> {
   const { cfg, log, b, x, rcEnv, sweepGated, sweepLock } = rt;
-  if (!cfg.riskyKeepPrevious.some((p) => last(p) === "tailscale")) return { formulas, casks };
+  const swept = cfg.riskyKeepPrevious.some((p) => last(p) === "tailscale");
+  if (!swept && !cfg.releaseChecks?.some((c) => c.canaryOrder)) return { formulas, casks };
   const keptCasks: string[] = [];
   for (const k of casks) {
-    if (!isTailscaleCask(last(k))) {
+    if (!swept || !isTailscaleCask(last(k))) {
       keptCasks.push(k);
       continue;
     }
@@ -1247,7 +1249,26 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
   }
   const keep: string[] = [];
   for (const n of formulas) {
-    if (last(n) !== "tailscale") {
+    const own = findCheck(cfg.releaseChecks, n);
+    if (own?.canaryOrder && !own.builtin) {
+      // A check with an order of its own: the same turn rule, on the other hosts' records of this formula.
+      const view = sweepLock.held === false ? undefined : await brewView(rcEnv.exec, cfg.brew, n, kegDirFor(rcEnv));
+      const turn: Turn = sweepLock.held === false
+        ? { go: false, why: sweepLock.why }
+        : view?.candidate
+          ? await sweepTurn({ exec: x, host: cfg.host, order: own.canaryOrder, read: own.sweepRead, version: view.candidate })
+          : { go: false, why: "the version to install could not be read" };
+      if (turn.go) {
+        keep.push(n);
+        sweepGated.set(last(n), view!.candidate!);
+        continue;
+      }
+      if (turn.unreadable) b.rcNotes.push(`${last(n)}: ${turn.why} (later hosts wait)`);
+      log.push(`  holding ${last(n)} (sweep: ${turn.why})`);
+      holdOf(b, "formula", n, `sweep: ${turn.why}`);
+      continue;
+    }
+    if (!swept || last(n) !== "tailscale") {
       keep.push(n);
       continue;
     }
