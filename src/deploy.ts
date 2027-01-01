@@ -201,7 +201,7 @@ export async function deployMain(a: DeployArgs, io: DeployIo): Promise<number> {
     for (const l of tail(ver)) io.out(`  ${h}: ${l}`);
     if (!ok(ver)) return stop(`left at ${a.ref} for inspection; ${revert}`);
     io.out(`ROLL_OK ${h}: ${before} -> ${a.ref}`);
-    io.out(`  schedule (the host's owner installs it as root): ssh ${h} 'cd ~/${a.dir} && bun src/cli.ts host --launchd-plist --label LABEL --user USER --at HH:MM --app ~/${a.dir}'`);
+    io.out(`  schedule (the host's owner installs it as root): ssh ${h} '${BUN_PATH}cd ~/${a.dir} && bun src/cli.ts host --launchd-plist --label LABEL --user USER --at HH:MM --app ~/${a.dir}'`);
     done.push(h);
   }
   io.out(`deploy done: ${done.join(", ")}. The key stays on each host: run \`oupdate setup\` there.`);
