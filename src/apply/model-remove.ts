@@ -7,10 +7,10 @@
 
 import { execFile } from "node:child_process";
 import { existsSync, type BigIntStats } from "node:fs";
-import { link, lstat, readdir, readlink, realpath, rename, rm, stat, unlink } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { link, lstat, readdir, readlink, realpath, rename, rm, unlink } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { isoZone } from "./last-run.ts";
-import type { ModelEntry, ModelsStatus } from "./status-models.ts";
+import { realIo, resolveAll, type ModelEntry, type ModelsStatus } from "./status-models.ts";
 
 export interface RemoveRequest {
   id: string;
@@ -95,46 +95,68 @@ async function look(targets: string[]): Promise<Seen> {
   return seen;
 }
 
-const identity = (path: string) => lstat(path, { bigint: true }).then((st) => ({ st, id: `${st.dev}:${st.ino}` }));
+const idOfPath = (path: string) => lstat(path, { bigint: true }).then((st) => `${st.dev}:${st.ino}`, (e: NodeJS.ErrnoException) => (e.code === "ENOENT" ? undefined : Promise.reject(e)));
 
-/** Whether the link at `path` leads into what is being removed, at any step of its chain. */
-async function leadsInto(path: string, doomed: ReadonlySet<string>): Promise<boolean> {
-  const missing = (e: NodeJS.ErrnoException) => (e.code === "ENOENT" ? undefined : Promise.reject(e));
-  // Where the system says the whole chain ends, linked folders on the way included.
-  const end = await stat(path, { bigint: true }).catch(missing);
-  if (end && doomed.has(`${end.dev}:${end.ino}`)) return true;
-  // A link on the way that would go breaks the chain, though the end stays.
-  let at = path;
-  for (let hop = 0; hop < 40; hop++) {
-    const to = resolve(dirname(at), await readlink(at));
-    const next = await identity(to).catch(missing);
-    if (!next) return false;
-    if (doomed.has(next.id)) return true;
-    if (!next.st.isSymbolicLink()) return false;
-    at = to;
-  }
-  return refuse("cannot-tell");
+/** The path and every folder above it. */
+function* upward(path: string): Generator<string> {
+  for (let at = path; at !== dirname(at); at = dirname(at)) yield at;
 }
 
 /**
- * Refuses when a link elsewhere under the roots leads to something that would go (a blob two names share, a folder another
- * copy borrows from): the listing's paths do not show that. A link from outside every root cannot be found this way; a
- * claim on it is what covers that.
+ * Whether the link at `path` needs something that would go: a link or folder it passes, or where it ends, is being
+ * removed, or it ends at a folder that holds something being removed.
  */
-async function noneBorrow(roots: string[], doomed: ReadonlySet<string>): Promise<void> {
+async function borrows(path: string, doomed: ReadonlySet<string>, holders: ReadonlySet<string>): Promise<boolean> {
+  let r: Awaited<ReturnType<typeof resolveAll>>;
+  try {
+    r = await resolveAll(realIo, path);
+  } catch (e) {
+    // A loop leads to nothing, so it needs nothing.
+    if (e instanceof Error && e.message.startsWith("too many links")) return false;
+    throw e;
+  }
+  for (const p of [...r.hops, r.real]) {
+    for (const at of upward(p)) {
+      const id = await idOfPath(at);
+      if (id !== undefined && doomed.has(id)) return true;
+    }
+  }
+  const end = await idOfPath(r.real);
+  return end !== undefined && holders.has(end);
+}
+
+/**
+ * Refuses when a link elsewhere under the roots needs something that would go (a blob two names share, a folder another
+ * copy borrows from): the listing's paths do not show that. Not found this way: a link from outside every root, also one
+ * reached through a link that leads out of them. A claim on it is what covers those.
+ */
+async function noneBorrow(roots: string[], targets: string[], doomed: ReadonlySet<string>): Promise<void> {
+  const real = await Promise.all(roots.map((r) => realpath(r)));
+  const rootIds = new Set(await Promise.all(real.map((r) => idOfPath(r))));
+  /** The folders below a root that hold a target. */
+  const holders = new Set<string>();
+  for (const t of targets) {
+    for (const at of upward(dirname(await realpath(dirname(t)).then((d) => join(d, basename(t)))))) {
+      const id = await idOfPath(at);
+      if (id === undefined) continue;
+      if (rootIds.has(id)) break;
+      holders.add(id);
+    }
+  }
   const walked = new Set<string>();
   const walk = async (path: string): Promise<void> => {
-    const { st, id } = await identity(path);
+    const st = await lstat(path, { bigint: true });
+    const id = `${st.dev}:${st.ino}`;
     // What goes takes its own links with it.
-    if (walked.has(id) || (doomed.has(id) && !st.isDirectory())) return;
+    if (walked.has(id) || doomed.has(id)) return;
     walked.add(id);
     if (st.isSymbolicLink()) {
-      if (await leadsInto(path, doomed)) refuse("cannot-remove");
-    } else if (st.isDirectory() && !doomed.has(id)) {
+      if (await borrows(path, doomed, holders)) refuse("cannot-remove");
+    } else if (st.isDirectory()) {
       for (const n of await readdir(path)) await walk(join(path, n));
     }
   };
-  for (const root of roots) await walk(await realpath(root));
+  for (const r of real) await walk(r);
 }
 
 /** The entry as the request names it, or the refusal. */
@@ -197,7 +219,7 @@ async function removeOne(req: RemoveRequest, deps: RemoveDeps): Promise<RemoveRe
     // The listing is a moment old: what is there now must still add up to what it said.
     const size = [...before.sizes.values()].reduce((a, b) => a + b, 0);
     if (size !== entry.bytes! + entry.sharedBytes! || isoZone(new Date(before.newest)) !== entry.modified) refuse("changed");
-    await noneBorrow(status.roots.filter((r) => r.state === "read").map((r) => r.path), before.ids).catch((e) => {
+    await noneBorrow(status.roots.filter((r) => r.state === "read").map((r) => r.path), targets, before.ids).catch((e) => {
       throw e instanceof Refused ? e : new Refused("cannot-tell");
     });
     await notOpen(deps, before.paths);

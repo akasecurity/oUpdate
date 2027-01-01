@@ -223,6 +223,31 @@ describe("removeEntry", () => {
     await refused(b, await b.ask(b.old), "cannot-remove");
     expect(readFileSync(join(other, "model.safetensors"), "utf8")).toBe("far");
   });
+  test("a file another copy reaches through a link to its folder is kept", async () => {
+    const b = box();
+    const snap = join(b.root, "models--org--hub", "snapshots", "a".repeat(40));
+    const q4 = file(join(snap, "m-Q4_K_M.gguf"), "four");
+    file(join(snap, "m-Q8_0.gguf"), "eight888");
+    file(join(b.root, "org/local/config.json"));
+    symlinkSync(snap, join(b.root, "org/local/gguf"));
+    const req = await b.ask(q4);
+    expect(await removeEntry(req, b.deps)).toEqual({ id: q4, removed: false, why: "cannot-remove" });
+    expect(readFileSync(join(b.root, "org/local/gguf/m-Q4_K_M.gguf"), "utf8")).toBe("four");
+  });
+  test("a link that passes through a linked folder inside the copy keeps it", async () => {
+    const b = box();
+    file(join(b.d, "outside/w"), "far");
+    symlinkSync(join(b.d, "outside"), join(b.old, "sub"));
+    file(join(b.root, "org/local/config.json"));
+    symlinkSync(join(b.old, "sub/w"), join(b.root, "org/local/w.safetensors"));
+    await refused(b, await b.ask(b.old), "cannot-remove");
+    expect(readFileSync(join(b.root, "org/local/w.safetensors"), "utf8")).toBe("far");
+  });
+  test("a link that only loops borrows nothing and blocks nothing", async () => {
+    const b = box();
+    symlinkSync("loop", join(b.root, "org/loop"));
+    expect((await removeEntry(await b.ask(b.old), b.deps)).removed).toBe(true);
+  });
   test("a link that something new replaced at the old path is not renamed over", async () => {
     const b = box();
     const dir = join(b.root, "models--org--hub");

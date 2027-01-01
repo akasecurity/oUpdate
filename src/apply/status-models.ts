@@ -188,7 +188,7 @@ interface Resolved {
  * A part that does not exist ends the walk: the rest stands under the nearest folder that does. Any other failure (no
  * access, a loop) is thrown.
  */
-async function resolveAll(io: ModelsIo, path: string): Promise<Resolved> {
+export async function resolveAll(io: ModelsIo, path: string): Promise<Resolved> {
   let rest = path.split("/").filter((p) => p && p !== ".");
   let at = "";
   /** How many of the parts still to walk came from a link's target. */
