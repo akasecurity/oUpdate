@@ -1091,8 +1091,15 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     const sources: Record<string, string> = {};
     if (m.sources !== undefined) {
       if (!isObj(m.sources)) throw new Error(`${mw}.sources must be an object of folder to "<org>/<model>"`);
+      const folded = new Map<string, string>();
       for (const [folder, repo] of Object.entries(m.sources)) {
         if (!folder || typeof repo !== "string" || !REPO_ID.test(repo)) throw new Error(`${mw}.sources[${JSON.stringify(folder)}] must be a hub repo id "<org>/<model>"`);
+        // Two keys that become one folder once trailing slashes are stripped (model-notices.ts strips them the same way, keeping a lone "/") may not name two repos: the later would silently answer for the other.
+        let one = folder;
+        while (one.length > 1 && one.endsWith("/")) one = one.slice(0, -1);
+        const other = folded.get(one);
+        if (other !== undefined && other !== repo) throw new Error(`${mw}.sources has "${one}" twice (keys that differ only by trailing slashes name one folder): ${other} and ${repo}`);
+        folded.set(one, repo);
         sources[folder] = repo;
       }
     }

@@ -117,7 +117,7 @@ const MAX_KB = 1e13;
 
 export interface ReadinessResult {
   lines: string[];
-  /** 1 when the dry run failed or any read could not be made. */
+  /** 1 when the dry run failed or a read it needs could not be made. A cask whose own check timed out is not such a read: it is held as "not known" and the rc stays 0 (OUP-703). */
   rc: 0 | 1;
 }
 

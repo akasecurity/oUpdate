@@ -193,6 +193,36 @@ function toKeep(root: string, files: Listed[]): Map<string, number> {
   return new Map(files.filter((f) => !stale(root, f)).flatMap((f): [string, number][] => [[f.path.normalize("NFC"), f.size], [`${RECORDS}/${f.path}.metadata`.normalize("NFC"), Infinity]]));
 }
 
+/**
+ * prune with the one order the space count depends on: a stale clone goes before its record (OUP-892). The record is the only thing that keeps a clone from counting as
+ * bytes already downloaded, and the walk reads .cache wherever readdir puts it — a run killed within the few unlinks between a record and its clone, or a walk that
+ * throws when the clone will not unlink, would otherwise leave the clone standing with no record and the next run fetching the whole file over it on a nearly full disk.
+ * So the stale records stay in keep through the walk and go last; a record that cannot go then stays harmlessly beside a clone that is gone.
+ */
+/**
+ * The prune walk's fs boundary: listing a folder and unlinking one file. The seam a test reads the removal order through, so the rule does not lean on the order one volume
+ * happens to list names in (ext4, tmpfs and APFS differ) (OUP-892 review). The real fs by default.
+ */
+interface Walk {
+  readdir(d: string): string[];
+  unlink(p: string): void;
+}
+const realWalk: Walk = { readdir: readdirSync, unlink: unlinkSync };
+
+export function pruneStaged(root: string, files: Listed[], vol: Walk = realWalk): void {
+  const staleRecs = files.filter((f) => stale(root, f)).map((f) => `${RECORDS}/${f.path}.metadata`.normalize("NFC"));
+  const keep = toKeep(root, files);
+  for (const r of staleRecs) keep.set(r, Infinity);
+  prune(root, keep, "", vol);
+  for (const r of staleRecs) {
+    try {
+      vol.unlink(join(root, r));
+    } catch {
+      /* the walk that could not remove the clone ends here; a record beside a clone that is gone asks the next run again */
+    }
+  }
+}
+
 function writeRecord(model: string, path: string, commit: string, hash: string, time: number): void {
   const rec = join(model, RECORDS, `${path}.metadata`);
   mkdirSync(dirname(rec), { recursive: true });
@@ -254,16 +284,16 @@ async function fetchFile(d: InstallDeps, a: InstallArgs, commit: string, f: List
  * and under a listed name whatever is no plain file of at most the listed size. So what takes room and is of no use is gone before space is asked for.
  * `keep` maps NFC names to sizes: a volume may store either form, and the list never holds both.
  */
-function prune(root: string, keep: Map<string, number>, rel = ""): void {
-  for (const name of readdirSync(join(root, rel))) {
+function prune(root: string, keep: Map<string, number>, rel = "", vol: Walk = realWalk): void {
+  for (const name of vol.readdir(join(root, rel))) {
     const r = rel ? `${rel}/${name}` : name;
     const p = join(root, r);
     const st = lstatSync(p);
     const size = keep.get(r.normalize("NFC"));
     if (st.isDirectory()) {
-      prune(root, keep, r);
-      if (!readdirSync(p).length) rmdirSync(p);
-    } else if (size === undefined || !st.isFile() || st.size > size) unlinkSync(p);
+      prune(root, keep, r, vol);
+      if (!vol.readdir(p).length) rmdirSync(p);
+    } else if (size === undefined || !st.isFile() || st.size > size) vol.unlink(p);
   }
 }
 
@@ -393,7 +423,7 @@ export async function installModel(a: InstallArgs, d: InstallDeps): Promise<numb
     // Asked under the lock: a run that just ended may have put the model there.
     if (at(live)) throw new Refusal(`${live} is already there; "oupdate models update" updates it`);
     // Before anything is counted as here: only what can count toward a listed file stays in the staging folder.
-    if (at(staged)) prune(staged, toKeep(staged, files));
+    if (at(staged)) pruneStaged(staged, files);
     need = missing();
     free = freeNow();
     space();
@@ -489,7 +519,7 @@ export async function updateModel(a: InstallArgs & { check?: string[] }, d: Inst
     }
 
     // As install does: only what can count toward a listed file stays in the staging folder, before space is asked for and before anything is written into it.
-    if (!a.dryRun && at(staged)) prune(staged, toKeep(staged, files));
+    if (!a.dryRun && at(staged)) pruneStaged(staged, files);
     // Where the volume cannot clone, an unchanged file is a full copy and needs its room like a fetched one.
     const [first] = unchanged.keys();
     const clones = a.dryRun || first === undefined || canClone(d, join(base, first), `${staged}~clone`);
@@ -525,9 +555,14 @@ export async function updateModel(a: InstallArgs & { check?: string[] }, d: Inst
     // A stop signal (Ctrl-C, a closed terminal) stops the check and puts the old copy back. The marker is for what cannot be caught.
     let stoppedBy: string | undefined;
     let killing: Promise<void> | undefined;
+    let saidStop: (value: "stopped") => void = () => {};
+    // A check that left a process outside its group holding its output keeps the exec read open past the kill: a stop must not sit out the check's whole bound with the
+    // unchecked copy live, so the stop also ends the wait for the answer (OUP-892). What the late answer says is then no one's: the stop's own words say what happened.
+    const stopWait = new Promise<"stopped">((res) => (saidStop = res));
     const stop = (signal: string) => {
       stoppedBy ??= signal;
       killing ??= killLive();
+      saidStop("stopped");
     };
     if (a.check) {
       writeFileSync(marker, "");
@@ -552,8 +587,8 @@ export async function updateModel(a: InstallArgs & { check?: string[] }, d: Inst
       let failed: string | undefined;
       try {
         // soft: a check that ignores SIGTERM is waited out to its SIGKILL, not left running when this command ends.
-        const r = await (d.exec ?? realExec)([...a.check, a.repo], { timeoutMs: CHECK_MS, soft: true });
-        failed = r.timedOut ? "ran out of time" : r.rc === 0 ? undefined : `exit ${r.rc}`;
+        const r = await Promise.race([(d.exec ?? realExec)([...a.check, a.repo], { timeoutMs: CHECK_MS, soft: true }), stopWait]);
+        failed = r === "stopped" ? undefined : r.timedOut ? "ran out of time" : r.rc === 0 ? undefined : `exit ${r.rc}`;
       } catch (e) {
         failed = said(e);
       }

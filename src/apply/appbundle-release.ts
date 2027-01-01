@@ -558,7 +558,11 @@ export class Release {
     if (k.app !== "none") return undefined;
     if (k.backup === "dir") {
       if (!(await this.mv(rec.backup, this.d.b.app, force))) throw new Error(`could not put ${rec.backup} back at ${this.d.b.app}`);
-      return `the app was missing; the old bundle ${rec.backup} is back at ${this.d.b.app}`;
+      // A notice of an earlier run may have ended saying APP MISSING: the run that puts the app back is the one that tells the person it is back (OUP-894) — the log line alone left that message the last one they had.
+      // The words are past-tense and name no version at the app path: the reason may sit owed until a later run sends it, and a notice must not claim a bundle is somewhere the run of the notice no longer left it.
+      const back = `the app was missing at the start of this run; the old bundle was put back from ${rec.backup} into ${this.d.b.app}`;
+      await this.reason(back).catch(() => {});
+      return back;
     }
     return undefined;
   }
@@ -1206,6 +1210,12 @@ export async function orphanRecords(d: { exec: Exec; read(p: string): Promise<st
     // A name may hold a slash: the folder under the root is the name, as releaseDir writes it.
     const name = dir.slice(root.length + 1);
     if (await ownsRecord(d, name, p)) continue;
+    // A release's folder holds more than its record: the bare src.git clone and, while a release is verified, the release's tag folder vX.Y.Z with the app inside it (appbundle.ts) — a
+    // cut run leaves them. A file named release.json deeper inside (a vendor's own, inside that app) is no record of its own, and telling it as one writes a noticed file beside it on
+    // every run, forever on a read-only mount. The working folders say themselves by name below the entry folder, whoever is configured: keying the skip on the configured names was
+    // wrong twice — a name may hold a slash, so the record of a removed "example/extra" sits under a configured "example/" and must still be told, and an entry taken out of the
+    // config keeps its clone and tag folder with their vendor files (OUP-894 review). A name whose own first step reads like a working folder is still that entry's record.
+    if (name.split("/").some((s, i) => i > 0 && (s.toLowerCase() === "src.git" || /^v[0-9]+[.][0-9]+[.][0-9]+$/.test(s)))) continue;
     const rec = parseRecord((await d.read(p).catch(() => undefined)) ?? "");
     // A record that cannot be read or parsed is told as well: the old bundle may lie beside the app.
     const key = rec ? `orphan-${rec.app}-${rec.from}-${rec.to}` : `orphan-unreadable-${name}`;

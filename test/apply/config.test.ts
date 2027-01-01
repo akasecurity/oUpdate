@@ -84,6 +84,11 @@ describe("parseApplyConfig", () => {
     expect(bad({ dirs: ["/m"], apiKeyFile: "rel" })).toThrow("apply.models.apiKeyFile must be an absolute path");
     // A whole-path sources key may start with ~/ (expanded like a dirs entry when the step runs).
     expect(ok({ dirs: ["~/m"], sources: { "~/m/x": "o/x" } })?.sources).toEqual({ "~/m/x": "o/x" });
+    // Two sources keys that become one folder once trailing slashes are stripped (model-notices strips them) may not name two repos: the later would silently answer for the other (OUP-703).
+    expect(bad({ dirs: ["/m"], sources: { "hand/copy": "org-x/right", "hand/copy/": "org-y/old" } })).toThrow("name one folder");
+    expect(bad({ dirs: ["/m"], sources: { "x": "o/a", "x//": "o/b" } })).toThrow("name one folder");
+    // The same repo under two spellings says one thing: it loads.
+    expect(ok({ dirs: ["/m"], sources: { x: "o/a", "x/": "o/a" } })?.sources).toEqual({ x: "o/a", "x/": "o/a" });
   });
 
   test("claudePlugins.ownDirs: own directory marketplaces, absolute or ~/ paths; absent when not given", () => {

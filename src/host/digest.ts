@@ -713,7 +713,7 @@ export function renderDigest(a: DigestInput): string {
   for (const row of run.plugins) laneRow(row, o, PLUGIN_ROW);
   for (const row of run.pi) laneRow(row, o, PI_ROW);
   // The model notices (apply/model-notices.ts): read only, so every line is a note. A model whose commit on disk is the hub's, and the per-folder
-  // counts, need nothing; a newer release says so, and anything the check could not tell (an unchecked hub, an unknown repo or source) is shown as it is; a hand-recorded source has nothing on disk to compare, so only the summary shows it.
+  // counts, need nothing; a newer release says so, and anything the check could not tell (an unchecked hub, an unknown repo or source) is shown as it is; a hand-recorded source has nothing on disk to compare, so when the hub answers with a commit that row is the summary's only; an unknown repo or an unchecked hub is a note like any other thing the check could not tell (OUP-703).
   for (const t of run.models) {
     const m = t.match(/^model (\S+): on disk ([0-9a-f]{7}), hub ([0-9a-f]{7})$/);
     if (m) {

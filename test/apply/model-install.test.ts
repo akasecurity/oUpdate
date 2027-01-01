@@ -920,6 +920,25 @@ describe("oupdate models update: a check that is stopped or never finishes", () 
     }, 20_000);
   }
 
+  // Fails on: the update awaiting the check command alone (model-install.ts): the check left a process outside its group holding stdout, so killLive ends the group but the
+  // read of the output never ends — the stop sat out the check's whole time bound with the unchecked copy live before it put the old copy back. A stop must end the wait.
+  test("a stop ends the wait for a check whose leftover holds the output: the check's time bound is not waited out", async () => {
+    const root = await installed();
+    const before = snapshot(join(root, REPO));
+    const { d, out } = deps(newer(), {
+      exec: () =>
+        new Promise<{ rc: number; out: string; err: string; timedOut?: boolean }>(() => {
+          setTimeout(() => process.emit("SIGTERM", "SIGTERM"), 200);
+          // The leftover holds the pipes: the answer would come only past the bound — nothing in this promise may keep the test alive.
+        }),
+    });
+    const t0 = Date.now();
+    expect(await updateModel({ repo: REPO, dir: root, check: ["/c"] }, d)).toBe(1);
+    expect(Date.now() - t0).toBeLessThan(4_000);
+    expect(snapshot(join(root, REPO))).toEqual(before);
+    expect(out.join("\n")).toContain("stopped by SIGTERM");
+  }, 20_000);
+
   test("before the check a line says that the new copy is live and unchecked", async () => {
     const root = await installed();
     let said = "";
@@ -1108,5 +1127,52 @@ describe("oupdate models update: what is never lost or misreported", () => {
     expect(await updateModel({ repo: REPO, dir: root, check: ["/c"] }, d)).toBe(1);
     expect(out.join("\n")).toContain("could not be put back");
     expect(out.join("\n")).toContain(join(root, ".oupdate-old", REPO));
+  });
+});
+
+describe("pruning a staging folder: a stale clone goes before its record (OUP-892)", () => {
+  // Fails on: prune walking .cache together with the rest: a run killed inside the walk, a few unlinks wide, can leave a clone whose record is gone — and a clone without a
+  // record counts as bytes already downloaded again, so with the disk nearly full the next run fetches over it. The walk must take stale files first and their records last.
+  // The walk's listing and unlinks come through pruneStaged's seam (OUP-892 review), so the test holds the volume that lists the record's folder FIRST — the order that broke
+  // the old walk — on every file system, and reads the removal order itself instead of the order one volume happens to list names in (ext4, tmpfs and APFS differ).
+  test("the walk lists the record first and the clone will not unlink: the record stays; with the clone movable it goes first", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "oup-prune-"));
+    try {
+      const recRel = ".cache/huggingface/download/model.safetensors.metadata";
+      const cloneRel = "model.safetensors";
+      put(join(dir, recRel), `${"b".repeat(40)}\n${"d".repeat(64)}\n0\n`);
+      put(join(dir, cloneRel), "WEIGHTS-old");
+      const mod = await import("../../src/apply/model-install.ts");
+      expect("pruneStaged" in mod).toBe(true);
+      const listed = [{ path: cloneRel, size: 12, hash: "a".repeat(64), lfs: true }];
+      type Vol = { readdir(d: string): string[]; unlink(p: string): void };
+      const pruneStaged = (mod as unknown as { pruneStaged: (root: string, files: typeof listed, vol?: Vol) => void }).pruneStaged;
+      // The hostile volume: the listing puts .cache before the clone, and the clone does not unlink.
+      const fs = await import("node:fs");
+      const hostile = (unlinks: string[]): Vol => ({
+        readdir: (d) => (d === dir ? [".cache", cloneRel] : fs.readdirSync(d)),
+        unlink: (p) => {
+          if (p === join(dir, cloneRel)) throw new Error("sealed");
+          unlinks.push(p.slice(dir.length + 1));
+          fs.unlinkSync(p);
+        },
+      });
+      const sealedUnlinks: string[] = [];
+      expect(() => pruneStaged(dir, listed, hostile(sealedUnlinks))).toThrow("sealed");
+      // The forbidden state — a standing clone whose record was unlinked — must not appear, in any listing order.
+      expect(sealedUnlinks.includes(recRel)).toBe(false);
+      expect(existsSync(join(dir, recRel))).toBe(true);
+      expect(existsSync(join(dir, cloneRel))).toBe(true);
+      // And with the clone movable, the order the seam records is the one the rule says: clone first, its record last.
+      const openUnlinks: string[] = [];
+      pruneStaged(dir, listed, {
+        readdir: (d) => (d === dir ? [".cache", cloneRel] : fs.readdirSync(d)),
+        unlink: (p) => (openUnlinks.push(p.slice(dir.length + 1)), fs.unlinkSync(p)),
+      });
+      expect(openUnlinks).toEqual([cloneRel, recRel]);
+    } finally {
+      chmodSync(dir, 0o755);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
