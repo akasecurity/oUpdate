@@ -402,8 +402,13 @@ export async function composeStep(
       const platform = chosen.platform;
       // The value stays the project's own text even when it is understood: docker takes the pull's platform from the command's
       // own environment, so it never stands in the command line (which a run logs whole when it stops a command); and a
-      // manifest error names the platform it was asked for, so it is taken out of docker's answer before it is logged.
-      const hide = (text: string) => (platform === undefined ? text : text.split(platform).join("<platform>"));
+      // manifest error names the platform it was asked for, so it is taken out of docker's answer before it is logged. The
+      // answer's case is docker's own, and with no .env docker reads the platform from the process environment itself, so the
+      // redaction ignores case and knows that value too (OUP-924 4).
+      const shown = platform ?? (process.env.DOCKER_DEFAULT_PLATFORM === "" ? undefined : process.env.DOCKER_DEFAULT_PLATFORM);
+      const specials = ".+*?^${}()|[]" + String.fromCharCode(92);
+      const hideRe = shown === undefined ? undefined : new RegExp(shown.split("").map((c) => (specials.includes(c) ? String.fromCharCode(92) + c : c)).join(""), "gi");
+      const hide = (text: string) => (hideRe === undefined ? text : text.replace(hideRe, "<platform>"));
       const repo = ref.replace(/(?<=[^/]):[^/:@]+$/, "");
       const dig = await x(["docker", "buildx", "imagetools", "inspect", "--format", "{{.Manifest.Digest}}", ref]);
       const digest = dig.out.trim();
