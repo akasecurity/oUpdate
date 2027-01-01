@@ -21,9 +21,9 @@ export interface RunRecord {
 const p2 = (n: number) => String(n).padStart(2, "0");
 
 /** The record file of a run started at `now`: a UTC stamp (the local clock repeats an hour when the clocks go back) and the pid. */
-export function runRecordPath(stateDir: string, now: Date): string {
+export function runRecordPath(stateDir: string, now: Date, pid: number = process.pid): string {
   const u = (n: number) => p2(n);
-  return `${stateDir}/runs/${now.getUTCFullYear()}${u(now.getUTCMonth() + 1)}${u(now.getUTCDate())}-${u(now.getUTCHours())}${u(now.getUTCMinutes())}${u(now.getUTCSeconds())}Z-${process.pid}.json`;
+  return `${stateDir}/runs/${now.getUTCFullYear()}${u(now.getUTCMonth() + 1)}${u(now.getUTCDate())}-${u(now.getUTCHours())}${u(now.getUTCMinutes())}${u(now.getUTCSeconds())}Z-${pid}.json`;
 }
 
 export function makeRunRecord(o: { fs: ApplyFs; stateDir: string; host: string; now: Date; stamp: string; dryRun: boolean; log: string[] }): RunRecord {

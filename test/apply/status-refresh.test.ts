@@ -131,9 +131,6 @@ describe("status --refresh", () => {
 
   test.each([
     ["a held brew marker", { held: "brew-live.lock" }],
-    ["a held tailscale sweep lock", { held: "tailscale-sweep/lock" }],
-    ["a held cask lock", { held: "cask-keep.lock" }],
-    ["a held compose lock", { held: "compose.lock" }],
     ["the scheduled job running", { launchd: { rc: 0, out: "\tstate = running\n" } }],
     ["a scheduled job that cannot be read", { launchd: { rc: 1, out: "Operation not permitted" } }],
     ["a file that says running", { previous: { format: "oupdate.status", now: "running", lastRun: null } }],
@@ -181,6 +178,49 @@ describe("status --refresh", () => {
     expect(await s.run()).toBe(1);
     expect(s.err[0]).toContain("meanwhile");
     expect(existsSync(join(s.dir, "status.json"))).toBe(false);
+  });
+
+  test("probes no lock a run takes only once: just the brew marker", async () => {
+    const s = setup({ last: LAST });
+    const probed: string[] = [];
+    s.deps.held = async (p) => (probed.push(p), false);
+    expect(await s.run()).toBe(0);
+    expect([...new Set(probed)]).toEqual([join(s.state, "brew-live.lock")]);
+  });
+
+  test("asks about the scheduled job before it reads any record", async () => {
+    const s = setup({ last: LAST, launchd: { rc: 0, out: "\tstate = running\n" } });
+    const fs = s.deps.fs;
+    s.deps.fs = new Proxy(fs, {
+      get(t, k) {
+        if (k === "readState") return async () => Promise.reject(new Error("a record was read"));
+        return t[k as keyof ApplyFs];
+      },
+    });
+    expect(await s.run()).toBe(1);
+    expect(s.err[0]).toContain("is running");
+  });
+
+  test("a record written during the last launchctl call is seen", async () => {
+    const s = setup({ last: LAST });
+    const exec = s.deps.exec;
+    let prints = 0;
+    s.deps.exec = async (argv, opts) => {
+      if (argv[1] === "print" && ++prints === 2) writeFileSync(join(s.state, "last-run.json"), JSON.stringify({ ...LAST, rc: 0 }));
+      return exec(argv, opts);
+    };
+    expect(await s.run()).toBe(1);
+    expect(s.err[0]).toContain("meanwhile");
+    expect(existsSync(join(s.dir, "status.json"))).toBe(false);
+  });
+
+  test("an upgrade the run record names by kind leaves the other kind of that name behind", async () => {
+    const fresh = { ...FRESH, entries: [...FRESH.entries, { kind: "cask", name: "plain", from: "5", to: "6", first: "2026-10-22" }] };
+    const s = setup({ last: { ...LAST, upgraded: ["plain"] }, fresh });
+    mkdirSync(join(s.state, "runs"));
+    writeFileSync(join(s.state, "runs", "20261022-140000Z-1.json"), JSON.stringify({ entries: [{ manager: "brew-formula", name: "plain", from: "1", to: "2" }] }));
+    expect(await s.run()).toBe(0);
+    expect(s.doc().behind.filter((b: { name: string }) => b.name === "plain")).toMatchObject([{ from: "5", to: "6" }]);
   });
 
   test("needs --config", async () => {
