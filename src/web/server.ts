@@ -35,7 +35,10 @@ export const WEB_HEADERS: Readonly<Record<string, string>> = {
 
 export type Assets = ReadonlyMap<string, { body: string | Uint8Array<ArrayBuffer>; type: string }>;
 export const loadAssets = (): Assets =>
-  new Map(Object.entries(FILES).map(([path, f]) => [path, { body: readFileSync(new URL(`./page/${f.file}`, import.meta.url), f.type === TTF ? undefined : "utf8"), type: f.type }]));
+  new Map(Object.entries(FILES).map(([path, f]) => {
+    const url = new URL(`./page/${f.file}`, import.meta.url);
+    return [path, { body: f.type === TTF ? new Uint8Array(readFileSync(url)) : readFileSync(url, "utf8"), type: f.type }];
+  }));
 
 const answer = (status: number, body: string | Uint8Array<ArrayBuffer>, type = "text/plain; charset=utf-8", more: Record<string, string> = {}) =>
   new Response(body, { status, headers: { ...WEB_HEADERS, "content-type": type, ...more } });
