@@ -300,6 +300,23 @@ describe("a cask put back after a failed check", () => {
     });
   }
 
+  test("a keep whose copy fails part way wipes the partial copy it made", async () => {
+    // Fails on: the copy loop of keepCask (cask-back.ts): the version was already copied when the metadata copy failed,
+    // and the partial copy sat in cask-keep/<cask> with no record to use it until that cask's next upgrade.
+    const p = prefix();
+    let partial = false;
+    const x: Exec = async (argv, opts) => {
+      if (argv[0] === "/bin/cp" && argv.slice(2).some((a) => a.endsWith("metadata"))) {
+        partial = existsSync(join(p.stateDir, "cask-keep", "tool", "version", "tool"));
+        return { rc: 1, out: "", err: "no space" };
+      }
+      return p.rt.x(argv, opts);
+    };
+    expect(await keepCask({ ...p.rt, x }, "tool", p.to)).toContain("could not be copied");
+    expect(partial).toBe(true);
+    expect(existsSync(join(p.stateDir, "cask-keep", "tool"))).toBe(false);
+  });
+
   test("a version with a read-only folder leaves no copy behind that would block the next one", async () => {
     const p = prefix();
     const ro = join(p.cask, "1.0.0", "share");
@@ -314,6 +331,31 @@ describe("a cask put back after a failed check", () => {
       const copy = join(p.stateDir, "cask-keep", "tool", "version", "share");
       if (existsSync(copy)) chmodSync(copy, 0o755);
     }
+  });
+
+  test("a .metadata.restoring left by a metadata copy cut off part way goes with the record", async () => {
+    // Fails on: settleCask's drop (cask-back.ts): the run after the cut-off put-back found the cask intact, dropped the
+    // record, and left the half-written .metadata.restoring in the Caskroom folder for good.
+    const p = prefix();
+    const k = await kept(p);
+    // The cut-off brew upgrade: the old version folder is gone and its link dangles; the installed .metadata is still the kept one.
+    rmSync(join(p.cask, "1.0.0"), { recursive: true });
+    rmSync(p.link);
+    // The put-back restores the version and its link, then the metadata copy dies with half a folder written.
+    const x: Exec = async (argv, opts) => {
+      if (argv[0] === "/bin/cp" && argv.slice(2).some((a) => a.endsWith("metadata"))) {
+        mkdirSync(join(p.cask, ".metadata.restoring"), { recursive: true });
+        writeFileSync(join(p.cask, ".metadata.restoring", "half"), "half a copy");
+        return { rc: 1, out: "", err: "no space" };
+      }
+      return p.rt.x(argv, opts);
+    };
+    expect(await putCaskBack({ ...p.rt, x }, k)).toContain("could not be put back");
+    expect(existsSync(join(p.cask, ".metadata.restoring", "half"))).toBe(true);
+    await p.nextRun();
+    expect(await back.readRecord(p.rt, "tool")).toBeUndefined();
+    expect(existsSync(join(p.cask, ".metadata.restoring"))).toBe(false);
+    expect(readFileSync(p.link, "utf8")).toBe("old");
   });
 
   test("a cask whose check is no longer configured is put back and not held", async () => {

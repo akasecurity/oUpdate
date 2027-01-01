@@ -157,7 +157,11 @@ export async function keepCask(rt: Ctx, name: string, to?: string): Promise<Cask
   if (cleared.rc !== 0) return `the old version could not be copied (rm of a leftover copy exited ${cleared.rc})`;
   for (const argv of [["/bin/mkdir", "-p", keep], copyTree(rt, join(folder, old), join(keep, "version")), copyTree(rt, join(folder, METADATA), join(keep, "metadata"))]) {
     const r = await x(argv);
-    if (r.rc !== 0) return `the old version could not be copied (${argv[0]!.slice(5)} exited ${r.rc})`;
+    if (r.rc !== 0) {
+      // Half a copy has no record that would use it: what was copied takes room until the next keep unless it goes now.
+      await wipe(rt, keep);
+      return `the old version could not be copied (${argv[0]!.slice(5)} exited ${r.rc})`;
+    }
   }
   const completions = artifacts.some((a) => "generate_completions_from_executable" in a);
   const k: CaskKept = { cask, old, keep, links: found.map(([p, t]) => [p, t.slice(inside.length)]), completions, name, to };
@@ -247,7 +251,13 @@ export async function settleCask(rt: Ctx, k: CaskKept, check: () => Promise<stri
   const dirs = await brewDirs(rt);
   if (!dirs) return { waiting: "brew --caskroom / --prefix unreadable" };
   const folder = join(dirs.room, k.cask);
-  const drop = async (done: "gone" | "changed" | "intact" | "kept"): Promise<Settled> => (await dropKept(rt, k), { done });
+  const drop = async (done: "gone" | "changed" | "intact" | "kept"): Promise<Settled> => {
+    // A metadata copy cut off part way left this module's temporary folder in the Caskroom, and intactCask never sees its
+    // name: with the record gone no run visits this cask again, so the leftover has to go with the record.
+    await wipe(rt, join(folder, TEMP), join(folder, `${METADATA}${TEMP}`));
+    await dropKept(rt, k);
+    return { done };
+  };
   if (!(await rt.fs.isDir(folder))) return drop("gone");
   let resolve = true;
   for (const [path] of k.links) if (!(await rt.fs.exists(path))) resolve = false;
