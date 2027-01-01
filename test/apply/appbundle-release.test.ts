@@ -2978,6 +2978,39 @@ describe("entries and records that nearly match (OUP-765)", () => {
     expect(s.sent[0]).toContain("after (none) FAILED: it did not exit 0");
     expect(s.w.nodes.has(owed)).toBe(false);
   });
+  // Fails on: the scan telling and noticing a vendor release.json deep inside a configured entry's own folder: the flow writes the bare src.git clone and, while verifying, the
+  // release's tag folder with the app inside it beside the record (appbundle.ts) — a cut run leaves them, and a vendor file named release.json inside the app was told as a broken
+  // record of a name no entry has, with release-noticed.txt written beside it on every run (OUP-894).
+  test("a release.json deep inside a configured entry's own folder is no record: the tag folder of a cut run and src.git are not scanned", async () => {
+    const deep = `${STATE}/appbundle/example/v1.1.0/mnt/Example.app/Contents/Resources/release.json`;
+    const s = await scan(["example"], { [deep]: "{not json", [`${STATE}/appbundle/example/src.git/objects/release.json`]: "{not json" });
+    expect(s.said).toEqual([]);
+    expect(s.sent).toHaveLength(0);
+    expect(s.w.nodes.has(`${STATE}/appbundle/example/v1.1.0/mnt/Example.app/Contents/Resources/release-noticed.txt`)).toBe(false);
+    // The noticed would be written beside the listed file itself: under objects, not beside src.git.
+    expect(s.w.nodes.has(`${STATE}/appbundle/example/src.git/objects/release-noticed.txt`)).toBe(false);
+  });
+  // Fails on: the skip keyed on the configured names taking everything deeper than a configured "example/": a name may hold a slash, and the record of the removed
+  // "example/extra" — its release open when the entry went out of the config — sits under that folder and was no longer told (OUP-894 review M1).
+  test("the record of a removed entry whose name runs under a configured entry's folder is still told", async () => {
+    expect((await scan(["example"], { [recordPath(STATE, "example/extra")]: text })).said).toEqual(["example/extra: record at /srv/apps/Example.app, 1.0.0 → 1.1.0"]);
+  });
+  // Fails on: the skip keyed on the configured names: the entry "gone" is not configured, so the vendor release.json inside its left-behind src.git clone and tag folder was
+  // told as a broken record with a noticed file written beside it (OUP-894 review M2). The names say it — src.git and vX.Y.Z below the entry folder, whoever is configured.
+  test("src.git and a version-tag folder are no records whoever is configured: a removed entry keeps them too", async () => {
+    const goneTag = `${STATE}/appbundle/gone/v1.2.3/mnt/Example.app/Contents/Resources/release.json`;
+    const goneGit = `${STATE}/appbundle/gone/src.git/objects/release.json`;
+    const s = await scan(["example"], { [goneTag]: "{not json", [goneGit]: "{not json" });
+    expect(s.said).toEqual([]);
+    expect(s.sent).toHaveLength(0);
+    expect(s.w.nodes.has(`${goneTag.slice(0, -"release.json".length)}release-noticed.txt`)).toBe(false);
+    expect(s.w.nodes.has(`${goneGit.slice(0, -"release.json".length)}release-noticed.txt`)).toBe(false);
+  });
+  // A working folder name at the record's own first step is a record of an entry of that name, not a left-behind folder.
+  test("a record whose own folder is named src.git or a version is still a record", async () => {
+    expect((await scan([], { [recordPath(STATE, "src.git")]: text })).said).toEqual(["src.git: record at /srv/apps/Example.app, 1.0.0 → 1.1.0"]);
+    expect((await scan([], { [recordPath(STATE, "v1.2.3")]: text })).said).toEqual(["v1.2.3: record at /srv/apps/Example.app, 1.0.0 → 1.1.0"]);
+  });
 });
 
 describe("what the independent read found (OUP-765)", () => {
@@ -3064,5 +3097,28 @@ describe("what the independent read found (OUP-765)", () => {
     w.w.stopping = true;
     await w.cycle().catch(() => {});
     expect(w.nodes.has(UNJ)).toBe(false);
+  });
+});
+
+describe("the run that puts the app back tells it (OUP-894)", () => {
+  // Fails on: settleRenames only logging the putting back (d.say, not a reason): the run whose third failed swap also could not restore ends with the notice "APP MISSING";
+  // the next run puts the old bundle back, finds the version held and sends nothing — so the last message the person has still says the app is missing while the run log says it is back.
+  test("the run that puts the old bundle back sends that as its news: the last notice says the app is back", async () => {
+    let broken = true;
+    const w = world({ mvFail: (from, to) => broken && ((from === STAGED && to === APP) || (from === BAK && to === APP)) }, (n) => {
+      n.set(UNJ, { kind: "file", text: JSON.stringify({ version: "1.1.0", tries: 0, last: 0, swaps: 2 }) });
+      put(n, recOf({ step: "swap" }));
+    });
+    expect(await w.cycle()).toMatchObject({ status: "failed" });
+    expect(w.nodes.has(APP)).toBe(false);
+    expect(w.nodes.has(REC)).toBe(true);
+    expect(JSON.parse((w.nodes.get(HOLD) as { text: string }).text).version).toBe("1.1.0");
+    expect(w.w.notices.at(-1)).toContain("APP MISSING");
+    broken = false;
+    await w.cycle();
+    expect(w.nodes.get(APP)).toEqual({ kind: "dir", ver: "1.0.0" });
+    const told = w.w.notices.at(-1)!;
+    expect(told).toContain("was put back from");
+    expect(told).not.toContain("APP MISSING");
   });
 });
