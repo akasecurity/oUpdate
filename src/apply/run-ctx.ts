@@ -131,6 +131,8 @@ export const DECLARED_DEPS = ["--include-build", "--include-optional"];
 /** A formula or cask name, bare or tap-qualified, as `brew deps` lists it. */
 export const PKG_NAME = /^[\w@.+-]+(\/[\w@.+-]+){0,2}$/;
 export const uniq = (xs: string[]) => [...new Set(xs)];
+/** The formulae whose release check has an order of its own: a run without the sweep lock leaves them, and their kegs, to the run that has it. */
+export const orderedFormulas = (cfg: ApplyConfig) => (cfg.releaseChecks ?? []).filter((c) => c.canaryOrder).map((c) => c.formula.split("/").at(-1)!);
 export const last = (n: string) => n.split("/").at(-1)!;
 /** The key an owner argv restart still running is recorded under in the run's helperRunning map (the key is no package name). */
 export const ownerArgvKey = (argv: readonly string[]) => `${OWNER_ARGV_PREFIX}${JSON.stringify(argv)}`;

@@ -470,7 +470,7 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
   for (const p of await loadPending(rcEnv, log, rcBroken, (cfg.releaseChecks ?? []).map((c) => shortName(c.formula)))) (setsAsideOpenRecord(cfg, p) ? rcOpenLeft : rcPending).set(p.formula, p);
   // A run without the sweep lock does not touch the tailscale check at all (no recovery, no write of its record, nothing from the stale-keg step): it is left out of
   // this run's pending set, and the cleanup protection below is all it does.
-  if (sweepLock.held === false) for (const k of [...rcPending.keys()]) if (findCheck(cfg.releaseChecks, k)?.builtin) rcPending.delete(k);
+  if (sweepLock.held === false) for (const k of [...rcPending.keys()]) { const c = findCheck(cfg.releaseChecks, k); if (c?.builtin || c?.canaryOrder) rcPending.delete(k); }
   // A restart helper an earlier run left running as root (its record names the pid and start time): held for this run too.
   // The set-aside tailscale record's helper counts too: a root restart still running from before the setting holds the waiter for other owners, as it did (the record itself is never written).
   seedHelpers([...rcPending.values(), ...rcOpenLeft.values()], helperRunning, helperStartTime);

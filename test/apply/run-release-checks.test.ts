@@ -4041,10 +4041,21 @@ describe("ordered release check: review fixes", () => {
     const foreign = await inUse({ files: { [REC]: JSON.stringify({ host: "other", version: "1.3.0", status: "verified" }) } });
     expect(foreign.res.log.join("\n")).toContain("is not this host's record");
   });
-  test("a busy sweep lock leaves an own check's pending record worked, so its previous keg is not cleaned up", async () => {
+  test("a busy sweep lock leaves an own check's pending record to the other run, and keeps its previous keg", async () => {
     const r = await rcRun({ cfg: { releaseChecks: [ORDERED] }, startLinked: "1.3.0", script: { formulas: "", verbose: "" }, files: { [PENDING]: pending }, lock: [false] });
-    expect(r.flow).toContain("/opt/gate.test/check GATE_VERSION=1.3.0");
+    expect(r.flow).toEqual([]);
+    expect(r.files.get(PENDING)).toBe(pending);
+    expect(r.files.has(REC)).toBe(false);
     expect(r.calls).not.toContain("brew cleanup");
+    expect(r.calls.filter((c) => c.startsWith("brew cleanup") && c.split(" ").includes("gadget"))).toEqual([]);
+  });
+  test("an undecided ordered check whose version was changed by hand gives no verdict", async () => {
+    const own = JSON.stringify({ ...JSON.parse(pending), gated: "1.3.0", folder: "gadget" });
+    const r = await rcRun({ cfg: { releaseChecks: [ORDERED] }, startLinked: "1.4.0", candidate: "1.4.0", script: { formulas: "", verbose: "" }, files: { [PENDING]: own } });
+    expect(r.flow.filter((c) => c.includes("GATE_VERSION=1.3.0"))).toEqual([]);
+    expect(r.files.has(REC)).toBe(false);
+    expect(r.files.has(PENDING)).toBe(false);
+    expect(r.res.log.join("\n")).toContain("no verdict on 1.3.0");
   });
   test("a pending record from before the order existed never writes into tailscale's folder", async () => {
     const r = await rcRun({ cfg: { releaseChecks: [ORDERED] }, startLinked: "1.3.0", script: { formulas: "", verbose: "" }, files: { [PENDING]: pending } });

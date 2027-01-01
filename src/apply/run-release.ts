@@ -492,6 +492,17 @@ export async function releaseChecksSection(rt: RunCtx) {
         if (rc.builtin) await adoptInstalled(rcEnv, p, v, () => savePending(rcEnv, p));
         else if (v?.current && v.current !== p.from) p.to = v.current;
       }
+      // A check of the config's own with an order: its verdict is shown to other hosts, so it is only ever made of the version in use. Changed since (by hand): no verdict, the record ends.
+      if (p.folder && !p.verdict && p.to && !p.rolledBack && !stoppingNow() && !dryRun) {
+        const inUse = (await brewView(rcEnv.exec, cfg.brew, p.full, kegDirFor(rcEnv)))?.current;
+        if (inUse !== p.to) {
+          log.push(`  release check ${f}: ${inUse ?? "an unreadable version"} is in use, no verdict on ${p.to}`);
+          b.rcNotes.push(`${f} ${p.to} not checked, ${inUse ?? "an unreadable version"} is in use`);
+          keep = inUse === undefined;
+          if (!keep) p.ended = true;
+          continue;
+        }
+      }
       // The tailscale check authorizes one version: whatever is installed now (a run that died after the install, an upgrade that exited nonzero but changed the
       // keg) is compared to it every time, and another release is a confirmed fail, never adopted.
       if ((rc.builtin || p.gated) && !stoppingNow() && !dryRun) await failUnauthorized(rcEnv, p, () => savePending(rcEnv, p));

@@ -29,7 +29,7 @@ import type { TypeBRun } from "./typeb.ts";
 import { handoff } from "./waiter.ts";
 import { parsePrint } from "./owner-waiter.ts";
 import { describeOwnerRestarts, formulaPids, ownersNotRunning, daemonNotReady } from "./run-release.ts";
-import { planKey, type BrewState, type GkOps, type RunCtx, words, uniq, last, named, holdRunningBun, PKG_NAME, DECLARED_DEPS } from "./run-ctx.ts";
+import { planKey, type BrewState, type GkOps, type RunCtx, words, uniq, last, named, orderedFormulas, holdRunningBun, PKG_NAME, DECLARED_DEPS } from "./run-ctx.ts";
 
 /** A command the exec refused because oupdate is already stopping (143, not started): it never ran, so it answered nothing. */
 const refusedStopping = (r: { rc: number; timedOut?: boolean; err: string }) => r.rc === 143 && !r.timedOut && r.err === STOPPING_NOT_STARTED;
@@ -912,7 +912,7 @@ export async function cleanup(rt: RunCtx) {
   }
   const now = b.restartStepDone ? [...b.keepKegs] : b.upgraded.map(last);
   let kept = [...new Set([...earlier.filter((n) => !b.keptClean.has(n)), ...now])];
-  const skip = [...new Set([...kept, ...rt.b.runtimeSelf.map(last), ...rt.b.runtimePending, ...(quarantined ? [quarantined.name] : []), ...rcPending.keys(), ...rcBroken, ...cfg.riskyKeepPrevious.map(last)])];
+  const skip = [...new Set([...kept, ...rt.b.runtimeSelf.map(last), ...rt.b.runtimePending, ...(quarantined ? [quarantined.name] : []), ...rcPending.keys(), ...rcBroken, ...cfg.riskyKeepPrevious.map(last), ...(rt.sweepLock.held === false ? orderedFormulas(cfg) : [])])];
   if (skip.length) {
     const fl = await x([cfg.brew, "list", "--formula", "--full-name"]);
     const cl = await x([cfg.brew, "list", "--cask"]);
