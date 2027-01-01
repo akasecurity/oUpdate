@@ -64,7 +64,7 @@ function itemAdvice(item: string): StaleAdvice[] {
 }
 /**
  * The one advice for a package in the stale-keg note of a whole summary line (the stuck tail names only the package; its note is earlier in the same line). A package in several items (another user's
- * note and this one) gets the strongest: unload, then check, then restart. A package with no item in the note is restarted by hand unless the tail itself names the deferred service that has it and
+ * note and this one) gets the strongest: unload, then check, then restart, then held. A package with no item in the note is restarted by hand unless the tail itself names the deferred service that has it and
  * what state its waiter is in (kegs.ts writes it inside the item's bracket, ", <service> <state words>"; the digest only translates it). Undefined: no item in any note.
  */
 function staleAdviceOf(line: string, pkg: string): StaleAdvice | undefined {

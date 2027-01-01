@@ -475,7 +475,7 @@ describe("renderDigest: summary parts", () => {
     }
     // A literal, so a row dropped from the list fails here (11 marks x 2 sizes x 3 places).
     expect(n).toBe(66);
-    // A package the tail names that has no item in any note (a deferred service already at its waiter) keeps "restart it by hand": unchanged from main, its own row (OUP-716).
+    // A package the tail names that has no item in any note keeps "restart it by hand": this input is the old tail form, no ", <service> <state words>" part — a run since OUP-716 writes that part for a service held by a waiter, and the digest then says the waiter's words (see the OUP-716/718 tests below). Its own row (OUP-716).
     const noItem = section(digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: ${rows[1]!.item} still running from a deleted keg [lib(4 runs, since 2026-10-29) redis(3 runs, since 2026-10-29) ]\n`), "Waiting on you");
     expect(noItem).toContain("- redis: still on a deleted keg for 3 runs since 2026-10-29; restart it by hand");
     expect(noItem).toContain(`- lib: still on a deleted keg for 4 runs since 2026-10-29; ${CHECK}`);

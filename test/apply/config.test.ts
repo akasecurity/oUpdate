@@ -209,6 +209,8 @@ describe("parseApplyConfig", () => {
     // Brew's own labels carry "@" and "+" (OUP-710).
     const brewy = parseApplyConfig(cfg({ stateDir: "/s", deferred: [{ ...SVC, label: ["homebrew.mxcl.postgresql@17", "homebrew.mxcl.gtk+3"] }] }), "hosta");
     expect(brewy.deferred[0]!.label).toEqual(["homebrew.mxcl.postgresql@17", "homebrew.mxcl.gtk+3"]);
+    // A package-style name with "@" or "+" fits the reader's class and keeps loading (OUP-717).
+    expect(parseApplyConfig(cfg({ stateDir: "/s", deferred: [{ ...SVC, name: "openssl@3" }] }), "hosta").deferred[0]!.name).toBe("openssl@3");
   });
   test("everything host-specific is read from the file", () => {
     const c = parseApplyConfig(cfg({
@@ -322,6 +324,10 @@ describe("parseApplyConfig", () => {
     ["an empty deferred label list", cfg({ stateDir: "/s", deferred: [{ ...SVC, label: [] }] }), /deferred\[0\]\.label must be a launchd label or a non-empty list of them/],
     ["an empty deferred label", cfg({ stateDir: "/s", deferred: [{ ...SVC, label: "" }] }), /deferred\[0\]\.label must be a launchd label/],
     ["a deferred label with a slash in a list", cfg({ stateDir: "/s", deferred: [{ ...SVC, label: ["com.vendor.ok", "system/com.vendor.bad"] }] }), /deferred\[0\]\.label\[1\] must be a launchd label/],
+    ["a deferred service name with a space", cfg({ stateDir: "/s", deferred: [{ ...SVC, name: "Example Server" }] }), /deferred\[0\]\.name must be 1-80 characters/],
+    ["a deferred service name with a comma", cfg({ stateDir: "/s", deferred: [{ ...SVC, name: "a,b" }] }), /deferred\[0\]\.name must be 1-80 characters/],
+    ["a deferred service name with a bracket", cfg({ stateDir: "/s", deferred: [{ ...SVC, name: "a(b)" }] }), /deferred\[0\]\.name must be 1-80 characters/],
+    ["a deferred service name past 80 characters", cfg({ stateDir: "/s", deferred: [{ ...SVC, name: "x".repeat(81) }] }), /deferred\[0\]\.name must be 1-80 characters/],
     ["a bad reviewer", cfg({ stateDir: "/s", reviewer: { type: "x", name: "r" } }), /reviewer type/],
     ["a relative claudeCode", cfg({ stateDir: "/s", claudeCode: "bin/claude" }), /claudeCode must be an absolute path/],
     ["a postUpgradeCheck that is not an object", cfg({ stateDir: "/s", postUpgradeCheck: ["git"] }), /postUpgradeCheck must be an object/],
