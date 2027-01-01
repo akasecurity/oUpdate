@@ -388,6 +388,8 @@ function world(sc: Sc = {}, init?: (nodes: Map<string, Node>) => void) {
         return true;
       },
       removeCopy,
+      // The lane records that the sequence told a bad copy; the test reads the record to see the next run's listing is owed nothing. No tick: its place in the cut grid is not interesting.
+      markFailed: async (ver: string) => void nodes.set(`${STATE}/appbundle/example/failed-noticed-${ver}`, { kind: "file", text: "told\n" }),
       log: w.log,
     });
   /**
@@ -3006,6 +3008,11 @@ describe("entries and records that nearly match (OUP-765)", () => {
     expect(s.w.nodes.has(`${goneTag.slice(0, -"release.json".length)}release-noticed.txt`)).toBe(false);
     expect(s.w.nodes.has(`${goneGit.slice(0, -"release.json".length)}release-noticed.txt`)).toBe(false);
   });
+  // Fails on: the working-folder skip reading the record's own last folder step as a left-behind tag: the open record of a removed entry named like tools/v1.2.3 sits exactly
+  // under that name and was skipped without a word (OUP-926). Only a working-folder step with folders under it is a leftover.
+  test("the open record of a removed entry named like tools/v1.2.3 is told", async () => {
+    expect((await scan([], { [recordPath(STATE, "tools/v1.2.3")]: text })).said).toEqual(["tools/v1.2.3: record at /srv/apps/Example.app, 1.0.0 → 1.1.0"]);
+  });
   // A working folder name at the record's own first step is a record of an entry of that name, not a left-behind folder.
   test("a record whose own folder is named src.git or a version is still a record", async () => {
     expect((await scan([], { [recordPath(STATE, "src.git")]: text })).said).toEqual(["src.git: record at /srv/apps/Example.app, 1.0.0 → 1.1.0"]);
@@ -3101,6 +3108,13 @@ describe("what the independent read found (OUP-765)", () => {
 });
 
 describe("the run that puts the app back tells it (OUP-894)", () => {
+  test("a bad proof that moves the copy aside writes the told record, so the failed copy owes no second notice (OUP-742)", async () => {
+    // Fails on: the release sequence moving a bad copy to its failed name with no lane told record: the next run's copy listing read the copy as an untold failed copy and sent its "failed its check" notice a second time, for a reason that is not what happened.
+    const w = world({ newRc: 1 });
+    await w.cycle();
+    expect(w.nodes.get(FAILED)).toEqual({ kind: "dir", ver: "1.1.0" });
+    expect(w.nodes.has(`${STATE}/appbundle/example/failed-noticed-1.1.0`)).toBe(true);
+  });
   // Fails on: settleRenames only logging the putting back (d.say, not a reason): the run whose third failed swap also could not restore ends with the notice "APP MISSING";
   // the next run puts the old bundle back, finds the version held and sends nothing — so the last message the person has still says the app is missing while the run log says it is back.
   test("the run that puts the old bundle back sends that as its news: the last notice says the app is back", async () => {
@@ -3119,6 +3133,8 @@ describe("the run that puts the app back tells it (OUP-894)", () => {
     expect(w.nodes.get(APP)).toEqual({ kind: "dir", ver: "1.0.0" });
     const told = w.w.notices.at(-1)!;
     expect(told).toContain("was put back from");
+    // (OUP-926) the sentence dropped "at the start of this run": the same settling also runs at a stop of a run that started with the app in place, where that claim is false
+    expect(told).toContain("the app was found missing; the old bundle was put back from");
     expect(told).not.toContain("APP MISSING");
   });
 });
