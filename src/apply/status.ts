@@ -159,22 +159,27 @@ export function buildStatus(i: StatusInput) {
     models: i.models ?? noModels(),
   };
 }
-export type Status = ReturnType<typeof buildStatus>;
+type Built = ReturnType<typeof buildStatus>;
+/** A run writes the built form; `status --refresh` can also hold no last run, and a held name whose kind no record has. */
+export type Status = Omit<Built, "lastRun" | "held"> & {
+  lastRun: (Omit<Built["lastRun"], "appVersion"> & { appVersion: string | null }) | null;
+  held: (Omit<Built["held"][number], "kind"> & { kind: string | null })[];
+};
 
 /** The file's text: at most STATUS_MAX_BYTES. The model entries are cut first, then every other list to one length, until it fits; `left` counts what each one lost. */
 export function statusText(s: Status): string {
-  let cap = Math.max(s.held.length, s.behind?.length ?? 0, s.failed.length, s.lastRun.upgraded.length);
+  let cap = Math.max(s.held.length, s.behind?.length ?? 0, s.failed.length, s.lastRun?.upgraded.length ?? 0);
   let models = s.models.entries.length;
   for (;;) {
     const lost = (list: unknown[] | null) => Math.max(0, (list?.length ?? 0) - cap);
     const doc = {
       ...s,
-      lastRun: { ...s.lastRun, upgraded: s.lastRun.upgraded.slice(0, cap), failed: s.lastRun.failed.slice(0, cap) },
+      lastRun: s.lastRun && { ...s.lastRun, upgraded: s.lastRun.upgraded.slice(0, cap), failed: s.lastRun.failed.slice(0, cap) },
       held: s.held.slice(0, cap),
       behind: s.behind?.slice(0, cap) ?? null,
       failed: s.failed.slice(0, cap),
       models: { ...s.models, entries: s.models.entries.slice(0, models), left: s.models.entries.length - models },
-      left: { held: lost(s.held), behind: lost(s.behind), failed: lost(s.failed), upgraded: lost(s.lastRun.upgraded) },
+      left: { held: lost(s.held), behind: lost(s.behind), failed: lost(s.failed), upgraded: lost(s.lastRun?.upgraded ?? null) },
     };
     const text = JSON.stringify(doc, null, 2) + "\n";
     if (Buffer.byteLength(text) <= STATUS_MAX_BYTES || (cap === 0 && models === 0)) return text;
@@ -258,7 +263,7 @@ export function markStatus(dir: string, now: "running" | "idle", computer: strin
   }
 }
 
-export const STATUS_USAGE = "usage: oupdate status --json";
+export const STATUS_USAGE = "usage: oupdate status --json | --refresh --config FILE";
 
 /** `oupdate status --json`: prints the file the last real run wrote. Reads only. */
 export async function statusMain(argv: string[], d: { dir: string | undefined; out: (text: string) => void; err: (text: string) => void }): Promise<number> {

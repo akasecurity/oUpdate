@@ -460,6 +460,15 @@ The `install -d` line makes the folder of the [status file](#status-file-oupdate
 
 Each real run of `host --apply` writes `/Library/Application Support/oupdate/status.json` (macOS only for now), and `oupdate status --json` prints it. The command only reads and needs no config.
 
+`oupdate status --refresh --config FILE` writes the file without a run, then prints it; a first install uses it. It reads what is recorded on this computer (`last-run.json`, `freshness.json`) and reads the model folders, the disk and the next start afresh. It installs and updates nothing, asks no package manager and no network, and the status file is the only thing it writes; the only commands it runs are `launchctl print` reads (is the scheduled job running, and when it starts next).
+
+- The folder of the file must already be there (`host --schedule` makes it).
+- `lastRun` is `null` when no run has been recorded, and `behind` is `null` without a readable freshness record.
+- The records hold no reasons, findings or failure texts. They are kept from the file being replaced when it is of the same run (same `started`), with `kind`, `undo` and `canAllow`; else they are `null`. A held name's `kind` then comes from the freshness record when exactly one entry has that name, else it is `null` and the `id` is the bare name.
+- `behind` is also `null` when the last run recorded no reading of it (a stopped run), and what that run upgraded is never listed as behind.
+- It refuses, writing nothing, while a run holds the brew marker (its Homebrew work), while the scheduled job (`apply.schedule.label`, else `local.oupdate.apply`) is running or cannot be read, while the file says `now: running` (after a killed run, until the next run), and when `last-run.json` cannot be read.
+- **Not detected:** a run started by hand, or by a job under another label, of an older version (one that writes no `now: running`) once it has released the brew marker, which is partway through. Its other locks (tailscale sweep, cask copies, compose) are not looked at, since looking could make the run skip that work. Do not run `--refresh` beside such a run.
+
 **Any local account on the Mac can read the file** (mode 0644). It holds:
 
 - the computer's configured name, and when the file was written;
