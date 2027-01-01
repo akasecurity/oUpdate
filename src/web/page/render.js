@@ -27,13 +27,14 @@ export function render(doc, root, model) {
   const software = () => {
     const sw = model.software;
     const label = (r) => [r.failed ? cross() : null, el("b", "", r.name), ` ${r.versions}`];
-    const note = (r) => (r.checked ? null : el("small", "", "Not checked last night"));
+    const run = model.last.title === "Last night" ? "last night" : "at the last run";
+    const note = (r) => (r.checked ? null : el("small", "", `Not checked ${run}`));
     const row = (r) => {
       const bar = el("i", "");
       bar.style.width = `${r.width}%`;
       // A short bar has its name beside it; fitBars moves one that does not fit.
       const inside = r.width > 40;
-      const name = el("span", inside ? "lab" : "lab out", ...label(r), r.checked ? null : ", not checked last night");
+      const name = el("span", inside ? "lab" : "lab out", ...label(r), r.checked ? null : `, not checked ${run}`);
       if (inside) bar.append(name);
       const lane = el("div", r.checked ? "lane" : "lane old", bar, inside ? null : name);
       return el("li", "br", el("p", "pn", ...label(r), note(r)), lane, r.days === 0 ? el("p", "nu", "new today") : el("p", "nu", el("b", "", String(r.days)), r.days === 1 ? "day" : "days"));

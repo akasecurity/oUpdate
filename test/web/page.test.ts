@@ -171,6 +171,16 @@ describe("what the design read asked for", () => {
     expect(v({ disk: null, models: models([], { state: "not-configured" }) }).software.lines).not.toContain(line);
     expect(v({ disk: null }).software.lines).toContain(line);
   });
+  test("a row not checked names the same run as the card", () => {
+    const text = (at: string) => {
+      const root = new El("main");
+      render(doc, root, v({ lastRun: { ...RUN, started: at, ended: at }, behind: [{ name: "x", days: 3, checked: false, from: "1", to: "2" }] }));
+      return root.text();
+    };
+    expect(text(iso(2))).toContain("Not checked last night");
+    expect(text(iso(7))).toContain("Not checked at the last run");
+    expect(text(iso(7))).not.toContain("last night");
+  });
   test("a row of today says so, and the wide axis says ago", () => {
     const root = new El("main");
     render(doc, root, v({ behind: [{ name: "x", days: 0, checked: true, from: "1", to: "2" }] }));
