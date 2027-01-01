@@ -475,7 +475,7 @@ describe("renderDigest: summary parts", () => {
     }
     // A literal, so a row dropped from the list fails here (11 marks x 2 sizes x 3 places).
     expect(n).toBe(66);
-    // A package the tail names that has no item in any note (a deferred service already at its waiter) keeps "restart it by hand": unchanged from main, its own row (OUP-716).
+    // A package the tail names that has no item in any note keeps "restart it by hand": this input is the old tail form, no ", <service> <state words>" part — a run since OUP-716 writes that part for a service held by a waiter, and the digest then says the waiter's words (see the OUP-716/718 tests below). Its own row (OUP-716).
     const noItem = section(digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: ${rows[1]!.item} still running from a deleted keg [lib(4 runs, since 2026-10-29) redis(3 runs, since 2026-10-29) ]\n`), "Waiting on you");
     expect(noItem).toContain("- redis: still on a deleted keg for 3 runs since 2026-10-29; restart it by hand");
     expect(noItem).toContain(`- lib: still on a deleted keg for 4 runs since 2026-10-29; ${CHECK}`);
@@ -517,6 +517,20 @@ describe("renderDigest: summary parts", () => {
     expect(two).toContain(`- lib: still on a deleted keg for 4 runs since 2026-10-29; ${CHECK}`);
     expect(two).not.toContain(" and restart it by hand");
     expect(two).not.toContain("lib: still on a deleted keg for 4 runs since 2026-10-29; restart it by hand");
+  });
+  test("an item whose only outcome is the restart and the service that still holds it is worded as the waiter in both lines, without claiming another process (OUP-718)", () => {
+    // Fails on: itemAdvice reading "lib(restarted 1, redis waits for idle)" as a plain restart (digest.ts): the only process left is the service's, whose waiter restarts it, and the tail claimed another process also held it.
+    const held = "redis waits for idle";
+    const text = digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: lib(restarted 1, ${held}) still running from a deleted keg [lib(3 runs, since 2026-10-29, ${held}) ]\n`);
+    const waiting = section(text, "Waiting on you");
+    expect(waiting).toContain("- lib(restarted 1, redis waits for idle): still running from a deleted keg; redis's waiter restarts it at an idle moment: wait; if it stays, read redis's restart log");
+    expect(waiting).toContain("- lib: still on a deleted keg for 3 runs since 2026-10-29; redis's waiter restarts it at an idle moment: wait; if it stays, read redis's restart log");
+    expect(text).not.toContain("restart it");
+    expect(text).not.toContain("another process also holds it");
+    // An outcome that needs a person keeps the restart advice and the one-sentence combination: there the other process may really be the FAILED one.
+    const other = section(digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: lib(FAILED 1, ${held}) still running from a deleted keg [lib(3 runs, since 2026-10-29, ${held}) ]\n`), "Waiting on you");
+    expect(other).toContain("- lib(FAILED 1, redis waits for idle): still running from a deleted keg; restart it (see the run log)");
+    expect(other).toContain("- lib: still on a deleted keg for 3 runs since 2026-10-29; redis's waiter restarts it at an idle moment: wait; if it stays, read redis's restart log; another process also holds it: read the run log for each process before any restart by hand");
   });
   test("the stuck tail's advice is read from the whole line: a second part before the tail, or a note that starts with another outcome, still says unload (OUP-711)", () => {
     // Fails on: the tail's own fragment being searched for the root-copy text (digest.ts readLine): "restart it by hand" was printed for the old daemon.

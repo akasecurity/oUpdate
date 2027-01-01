@@ -1182,8 +1182,11 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
     return fin({ note: handoffNote ? `${failed}; ${handoffNote}` : failed, log, unresolved: unresolvedKegs, reported: reportedKegs, holders: stalePkgs, ...(blind ? { blind } : {}) });
   }
   const still: string[] = [];
+  /** The re-scan's pids per stale package: who still maps the keg after the restarts (the note item's service form reads it, OUP-718 review). */
+  const stillHolders = new Map<string, string[]>();
   for (const h of kegHolders(again, cellar)) {
     if (leftAlone.has(pair(h.pid, h.pkg)) || (!isRetired(h.keg) && !isKept(h.keg) && (await env.isDir(h.keg)))) continue;
+    stillHolders.set(h.pkg, [...(stillHolders.get(h.pkg) ?? []), h.pid]);
     if (stale.includes(h.pkg)) add(still, h.pkg);
   }
   // A handed-off package is expected to still be stale (its handoff owns it), so it is not an
@@ -1195,8 +1198,18 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   let note = "";
   if (unhanded.length) {
     // Every outcome of the package, counted: none masks another. No ";" inside, the summary parser splits there.
+    // A deferred service still holds it: the item says that too, beside its outcomes (OUP-718) — but the form is a claim the run must have earned: no outcome of the package may be unresolved
+    // (a failed kickstart leaves no mark, only an unresolved entry — that job's pid still holds the keg, an operator is needed), and every pid the re-scan still finds on the keg must be the
+    // service's own (a kickstart that answered 0 can be a silent no-op; that is why the step re-scans). A pid the launchd lookups never decided counts as not the service's. Else the item stays bare.
+    const heldPart = (p: string): string => {
+      const held = heldState(p);
+      if (!held || unresolved.some((u) => u.startsWith(`${p}(`))) return "";
+      return (stillHolders.get(p) ?? []).every((pid) => deferredMemo.get(pid) !== undefined) ? `${held.svc} ${HELD_STATE_WORDS[held.state]}` : "";
+    };
     const named = unhanded.map((p) => {
-      return staleItem(p, marks.get(p));
+      const item = staleItem(p, marks.get(p));
+      const part = heldPart(p);
+      return part === "" ? item : item.includes("(") ? `${item.slice(0, -1)}, ${part})` : `${item}(${part})`;
     });
     note = `STALE KEG: ${named.join(" ")} still running from a deleted keg`;
     await send(o, log, `⚠️ <b>${o.host} stale keg</b>\n${unhanded.join(" ")} is serving from a Cellar path brew deleted.\n${unresolved.length ? `Needs an operator: ${unresolved.join(" ")} ` : ""}`);

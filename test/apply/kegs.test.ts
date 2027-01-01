@@ -868,6 +868,68 @@ describe("staleKegCheck: the label from launchd, by pid", () => {
       expect(kicks(r.calls)).toEqual(["sudo -n launchctl kickstart -k system/org.example.batch"]);
       expect(r.handoffs.length).toBe(1);
     });
+    test("the library whose ordinary job restarted and whose only holder left is the deferred service says both in the note, and the digest asks for no hand restart (OUP-718)", async () => {
+      // Fails on: the note item of a handed package carrying its restart but naming no service (kegs.ts), and the digest reading that item as a plain restart (digest.ts):
+      // the note said "restart it (see the run log)" and the tail "another process also holds it", though the only process on the keg is the service's, whose waiter restarts it.
+      const rows: [string, string][] = [[LIB, "20"], [SVC, "20"], [LIB, "30"]];
+      // The re-scan: the kickstarted job has left the keg; only the service's pid still maps it.
+      const again = `${lsofLine("20", LIB)}\n${lsofLine("20", SVC)}`;
+      const f = scene(rows, "org.example.cache", { ps: { "20": { comm: "node", command: "node cache.js", ppid: "1" }, "30": { comm: "python", command: "python job.py", ppid: "1" } }, lsof: [rows.map(([path, pid]) => lsofLine(pid, path)).join("\n"), again] });
+      f.out = { [PRINT]: print(["20", "org.example.cache"], ["30", "org.example.batch"]) };
+      f.plistPid = null;
+      let st = "";
+      const r = await run(f, { handoff: async () => ({ note: "redis stale — restart handed to waiter (pid 5)", state: "waiting" as const }), trackStuck: (s) => { const t = trackStuck(st, "stale-keg", s, { today: "2026-12-22", after: 1 }); st = t.state; return t.stuck; } });
+      expect(kicks(r.calls)).toEqual(["sudo -n launchctl kickstart -k system/org.example.batch"]);
+      expect(r.v.note).toContain("STALE KEG: aaa-lib(restarted 1, redis waits for idle) still running from a deleted keg");
+      expect(r.v.note).toContain("[aaa-lib(1 runs, since 2026-12-22, redis waits for idle) ");
+      const line = renderDigest({ host: "studio", date: "2026-12-22", log: `=== studio summary ===\n  brew: nothing to update; ${r.v.note}\n` });
+      expect(line).toContain("- aaa-lib: still on a deleted keg for 1 runs since 2026-12-22; redis's waiter restarts it at an idle moment: wait; if it stays, read redis's restart log");
+      expect(line).not.toContain("another process also holds it");
+      expect(line).not.toContain("restart it by hand");
+      expect(line).not.toContain("; restart it (see the run log)");
+    });
+    test("the library whose ordinary job could NOT be kickstarted keeps the restart advice: the failed kickstart is no mark (OUP-718 review)", async () => {
+      // Fails on: the held form of the note item (kegs.ts) not looking at unresolved: a failed kickstart records only an unresolved entry (no mark), so the item read
+      // "aaa-lib(restarted 1, redis waits for idle)" and the digest said "wait" while the failed job's pid still stands on the keg and an operator must run the kickstart itself.
+      const rows: [string, string][] = [[LIB, "20"], [SVC, "20"], [LIB, "30"], [LIB, "40"]];
+      // The re-scan: the restarted job (40) is gone; the redis service (20) and the job whose kickstart failed (30) still map the keg.
+      const again = `${lsofLine("20", LIB)}\n${lsofLine("20", SVC)}\n${lsofLine("30", LIB)}`;
+      const f = scene(rows, "org.example.cache", {
+        ps: { "20": { comm: "node", command: "node cache.js", ppid: "1" }, "30": { comm: "python", command: "python job.py", ppid: "1" }, "40": { comm: "python", command: "python job2.py", ppid: "1" } },
+        lsof: [rows.map(([path, pid]) => lsofLine(pid, path)).join("\n"), again],
+        rc: { "sudo -n launchctl kickstart -k system/org.example.cron": 1 },
+      });
+      f.out = { [PRINT]: print(["20", "org.example.cache"], ["30", "org.example.cron"], ["40", "org.example.done"]) };
+      f.plistPid = null;
+      let st = "";
+      const r = await run(f, { handoff: async () => ({ note: "redis stale — restart handed to waiter (pid 5)", state: "waiting" as const }), trackStuck: (s) => { const t = trackStuck(st, "stale-keg", s, { today: "2026-12-22", after: 1 }); st = t.state; return t.stuck; } });
+      expect(kicks(r.calls)).toContain("sudo -n launchctl kickstart -k system/org.example.cron");
+      expect(r.v.note).toContain("STALE KEG: aaa-lib(restarted 1) still running from a deleted keg");
+      const line = renderDigest({ host: "studio", date: "2026-12-22", log: `=== studio summary ===\n  brew: nothing to update; ${r.v.note}\n` });
+      expect(line).toContain("- aaa-lib(restarted 1): still running from a deleted keg; restart it (see the run log)");
+      expect(line).not.toContain("aaa-lib(restarted 1, redis");
+    });
+    test("a kickstart that answered 0 but whose pid the re-scan still finds on the keg keeps the restart advice (OUP-718 review)", async () => {
+      // Fails on: the held form of the note item not looking at the re-scan's pids: a kickstart of the wrong label is a silent no-op (the step re-scans exactly for that),
+      // and with only the restarted mark and the service held the item said "wait" while the job's pid never left the old keg.
+      const rows: [string, string][] = [[LIB, "20"], [SVC, "20"], [LIB, "30"]];
+      const again = `${lsofLine("20", LIB)}\n${lsofLine("20", SVC)}\n${lsofLine("30", LIB)}`;
+      const f = scene(rows, "org.example.cache", {
+        ps: { "20": { comm: "node", command: "node cache.js", ppid: "1" }, "30": { comm: "python", command: "python job.py", ppid: "1" } },
+        lsof: [rows.map(([path, pid]) => lsofLine(pid, path)).join("\n"), again],
+      });
+      f.out = { [PRINT]: print(["20", "org.example.cache"], ["30", "org.example.done"]) };
+      f.plistPid = null;
+      let st = "";
+      const r = await run(f, { handoff: async () => ({ note: "redis stale — restart handed to waiter (pid 5)", state: "waiting" as const }), trackStuck: (s) => { const t = trackStuck(st, "stale-keg", s, { today: "2026-12-22", after: 1 }); st = t.state; return t.stuck; } });
+      expect(kicks(r.calls)).toContain("sudo -n launchctl kickstart -k system/org.example.done");
+      expect(r.v.note).toContain("STALE KEG: aaa-lib(restarted 1) still running from a deleted keg");
+      // The stuck tail keeps the service part (OUP-716): there the true sentence is the waiter's AND another process, and the note now says restart.
+      expect(r.v.note).toContain("[aaa-lib(1 runs, since 2026-12-22, redis waits for idle) ");
+      const line = renderDigest({ host: "studio", date: "2026-12-22", log: `=== studio summary ===\n  brew: nothing to update; ${r.v.note}\n` });
+      expect(line).toContain("- aaa-lib(restarted 1): still running from a deleted keg; restart it (see the run log)");
+      expect(line).toContain("- aaa-lib: still on a deleted keg for 1 runs since 2026-12-22; redis's waiter restarts it at an idle moment: wait; if it stays, read redis's restart log; another process also holds it: read the run log for each process before any restart by hand");
+    });
     test("the link between label and service: the label is the name or ends in .<name>; any other label is not the service", async () => {
       const bySuffix = await run(scene([[LIB, "20"]], "org.example.redis"));
       expect(kicks(bySuffix.calls)).toEqual([]);

@@ -65,6 +65,13 @@ export interface DeployIo {
 }
 
 const q = (s: string) => `'${s}'`;
+/**
+ * A non-interactive ssh login often carries neither Homebrew's bin folders nor bun.sh's `~/.bun/bin` on PATH, where both
+ * install bun (OUP-709). Every script the deploy runs — preflight, roll, put-back, verify, config — adds these folders to
+ * the end of the PATH it was given: the login PATH's own bun stays the one used, and a bun missing from it is still found
+ * where it is installed. Only these commands see the wider PATH; the host's own login is untouched.
+ */
+export const BUN_PATH = 'export PATH="$PATH:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin"; ';
 const ok = (r: SshResult) => r.out.split("\n").some((l) => l.trim() === OK_MARK);
 const tail = (r: SshResult, n = 12) => r.out.split("\n").filter((l) => l.trim() && l.trim() !== OK_MARK && l.trim() !== RESET_MARK).slice(-n);
 
@@ -79,6 +86,7 @@ export const APPLY_STARTED = "a host --apply run started";
 const NO_APPLY = `if pgrep -f 'cli.ts host [-]-apply' >/dev/null; then echo "${APPLY_STARTED}"; exit 1; fi; `;
 
 export const preflightCmd = (a: DeployArgs) =>
+  BUN_PATH +
   `D="$HOME/${a.dir}"; ` +
   `echo "PRE bun=$(bun --version 2>/dev/null || echo missing)"; ` +
   `if [ -d "$D/.git" ] && [ -f "$D/src/cli.ts" ]; then echo "PRE dir=clone"; echo "PRE before=$(git -C "$D" rev-parse HEAD 2>/dev/null)"; if S=$(git -C "$D" status --porcelain --untracked-files=no 2>&1); then if [ -z "$S" ]; then echo "PRE dirty=0"; else echo "PRE dirty=1"; fi; else echo "PRE dirty=err"; fi; ` +
@@ -90,19 +98,19 @@ export const preflightCmd = (a: DeployArgs) =>
   `echo ${OK_MARK}`;
 
 export const rollCmd = (a: DeployArgs) =>
-  `set -e; ${NO_APPLY}D="$HOME/${a.dir}"; [ -d "$D/.git" ] || git clone ${q(a.repo)} "$D"; cd "$D"; git fetch --tags --force origin; ` +
+  `set -e; ${BUN_PATH}${NO_APPLY}D="$HOME/${a.dir}"; [ -d "$D/.git" ] || git clone ${q(a.repo)} "$D"; cd "$D"; git fetch --tags --force origin; ` +
   `git reset --hard ${q(`refs/tags/${a.ref}`)}; echo ${RESET_MARK}; bun install --frozen-lockfile && echo ${OK_MARK}`;
 
 /** `sha` is a 40-hex commit the preflight read: it is checked again here, so no other text reaches the remote shell. */
 export const backCmd = (a: DeployArgs, sha: string) => {
   if (!SHA_RE.test(sha)) throw new Error(`not a commit: ${sha}`);
-  return `set -e; cd "$HOME/${a.dir}"; git reset --hard ${sha}; bun install --frozen-lockfile && echo ${OK_MARK}`;
+  return `set -e; ${BUN_PATH}cd "$HOME/${a.dir}"; git reset --hard ${sha}; bun install --frozen-lockfile && echo ${OK_MARK}`;
 };
 
-export const verifyCmd = (a: DeployArgs) => `set -e; cd "$HOME/${a.dir}"; bun src/cli.ts host --apply --dry-run && echo ${OK_MARK}`;
+export const verifyCmd = (a: DeployArgs) => `set -e; ${BUN_PATH}cd "$HOME/${a.dir}"; bun src/cli.ts host --apply --dry-run && echo ${OK_MARK}`;
 
 export const configCmd = (a: DeployArgs) =>
-  `set -e; ${NO_APPLY}umask 077; C="$HOME/.config/oupdate"; mkdir -p "$C"; N="$C/config.json.new-$$"; trap 'rm -f "$N"' EXIT; cat > "$N"; ` +
+  `set -e; ${BUN_PATH}${NO_APPLY}umask 077; C="$HOME/.config/oupdate"; mkdir -p "$C"; N="$C/config.json.new-$$"; trap 'rm -f "$N"' EXIT; cat > "$N"; ` +
   `(cd "$HOME/${a.dir}" && bun src/cli.ts host --a"pply" --dry-run --config "$N"); ` +
   `if [ -f "$C/config.json" ]; then cp "$C/config.json" "$C/config.json.bak-$(date +%Y%m%d%H%M%S)"; fi; mv "$N" "$C/config.json" && echo ${OK_MARK}`;
 
@@ -123,7 +131,7 @@ const parsePre = (r: SshResult): Pre | undefined => {
 /** Returns the problem that stops a host, or undefined when the preflight says it can start. */
 const problem = (p: Pre | undefined): string | undefined => {
   if (!p) return "ssh failed or the preflight did not finish (host unreachable, or a login that prints before the command)";
-  if (p.bun === "missing") return "bun was not found on the PATH of a non-interactive ssh login (it may be installed in ~/.bun/bin or Homebrew, which that PATH often lacks)";
+  if (p.bun === "missing") return "bun was not found on the PATH of a non-interactive ssh login, nor in ~/.bun/bin, /opt/homebrew/bin or /usr/local/bin, which these commands also look in";
   if (p.dir === "other") return "the folder exists but is not an oUpdate clone (no .git and src/cli.ts): choose another --dir";
   if (p.before !== "none" && !SHA_RE.test(p.before)) return "the current commit could not be read (git rev-parse HEAD)";
   if (p.dir === "clone" && p.dirty === "1") return "the clone has uncommitted changes to tracked files (deploy resets it hard): commit, stash or discard them first";
@@ -193,7 +201,7 @@ export async function deployMain(a: DeployArgs, io: DeployIo): Promise<number> {
     for (const l of tail(ver)) io.out(`  ${h}: ${l}`);
     if (!ok(ver)) return stop(`left at ${a.ref} for inspection; ${revert}`);
     io.out(`ROLL_OK ${h}: ${before} -> ${a.ref}`);
-    io.out(`  schedule (the host's owner installs it as root): ssh ${h} 'cd ~/${a.dir} && bun src/cli.ts host --launchd-plist --label LABEL --user USER --at HH:MM --app ~/${a.dir}'`);
+    io.out(`  schedule (the host's owner installs it as root): ssh ${h} '${BUN_PATH}cd ~/${a.dir} && bun src/cli.ts host --launchd-plist --label LABEL --user USER --at HH:MM --app ~/${a.dir}'`);
     done.push(h);
   }
   io.out(`deploy done: ${done.join(", ")}. The key stays on each host: run \`oupdate setup\` there.`);

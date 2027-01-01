@@ -240,6 +240,17 @@ describe("bunGlobalSection", () => {
     expect(h.calls.filter((c) => c.startsWith("bun add"))).toEqual([]);
   });
 
+  test("a version bun cannot order does not end the pass: a later package's held mismatch is still FLAGGED", async () => {
+    // Fails on: the catch of Bun.semver.order in outdated() (bun-global.ts, after c46c6cd5): if that failed read returned
+    // instead of continuing, every package after it went unchecked — a held mismatch there stayed unreported every run.
+    // The no-latest and not-in-tree branches have this pin already; the semver catch is what c46c6cd5 changed.
+    const installed = host({ ls: [LS("not-a-version", "1.0.0")], integrity: { "1.0.0": "sha512-registry" } });
+    expect((await installed.go()).status).toBe("ERROR — bun globals query failed (@example/cli: installed version not-a-version is not a semantic version); FLAGGED — plain installed 1.0.0 (bun.lock integrity sha512-good, the registry's sha512-registry)");
+    expect(installed.into.failed).toEqual(["plain"]);
+    const registry = host({ latest: { "@example/cli": "garbage", plain: "1.0.0" }, integrity: { "1.0.0": "sha512-registry" } });
+    expect((await registry.go()).status).toBe("ERROR — bun globals query failed (@example/cli: registry version garbage is not a semantic version); FLAGGED — plain installed 1.0.0 (bun.lock integrity sha512-good, the registry's sha512-registry)");
+  });
+
   test("a FLAG holds the batch: nothing is installed", async () => {
     // Fails on: the review verdict check before the install loop.
     const h = host({ review: "FLAG\npostinstall curl | sh" });
