@@ -50,7 +50,7 @@ type StaleAdvice = "unload" | "check" | "restart" | "held";
 const HELD_ITEM = new RegExp(`, ([^\\s,()]{1,80}) (${Object.values(HELD_STATE_WORDS).join("|")})\\)$`);
 /**
  * What one package's item of a stale-keg note ("pkg(outcome, outcome ...)") is advised, whole item read (an outcome can hold a bracket of its own): a root-copy host's old daemon is unloaded, never
- * restarted; an item with the unread-lists mark gets that one advice whatever other marks it has (a restart that failed in the run leaves no mark in the note, so the digest cannot tell it from the rest: the run log has each process); an item whose only outcomes are restarts and which names the deferred service that still holds it (kegs.ts writes that inside the bracket, OUP-718) is "held": every process this run could restart it restarted, and the one left is the service's, which its waiter restarts. Anything else is restarted.
+ * restarted; an item with the unread-lists mark gets that one advice whatever other marks it has (a restart that failed in the run leaves no mark in the note, so the digest cannot tell it from the rest: the run log has each process); an item whose only outcomes are restarts and which names the deferred service that still holds it (kegs.ts writes that inside the bracket, OUP-718) is "held" (kegs.ts writes that part only after checking the package has no unresolved outcome and the re-scan left no process on the keg but the service's): the run earned the claim that every other process left the keg, and the one left is the service's, which its waiter restarts. Anything else is restarted.
  */
 function itemAdvice(item: string): StaleAdvice[] {
   if (ROOT_COPY_MARK.test(item)) return ["unload"];
@@ -89,7 +89,7 @@ const STUCK_ADVICE: Record<StaleAdvice, string> = {
   unload: "unload that job by hand, it is never restarted here",
   check: CHECK_ADVICE,
   restart: "restart it by hand",
-  // Only reachable if a note item names the service while the tail item does not (the writer writes both): never guess the waiter is running.
+  // Reachable only for a summary this run did not write (an older binary's note, a hand-edited one): since the OUP-718 review the writer gates the note item's service part on the run's own checks, and a tail item then carries the same part, so a read-as-held item is worded by the tail rule above. Never guess the waiter is running.
   held: "the deferred service that has it restarts it at an idle moment: read the run log",
 };
 // Whole escape sequences (CSI "ESC [ ... letter", OSC "ESC ] ... BEL|ST"), then the remaining controls.
