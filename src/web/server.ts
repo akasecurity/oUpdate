@@ -11,6 +11,7 @@ export const WEB_PORT = 8914;
 export const WEB_USAGE = "usage: oupdate web [--port N]";
 
 const JS = "text/javascript; charset=utf-8";
+const TTF = "font/ttf";
 /** The only files served, by exact path: nothing from a request ever becomes a file name. */
 const FILES: Record<string, { file: string; type: string }> = {
   "/": { file: "index.html", type: "text/html; charset=utf-8" },
@@ -18,11 +19,13 @@ const FILES: Record<string, { file: string; type: string }> = {
   "/app.js": { file: "app.js", type: JS },
   "/view.js": { file: "view.js", type: JS },
   "/render.js": { file: "render.js", type: JS },
+  "/HankenGrotesk-VF.ttf": { file: "HankenGrotesk-VF.ttf", type: TTF },
+  "/PublicSans-VF.ttf": { file: "PublicSans-VF.ttf", type: TTF },
 };
 export const STATUS_ROUTE = "/status.json";
 
 export const WEB_HEADERS: Readonly<Record<string, string>> = {
-  "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   "x-content-type-options": "nosniff",
   "x-frame-options": "DENY",
   "cross-origin-resource-policy": "same-origin",
@@ -30,11 +33,14 @@ export const WEB_HEADERS: Readonly<Record<string, string>> = {
   "cache-control": "no-store",
 };
 
-export type Assets = ReadonlyMap<string, { body: string; type: string }>;
+export type Assets = ReadonlyMap<string, { body: string | Uint8Array<ArrayBuffer>; type: string }>;
 export const loadAssets = (): Assets =>
-  new Map(Object.entries(FILES).map(([path, f]) => [path, { body: readFileSync(new URL(`./page/${f.file}`, import.meta.url), "utf8"), type: f.type }]));
+  new Map(Object.entries(FILES).map(([path, f]) => {
+    const url = new URL(`./page/${f.file}`, import.meta.url);
+    return [path, { body: f.type === TTF ? new Uint8Array(readFileSync(url)) : readFileSync(url, "utf8"), type: f.type }];
+  }));
 
-const answer = (status: number, body: string, type = "text/plain; charset=utf-8", more: Record<string, string> = {}) =>
+const answer = (status: number, body: string | Uint8Array<ArrayBuffer>, type = "text/plain; charset=utf-8", more: Record<string, string> = {}) =>
   new Response(body, { status, headers: { ...WEB_HEADERS, "content-type": type, ...more } });
 
 /** Whether the Host header names this server. A browser leaves the port out only when it is 80. */

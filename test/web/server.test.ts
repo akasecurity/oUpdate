@@ -1,6 +1,6 @@
 // OUP-914: the rules of `oupdate web` (web/server.ts).
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleWeb, loadAssets, parseWebArgs, serveWeb, webMain, WEB_PORT, WEB_USAGE } from "../../src/web/server.ts";
@@ -29,6 +29,14 @@ describe("what is served", () => {
   test("the page's files, and nothing else", () => {
     for (const path of ["/", "/style.css", "/app.js", "/view.js", "/render.js"]) expect([path, ask(path).status]).toEqual([path, 200]);
     for (const path of ["/index.html", "/view.d.ts", "/server.ts", "/..%2fserver.ts", "/status"]) expect([path, ask(path).status]).toEqual([path, 404]);
+  });
+  test("the two typefaces are served whole, and the policy lets the page load them", async () => {
+    for (const name of ["HankenGrotesk-VF.ttf", "PublicSans-VF.ttf"]) {
+      const res = ask(`/${name}`);
+      expect([name, res.status, res.headers.get("content-type")]).toEqual([name, 200, "font/ttf"]);
+      expect(new Uint8Array(await res.arrayBuffer())).toEqual(new Uint8Array(readFileSync(new URL(`../../src/web/page/${name}`, import.meta.url))));
+      expect(res.headers.get("content-security-policy")).toContain("font-src 'self'");
+    }
   });
   test("only GET", () => {
     for (const method of ["POST", "PUT", "DELETE", "OPTIONS", "HEAD"]) expect([method, ask("/status.json", { method }).status]).toEqual([method, 405]);
@@ -61,7 +69,7 @@ describe("who is answered", () => {
     }
   });
   test("the page has no inline script or style", () => {
-    const html = assets.get("/")!.body;
+    const html = assets.get("/")!.body as string;
     expect(html.match(/<script\b[^>]*>/g)).toEqual(['<script type="module" src="app.js">']);
     expect(html).not.toMatch(/<style|\sstyle=|\son\w+=/i);
   });

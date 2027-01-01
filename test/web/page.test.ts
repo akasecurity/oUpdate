@@ -110,7 +110,7 @@ describe("old readings are not told as now", () => {
 
   test("the header is dated by the last run, not by a renewed generatedAt", () => {
     const page = v({ generatedAt: iso(8, 10), lastRun: { ...RUN, started: iso(2, 0, 20), ended: iso(2, 14, 20) } });
-    expect(page.readAt).toMatch(/^From the run that ended Oct 20, 2:14\sAM$/);
+    expect(page.readAt).toMatch(/^As of Oct 20, 2:14\sAM$/);
     expect(v({ lastRun: null }).readAt).toBe("No run has finished yet");
   });
   test("a current listing says when, and nobody claims", () => {
@@ -147,6 +147,45 @@ describe("old readings are not told as now", () => {
     const root = new El("main");
     render(doc, root, v({ models: old(22) }));
     expect(root.text()).toContain("Listed Oct 22");
+  });
+});
+
+describe("what the design read asked for", () => {
+  const behind = (from: string, to: string) => v({ behind: [{ name: "x", days: 0, checked: true, from, to }] }).software.rows[0]!.versions;
+  test("a build hash after a comma is not shown", () => {
+    expect(behind("1.2,aaaa", "1.3,bbbb")).toBe("1.2 to 1.3");
+    expect(behind("1.3,aaaa", "1.3,bbbb")).toBe("1.3, a newer build");
+  });
+  test("of several installed versions only the newest is shown", () => {
+    expect(behind("1.9.0, 1.10.1, 1.2.4", "1.11.0")).toBe("1.10.1 to 1.11.0");
+  });
+  test("a short run in the morning is one time and the last run, not last night", () => {
+    const at = iso(7);
+    const l = v({ lastRun: { ...RUN, started: at, ended: at } }).last;
+    expect(l.title).toBe("Last run");
+    expect(l.times).toMatch(/^7:00\sAM$/);
+    expect(v().readAt).toMatch(/^As of 2:14\sAM$/);
+  });
+  test("an unknown disk is said only where model folders are set up", () => {
+    const line = "Free disk space is not known.";
+    expect(v({ disk: null, models: models([], { state: "not-configured" }) }).software.lines).not.toContain(line);
+    expect(v({ disk: null }).software.lines).toContain(line);
+  });
+  test("a row not checked names the same run as the card", () => {
+    const text = (at: string) => {
+      const root = new El("main");
+      render(doc, root, v({ lastRun: { ...RUN, started: at, ended: at }, behind: [{ name: "x", days: 3, checked: false, from: "1", to: "2" }] }));
+      return root.text();
+    };
+    expect(text(iso(2))).toContain("Not checked last night");
+    expect(text(iso(7))).toContain("Not checked at the last run");
+    expect(text(iso(7))).not.toContain("last night");
+  });
+  test("a row of today says so, and the wide axis says ago", () => {
+    const root = new El("main");
+    render(doc, root, v({ behind: [{ name: "x", days: 0, checked: true, from: "1", to: "2" }] }));
+    expect(root.all().filter((n) => n.className === "nu").map((n) => n.text())).toEqual(["new today"]);
+    expect(root.all().filter((n) => n.className === "ago").map((n) => n.text())).toEqual([" ago"]);
   });
 });
 
