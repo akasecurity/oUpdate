@@ -518,6 +518,20 @@ describe("renderDigest: summary parts", () => {
     expect(two).not.toContain(" and restart it by hand");
     expect(two).not.toContain("lib: still on a deleted keg for 4 runs since 2026-10-29; restart it by hand");
   });
+  test("an item whose only outcome is the restart and the service that still holds it is worded as the waiter in both lines, without claiming another process (OUP-718)", () => {
+    // Fails on: itemAdvice reading "lib(restarted 1, redis waits for idle)" as a plain restart (digest.ts): the only process left is the service's, whose waiter restarts it, and the tail claimed another process also held it.
+    const held = "redis waits for idle";
+    const text = digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: lib(restarted 1, ${held}) still running from a deleted keg [lib(3 runs, since 2026-10-29, ${held}) ]\n`);
+    const waiting = section(text, "Waiting on you");
+    expect(waiting).toContain("- lib(restarted 1, redis waits for idle): still running from a deleted keg; redis's waiter restarts it at an idle moment: wait; if it stays, read redis's restart log");
+    expect(waiting).toContain("- lib: still on a deleted keg for 3 runs since 2026-10-29; redis's waiter restarts it at an idle moment: wait; if it stays, read redis's restart log");
+    expect(text).not.toContain("restart it");
+    expect(text).not.toContain("another process also holds it");
+    // An outcome that needs a person keeps the restart advice and the one-sentence combination: there the other process may really be the FAILED one.
+    const other = section(digest(`=== studio summary ===\n  brew: nothing to update; STALE KEG: lib(FAILED 1, ${held}) still running from a deleted keg [lib(3 runs, since 2026-10-29, ${held}) ]\n`), "Waiting on you");
+    expect(other).toContain("- lib(FAILED 1, redis waits for idle): still running from a deleted keg; restart it (see the run log)");
+    expect(other).toContain("- lib: still on a deleted keg for 3 runs since 2026-10-29; redis's waiter restarts it at an idle moment: wait; if it stays, read redis's restart log; another process also holds it: read the run log for each process before any restart by hand");
+  });
   test("the stuck tail's advice is read from the whole line: a second part before the tail, or a note that starts with another outcome, still says unload (OUP-711)", () => {
     // Fails on: the tail's own fragment being searched for the root-copy text (digest.ts readLine): "restart it by hand" was printed for the old daemon.
     const note = "tailscale(this host runs its daemon from a root copy and leaves tailscale alone, unload the old job by hand)";

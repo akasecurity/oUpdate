@@ -45,13 +45,22 @@ const topLevelWords = (s: string): string[] => {
 /** The wording kegs.ts gives an old tailscale daemon on a root-copy host, and a pid that may be a deferred service whose launchd label could not be read. */
 const ROOT_COPY_MARK = /this host runs its daemon from a root copy|unload the old job by hand/;
 const UNREAD_LISTS_MARK = /launchd's lists unreadable, may be deferred/;
-type StaleAdvice = "unload" | "check" | "restart";
+type StaleAdvice = "unload" | "check" | "restart" | "held";
+/** An item's bracket ending in ", <service> <state words>" (kegs.ts, OUP-716/718): the deferred service that still holds the package, and its waiter's state. */
+const HELD_ITEM = new RegExp(`, ([^\\s,()]{1,80}) (${Object.values(HELD_STATE_WORDS).join("|")})\\)$`);
 /**
  * What one package's item of a stale-keg note ("pkg(outcome, outcome ...)") is advised, whole item read (an outcome can hold a bracket of its own): a root-copy host's old daemon is unloaded, never
- * restarted; an item with the unread-lists mark gets that one advice whatever other marks it has (a restart that failed in the run leaves no mark in the note, so the digest cannot tell it from the rest: the run log has each process); anything else is restarted.
+ * restarted; an item with the unread-lists mark gets that one advice whatever other marks it has (a restart that failed in the run leaves no mark in the note, so the digest cannot tell it from the rest: the run log has each process); an item whose only outcomes are restarts and which names the deferred service that still holds it (kegs.ts writes that inside the bracket, OUP-718) is "held": every process this run could restart it restarted, and the one left is the service's, which its waiter restarts. Anything else is restarted.
  */
 function itemAdvice(item: string): StaleAdvice[] {
-  return ROOT_COPY_MARK.test(item) ? ["unload"] : UNREAD_LISTS_MARK.test(item) ? ["check"] : ["restart"];
+  if (ROOT_COPY_MARK.test(item)) return ["unload"];
+  if (UNREAD_LISTS_MARK.test(item)) return ["check"];
+  const held = item.match(HELD_ITEM);
+  if (held && heldStateOf(held[2]!) !== undefined && item.includes("(")) {
+    const inner = item.slice(item.indexOf("(") + 1, -1);
+    if (/^restarted \d{1,9}$/.test(inner.slice(0, inner.length - (held[0].length - 1)))) return ["held"];
+  }
+  return ["restart"];
 }
 /**
  * The one advice for a package in the stale-keg note of a whole summary line (the stuck tail names only the package; its note is earlier in the same line). A package in several items (another user's
@@ -63,7 +72,7 @@ function staleAdviceOf(line: string, pkg: string): StaleAdvice | undefined {
   for (const note of line.matchAll(/STALE KEG: ([^;]+?) still running from a deleted keg/g)) {
     for (const item of topLevelWords(note[1]!)) if (item.slice(0, item.includes("(") ? item.indexOf("(") : undefined) === pkg) for (const a of itemAdvice(item)) found.add(a);
   }
-  for (const a of ["unload", "check", "restart"] as const) if (found.has(a)) return a;
+  for (const a of ["unload", "check", "restart", "held"] as const) if (found.has(a)) return a;
   return undefined;
 }
 /** What the tail says of the service that has a stuck package, by the state kegs.ts wrote (a Record over the shared state list: a state added there without its text here fails the typecheck). */
@@ -80,6 +89,8 @@ const STUCK_ADVICE: Record<StaleAdvice, string> = {
   unload: "unload that job by hand, it is never restarted here",
   check: CHECK_ADVICE,
   restart: "restart it by hand",
+  // Only reachable if a note item names the service while the tail item does not (the writer writes both): never guess the waiter is running.
+  held: "the deferred service that has it restarts it at an idle moment: read the run log",
 };
 // Whole escape sequences (CSI "ESC [ ... letter", OSC "ESC ] ... BEL|ST"), then the remaining controls.
 const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)?)/g;
@@ -422,9 +433,15 @@ const PARTS: Part[] = [
   { re: /^restarted onto new keg: (.*)$/, on: (m, o) => void o.notes.push(`restarted onto the new keg: ${words(m[1]!).map(one).join(", ")}`) },
   { re: /^STALE KEG: (.+) still running from a deleted keg$/, on: (m, o) => {
     // One note names every stale package: "pkg(outcomes) pkg(outcomes)". The advice is per package: a root-copy host's old tailscale daemon is never restarted here (unload that job), any other package is restarted.
-    const bucket: Record<StaleAdvice, string[]> = { unload: [], check: [], restart: [] };
+    const bucket: Record<StaleAdvice, string[]> = { unload: [], check: [], restart: [], held: [] };
     for (const item of topLevelWords(m[1]!)) for (const a of itemAdvice(item)) bucket[a].push(item);
-    const { unload, check, restart } = bucket;
+    const { unload, check, restart, held } = bucket;
+    // An item whose only outcome is the restart, and which names the service that still holds the keg (kegs.ts, OUP-718): nobody is to restart by hand; that service's waiter restarts it, in the service's own words.
+    for (const item of held) {
+      const s = item.match(HELD_ITEM);
+      const st = s ? heldStateOf(s[2]!) : undefined;
+      o.waiting.push(`${one(item)}: still running from a deleted keg; ${st ? HELD_ADVICE[st](one(s![1]!)) : "restart it (see the run log)"}`);
+    }
     // A pid that may be a deferred service, its label unknown while launchd's lists were unreadable: never "restart it by hand", that would cut the service off.
     if (check.length) o.waiting.push(`${one(check.join(" "))}: still running from a deleted keg; ${CHECK_ADVICE}`);
     if (restart.length) o.waiting.push(`${one(restart.join(" "))}: still running from a deleted keg; restart it (see the run log)`);
@@ -540,8 +557,8 @@ function readLine(text: string, lane: string, o: Out) {
         const adv = staleAdviceOf(text, s[1]!);
         const state = s[5] !== undefined ? heldStateOf(s[5]) : undefined;
         const held = s[4] !== undefined && state !== undefined ? HELD_ADVICE[state](one(s[4])) : undefined;
-        // A service that has it AND another process of it that needs a person: one sentence, never both advices side by side.
-        const says = held === undefined ? STUCK_ADVICE[adv ?? "restart"] : adv === "restart" ? `${held}; another process also holds it: read the run log for each process before any restart by hand` : adv === undefined ? held : STUCK_ADVICE[adv];
+        // A service that has it AND another process of it that needs a person: one sentence, never both advices side by side. When the note's only other outcome for the package is its restart (advice "held", OUP-718), there is no other process to name: the waiter's words alone.
+        const says = held === undefined ? STUCK_ADVICE[adv ?? "restart"] : adv === "restart" ? `${held}; another process also holds it: read the run log for each process before any restart by hand` : adv === undefined || adv === "held" ? held : STUCK_ADVICE[adv];
         o.waiting.push(`${one(s[1]!)}: still on a deleted keg for ${s[2]} runs since ${one(s[3]!)}; ${says}`);
       }
       frag = (st[1] ?? "").trim();

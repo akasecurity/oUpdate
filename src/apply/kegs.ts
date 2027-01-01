@@ -1195,8 +1195,14 @@ export async function staleKegCheck(env: KegEnv, o: KegOptions): Promise<StaleKe
   let note = "";
   if (unhanded.length) {
     // Every outcome of the package, counted: none masks another. No ";" inside, the summary parser splits there.
+    // A deferred service still holds it: the item says that too, beside its outcomes (OUP-718) — this run restarted what it could restart, and what stands on the keg now is the service's own process, which its
+    // waiter restarts. The same words the stuck tail writes, so the digest reads one form.
     const named = unhanded.map((p) => {
-      return staleItem(p, marks.get(p));
+      const item = staleItem(p, marks.get(p));
+      const held = heldState(p);
+      if (!held) return item;
+      const part = `${held.svc} ${HELD_STATE_WORDS[held.state]}`;
+      return item.includes("(") ? `${item.slice(0, -1)}, ${part})` : `${item}(${part})`;
     });
     note = `STALE KEG: ${named.join(" ")} still running from a deleted keg`;
     await send(o, log, `⚠️ <b>${o.host} stale keg</b>\n${unhanded.join(" ")} is serving from a Cellar path brew deleted.\n${unresolved.length ? `Needs an operator: ${unresolved.join(" ")} ` : ""}`);
