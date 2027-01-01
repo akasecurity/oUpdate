@@ -12,7 +12,7 @@ import { baseVersion, busyCheck, recordPath, recordText, sameVersion } from "./t
 import { byHandAdvice, waitingLine, leavesQueuedTailscaleAlone, openCheckText, queuedLeftAloneText, readDaemon, requestWords, restoredAnswer, rootCopyMarkOf, rootCopyNotReady, rootRequestOf, rootRequestStep, rootStepForNew, rootStepForRestored, supersededNow, type RootCopyEnv } from "./tailscale-root-copy.ts";
 import { TAILSCALE } from "./tailscale-verify.ts";
 import { seedWithheld } from "./helper-seeds.ts";
-import { type RunCtx, last, helperStartTime, liveRestartPid, named, noteHelper, ownerArgvKey, ownerArgvs, waiterHolders } from "./run-ctx.ts";
+import { type RunCtx, last, helperStartTime, liveRestartPid, named, PhaseTimeout, noteHelper, ownerArgvKey, ownerArgvs, waiterHolders } from "./run-ctx.ts";
 
 /** Whether a sweep record's text is this host's own answer on the version, verified or failed. */
 function ownRecord(text: string, host: string, version: string): boolean {
@@ -166,28 +166,39 @@ export async function recordOrderedInUse(rt: RunCtx) {
       stuck(errText(e));
       continue;
     }
-    // The pre-check gate's own question: a process still on another keg would answer for a version that did not run.
-    const cellar = await x([cfg.brew, "--cellar", f]);
-    const rack = cellar.rc === 0 ? cellar.out.trim() : "";
-    const others = rack.startsWith("/") ? await kegPids(rt, rack, join(rack, version)) : undefined;
-    if (others === undefined || others.length) {
-      stuck(others === undefined ? "the processes on its other versions cannot be read" : "a process still runs another version");
-      continue;
+    // A command or a write that fails here stays with this formula: the others are still checked.
+    try {
+      // The pre-check gate's own question: a process still on another keg would answer for a version that did not run.
+      const cellar = await x([cfg.brew, "--cellar", f]);
+      const rack = cellar.rc === 0 ? cellar.out.trim() : "";
+      const others = rack.startsWith("/") ? await kegPids(rt, rack, join(rack, version)) : undefined;
+      if (others === undefined || others.length) {
+        stuck(others === undefined ? "the processes on its other versions cannot be read" : "a process still runs another version");
+        continue;
+      }
+      if (dryRun) {
+        log.push(`  dry-run: ${f} ${version} is in use with no record, would run its check`);
+        continue;
+      }
+      // Its output is only logged: the tail is kept, never a stop for size (as the check after an upgrade).
+      const r = await x(asUser(rc, rc.command), { ...LOG_ONLY, env: { GATE_VERSION: version, GATE_PHASE: "installed" }, timeoutMs: rc.timeoutSec * 1000, soft: true });
+      if (r.rc === 0 && !r.timedOut) {
+        await rcEnv.writeFile(path, recordText({ host: cfg.host, version, status: "verified", at: rt.stamp }));
+        log.push(`  ${f} ${version} was already in use and passed its check: recorded verified`);
+        continue;
+      }
+      const why = `${f} ${version} is in use but its check did not pass (${r.timedOut ? "timeout" : `rc ${r.rc}`}), later hosts wait`;
+      log.push(`  ${why}`);
+      b.rcNotes.push(why);
+    } catch (e) {
+      // A timed out command has no text, and has already failed the run under its own name.
+      const timedOut = e instanceof PhaseTimeout;
+      stuck(timedOut ? "a command timed out" : errText(e));
+      if (!timedOut) {
+        b.failed.push(`release-check:${f}`);
+        b.flagged = true;
+      }
     }
-    if (dryRun) {
-      log.push(`  dry-run: ${f} ${version} is in use with no record, would run its check`);
-      continue;
-    }
-    // Its output is only logged: the tail is kept, never a stop for size (as the check after an upgrade).
-    const r = await x(asUser(rc, rc.command), { ...LOG_ONLY, env: { GATE_VERSION: version, GATE_PHASE: "installed" }, timeoutMs: rc.timeoutSec * 1000, soft: true });
-    if (r.rc === 0 && !r.timedOut) {
-      await rcEnv.writeFile(path, recordText({ host: cfg.host, version, status: "verified", at: rt.stamp }));
-      log.push(`  ${f} ${version} was already in use and passed its check: recorded verified`);
-      continue;
-    }
-    const why = `${f} ${version} is in use but its check did not pass (${r.timedOut ? "timeout" : `rc ${r.rc}`}), later hosts wait`;
-    log.push(`  ${why}`);
-    b.rcNotes.push(why);
   }
 }
 
@@ -417,7 +428,10 @@ export async function releaseChecksSection(rt: RunCtx) {
         b.rcNotes.push(`${f} sweep record ${(p.invalidate ?? []).map((v) => recordPath(cfg.stateDir, v, p.folder)).join(", ")} still to be removed (followers read it until it is gone)`);
       }
       // A confirmed fail is published before anything else, an ended record included: the rollback never waits on it, but the followers must read it (every run until it lands).
-      if ((rc.builtin || p.folder) && p.verdict === "fail" && !p.unauthorized && p.to && !stoppingNow() && !dryRun && !(await republish())) republishFailed = true;
+      // So is the saved PASS of an ended record, which leaves this loop below.
+      // Only while that version is still the one in use: a person may have put the old one back since.
+      const endedPass = p.ended && !!p.folder && p.verdict === "pass" && !p.rolledBack && !stoppingNow() && !dryRun && (await brewView(rcEnv.exec, cfg.brew, p.full, kegDirFor(rcEnv)))?.current === p.to;
+      if ((rc.builtin || p.folder) && (p.verdict === "fail" || endedPass) && !p.unauthorized && p.to && !stoppingNow() && !dryRun && !(await republish())) republishFailed = true;
       if (p.ended) {
         b.rcNotes.push(`${f}: after owed by an earlier run`);
         continue;
