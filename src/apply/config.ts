@@ -2,6 +2,7 @@
 // the "apply" object of oupdate's config file. Paths must be absolute. An unknown key or a wrong
 // type is an error, so a typo never silently turns a guard off.
 
+import { parseClaims, type Claim } from "./status-models.ts";
 import { basename, isAbsolute, join, posix } from "node:path";
 import { entryKey } from "./appbundle-release.ts";
 import { expandEnv } from "../env.ts";
@@ -31,6 +32,9 @@ import { validateReviewerSpec, type ReviewerSpec } from "../adapters/reviewer/sp
 export interface ModelsSettings extends KeyConfig {
   dirs: string[];
   sources: Record<string, string>;
+  extraRoots?: string[];
+  claims?: Claim[];
+  claimFiles?: string[];
   /** The check of `oupdate models update`: a command, run with the model id as its last argument. */
   check?: string[];
 }
@@ -1070,11 +1074,18 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     const mw = `${w}.models`;
     const m = a.models;
     if (!isObj(m)) throw new Error(`${mw} must be an object`);
-    for (const k of Object.keys(m)) if (!["dirs", "sources", "check", "apiKeyEnv", "apiKeyKeychain", "apiKeyFile"].includes(k)) throw new Error(`${mw}: unknown key ${k}`);
-    const dirs = list(m, "dirs", mw) ?? [];
-    dirs.forEach((p, i) => {
-      if (!isAbsolute(p) && !p.startsWith("~/")) throw new Error(`${mw}.dirs[${i}] must be an absolute path or start with ~/`);
-    });
+    for (const k of Object.keys(m)) if (!["dirs", "sources", "extraRoots", "claims", "claimFiles", "check", "apiKeyEnv", "apiKeyKeychain", "apiKeyFile"].includes(k)) throw new Error(`${mw}: unknown key ${k}`);
+    const paths = (key: string) => {
+      const got = list(m, key, mw);
+      got?.forEach((p, i) => {
+        if (!isAbsolute(p) && !p.startsWith("~/")) throw new Error(`${mw}.${key}[${i}] must be an absolute path or start with ~/`);
+      });
+      return got;
+    };
+    const dirs = paths("dirs") ?? [];
+    const extraRoots = paths("extraRoots");
+    const claimFiles = paths("claimFiles");
+    const claims = m.claims === undefined ? undefined : parseClaims(m.claims, `${mw}.claims`);
     const sources: Record<string, string> = {};
     if (m.sources !== undefined) {
       if (!isObj(m.sources)) throw new Error(`${mw}.sources must be an object of folder to "<org>/<model>"`);
@@ -1093,6 +1104,9 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     if (check !== undefined && !(Array.isArray(check) && check.length > 0 && check.every((s) => typeof s === "string" && s.length > 0))) throw new Error(`${mw}.check must be a command as a non-empty array of strings`);
     models = {
       dirs, sources,
+      ...(extraRoots ? { extraRoots } : {}),
+      ...(claims ? { claims } : {}),
+      ...(claimFiles ? { claimFiles } : {}),
       ...(check !== undefined ? { check: check as string[] } : {}),
       ...(m.apiKeyEnv !== undefined ? { apiKeyEnv: m.apiKeyEnv as string } : {}),
       ...(kc !== undefined ? { apiKeyKeychain: kc as { service: string; account: string } } : {}),

@@ -21,6 +21,9 @@
     "test/apply/release-checks-invariants.test.ts",
     "test/apply/restarts.test.ts",
     "test/apply/self-bun.test.ts",
+    "test/apply/status.test.ts",
+    "test/apply/status-extras.test.ts",
+    "test/apply/status-models.test.ts",
     "test/apply/tailscale-sweep.test.ts",
     "test/apply/taps.test.ts",
     "test/apply/tree-limits.test.ts",
@@ -254,7 +257,9 @@
     "test/targets/pins-npm.test.ts",
     "test/targets/pins-oci.test.ts",
     "test/targets/pins-review.test.ts",
-    "test/targets/run.test.ts"
+    "test/targets/run.test.ts",
+    "test/web/page.test.ts",
+    "test/web/server.test.ts"
   ],
   "3": [
     "eval/limits/coverage.test.ts",

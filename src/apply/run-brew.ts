@@ -654,6 +654,7 @@ export async function brewSection(rt: RunCtx) {
       for (const h of rule.held) {
         log.push(`  cask ${h.name}: ${h.why}: held, not upgraded`);
         b.plan.typeAHeld.add(planKey("cask", h.name));
+        b.reasons.set(`cask:${last(h.name)}`, { code: "cask-definition", text: h.why });
       }
       keptCasks = rule.kept;
       b.unknownNote = [b.unknownNote, `FLAGGED — cask definition weaker than the last approved: ${shownHeld.join("; ")}`].filter(Boolean).join("; ");
@@ -670,7 +671,7 @@ export async function brewSection(rt: RunCtx) {
     const af = typeAReview(typeA, verbose, cfg.sensitive, "<");
     const ac = typeAReview(keptCasks, verbose, cfg.sensitive, "!=");
     const heldAll = [...af.held, ...ac.held.filter((n) => !af.held.includes(n))];
-    const a = { held: heldAll, text: heldAll.length ? `FLAG\nHOLD: ${heldAll.join(" ")}\nSensitive major increase or unverifiable version baseline.` : "APPROVE" };
+    const a = { held: heldAll, text: heldAll.length ? `FLAG\nHOLD: ${heldAll.join(" ")}\n${TYPE_A_WHY}` : "APPROVE" };
     if (all.length) log.push("┌─ Type A review", ...a.text.split("\n").map((l) => `│ ${l}`), "└─");
     if (a.held.length) {
       b.flagged = true;
@@ -684,8 +685,14 @@ export async function brewSection(rt: RunCtx) {
       await notify(`⚠️ <b>${host} Type A — holding ${a.held.length} pkg(s), upgrading rest</b>\nheld: ${a.held.join(" ")}\nSensitive major increase or unverifiable version baseline.\nLog: ${cfg.logFile ?? "-"}`);
       log.push(`Type A: holding [${a.held.join(" ")}] — upgrading [${[...typeA, ...keptCasks].join(" ")}]`);
       for (const n of a.held) {
-        if (heldF.has(n) && wasFormula.has(n)) b.plan.typeAHeld.add(planKey("formula", n));
-        if (heldC.has(n) && wasCask.has(n)) b.plan.typeAHeld.add(planKey("cask", n));
+        if (heldF.has(n) && wasFormula.has(n)) {
+          b.plan.typeAHeld.add(planKey("formula", n));
+          b.reasons.set(`formula:${last(n)}`, { code: "type-a", text: TYPE_A_WHY });
+        }
+        if (heldC.has(n) && wasCask.has(n)) {
+          b.plan.typeAHeld.add(planKey("cask", n));
+          b.reasons.set(`cask:${last(n)}`, { code: "type-a", text: TYPE_A_WHY });
+        }
       }
     }
     typeA = await notWaiting(rt, typeA);
@@ -800,7 +807,7 @@ export async function brewSection(rt: RunCtx) {
   }
   if (typeBPairs.length) {
     await readCellar(rt);
-    const into: TypeBRun = { upgraded: b.upgraded, upgradedFull: [], failed: b.failed, flagged: false, log, unreadable: b.unreadable };
+    const into: TypeBRun = { upgraded: b.upgraded, upgradedFull: [], failed: b.failed, flagged: false, log, unreadable: b.unreadable, holds: b.typeBHeld };
     try {
       await tb.upgrades(tbEnv, r, typeBPairs, {
         ...tbOpts,
@@ -1287,6 +1294,8 @@ async function sweepGate(rt: RunCtx, formulas: string[], casks: string[]): Promi
   return { formulas: keep, casks: keptCasks };
 }
 
+const TYPE_A_WHY = "Sensitive major increase or unverifiable version baseline.";
+
 /** Records why a name is held, as data, under its kind and full name; the first hold of that stays. */
 function holdOf(b: BrewState, kind: "formula" | "cask", name: string, why: string) {
   const k = planKey(kind, name);
@@ -1314,10 +1323,14 @@ export async function appBundlesSection(rt: RunCtx) {
     if (res.status === "held") {
       b.flagged = true;
       b.appHeld.push(app.name);
+      b.reasons.set(`app:${app.name}`, { code: "app", text: res.note });
+      if (res.findings) b.findings.set(`app:${app.name}`, res.findings);
+      b.canAllow.set(`app:${app.name}`, !!res.canAllow);
     }
     else if (res.status === "failed") {
       b.flagged = true;
       b.failed.push(`app:${app.name}`);
+      b.failText.set(`app:${app.name}`, res.note);
     }
     if (res.note) b.appNotes.push(res.note);
   }
@@ -1370,8 +1383,14 @@ export async function releaseBinariesSection(rt: RunCtx) {
       log.push(...res.log);
       if (res.status === "upgraded") b.appUpgraded.push(rb.name);
       // The held name reaches last-run.json (b.appHeld); b.flagged is only read right after the brew step, before this lane runs.
-      if (res.status === "held") b.appHeld.push(rb.name);
-      else if (res.status === "failed") b.failed.push(`bin:${rb.name}`);
+      if (res.status === "held") {
+        b.appHeld.push(rb.name);
+        b.reasons.set(`bin:${rb.name}`, { code: "app", text: res.note });
+      }
+      else if (res.status === "failed") {
+        b.failed.push(`bin:${rb.name}`);
+        b.failText.set(`bin:${rb.name}`, res.note);
+      }
       if (res.note) b.appNotes.push(res.note);
     }
   } finally {
@@ -1871,6 +1890,8 @@ export async function casksSection(rt: RunCtx) {
             }
             if (back !== undefined) b.failed.push(`cask-start:${cask}`);
             if (healthWhy) b.failed.push(`cask-health:${cask}`);
+            if (back !== undefined) b.failText.set(`cask-start:${cask}`, { fixed: "did not start after the update (not rolled back)" });
+            if (healthWhy) b.failText.set(`cask-health:${cask}`, { fixed: "not healthy after restart (not rolled back)" });
             if (back !== undefined || healthWhy) b.flagged = true;
             const said = back === undefined ? "restarted" : `start failed (${back})`;
             // Stopping and the start failed (the kill pass can end the start command itself): this run's lines are dropped, so the stop task stays registered and says it.

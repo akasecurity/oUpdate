@@ -82,6 +82,7 @@ function rig(o: { schedule?: Record<string, unknown> | null; at?: [number, numbe
     launchd: { which: () => "/opt/homebrew/bin/bun", executable: () => true, isFile: () => true, dir: "/srv/oupdate/src/host" },
     tmp: "/tmp",
     canMake: () => true,
+    folder: () => ({ dir: true, uid: 501, mode: 0o40755 }),
     host: "testhost",
     ...o.deps,
   };
@@ -603,6 +604,8 @@ exit 0
 `;
 const FAKE_INSTALL = `#!/bin/sh
 echo "install $*" >> "$FAKE/log"
+# The status folder's own call (-d -o USER -m MODE DIR): no step of the sweeps, and its own failure switch.
+if [ "$1" = -d ]; then [ -e "$FAKE/fail/installdir" ] && exit 1; /bin/mkdir -p "$6" && /bin/chmod "$5" "$6"; exit; fi
 ${FAKE_STEPS}
 tick
 inject install && exit 1
@@ -717,7 +720,7 @@ function box(plist = `<!-- ${SCHEDULE_MARKER} -->\n<plist>new</plist>\n`): Box {
   return b;
 }
 const installText = (b: Box, over: { plistSha?: string; user?: string } = {}) =>
-  installScript({ label: L0, user: over.user ?? "svc", root: b.root, target: b.target, state: b.state, plistSha: over.plistSha ?? sha(b.plist), stdoutDir: b.stdout, tools: b.tools });
+  installScript({ label: L0, user: over.user ?? "svc", root: b.root, target: b.target, state: b.state, plistSha: over.plistSha ?? sha(b.plist), stdoutDir: b.stdout, statusDir: join(b.dir, "status"), tools: b.tools });
 const removeText = (b: Box) => removeScript({ label: L0, root: b.root, target: b.target, tools: b.tools });
 /** The steps a sweep cuts at, in PARTS tests: part k takes steps k + 1, k + 1 + PARTS, ... so a busy machine finishes each part inside its limit. Counts the parts add to are summed in one last test. */
 const PARTS = 3;
@@ -818,6 +821,40 @@ describe("the install script", () => {
     expect(existsSync(join(b.root, "new.plist"))).toBe(false);
   });
 
+  test("the status folder is made for the job's user with mode 0755", () => {
+    // Fails on: the `install -d` line of the status folder.
+    const b = box();
+    expect(go(b).rc).toBe(0);
+    expect(b.log()).toContain(`install -d -o svc -m 755 ${join(b.dir, "status")}`);
+    expect(statSync(join(b.dir, "status")).mode & 0o777).toBe(0o755);
+  });
+
+  test("a link at the status folder is refused and nothing changes", () => {
+    // Fails on: the `-L "$F"` line.
+    const b = box();
+    mkdirSync(join(b.dir, "elsewhere"));
+    symlinkSync(join(b.dir, "elsewhere"), join(b.dir, "status"));
+    const r = go(b);
+    expect(r.rc).toBe(1);
+    expect(r.err).toContain(`${join(b.dir, "status")} is a link; nothing changed`);
+    expect(existsSync(b.target)).toBe(false);
+    expect(b.log().filter((x) => x.startsWith("install"))).toEqual([]);
+    expect(existsSync(join(b.root, "new.plist"))).toBe(false);
+  });
+
+  test("a status folder that cannot be made stops the script before the job is touched", () => {
+    // Fails on: the `|| { ...; exit 1; }` of the install -d line.
+    const b = box();
+    b.fail("installdir");
+    const r = go(b);
+    expect(r.rc).toBe(1);
+    expect(r.err).toContain("could not make the folder");
+    // The next step, the log folder, is not reached.
+    expect(b.log().filter((x) => x.startsWith("sudo"))).toEqual([]);
+    expect(existsSync(b.target)).toBe(false);
+    expect(names(b.log(), "bootstrap")).toEqual([]);
+  });
+
   test("a plist whose hash differs from the script's stops it before any change, and its copy is removed", () => {
     // Fails on: the sha256 compare line.
     const b = box();
@@ -873,7 +910,7 @@ describe("the install script", () => {
     symlinkSync(outside, join(b.dir, "link"));
     const same = box();
     const modeBefore = statSync(join(outside, "logs")).mode;
-    const text = installScript({ label: L0, user: "svc", root: b.root, target: b.target, state: b.state, plistSha: sha(b.plist), stdoutDir: join(b.dir, "link", "logs"), tools: b.tools });
+    const text = installScript({ label: L0, user: "svc", root: b.root, target: b.target, state: b.state, plistSha: sha(b.plist), stdoutDir: join(b.dir, "link", "logs"), statusDir: join(b.dir, "status"), tools: b.tools });
     expect(b.runScript(text).rc).toBe(0);
     expect(b.log().filter((x) => x.startsWith("sudo"))).toEqual([]);
     expect(b.log().filter((x) => /chown|chmod/.test(x))).toEqual([]);
@@ -1685,6 +1722,51 @@ describe("a second daily start (OUP-906)", () => {
     expect(parseSchedule({ at: "07:00", again: "19:00" }, "schedule")).toMatchObject({ at: "07:00", again: "19:00" });
     expect(() => parseSchedule({ at: "07:00", again: "7pm" }, "schedule")).toThrow(/schedule\.again takes HH:MM/);
     expect(() => parseSchedule({ at: "07:00", again: "07:00" }, "schedule")).toThrow(/schedule\.again must differ/);
+  });
+  test.each([
+    ["missing", undefined, "is missing"],
+    ["a link", { dir: false, uid: 501, mode: 0o755 }, "is a link or a file"],
+    ["another user's", { dir: true, uid: 0, mode: 0o755 }, "is not owned by the job's user"],
+    ["group writable", { dir: true, uid: 501, mode: 0o775 }, "is writable by its group or others"],
+  ])("a job in place whose status folder is %s is not 'nothing to do': the script and the command are given", async (_n, folder, why) => {
+    // Fails on: the folder check before the "already in place" return.
+    const one = rig({ schedule: { at: "07:00", label: "org.example.oupdate" } });
+    await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG, "--home", "/srv/svc"], CONFIG), one.deps);
+    const two = rig({ schedule: { at: "07:00", label: "org.example.oupdate" }, deps: { folder: () => folder } });
+    two.files.set(TARGET, one.files.get(`${STATE}/schedule/schedule.plist`)!);
+    two.jobs.set("org.example.oupdate", {});
+    expect(await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG, "--home", "/srv/svc"], CONFIG), two.deps)).toBe(0);
+    const text = two.out.join("\n");
+    expect(text).not.toContain("nothing to do");
+    expect(text).toContain(`the status folder /Library/Application Support/oupdate ${why}`);
+    expect(text).toContain("sudo /usr/bin/install -d -o svc -m 755 '/Library/Application Support/oupdate'");
+    expect(two.files.has(`${STATE}/schedule/schedule.sh`)).toBe(true);
+  });
+  test("a job in place with its folder is still nothing to do", async () => {
+    const one = rig({ schedule: { at: "07:00", label: "org.example.oupdate" } });
+    await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG, "--home", "/srv/svc"], CONFIG), one.deps);
+    const two = rig({ schedule: { at: "07:00", label: "org.example.oupdate" } });
+    two.files.set(TARGET, one.files.get(`${STATE}/schedule/schedule.plist`)!);
+    two.jobs.set("org.example.oupdate", {});
+    await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG, "--home", "/srv/svc"], CONFIG), two.deps);
+    expect(two.out.join("\n")).toContain("nothing to do");
+  });
+  test("with no apply.schedule, a missing folder is still said, with the command", async () => {
+    const r = rig({ schedule: null, deps: { folder: () => undefined } });
+    await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG], CONFIG), r.deps);
+    expect(r.out.join("\n")).toContain("is missing, so a run writes no status file. To make it for a job that runs as svc: sudo /usr/bin/install -d -o svc");
+  });
+  test("with no apply.schedule, a folder that is another user's is said too", async () => {
+    // Fails on: the uid passed to the folder check where there is no schedule.
+    const r = rig({ schedule: null, deps: { folder: () => ({ dir: true, uid: 0, mode: 0o755 }) } });
+    await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG], CONFIG), r.deps);
+    expect(r.out.join("\n")).toContain("is not owned by the job's user");
+  });
+  test("the prepared script makes the status folder oupdate writes to", async () => {
+    // Fails on: the statusDir scheduleMain passes to installScript.
+    const r = rig({ schedule: { at: "07:00", label: "org.example.oupdate" } });
+    await scheduleMain(parseScheduleArgs(["--schedule", "--config", CONFIG, "--home", "/srv/svc"], CONFIG), r.deps);
+    expect(r.files.get(`${STATE}/schedule/schedule.sh`)).toContain("F='/Library/Application Support/oupdate'\n");
   });
   test("the plist of --schedule has both times and passes --skip-if-ok-today", async () => {
     const r = rig({ schedule: { at: "07:00", again: "19:00", label: "org.example.oupdate" } });

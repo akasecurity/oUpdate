@@ -5,12 +5,13 @@
 // root has copied and checked. Nothing the user can write is ever executed as root.
 
 import { createHash } from "node:crypto";
-import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { Exec } from "../apply/exec.ts";
 import { parseApplyConfig } from "../apply/config.ts";
 import { brewMarkerPath } from "../apply/run-ctx.ts";
+import { STATUS_DIR } from "../apply/status.ts";
 import { realHeldLock } from "../apply/owner-waiter.ts";
 import { DEFAULT_SCHEDULE_LABEL, LABEL_RE, type ScheduleSetting } from "../apply/schedule-setting.ts";
 import { launchdPlist, parseLaunchdArgs, type LaunchdDeps } from "./launchd.ts";
@@ -165,7 +166,7 @@ function prelude(o: { label: string; root: string; target: string; tools?: Tools
 }
 
 /** The install script (root). */
-export function installScript(o: { label: string; user: string; root: string; target: string; state: string; plistSha: string; stdoutDir: string; tools?: Tools }): string {
+export function installScript(o: { label: string; user: string; root: string; target: string; state: string; plistSha: string; stdoutDir: string; statusDir: string; tools?: Tools }): string {
   const tl = o.tools ?? SYSTEM_TOOLS;
   return [
     ...prelude(o),
@@ -178,6 +179,10 @@ export function installScript(o: { label: string; user: string; root: string; ta
     'idle "$L"',
     // A plist this command did not write, with an older original already kept: the person has put a plist there since, and the record would lose it.
     'if [ ! -e "$R/journal" ] && [ -e "$T" ] && [ -e "$R/original" ] && ! /usr/bin/grep -qF \'' + SCHEDULE_MARKER + '\' "$T" && ! /usr/bin/cmp -s "$T" "$R/original/plist"; then echo "schedule: $T is another plist than the one in $R/original, which holds an older plist that was replaced before; look at $R/original, move it out of $R, then run the command again; nothing changed" >&2; exit 1; fi',
+    // The status file's folder (apply/status.ts): made here because the job cannot make it. A link there is refused; its parent is root's, so none can be put there between the two lines.
+    `F='${o.statusDir}'`,
+    'if [ -L "$F" ]; then /bin/rm -f "$R/new.plist"; echo "schedule: $F is a link; nothing changed. Move it away, then run the command again" >&2; exit 1; fi',
+    `${tl.install} -d -o '${o.user}' -m 755 "$F" || { /bin/rm -f "$R/new.plist"; echo "schedule: could not make the folder $F for ${o.user}; the job is not changed" >&2; exit 1; }`,
     // The log folder is made by the job's user, never by root and never chowned: a link in its path then leads where that user could go anyway.
     `if [ ! -d "$D" ]; then ${tl.sudo} -n -u '${o.user}' /bin/mkdir -p "$D" || { echo "schedule: could not make $D as ${o.user}; make it by hand, owned by ${o.user}, and run the command again; nothing changed" >&2; exit 1; }; fi`,
     "trap 'fail interrupted' HUP INT TERM QUIT",
@@ -298,6 +303,8 @@ export interface ScheduleDeps {
   launchd?: LaunchdDeps;
   /** Can this person make the folder (it is there, or its nearest folder that is there takes a new entry). */
   canMake?: (path: string) => boolean;
+  /** What is at the status folder's path (lstat); undefined: nothing. */
+  folder?: (path: string) => { dir: boolean; uid: number; mode: number } | undefined;
   daemonsDir?: string;
   rootBase?: string;
   tmp?: string;
@@ -324,6 +331,25 @@ const realCanMake = (p: string): boolean => {
     return false;
   }
 };
+
+const realFolder = (p: string) => {
+  try {
+    const st = lstatSync(p);
+    return { dir: st.isDirectory(), uid: st.uid, mode: st.mode };
+  } catch {
+    return undefined;
+  }
+};
+
+/** Why oupdate, running as `uid`, would write no status file there; undefined when it would (apply/status.ts writeStatusFile). */
+function statusFolderFault(deps: ScheduleDeps, uid: number | undefined): string | undefined {
+  const f = (deps.folder ?? realFolder)(STATUS_DIR);
+  if (!f) return "is missing";
+  if (!f.dir) return "is a link or a file: move it away first";
+  if (uid !== undefined && f.uid !== uid) return "is not owned by the job's user";
+  return f.mode & 0o022 ? "is writable by its group or others" : undefined;
+}
+const makeStatusFolder = (user: string) => `sudo /usr/bin/install -d -o ${user} -m 755 '${STATUS_DIR}'`;
 
 const realList = (p: string): string[] => {
   try {
@@ -355,6 +381,10 @@ export async function scheduleMain(a: ScheduleArgs, deps: ScheduleDeps): Promise
   const sched: ScheduleSetting | undefined = cfg.schedule;
   if (!a.remove && !sched) {
     out(`no apply.schedule in ${config}: nothing to do`);
+    // A job scheduled by hand has no script that makes the folder.
+    const user = (deps.invoker ?? userInfo()).username;
+    const fault = (deps.platform ?? process.platform) === "darwin" ? statusFolderFault(deps, (deps.uid ?? (() => process.getuid?.() ?? -1))()) : undefined;
+    if (fault) out(`note: the status folder ${STATUS_DIR} ${fault}, so a run writes no status file. To make it for a job that runs as ${user}: ${makeStatusFolder(user)}`);
     return 0;
   }
   const label = a.remove ? (a.label ?? sched?.label ?? DEFAULT_SCHEDULE_LABEL) : sched!.label;
@@ -437,6 +467,7 @@ export async function scheduleMain(a: ScheduleArgs, deps: ScheduleDeps): Promise
   let name = "remove.sh";
   let same = false;
   let jobUser = "";
+  let jobUid: number | undefined;
   let logDir = "";
 
   if (a.remove) {
@@ -456,6 +487,7 @@ export async function scheduleMain(a: ScheduleArgs, deps: ScheduleDeps): Promise
     const stdoutDir = need("the stdout folder", dirname(la.stdout));
     if (!SAFE.test(la.user) || la.user.includes("/")) throw new Error(`the user ${JSON.stringify(la.user)} has characters the root script cannot carry (letters, digits and ._+@- only)`);
     const idr = await exec(["/usr/bin/id", "-u", la.user], { soft: true, timeoutMs: 15_000 });
+    jobUid = idr.rc === 0 && /^\d+$/.test(idr.out.trim()) ? Number(idr.out.trim()) : undefined;
     if (idr.rc === 0 && idr.out.trim() === "0") refusals.push(`the job's user ${la.user} has the id 0 (root): the job would run oUpdate as root. Name an account that is not root`);
     // Lint a copy: plutil as the user, in a temp file that is removed again.
     const lint = join(deps.tmp ?? tmpdir(), `oupdate-schedule-${process.pid}.plist`);
@@ -495,7 +527,7 @@ export async function scheduleMain(a: ScheduleArgs, deps: ScheduleDeps): Promise
         notes.push(d === undefined ? `launchctl print-disabled cannot be read without root: the script enables ${label} if it is disabled` : `${label} is disabled: the script enables it`);
       }
     }
-    script = installScript({ label, user: la.user, root, target, state: need("the state folder", dir), plistSha: sha(plist), stdoutDir });
+    script = installScript({ label, user: la.user, root, target, state: need("the state folder", dir), plistSha: sha(plist), stdoutDir, statusDir: STATUS_DIR });
     jobUser = la.user;
     logDir = stdoutDir;
     if (jobUser === (deps.invoker ?? userInfo()).username && !(deps.canMake ?? realCanMake)(logDir)) refusals.push(`the log folder ${logDir} is not there and cannot be made by ${jobUser}: make it by hand, owned by ${jobUser}`);
@@ -505,7 +537,10 @@ export async function scheduleMain(a: ScheduleArgs, deps: ScheduleDeps): Promise
 
   for (const n of notes) out(`note: ${n}`);
   if (refusals.length) return stop(refusals);
-  if (same && !a.remove) {
+  // A job in place whose status folder is not: the script makes it.
+  const fault = same && !a.remove ? statusFolderFault(deps, jobUid) : undefined;
+  if (fault) out(`note: ${target} is in place, but the status folder ${STATUS_DIR} ${fault}, so its runs write no status file. The command below makes the folder (it loads the same job again); or make only the folder: ${makeStatusFolder(jobUser)}`);
+  if (same && !a.remove && !fault) {
     out(`already in place: ${target} is the plist this config describes and ${label} is loaded; nothing to do`);
     return 0;
   }

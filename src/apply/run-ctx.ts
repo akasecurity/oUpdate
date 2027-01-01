@@ -1,6 +1,7 @@
 // What the host apply run's steps share (run.ts drives them; run-brew.ts and run-release.ts hold the steps): the
 // option and result types, the run's context and brew bookkeeping, and the small name helpers.
 
+import type { FailNote } from "./fail-text.ts";
 import type { RunRecord } from "./run-record.ts";
 import type { CaskKept } from "./cask-back.ts";
 import type { FreshCollector } from "./freshness.ts";
@@ -50,6 +51,8 @@ export interface ApplyOptions {
   localHost?: string;
   /** Default: process.platform (the OS-update step runs on darwin only). */
   platform?: string;
+  /** The folder the status file is written to (status.ts); absent: none is written. The CLI names it. */
+  statusDir?: string;
   /** What the CLI will exit with when it is not the apply result: the signal's code after a stop, 1 once the log file could not be written. */
   cliRc?: () => number | undefined;
   /** Every line of the run, the summary block included, as it is produced. */
@@ -290,6 +293,15 @@ export function newBrewState(dryRun: boolean) {
     /** App bundles upgraded and held this run, by name. */
     appUpgraded: [] as string[],
     appHeld: [] as string[],
+    /** Why a package was held, by "<kind>:<name>", for the status file only (status.ts); plan.holds has the others. */
+    reasons: new Map<string, { code: string; text: string }>(),
+    /** For the status file, by "<kind>:<name>": a reviewer's own risk lines, and whether a waiver releases the hold. */
+    findings: new Map<string, string>(),
+    canAllow: new Map<string, boolean>(),
+    /** Type B formulas their review or its gates held, by full name (not in last-run.json's held). */
+    typeBHeld: [] as { name: string; why: string; findings?: string }[],
+    /** For the status file: what the run saw of a failure, by the failed token or the package name. */
+    failText: new Map<string, FailNote>(),
     /** By position in the lane's failed list (b.failed, or the npm lane's): what the result file writes for an entry a timeout made, the program only, never an argument. */
     timeoutAt: { brew: new Map<number, string>(), npm: new Map<number, string>() },
     failed: [] as string[],

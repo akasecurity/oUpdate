@@ -16,9 +16,13 @@ import { chunkedReview } from "./chunked.ts";
 import type { TreeLimits, TreeSide } from "./tree.ts";
 import { staleKegCheck } from "./kegs.ts";
 import { MAS_NOT_CHECKED } from "./summary-text.ts";
-import { DEFAULT_FRESHNESS, behindList, daysBetween, freshnessRows, isDay, recordFreshness, type Behind, type FreshKind } from "./freshness.ts";
-import { isoZone, lastOkOf, lastRunPath, writeLastRun } from "./last-run.ts";
+import { DEFAULT_FRESHNESS, behindList, daysBetween, freshnessRows, isDay, oneLine, recordFreshness, type Behind, type FreshKind } from "./freshness.ts";
+import { isoZone, lastOkOf, lastRunPath, okToday, writeLastRun } from "./last-run.ts";
 import { reportNewVersions } from "./new-versions.ts";
+import type { FailNote } from "./fail-text.ts";
+import { heldItems, wayBackOf, writeStatus } from "./status.ts";
+import { diskOf, nextRun } from "./status-machine.ts";
+import { modelsStatus } from "./status-models.ts";
 import { npmSection, type NpmRun } from "./npm.ts";
 import { readNewDependency } from "./npm-newdep.ts";
 import { bunGlobalSection } from "./bun-global.ts";
@@ -414,7 +418,12 @@ export async function piPackagesStep(rt: RunCtx): Promise<PluginLaneResult | und
   const b = await piPinStep(rt);
   noteFreshness(rt.fresh, [a, b].filter((x): x is PluginLaneResult => !!x));
   if (!a || !b) return a ?? b;
-  return { rows: [...a.rows, ...b.rows], failed: [...a.failed, ...b.failed], held: [...a.held, ...b.held], updated: [...a.updated, ...b.updated], seen: [...a.seen, ...b.seen], complete: a.complete && b.complete };
+  return mergeLanes(a, b);
+}
+
+/** The two Pi lanes' results as one. */
+export function mergeLanes(a: PluginLaneResult, b: PluginLaneResult): PluginLaneResult {
+  return { rows: [...a.rows, ...b.rows], failed: [...a.failed, ...b.failed], held: [...a.held, ...b.held], why: new Map([...(a.why ?? []), ...(b.why ?? [])]), findings: new Map([...(a.findings ?? []), ...(b.findings ?? [])]), canAllow: new Map([...(a.canAllow ?? []), ...(b.canAllow ?? [])]), failText: new Map([...(a.failText ?? []), ...(b.failText ?? [])]), updated: [...a.updated, ...b.updated], seen: [...a.seen, ...b.seen], complete: a.complete && b.complete };
 }
 
 /** One freshness note for every Pi lane that ran: a lane noting alone would replace the other's entries, and a lane that did not finish keeps the last known days. */
@@ -603,7 +612,10 @@ export async function postUpgradeChecks(rt: RunCtx, npmRun: NpmRun): Promise<voi
               passes = typeof went !== "string" && (went.ok || went.unchecked === true);
               back = typeof went === "string" ? `\nNo way back: ${went}` : `\nIt is rolled back to ${went.old}${went.ok ? ", which passes the check" : went.unchecked ? ", whose check did not start" : ", which fails the check too"}`;
             }
-            if (!passes) b.failed.push(`check:${name}`);
+            if (!passes) {
+              b.failed.push(`check:${name}`);
+              b.failText.set(`check:${name}`, { fixed: `its post-upgrade check failed (${back.startsWith("\nIt is rolled back") ? "rolled back" : "not rolled back"})` });
+            }
             await notify(`⚠️ <b>${host} post-upgrade check FAILED: ${name}</b>\n${argv.join(" ")} (${why})${back}\nLog: ${cfg.logFile ?? "-"}`);
           }
           if (name === "claude-code" && !owed && !notStarted(why) && !opts.isStopping?.() && !execStopping()) await claudePending(rt, undefined);
@@ -813,19 +825,64 @@ export async function finishRun(rt: RunCtx, a: { npmRun: NpmRun; npmStatus: stri
   // Brew names are bare (a tap prefix stripped); an npm name stays whole (@a/tool and @b/tool are two packages).
   const heldNames = [...[...b.pinned.map((p) => p.replace(/\([\s\S]*$/, "")), ...[...b.plan.typeAHeld].map((k) => k.slice(k.indexOf(":") + 1)), ...b.selfBun, ...b.rcHeldNames, ...b.casksRunning, ...b.casksIdleWait, ...b.casksBack, ...b.casksMarked, ...b.casksUnfinished, ...b.unreadable].map(last), ...b.appHeld, ...npmRun.held, ...(bunRun?.held ?? [])];
   const failed = uniq([...b.failed.map((t, i) => b.timeoutAt.brew.get(i) ?? t), ...npmTokens, ...(ccFailed ? ["claude-code"] : []), ...composeFailed.map((n) => (n === STATE_TOKEN ? n : `compose:${n}`)), ...(plugins?.failed ?? []), ...(pi?.failed ?? [])]);
-  const amendLastRun = await writeLastRun({
+  const outage = rt.outage.seen || !!npmRun.unread || !!bunRun?.unread || !!compose?.unread;
+  const upgraded = [...b.upgraded, ...b.casksUp, ...b.appUpgraded, ...npmRun.upgraded, ...(bunRun?.upgraded ?? []), ...(plugins?.updated ?? []).map((u) => u.name), ...(pi?.updated ?? []).map((u) => u.name)];
+  const endRc = opts.cliRc?.() ?? rc;
+  const ended = isoZone(new Date());
+  let amendLastRun = await writeLastRun({
     fs: rt.fs, stateDir: rt.cfg.stateDir, dryRun, log,
     run: {
-      host, pid: process.pid, started: isoZone(rt.now), ended: isoZone(new Date()), rc: opts.cliRc?.() ?? rc, stopped: stoppedRun,
+      host, pid: process.pid, started: isoZone(rt.now), ended, rc: endRc, stopped: stoppedRun,
       failed,
-      outage: rt.outage.seen || !!npmRun.unread || !!bunRun?.unread || !!compose?.unread,
-      upgraded: [...b.upgraded, ...b.casksUp, ...b.appUpgraded, ...npmRun.upgraded, ...(bunRun?.upgraded ?? []), ...(plugins?.updated ?? []).map((u) => u.name), ...(pi?.updated ?? []).map((u) => u.name)],
+      outage,
+      upgraded,
       held: uniq([...heldNames, ...(plugins?.held ?? []), ...(pi?.held ?? [])]),
       linkage: b.linkageNote, log: rt.cfg.logFile ?? "",
       ...(compose?.checks.length ? { compose: compose.checks } : {}),
       ...(fresh ? { freshness: { behind: fresh.behind.map((x) => ({ name: x.name, days: x.days, ...(x.unchecked ? { unchecked: true as const } : {}), ...(x.unread ? { unread: true as const } : {}) })), daysSinceRun: fresh.sinceRun ?? null } } : {}),
     },
   });
+  // The status file (status.ts): a real run only, and again when a late failure amends last-run.json. It stays "running" until applyHost ends (the OS-update step is still to come).
+  const statusDir = opts.statusDir;
+  if (statusDir && !dryRun) {
+    // Nothing of the status file may fail or change a run.
+    try {
+      const held = heldItems(b, { npm: npmRun, bun: bunRun, plugins, pi, releaseBinaries: cfg.releaseBinaries.map((x) => x.name) });
+      // The line of each failure the run has one for, by the failed token.
+      const failText = new Map<string, FailNote>(b.failText);
+      for (const [n, t] of npmRun.failText ?? []) failText.set(`npm:${n}`, t);
+      for (const [n, t] of bunRun?.failText ?? []) failText.set(`bun:${n}`, t);
+      for (const [n, t] of [...(plugins?.failText ?? []), ...(pi?.failText ?? [])]) failText.set(n, t);
+      for (const n of failed) {
+        const note = n.startsWith("release-check:") ? b.rcNotes.findLast((x) => x.startsWith(n.slice("release-check:".length))) : undefined;
+        if (note) failText.set(n, note);
+      }
+      const disk = await diskOf(cfg.models?.dirs ?? [], rt.fs.home);
+      // Whether today's later start is skipped is asked as that start asks it (okToday, after last-run.json is written). With the OS-update step
+      // still to come, which can leave a follow-up owed and so undo the skip, a start is named only when it is the same either way.
+      const nextStart = async () => {
+        const at = (settled: boolean) => nextRun({ label: cfg.schedule?.label, fs: rt.fs, exec: rt.exec, now: new Date(), settled });
+        const settled = await okToday(rt.fs, cfg.stateDir, new Date());
+        const named = await at(settled);
+        return settled && cfg.osUpdate.enabled && (await at(false)) !== named ? null : named;
+      };
+      let next = await nextStart();
+      // Read once, after last-run.json: it never throws, is bounded in time and stops with the run.
+      const listed = await modelsStatus(cfg.models, { home: rt.fs.home, stopping: () => !!opts.isStopping?.() || execStopping() });
+      const status = (endedRc: number, endedFailed: string[], settled: boolean, into: string[]) =>
+        writeStatus(statusDir, () => ({ computer: host, generatedAt: isoZone(new Date()), now: opts.isStopping?.() ? "idle" : "running", run: { started: isoZone(rt.now), ended, rc: endedRc, stopped: stoppedRun, settled, upgraded, failed: endedFailed }, held, behind: fresh?.behind, models: listed, disk, nextRun: next, failText, wayBack: wayBackOf(cfg) }), into);
+      status(endRc, failed, endRc === 0 && !stoppedRun && !outage, log);
+      const amend = amendLastRun;
+      amendLastRun = async (lateRc, lateFailed) => {
+        await amend?.(lateRc, lateFailed);
+        next = await nextStart();
+        // The first write already said why there is no file.
+        status(lateRc, lateFailed, false, []);
+      };
+    } catch (e) {
+      log.push(`  note: status file not written: ${oneLine(e)}`);
+    }
+  }
   // The new-versions command: after the run's records are written (so it sees a finished run), before the optional OS update. A dry run and a run being stopped make no call; a failure is one log line (new-versions.ts).
   if (cfg.newVersionsCommand && !dryRun && !opts.isStopping?.()) {
     await reportNewVersions({ fs: rt.fs, stateDir: cfg.stateDir, exec: rt.exec, argv: cfg.newVersionsCommand, seen: rt.fresh.seen, claudeVersion: rt.claudeVersion, log });

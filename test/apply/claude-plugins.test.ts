@@ -32,7 +32,7 @@ const installed = (ps: P[]) =>
   JSON.stringify({ version: 2, plugins: Object.fromEntries(ps.map((p) => [p.id, [{ scope: p.scope ?? "user", version: p.version, installPath: p.installPath ?? `${PROF}/plugins/cache/${p.id.split("@")[1]}/${p.id.split("@")[0]}/${p.version}`, ...(p.commit ? { gitCommitSha: p.commit } : {}) }]])) });
 
 /** A profile: two marketplaces, own-mkt (a directory source) and third-mkt (github, owner example-other). */
-function world(o: { profiles?: string[]; plugins: P[]; entries: Record<string, unknown[]>; files?: Record<string, string>; trees?: Record<string, Map<string, TreeEntry>>; rc?: Record<string, number>; out?: Record<string, string>; ownOwners?: string[]; dryRun?: boolean; judge?: (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => Promise<{ approved: boolean; reason?: string; noVerdict?: true }>; review?: boolean; verdict?: { approved: boolean; reason?: string; noVerdict?: true }; afterUpdate?: (id: string) => P | undefined; landed?: Map<string, TreeEntry>; updateRc?: number; readTree?: PluginEnv["readTree"]; ownDirs?: string[]; real?: Record<string, string>; clobberOld?: Map<string, TreeEntry>; deny?: string[]; dirs?: Record<string, string[] | undefined>; envExtra?: Partial<PluginEnv>; stopping?: boolean; failWrite?: string; plists?: Record<string, Record<string, unknown> | undefined> }) {
+function world(o: { profiles?: string[]; plugins: P[]; entries: Record<string, unknown[]>; files?: Record<string, string>; trees?: Record<string, Map<string, TreeEntry>>; rc?: Record<string, number>; out?: Record<string, string>; ownOwners?: string[]; dryRun?: boolean; judge?: (a: { id: string; upgrade: string; head: string; tail: string; diff: string }) => Promise<{ approved: boolean; reason?: string; noVerdict?: true }>; review?: boolean; verdict?: { approved: boolean; reason?: string; noVerdict?: true; spent?: true; findings?: string; calls?: number; partial?: true }; afterUpdate?: (id: string) => P | undefined; landed?: Map<string, TreeEntry>; updateRc?: number; readTree?: PluginEnv["readTree"]; ownDirs?: string[]; real?: Record<string, string>; clobberOld?: Map<string, TreeEntry>; deny?: string[]; dirs?: Record<string, string[] | undefined>; envExtra?: Partial<PluginEnv>; stopping?: boolean; failWrite?: string; plists?: Record<string, Record<string, unknown> | undefined> }) {
   const files = new Map<string, string>(Object.entries({
     [`${PROF}/plugins/installed_plugins.json`]: installed(o.plugins),
     [`${PROF}/plugins/known_marketplaces.json`]: JSON.stringify({
@@ -540,11 +540,28 @@ describe("apply", () => {
 
   test("a FLAG holds the plugin with its waiver hash, updates nothing, and the stored FLAG is not reviewed again", async () => {
     // Fails on: the `!ok.approved` hold in applyOne: a FLAGged plugin was updated.
-    const w = thirdWorld({ verdict: { approved: false, reason: "quoted line" } });
+    const w = thirdWorld({ verdict: { approved: false, reason: "quoted line", findings: "quoted line" } });
+    // OUP-914: a waiver skips the review, so it may be offered only where a review was completed.
+    for (const [kind, verdict, want] of [
+      ["no reviewer", { approved: false, reason: "reviewer unavailable", noVerdict: true }, false],
+      ["out of time", { approved: false, reason: "time", noVerdict: true, spent: true }, false],
+      ["nothing asked", { approved: false, reason: "diff too large", calls: 0 }, false],
+      ["a bare FLAG", { approved: false, reason: "FLAG", calls: 1 }, true],
+      ["stopped on the first of four chunks", { approved: false, reason: "FLAG (chunk 1/4)", calls: 1, partial: true }, false],
+    ] as const) {
+      const one = thirdWorld({ verdict });
+      const got = [(await one.go()).canAllow?.get(".claude-example:t@third-mkt"), (await one.go()).canAllow?.get(".claude-example:t@third-mkt")];
+      expect([kind, ...got]).toEqual([kind, want, want]);
+    }
     const r = await w.go();
     const hash = treeHash(NEW);
     expect(r.rows).toEqual([`.claude-example: 0 current; t@third-mkt 1.0.0 -> 1.1.0 held (review FLAG: quoted line) waive sha256 ${hash}`]);
     expect(r.held).toEqual([".claude-example:t@third-mkt"]);
+    // Fails on: the reason recorded at the review hold (lane.ts).
+    expect(r.why).toEqual(new Map([[".claude-example:t@third-mkt", "review FLAG: quoted line"]]));
+    expect([r.canAllow?.get(".claude-example:t@third-mkt"), r.findings?.get(".claude-example:t@third-mkt")]).toEqual([true, "quoted line"]);
+    // The stored FLAG of the next run carries the same words.
+    expect((await w.go()).findings?.get(".claude-example:t@third-mkt")).toBe("quoted line");
     expect(w.calls.some((c) => c.startsWith("claude plugin update"))).toBe(false);
     expect(w.log.join("\n")).toContain(`oupdate waive add --state-dir ${STATE} --eco claude-plugin --name t@third-mkt --version 1.1.0 --sha256 ${hash}`);
     // Fails on: the stored-verdict lookup in decide(): the same candidate was reviewed every night.
@@ -1196,6 +1213,10 @@ describe("apply", () => {
     const live = "held (loads live from a directory marketplace, add it to ownDirs or remove it)";
     expect(r.rows).toEqual([`.claude-example: 0 current; t@own-mkt ${live}; same@own-mkt ${live}`]);
     expect(r.held).toEqual([".claude-example:t@own-mkt", ".claude-example:same@own-mkt"]);
+    // Fails on: the reason recorded at the screen hold (lane.ts).
+    expect(r.why?.get(".claude-example:t@own-mkt")).toBe(`t@own-mkt ${live}`);
+    // No waiver reaches a screen hold, and no reviewer spoke.
+    expect([r.canAllow?.get(".claude-example:t@own-mkt"), r.findings]).toEqual([false, undefined]);
     expect(w.reviews).toEqual([]);
     expect(w.calls.some((c) => c.startsWith("claude plugin update"))).toBe(false);
   });

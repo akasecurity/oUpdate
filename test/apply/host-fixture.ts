@@ -309,6 +309,8 @@ export function fakeTypeB(rc: 0 | 1 | 2 = 0, kind = "formula-only, prebuilt", un
       if (rc !== 0) {
         run.flagged = true;
         if (unreadable) (run.unreadable ??= []).push(`${tap}/${pkg}`);
+        // As typeb.ts: the hold with its reason, for the status file.
+        (run.holds ??= []).push({ name: `${tap}/${pkg}`, why: "review FLAG", findings: "fixture FLAG" });
         await o.notify(`⚠️ <b>${o.host} Type B FLAG — ${pkg}</b>\nfixture FLAG\nLog: -`);
         continue;
       }

@@ -304,3 +304,12 @@ describe("chunkedReview says when there was no verdict (OUP-786)", () => {
     expect(large.noVerdict).toBeUndefined();
   });
 });
+
+test("a FLAG before the last chunk says the diff was not all reviewed (OUP-914)", async () => {
+  const flag = 'FLAG\n1. FLAG: "nothing quoted"';
+  const early = await review(scripted([flag, flag]).r, threeFiles);
+  expect(early).toMatchObject({ approved: false, partial: true });
+  const atLast = await review(scripted([APPROVE, APPROVE, flag, flag]).r, threeFiles);
+  expect(atLast.approved).toBe(false);
+  expect(atLast).not.toHaveProperty("partial");
+});

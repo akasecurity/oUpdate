@@ -126,6 +126,8 @@ describe("a held app release passed by the sha256 of the files a person has read
     expect(r.note).toContain(`assets/b.bin: binary file added or changed [sha256 ${shaB}]`);
     expect(r.note).not.toContain("assets/a.bin");
     expect(r.prompts).toEqual([]);
+    // OUP-914: only findings a waiver can pass hold it, and no reviewer said anything.
+    expect([r.canAllow, r.findings]).toEqual([true, undefined]);
     expect(r.text).toContain(`assets/b.bin: to take it: oupdate waive add --state-dir ${state} --eco app-bundle --name ${NAME} --version 0.7.1 --sha256 ${shaB} --reason <why> --who <you>`);
     expect(r.text).toContain(`assets/a.bin: sha256 ${shaA} accepted by alex (read both files)`);
     expect(r.text).not.toContain(`--sha256 ${shaA}`);
@@ -262,6 +264,7 @@ describe("a held app release passed by the sha256 of the files a person has read
     const r = await run(state, { waivers: [waiver(shaA), waiver(shaB)], answers: ['FLAG\n1. FLAG: "version = \\"0.7.1\\"" indicator 2'] });
     expect(r.status).toBe("held");
     expect(r.note).toContain("review FLAG");
+    expect([r.canAllow, r.findings]).toEqual([undefined, expect.stringContaining("indicator 2")]);
     expect(r.prompts.length).toBeGreaterThan(0);
   });
 
@@ -304,6 +307,7 @@ describe("a held app release passed by the sha256 of the files a person has read
     expect(r.note).toContain("assets/a.bin: binary file added or changed [sha256 not read]");
     expect(r.text).toContain("assets/a.bin: its sha256 could not be read whole (a failed, cut or too large read); nothing to waive");
     expect(r.text).not.toContain("waive add");
+    expect(r.canAllow).toBeUndefined();
     const threw = await run(state, { waivers: [waiver(shaA)], blobHash: async () => { throw new Error("boom"); } });
     expect(threw.status).toBe("held");
   });

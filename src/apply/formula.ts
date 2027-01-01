@@ -73,6 +73,7 @@ export interface FormulaReviewResult {
   calls: number;
   log: string[];
   pin?: TapPin;
+  findings?: string;
   reason?: string;
   /** Held by a gate before any reviewer call because the installed formula text was read but yields no url; never set for a failed command or a missing revision, nor from any model text. */
   unreadable?: true;
@@ -380,6 +381,7 @@ Formula: ${rbShown} — below is ${scope}.`;
     notify: a.notify,
   });
   log.push(...res.log);
-  if (!res.approved) return { rc: 1, calls: res.calls, log, reason: res.reason };
+  // A reason with a verdict is the reviewer's own words.
+  if (!res.approved) return { rc: 1, calls: res.calls, log, reason: res.reason, ...(res.findings ? { findings: res.findings } : {}) };
   return { rc: 0, calls: res.calls, log, pin: { pkg: a.pkg, tapDir: a.tapDir, head: a.head, rbPath } };
 }

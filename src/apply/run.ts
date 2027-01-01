@@ -39,6 +39,8 @@ import { isStopping as execStopping, onStop } from "./exec.ts";
 import type { Reviewer } from "../review.ts";
 import { makeReviewer } from "../adapters/reviewer/spec.ts";
 import { makeFreshCollector } from "./freshness.ts";
+import { markStatus } from "./status.ts";
+import { errorLines } from "./fail-text.ts";
 import { reviewerChain, reviewerHealthLine } from "./reviewer-health.ts";
 import type { ApplyConfig } from "./config.ts";
 import type { Exec, ExecResult } from "./exec.ts";
@@ -192,9 +194,15 @@ export async function applyHost(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts:
     }
   }
   const caskLock = { path: caskLockPath(cfg.stateDir), held: false };
+  // The status file says "running" from the start of a real run, and "idle" however it ends: returned, thrown, or stopped by a signal (the stop task).
+  const statusDir = opts.dryRun ? undefined : opts.statusDir;
+  const statusStopOff = statusDir ? onStop(async () => markStatus(statusDir, "idle", cfg.host)) : undefined;
   try {
+    if (statusDir) markStatus(statusDir, "running", cfg.host);
     return await osUpdateAfter(cfg, exec, fs, opts, await runApply(cfg, exec, fs, opts, sweepLock, brewMarker, caskLock));
   } finally {
+    statusStopOff?.();
+    if (statusDir) markStatus(statusDir, "idle", cfg.host);
     if (caskLock.held) await ownerLock.release(caskLock.path).catch(() => undefined);
     if (brewMarker.held) await ownerLock.release(brewMarker.path).catch(() => undefined);
     if (sweepLock.held) await ownerLock.release(sweepLock.path).catch(() => undefined);
@@ -291,6 +299,11 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
     const env = argv[0] === cfg.brew ? { HOMEBREW_NO_AUTO_UPDATE: "1", ...o.env } : o.env;
     const t0 = Date.now();
     const res = cutNote(argv, await exec(argv, { ...o, ...(env ? { env } : {}), timeoutMs: o.timeoutMs ?? cfg.timeoutMs }));
+    // For the status file: what a failed brew update or upgrade said, by the token or the name the run fails it under.
+    if (argv[0] === cfg.brew && (res.rc !== 0 || res.timedOut) && ["update", "upgrade", "reinstall"].includes(argv[1] ?? "")) {
+      const said = res.timedOut ? { timedOutMs: o.timeoutMs ?? cfg.timeoutMs } : errorLines(res);
+      if (said) for (const n of argv[1] === "update" ? ["update"] : argv.slice(2).filter((a) => !a.startsWith("-")).map((a) => a.split("/").at(-1)!)) b.failText.set(n, said);
+    }
     // How long each upgrade took, so the limit can be set from measured runs.
     // A prefixed cask's reinstall (brew upgrade refuses it) is an upgrade for these purposes.
     const upgrading = argv[0] === cfg.brew && (argv[1] === "upgrade" || (argv[1] === "reinstall" && argv[2] === "--cask"));
@@ -310,6 +323,8 @@ async function runApply(cfg: ApplyConfig, exec: Exec, fs: ApplyFs, opts: ApplyOp
       const lane = phase === "brew" ? b.failed : npmFailed;
       b.timeoutAt[phase].set(lane.length, `timeout:${basename(argv[0] ?? "?")}`);
       lane.push(token);
+      // The brew lane fails it under the first name, the npm lane under the token.
+      for (const k of [`timeout:${basename(argv[0] ?? "?")}`, token]) b.failText.set(k, { timedOutMs: o.timeoutMs ?? cfg.timeoutMs });
       log.push(`  TIMEOUT after ${o.timeoutMs ?? cfg.timeoutMs} ms: ${argv.join(" ")} — killed; ${phase} phase FAILED (${token})`);
       throw new PhaseTimeout();
     }

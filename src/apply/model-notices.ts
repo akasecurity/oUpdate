@@ -7,12 +7,17 @@
 // is "source unknown": a repo is never guessed from a folder name; apply.models.sources names one by hand.
 
 import type { ApplyFs } from "./fs.ts";
+import type { Claim } from "./status-models.ts";
 
 export interface ModelsConfig {
   /** The folders that hold models (each: <org>/<model> folders, or model folders directly). */
   dirs: string[];
   /** A folder (its path under a models folder, or its whole path) to the hub repo id it came from, for a model with no download record. */
   sources: Record<string, string>;
+  /** The status file's listing only (status-models.ts), not the notices: more folders to list, and who says a path is in use. */
+  extraRoots?: string[];
+  claims?: Claim[];
+  claimFiles?: string[];
 }
 
 export type HubReply = { status: number; body: string };
@@ -95,7 +100,7 @@ async function unitsOf(env: ModelsEnv, dir: string): Promise<Unit[]> {
 }
 
 /** The commit the records of a model name: the most common one (a tie: the first by file name); undefined when no record holds a commit line. */
-async function recordedCommit(env: ModelsEnv, dir: string, u: Unit): Promise<string | undefined> {
+export async function recordedCommit(env: ModelsEnv, dir: string, u: Unit): Promise<string | undefined> {
   const base = u.file ? dir : u.path;
   // Each step of the records' path must itself be a folder, not a link out of the model's.
   for (const step of [".cache", ".cache/huggingface", RECORDS]) if ((await env.fs.kind(`${base}/${step}`)) !== "dir") return undefined;
