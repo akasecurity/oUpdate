@@ -3146,7 +3146,7 @@ describe("a dry run names what a live run would upgrade (OUP-694)", () => {
       expect(r.plan.typeAUp).toContain("cask:app");
     });
     test("a restart rule with no probe says what it does: it quits and restarts the app (no idle check to pass)", async () => {
-      // Fails on: RULE_CONDITION naming an idle check that a rule with no probe does not have.
+      // Fails on: RULE_IDLE naming an idle check that a rule with no probe does not have.
       const rule = { cask: "app", policy: "restart" as const, stop: ["/opt/app.test/stop"], start: ["/opt/app.test/start"] };
       const r = await run({ ...mixed, lsof: [RUN, LSOF_NONE] }, { dryRun: true, cfg: { runningApps: [rule] } });
       expect(r.log).toContain("dry-run: would upgrade app 1.0 -> 1.1 (its restart rule quits and restarts the app)");
