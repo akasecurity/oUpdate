@@ -127,6 +127,44 @@ export async function recordVersionInUse(rt: RunCtx) {
   b.rcNotes.push(`tailscale ${why.replaceAll(";", ",")}`);
 }
 
+/**
+ * recordVersionInUse for a check with an order of its own: a host that already runs the version brew offers, with no record of it (upgraded by hand, or a check that gave no verdict), runs its check on
+ * the version in use, once a run. A pass writes the verified record. Anything else writes nothing (there is no upgrade to roll back), is named, and the next run asks again.
+ */
+export async function recordOrderedInUse(rt: RunCtx) {
+  const { cfg, dryRun, log, b, x, rcEnv, rcPending, rcOpenLeft, rcBroken, sweepLock, stoppingNow } = rt;
+  for (const rc of cfg.releaseChecks ?? []) {
+    const f = rc.formula.split("/").at(-1)!;
+    const at = rc.canaryOrder?.indexOf(cfg.host) ?? -1;
+    if (rc.builtin || at < 0 || at === rc.canaryOrder!.length - 1) continue;
+    if ((!dryRun && sweepLock.held !== true) || rcPending.has(f) || rt.rcThisRun.has(f) || rcOpenLeft.has(f) || rcBroken.includes(f) || stoppingNow()) continue;
+    const view = await brewView(rcEnv.exec, cfg.brew, rc.formula, kegDirFor(rcEnv));
+    if (!view?.current || view.current !== view.candidate) continue;
+    const version = view.current;
+    const path = recordPath(cfg.stateDir, version, f);
+    try {
+      // A record says what it says; a held version is a release left in place after a failed rollback: neither is checked again.
+      if ((await rcEnv.readFile(path)) !== undefined || (await readHold(rcEnv, f))?.version === version) continue;
+    } catch (e) {
+      b.rcNotes.push(`${f} ${version} is in use and cannot be recorded (${errText(e)})`);
+      continue;
+    }
+    if (dryRun) {
+      log.push(`  dry-run: ${f} ${version} is in use with no record, would run its check`);
+      continue;
+    }
+    const r = await x(asUser(rc, rc.command), { env: { GATE_VERSION: version, GATE_PHASE: "installed" }, timeoutMs: rc.timeoutSec * 1000, soft: true });
+    if (r.rc === 0 && !r.timedOut) {
+      await rcEnv.writeFile(path, recordText({ host: cfg.host, version, status: "verified", at: rt.stamp }));
+      log.push(`  ${f} ${version} was already in use and passed its check: recorded verified`);
+      continue;
+    }
+    const why = `${f} ${version} is in use but its check did not pass (${r.timedOut ? "timeout" : `rc ${r.rc}`}), later hosts wait`;
+    log.push(`  ${why}`);
+    b.rcNotes.push(why);
+  }
+}
+
 export async function releaseChecksSection(rt: RunCtx) {
   const { opts, dryRun, now, host, stamp, log, b, x, notify, step, rcEnv, rcPending, mergeOwners, rcStopOff, stoppingNow, afterOwed, expectedKeg, retiredFor, ownerLock, sweepLock, clock, restartOpts, cfg, fs, exec, waiterEnv } = rt;
   // A root-copy host leaves tailscale alone (leavesTailscaleAlone): an open check from before the root copy was set aside untouched at load. Said here, in a dry run too.

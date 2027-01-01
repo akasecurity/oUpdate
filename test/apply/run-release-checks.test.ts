@@ -4000,3 +4000,12 @@ describe("ordered release check: turns", () => {
     expect(r.files.has(other)).toBe(true);
   });
 });
+
+test("ordered check: a version in use with no record is checked once and recorded on PASS only", async () => {
+  const inUse = (check: number[]) => rcRun({ cfg: { releaseChecks: [ORDERED] }, startLinked: "1.3.0", script: { formulas: "", verbose: "" }, check: { "1.3.0": check } });
+  const pass = await inUse([0]);
+  expect(JSON.parse(pass.files.get(REC)!).status).toBe("verified");
+  const fail = await inUse([1]);
+  expect(fail.files.has(REC)).toBe(false);
+  expect(fail.res.log.join("\n")).toContain("gadget 1.3.0 is in use but its check did not pass");
+});
