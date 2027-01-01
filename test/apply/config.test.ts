@@ -333,6 +333,7 @@ describe("parseApplyConfig", () => {
     ["a deferred service name with a comma", cfg({ stateDir: "/s", deferred: [{ ...SVC, name: "a,b" }] }), /deferred\[0\]\.name must be 1-80 characters/],
     ["a deferred service name with a bracket", cfg({ stateDir: "/s", deferred: [{ ...SVC, name: "a(b)" }] }), /deferred\[0\]\.name must be 1-80 characters/],
     ["a deferred service name past 80 characters", cfg({ stateDir: "/s", deferred: [{ ...SVC, name: "x".repeat(81) }] }), /deferred\[0\]\.name must be 1-80 characters/],
+    ["a deferred service name ending in a semicolon", cfg({ stateDir: "/s", deferred: [{ ...SVC, name: "redis;" }] }), /deferred\[0\]\.name .* it may not end in a semicolon/],
     ["a bad reviewer", cfg({ stateDir: "/s", reviewer: { type: "x", name: "r" } }), /reviewer type/],
     ["a relative claudeCode", cfg({ stateDir: "/s", claudeCode: "bin/claude" }), /claudeCode must be an absolute path/],
     ["a postUpgradeCheck that is not an object", cfg({ stateDir: "/s", postUpgradeCheck: ["git"] }), /postUpgradeCheck must be an object/],
