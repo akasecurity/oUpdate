@@ -100,6 +100,8 @@ const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)
  */
 /** A part the compose step (compose-local.ts) wrote into the containers lane; the rest is the age lane (containers.ts). */
 const COMPOSE_PART = /^(FAILED: service |flag: (PINNED |HELD )?service |flag: compose services |updated service |dry run: would pull service |service \S+ up to date$)/;
+/** The age lane's part for an old image its tag still names: for information, never waiting. */
+const OLD_TAGGED = /^\S+ is \d+ days old, its tag has nothing newer, /;
 /** A note whose last advice is ": check the job": the advice is kept outside the cut of one() (two long program paths would otherwise cut it), as the restOff line keeps it. */
 const oneKeepingCheckJob = (s: string) => (s.endsWith(": check the job") ? `${one(s.slice(0, -": check the job".length))}: check the job` : one(s));
 const one = (s: string) => {
@@ -706,7 +708,9 @@ export function renderDigest(a: DigestInput): string {
       else if (/^flag: /.test(part)) o.waiting.push(`containers: ${part}`);
       else if (/^updated service /.test(part)) o.notes.push(`containers: ${part}`);
     }
-    const text = parts.filter((p) => !COMPOSE_PART.test(p)).join("; ");
+    const age = parts.filter((p) => !COMPOSE_PART.test(p));
+    for (const part of age.filter((p) => OLD_TAGGED.test(p))) o.notes.push(`containers: ${part}`);
+    const text = age.filter((p) => !OLD_TAGGED.test(p)).join("; ");
     if (/^STALE |^flag: /.test(text)) o.waiting.push(`containers: ${text}`);
     else if (/age unknown/.test(text)) o.notes.push(`containers: ${text}`);
   }

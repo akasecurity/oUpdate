@@ -141,11 +141,23 @@ describe("containersLane, old image against the registry", () => {
     };
     return containersLane({ composeDir: DIR, staleImageDays: 21 }, x, NOW);
   }
+  const OLDER = `${A} is 37 days old, its tag has nothing newer, a newer version tag is not checked`;
   const STALE = `STALE image ${A} 37d old (created 2026-11-01, limit 21d)`;
 
   test("the tag still names the image on the host: not STALE, and the lane says why", async () => {
     // Fails on: the `held.includes(there.out.trim())` comparison in containers.ts.
-    expect(await registry({ local: HERE, remote: HERE })).toBe("images within 21d or still what the tag names (1 older)");
+    expect(await registry({ local: HERE, remote: HERE })).toBe(`images within 21d or still what the tag names; ${OLDER}`);
+  });
+  test("an old tagged image is still named when another image is STALE", async () => {
+    // Fails on: the `${older}` in the STALE return of containersLane (containers.ts): the older image was dropped from the line.
+    const base = fake({ created: { [A]: OLD, [B]: "2026-10-30T00:00:00Z" } });
+    const x: Exec = async (argv, eo) => {
+      const line = argv.join(" ");
+      if (line === `docker image inspect --format {{range .RepoDigests}}{{.}} {{end}} ${A}`) return { rc: 0, out: `registry.example/team/app-a@${HERE}\n`, err: "" };
+      if (line === `docker buildx imagetools inspect --format {{.Manifest.Digest}} ${A}`) return { rc: 0, out: `${HERE}\n`, err: "" };
+      return base.x(argv, eo);
+    };
+    expect(await containersLane({ composeDir: DIR, staleImageDays: 21 }, x, NOW)).toBe(`STALE image ${B} 39d old (created 2026-10-30, limit 21d); ${OLDER}`);
   });
   test("the tag names another digest: STALE", async () => {
     expect(await registry({ local: HERE, remote: NEWER })).toBe(STALE);
