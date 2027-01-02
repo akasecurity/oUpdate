@@ -100,6 +100,8 @@ const ANSI = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)
  */
 /** A part the compose step (compose-local.ts) wrote into the containers lane; the rest is the age lane (containers.ts). */
 const COMPOSE_PART = /^(FAILED: service |flag: (PINNED |HELD )?service |flag: compose services |updated service |dry run: would pull service |service \S+ up to date$)/;
+/** The age lane's part for an old image its tag still names: for information, never waiting. */
+const OLD_TAGGED = /^\S+ is \d+ days old, its tag has nothing newer, /;
 /** A note whose last advice is ": check the job": the advice is kept outside the cut of one() (two long program paths would otherwise cut it), as the restOff line keeps it. */
 const oneKeepingCheckJob = (s: string) => (s.endsWith(": check the job") ? `${one(s.slice(0, -": check the job".length))}: check the job` : one(s));
 const one = (s: string) => {
@@ -699,7 +701,10 @@ export function renderDigest(a: DigestInput): string {
   // The containers lane (containers.ts, compose-local.ts), read part by part: a failed up -d is an error that needs a person; a stale image,
   // a held, pinned or skipped service waits on the reader; an update and "age unknown" are notes; the rest needs nothing.
   for (const c of run.containers) {
-    const parts = c.split("; ").map(one);
+    // The old-image parts are taken out before one() cuts: a long image name must not lose the words they are known by.
+    const raw = c.split("; ");
+    for (const part of raw.filter((p) => OLD_TAGGED.test(p))) o.notes.push(`containers: ${one(part)}`);
+    const parts = raw.filter((p) => !OLD_TAGGED.test(p)).map(one);
     for (const part of parts.filter((p) => COMPOSE_PART.test(p))) {
       const f = part.match(/^FAILED: (.*)$/);
       if (f) o.waiting.push(`containers: ERROR ${f[1]!}; the service may be down, re-point it by hand`);

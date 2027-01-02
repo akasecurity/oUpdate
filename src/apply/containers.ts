@@ -1,6 +1,7 @@
 // The containers lane of the host summary: report-only, read-only. Each image a compose project names (`docker compose config --images`)
 // has a Created time (`docker image inspect`); one older than the limit is named STALE in the lane, so the digest shows it, unless the
-// registry's tag still names that same image (`docker buildx imagetools inspect`): the tag has nothing newer to give then. Nothing is
+// registry's tag still names that same image (`docker buildx imagetools inspect`): the tag has nothing newer to give then, and the image is
+// named with its age as a note. Newer version tags are not looked up. Nothing is
 // pulled, started, stopped or pruned, and the lane never changes the run's exit code.
 
 import type { Exec } from "./exec.ts";
@@ -67,7 +68,7 @@ export async function containersLane(c: ContainersConfig, exec: Exec, now: Date)
     const refs = all.filter((r) => !PINNED_REF.test(r));
     const stale: { ref: string; days: number; created: string }[] = [];
     let unknown = 0;
-    let tagged = 0;
+    const tagged: { ref: string; days: number }[] = [];
     for (const ref of refs) {
       const r = IMAGE_REF.test(ref) ? await x(["docker", "image", "inspect", "--format", "{{.Created}}", ref]) : undefined;
       // Fractional seconds past milliseconds are cut: Date.parse reads only three digits of them.
@@ -78,20 +79,23 @@ export async function containersLane(c: ContainersConfig, exec: Exec, now: Date)
       }
       const days = Math.floor((now.getTime() - at) / DAY_MS);
       if (days <= c.staleImageDays) continue;
-      if (await stillTagged(ref, x)) tagged++;
+      if (await stillTagged(ref, x)) tagged.push({ ref, days });
       else stale.push({ ref, days, created: new Date(at).toISOString().slice(0, 10) });
     }
     const limit = `limit ${c.staleImageDays}d`;
     const unk = unknown ? `; age unknown for ${unknown} image${unknown === 1 ? "" : "s"}` : "";
     const pin = pinned.length ? `${pinnedText(pinned)}; ` : "";
     if (!refs.length) return pin.slice(0, -2) || `images within ${c.staleImageDays}d`;
-    const old = tagged ? ` or still what the tag names (${tagged} older)` : "";
-    if (!stale.length) return `${pin}images within ${c.staleImageDays}d${old}${unk}`;
+    // One part per image, named beside a STALE line too: age was the only alarm for a fixed version tag, and the digest files each as a note.
+    tagged.sort((a, b) => b.days - a.days || a.ref.localeCompare(b.ref));
+    const older = tagged.map((t) => `; ${t.ref} is ${t.days} days old, its tag has nothing newer, a newer version tag is not checked`).join("");
+    const old = tagged.length ? " or still what the tag names" : "";
+    if (!stale.length) return `${pin}images within ${c.staleImageDays}d${old}${unk}${older}`;
     stale.sort((a, b) => b.days - a.days || a.ref.localeCompare(b.ref));
     const body = stale.length === 1
       ? `STALE image ${stale[0]!.ref} ${stale[0]!.days}d old (created ${stale[0]!.created}, ${limit})`
       : `STALE images ${stale.length}: ${stale.map((s) => `${s.ref} ${s.days}d`).join(", ")} (${limit})`;
-    return `${pin}${body}${unk}`;
+    return `${pin}${body}${unk}${older}`;
   } catch {
     return skipped("docker could not run");
   }
