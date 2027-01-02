@@ -1,5 +1,6 @@
 // The containers lane of the host summary: report-only, read-only. Each image a compose project names (`docker compose config --images`)
-// has a Created time (`docker image inspect`); one older than the limit is named STALE in the lane, so the digest shows it. Nothing is
+// has a Created time (`docker image inspect`); one older than the limit is named STALE in the lane, so the digest shows it, unless the
+// registry's tag still names that same image (`docker buildx imagetools inspect`): the tag has nothing newer to give then. Nothing is
 // pulled, started, stopped or pruned, and the lane never changes the run's exit code.
 
 import type { Exec } from "./exec.ts";
@@ -32,6 +33,20 @@ const skipped = (why: string) => `flag: images not checked, ${why}`;
 /** A docker call is bounded by its own short limit, not the run's 45 minutes. */
 const DOCKER_TIMEOUT_MS = 30_000;
 
+/** True only when the registry answers that the tag names a digest the host holds. Anything that cannot be read is false, so the image stays STALE. */
+async function stillTagged(ref: string, x: Exec): Promise<boolean> {
+  try {
+    const here = await x(["docker", "image", "inspect", "--format", "{{range .RepoDigests}}{{.}} {{end}}", ref]);
+    if (here.rc !== 0) return false;
+    const held = here.out.split(/\s+/).filter((d) => d.includes("@")).map((d) => d.slice(d.indexOf("@") + 1));
+    if (!held.length) return false;
+    const there = await x(["docker", "buildx", "imagetools", "inspect", "--format", "{{.Manifest.Digest}}", ref]);
+    return there.rc === 0 && held.includes(there.out.trim());
+  } catch {
+    return false;
+  }
+}
+
 /** The lane's text, or undefined when the lane is off. */
 export async function containersLane(c: ContainersConfig, exec: Exec, now: Date): Promise<string | undefined> {
   if (c.staleImageDays <= 0) return undefined;
@@ -52,6 +67,7 @@ export async function containersLane(c: ContainersConfig, exec: Exec, now: Date)
     const refs = all.filter((r) => !PINNED_REF.test(r));
     const stale: { ref: string; days: number; created: string }[] = [];
     let unknown = 0;
+    let tagged = 0;
     for (const ref of refs) {
       const r = IMAGE_REF.test(ref) ? await x(["docker", "image", "inspect", "--format", "{{.Created}}", ref]) : undefined;
       // Fractional seconds past milliseconds are cut: Date.parse reads only three digits of them.
@@ -61,13 +77,16 @@ export async function containersLane(c: ContainersConfig, exec: Exec, now: Date)
         continue;
       }
       const days = Math.floor((now.getTime() - at) / DAY_MS);
-      if (days > c.staleImageDays) stale.push({ ref, days, created: new Date(at).toISOString().slice(0, 10) });
+      if (days <= c.staleImageDays) continue;
+      if (await stillTagged(ref, x)) tagged++;
+      else stale.push({ ref, days, created: new Date(at).toISOString().slice(0, 10) });
     }
     const limit = `limit ${c.staleImageDays}d`;
     const unk = unknown ? `; age unknown for ${unknown} image${unknown === 1 ? "" : "s"}` : "";
     const pin = pinned.length ? `${pinnedText(pinned)}; ` : "";
     if (!refs.length) return pin.slice(0, -2) || `images within ${c.staleImageDays}d`;
-    if (!stale.length) return `${pin}images within ${c.staleImageDays}d${unk}`;
+    const old = tagged ? ` or still what the tag names (${tagged} older)` : "";
+    if (!stale.length) return `${pin}images within ${c.staleImageDays}d${old}${unk}`;
     stale.sort((a, b) => b.days - a.days || a.ref.localeCompare(b.ref));
     const body = stale.length === 1
       ? `STALE image ${stale[0]!.ref} ${stale[0]!.days}d old (created ${stale[0]!.created}, ${limit})`

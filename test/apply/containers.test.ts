@@ -119,3 +119,41 @@ describe("containersLane", () => {
     expect(seen.every((c) => c.soft === true && c.timeoutMs === 30_000)).toBe(true);
   });
 });
+
+// An old image that is still what its tag names is not red (INF-469).
+describe("containersLane, old image against the registry", () => {
+  const OLD = "2026-11-01T00:00:00Z"; // 37 days before NOW
+  const HERE = `sha256:${"a".repeat(64)}`;
+  const NEWER = `sha256:${"b".repeat(64)}`;
+  /** `local`: the image's repo digests; `remote`: what the registry's tag names, or how the read fails. */
+  function registry(o: { local?: string; remote?: string; rc?: number; slow?: boolean }) {
+    const base = fake({ images: `${A}\n`, created: { [A]: OLD } });
+    const x: Exec = async (argv, eo) => {
+      const line = argv.join(" ");
+      if (line === `docker image inspect --format {{range .RepoDigests}}{{.}} {{end}} ${A}`) {
+        return { rc: 0, out: o.local === undefined ? "\n" : `registry.example/team/app-a@${o.local} \n`, err: "" };
+      }
+      if (line === `docker buildx imagetools inspect --format {{.Manifest.Digest}} ${A}`) {
+        if (o.slow) return { rc: 124, out: "", err: "", timedOut: true };
+        return { rc: o.rc ?? 0, out: `${o.remote ?? ""}\n`, err: "" };
+      }
+      return base.x(argv, eo);
+    };
+    return containersLane({ composeDir: DIR, staleImageDays: 21 }, x, NOW);
+  }
+  const STALE = `STALE image ${A} 37d old (created 2026-11-01, limit 21d)`;
+
+  test("the tag still names the image on the host: not STALE, and the lane says why", async () => {
+    // Fails on: the `held.includes(there.out.trim())` comparison in containers.ts.
+    expect(await registry({ local: HERE, remote: HERE })).toBe("images within 21d or still what the tag names (1 older)");
+  });
+  test("the tag names another digest: STALE", async () => {
+    expect(await registry({ local: HERE, remote: NEWER })).toBe(STALE);
+  });
+  test("what cannot be read is STALE: failed read, timeout, no digest in the answer, no repo digest on the host", async () => {
+    expect(await registry({ local: HERE, remote: HERE, rc: 1 })).toBe(STALE);
+    expect(await registry({ local: HERE, slow: true })).toBe(STALE);
+    expect(await registry({ local: HERE, remote: "not a digest" })).toBe(STALE);
+    expect(await registry({ remote: HERE })).toBe(STALE);
+  });
+});
