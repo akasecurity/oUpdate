@@ -18,6 +18,8 @@ export interface ModelsConfig {
   extraRoots?: string[];
   claims?: Claim[];
   claimFiles?: string[];
+  /** Model servers on this computer, asked what they serve (status-models.ts): each is a "served" claim source. */
+  engines?: { url: string }[];
 }
 
 export type HubReply = { status: number; body: string };

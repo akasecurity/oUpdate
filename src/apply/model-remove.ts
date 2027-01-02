@@ -17,7 +17,7 @@ export interface RemoveRequest {
   bytes: number;
   modified: string;
 }
-export type RemoveRefusal = "not-listed" | "changed" | "claimed" | "not-known" | "cannot-remove" | "cannot-tell" | "open" | "busy" | "failed";
+export type RemoveRefusal = "not-listed" | "changed" | "claimed" | "not-known" | "cannot-remove" | "shared" | "cannot-tell" | "open" | "busy" | "failed";
 /**
  * `left`: paths that could not be put back or deleted, under the name they have now. `partial`: something of the copy is
  * already deleted, so what is left is never to be put back as the model (it keeps the "deleting" name).
@@ -30,6 +30,8 @@ export interface RemoveDeps {
   /** The claim files' whole text: compared, never parsed here. */
   claimFiles(): Promise<string>;
   runActive(): Promise<boolean>;
+  /** The ids every engine serves now; undefined when one does not answer. */
+  served(): Promise<string[] | undefined>;
   /** The release of the repo's install lock; undefined when another holds it. */
   lockRepo(root: string, repo: string): Promise<(() => Promise<void>) | undefined>;
   openFiles(paths: string[]): Promise<OpenState>;
@@ -151,7 +153,7 @@ async function noneBorrow(roots: string[], targets: string[], doomed: ReadonlySe
     if (walked.has(id) || doomed.has(id)) return;
     walked.add(id);
     if (st.isSymbolicLink()) {
-      if (await borrows(path, doomed, holders)) refuse("cannot-remove");
+      if (await borrows(path, doomed, holders)) refuse("shared");
     } else if (st.isDirectory()) {
       for (const n of await readdir(path)) await walk(join(path, n));
     }
@@ -165,9 +167,9 @@ function chosen(status: ModelsStatus, req: RemoveRequest): ModelEntry {
   const e = status.entries.find((x) => x.id === req.id) ?? refuse("not-listed");
   if (!e.removable || [e.id, ...(e.files ?? [])].some((p) => p.split("/").some((part) => part.startsWith(OURS)))) refuse("cannot-remove");
   if (e.claims.length) refuse("claimed");
-  if (e.unclaimed !== true) refuse("not-known");
   if (e.bytes !== req.bytes || e.modified !== req.modified) refuse("changed");
   if (!status.claimSources.some((s) => s.state === "read" && (s.kind === "served" || s.kind === "router"))) refuse("cannot-tell");
+  if (e.unclaimed !== true) refuse("not-known");
   return e;
 }
 
@@ -207,6 +209,7 @@ async function removeOne(req: RemoveRequest, deps: RemoveDeps): Promise<RemoveRe
   try {
     if (await deps.runActive()) refuse("busy");
     const claims = await deps.claimFiles();
+    const served = new Set((await deps.served()) ?? refuse("cannot-tell"));
     const status = await deps.list();
     const entry = chosen(status, req);
     const targets = entry.files ?? [entry.id];
@@ -236,6 +239,9 @@ async function removeOne(req: RemoveRequest, deps: RemoveDeps): Promise<RemoveRe
     await notOpen(deps, (await look(staged)).paths);
     if (await deps.runActive()) refuse("busy");
     if ((await deps.claimFiles()) !== claims) refuse("changed");
+    // An id that appeared since: something is newly served. Ours is the renamed copy seen by a rescan.
+    const now = (await deps.served()) ?? refuse("cannot-tell");
+    if (now.some((id) => !served.has(id) && !id.startsWith(OURS))) refuse("changed");
     // Last, so that the least time lies between it and the delete.
     if ((await look(staged)).print !== before.print) refuse("changed");
 

@@ -205,11 +205,11 @@ describe("claims", () => {
     file(`${d}/m/a/x`);
     file(`${d}/m/free/x`);
     const good = file(`${d}/good.json`);
-    writeFileSync(good, JSON.stringify([claim(`${d}/m/a`, { kind: "manifest" })]));
+    writeFileSync(good, JSON.stringify([claim(`${d}/m/a`)]));
     const empty = file(`${d}/empty.json`);
     writeFileSync(empty, "[]");
     const ok = await list({ dirs: [`${d}/m`], claimFiles: [good, empty] });
-    expect(ok.claimSources).toEqual([{ kind: "manifest", state: "read", path: good }, { kind: null, state: "read", path: empty }]);
+    expect(ok.claimSources).toEqual([{ kind: "served", state: "read", path: good }, { kind: null, state: "read", path: empty }]);
     expect([byId(ok, `${d}/m/a`).unclaimed, byId(ok, `${d}/m/free`).unclaimed]).toEqual([false, true]);
     const badJson = file(`${d}/bad.json`, 3);
     const badItem = file(`${d}/item.json`);
@@ -227,7 +227,7 @@ describe("claims", () => {
     const d = box();
     file(`${d}/m/a/x`);
     file(`${d}/m-spare/org/b/config.json`);
-    const s = await list({ dirs: [`${d}/m`], claims: [] });
+    const s = await list({ dirs: [`${d}/m`], claims: [claim(`${d}/m/gone`)] });
     expect(s.roots.map((r) => r.path)).toEqual([`${d}/m`, `${d}/m-spare`]);
     expect(byId(s, `${d}/m-spare/org/b`)).toMatchObject({ unclaimed: false, claims: [{ kind: "manifest", why: "kept on purpose" }] });
     expect(byId(s, `${d}/m/a`).unclaimed).toBe(true);
@@ -595,7 +595,7 @@ test("a -spare folder that is another name of a listed one still claims what it 
   file(`${d}/m/org/model/config.json`);
   file(`${d}/m/free/x`);
   link(`${d}/m/org`, `${d}/m-spare`);
-  const whole = await list({ dirs: [`${d}/m`], extraRoots: [`${d}/m/org`], claims: [] });
+  const whole = await list({ dirs: [`${d}/m`], extraRoots: [`${d}/m/org`], claims: [claim(`${d}/m/gone`)] });
   expect(byId(whole, `${d}/m/org/model`)).toMatchObject({ unclaimed: false, claims: [{ why: "kept on purpose" }] });
   expect(byId(whole, `${d}/m/free`).unclaimed).toBe(true);
 });
@@ -617,4 +617,136 @@ test("a dangling link inside a claimed folder leaves nothing unclaimed", async (
   link(`${serve}/not-mounted/weights`, `${serve}/claimed/w`);
   const s = await list({ dirs: [`${d}/m`], claims: [claim(`${serve}/claimed`)] });
   expect(byId(s, `${d}/m/free`).unclaimed).toBeNull();
+});
+
+describe("what the engines serve", () => {
+  const url = "http://127.0.0.1:8000";
+  const answering = (...ids: string[]): ModelsIo => ({ ...realIo, get: async () => JSON.stringify({ data: ids.map((id) => ({ id })) }) });
+  const listing = (d: string, io: ModelsIo, cfg: Partial<ModelsConfig> = {}) => modelsStatus({ dirs: [d], sources: {}, engines: [{ url }], ...cfg }, { home: base }, io);
+
+  test("a served folder id is claimed, the rest is unclaimed", async () => {
+    const d = box();
+    file(`${d}/org/used/config.json`);
+    file(`${d}/org/free/config.json`);
+    const s = await listing(d, answering("used"));
+    expect(byId(s, `${d}/org/used`)).toMatchObject({ unclaimed: false, claims: [{ kind: "served", by: url }] });
+    expect(byId(s, `${d}/org/free`).unclaimed).toBe(true);
+  });
+  test("a split GGUF's id claims its parts", async () => {
+    const d = box();
+    for (const n of [1, 2]) file(`${d}/org/repo/Q4/m-Q4_K-0000${n}-of-00002.gguf`);
+    file(`${d}/org/repo/m-Q8_0.gguf`);
+    const s = await listing(d, answering("m-Q4_K"));
+    expect(byId(s, `${d}/org/repo/Q4/m-Q4_K-00001-of-00002.gguf`).unclaimed).toBe(false);
+    expect(byId(s, `${d}/org/repo/m-Q8_0.gguf`).unclaimed).toBe(true);
+  });
+  test("a local copy beside a hub copy of one id: both claimed, a third still unclaimed", async () => {
+    const d = box();
+    file(`${d}/org/big/config.json`);
+    file(`${d}/models--org--big/snapshots/${SHA}/config.json`);
+    file(`${d}/org/free/config.json`);
+    const s = await listing(d, answering("big"));
+    expect([byId(s, `${d}/org/big`).unclaimed, byId(s, `${d}/models--org--big`).unclaimed, byId(s, `${d}/org/free`).unclaimed]).toEqual([false, false, true]);
+  });
+  test("an id without a folder, no answer: nothing is unclaimed", async () => {
+    const d = box();
+    file(`${d}/org/free/config.json`);
+    for (const io of [answering("elsewhere"), { ...realIo, get: async () => { throw new Error("down"); } }]) {
+      const s = await listing(d, io);
+      expect(byId(s, `${d}/org/free`).unclaimed).toBeNull();
+    }
+  });
+  test("a hand list alone leaves unclaimed unknown", async () => {
+    const d = box();
+    file(`${d}/org/used/config.json`);
+    file(`${d}/org/free/config.json`);
+    const s = await modelsStatus({ dirs: [d], sources: {}, claims: [claim(`${d}/org/used`, { kind: "hand" })] }, { home: base });
+    expect(byId(s, `${d}/org/free`).unclaimed).toBeNull();
+  });
+  test("an empty folder nobody claims is not listed", async () => {
+    const d = box();
+    file(`${d}/org/free/config.json`);
+    mkdirSync(`${d}/empty`);
+    expect(ids(await listing(d, answering()))).toEqual([`${d}/org/free`]);
+  });
+  test("what a removal left is a leftover and no entry, also deeper in a folder", async () => {
+    const d = box();
+    file(`${d}/org/.oupdate-removing-t-old/config.json`);
+    file(`${d}/org/repo/m-Q8_0.gguf`);
+    file(`${d}/org/repo/.oupdate-deleting-t-m-Q4_K.gguf`);
+    const s = await listing(d, answering());
+    expect(s.leftovers?.toSorted((a, b) => a.path.localeCompare(b.path))).toEqual([
+      { path: `${d}/org/.oupdate-removing-t-old`, state: "removing" },
+      { path: `${d}/org/repo/.oupdate-deleting-t-m-Q4_K.gguf`, state: "deleting" },
+    ]);
+    expect(ids(s).some((id) => id.includes(".oupdate-removing-"))).toBe(false);
+  });
+  test("a served folder deeper inside an entry, beside a copy of the same name: never unclaimed", async () => {
+    const d = box();
+    file(`${d}/org/.cache/x`);
+    file(`${d}/org/big/config.json`);
+    file(`${d}/team/org/big/config.json`);
+    file(`${d}/models--org--big/snapshots/${SHA}/config.json`);
+    const s = await listing(d, answering("big"));
+    expect(s.entries.filter((e) => e.unclaimed === true)).toEqual([]);
+  });
+  test("the id's case does not matter: every spelling is claimed", async () => {
+    const d = box();
+    file(`${d}/a/Big/config.json`);
+    file(`${d}/b/big/config.json`);
+    file(`${d}/org/free/config.json`);
+    const s = await listing(d, answering("big"));
+    expect([byId(s, `${d}/a/Big`).unclaimed, byId(s, `${d}/b/big`).unclaimed, byId(s, `${d}/org/free`).unclaimed]).toEqual([false, false, true]);
+  });
+  test("a link named by the id claims what it points at", async () => {
+    const d = box();
+    file(`${d}/org/big-v2/config.json`);
+    file(`${d}/org/free/config.json`);
+    link(`${d}/org/big-v2`, `${d}/big`);
+    const s = await listing(d, answering("big"));
+    expect(byId(s, `${d}/org/big-v2`).unclaimed).toBe(false);
+    expect(byId(s, `${d}/org/free`).unclaimed).toBe(true);
+  });
+  test("a link and its target of one name are one place", async () => {
+    const d = box();
+    file(`${d}/org/used/config.json`);
+    file(`${d}/org/free/config.json`);
+    link(`${d}/org/used`, `${d}/used`);
+    expect(byId(await listing(d, answering("used")), `${d}/org/free`).unclaimed).toBe(true);
+  });
+  test("an id with its org, and a spare twin, do not blind the list", async () => {
+    const d = box();
+    file(`${d}/m/org/used/config.json`);
+    file(`${d}/m/org/free/config.json`);
+    file(`${d}/m-spare/org/used/config.json`);
+    for (const id of ["org/used", "used"]) expect(byId(await listing(`${d}/m`, answering(id)), `${d}/m/org/free`).unclaimed).toBe(true);
+  });
+  test("a leftover inside a split folder is not also offered as a copy", async () => {
+    const d = box();
+    file(`${d}/org/repo/m-Q8_0.gguf`);
+    file(`${d}/org/repo/m-Q4_K.gguf`);
+    file(`${d}/org/repo/.oupdate-deleting-t-m-Q2_K.gguf`);
+    const s = await listing(d, answering());
+    expect(s.entries.filter((e) => e.removable && (e.files ?? [e.id]).some((p) => p.includes(".oupdate-")))).toEqual([]);
+    expect(ids(s).filter((id) => id.includes(".oupdate-"))).toEqual([]);
+  });
+  test("a root that is itself the served model folder is not unclaimed beside a copy of its name", async () => {
+    const d = box();
+    file(`${d}/m/org/big/w.safetensors`);
+    file(`${d}/m/models--org--big/snapshots/${SHA}/config.json`);
+    const s = await listing(`${d}/m`, answering("big"), { extraRoots: [`${d}/m/org/big`] });
+    expect(s.entries.filter((e) => e.unclaimed === true)).toEqual([]);
+  });
+  test("a hub's lock folder and oUpdate's own old and staging folders are no second place", async () => {
+    const d = box();
+    file(`${d}/models--org--big/snapshots/${SHA}/config.json`);
+    for (const beside of [".locks/models--org--big/x.lock", ".oupdate-old/org/big/config.json", ".oupdate-new/org/big/config.json"]) file(`${d}/${beside}`);
+    file(`${d}/org/free/config.json`);
+    expect(byId(await listing(d, answering("big")), `${d}/org/free`).unclaimed).toBe(true);
+  });
+  test("an engine's url must be this computer", () => {
+    const cfg = (u: string) => JSON.stringify({ apply: { stateDir: "/s", models: { dirs: ["/m"], engines: [{ url: u }] } } });
+    expect(parseApplyConfig(cfg(`${url}/`), "t").models?.engines).toEqual([{ url }]);
+    for (const bad of ["http://example.com:80", "https://127.0.0.1:1", "http://127.0.0.1.example.com:1"]) expect(() => parseApplyConfig(cfg(bad), "t")).toThrow("engines");
+  });
 });

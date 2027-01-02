@@ -35,6 +35,7 @@ export interface ModelsSettings extends KeyConfig {
   extraRoots?: string[];
   claims?: Claim[];
   claimFiles?: string[];
+  engines?: { url: string }[];
   /** The check of `oupdate models update`: a command, run with the model id as its last argument. */
   check?: string[];
 }
@@ -1087,7 +1088,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     const mw = `${w}.models`;
     const m = a.models;
     if (!isObj(m)) throw new Error(`${mw} must be an object`);
-    for (const k of Object.keys(m)) if (!["dirs", "sources", "extraRoots", "claims", "claimFiles", "check", "apiKeyEnv", "apiKeyKeychain", "apiKeyFile"].includes(k)) throw new Error(`${mw}: unknown key ${k}`);
+    for (const k of Object.keys(m)) if (!["dirs", "sources", "extraRoots", "claims", "claimFiles", "engines", "check", "apiKeyEnv", "apiKeyKeychain", "apiKeyFile"].includes(k)) throw new Error(`${mw}: unknown key ${k}`);
     const paths = (key: string) => {
       const got = list(m, key, mw);
       got?.forEach((p, i) => {
@@ -1099,6 +1100,15 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
     const extraRoots = paths("extraRoots");
     const claimFiles = paths("claimFiles");
     const claims = m.claims === undefined ? undefined : parseClaims(m.claims, `${mw}.claims`);
+    let engines: { url: string }[] | undefined;
+    if (m.engines !== undefined) {
+      if (!Array.isArray(m.engines)) throw new Error(`${mw}.engines must be a list of {url}`);
+      engines = m.engines.map((e, i) => {
+        const url = isObj(e) && Object.keys(e).join() === "url" && typeof e.url === "string" ? e.url.replace(/\/+$/, "") : "";
+        if (!/^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}$/.test(url)) throw new Error(`${mw}.engines[${i}] must be {url: "http://127.0.0.1:<port>"}`);
+        return { url };
+      });
+    }
     const sources: Record<string, string> = {};
     if (m.sources !== undefined) {
       if (!isObj(m.sources)) throw new Error(`${mw}.sources must be an object of folder to "<org>/<model>"`);
@@ -1127,6 +1137,7 @@ export function parseApplyConfig(text: string, fallbackHost: string, env: Record
       ...(extraRoots ? { extraRoots } : {}),
       ...(claims ? { claims } : {}),
       ...(claimFiles ? { claimFiles } : {}),
+      ...(engines ? { engines } : {}),
       ...(check !== undefined ? { check: check as string[] } : {}),
       ...(m.apiKeyEnv !== undefined ? { apiKeyEnv: m.apiKeyEnv as string } : {}),
       ...(kc !== undefined ? { apiKeyKeychain: kc as { service: string; account: string } } : {}),
