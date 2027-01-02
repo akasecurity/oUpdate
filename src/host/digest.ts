@@ -701,16 +701,17 @@ export function renderDigest(a: DigestInput): string {
   // The containers lane (containers.ts, compose-local.ts), read part by part: a failed up -d is an error that needs a person; a stale image,
   // a held, pinned or skipped service waits on the reader; an update and "age unknown" are notes; the rest needs nothing.
   for (const c of run.containers) {
-    const parts = c.split("; ").map(one);
+    // The old-image parts are taken out before one() cuts: a long image name must not lose the words they are known by.
+    const raw = c.split("; ");
+    for (const part of raw.filter((p) => OLD_TAGGED.test(p))) o.notes.push(`containers: ${one(part)}`);
+    const parts = raw.filter((p) => !OLD_TAGGED.test(p)).map(one);
     for (const part of parts.filter((p) => COMPOSE_PART.test(p))) {
       const f = part.match(/^FAILED: (.*)$/);
       if (f) o.waiting.push(`containers: ERROR ${f[1]!}; the service may be down, re-point it by hand`);
       else if (/^flag: /.test(part)) o.waiting.push(`containers: ${part}`);
       else if (/^updated service /.test(part)) o.notes.push(`containers: ${part}`);
     }
-    const age = parts.filter((p) => !COMPOSE_PART.test(p));
-    for (const part of age.filter((p) => OLD_TAGGED.test(p))) o.notes.push(`containers: ${part}`);
-    const text = age.filter((p) => !OLD_TAGGED.test(p)).join("; ");
+    const text = parts.filter((p) => !COMPOSE_PART.test(p)).join("; ");
     if (/^STALE |^flag: /.test(text)) o.waiting.push(`containers: ${text}`);
     else if (/age unknown/.test(text)) o.notes.push(`containers: ${text}`);
   }

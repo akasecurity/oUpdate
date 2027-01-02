@@ -801,6 +801,14 @@ describe("renderDigest: summary parts", () => {
     expect(section(mixed, "Waiting on you")).toBe("- containers: STALE image registry.example/team/app-b:2.0 39d old (created 2026-10-30, limit 21d)");
     expect(section(mixed, "Notes")).toBe(`- containers: ${older}`);
   });
+  test("a very long image name is still a note, never part of the STALE line", () => {
+    // Fails on: testing OLD_TAGGED after the parts are cut (digest.ts): the cut took the words the note is known by, and the name joined the red line.
+    const stale = "STALE image registry.example/team/app-b:2.0 39d old (created 2026-10-30, limit 21d)";
+    const older = `registry.example/team/${"a".repeat(200)}:1.4.0 is 60 days old, its tag has nothing newer, a newer version tag is not checked`;
+    const d = digest(`${QUIET}  mas:  not checked — the App Store phase is not in oupdate\n  containers: ${stale}; ${older}\n`);
+    expect(section(d, "Waiting on you")).toBe(`- containers: ${stale}`);
+    expect(section(d, "Notes")).toStartWith("- containers: registry.example/team/aaa");
+  });
   test("the containers lane with compose parts: a failed up -d is an error, held and pinned wait, an update is a note; the age text reads as before", () => {
     // Fails on: the compose parts in the containers reading of renderDigest (digest.ts): the whole lane was judged by its first part.
     const lane = (t: string) => digest(`${QUIET}  mas:  not checked — the App Store phase is not in oupdate\n  containers: ${t}\n`);
