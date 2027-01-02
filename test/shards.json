@@ -16,6 +16,7 @@
     "test/apply/installers.test.ts",
     "test/apply/keg-modes.test.ts",
     "test/apply/model-install.test.ts",
+    "test/apply/model-remove.test.ts",
     "test/apply/orphan-owner.test.ts",
     "test/apply/osupdate.test.ts",
     "test/apply/release-checks-invariants.test.ts",
